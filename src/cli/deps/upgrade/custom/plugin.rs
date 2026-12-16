@@ -47,19 +47,30 @@ pub(in crate::cli) async fn try_upgrade_hook(args: &[String]) -> Option<Result<(
 }
 
 async fn run(name: &str, phase: &str) -> Result<()> {
+    // Load operator settings only, before the logger and Lua HTTP callbacks.
+    // The working directory contains untrusted copies of project files.
+    crate::config::Settings::init_git_credential()?;
+    crate::logger::init();
     validate_name(name)?;
     crate::config::Settings::ensure_not_safe("dependency upgrade plugins")?;
     let dir = crate::plugins::system_plugins::resolve(name, &crate::dirs::PLUGINS);
     if !dir.join("metadata.lua").is_file() {
         bail!("dependency upgrade plugin {name:?} is not installed");
     }
-    let plugin = vfox::Plugin::from_dir(&dir)
+    let mut vfox = vfox::Vfox::new();
+    vfox.plugin_dir = dir.parent().expect("installed plugin directory").to_owned();
+    vfox.set_url_rewriter(crate::http::apply_url_replacements);
+    vfox.set_http_headers_resolver(crate::http::rewritten_request_netrc_headers);
+    let plugin = vfox
+        .get_sdk(name)
         .wrap_err_with(|| format!("loading dependency upgrade plugin {name}"))?;
     let input = serde_json::from_reader(std::io::stdin().lock())?;
     match phase {
         "plan" => {
             let changes = plugin.deps_upgrade_plan(input).await?;
-            serde_json::to_writer(std::io::stdout().lock(), &changes)?;
+            let path = std::env::var_os("MISE_DEPS_PLAN_OUTPUT")
+                .ok_or_else(|| eyre::eyre!("missing upgrade result path"))?;
+            serde_json::to_writer(std::fs::File::create_new(path)?, &changes)?;
         }
         "apply" => plugin.deps_upgrade_apply(input).await?,
         _ => bail!("unknown dependency upgrade hook {phase:?}"),

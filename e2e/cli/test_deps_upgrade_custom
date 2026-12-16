@@ -186,6 +186,8 @@ PLUGIN = {
 LUA
 cat >"$plugin/hooks/deps_upgrade_plan.lua" <<'LUA'
 function PLUGIN:DepsUpgradePlan(ctx)
+  if os.getenv("SHOW_WARNING") then require("log").warn("skipped optional gem") end
+  io.stdout:write("plugin diagnostics\n")
   assert(ctx.provider == "hex" and ctx.version == 1)
   assert(ctx.files[1] == "mix.exs")
   if os.getenv("EMPTY") then return {} end
@@ -207,6 +209,7 @@ function PLUGIN:DepsUpgradeApply(ctx)
 end
 LUA
 assert_contains "mise deps upgrade hex --bump --dry-run --json" '"breaking":true'
+assert_contains "SHOW_WARNING=1 mise deps upgrade hex --dry-run 2>&1" "skipped optional gem"
 assert "EMPTY=1 mise deps upgrade hex --dry-run --json" "[]"
 assert_fail "INVALID=1 mise deps upgrade hex"
 assert_fail "REJECT=1 mise deps upgrade hex --package ecto"

@@ -1194,9 +1194,6 @@ impl Cli {
     }
 
     async fn run_inner(args: &Vec<String>) -> Result<()> {
-        if let Some(result) = deps::upgrade::try_upgrade_hook(args).await {
-            return result;
-        }
         // Git invokes this exact internal form while holding repository locks.
         // Avoid project configuration, shims, and normal CLI initialization.
         if args.len() == 5 && args[1..4] == ["token", "github", "--git-credential"] {
@@ -1218,6 +1215,9 @@ impl Cli {
         // Record ARGS first: an error from this path (a closed stdout, an unreadable
         // spec) still reaches `handle_err`, whose logger setup reads them.
         crate::env::ARGS.write().unwrap().clone_from(args);
+        if let Some(result) = deps::upgrade::try_upgrade_hook(args).await {
+            return result;
+        }
         // Only when invoked as mise itself: a shim (`aube`, `pitchfork`, ...) is this same
         // binary, and its `__complete_word__` request is for the tool behind the shim, which
         // `handle_shim` forwards to. Answering here would offer mise's own commands instead.
