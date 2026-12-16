@@ -121,12 +121,16 @@ jobs:
         let name = self.name();
         // mise authenticates the push to github.com with its Git credential
         // helper. Avoid leaving a write credential in the checkout for resolvers.
-        let checkout = if self.deps {
-            "\n        with:\n          persist-credentials: false"
+        // Replace the step shell so only mise holds the token while resolvers
+        // run. mise shields its own process environment on Linux.
+        let (checkout, command) = if self.deps {
+            (
+                "\n        with:\n          persist-credentials: false",
+                "exec mise upgrade --bump --deps",
+            )
         } else {
-            ""
+            ("", "mise upgrade --bump")
         };
-        let deps = if self.deps { " --deps" } else { "" };
         let verify = self
             .task
             .as_ref()
@@ -157,7 +161,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1{checkout}
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
       - run: |
-          mise upgrade --bump{deps} --pr{verify}
+          {command} --pr{verify}
         env:
           MISE_EXPERIMENTAL: 1
           GITHUB_TOKEN: ${{{{ secrets.GITHUB_TOKEN }}}}

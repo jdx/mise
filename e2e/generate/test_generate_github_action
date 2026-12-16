@@ -21,7 +21,7 @@ assert_not_contains "mise generate github-action --upgrade-pr" "uses: jdx/mise-a
 assert_contains "mise generate github-action --upgrade-pr" "mise upgrade --bump --pr"
 assert_not_contains "mise generate github-action --upgrade-pr" "--pr-verify"
 assert_contains "mise generate github-action --upgrade-pr --task test" "mise upgrade --bump --pr --pr-verify test"
-assert_contains "mise generate github-action --upgrade-pr --deps --task test" "mise upgrade --bump --deps --pr --pr-verify test"
+assert_contains "mise generate github-action --upgrade-pr --deps --task test" "exec mise upgrade --bump --deps --pr --pr-verify test"
 assert_contains "mise generate github-action --upgrade-pr --deps" "persist-credentials: false"
 assert_not_contains "mise generate github-action --upgrade-pr" "persist-credentials"
 assert_fail "mise generate github-action --deps"
