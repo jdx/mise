@@ -43,6 +43,9 @@ esac
 SH
 chmod +x bin/*
 upgrade="mise deps upgrade github-actions --minimum-release-age 7d"
+ln -s ci.yaml .github/workflows/linked.yml
+assert_fail_contains "$upgrade --dry-run" "refusing to follow symlink"
+rm .github/workflows/linked.yml
 assert_contains "$upgrade --bump --dry-run --json" '"breaking":true'
 assert_not_contains "$upgrade --dry-run --json" "checkout"
 assert_not_contains "$upgrade --bump --dry-run --json --package owner/test" "checkout"
