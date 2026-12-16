@@ -113,7 +113,15 @@ fn pick_file(root: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
                 *other != name && link.components().eq(Path::new(other).components())
             });
             if let Some(other) = other {
-                return Ok(Some((path, root.join(other))));
+                let file = root.join(other);
+                if !file.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    bail!(
+                        "{} links to {}, which is not a regular file",
+                        path.display(),
+                        other
+                    );
+                }
+                return Ok(Some((path, file)));
             }
             bail!(
                 "{} links to {}; mise adds the line only to a guide in the project root, \
@@ -132,7 +140,12 @@ fn pick_file(root: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
 /// outside the project, is refused.
 fn open_guide(path: &Path, file: &Path, opts: &mut std::fs::OpenOptions) -> Result<std::fs::File> {
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(opts, nix::libc::O_NOFOLLOW);
+    // a FIFO put in its place would block the open without O_NONBLOCK, which
+    // changes nothing for a regular file
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        opts,
+        nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK,
+    );
     #[cfg(windows)]
     std::os::windows::fs::OpenOptionsExt::custom_flags(
         opts,
@@ -270,6 +283,21 @@ mod tests {
         std::os::unix::fs::symlink("docs/guide.md", dir.path().join("AGENTS.md")).unwrap();
         assert!(add_pointer(dir.path()).is_err());
         assert_eq!(read(&dir.path().join("docs/guide.md")), "x\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_refused_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("CLAUDE.md");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        std::os::unix::fs::symlink("CLAUDE.md", dir.path().join("AGENTS.md")).unwrap();
+        assert!(add_pointer(dir.path()).is_err());
+        std::fs::remove_file(dir.path().join("AGENTS.md")).unwrap();
+        assert!(add_pointer(dir.path()).is_err());
+        // past the type check, the open itself does not wait for a writer
+        let opened = open_guide(&fifo, &fifo, std::fs::OpenOptions::new().read(true));
+        assert!(opened.is_err());
     }
 
     #[cfg(unix)]
