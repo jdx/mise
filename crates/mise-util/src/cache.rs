@@ -642,12 +642,19 @@ impl CacheEntry {
         self.metadata.is_dir()
     }
 
-    /// Whether the entry itself has gone untouched for `age`.
+    /// Whether the entry itself has gone untouched for `age`: neither read nor
+    /// written.
+    ///
+    /// Writing does not move the access time, so a download still in progress
+    /// keeps the access time it was created with. Aged by that alone, a download
+    /// that runs longer than `age` would be deleted under the process writing
+    /// it, as would a `mise lock` artifact in `lock-provenance`.
     ///
     /// The times come from the entry, so a symlink ages by its own record and
     /// not by the file it names.
     fn is_stale(&self, age: Duration) -> Result<bool> {
-        Ok(self.metadata.accessed()?.elapsed().unwrap_or_default() > age)
+        let untouched = |time: std::time::SystemTime| time.elapsed().unwrap_or_default() > age;
+        Ok(untouched(self.metadata.accessed()?) && untouched(self.metadata.modified()?))
     }
 }
 
@@ -1363,6 +1370,24 @@ mod tests {
         assert!(hot.exists());
         assert!(shard.exists(), "a directory still in use was removed");
         assert_eq!(results.count, 1);
+    }
+
+    /// A file still being written keeps the access time it was created with,
+    /// so prune must not take it for one nobody has used.
+    #[test]
+    fn a_file_being_written_is_not_stale() {
+        let cache = tempfile::tempdir().unwrap();
+        let scratch = cache.path().join("lock-provenance/.tmpabc");
+        fs::create_dir_all(&scratch).unwrap();
+        let downloading = scratch.join("artifact.tar.gz");
+        fs::write(&downloading, "partial").unwrap();
+        let now = std::time::SystemTime::now();
+        crate::file::set_times(&downloading, Some(std::time::UNIX_EPOCH), Some(now)).unwrap();
+
+        let results = prune(cache.path(), &stale_prune_options()).unwrap();
+
+        assert!(downloading.exists(), "prune deleted a download in progress");
+        assert_eq!(results.count, 0);
     }
 
     #[cfg(unix)]
