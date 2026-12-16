@@ -23,6 +23,8 @@ before merging. The task does not commit, push or merge.
 - Breaking requirement changes get separate groups. Coupled families such as
   rattler, notify and phf move together. Cargo can move other packages if the
   selected packages require it.
+- Regular tool refreshes keep Node major requests in place. Review a new
+  major separately with the corresponding `-breaking-node` group.
 - Tool groups are explicit. The benchmark fixtures have their own baselines,
   so review each separately. The nested benchmark must not update its parent.
   The docs and vfox task files declare no tools. Vendor trees, test inputs and

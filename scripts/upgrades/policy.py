@@ -16,7 +16,9 @@ AGE = "7d"
 PROJECTS = {
     "tools": ".",
     "benchmark-large": "benchmarks/large-fixture",
-    "benchmark-sub": "benchmarks/large-fixture/sub",
+    "tools-breaking-node": ".",
+    "benchmark-large-breaking-node": "benchmarks/large-fixture",
+    "benchmark-sub-breaking-node": "benchmarks/large-fixture/sub",
     "benchmark-perf": "benchmarks/perf-fixture",
 }
 # Families with coupled releases take precedence over separate breaking PRs.
@@ -135,9 +137,19 @@ def tools(group):
             if parent.is_relative_to(ROOT)
         )
     names = [name for name in pins if group != "tools" or name != "aube"]
-    exact = [
-        name for name in names if isinstance(pins[name], str) and pins[name] != "latest"
-    ]
+    # Keep the configured Node major during routine lock refreshes.
+    # Only the separate Node group may change this requirement.
+    if group.endswith("-breaking-node"):
+        names = ["node"]
+        exact = names
+    elif group == "benchmark-perf":
+        exact = names
+    else:
+        exact = [
+            name
+            for name in ("jouet", "oxfmt")
+            if name in pins and pins[name] != "latest"
+        ]
     if exact:
         run(
             "upgrade",
@@ -153,6 +165,23 @@ def tools(group):
 
 
 def packages(provider, key, names):
+    if provider != "cargo" or key != "aube":
+        return refresh(provider, key, names)
+    # The embedded crates and development tool form a single update.
+    files = [ROOT / name for name in ("Cargo.toml", "Cargo.lock", "mise.lock")]
+    originals = {path: path.read_bytes() for path in files}
+    try:
+        refresh(provider, key, names)
+    except (ValueError, subprocess.CalledProcessError, OSError):
+        for path, data in originals.items():
+            if not path.is_symlink() and (
+                not path.exists() or path.read_bytes() != data
+            ):
+                path.write_bytes(data)
+        raise
+
+
+def refresh(provider, key, names):
     env = npm_env() if provider == "npm" else {}
     if names:
         run(
@@ -186,7 +215,9 @@ def packages(provider, key, names):
             *deps(provider),
             *(f"--package={name}@{version}" for name, version in sorted(before)),
         )
-        if not selected() - before and path.read_bytes() != original:
+        # Merging two versions onto an already locked release is also
+        # a change, even though the resulting set has no new entries.
+        if selected() == before and path.read_bytes() != original:
             path.write_bytes(original)
     if key == "aube":
         versions = {
