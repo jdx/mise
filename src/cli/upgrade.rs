@@ -188,8 +188,8 @@ pub(crate) struct Upgrade {
     /// Implies --no-global. Runs `mise deps upgrade` after upgrading the tools.
     /// With --pr, include those lockfiles in the same pull request. With
     /// --dry-run, list the package manager commands without running them.
-    /// --bump and --minimum-release-age apply only to tools. Project packages
-    /// follow their manifest ranges and the package manager's own age policy.
+    /// --bump applies only to tools. An explicit --minimum-release-age also
+    /// applies to project packages within their manifest ranges.
     ///
     /// The npm provider updates the first existing lockfile. It checks
     /// aube-lock.yaml, pnpm-lock.yaml, bun.lock, yarn.lock,
@@ -468,7 +468,7 @@ impl Upgrade {
     pub(crate) async fn run(mut self) -> Result<()> {
         let locks = if self.deps {
             self.no_global = true;
-            deps_upgrade::discover(None)?
+            deps_upgrade::discover(None, self.minimum_release_age.as_deref())?
         } else {
             Vec::new()
         };

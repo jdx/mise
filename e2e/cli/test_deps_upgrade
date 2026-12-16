@@ -67,6 +67,10 @@ uv lock --upgrade"
 assert "cat Cargo.lock" "cargo"
 assert_contains "cat aube-lock.yaml" "lockfileVersion"
 
+assert_contains "mise deps upgrade uv --minimum-release-age 7d --dry-run" "release cutoff"
+assert_fail "mise deps upgrade cargo --minimum-release-age 7d"
+assert "cat Cargo.lock" "cargo"
+
 echo '{"workspaces":["child","../siblings/*"]}' >package.json
 mkdir child
 echo '{"name":"child","version":"1.0.0"}' >child/package.json

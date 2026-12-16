@@ -256,11 +256,7 @@ impl Backend for CargoBackend {
             }
         }
 
-        let response = HTTP_FETCH
-            .get_text(get_crate_url(&self.tool_name())?)
-            .await?;
-
-        parse_crate_versions(&response)
+        crates_io_versions(&self.tool_name()).await
     }
 
     async fn resolve_exact_version(
@@ -707,6 +703,12 @@ fn format_tool_options(options: &[&'static str]) -> String {
         .map(|option| format!("`{option}`"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Unyanked releases in the public sparse index, including publication times.
+pub async fn crates_io_versions(name: &str) -> Result<Vec<VersionInfo>> {
+    let response = HTTP_FETCH.get_text(get_crate_url(name)?).await?;
+    parse_crate_versions(&response)
 }
 
 fn get_crate_url(name: &str) -> eyre::Result<Url> {

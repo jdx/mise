@@ -1,3 +1,4 @@
+mod age;
 mod inputs;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,6 +35,13 @@ pub(super) struct DepsUpgrade {
     #[usage(choices("cargo", "npm", "uv"))]
     provider: Option<String>,
 
+    /// Limit updates to releases older than a duration (7d) or published by a date (2026-01-01)
+    ///
+    /// Uses uv and embedded aube's age policies. Checks new Cargo.lock entries
+    /// against crates.io and retries young releases with cargo update --precise.
+    #[usage(long)]
+    minimum_release_age: Option<String>,
+
     /// List the commands without running them
     #[usage(long, short = 'n')]
     pub(super) dry_run: bool,
@@ -41,7 +49,10 @@ pub(super) struct DepsUpgrade {
 
 impl DepsUpgrade {
     pub(super) async fn run(self) -> Result<()> {
-        let locks = discover(self.provider.as_deref())?;
+        let locks = discover(
+            self.provider.as_deref(),
+            self.minimum_release_age.as_deref(),
+        )?;
         update(&locks, self.dry_run).await
     }
 }
@@ -51,6 +62,7 @@ pub(in crate::cli) struct ProjectLock {
     provider: &'static str,
     manifest: PathBuf,
     pub lockfile: PathBuf,
+    cutoff: Option<jiff::Timestamp>,
     command: DepsCommand,
 }
 
@@ -252,9 +264,11 @@ fn aube_members(root: &Path) -> Result<Vec<PathBuf>> {
 
 /// Discover once, before the tool upgrade, so the PR's file list and the
 /// commands we run agree even if a tool install creates more files.
-pub(in crate::cli) fn discover(only: Option<&str>) -> Result<Vec<ProjectLock>> {
+pub(in crate::cli) fn discover(only: Option<&str>, age: Option<&str>) -> Result<Vec<ProjectLock>> {
     Settings::get().ensure_experimental("project dependency upgrades")?;
     Settings::ensure_not_safe("project dependency upgrades")?;
+    let cutoff = crate::install_before::resolve_cli_minimum_release_age(age)?
+        .filter(|date| *date < jiff::Timestamp::now());
     let cwd = std::env::current_dir()?;
     let mut locks = Vec::new();
     // Match aube's lockfile precedence. Select one file for package.json
@@ -341,7 +355,8 @@ pub(in crate::cli) fn discover(only: Option<&str>) -> Result<Vec<ProjectLock>> {
                 format!("{provider} {}", args.join(" ")),
             )
         };
-        let lock = ProjectLock {
+        let mut lock = ProjectLock {
+            cutoff,
             provider,
             manifest,
             lockfile,
@@ -355,6 +370,7 @@ pub(in crate::cli) fn discover(only: Option<&str>) -> Result<Vec<ProjectLock>> {
             },
         };
         lock.check_files()?;
+        lock.configure_age();
         locks.push(lock);
     }
     Ok(locks)
@@ -450,15 +466,27 @@ pub(in crate::cli) async fn run_updates(
     for lock in locks {
         lock.check_files()?;
         let cmd = lock.workspace_command(&env, &remove)?;
-        info!("running {}", cmd.description);
-        DepsEngine::execute_command(&cmd, &env, &remove, None, None, None).wrap_err_with(|| {
-            format!(
-                "updating {} with {}",
-                lock.lockfile.display(),
-                cmd.description
-            )
-        })?;
-        lock.check_files()?;
+        let execute = |cmd: &DepsCommand| {
+            lock.check_files()?;
+            info!("running {}", cmd.description);
+            DepsEngine::execute_command(cmd, &env, &remove, None, None, None).wrap_err_with(
+                || {
+                    format!(
+                        "updating {} with {}",
+                        lock.lockfile.display(),
+                        cmd.description
+                    )
+                },
+            )?;
+            lock.check_files()
+        };
+        if lock.provider == "cargo"
+            && let Some(cutoff) = lock.cutoff
+        {
+            lock.update_cargo(&cmd, cutoff, execute).await?;
+        } else {
+            execute(&cmd)?;
+        }
     }
     Ok(())
 }

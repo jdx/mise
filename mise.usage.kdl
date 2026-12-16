@@ -6690,6 +6690,14 @@ package manager is required. This does not install packages or upgrade tools.
 Aube writes npm v3 and pnpm v9 lockfiles. Updating an older lockfile can
 make it unreadable by older clients such as npm 6.
 """#
+        flag --minimum-release-age help="Limit updates to releases older than a duration (7d) or published by a date (2026-01-01)" {
+            long_help #"""
+Limit updates to releases older than a duration (7d) or published by a date (2026-01-01)
+
+Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against crates.io and retries young releases with cargo update --precise.
+"""#
+            arg <MINIMUM_RELEASE_AGE>
+        }
         flag "-n --dry-run" help="List the commands without running them"
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[PROVIDER]" help="Update only this provider's lockfile" required=#false {
@@ -9410,7 +9418,7 @@ Skips tools defined in the global config (~/.config/mise/config.toml) and tools 
         long_help #"""
 Also refresh Cargo, npm and uv lockfiles in the current directory (experimental)
 
-Implies --no-global. Runs `mise deps upgrade` after upgrading the tools. With --pr, include those lockfiles in the same pull request. With --dry-run, list the package manager commands without running them. --bump and --minimum-release-age apply only to tools. Project packages follow their manifest ranges and the package manager's own age policy.
+Implies --no-global. Runs `mise deps upgrade` after upgrading the tools. With --pr, include those lockfiles in the same pull request. With --dry-run, list the package manager commands without running them. --bump applies only to tools. An explicit --minimum-release-age also applies to project packages within their manifest ranges.
 
 The npm provider updates the first existing lockfile. It checks aube-lock.yaml, pnpm-lock.yaml, bun.lock, yarn.lock, npm-shrinkwrap.json and package-lock.json, in that order.
 """#
