@@ -821,16 +821,8 @@ impl Builder {
             .into_iter()
             .filter_map(|p| {
                 let p = crate::file::canonicalize_or_self(&p);
-                let rel = p
-                    .strip_prefix(install_path)
-                    .ok()?
-                    .to_string_lossy()
-                    .into_owned();
-                Some(if rel.is_empty() {
-                    in_image_tool_root.to_string()
-                } else {
-                    format!("{in_image_tool_root}/{rel}")
-                })
+                let rel = p.strip_prefix(install_path).ok()?;
+                Some(in_image_path_entry(in_image_tool_root, rel))
             })
             .collect()
     }
@@ -1908,6 +1900,18 @@ fn sanitize_label(s: &str) -> String {
     s.replace([':', '/'], ".")
 }
 
+/// A path relative to a tool's install directory, as a PATH entry under its
+/// in-image root. The image is Linux, so components are joined with `/`
+/// whatever the host's separator.
+fn in_image_path_entry(in_image_tool_root: &str, rel: &std::path::Path) -> String {
+    rel.components()
+        .fold(in_image_tool_root.to_string(), |mut entry, component| {
+            entry.push('/');
+            entry.push_str(&component.as_os_str().to_string_lossy());
+            entry
+        })
+}
+
 /// The PATH entries of a reused npm layer whose tool isn't installed here, so
 /// only its cached PATH says what it holds. An older mise listed a bun global
 /// install's `node_modules/.bin`, which holds every dependency's executables,
@@ -2457,6 +2461,16 @@ mod tests {
         assert_eq!(
             uninstalled_npm_path_entries(vec![bin.clone()], root),
             vec![bin]
+        );
+    }
+
+    #[test]
+    fn in_image_path_entries_use_forward_slashes() {
+        let root = "/mise/installs/npm-cowsay/1.6.0";
+        assert_eq!(in_image_path_entry(root, std::path::Path::new("")), root);
+        assert_eq!(
+            in_image_path_entry(root, &PathBuf::from("node_modules").join(".bin")),
+            format!("{root}/node_modules/.bin")
         );
     }
 
