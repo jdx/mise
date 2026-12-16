@@ -823,9 +823,26 @@ verify_installs = true
 
 `mise lock` and `mise install` then record a `tree` digest next to each
 platform's `checksum`: a hash of every file, directory, executable bit and
-symlink the install unpacks, taken before any `postinstall` hook runs. `mise lock` downloads
-and unpacks each platform's artifacts to compute it, so the Linux entry is
-recorded on a Mac too.
+symlink the install unpacks, taken before any `postinstall` hook runs.
+`mise lock` records it for every platform, so the Linux entry is recorded on a
+Mac too.
+
+For a public artifact, `mise lock` first asks
+[mise-versions](/configuration/settings.html#use_versions_host) for the list of
+what the artifact holds: each entry's path, mode, link target and sha256. mise
+applies its own install steps (stripping a top directory, `bin`, `rename_exe`,
+`filter_bins` and the others) to that list, so the digest comes out as an install
+on that platform would, without downloading the artifact. Such a digest is
+marked `tree_source = "mise-versions"` until an install confirms it. When
+mise-versions has no list yet, it lists the artifact for the next request, and
+`mise lock` downloads and unpacks the artifact itself as before.
+
+mise asks only about an artifact with a sha256 checksum, an `https` URL on
+`github.com` or on a host the [aqua registry](https://github.com/aquaproj/aqua-registry)
+downloads from, and no login or extra headers. It never asks about a repository
+in [`versions_host_exclude`](/configuration/settings.html#versions_host_exclude),
+or with [`use_versions_host`](/configuration/settings.html#use_versions_host)
+off.
 
 ```toml [mise.lock]
 [tools."github:BurntSushi/ripgrep"."platforms.linux-x64"]
@@ -847,6 +864,13 @@ mise WARN  github:BurntSushi/ripgrep@14.1.1: the installed files differ from mis
 
 At the end, `mise install` says how many installed tools match and names each
 one it could not check. `mise install --verify` checks once without the setting.
+
+When a fresh install unpacks something other than a digest marked
+`tree_source = "mise-versions"`, the install is right: its artifacts passed
+their checksums. mise warns that the digest from mise-versions was wrong and
+records its own, or with `--locked` says to run `mise lock`. When it matches,
+the mark is removed. A digest mise computed itself also replaces a different
+one from mise-versions when two lockfiles are merged.
 
 The digest covers the files as the install unpacked them; files mise keeps about
 the install at the top of its directory (named `.mise…`, except `.mise-bins`)

@@ -1,0 +1,510 @@
+//! What a release archive holds, entry by entry.
+//!
+//! mise's `verify_installs` records the digest of an install's files in
+//! `mise.lock` (see `src/install_tree.rs` in mise). To record it for a platform
+//! without downloading that platform's artifact, `mise lock` can ask
+//! mise-versions for an [`ArchiveList`] of the artifact. mise-versions builds the
+//! list with this crate, compiled to WebAssembly.
+//!
+//! The list says what the archive format says and nothing more: each entry's
+//! path, kind, mode, link target and the sha256 of its contents, in archive
+//! order. It does not strip, rename or lay anything out. mise does that itself:
+//! it rebuilds a stand-in of the artifact from the list ([`stand_in`]), the same
+//! entries with placeholder contents, and installs that with its usual code. So
+//! the only thing this crate and mise must agree on is how an archive is read,
+//! and both use the same libraries for that: `jdx-tar` for tar and `zip` for zip.
+//!
+//! Only pure-Rust decoders are used, so the crate builds for
+//! `wasm32-unknown-unknown`.
+
+use std::io::{Cursor, Read};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+mod stand_in;
+
+pub use stand_in::{PLACEHOLDER_MAX_LEN, placeholder_index, stand_in};
+
+/// GitHub's release download host, and the hosts it redirects downloads to.
+const GITHUB_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
+/// The download hosts an aqua registry names: the literal host of each
+/// `url: https://<host>/...` line of its merged `registry.yml`, sorted and
+/// lowercase. A host made from a template, or with a port or login, is left
+/// out. mise builds this from its vendored registry, and mise-versions from the
+/// same file, so both allow the same hosts.
+pub fn registry_hosts(registry_yaml: &str) -> Vec<String> {
+    let hosts: std::collections::BTreeSet<String> = registry_yaml
+        .lines()
+        .filter_map(|line| {
+            let value = line
+                .trim_start()
+                .trim_start_matches("- ")
+                .strip_prefix("url:")?;
+            let value = value.trim().trim_matches(['"', '\'']);
+            let host = value
+                .strip_prefix("https://")?
+                .split(['/', '?', '#'])
+                .next()?;
+            let literal = !host.is_empty()
+                && host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+            literal.then(|| host.to_ascii_lowercase())
+        })
+        .collect();
+    hosts.into_iter().collect()
+}
+
+/// Whether an artifact at `url` may be listed: an `https` URL with no login or
+/// port, on GitHub or one of `aqua_hosts` (from [`registry_hosts`], sorted).
+/// mise asks mise-versions only about such URLs, and mise-versions fetches
+/// only them, redirects included.
+pub fn allowed_url<S: AsRef<str>>(url: &str, aqua_hosts: &[S]) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    // A login (`user@host`) or a port (`host:8443`) is left out on purpose.
+    if host.is_empty() || host.contains(['@', ':']) {
+        return false;
+    }
+    let host = host.to_ascii_lowercase();
+    GITHUB_HOSTS.contains(&host.as_str())
+        || aqua_hosts
+            .binary_search_by(|known| known.as_ref().cmp(host.as_str()))
+            .is_ok()
+}
+
+/// The version of the list format. A change to what a list holds or how an
+/// archive is read bumps it, so a list one version wrote is never read as
+/// another's.
+pub const VERSION: u32 = 1;
+
+/// How many bytes an archive may unpack to per byte of archive, as mise's own
+/// `archive_content_files` allows.
+const MAX_RATIO: u64 = 100;
+/// An archive may always unpack to this much, whatever its ratio.
+const MIN_BUDGET: u64 = 256 * 1024 * 1024;
+/// The most entries a list holds.
+const MAX_ENTRIES: usize = 200_000;
+/// The largest zstd window decoded, as mise's extractor allows (2^30).
+const ZSTD_MAX_WINDOW: u64 = 1 << 30;
+
+/// AppleDouble's magic number, big endian.
+pub const APPLEDOUBLE_MAGIC: [u8; 4] = [0x00, 0x05, 0x16, 0x07];
+
+/// The entries of one artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveList {
+    /// [`VERSION`].
+    pub v: u32,
+    /// The [`Format`] it was read as, by [`Format::name`].
+    pub format: String,
+    /// The sha256 of the artifact, in hex.
+    pub sha256: String,
+    pub entries: Vec<Entry>,
+}
+
+/// One archive entry, as the archive states it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    /// The path the archive gives: for tar the one after long-name and pax
+    /// records, for zip the decoded name. Empty for a compressed single file
+    /// or a raw binary, whose name comes from the artifact.
+    pub path: String,
+    pub kind: Kind,
+    /// The mode the archive stores, when it stores one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
+    /// A link's target, as stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// A file's contents, in hex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// A file named `._*` whose contents start with [`APPLEDOUBLE_MAGIC`]:
+    /// macOS folds these into the file they describe.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub appledouble: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    File,
+    Dir,
+    Symlink,
+    Hardlink,
+}
+
+/// The formats a list can be made of, named as mise names them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Tar,
+    TarGz,
+    TarXz,
+    TarBz2,
+    TarZst,
+    Zip,
+    Gz,
+    Xz,
+    Bz2,
+    Zst,
+    /// A file used as it is, such as a bare binary.
+    Raw,
+}
+
+impl Format {
+    const ALL: [Format; 11] = [
+        Format::Tar,
+        Format::TarGz,
+        Format::TarXz,
+        Format::TarBz2,
+        Format::TarZst,
+        Format::Zip,
+        Format::Gz,
+        Format::Xz,
+        Format::Bz2,
+        Format::Zst,
+        Format::Raw,
+    ];
+
+    /// The format mise calls `name` (`tar.gz`, `zip`, `raw`, ...), ignoring case.
+    pub fn from_name(name: &str) -> Option<Self> {
+        let name = name.to_ascii_lowercase();
+        Self::ALL.into_iter().find(|format| format.name() == name)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Format::Tar => "tar",
+            Format::TarGz => "tar.gz",
+            Format::TarXz => "tar.xz",
+            Format::TarBz2 => "tar.bz2",
+            Format::TarZst => "tar.zst",
+            Format::Zip => "zip",
+            Format::Gz => "gz",
+            Format::Xz => "xz",
+            Format::Bz2 => "bz2",
+            Format::Zst => "zst",
+            Format::Raw => "raw",
+        }
+    }
+
+    fn is_tar(self) -> bool {
+        matches!(
+            self,
+            Format::Tar | Format::TarGz | Format::TarXz | Format::TarBz2 | Format::TarZst
+        )
+    }
+}
+
+/// Why an artifact has no list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// The artifact is not the one asked for.
+    ChecksumMismatch { expected: String, actual: String },
+    /// The archive holds something a list cannot describe, such as a device
+    /// file, a name that is not UTF-8 or an encrypted zip entry.
+    Unsupported(String),
+    /// It unpacks to more than the budget, or holds too many entries.
+    TooLarge(String),
+    /// It cannot be read as its format.
+    Invalid(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::ChecksumMismatch { expected, actual } => {
+                write!(f, "sha256 is {actual}, not {expected}")
+            }
+            Error::Unsupported(why) => write!(f, "unsupported: {why}"),
+            Error::TooLarge(why) => write!(f, "too large: {why}"),
+            Error::Invalid(why) => write!(f, "invalid: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl Error {
+    /// A short name for the kind of error, for callers that cache it.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Error::ChecksumMismatch { .. } => "checksum_mismatch",
+            Error::Unsupported(_) => "unsupported",
+            Error::TooLarge(_) => "too_large",
+            Error::Invalid(_) => "invalid",
+        }
+    }
+}
+
+fn invalid(err: impl std::fmt::Display) -> Error {
+    Error::Invalid(err.to_string())
+}
+
+/// The sha256 of `bytes`, in hex.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// List `artifact`, read as `format`, after checking that its sha256 is
+/// `expected` (hex, either case).
+pub fn list_checked(format: Format, artifact: &[u8], expected: &str) -> Result<ArchiveList, Error> {
+    let actual = sha256_hex(artifact);
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(Error::ChecksumMismatch {
+            expected: expected.to_ascii_lowercase(),
+            actual,
+        });
+    }
+    list(format, artifact)
+}
+
+/// List `artifact`, read as `format`.
+pub fn list(format: Format, artifact: &[u8]) -> Result<ArchiveList, Error> {
+    let mut budget = Budget::for_artifact(artifact.len());
+    let entries = if format.is_tar() {
+        list_tar(decoder(format, artifact)?, &mut budget)?
+    } else if format == Format::Zip {
+        list_zip(artifact, &mut budget)?
+    } else {
+        let mut file = decoder(format, artifact)?;
+        let (sha256, _) = hash(&mut file, &mut budget, false)?;
+        vec![Entry {
+            path: String::new(),
+            kind: Kind::File,
+            mode: None,
+            target: None,
+            sha256: Some(sha256),
+            appledouble: false,
+        }]
+    };
+    Ok(ArchiveList {
+        v: VERSION,
+        format: format.name().to_string(),
+        sha256: sha256_hex(artifact),
+        entries,
+    })
+}
+
+/// The decoded stream of `artifact`: the tar stream of a tar format, the file
+/// of a single-file one. The same decoders, single-stream included, that
+/// mise's extractor picks.
+fn decoder<'a>(format: Format, artifact: &'a [u8]) -> Result<Box<dyn Read + 'a>, Error> {
+    Ok(match format {
+        Format::Tar | Format::Raw => Box::new(artifact),
+        Format::TarGz | Format::Gz => Box::new(flate2::read::GzDecoder::new(artifact)),
+        Format::TarXz | Format::Xz => Box::new(lzma_rust2::XzReader::new(artifact, false)),
+        Format::TarBz2 | Format::Bz2 => Box::new(bzip2::read::BzDecoder::new(artifact)),
+        Format::TarZst | Format::Zst => Box::new(
+            ruzstd::decoding::StreamingDecoder::new_with_max_window_size(artifact, ZSTD_MAX_WINDOW)
+                .map_err(invalid)?,
+        ),
+        Format::Zip => return Err(invalid("zip is not a stream")),
+    })
+}
+
+/// What an artifact may unpack to.
+struct Budget {
+    bytes: u64,
+    entries: usize,
+}
+
+impl Budget {
+    fn for_artifact(len: usize) -> Self {
+        Self {
+            bytes: (len as u64).saturating_mul(MAX_RATIO).max(MIN_BUDGET),
+            entries: MAX_ENTRIES,
+        }
+    }
+
+    fn entry(&mut self) -> Result<(), Error> {
+        self.entries = self
+            .entries
+            .checked_sub(1)
+            .ok_or_else(|| Error::TooLarge(format!("more than {MAX_ENTRIES} entries")))?;
+        Ok(())
+    }
+}
+
+/// The sha256 of what `reader` yields, and whether it starts with
+/// [`APPLEDOUBLE_MAGIC`] when `sidecar` asks.
+fn hash(
+    reader: &mut impl Read,
+    budget: &mut Budget,
+    sidecar: bool,
+) -> Result<(String, bool), Error> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0; 64 * 1024];
+    let mut head = Vec::with_capacity(4);
+    loop {
+        let n = reader.read(&mut buf).map_err(invalid)?;
+        if n == 0 {
+            break;
+        }
+        budget.bytes = budget.bytes.checked_sub(n as u64).ok_or_else(|| {
+            Error::TooLarge(format!("unpacks to more than {MAX_RATIO} times its size"))
+        })?;
+        if sidecar && head.len() < 4 {
+            let take = (4 - head.len()).min(n);
+            head.extend_from_slice(&buf[..take]);
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok((
+        hex::encode(hasher.finalize()),
+        sidecar && head == APPLEDOUBLE_MAGIC,
+    ))
+}
+
+/// Whether `path` names an AppleDouble sidecar, `._<name>`, as mise's
+/// extractor decides it.
+pub fn is_appledouble_name(path: &str) -> bool {
+    path.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.strip_prefix("._"))
+        .is_some_and(|described| !matches!(described, "" | "." | ".."))
+}
+
+fn utf8_path(bytes: Vec<u8>, what: &str) -> Result<String, Error> {
+    String::from_utf8(bytes).map_err(|_| Error::Unsupported(format!("{what} is not UTF-8")))
+}
+
+#[cfg(unix)]
+fn os_bytes(path: &std::path::Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn os_bytes(path: &std::path::Path) -> Vec<u8> {
+    match path.to_str() {
+        Some(path) => path.as_bytes().to_vec(),
+        // Not UTF-8, which `utf8_path` refuses.
+        None => vec![0xff],
+    }
+}
+
+fn list_tar(stream: impl Read, budget: &mut Budget) -> Result<Vec<Entry>, Error> {
+    let mut archive = jdx_tar::Archive::new(stream);
+    let mut entries = Vec::new();
+    for entry in archive.entries().map_err(invalid)? {
+        budget.entry()?;
+        let mut entry = entry.map_err(invalid)?;
+        let path = utf8_path(os_bytes(&entry.path().map_err(invalid)?), "an entry's path")?;
+        let mode = Some(entry.header().mode());
+        let target = || -> Result<String, Error> {
+            let target = entry
+                .header()
+                .link_name()
+                .ok_or_else(|| invalid(format!("link {path} has no target")))?;
+            utf8_path(os_bytes(&target), "a link's target")
+        };
+        let listed = match entry.entry_type() {
+            jdx_tar::EntryType::File => {
+                let (sha256, appledouble) = hash(&mut entry, budget, is_appledouble_name(&path))?;
+                Entry {
+                    kind: Kind::File,
+                    mode,
+                    target: None,
+                    sha256: Some(sha256),
+                    appledouble,
+                    path,
+                }
+            }
+            jdx_tar::EntryType::Directory => Entry {
+                kind: Kind::Dir,
+                mode,
+                target: None,
+                sha256: None,
+                appledouble: false,
+                path,
+            },
+            kind @ (jdx_tar::EntryType::Symlink | jdx_tar::EntryType::Hardlink) => Entry {
+                kind: if kind == jdx_tar::EntryType::Symlink {
+                    Kind::Symlink
+                } else {
+                    Kind::Hardlink
+                },
+                mode,
+                target: Some(target()?),
+                sha256: None,
+                appledouble: false,
+                path,
+            },
+            other => {
+                return Err(Error::Unsupported(format!("{path} is a {other:?} entry")));
+            }
+        };
+        entries.push(listed);
+    }
+    Ok(entries)
+}
+
+fn list_zip(artifact: &[u8], budget: &mut Budget) -> Result<Vec<Entry>, Error> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(artifact)).map_err(invalid)?;
+    let mut entries = Vec::new();
+    for i in 0..archive.len() {
+        budget.entry()?;
+        let mut file = archive.by_index(i).map_err(|err| match err {
+            zip::result::ZipError::UnsupportedArchive(why) => Error::Unsupported(why.to_string()),
+            err => invalid(err),
+        })?;
+        let path = file.name().map_err(invalid)?.into_owned();
+        if file.encrypted() {
+            return Err(Error::Unsupported(format!("{path} is encrypted")));
+        }
+        let mode = file.unix_mode();
+        // `is_dir` only looks at the name and `is_symlink` only at the mode,
+        // so one entry can be both. `ZipArchive::extract` makes it a symlink,
+        // so ask in the same order.
+        let listed = if file.is_symlink() {
+            let mut target = Vec::new();
+            (&mut file)
+                .take(64 * 1024)
+                .read_to_end(&mut target)
+                .map_err(invalid)?;
+            Entry {
+                kind: Kind::Symlink,
+                mode,
+                target: Some(utf8_path(target, "a link's target")?),
+                sha256: None,
+                appledouble: false,
+                path,
+            }
+        } else if file.is_dir() {
+            Entry {
+                kind: Kind::Dir,
+                mode,
+                target: None,
+                sha256: None,
+                appledouble: false,
+                path,
+            }
+        } else {
+            let (sha256, appledouble) = hash(&mut file, budget, is_appledouble_name(&path))?;
+            Entry {
+                kind: Kind::File,
+                mode,
+                target: None,
+                sha256: Some(sha256),
+                appledouble,
+                path,
+            }
+        };
+        entries.push(listed);
+    }
+    Ok(entries)
+}
+
+#[cfg(test)]
+mod tests;

@@ -559,7 +559,10 @@ pub(crate) fn for_target<T>(target: &PlatformTarget, f: impl FnOnce() -> T) -> T
         }
     }
     let _restore = Restore(UNPACK_TARGET.with(|current| current.replace(Some(target.clone()))));
-    f()
+    // Every install removes AppleDouble sidecars, macOS after folding their
+    // attributes in. Here they are only removed, on every host: the digest
+    // holds no attributes, and a stand-in's are made up.
+    file::without_appledouble_merge(f)
 }
 
 /// The platform [`for_target`] is unpacking for, if any.
@@ -1107,6 +1110,22 @@ pub(crate) enum ArchiveLayout {
     Guessed,
 }
 
+/// The format [`install_artifact`] reads the artifact at `file_path` as: the
+/// `format` option (options as [`ToolVersionOptions::literal`] gives them), or
+/// else what its file name says.
+pub(crate) fn artifact_format(
+    opts: &ToolVersionOptions,
+    file_path: &Path,
+) -> file::ExtractionFormat {
+    if let Some(format_opt) = lookup_with_fallback(opts, "format") {
+        file::ExtractionFormat::from_ext(&format_opt).unwrap_or(file::ExtractionFormat::Raw)
+    } else {
+        file::ExtractionFormat::from_file_name(
+            &file_path.file_name().unwrap_or_default().to_string_lossy(),
+        )
+    }
+}
+
 pub(crate) fn install_artifact(
     tv: &crate::toolset::ToolVersion,
     file_path: &Path,
@@ -1139,15 +1158,7 @@ pub(crate) fn install_artifact(
     file::remove_all(&install_path)?;
     file::create_dir_all(&install_path)?;
 
-    // Use ExtractionFormat for format detection
-    // Check for explicit format option first, then fall back to file extension
-    let format = if let Some(format_opt) = lookup_with_fallback(opts, "format") {
-        file::ExtractionFormat::from_ext(&format_opt).unwrap_or(file::ExtractionFormat::Raw)
-    } else {
-        file::ExtractionFormat::from_file_name(
-            &file_path.file_name().unwrap_or_default().to_string_lossy(),
-        )
-    };
+    let format = artifact_format(opts, file_path);
 
     // Get file extension and detect format
     let file_name = file_path.file_name().unwrap().to_string_lossy();

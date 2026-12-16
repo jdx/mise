@@ -23,6 +23,7 @@ members = [
   "crates/mise-config",
   "crates/mise-dotenv",
   "crates/mise-lsp",
+  "crates/mise-archive-list",
 ]
 
 [package]
@@ -140,6 +141,7 @@ dashmap = "6"
 demand = "2"
 deno_task_shell = "0.33"
 diffy = "0.5"
+mise-archive-list = { path = "crates/mise-archive-list", version = "0.1" }
 mise-dotenv = { path = "crates/mise-dotenv", version = "0.1" }
 duct = "1"
 dunce = "1"
@@ -334,6 +336,7 @@ windows-sys = { version = "0.101", features = [
 
 [build-dependencies]
 aqua-registry = { path = "crates/aqua-registry" }
+mise-archive-list = { path = "crates/mise-archive-list", version = "0.1" }
 built = { version = "0.9", features = ["jiff"] }
 cfg_aliases = "0.2"
 eyre = "0.6"

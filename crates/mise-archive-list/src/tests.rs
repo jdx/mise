@@ -1,0 +1,333 @@
+use std::io::Write;
+
+use super::*;
+
+fn tar_with(build: impl FnOnce(&mut jdx_tar::Builder<Vec<u8>>)) -> Vec<u8> {
+    let mut builder = jdx_tar::Builder::new(Vec::new());
+    build(&mut builder);
+    builder.into_inner().unwrap()
+}
+
+fn file(builder: &mut jdx_tar::Builder<Vec<u8>>, path: &str, mode: u32, contents: &[u8]) {
+    let mut header = jdx_tar::Header::new_gnu(jdx_tar::EntryType::File);
+    header.set_mode(mode);
+    header.set_size(contents.len() as u64);
+    builder.append_data(&mut header, path, contents).unwrap();
+}
+
+fn link(builder: &mut jdx_tar::Builder<Vec<u8>>, kind: jdx_tar::EntryType, path: &str, to: &str) {
+    let mut header = jdx_tar::Header::new_gnu(kind);
+    header.set_mode(0o777);
+    builder.append_link(&mut header, path, to).unwrap();
+}
+
+fn sample_tar() -> Vec<u8> {
+    tar_with(|b| {
+        let mut dir = jdx_tar::Header::new_gnu(jdx_tar::EntryType::Directory);
+        dir.set_mode(0o755);
+        b.append_data(&mut dir, "tool-1.0/", std::io::empty())
+            .unwrap();
+        file(b, "tool-1.0/bin/tool", 0o755, b"#!/bin/sh\necho hi\n");
+        file(b, "tool-1.0/README", 0o644, b"read me");
+        link(b, jdx_tar::EntryType::Symlink, "tool-1.0/bin/alias", "tool");
+        link(
+            b,
+            jdx_tar::EntryType::Hardlink,
+            "tool-1.0/bin/copy",
+            "tool-1.0/bin/tool",
+        );
+        let mut sidecar = APPLEDOUBLE_MAGIC.to_vec();
+        sidecar.extend_from_slice(b"rest");
+        file(b, "tool-1.0/._README", 0o644, &sidecar);
+        file(b, "tool-1.0/._notes", 0o644, b"not appledouble");
+        // Longer than a GNU header's name field.
+        file(b, &format!("tool-1.0/{}", "n".repeat(150)), 0o644, b"long");
+    })
+}
+
+fn gz(bytes: &[u8]) -> Vec<u8> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
+}
+
+#[test]
+fn a_tar_lists_its_entries_as_stored() {
+    let list = list(Format::TarGz, &gz(&sample_tar())).unwrap();
+    assert_eq!(list.v, VERSION);
+    assert_eq!(list.format, "tar.gz");
+    let summary: Vec<_> = list
+        .entries
+        .iter()
+        .map(|e| (e.path.as_str(), e.kind, e.mode, e.target.as_deref()))
+        .collect();
+    let long = format!("tool-1.0/{}", "n".repeat(150));
+    assert_eq!(
+        summary,
+        vec![
+            ("tool-1.0/", Kind::Dir, Some(0o755), None),
+            ("tool-1.0/bin/tool", Kind::File, Some(0o755), None),
+            ("tool-1.0/README", Kind::File, Some(0o644), None),
+            (
+                "tool-1.0/bin/alias",
+                Kind::Symlink,
+                Some(0o777),
+                Some("tool")
+            ),
+            (
+                "tool-1.0/bin/copy",
+                Kind::Hardlink,
+                Some(0o777),
+                Some("tool-1.0/bin/tool")
+            ),
+            ("tool-1.0/._README", Kind::File, Some(0o644), None),
+            ("tool-1.0/._notes", Kind::File, Some(0o644), None),
+            (long.as_str(), Kind::File, Some(0o644), None),
+        ]
+    );
+    assert_eq!(
+        list.entries[1].sha256.as_deref(),
+        Some(sha256_hex(b"#!/bin/sh\necho hi\n").as_str())
+    );
+    let sidecars: Vec<_> = list.entries.iter().map(|e| e.appledouble).collect();
+    assert_eq!(
+        sidecars,
+        [false, false, false, false, false, true, false, false]
+    );
+}
+
+#[test]
+fn every_tar_compression_reads_the_same() {
+    let tar = sample_tar();
+    let plain = list(Format::Tar, &tar).unwrap().entries;
+    for format in [Format::TarGz, Format::TarXz, Format::TarBz2, Format::TarZst] {
+        let compressed = compress_for_test(format, &tar);
+        assert_eq!(
+            list(format, &compressed).unwrap().entries,
+            plain,
+            "{format:?}"
+        );
+    }
+}
+
+fn compress_for_test(format: Format, bytes: &[u8]) -> Vec<u8> {
+    stand_in::compress_bytes(format, bytes.to_vec()).unwrap()
+}
+
+#[test]
+fn a_zip_lists_modes_links_and_names() {
+    use zip::write::SimpleFileOptions;
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let exec = SimpleFileOptions::default().unix_permissions(0o755);
+    writer.add_directory("tool/", exec).unwrap();
+    writer.start_file("tool/tool", exec).unwrap();
+    writer.write_all(b"binary").unwrap();
+    writer
+        .add_symlink("tool/alias", "tool", SimpleFileOptions::default())
+        .unwrap();
+    writer
+        .start_file("tool/doc.txt", SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(b"doc").unwrap();
+    let zip = writer.finish().unwrap().into_inner();
+
+    let list = list(Format::Zip, &zip).unwrap();
+    let summary: Vec<_> = list
+        .entries
+        .iter()
+        .map(|e| (e.path.as_str(), e.kind, e.target.as_deref()))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("tool/", Kind::Dir, None),
+            ("tool/tool", Kind::File, None),
+            ("tool/alias", Kind::Symlink, Some("tool")),
+            ("tool/doc.txt", Kind::File, None),
+        ]
+    );
+    assert_eq!(list.entries[1].mode.map(|m| m & 0o777), Some(0o755));
+    assert_eq!(
+        list.entries[3].sha256.as_deref(),
+        Some(sha256_hex(b"doc").as_str())
+    );
+}
+
+#[test]
+fn a_single_file_is_one_nameless_entry() {
+    let raw = list(Format::Raw, b"#!/bin/sh\n").unwrap();
+    assert_eq!(raw.entries.len(), 1);
+    assert_eq!(raw.entries[0].path, "");
+    assert_eq!(
+        raw.entries[0].sha256.as_deref(),
+        Some(sha256_hex(b"#!/bin/sh\n").as_str())
+    );
+    let gzipped = list(Format::Gz, &gz(b"#!/bin/sh\n")).unwrap();
+    assert_eq!(gzipped.entries, raw.entries);
+    assert_ne!(gzipped.sha256, raw.sha256);
+}
+
+#[test]
+fn the_checksum_must_match() {
+    let tar = sample_tar();
+    let sha = sha256_hex(&tar);
+    assert!(list_checked(Format::Tar, &tar, &sha.to_uppercase()).is_ok());
+    let err = list_checked(Format::Tar, &tar, &"0".repeat(64)).unwrap_err();
+    assert_eq!(err.kind(), "checksum_mismatch");
+}
+
+#[test]
+fn devices_and_garbage_are_refused() {
+    let fifo = tar_with(|b| {
+        let mut header = jdx_tar::Header::new_gnu(jdx_tar::EntryType::Fifo);
+        header.set_mode(0o644);
+        b.append_data(&mut header, "pipe", std::io::empty())
+            .unwrap();
+    });
+    assert_eq!(list(Format::Tar, &fifo).unwrap_err().kind(), "unsupported");
+    assert_eq!(
+        list(Format::TarGz, b"not gzip").unwrap_err().kind(),
+        "invalid"
+    );
+    assert_eq!(list(Format::Zip, b"not zip").unwrap_err().kind(), "invalid");
+}
+
+#[test]
+fn format_names_are_minses() {
+    for name in [
+        "tar", "tar.gz", "tar.xz", "tar.bz2", "tar.zst", "zip", "gz", "xz", "bz2", "zst", "raw",
+    ] {
+        assert_eq!(Format::from_name(name).unwrap().name(), name);
+    }
+    assert_eq!(Format::from_name("Raw"), Some(Format::Raw));
+    assert_eq!(Format::from_name("7z"), None);
+}
+
+#[test]
+fn appledouble_names() {
+    assert!(is_appledouble_name("a/._b"));
+    assert!(is_appledouble_name("._b"));
+    assert!(!is_appledouble_name("a/._"));
+    assert!(!is_appledouble_name("a/._.."));
+    assert!(!is_appledouble_name("a/b._c"));
+}
+
+/// A stand-in has the entries of its list, with placeholders for contents.
+#[test]
+fn a_stand_in_reads_back_as_its_list() {
+    let tar = sample_tar();
+    let cases = [
+        (Format::Tar, tar.clone()),
+        (Format::TarGz, gz(&tar)),
+        (Format::TarXz, compress_for_test(Format::TarXz, &tar)),
+        (Format::TarBz2, compress_for_test(Format::TarBz2, &tar)),
+        (Format::TarZst, compress_for_test(Format::TarZst, &tar)),
+        (Format::Raw, b"binary".to_vec()),
+        (Format::Gz, gz(b"binary")),
+        (Format::Xz, compress_for_test(Format::Xz, b"binary")),
+    ];
+    for (format, artifact) in cases {
+        let original = list(format, &artifact).unwrap();
+        let rebuilt = list(format, &stand_in(0, &original).unwrap()).unwrap();
+        assert_eq!(rebuilt.entries.len(), original.entries.len(), "{format:?}");
+        for (index, (old, new)) in original.entries.iter().zip(&rebuilt.entries).enumerate() {
+            assert_eq!(
+                (&old.path, old.kind, old.mode, &old.target, old.appledouble),
+                (&new.path, new.kind, new.mode, &new.target, new.appledouble),
+                "{format:?} entry {index}"
+            );
+            if old.kind == Kind::File {
+                assert_ne!(old.sha256, new.sha256);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_zip_stand_in_keeps_names_kinds_and_exec_bits() {
+    use zip::write::SimpleFileOptions;
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    writer
+        .start_file("tool", SimpleFileOptions::default().unix_permissions(0o755))
+        .unwrap();
+    writer.write_all(b"binary").unwrap();
+    writer
+        .add_symlink("alias", "tool", SimpleFileOptions::default())
+        .unwrap();
+    let original = list(Format::Zip, &writer.finish().unwrap().into_inner()).unwrap();
+    let rebuilt = list(Format::Zip, &stand_in(0, &original).unwrap()).unwrap();
+    for (old, new) in original.entries.iter().zip(&rebuilt.entries) {
+        assert_eq!(
+            (&old.path, old.kind, &old.target),
+            (&new.path, new.kind, &new.target)
+        );
+        assert_eq!(old.mode.map(|m| m & 0o111), new.mode.map(|m| m & 0o111));
+    }
+}
+
+#[test]
+fn placeholders_name_their_entry() {
+    let entry = |appledouble| Entry {
+        path: "x".into(),
+        kind: Kind::File,
+        mode: None,
+        target: None,
+        sha256: None,
+        appledouble,
+    };
+    for appledouble in [false, true] {
+        let contents = stand_in::placeholder(2, 7, &entry(appledouble));
+        assert!(contents.len() <= PLACEHOLDER_MAX_LEN);
+        assert_eq!(placeholder_index(&contents), Some((2, 7)));
+    }
+    assert_eq!(placeholder_index(b"#!/bin/sh\n"), None);
+}
+
+#[test]
+fn a_list_round_trips_through_json() {
+    let list = list(Format::TarGz, &gz(&sample_tar())).unwrap();
+    let json = serde_json::to_string(&list).unwrap();
+    assert!(!json.contains("\"appledouble\":false"), "{json}");
+    let back: ArchiveList = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, list);
+}
+
+#[test]
+fn only_known_https_hosts_are_allowed() {
+    let registry = r#"
+packages:
+  - type: http
+    url: https://dl.k8s.io/release/{{.Version}}/bin/{{.OS}}/{{.Arch}}/kubectl
+  - type: http
+    url: "https://Releases.HashiCorp.com/terraform/{{.Version}}/terraform.zip"
+    overrides:
+      - goos: windows
+        url: 'https://releases.hashicorp.com/terraform/{{.Version}}/terraform.exe'
+  - type: http
+    url: https://{{.Version}}.example.com/x.tar.gz
+  - type: http
+    url: http://insecure.example.com/x.tar.gz
+"#;
+    let hosts = registry_hosts(registry);
+    assert_eq!(hosts, ["dl.k8s.io", "releases.hashicorp.com"]);
+    for url in [
+        "https://github.com/jdx/mise/releases/download/v1/mise.tar.gz",
+        "https://GitHub.com/a/b/releases/download/v1/x.zip",
+        "https://dl.k8s.io/release/v1.30.0/bin/linux/amd64/kubectl",
+        "https://releases.hashicorp.com/terraform/1.9.0/terraform_1.9.0_linux_amd64.zip",
+        "https://release-assets.githubusercontent.com/github-production-release-asset/1",
+    ] {
+        assert!(allowed_url(url, &hosts), "{url}");
+    }
+    for url in [
+        "http://github.com/a/b/releases/download/v1/x.zip",
+        "https://user:token@github.com/a/b/releases/download/v1/x.zip",
+        "https://github.com:8443/a/b/releases/download/v1/x.zip",
+        "https://insecure.example.com/x.tar.gz",
+        "https://github.com.evil.example/x.tar.gz",
+        "github.com/a/b",
+        "https://",
+    ] {
+        assert!(!allowed_url(url, &hosts), "{url}");
+    }
+}

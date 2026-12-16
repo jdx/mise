@@ -6939,6 +6939,9 @@ name = "lzma-rust2"
 version = "0.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77b1ef24c57b441d91c7f70c72848ba55b1cf17838843d0a4ea75a9115284221"
+dependencies = [
+ "sha2 0.11.3",
+]
 
 [[package]]
 name = "lzma-sys"
@@ -7172,6 +7175,7 @@ dependencies = [
  "log",
  "miette",
  "minisign-verify",
+ "mise-archive-list",
  "mise-cache-core",
  "mise-config",
  "mise-daemons",
@@ -7271,6 +7275,22 @@ dependencies = [
 [[package]]
 name = "mise-agent-env"
 version = "0.1.0"
+
+[[package]]
+name = "mise-archive-list"
+version = "0.1.0"
+dependencies = [
+ "bzip2",
+ "flate2",
+ "hex",
+ "jdx-tar",
+ "lzma-rust2 0.26.1",
+ "ruzstd",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "zip",
+]
 
 [[package]]
 name = "mise-bootstrap"
@@ -10687,6 +10707,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
+dependencies = [
+ "twox-hash",
+]
+
+[[package]]
 name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12796,6 +12825,12 @@ checksum = "a78e83a30223c757c3947cd144a31014ff04298d8719ae10d03c31c0448c8013"
 dependencies = [
  "cipher 0.4.4",
 ]
+
+[[package]]
+name = "twox-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "type-map"

@@ -182,7 +182,7 @@ const LOCKFILE_ENTRIES_CACHE_MIN_LEN: usize = 4096;
 /// changes what it returns. Each cache entry is also keyed by the build time,
 /// but Cargo does not rerun `build.rs` for an edit to this file alone, so a
 /// rebuilt dev binary can keep the build time of the one before it.
-const LOCKFILE_ENTRIES_CACHE_REVISION: u32 = 2;
+const LOCKFILE_ENTRIES_CACHE_REVISION: u32 = 3;
 
 /// What a lockfile's text says on its own: its revision, each tool's entries,
 /// and the sections [`Lockfile::read`] reads after them. Nothing here depends
@@ -429,6 +429,7 @@ struct CachedPlatform {
     repository_owner_id: Option<String>,
     additional_artifacts: Vec<CachedArtifact>,
     tree: Option<String>,
+    tree_source: Option<ChecksumSource>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -608,6 +609,7 @@ impl From<&PlatformInfo> for CachedPlatform {
             repository_owner_id,
             additional_artifacts,
             tree,
+            tree_source,
         } = info;
         Self {
             install: install.clone(),
@@ -626,6 +628,7 @@ impl From<&PlatformInfo> for CachedPlatform {
             repository_owner_id: repository_owner_id.clone(),
             additional_artifacts: additional_artifacts.iter().map(Into::into).collect(),
             tree: tree.clone(),
+            tree_source: *tree_source,
         }
     }
 }
@@ -649,6 +652,7 @@ impl From<CachedPlatform> for PlatformInfo {
             repository_owner_id,
             additional_artifacts,
             tree,
+            tree_source,
         } = cached;
         Self {
             install,
@@ -671,6 +675,7 @@ impl From<CachedPlatform> for PlatformInfo {
             repository_owner_id,
             additional_artifacts: additional_artifacts.into_iter().map(Into::into).collect(),
             tree,
+            tree_source,
         }
     }
 }
@@ -1533,10 +1538,10 @@ fn merge_platform_info(existing: &PlatformInfo, platform_info: PlatformInfo) -> 
             &existing.additional_artifacts,
             &platform_info.additional_artifacts,
         );
-    let tree = platform_info
-        .tree
-        .clone()
-        .or_else(|| keeps_tree.then(|| existing.tree.clone()).flatten());
+    let (tree, tree_source) = merge_tree(
+        (platform_info.tree.as_deref(), platform_info.tree_source),
+        keeps_tree.then_some((existing.tree.as_deref(), existing.tree_source)),
+    );
     let (provenance, provenance_verified) = if preserve_artifact_fields && same_bytes {
         merge_provenance_state(
             platform_info.provenance.clone(),
@@ -1635,6 +1640,32 @@ fn merge_platform_info(existing: &PlatformInfo, platform_info: PlatformInfo) -> 
             platform_info.additional_artifacts
         },
         tree,
+        tree_source,
+    }
+}
+
+/// The tree digest a merge keeps, and where it came from: `ours`, or
+/// `theirs` when that describes the same artifacts. A digest mise computed
+/// itself wins over one from mise-versions ([`ChecksumSource::VersionsHost`]):
+/// the same digest from both loses the mark, and a different one is replaced.
+fn merge_tree(
+    ours: (Option<&str>, Option<ChecksumSource>),
+    theirs: Option<(Option<&str>, Option<ChecksumSource>)>,
+) -> (Option<String>, Option<ChecksumSource>) {
+    let keep = |(tree, source): (Option<&str>, Option<ChecksumSource>)| {
+        (tree.map(str::to_owned), tree.and(source))
+    };
+    match (ours, theirs) {
+        ((None, _), Some(theirs)) => keep(theirs),
+        (ours, None) | (ours, Some((None, _))) => keep(ours),
+        ((Some(a), a_source), Some((Some(b), b_source))) if a == b => {
+            (Some(a.to_owned()), a_source.and(b_source))
+        }
+        ((Some(a), Some(_)), Some((Some(b), None))) => {
+            debug!("mise.lock: tree {b} replaces {a}, which came from mise-versions");
+            (Some(b.to_owned()), None)
+        }
+        (ours, Some(_)) => keep(ours),
     }
 }
 
@@ -1995,6 +2026,11 @@ pub struct PlatformInfo {
     /// `verify_installs`, and checked against installed tools.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tree: Option<String>,
+    /// Set when `tree` came from mise-versions, not from unpacking the
+    /// artifacts here (see [`ChecksumSource`]). An install that unpacks them
+    /// confirms it, which clears this, or reports that it differs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_source: Option<ChecksumSource>,
 }
 
 // Re-export CondaPackageInfo from conda backend for lockfile serialization
@@ -2027,6 +2063,7 @@ impl PlatformInfo {
             && self.repository_owner_id.is_none()
             && self.additional_artifacts.is_empty()
             && self.tree.is_none()
+            && self.tree_source.is_none()
     }
 
     /// Whether both describe the same persisted data. Ignores `size`, which is
@@ -2079,6 +2116,7 @@ impl PlatformInfo {
             repository_owner_id: self.repository_owner_id.clone(),
             additional_artifacts: Default::default(),
             tree: None,
+            tree_source: None,
         }
     }
 
@@ -2190,6 +2228,18 @@ impl PlatformInfo {
                 other.provenance_verified,
             )
         };
+        // What the artifacts unpack to: the other side's only while they are
+        // the same bytes.
+        let same_artifacts = !artifact_changed
+            && !checksum_changed(other.checksum.as_deref(), self.checksum.as_deref())
+            && !additional_artifacts_changed(
+                &other.additional_artifacts,
+                &self.additional_artifacts,
+            );
+        let (tree, tree_source) = merge_tree(
+            (self.tree.as_deref(), self.tree_source),
+            same_artifacts.then_some((other.tree.as_deref(), other.tree_source)),
+        );
         PlatformInfo {
             download_headers: None,
             download_url: None,
@@ -2234,18 +2284,8 @@ impl PlatformInfo {
             } else {
                 other.repository_owner_id.clone()
             },
-            // What the artifacts unpack to: the other side's only while they
-            // are the same bytes.
-            tree: self.tree.clone().or_else(|| {
-                (!artifact_changed
-                    && !checksum_changed(other.checksum.as_deref(), self.checksum.as_deref())
-                    && !additional_artifacts_changed(
-                        &other.additional_artifacts,
-                        &self.additional_artifacts,
-                    ))
-                .then(|| other.tree.clone())
-                .flatten()
-            }),
+            tree,
+            tree_source,
             additional_artifacts: if artifact_changed {
                 self.additional_artifacts.clone()
             } else {
@@ -2433,6 +2473,13 @@ impl TryFrom<toml::Value> for PlatformInfo {
                     Some(_) => bail!("tree must be a string in lockfile"),
                     None => None,
                 };
+                let tree_source = match t.remove("tree_source") {
+                    Some(value) => Some(
+                        ChecksumSource::deserialize(value)
+                            .map_err(|e| eyre!("unrecognized tree_source in lockfile: {e}"))?,
+                    ),
+                    None => None,
+                };
                 Ok(PlatformInfo {
                     download_headers: None,
                     download_url: None,
@@ -2453,6 +2500,7 @@ impl TryFrom<toml::Value> for PlatformInfo {
                     repository_id,
                     repository_owner_id,
                     additional_artifacts,
+                    tree_source: tree.as_ref().and(tree_source),
                     tree,
                 })
             }
@@ -2535,6 +2583,9 @@ impl From<PlatformInfo> for toml::Value {
         }
         if let Some(tree) = platform_info.tree {
             table.insert("tree".to_string(), tree.into());
+            if let Some(source) = platform_info.tree_source {
+                table.insert("tree_source".to_string(), source.to_string().into());
+            }
         }
         toml::Value::Table(table)
     }
@@ -2617,6 +2668,81 @@ mod tree_digest {
             Some(TREE)
         );
         assert_eq!(entry(url, "sha256:bb").merge_with(&existing).tree, None);
+    }
+
+    fn listed(tree: &str) -> PlatformInfo {
+        PlatformInfo {
+            tree: Some(tree.into()),
+            tree_source: Some(ChecksumSource::VersionsHost),
+            ..entry("https://example.com/a.tar.gz", "sha256:aa")
+        }
+    }
+
+    fn computed(tree: &str) -> PlatformInfo {
+        PlatformInfo {
+            tree: Some(tree.into()),
+            ..entry("https://example.com/a.tar.gz", "sha256:aa")
+        }
+    }
+
+    #[test]
+    fn tree_source_survives_toml() {
+        let info = listed(TREE);
+        let value: toml::Value = info.clone().into();
+        assert_eq!(
+            value.get("tree_source").and_then(|v| v.as_str()),
+            Some("mise-versions")
+        );
+        assert_eq!(PlatformInfo::try_from(value).unwrap(), info);
+        // Without a tree it means nothing, and is dropped.
+        let orphan = toml::Value::Table(toml::toml! { tree_source = "mise-versions" });
+        assert_eq!(PlatformInfo::try_from(orphan).unwrap().tree_source, None);
+        let bad =
+            toml::Value::Table(toml::toml! { tree = "v1-sha256:00" tree_source = "elsewhere" });
+        assert!(PlatformInfo::try_from(bad).is_err());
+        assert_eq!(info.without_artifact_data().tree_source, None);
+    }
+
+    /// A digest computed here from the artifacts wins over one mise-versions
+    /// gave, and confirms it when the two agree.
+    #[test]
+    fn a_computed_tree_wins_over_a_listed_one() {
+        let from_lists = listed(TREE);
+        let other = "v1-sha256:4567";
+        for (merged, tree, source) in [
+            // Resolving again with a fresh local digest.
+            (merge_platform_info(&from_lists, computed(TREE)), TREE, None),
+            (
+                merge_platform_info(&from_lists, computed(other)),
+                other,
+                None,
+            ),
+            (
+                merge_platform_info(&computed(TREE), listed(other)),
+                TREE,
+                None,
+            ),
+            (
+                merge_platform_info(
+                    &from_lists,
+                    entry("https://example.com/a.tar.gz", "sha256:aa"),
+                ),
+                TREE,
+                Some(ChecksumSource::VersionsHost),
+            ),
+            // Two lockfiles merged, either way round.
+            (computed(other).merge_with(&from_lists), other, None),
+            (from_lists.merge_with(&computed(other)), other, None),
+            (from_lists.merge_with(&computed(TREE)), TREE, None),
+            (
+                from_lists.merge_with(&listed(TREE)),
+                TREE,
+                Some(ChecksumSource::VersionsHost),
+            ),
+        ] {
+            assert_eq!(merged.tree.as_deref(), Some(tree));
+            assert_eq!(merged.tree_source, source);
+        }
     }
 }
 

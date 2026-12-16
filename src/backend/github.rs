@@ -26,7 +26,7 @@ use regex::Regex;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Debug;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use xx::regex;
 
@@ -1913,20 +1913,13 @@ impl Backend for UnifiedGitBackend {
         !self.is_gitlab() && !self.is_forgejo()
     }
 
-    async fn unpack_locked_artifacts(
+    fn unpack_artifacts(
         &self,
         tv: &ToolVersion,
         target: &PlatformTarget,
-        info: &PlatformInfo,
+        artifacts: &[PathBuf],
         dest: &Path,
     ) -> Result<()> {
-        let downloads = crate::install_tree::scratch_dir()?;
-        let artifacts = crate::lockfile::generate::download_locked_artifacts(
-            &tv.request,
-            info,
-            downloads.path(),
-        )
-        .await?;
         let Some((main, additional)) = artifacts.split_first() else {
             bail!("mise.lock records no artifact");
         };
@@ -1949,6 +1942,31 @@ impl Backend for UnifiedGitBackend {
                 }
             }
             eyre::Ok(())
+        })
+    }
+
+    fn artifact_formats(
+        &self,
+        tv: &ToolVersion,
+        target: &PlatformTarget,
+        artifacts: &[PathBuf],
+    ) -> Vec<file::ExtractionFormat> {
+        let raw_opts = tv.request.options();
+        let opts = self.options(&raw_opts);
+        let opts = opts.raw().literal();
+        crate::backend::static_helpers::for_target(target, || {
+            artifacts
+                .iter()
+                .enumerate()
+                .map(|(index, path)| match index {
+                    // The main artifact, as `install_artifact` reads it.
+                    0 => crate::backend::static_helpers::artifact_format(&opts, path),
+                    // As `install_additional_archive` reads them.
+                    _ => file::ExtractionFormat::from_file_name(
+                        &path.file_name().unwrap_or_default().to_string_lossy(),
+                    ),
+                })
+                .collect()
         })
     }
 
@@ -8334,5 +8352,257 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
             format!("sha256:{}", "b".repeat(64))
         );
         browser.assert_async().await;
+    }
+}
+
+/// `mise lock` takes a tree digest from mise-versions' lists of an artifact's
+/// entries by installing stand-ins with placeholder contents
+/// (`listed_install_tree` in `src/lockfile/generate.rs`). Each case installs a
+/// real artifact and its stand-in with the same code, and the two digests must
+/// agree.
+#[cfg(test)]
+mod listed_tree_tests {
+    use super::*;
+    use crate::backend::static_helpers::test_tool_version;
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    enum Item<'a> {
+        File(&'a str, &'a [u8], u32),
+        Dir(&'a str),
+        Link(&'a str, &'a str),
+    }
+    use Item::{Dir, File, Link};
+
+    const APPLEDOUBLE: &[u8] = b"\x00\x05\x16\x07appledouble";
+
+    fn tar(items: &[Item]) -> Vec<u8> {
+        let mut builder = jdx_tar::Builder::new(Vec::new());
+        for item in items {
+            match item {
+                File(path, data, mode) => {
+                    let mut header = jdx_tar::Header::new_gnu(jdx_tar::EntryType::File);
+                    header.set_mode(*mode);
+                    header.set_size(data.len() as u64);
+                    builder.append_data(&mut header, path, *data).unwrap();
+                }
+                Dir(path) => {
+                    let mut header = jdx_tar::Header::new_gnu(jdx_tar::EntryType::Directory);
+                    header.set_mode(0o755);
+                    header.set_size(0);
+                    builder
+                        .append_data(&mut header, format!("{path}/"), std::io::empty())
+                        .unwrap();
+                }
+                Link(path, target) => {
+                    let mut header = jdx_tar::Header::new_gnu(jdx_tar::EntryType::Symlink);
+                    header.set_mode(0o777);
+                    header.set_size(0);
+                    builder.append_link(&mut header, path, target).unwrap();
+                }
+            }
+        }
+        builder.into_inner().unwrap()
+    }
+
+    fn gz(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn zip(items: &[Item]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for item in items {
+            match item {
+                File(path, data, mode) => {
+                    let options = zip::write::SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Deflated)
+                        .unix_permissions(*mode);
+                    writer.start_file(*path, options).unwrap();
+                    writer.write_all(data).unwrap();
+                }
+                Dir(path) => writer
+                    .add_directory(*path, zip::write::SimpleFileOptions::default())
+                    .unwrap(),
+                Link(path, target) => writer
+                    .add_symlink(*path, *target, zip::write::SimpleFileOptions::default())
+                    .unwrap(),
+            }
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    /// The digest of `artifacts` (file name, bytes) installed for `target`
+    /// with `options`, from the files and from their stand-ins.
+    fn digests(
+        target: &str,
+        options: &[(&str, &str)],
+        artifacts: &[(&str, Vec<u8>)],
+    ) -> (String, String) {
+        let backend = UnifiedGitBackend::from_arg(BackendArg::from("github:test/repo"));
+        let tv = test_tool_version(&backend, "1.0.0", options);
+        let target = PlatformTarget::new(crate::platform::Platform::parse(target).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let write = |root: &str, index: usize, name: &str, bytes: &[u8]| -> PathBuf {
+            let path = dir.path().join(root).join(index.to_string()).join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let real: Vec<PathBuf> = artifacts
+            .iter()
+            .enumerate()
+            .map(|(index, (name, bytes))| write("real", index, name, bytes))
+            .collect();
+        let formats = backend.artifact_formats(&tv, &target, &real);
+        let mut lists = vec![];
+        let mut stand_ins = vec![];
+        for (index, ((name, bytes), format)) in artifacts.iter().zip(formats).enumerate() {
+            let format = mise_archive_list::Format::from_name(&format.to_string()).unwrap();
+            let list = mise_archive_list::list(format, bytes).unwrap();
+            let stand_in = mise_archive_list::stand_in(index, &list).unwrap();
+            stand_ins.push(write("stand-in", index, name, &stand_in));
+            lists.push(list);
+        }
+        let real_dest = dir.path().join("real-install");
+        backend
+            .unpack_artifacts(&tv, &target, &real, &real_dest)
+            .unwrap();
+        let listed_dest = dir.path().join("listed-install");
+        backend
+            .unpack_artifacts(&tv, &target, &stand_ins, &listed_dest)
+            .unwrap();
+        (
+            crate::install_tree::digest(&real_dest).unwrap(),
+            crate::install_tree::digest_listed(&listed_dest, &lists).unwrap(),
+        )
+    }
+
+    fn assert_same(target: &str, options: &[(&str, &str)], artifacts: &[(&str, Vec<u8>)]) {
+        let (real, listed) = digests(target, options, artifacts);
+        assert_eq!(real, listed, "{target} {options:?}");
+    }
+
+    fn release() -> Vec<Item<'static>> {
+        vec![
+            Dir("tool-1.0.0"),
+            Dir("tool-1.0.0/bin"),
+            File("tool-1.0.0/bin/tool", b"#!/bin/sh\necho tool\n", 0o755),
+            File("tool-1.0.0/README.md", b"read me", 0o644),
+            Link("tool-1.0.0/bin/tl", "tool"),
+        ]
+    }
+
+    #[test]
+    fn a_tarball_with_one_top_directory() {
+        let bytes = gz(&tar(&release()));
+        assert_same(
+            "linux-x64",
+            &[],
+            &[("tool-1.0.0-linux-x64.tar.gz", bytes.clone())],
+        );
+        assert_same(
+            "macos-arm64",
+            &[],
+            &[("tool-1.0.0-darwin-arm64.tar.gz", bytes)],
+        );
+    }
+
+    #[test]
+    fn a_zip_holding_a_lone_binary() {
+        let bytes = zip(&[File("tool-linux-amd64", b"\x7fELF binary", 0o755)]);
+        assert_same("linux-x64", &[], &[("tool-linux-amd64.zip", bytes)]);
+    }
+
+    #[test]
+    fn a_zip_with_one_top_directory() {
+        assert_same("windows-x64", &[], &[("tool.zip", zip(&release()))]);
+    }
+
+    #[test]
+    fn a_bare_binary() {
+        assert_same(
+            "linux-x64",
+            &[],
+            &[("tool-linux-amd64", b"\x7fELF".to_vec())],
+        );
+        assert_same(
+            "linux-x64",
+            &[("bin", "tool")],
+            &[("tool-linux-amd64", b"\x7fELF".to_vec())],
+        );
+    }
+
+    #[test]
+    fn a_compressed_binary() {
+        assert_same("linux-x64", &[], &[("tool-linux-amd64.gz", gz(b"\x7fELF"))]);
+    }
+
+    #[test]
+    fn layout_options() {
+        let bytes = gz(&tar(&release()));
+        let artifact = [("tool.tar.gz", bytes)];
+        assert_same("linux-x64", &[("strip_components", "0")], &artifact);
+        assert_same("linux-x64", &[("bin_path", "bin")], &artifact);
+        assert_same("linux-x64", &[("filter_bins", "tool")], &artifact);
+        assert_same(
+            "linux-x64",
+            &[("format", "tar.gz")],
+            &[("tool", artifact[0].1.clone())],
+        );
+    }
+
+    #[test]
+    fn appledouble_sidecars_are_left_out_on_every_target() {
+        let mut items = release();
+        items.push(File("tool-1.0.0/bin/._tool", APPLEDOUBLE, 0o644));
+        // Not a sidecar: no AppleDouble magic.
+        items.push(File("tool-1.0.0/._README.md", b"plain", 0o644));
+        let artifact = [("tool.tar.gz", gz(&tar(&items)))];
+        let (linux, _) = digests("linux-x64", &[], &artifact);
+        let (macos, _) = digests("macos-arm64", &[], &artifact);
+        assert_eq!(linux, macos, "the digest leaves the sidecar out");
+        let mut without = release();
+        without.push(File("tool-1.0.0/._README.md", b"plain", 0o644));
+        let (plain, _) = digests("linux-x64", &[], &[("tool.tar.gz", gz(&tar(&without)))]);
+        assert_eq!(linux, plain, "only the sidecar with the magic is left out");
+        assert_same("linux-x64", &[], &artifact);
+        assert_same("macos-arm64", &[], &artifact);
+    }
+
+    #[test]
+    fn additional_archives() {
+        let extra = gz(&tar(&[
+            Dir("share"),
+            File("share/completions.bash", b"complete -F _tool tool", 0o644),
+        ]));
+        assert_same(
+            "linux-x64",
+            &[],
+            &[
+                ("tool.tar.gz", gz(&tar(&release()))),
+                ("completions.tar.gz", extra),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_placeholder_must_come_from_the_lists() {
+        let bytes = gz(&tar(&release()));
+        let backend = UnifiedGitBackend::from_arg(BackendArg::from("github:test/repo"));
+        let tv = test_tool_version(&backend, "1.0.0", &[]);
+        let target = PlatformTarget::new(crate::platform::Platform::parse("linux-x64").unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let list = mise_archive_list::list(mise_archive_list::Format::TarGz, &bytes).unwrap();
+        let path = dir.path().join("0/tool.tar.gz");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Numbered as a second artifact, which no list describes.
+        std::fs::write(&path, mise_archive_list::stand_in(1, &list).unwrap()).unwrap();
+        let dest = dir.path().join("install");
+        backend
+            .unpack_artifacts(&tv, &target, &[path], &dest)
+            .unwrap();
+        assert!(crate::install_tree::digest_listed(&dest, &[list]).is_err());
     }
 }
