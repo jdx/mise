@@ -84,11 +84,20 @@ impl ProjectLock {
                 manifest
             }
             "uv" => query(&["workspace", "dir"])?,
-            "aube" => root
-                .ancestors()
-                .find(|dir| aube::embed::is_workspace_project_root(dir))
-                .unwrap_or(root)
-                .to_owned(),
+            "aube" => {
+                // An ancestor workspace only owns projects selected by its
+                // member globs. A nonmember has its own independent lockfile.
+                let Some(workspace) = root
+                    .ancestors()
+                    .find(|dir| aube::embed::is_workspace_project_root(dir))
+                else {
+                    return Ok(());
+                };
+                if workspace == root || !aube_members(workspace)?.contains(&root.canonicalize()?) {
+                    return Ok(());
+                }
+                workspace.to_owned()
+            }
             _ => unreachable!("only built-in package managers are discovered"),
         };
         if dunce::canonicalize(&owner)? != dunce::canonicalize(root)? {
@@ -117,6 +126,14 @@ impl ProjectLock {
         }
         Ok(())
     }
+}
+
+fn aube_members(root: &std::path::Path) -> Result<Vec<PathBuf>> {
+    aube::embed::discover_workspace_packages(
+        root,
+        aube::embed::WorkspaceDiscoveryOptions::confined_to_root(),
+    )
+    .map_err(|err| eyre::eyre!("discovering aube workspace members: {err}"))
 }
 
 /// Discover once, before the tool upgrade, so the PR's file list and the

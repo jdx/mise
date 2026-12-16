@@ -59,6 +59,11 @@ echo '{"workspaces":["child"]}' >package.json
 mkdir child
 touch child/package.json child/aube-lock.yaml
 assert_fail_contains "mise --cd child deps upgrade aube" "workspace root"
+mkdir standalone
+echo '{"name":"standalone"}' >standalone/package.json
+touch standalone/aube-lock.yaml
+mise --cd standalone deps upgrade aube
+assert "cat standalone/aube-lock.yaml" "aube"
 
 # Never follow a lockfile symlink outside the checkout.
 mv Cargo.lock other
