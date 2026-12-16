@@ -642,7 +642,11 @@ pub(in crate::cli) async fn run_updates(
             inputs::check_cargo_config(root, &dunce::canonicalize(repo)?, tracked, &home)?;
         }
     }
+    let mut refreshed = Vec::new();
     for provider in custom {
+        refreshed.push(provider.refreshed(&config).await?);
+    }
+    for provider in &refreshed {
         provider.run(&env, &remove)?;
     }
     for lock in locks {

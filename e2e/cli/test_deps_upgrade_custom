@@ -1,5 +1,18 @@
 #!/usr/bin/env bash
 export MISE_EXPERIMENTAL=1
+# Template paths must reflect the new tool even when the old install is pruned.
+cat >mise.toml <<'TOML'
+[tools]
+dummy = "1.0.0"
+[deps.hex.upgrade]
+files = ["tool-path"]
+run = "echo '{{ env.PATH }}' >tool-path"
+TOML
+touch tool-path
+mise install dummy@1.0.0
+mise upgrade dummy --deps --bump --prune
+assert_contains "cat tool-path" "$(mise where dummy@2.0.0)"
+assert_not_contains "cat tool-path" "/1.0.0/bin"
 cat >mise.toml <<'TOML'
 [deps.yarn.upgrade]
 files = ["package.json", "yarn.lock"]
