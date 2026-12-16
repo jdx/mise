@@ -9,6 +9,9 @@ configure deps providers.
 
 - `deps.disable` (`string[]`): Disable specific deps providers.
 - `deps.npm` (`table`): Prepare provider configuration.
+- `deps.npm.upgrade` (`table`): Optional provider for mise deps upgrade, independent of installation.
+- `deps.npm.upgrade.files` (`string[]`): Existing project-relative files to copy in and update on success.
+- `deps.npm.upgrade.run` (`string`): Shell command to refresh the dependencies. Runs only during an upgrade.
 - `deps.npm.auto` (`boolean`): Auto-run before `mise x` and `mise run`. Default: `false`.
 - `deps.npm.run` (`string`): Command to run when stale.
 - `deps.npm.sources` (`string[]`): Files/patterns to check for changes.

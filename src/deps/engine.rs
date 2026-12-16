@@ -518,6 +518,9 @@ impl DepsEngine {
                 _ => None,
             }
         } else {
+            if provider_config.upgrade.is_some() && provider_config.run.is_none() {
+                return None;
+            }
             Some(Box::new(CustomDepsProvider::new(
                 id.to_string(),
                 provider_config,

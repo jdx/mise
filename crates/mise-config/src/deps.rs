@@ -28,6 +28,16 @@ pub const BUILTIN_PROVIDERS: &[&str] = &[
     "git-submodule", // Git
 ];
 
+/// Refresh the project's dependencies in a temporary copy of the listed files.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DepsUpgradeDecl {
+    /// Existing project-relative files to copy in and update on success.
+    pub files: Vec<String>,
+    /// Shell command to refresh the dependencies. Runs only during an upgrade.
+    pub run: String,
+}
+
 /// Prepare provider configuration
 // Built-in providers have auto-detected sources/outputs and default run commands. Custom
 // providers require explicit sources, outputs, and run.
@@ -35,6 +45,8 @@ pub const BUILTIN_PROVIDERS: &[&str] = &[
 #[serde(deny_unknown_fields)]
 #[schemars(transform = crate::schema::unevaluated)]
 pub struct DepsProviderDecl {
+    /// Optional provider for mise deps upgrade, independent of installation.
+    pub upgrade: Option<DepsUpgradeDecl>,
     /// Auto-run before `mise x` and `mise run`
     #[serde(default)]
     pub auto: bool,

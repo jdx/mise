@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+export MISE_EXPERIMENTAL=1
+cat >mise.toml <<'TOML'
+[env]
+PACKAGE = "demo"
+[deps.hex.upgrade]
+files = ["mix.exs", "sub/mix.lock"]
+run = 'sh "$MISE_DEPS_ROOT/update"'
+TOML
+mkdir sub
+echo old >mix.exs
+echo old >sub/mix.lock
+cat >update <<'SH'
+set -eu
+test "$PACKAGE" = demo
+test -f mix.exs
+echo new >sub/mix.lock
+echo generated >unexpected
+if [ -n "${FAIL:-}" ]; then exit 1; fi
+if [ -n "${LINK:-}" ]; then
+  rm mix.exs
+  ln -s sub/mix.lock mix.exs
+fi
+SH
+assert_contains "mise deps upgrade hex --dry-run" "MISE_DEPS_ROOT/update"
+assert_contains "mise upgrade --deps --dry-run" "MISE_DEPS_ROOT/update"
+assert_not_contains "mise deps install --list" "hex"
+assert_fail_contains "mise deps upgrade hex --minimum-release-age 1d" "cannot enforce"
+assert_fail "mise deps upgrade hex --bump"
+assert_fail "mise deps upgrade hex --package demo"
+assert_fail "FAIL=1 mise deps upgrade hex"
+assert_fail_contains "LINK=1 mise deps upgrade hex" "regular upgrade file"
+assert "cat sub/mix.lock" "old"
+mise deps upgrade hex
+assert "cat sub/mix.lock" "new"
+assert_fail "test -e unexpected"
+echo old >sub/mix.lock
+mise deps upgrade
+assert "cat sub/mix.lock" "new"
+(
+  cd sub
+  assert_fail_contains "mise deps upgrade hex" "unknown dependency upgrade provider"
+)
+echo '[deps]' >>mise.toml
+echo 'disable = ["hex"]' >>mise.toml
+assert_fail_contains "mise deps upgrade hex" "unknown dependency upgrade provider"
+cat >mise.toml <<'TOML'
+[deps.hex.upgrade]
+files = ["../mix.lock"]
+run = "false"
+TOML
+assert_fail_contains "mise deps upgrade" "project-relative"

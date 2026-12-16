@@ -30,6 +30,9 @@ pub(super) use mise_config::deps::BUILTIN_PROVIDERS;
 /// Custom providers require explicit sources, outputs, and run.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct DepsProviderConfig {
+    /// Upgrade commands are separate from install and freshness checks.
+    #[serde(skip)]
+    pub upgrade: Option<mise_config::deps::DepsUpgradeDecl>,
     /// Whether to auto-run this provider before mise x/run (default: false)
     #[serde(default)]
     pub auto: bool,
@@ -245,6 +248,7 @@ impl DepsConfig {
 impl DepsProviderConfig {
     fn from_decl(decl: DepsProviderDecl) -> Self {
         Self {
+            upgrade: decl.upgrade,
             auto: decl.auto,
             run: decl.run,
             sources: decl.sources,

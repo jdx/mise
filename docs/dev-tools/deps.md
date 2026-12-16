@@ -475,6 +475,33 @@ after the project's test task passes:
 mise upgrade --bump --deps --pr --pr-verify test
 ```
 
+### Upgrade another ecosystem
+
+A project can register its own upgrade command. For a Mix project whose
+dependency declarations are self-contained in `mix.exs`, add this to the
+project's `mise.toml` and run `mise deps upgrade hex` with Mix installed.
+
+```toml
+[deps.hex.upgrade]
+files = ["mix.exs", "mix.lock"]
+run = "mix deps.update --all"
+```
+
+Mise runs the command in the mise environment in a temporary directory
+containing copies of the listed files. List existing UTF-8 files relative
+to the project root, including any configuration the command reads.
+Symlinks are rejected. Only changes to those files are copied back after
+success. The shell variable `MISE_DEPS_ROOT` points to the real project
+directory for locating scripts. Use trusted code. The temporary directory
+doesn't prevent commands from accessing other files or the network.
+
+The upgrade is separate from installation. It runs with `mise deps upgrade`
+and `mise upgrade --deps` at this project root, including in PR mode, where
+all listed files must be committed. `--dry-run` prints the command.
+A shell refresh cannot select packages, bump individual requirements or
+enforce a release cutoff. Mise rejects those options before running it.
+Use `[deps]`'s `disable` list to skip a custom upgrade.
+
 ## Full-stack example {#example-full-stack-project}
 
 This example assumes a repository with npm and uv projects at its root, both
