@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+
+# `[env]` in mise.toml reaches the embedded aube installer, so an npm tool
+# installs from the registry it names (`NPM_CONFIG_REGISTRY`) rather than the
+# public one. A local server that 404s every request logs which paths aube asks for.
+start_http_server --handler - <<'PY'
+import http.server
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        with open("requests.log", "a") as log:
+            log.write(self.path + "\n")
+        self.send_response(404)
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+PY
+
+cat >mise.toml <<EOT
+[env]
+NPM_CONFIG_REGISTRY = "http://127.0.0.1:$HTTP_PORT/"
+EOT
+
+assert_fail "mise install npm:left-pad@1.3.0"
+assert_contains "cat requests.log" "/left-pad"

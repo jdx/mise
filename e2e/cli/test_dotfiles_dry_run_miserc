@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# A miserc.toml dotfile is not a config file: `dot apply --dry-run` must not
+# parse it as one (its `env` is a list) and warn.
+
+mkdir -p repo
+cd repo || exit 1
+cat <<'TOML' >mise.toml
+[dotfiles]
+"~/.config/mise/miserc.toml" = "miserc.toml"
+TOML
+cat <<'TOML' >miserc.toml
+env = ["personal"]
+TOML
+
+assert_not_contains "mise dot apply --dry-run 2>&1" "failed to parse config source"
+
+# in conf.d/ the same name is an ordinary config fragment: the dotfile it
+# declares must be previewed, which only happens when the fragment is read
+echo marker >marker
+cat <<TOML >conf-miserc.toml
+[dotfiles]
+"~/.from-fragment" = "$PWD/marker"
+TOML
+cat <<'TOML' >mise.toml
+[dotfiles]
+"~/.config/mise/miserc.toml" = "miserc.toml"
+"~/.config/mise/conf.d/miserc.toml" = "conf-miserc.toml"
+TOML
+assert_not_contains "mise dot apply --dry-run 2>&1" "failed to parse config source"
+assert_contains "mise dot apply --dry-run 2>&1" ".from-fragment"

@@ -4020,7 +4020,11 @@ pub trait Backend: Debug + Send + Sync {
     }
     /// The OSV.dev lookups `mise audit` makes for `version` of this tool.
     /// Empty when mise knows no advisory source for it.
-    async fn advisory_queries(&self, tv: &ToolVersion) -> Vec<crate::audit::AdvisoryQuery> {
+    async fn advisory_queries(
+        &self,
+        _config: &Arc<Config>,
+        tv: &ToolVersion,
+    ) -> Vec<crate::audit::AdvisoryQuery> {
         crate::audit::queries_for(&self.get_type(), &self.tool_name(), &tv.version)
     }
     fn get_plugin_type(&self) -> Option<PluginType> {

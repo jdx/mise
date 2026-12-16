@@ -1734,6 +1734,7 @@ impl Lock {
             // raises the revision of what this writes.
             lockfile_version: (self.upgrade && lockfile.needs_upgrade())
                 .then_some(lockfile::CURRENT_LOCKFILE_VERSION),
+            config: Some(run.setup.config),
         };
         *lockfile = lockfile::generate::generate(
             lockfile,
@@ -1981,6 +1982,7 @@ impl Lock {
                 .cloned()
                 .collect::<Vec<_>>();
             Box::pin(lockfile::generate::populate_aube_locks(
+                run.setup.config,
                 &mut lockfile,
                 &aube_tools,
                 None,
@@ -1993,6 +1995,7 @@ impl Lock {
         // lockfile as it is.
         if run.setup.installed.is_none() {
             Box::pin(lockfile::generate::record_npm_provenance(
+                run.setup.config,
                 &mut lockfile,
                 &graph_tools,
             ))

@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# `mise dot origin set --sync MODE` writes the mode beside the origin even
+# when another config file already sets that mode, so removing that file later
+# does not change how the connection syncs.
+require_cmd git
+export MISE_HISTORY_NOTIFY=false
+origin="$PWD/origin.git"
+git init -q --bare -b main "$origin"
+mkdir -p ~/.config/app ~/.config/mise/conf.d
+echo v1 >~/.config/app/settings.toml
+assert_succeed "mise dot track ~/.config/app --yes"
+local_config="$HOME/.config/mise/config.local.toml"
+
+# a drop-in, such as one a distribution ships, already selects the mode named
+# on the command line
+cat <<'EOF' >~/.config/mise/conf.d/distro.toml
+[settings.history]
+sync = "manual"
+EOF
+assert_contains "mise dot origin set file://$origin --sync manual --yes 2>&1" \
+  "[history.origin] and history.sync written to ~/.config/mise/config.local.toml"
+assert_contains "cat $local_config" "[history.origin]"
+assert_contains "cat $local_config" "[settings.history]"
+assert_contains "cat $local_config" 'sync = "manual"'
+assert "mise dot status --json | jq -r .history.sync.mode" "manual"
+
+# removing the drop-in leaves the connection in the mode it was given
+rm ~/.config/mise/conf.d/distro.toml
+assert "mise dot status --json | jq -r .history.sync.mode" "manual"
+
+# `mise settings` still changes and clears the mode afterwards
+assert_succeed "mise settings set history.sync fetch-only"
+assert "mise dot status --json | jq -r .history.sync.mode" "fetch-only"
+assert_succeed "mise settings unset history.sync"
+assert "mise dot status --json | jq -r .history.sync.mode" "sync"
+
+# with --yes and no --sync the mode is the setting's, and stays where it is set
+cat <<'EOF' >~/.config/mise/conf.d/distro.toml
+[settings.history]
+sync = "manual"
+EOF
+assert_contains "mise dot origin set file://$origin --yes 2>&1" \
+  "[history.origin] written to ~/.config/mise/config.local.toml"
+assert_not_contains "cat $local_config" "sync ="
+assert "mise dot status --json | jq -r .history.sync.mode" "manual"
+
+# a mode this file already sets in an inline table is written into that table,
+# whether or not it is the one named
+rm ~/.config/mise/conf.d/distro.toml
+cat <<'EOF' >"$local_config"
+[settings]
+history = { sync = "manual" }
+EOF
+assert_succeed "mise dot origin set file://$origin --sync manual --yes"
+assert_contains "cat $local_config" "[history.origin]"
+assert_contains "cat $local_config" 'history = { sync = "manual" }'
+assert_succeed "mise dot origin set file://$origin --sync fetch-only --yes"
+assert_contains "cat $local_config" 'history = { sync = "fetch-only" }'
+assert "mise dot status --json | jq -r .history.sync.mode" "fetch-only"

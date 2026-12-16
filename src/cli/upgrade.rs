@@ -1092,7 +1092,8 @@ impl Upgrade {
             };
             bumped.push(entry);
         }
-        let report = crate::audit::scan(installed).await?;
+        let with_config = |(backend, tv)| (backend, tv, config.clone());
+        let report = crate::audit::scan(installed.into_iter().map(with_config).collect()).await?;
         report.log_unchecked();
         let affected = |item: Option<usize>| item.is_some_and(|i| report.affected[i]);
         let bumped = std::mem::take(bumps)
@@ -1203,7 +1204,9 @@ impl Upgrade {
                 targets.push(target);
             }
         }
-        let target_report = crate::audit::scan(targets).await?;
+        let with_config = |(backend, tv)| (backend, tv, config.clone());
+        let target_report =
+            crate::audit::scan(targets.into_iter().map(with_config).collect()).await?;
         target_report.log_unchecked();
         let still = target_report
             .findings

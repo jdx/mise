@@ -942,6 +942,7 @@ async fn activate_and_baseline(
             return Ok(());
         }
         if inside_local_capture()? {
+            tell_capture(true, declared);
             info!(
                 "dotfiles: enrolled; the enclosing capture will save the baseline when the command finishes"
             );
@@ -1016,6 +1017,7 @@ async fn baseline(
     // reloads enrollment and explicitly saves all current tracked files in
     // its outcome (including manual entries), or during interruption recovery.
     if inside_capture()? {
+        tell_capture(false, declared);
         info!(
             "dotfiles: enrolled; the enclosing capture will save the baseline when the command finishes"
         );
@@ -1047,6 +1049,46 @@ async fn baseline(
         }
     })
     .await?
+}
+
+/// The operation of the capture this process is the command of (see
+/// [`inside_capture`]), while that capture is still running. One that was
+/// killed leaves its marker behind and saves nothing more.
+pub(crate) fn running_capture() -> Result<Option<String>> {
+    let Ok(parent) = std::env::var(crate::system::history::scope::ENV_VAR) else {
+        return Ok(None);
+    };
+    let running = inside_capture()? && crate::system::history::scope::capture_alive(&parent)?;
+    Ok(running.then_some(parent))
+}
+
+/// Has the capture this command runs in list `declared` among the entries it
+/// saves, for a `mise dot save` of them that the command runs later. `local`
+/// names the capture's local-only half.
+fn tell_capture(local: bool, declared: &[(String, PathBuf)]) {
+    use crate::system::history::{local as local_history, scope};
+    let parent = if local {
+        std::env::var(local_history::OPERATION_ENV)
+            .ok()
+            .or_else(|| {
+                local_history::active()
+                    .then(|| std::env::var(scope::ENV_VAR).ok())
+                    .flatten()
+            })
+    } else {
+        std::env::var(scope::ENV_VAR).ok()
+    };
+    let Some(parent) = parent else {
+        return;
+    };
+    let paths: Vec<PathBuf> = declared
+        .iter()
+        .map(|(_, path)| normalize_target(path))
+        .collect();
+    // without it, such a save waits for the capture instead
+    if let Err(err) = scope::capture_tracks_also(&parent, &paths, local) {
+        debug!("history: the enclosing capture does not list the enrollment: {err:#}");
+    }
 }
 
 /// Whether this process is the command running inside a live capture wrapper.

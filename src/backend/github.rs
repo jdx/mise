@@ -1339,7 +1339,11 @@ fn forgejo_release_has_assets(release: &forgejo::ForgejoRelease) -> bool {
 impl Backend for UnifiedGitBackend {
     /// A release from another host, such as GitHub Enterprise, is not the
     /// public repository of the same name, so it is not looked up.
-    async fn advisory_queries(&self, tv: &ToolVersion) -> Vec<crate::audit::AdvisoryQuery> {
+    async fn advisory_queries(
+        &self,
+        _config: &Arc<Config>,
+        tv: &ToolVersion,
+    ) -> Vec<crate::audit::AdvisoryQuery> {
         let raw_opts = tv.request.options();
         if self.options(&raw_opts).api_url() != self.default_api_url() {
             return vec![];

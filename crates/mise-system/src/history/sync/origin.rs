@@ -24,6 +24,10 @@ pub struct SetOptions {
     /// The branch asked for; `None` takes the repository's own default branch.
     pub branch: Option<String>,
     pub mode: SyncMode,
+    /// Whether the user chose `mode` for this connection (`--sync`, or the
+    /// prompt's answer) instead of taking the `history.sync` setting. A
+    /// chosen mode is written beside the origin whatever the setting says.
+    pub mode_chosen: bool,
 }
 
 /// The connected repository's fetched branch while another is previewed.
@@ -213,10 +217,14 @@ async fn set_inner(
     let mut status = run::read_status(state_dir)?;
     *accepted = true;
 
-    // the mode is recorded only when it differs from what the settings
-    // say, so `mise settings set history.sync …` keeps working afterwards
-    let mode =
-        (opts.mode.as_str() != mise_settings::Settings::get().history.sync).then_some(opts.mode);
+    // A mode the user chose is recorded beside the origin even when the
+    // settings already say it: the file that says so may be another one (a
+    // `conf.d` drop-in, say), and removing that file later must not change
+    // the mode of this connection. `mise settings set history.sync …` writes
+    // the same file, so it keeps working afterwards. A mode taken from the
+    // settings is theirs to keep.
+    let differs = opts.mode.as_str() != mise_settings::Settings::get().history.sync;
+    let mode = (opts.mode_chosen || differs).then_some(opts.mode);
     write_config(&opts.url, &branch, mode)?;
     // another repository or branch starts from a clean slate: the previous
     // one's per-path state, pending changes, and conflicts would read its
@@ -234,9 +242,14 @@ async fn set_inner(
     status.adopted = repo_state == RepoState::Unmarked || status.adopted;
     run::write_status(state_dir, &status)?;
     info!(
-        "history: connected {} ({}); [history.origin] written to {}",
+        "history: connected {} ({}); {} written to {}",
         opts.url,
         opts.mode.as_str(),
+        if mode.is_some() {
+            "[history.origin] and history.sync"
+        } else {
+            "[history.origin]"
+        },
         display_path(origin_file()?)
     );
 
@@ -414,26 +427,57 @@ pub(super) fn write_config(url: &str, branch: &str, mode: Option<SyncMode>) -> R
         mise_util::file::write(&global, doc.to_string())?;
         return Ok(());
     };
-    let settings = doc
-        .entry("settings")
-        .or_insert(Item::Table(toml_edit::Table::new()));
-    let Some(settings) = settings.as_table_mut() else {
-        bail!("[settings] in {} is not a table", display_path(&global));
-    };
-    settings.set_implicit(true);
-    let history_settings = settings
-        .entry("history")
-        .or_insert(Item::Table(toml_edit::Table::new()));
-    let Some(history_settings) = history_settings.as_table_mut() else {
-        bail!(
-            "[settings.history] in {} is not a table",
-            display_path(&global)
-        );
-    };
-    history_settings.set_implicit(false);
-    history_settings.insert("sync", Item::Value(Value::from(mode.as_str())));
+    if let Err(table) = set_sync_mode(&mut doc, mode) {
+        bail!("{table} in {} is not a table", display_path(&global));
+    }
     mise_util::file::write(&global, doc.to_string())?;
     Ok(())
+}
+
+/// Sets `settings.history.sync` in `doc`, keeping the file's layout: a
+/// `[settings.history]` table, dotted keys, or an inline table already there
+/// is written into as it is. Fails with the name of what is not a table.
+fn set_sync_mode(
+    doc: &mut toml_edit::DocumentMut,
+    mode: SyncMode,
+) -> std::result::Result<(), &'static str> {
+    let settings = table_in(doc.as_item_mut(), "settings").ok_or("[settings]")?;
+    if let Some(settings) = settings.as_table_mut() {
+        settings.set_implicit(true);
+    }
+    let history = table_in(settings, "history").ok_or("[settings.history]")?;
+    if let Some(history) = history.as_table_mut() {
+        history.set_implicit(false);
+    }
+    let inline = history.is_inline_table();
+    let history = history.as_table_like_mut().ok_or("[settings.history]")?;
+    let added = !history.contains_key("sync");
+    history.insert("sync", Item::Value(Value::from(mode.as_str())));
+    if inline && added {
+        // a key added to an inline table takes its spacing from the rest
+        history.fmt();
+    }
+    Ok(())
+}
+
+/// The table `key` names in the table `parent` holds, added when missing:
+/// inline inside an inline table, as a `[table]` otherwise. `None` when
+/// either is not a table.
+fn table_in<'a>(parent: &'a mut Item, key: &str) -> Option<&'a mut Item> {
+    let inline = parent.is_inline_table();
+    let parent = parent.as_table_like_mut()?;
+    if !parent.contains_key(key) {
+        let table = if inline {
+            Item::Value(Value::InlineTable(toml_edit::InlineTable::new()))
+        } else {
+            Item::Table(toml_edit::Table::new())
+        };
+        parent.insert(key, table);
+        if inline {
+            parent.fmt();
+        }
+    }
+    parent.get_mut(key).filter(|item| item.is_table_like())
 }
 
 /// Offer enrollment explicitly; connecting origin must not enroll prerequisites.
@@ -535,6 +579,44 @@ fn remove_locked(state_dir: &std::path::Path, status: &mut run::SyncStatus) -> R
 mod tests {
     use super::*;
     use crate::history::shadow::HistoryRepo;
+
+    #[test]
+    fn the_sync_mode_is_written_in_the_layout_the_file_has() {
+        let written = |text: &str| {
+            let mut doc: toml_edit::DocumentMut = text.parse().unwrap();
+            set_sync_mode(&mut doc, SyncMode::Manual).map(|()| doc.to_string())
+        };
+        assert_eq!(
+            written("").unwrap(),
+            "[settings.history]\nsync = \"manual\"\n"
+        );
+        assert_eq!(
+            written("[settings.history]\nsync = \"sync\"\nlock_wait = \"5s\"\n").unwrap(),
+            "[settings.history]\nsync = \"manual\"\nlock_wait = \"5s\"\n"
+        );
+        assert_eq!(
+            written("[settings]\nhistory.sync = \"sync\"\n").unwrap(),
+            "[settings]\nhistory.sync = \"manual\"\n"
+        );
+        // an inline table stays inline, whether it sets the mode or not
+        assert_eq!(
+            written("[settings]\nhistory = { sync = \"manual\", lock_wait = \"5s\" }\n").unwrap(),
+            "[settings]\nhistory = { sync = \"manual\", lock_wait = \"5s\" }\n"
+        );
+        assert_eq!(
+            written("[settings]\nhistory = { lock_wait = \"5s\" }\n").unwrap(),
+            "[settings]\nhistory = { lock_wait = \"5s\", sync = \"manual\" }\n"
+        );
+        assert_eq!(
+            written("settings = { yes = true }\n").unwrap(),
+            "settings = { yes = true, history = { sync = \"manual\" } }\n"
+        );
+        assert_eq!(written("settings = 1\n").unwrap_err(), "[settings]");
+        assert_eq!(
+            written("[settings]\nhistory = \"on\"\n").unwrap_err(),
+            "[settings.history]"
+        );
+    }
 
     /// A bare repository whose only branch is `name`, advertised through
     /// `HEAD` the way a hosted repository advertises its default branch.

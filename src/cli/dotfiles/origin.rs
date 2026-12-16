@@ -79,8 +79,11 @@ pub(crate) struct DotfilesOriginSet {
     /// `manual` makes no network calls after the first sync that connecting
     /// runs: `mise dot sync` pushes and fetches, and `mise dot pull` applies,
     /// only when you run them; local history is still saved automatically.
-    /// When omitted, mise prompts; with
-    /// `--yes`, it uses the `history.sync` setting.
+    /// mise writes a mode you choose here or at the prompt to the
+    /// `history.sync` setting in the file that holds the connection, even
+    /// when another config file already sets it. When omitted, mise prompts;
+    /// with `--yes`, it uses the `history.sync` setting and writes nothing,
+    /// so the mode keeps following that setting.
     #[usage(long, value_name = "MODE")]
     sync: Option<String>,
 
@@ -120,9 +123,15 @@ impl DotfilesOriginSet {
         if !crate::config::Settings::get().history.enabled {
             bail!("history is disabled (history.enabled = false)");
         }
+        // only `--yes` without `--sync` takes the mode from the settings;
+        // a mode named here or answered at the prompt is this connection's
+        let mut mode_chosen = true;
         let mode = match self.sync.as_deref() {
             Some(mode) => SyncMode::parse(mode)?,
-            None if self.yes || crate::config::Settings::get().yes => SyncMode::current()?,
+            None if self.yes || crate::config::Settings::get().yes => {
+                mode_chosen = false;
+                SyncMode::current()?
+            }
             None => match crate::ui::prompt::confirm_with_default(
                 "Automatically publish saved edits AND apply incoming changes to live files? Choose no for manual sharing; local autosave continues in either mode.",
                 false,
@@ -152,6 +161,7 @@ impl DotfilesOriginSet {
                 url: self.url.clone(),
                 branch: self.branch.clone(),
                 mode,
+                mode_chosen,
             },
         )
         .await

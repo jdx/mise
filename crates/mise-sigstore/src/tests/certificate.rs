@@ -45,10 +45,12 @@ async fn select_tuf_config_sends_mirror_credentials_as_a_header() {
     assert!(debug.contains(&format!("\"http://{addr}/tuf\"")), "{debug}");
     assert!(!debug.contains("p%40ss"), "{debug}");
 
-    let error = TrustedRoot::from_tuf(config.without_cache())
-        .await
-        .expect_err("a failing mirror must fail")
-        .to_string();
+    // The URL is in the cause chain, not the top-level message.
+    let error = model::error_chain(
+        &TrustedRoot::from_tuf(config.without_cache())
+            .await
+            .expect_err("a failing mirror must fail"),
+    );
     assert!(
         error.contains(&format!("GET http://{addr}/tuf/")),
         "{error}"

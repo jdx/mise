@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+# `mise bootstrap services apply NAME...` applies only the named services and
+# leaves every other declared one as it is. A fake `systemctl` stands in for
+# the user manager and keeps unit state in files, as in
+# test_bootstrap_restart_when, so the test can see which units were touched.
+
+if [[ "$(uname)" != "Linux" ]]; then
+  # systemd units exist only on Linux. Elsewhere an apply of everything
+  # still refuses a config that declares one, and so does naming it, but
+  # naming a user service applies that one.
+  cat <<'EOF' >mise.toml
+[bootstrap.services.docker]
+state = "stopped"
+enabled = false
+
+[bootstrap.services.agent]
+scope = "user"
+command = "/bin/sleep 300"
+EOF
+  assert_fail "mise bootstrap services apply --dry-run" "bootstrap system services are only supported on Linux"
+  assert_fail "mise bootstrap services apply docker --dry-run" "bootstrap system services are only supported on Linux; 'docker' is not"
+  assert_fail "mise bootstrap services apply nope --dry-run" "'nope' is not declared in [bootstrap.services]; declared: agent, docker"
+  assert_succeed "mise bootstrap services apply agent --dry-run"
+
+  # the same for a unit of the systemd user manager
+  cat <<'EOF' >mise.toml
+[bootstrap.services.pipewire]
+scope = "user"
+
+[bootstrap.services.agent]
+scope = "user"
+command = "/bin/sleep 300"
+EOF
+  assert_fail "mise bootstrap services apply --dry-run" "managing an existing systemd user unit is only supported on Linux"
+  assert_fail "mise bootstrap services apply pipewire --dry-run" "set \`command\` on 'pipewire' to define a user service"
+  assert_succeed "mise bootstrap services apply agent --dry-run"
+  exit 0
+fi
+
+mkdir -p fakebin runtime/systemd/private fake-systemd/active fake-systemd/enabled
+export XDG_RUNTIME_DIR="$PWD/runtime"
+export PATH="$PWD/fakebin:$PATH"
+STATE="$PWD/fake-systemd"
+UNITS="$HOME/.config/systemd/user"
+
+cat <<SH >fakebin/systemctl
+#!/usr/bin/env bash
+[[ \$1 == --user ]] && shift
+echo "\$*" >>"$STATE/log"
+case "\$1" in
+is-active)
+  [[ -e "$STATE/active/\$3" ]]
+  exit \$?
+  ;;
+is-enabled)
+  if [[ -e "$STATE/enabled/\$2" ]]; then
+    echo enabled
+  else
+    echo disabled
+    exit 1
+  fi
+  ;;
+enable) touch "$STATE/enabled/\$2" ;;
+disable) rm -f "$STATE/enabled/\$2" ;;
+restart) touch "$STATE/active/\$2" ;;
+stop) rm -f "$STATE/active/\$2" ;;
+esac
+exit 0
+SH
+chmod +x fakebin/systemctl
+
+cat <<'EOF' >mise.toml
+[bootstrap.services.mise-history]
+builtin = "history-watch"
+
+[bootstrap.services.agent]
+scope = "user"
+command = "/bin/sleep 300"
+
+[bootstrap.services.other]
+scope = "user"
+command = "/bin/sleep 301"
+EOF
+
+# a name that is not declared fails before anything changes, and lists the
+# names that are
+assert_fail "mise bootstrap services apply mise-history nope --yes" \
+  "'nope' is not declared in [bootstrap.services]; declared: agent, mise-history, other"
+assert_fail "mise bootstrap services apply nope nada --dry-run" "'nope', 'nada' are not declared"
+assert_fail "test -e $UNITS/dev.mise.mise-history.service"
+
+# the dry run covers only the named service
+assert_contains "mise bootstrap services apply mise-history --dry-run 2>&1" "dev.mise.mise-history.service"
+assert_not_contains "mise bootstrap services apply mise-history --dry-run 2>&1" "dev.mise.agent.service"
+assert_fail "test -e $UNITS/dev.mise.mise-history.service"
+
+# only the named service is written and started
+assert_contains "mise bootstrap services apply mise-history --yes 2>&1" "user services: applied mise-history"
+assert_succeed "test -f $UNITS/dev.mise.mise-history.service"
+assert_succeed "grep -qx 'restart dev.mise.mise-history.service' $STATE/log"
+assert_fail "test -e $UNITS/dev.mise.agent.service"
+assert_fail "test -e $UNITS/dev.mise.other.service"
+assert_fail "grep -q -e dev.mise.agent.service -e dev.mise.other.service $STATE/log"
+# the others still differ from the config
+assert "mise bootstrap services status --json | jq -r '[.[] | select(.action != \"noop\") | .id.name] | sort | join(\",\")'" "agent,other"
+
+# several names are applied together; no name applies whatever is left
+assert_succeed "mise bootstrap services apply agent mise-history --yes"
+assert_succeed "test -f $UNITS/dev.mise.agent.service"
+assert_fail "test -e $UNITS/dev.mise.other.service"
+assert_succeed "mise bootstrap services apply --yes"
+assert_succeed "test -f $UNITS/dev.mise.other.service"
+
+# Names select the units mise does not define too: one of the systemd user
+# manager, then one of the system manager. A unit that does not exist fails
+# an apply that includes it, and is left alone by one that names another
+# service. Neither apply changes the host.
+missing="mise-bootstrap-missing-$$"
+cp mise.toml defined.toml
+cat <<EOF >>mise.toml
+
+[bootstrap.services.$missing]
+scope = "user"
+state = "stopped"
+enabled = false
+EOF
+assert_fail "mise bootstrap services apply --yes" "refusing unsafe change"
+assert_fail "mise bootstrap services apply $missing --yes" "refusing unsafe change"
+assert_succeed "mise bootstrap services apply agent --yes"
+
+cp defined.toml mise.toml
+cat <<EOF >>mise.toml
+
+[bootstrap.services.$missing]
+state = "stopped"
+enabled = false
+EOF
+assert_fail "mise bootstrap services apply --yes" "refusing unsafe change"
+assert_fail "mise bootstrap services apply $missing --yes" "refusing unsafe change"
+assert_contains "mise bootstrap services apply $missing --dry-run --yes 2>&1" "manual action required"
+assert_not_contains "mise bootstrap services apply agent --dry-run --yes 2>&1" "$missing"
+assert_succeed "mise bootstrap services apply agent --yes"
+
+# Two entries can name one unit. Naming one of them would change the unit the
+# other declares, so that is refused; naming both is not.
+cat <<EOF >>mise.toml
+
+[bootstrap.services."$missing.service"]
+state = "stopped"
+enabled = false
+EOF
+assert_fail "mise bootstrap services apply $missing --dry-run" "bootstrap services '$missing' and '$missing.service' both manage $missing.service; name both to apply it"
+assert_contains "mise bootstrap services apply $missing $missing.service --dry-run --yes 2>&1" "manual action required"
+assert_succeed "mise bootstrap services apply agent --dry-run"
+
+# A user service mise defines owns two units, the one it runs as and the timer
+# or service an apply removes beside it. An entry that manages one of them is
+# one more declaration of the same unit.
+cat <<EOF >>mise.toml
+
+[bootstrap.services."dev.mise.agent.timer"]
+scope = "user"
+state = "stopped"
+enabled = false
+EOF
+assert_fail "mise bootstrap services apply agent --dry-run" "bootstrap services 'agent' and 'dev.mise.agent.timer' both manage dev.mise.agent.timer; name both to apply it"
+assert_fail "mise bootstrap services apply dev.mise.agent.timer --dry-run" "name both to apply it"
+assert_succeed "mise bootstrap services apply other --dry-run"
+
+# so is one that names the service unit without its `.service`
+cat <<EOF >>mise.toml
+
+[bootstrap.services."dev.mise.other"]
+scope = "user"
+state = "stopped"
+enabled = false
+EOF
+assert_fail "mise bootstrap services apply other --dry-run" "bootstrap services 'other' and 'dev.mise.other' both manage dev.mise.other.service; name both to apply it"

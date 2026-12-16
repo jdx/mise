@@ -173,7 +173,11 @@ impl Backend for DotnetBackend {
     /// does not parse, so the feed mise lists versions from stands in for
     /// where a tool came from. With another feed there, a package can be a
     /// private one named like a nuget.org package, so it is not checked.
-    async fn advisory_queries(&self, tv: &ToolVersion) -> Vec<crate::audit::AdvisoryQuery> {
+    async fn advisory_queries(
+        &self,
+        _config: &Arc<Config>,
+        tv: &ToolVersion,
+    ) -> Vec<crate::audit::AdvisoryQuery> {
         if !is_nuget_org_feed(&Settings::get().dotnet.registry_url) {
             return vec![];
         }

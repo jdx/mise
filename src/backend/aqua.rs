@@ -329,7 +329,11 @@ impl Backend for AquaBackend {
     /// can't install still comes from that repository. Finding the tag can
     /// list the repository's releases, so it is only done when an override
     /// names another repository.
-    async fn advisory_queries(&self, tv: &ToolVersion) -> Vec<crate::audit::AdvisoryQuery> {
+    async fn advisory_queries(
+        &self,
+        _config: &Arc<Config>,
+        tv: &ToolVersion,
+    ) -> Vec<crate::audit::AdvisoryQuery> {
         let Ok(pkg) = AQUA_REGISTRY.package(&self.id).await else {
             return vec![];
         };

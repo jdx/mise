@@ -126,7 +126,11 @@ impl Backend for GemBackend {
     /// gem of the same name, so it has no known advisory source. The source
     /// is the one versions are listed from: the `source` option, else the
     /// first of `gem sources`, else rubygems.org.
-    async fn advisory_queries(&self, tv: &ToolVersion) -> Vec<crate::audit::AdvisoryQuery> {
+    async fn advisory_queries(
+        &self,
+        _config: &Arc<Config>,
+        tv: &ToolVersion,
+    ) -> Vec<crate::audit::AdvisoryQuery> {
         let Ok(config) = Config::get().await else {
             return vec![];
         };
