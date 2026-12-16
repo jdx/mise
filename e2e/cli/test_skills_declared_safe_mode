@@ -125,3 +125,27 @@ assert_fail "MISE_LOCKED=1 MISE_SAFE=1 mise lock --check" "skill mise is not loc
 assert_contains "MISE_SAFE=1 mise lock 2>&1" "resolves outside the project"
 assert_contains "cat mise.lock" "[[skills.mise]]"
 assert_not_contains "cat mise.lock" "[[skills.registry-submission]]"
+
+# two groups that hold the same skills, which withheld declarations of their
+# own take: listing the groups still sees those names, so they do not clash
+cat >mise.toml <<EOF2
+[skills.one]
+source = "github:jdx/mise"
+path = ".agents/skills/*"
+ref = "$sha"
+
+[skills.two]
+source = "github:jdx/mise"
+path = ".agents/skills/*"
+ref = "v2026.12.2"
+EOF2
+for name in entire-search pr-description registry-submission update-aube; do
+  printf '\n[skills.%s]\nsource = "git::file://%s"\npath = "skills/pdf"\nref = "main"\n' \
+    "$name" "$repo" >>mise.toml
+done
+rm mise.lock
+assert_succeed "mise lock --dry-run"
+assert_contains "MISE_SAFE=1 mise lock 2>&1" "not locking skill update-aube"
+assert_contains "cat mise.lock" "[[skills.one]]"
+assert_contains "cat mise.lock" "[[skills.two]]"
+assert_not_contains "cat mise.lock" "[[skills.pr-description]]"

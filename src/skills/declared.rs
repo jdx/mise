@@ -259,6 +259,12 @@ impl Declaration {
         self.decl.local_dir().is_none()
     }
 
+    /// Whether the skill is declared on its own, neither a group nor one of a
+    /// group's skills, so that it takes its name from the project's groups.
+    fn is_standalone(&self) -> bool {
+        self.member.is_none() && !self.is_group()
+    }
+
     /// Why safe mode keeps `mise lock` from fetching this skill, which it
     /// otherwise locks from project config: fetching one runs nothing, but git
     /// reaches a `git::` source with the operator's SSH agent and credential
@@ -2318,29 +2324,11 @@ impl Target {
         })
     }
 
-    /// Leave out the skills of groups that a project also declares on its own,
-    /// in a withheld declaration: listing a group makes its skills anew from
-    /// the declarations it is given, which leave the withheld ones out, and
-    /// the project's own declaration still takes the name from its groups.
-    fn keep_withheld_own(&mut self, by_project: bool) {
-        let project = |path: &Path| by_project.then(|| config_root(path));
-        let own: HashSet<(&str, Option<PathBuf>)> = self
-            .withheld
-            .iter()
-            .filter(|d| d.member.is_none() && !d.is_group())
-            .map(|d| (d.name.as_str(), project(&d.config)))
-            .collect();
-        self.declarations.retain(|d| {
-            d.member.is_none() || !own.contains(&(d.name.as_str(), project(&d.config)))
-        });
-    }
-
     /// Whether listing `group` may find a skill whose entry a withheld
     /// declaration, of this run or of another project, shares: one of the
     /// same repository, `ref` and `version`, in the group's directory under
     /// the name the group would give it, unless the group's project declares
-    /// that name on its own, which takes it from the project's groups (see
-    /// [`Self::keep_withheld_own`]).
+    /// that name on its own, which takes it from the project's groups.
     fn may_share_withheld(
         &self,
         group: &Declaration,
@@ -2360,10 +2348,7 @@ impl Target {
             // only a directory's own children can be its skills
             let (parent, name) = path.rsplit_once('/').unwrap_or((skills::ROOT_PATH, &path));
             let own = self.current().any(|o| {
-                o.member.is_none()
-                    && !o.is_group()
-                    && o.name == name
-                    && project(&o.config) == project(&group.config)
+                o.is_standalone() && o.name == name && project(&o.config) == project(&group.config)
             });
             !own && d.decl.source == group.decl.source
                 && d.decl.git_ref == group.decl.git_ref
@@ -2574,21 +2559,25 @@ pub async fn lock_declared(
         }
         if !dry_run && Settings::get().skills.fetch {
             let shared = is_shared(config, &target.lockfile);
-            let (declarations, failed) = group::settle(
-                config,
-                std::mem::take(&mut target.declarations),
-                bump,
-                cutoff,
-                shared,
-            )
-            .await?;
+            // a project's own declaration of a name takes it from its groups,
+            // withheld or not, so listing them sees the withheld ones too
+            let (own, withheld): (Vec<_>, Vec<_>) = std::mem::take(&mut target.withheld)
+                .into_iter()
+                .partition(Declaration::is_standalone);
+            target.withheld = withheld;
+            let mut given = std::mem::take(&mut target.declarations);
+            given.extend(own);
+            let (declarations, failed) = group::settle(config, given, bump, cutoff, shared).await?;
             ensure!(
                 failed.is_empty(),
                 "could not lock skills {}",
                 failed.join(", ")
             );
+            let (own, declarations): (Vec<_>, Vec<_>) = declarations
+                .into_iter()
+                .partition(|d| d.is_standalone() && d.withheld(config_files).is_some());
             target.declarations = declarations;
-            target.keep_withheld_own(shared);
+            target.withheld.extend(own);
             // listing a group can add skills that share such an entry
             if target.leaves_shared(config_files) {
                 continue;
