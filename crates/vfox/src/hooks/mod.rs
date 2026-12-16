@@ -7,6 +7,7 @@ pub(crate) mod backend_search_tools;
 pub(crate) mod backend_tools;
 pub(crate) mod backend_uninstall;
 pub(crate) mod bootstrap_settings;
+pub(crate) mod deps_upgrade;
 pub(crate) mod env_keys;
 pub(crate) mod mise_env;
 pub(crate) mod mise_install_satisfied;

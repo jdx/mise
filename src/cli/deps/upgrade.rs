@@ -1,6 +1,7 @@
 mod age;
 mod bump;
 mod custom;
+pub(in crate::cli) use custom::try_upgrade_hook;
 mod inputs;
 
 use std::collections::{BTreeMap, BTreeSet};

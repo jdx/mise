@@ -10,7 +10,7 @@ pub(super) struct HookFunc {
 }
 
 #[rustfmt::skip]
-pub(super) const HOOK_FUNCS: [HookFunc; 22] = [
+pub(super) const HOOK_FUNCS: [HookFunc; 24] = [
     HookFunc { _name: "Available", filename: "available" },
     HookFunc { _name: "PreInstall", filename: "pre_install" },
     HookFunc { _name: "EnvKeys", filename: "env_keys" },
@@ -26,6 +26,10 @@ pub(super) const HOOK_FUNCS: [HookFunc; 22] = [
     HookFunc { _name: "BackendInstall", filename: "backend_install" },
     HookFunc { _name: "BackendExecEnv", filename: "backend_exec_env" },
     HookFunc { _name: "BackendUninstall", filename: "backend_uninstall" },
+
+    // project dependencies
+    HookFunc { _name: "DepsUpgradePlan", filename: "deps_upgrade_plan" },
+    HookFunc { _name: "DepsUpgradeApply", filename: "deps_upgrade_apply" },
 
     // package manager
     HookFunc { _name: "PackageInstalled", filename: "package_installed" },
