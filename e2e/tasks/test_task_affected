@@ -225,6 +225,45 @@ assert_contains "echo \"$output\"" "lockfile change: pnpm-lock.yaml"
 assert_contains "echo \"$output\"" "depends on affected project: node:lib"
 assert "sort affected.log" $'app\nlib'
 
+# pnpm 11 and later can put a document that locks pnpm itself in front of the
+# project lockfile. Changes are still attributed while that document is the same.
+env_lock() {
+  cat <<EOF
+---
+lockfileVersion: '9.0'
+importers:
+  .:
+    configDependencies: {}
+    packageManagerDependencies:
+      pnpm: {specifier: $1, version: $1}
+packages:
+  pnpm@$1: {}
+snapshots:
+  pnpm@$1: {}
+
+---
+EOF
+}
+project_lock=$(cat pnpm-lock.yaml)
+{
+  env_lock 12.28.0
+  echo "$project_lock"
+} >pnpm-lock.yaml
+git add pnpm-lock.yaml
+git commit -qm add-env-document
+sed -i 's/2\.0\.0/4.0.0/g' pnpm-lock.yaml
+: >affected.log
+mise run --affected --affected-base HEAD --jobs 1 build
+assert "sort affected.log" $'app\nlib'
+{
+  env_lock 12.29.0
+  echo "$project_lock"
+} >pnpm-lock.yaml
+: >affected.log
+mise run --affected --affected-base HEAD --jobs 1 build
+assert "sort affected.log" $'app\nlib\nother'
+git reset -q --hard HEAD~1
+
 # Untracked files count by default and under --affected-untracked, but not under
 # --affected-committed. Ignored files never count.
 echo notes >packages/other/notes.txt
@@ -300,3 +339,35 @@ printf 'one\r\n' >packages/other/crlf.txt
 : >affected.log
 mise run --affected --affected-uncommitted --jobs 1 build
 assert "test ! -s affected.log"
+
+# A large lockfile has more YAML nodes than the parser allows by default. It is
+# still attributed to the projects it changes instead of selecting all of them.
+# Every filler package depends on the next, so bar reaches all of them.
+large_lock() {
+  awk -v bar="$1" 'BEGIN {
+    n = 25000
+    print "lockfileVersion: \"9.0\""
+    print "importers:"
+    print "  packages/app: {}"
+    print "  packages/lib:"
+    print "    dependencies:"
+    print "      bar: {specifier: ^1.0.0, version: " bar "}"
+    print "  packages/other: {}"
+    print "packages:"
+    print "  bar@" bar ": {}"
+    for (i = 0; i < n; i++)
+      printf "  filler%d@1.0.0:\n    resolution: {integrity: sha512-abc}\n    engines: {node: \">=12\"}\n", i
+    print "snapshots:"
+    print "  bar@" bar ":\n    dependencies:\n      filler0: 1.0.0"
+    for (i = 0; i < n - 1; i++)
+      printf "  filler%d@1.0.0:\n    dependencies:\n      filler%d: 1.0.0\n", i, i + 1
+    print "  filler" n - 1 "@1.0.0: {}"
+  }'
+}
+large_lock 1.0.0 >pnpm-lock.yaml
+git add pnpm-lock.yaml
+git commit -qm large-lockfile
+large_lock 2.0.0 >pnpm-lock.yaml
+: >affected.log
+mise run --affected --affected-uncommitted --jobs 1 build
+assert "sort affected.log" $'app\nlib'
