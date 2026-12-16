@@ -1040,10 +1040,11 @@ class Formula
       return unless name.is_a?(String)
       declared_dependency_names << name
       tags = spec.is_a?(Hash) ? Array(spec.values.first) : []
-      runtime_dependency_names << name if (tags & [:build, :test]).empty?
-      if spec.is_a?(Hash) && Array(spec.values.first).include?(:recommended)
-        BuildOptions.recommended << name.split("/").last
-      end
+      short = name.split("/").last
+      BuildOptions.recommended << short if tags.include?(:recommended)
+      # an optional or recommended one counts only if this build selects it
+      unselected = !(tags & [:optional, :recommended]).empty? && !BuildOptions.new.with?(short)
+      runtime_dependency_names << name if (tags & [:build, :test]).empty? && !unselected
     end
 
     def declared_dependency_names = (@declared_dependency_names ||= [])

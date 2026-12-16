@@ -1470,6 +1470,11 @@ end
         for (depends_on, expected) in [
             (r#"depends_on "openjdk@21""#, "opt/openjdk@21/"),
             (r#"depends_on "openjdk@21" => :build"#, "opt/openjdk/"),
+            (r#"depends_on "openjdk@21" => :optional"#, "opt/openjdk/"),
+            (
+                r#"depends_on "openjdk@21" => :recommended"#,
+                "opt/openjdk@21/",
+            ),
         ] {
             let output = run(&format!(
                 "  {depends_on}\n  def install\n    (prefix/\"home\").write(Language::Java.java_home(\"21\").to_s)\n  end"
