@@ -636,6 +636,15 @@ pub fn release_invocation_downloads() {
     if let Some(scratch) = scratch {
         scratch.remove();
     }
+    let claimed: Vec<InvocationScratch> = CLAIMED_SCRATCH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .drain()
+        .filter_map(|(_, scratch)| scratch)
+        .collect();
+    for scratch in claimed {
+        scratch.remove();
+    }
 }
 
 /// This process's folder under `invocation-downloads`, with the lock that marks it in use.
@@ -720,6 +729,23 @@ impl InvocationScratch {
 }
 
 static INVOCATION_SCRATCH: Mutex<Option<InvocationScratch>> = Mutex::new(None);
+
+/// This process's folders under roots other than `invocation-downloads`, by root.
+static CLAIMED_SCRATCH: Lazy<Mutex<HashMap<PathBuf, Option<InvocationScratch>>>> =
+    Lazy::new(Default::default);
+
+/// This process's folder under `root`, claimed as the download staging folder is: held
+/// through a lock for as long as the process runs, deleted when it exits
+/// ([`release_invocation_downloads`]), and deleted by a later claim under `root` once its
+/// process is gone, however it ended. Nothing else should delete it, so `root` belongs
+/// outside cache pruning: its folders are in use for as long as their lock is held, which
+/// no file time shows.
+pub fn claimed_scratch(root: &Path) -> Result<PathBuf> {
+    let mut slots = CLAIMED_SCRATCH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    scratch_in(slots.entry(root.to_path_buf()).or_default(), root)
+}
 
 /// Held while a process claims a staging folder or sweeps abandoned ones. It is not a
 /// folder and has no `.lock` extension, so sweeps pass over it.

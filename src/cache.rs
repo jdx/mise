@@ -48,6 +48,13 @@ fn prune_cache_root_with_task_cache(
     opts: &PruneOptions,
 ) -> Result<PruneResults> {
     let walk_root = root.absolutize()?.to_path_buf();
+    // `mise lock`'s scratch is in use for as long as the process that claimed it holds
+    // its lock, which no file time shows, and later claims delete what dead processes
+    // left (see `lock_scratch::download_dir`).
+    let mut opts = opts.clone();
+    opts.exclude
+        .push(walk_root.join(crate::backend::lock_scratch::ROOT_NAME));
+    let opts = &opts;
     let Some(task_cache_paths) = task_cache_within(&walk_root, task_cache_dir)? else {
         return prune(&walk_root, opts);
     };
@@ -286,6 +293,36 @@ mod tests {
         assert!(!other.exists());
         assert!(archive.exists(), "prune split a task cache entry in use");
         assert!(manifest.exists());
+    }
+
+    #[test]
+    fn prune_cache_root_leaves_the_lock_scratch_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let scratch = root
+            .path()
+            .join(crate::backend::lock_scratch::ROOT_NAME)
+            .join("p123/.tmpabc");
+        fs::create_dir_all(&scratch).unwrap();
+        let artifact = scratch.join("artifact.tar.gz");
+        fs::write(&artifact, "stalled").unwrap();
+        let other = root.path().join("other");
+        fs::write(&other, "x").unwrap();
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(60 * 24 * 60 * 60);
+        for path in [&artifact, &other] {
+            file::set_times(path, Some(long_ago), Some(long_ago)).unwrap();
+        }
+        let opts = PruneOptions {
+            dry_run: false,
+            verbose: false,
+            age: Duration::from_secs(24 * 60 * 60),
+            exclude: vec![],
+        };
+
+        prune_cache_root_with_task_cache(root.path(), &root.path().join("no-task-cache"), &opts)
+            .unwrap();
+
+        assert!(!other.exists());
+        assert!(artifact.exists(), "prune deleted a lock-time download");
     }
 
     #[cfg(unix)]

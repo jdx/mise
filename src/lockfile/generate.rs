@@ -272,7 +272,8 @@ async fn resolve(
                 )
                 .await
             {
-                resolution.4 = Err(error.to_string());
+                // With its causes, as a resolve error keeps them: a full disk is in a cause.
+                resolution.4 = Err(format!("{error:#}"));
             }
             resolution
         })
@@ -2391,7 +2392,7 @@ pub(crate) async fn download_for_verification(
     tr: &crate::toolset::ToolRequest,
     url: &str,
     checksum: &mut Option<String>,
-) -> Result<crate::backend::lock_scratch::LockScratch> {
+) -> Result<tempfile::TempDir> {
     download_with_headers_for_verification(Some(tr), url, None, checksum).await
 }
 
@@ -2401,7 +2402,7 @@ async fn download_with_headers_for_verification(
     url: &str,
     headers: Option<&DownloadHeaders>,
     checksum: &mut Option<String>,
-) -> Result<crate::backend::lock_scratch::LockScratch> {
+) -> Result<tempfile::TempDir> {
     let directory = crate::backend::lock_scratch::download_dir()?;
     let path = directory.path().join("artifact");
     match local_artifact(tr, url)? {
