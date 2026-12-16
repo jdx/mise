@@ -173,9 +173,9 @@ assert "cat sub/mix.lock" "applied"
 cat >mise.toml <<'TOML'
 [deps.hex.upgrade]
 files = ["mix.exs", "sub/mix.lock"]
-plugin = "mix-test"
+plugin = "mix_test"
 TOML
-assert_fail_contains "mise deps upgrade hex --dry-run" "mix-test"
+assert_fail_contains "mise deps upgrade hex --dry-run" "mix_test"
 plugin="$MISE_DATA_DIR/plugins/mix-test"
 mkdir -p "$plugin/hooks"
 cat >"$plugin/metadata.lua" <<'LUA'
