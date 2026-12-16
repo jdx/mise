@@ -41,6 +41,11 @@ publication time requires package read access. An unknown date holds that
 image back. The separate `docker-perf-runner` group changes the image,
 baseline note and runner identifier together.
 
+The first-party `ghcr.io/jdx/mise` builders (alpine, deb and rpm) can take a new
+digest immediately, preserving the exemption in the shared
+[jdx preset](https://github.com/jdx/renovate-config/blob/main/default.json).
+This exemption does not extend to `ghcr.io/jdx/perf-runner`.
+
 jactionlint resolves releases and checks existing SHA pins. Leave
 `taiki-e/install-action` and the untagged link-discussions commit alone.
 When upgrading a group, pass `--no-narrow` to gh-actions-lock to preserve

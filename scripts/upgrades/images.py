@@ -81,7 +81,11 @@ def resolve(name, tag, pinned, cutoff):
         )
         with urlopen(request, timeout=30) as response:
             digest = response.headers["Docker-Content-Digest"]
-        if name.endswith("/perf-runner") and pinned and digest != pinned:
+        # The shared jdx/renovate-config preset waives the age delay for
+        # our own mise builders. perf-runner is a separate package.
+        if name == "ghcr.io/jdx/mise":
+            return tag, digest
+        if pinned and digest != pinned:
             # GitHub Packages records publication time independently of the image.
             try:
                 versions = json.loads(
