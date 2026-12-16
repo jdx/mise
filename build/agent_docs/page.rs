@@ -37,7 +37,14 @@ regex!(TAG, r"</?[A-Za-z][^>]*>");
 // An empty element that only names a place in the page.
 regex!(ANCHOR, r#"^<(?:a|span) id="([^"]+)">[ \t]*</(?:a|span)>$"#);
 regex!(LINK_TARGET, r"\]\([^)]*\)");
+// `_text_` and `__text__` that begin and end at the edge of a word. An
+// underscore inside a word, as in `snake_case`, is a letter of it.
+regex!(
+    EMPHASIS,
+    r"(^|[^A-Za-z0-9_])_{1,2}([^_\s](?:[^_]*[^_\s])?)_{1,2}($|[^A-Za-z0-9_])"
+);
 regex!(SPAN_V_PRE, r"<span v-pre>(.*?)</span>");
+regex!(DIV, r"<div[\s>]");
 regex!(BADGE, r#"<Badge\b[^>]*\btext="([^"]*)"[^>]*/>"#);
 regex!(COMPONENT, r"</?([A-Z][A-Za-z]*[a-z][A-Za-z]*)\b[^>]*>");
 regex!(
@@ -95,7 +102,8 @@ impl Ids {
 }
 
 /// What a reader sees of a heading: code without its backticks, a link as its
-/// label, and no tags.
+/// label, and no tags or emphasis marks. The asterisks of emphasis need no
+/// care here: both slugs drop an asterisk wherever it is.
 fn heading_text(heading: &str) -> String {
     text_spans(heading)
         .map(|(text, code)| {
@@ -103,7 +111,12 @@ fn heading_text(heading: &str) -> String {
                 return text.trim_matches('`').trim().to_string();
             }
             let text = TAG.replace_all(text, "");
-            LINK_TARGET.replace_all(&text, "").into_owned()
+            let text = LINK_TARGET.replace_all(&text, "");
+            if text.contains('_') {
+                EMPHASIS.replace_all(&text, "$1$2$3").into_owned()
+            } else {
+                text.into_owned()
+            }
         })
         .collect()
 }
@@ -158,10 +171,13 @@ pub(crate) fn section_ids(markdown: &str) -> std::collections::BTreeSet<String> 
     let mut fence: Option<Fence> = None;
     for line in markdown.lines() {
         if let Some(open) = &fence {
-            if closes(open, line) {
-                fence = None;
+            if !leaves(open, line) {
+                if closes(open, line) {
+                    fence = None;
+                }
+                continue;
             }
-            continue;
+            fence = None;
         }
         if let Some(open) = opens(line) {
             fence = Some(open);
@@ -182,9 +198,15 @@ pub(crate) fn section_ids(markdown: &str) -> std::collections::BTreeSet<String> 
 }
 
 impl Writer {
-    /// A line of the page, inside whichever containers are open.
+    /// A line of the page, inside whichever containers are open. Spaces at
+    /// its end go, except the two that break the line there.
     fn push(&mut self, line: &str) {
-        self.push_code(line.trim_end());
+        let text = line.trim_end();
+        if !text.is_empty() && line[text.len()..].starts_with("  ") {
+            self.push_code(&format!("{text}  "));
+        } else {
+            self.push_code(text);
+        }
     }
 
     /// A line of a code block, whose spaces at the end are part of the code.
@@ -240,25 +262,32 @@ fn replace_outside_fences(source: &str, mut edit: impl FnMut(&str) -> String) ->
     let mut out = String::new();
     let mut text = String::new();
     let mut fence: Option<Fence> = None;
+    let mut in_comment = false;
     for line in source.split_inclusive('\n') {
         let bare = line.trim_end_matches(['\n', '\r']);
-        match &fence {
-            Some(open) => {
+        if let Some(open) = &fence {
+            if !leaves(open, bare) {
                 out.push_str(line);
                 if closes(open, bare) {
                     fence = None;
                 }
+                continue;
             }
-            None => {
-                if let Some(open) = opens(bare) {
-                    out.push_str(&edit(&text));
-                    text.clear();
-                    out.push_str(line);
-                    fence = Some(open);
-                } else {
-                    text.push_str(line);
-                }
-            }
+            fence = None;
+        }
+        // What `write` reads as a fence: a marker in a comment is not one.
+        let opened = if in_comment || bare.contains("<!--") {
+            opens(&without_comments(bare, &mut in_comment))
+        } else {
+            opens(bare)
+        };
+        if let Some(open) = opened {
+            out.push_str(&edit(&text));
+            text.clear();
+            out.push_str(line);
+            fence = Some(open);
+        } else {
+            text.push_str(line);
         }
     }
     out.push_str(&edit(&text));
@@ -297,6 +326,23 @@ fn closes(fence: &Fence, line: &str) -> bool {
                 && c[3].trim().is_empty()
                 && quotes(&c[1]) == quotes(&fence.prefix)
         })
+}
+
+/// How many block quotes `line` is in.
+fn quote_depth(line: &str) -> usize {
+    let mut depth = 0;
+    let mut rest = line.trim_start();
+    while let Some(after) = rest.strip_prefix('>') {
+        depth += 1;
+        rest = after.trim_start();
+    }
+    depth
+}
+
+/// Whether `line` is outside the block quote `fence` began in. A code block
+/// ends with its quote, closing marker or not, and the line is Markdown again.
+fn leaves(fence: &Fence, line: &str) -> bool {
+    quote_depth(line) < quote_depth(&fence.prefix)
 }
 
 /// `line` without its HTML comments. `open` says a comment began on an
@@ -343,18 +389,22 @@ fn write(
 ) -> Result<(), String> {
     let mut fence: Option<Fence> = None;
     let mut in_comment = false;
-    let mut v_pre_divs = 0;
+    // Each `<div>` that is open, and whether it is a `<div v-pre>`.
+    let mut divs: Vec<bool> = vec![];
     let depth = out.containers.len();
     for (i, line) in source.lines().enumerate() {
         let at = |what: String| format!("docs/{path}:{}: {what}", i + 1);
         if let Some(open) = &fence {
-            if closes(open, line) {
-                fence = None;
-                out.push(line);
-            } else {
-                out.push_code(line);
+            if !leaves(open, line) {
+                if closes(open, line) {
+                    fence = None;
+                    out.push(line);
+                } else {
+                    out.push_code(line);
+                }
+                continue;
             }
-            continue;
+            fence = None;
         }
         let uncommented;
         let line = if in_comment || line.contains("<!--") {
@@ -397,14 +447,25 @@ fn write(
             continue;
         }
         let trimmed = line.trim();
-        // A `<div v-pre>` keeps Vue from reading `{{ }}` in what it wraps.
+        // A `<div v-pre>` keeps Vue from reading `{{ }}` in what it wraps. It
+        // goes with its own closing tag, not that of a `<div>` inside it.
         if trimmed == "<div v-pre>" {
-            v_pre_divs += 1;
+            divs.push(true);
             continue;
         }
-        if trimmed == "</div>" && v_pre_divs > 0 {
-            v_pre_divs -= 1;
-            continue;
+        if trimmed == "</div>" {
+            if divs.pop() == Some(true) {
+                continue;
+            }
+        } else if trimmed.contains("div") {
+            let prose: String = text_spans(trimmed)
+                .filter(|(_, code)| !code)
+                .map(|(text, _)| text)
+                .collect();
+            let opened = DIV.find_iter(&prose).count();
+            let closed = prose.matches("</div>").count();
+            divs.extend(std::iter::repeat_n(false, opened.saturating_sub(closed)));
+            divs.truncate(divs.len().saturating_sub(closed.saturating_sub(opened)));
         }
         if trimmed.starts_with('<')
             && let Some(c) = ANCHOR.captures(trimmed)
@@ -508,7 +569,7 @@ fn write(
         if line.contains('<')
             && let Some(c) = text_spans(&line)
                 .filter(|(_, code)| !code)
-                .find_map(|(text, _)| COMPONENT.captures(text).filter(|c| &c[1] != "Badge"))
+                .find_map(|(text, _)| COMPONENT.captures_iter(text).find(|c| &c[1] != "Badge"))
         {
             return Err(at(format!(
                 "no Markdown form for <{}>: add one to build/agent_docs/page.rs",
@@ -541,7 +602,10 @@ fn write(
 fn text_spans(line: &str) -> impl Iterator<Item = (&str, bool)> {
     let mut spans = vec![];
     let mut rest = line;
-    while let Some(start) = rest.find('`') {
+    // Where in `rest` to look for the next run of backticks.
+    let mut from = 0;
+    while let Some(found) = rest[from..].find('`') {
+        let start = from + found;
         let ticks = rest[start..].chars().take_while(|c| *c == '`').count();
         let body = &rest[start + ticks..];
         let fence = &rest[start..start + ticks];
@@ -551,12 +615,15 @@ fn text_spans(line: &str) -> impl Iterator<Item = (&str, bool)> {
             .map(|(i, _)| i)
             .find(|i| !body[i + ticks..].starts_with('`') && !body[..*i].ends_with('`'));
         let Some(end) = end else {
-            break;
+            // a run nothing closes is text, and a span can still follow it
+            from = start + ticks;
+            continue;
         };
         let stop = start + ticks + end + ticks;
         spans.push((&rest[..start], false));
         spans.push((&rest[start..stop], true));
         rest = &rest[stop..];
+        from = 0;
     }
     spans.push((rest, false));
     spans.into_iter().filter(|(text, _)| !text.is_empty())
@@ -601,9 +668,14 @@ fn inline(ctx: &Context, path: &str, line: &str) -> String {
 fn autolink(ctx: &Context, path: &str, url: &str) -> String {
     let target = ctx.links.rewrite(path, url);
     if target.contains("://") {
-        format!("<{target}>")
+        return format!("<{target}>");
+    }
+    let label = target.replace('[', "\\[").replace(']', "\\]");
+    // a parenthesis would end a bare destination early
+    if target.contains(['(', ')']) {
+        format!("[{label}](<{target}>)")
     } else {
-        format!("[{target}]({target})")
+        format!("[{label}]({target})")
     }
 }
 
@@ -680,6 +752,9 @@ fn finish(lines: Vec<String>) -> String {
     let mut fence: Option<Fence> = None;
     let mut blank = true;
     for line in lines {
+        if fence.as_ref().is_some_and(|open| leaves(open, &line)) {
+            fence = None;
+        }
         match &fence {
             Some(open) => {
                 if closes(open, &line) {
@@ -698,9 +773,13 @@ fn finish(lines: Vec<String>) -> String {
         out.push_str(&line);
         out.push('\n');
     }
-    let trimmed = out.trim_end().len();
-    out.truncate(trimmed);
-    out.push('\n');
+    // A code block the page never closed runs to its end, spaces and blank
+    // lines included.
+    if fence.is_none() {
+        let trimmed = out.trim_end().len();
+        out.truncate(trimmed);
+        out.push('\n');
+    }
     out
 }
 
@@ -847,6 +926,78 @@ type = "Url"
             .unwrap(),
             "See [../faq.md#a](../faq.md#a), <https://mise.jdx.dev/schema/mise.json>, <https://example.com/faq.html> and `<https://mise.jdx.dev/faq.html>`.\n"
         );
+    }
+
+    #[test]
+    fn two_spaces_at_the_end_of_a_line_still_break_it() {
+        assert_eq!(
+            page("one  \ntwo   \nthree \n\n::: tip\nfour  \nfive\n:::\n"),
+            "one  \ntwo  \nthree\n\n> [!TIP]\n> four  \n> five\n"
+        );
+    }
+
+    #[test]
+    fn a_fence_marker_in_a_comment_does_not_hide_a_script() {
+        let source = "<!--\n```\n-->\n\n<script setup>\nconst board = [\n  { name: 'A', links: [{ icon: 'github', link: 'https://github.com/a' }] }\n]\n</script>\n\n<VPTeamMembers :members=\"board\" />\n";
+        assert_eq!(page(source), "- [A](https://github.com/a)\n");
+    }
+
+    #[test]
+    fn a_quoted_code_block_ends_with_its_quote() {
+        // no closing marker: the block is over where the quote is
+        assert_eq!(
+            page("> ```sh\n> mise use node\n\n[Tasks](/tasks/) and <!-- x -->more\n"),
+            "> ```sh\n> mise use node\n\n[Tasks](tasks/index.md) and more\n"
+        );
+        assert_eq!(
+            section_ids("> ```md\n> ## In the code\n\n## After\n"),
+            ["after".to_string()].into_iter().collect()
+        );
+    }
+
+    #[test]
+    fn a_v_pre_div_goes_with_its_own_closing_tag() {
+        let source = "<div v-pre>\n<div class=\"a\">\ninner\n</div>\nafter `<div>` and <div>x\ny</div>\n</div>\n\nend\n";
+        assert_eq!(
+            page(source),
+            "<div class=\"a\">\ninner\n</div>\nafter `<div>` and <div>x\ny</div>\n\nend\n"
+        );
+    }
+
+    #[test]
+    fn a_component_after_a_badge_is_still_an_error() {
+        let err = md("faq.md", "New <Badge text=\"beta\" /> <Chart />.\n").unwrap_err();
+        assert!(err.contains("no Markdown form for <Chart>"), "{err}");
+    }
+
+    #[test]
+    fn a_heading_with_emphasis_keeps_the_id_that_links_use() {
+        // a reader's id comes from the text it shows, `foo-bar`, not `foo-_bar_`
+        assert_eq!(
+            page("## Foo _Bar_ {#foo-_bar_}\n\n## snake_case and _.file\n"),
+            "<a id=\"foo-_bar_\"></a>\n## Foo _Bar_\n\n<a id=\"snake-case-and-file\"></a>\n## snake_case and _.file\n"
+        );
+    }
+
+    #[test]
+    fn a_code_span_after_backticks_nothing_closes_is_still_code() {
+        assert_eq!(
+            page("Two `` and then `<Chart />` and [a](/faq.html).\n"),
+            "Two `` and then `<Chart />` and [a](faq.md).\n"
+        );
+    }
+
+    #[test]
+    fn an_autolink_with_a_parenthesis_keeps_all_of_its_address() {
+        assert_eq!(
+            page("<https://mise.jdx.dev/tasks/?q=a)>\n"),
+            "[tasks/index.md?q=a)](<tasks/index.md?q=a)>)\n"
+        );
+    }
+
+    #[test]
+    fn a_code_block_the_page_never_closes_keeps_its_last_lines() {
+        assert_eq!(page("```\ncode  \n\n"), "```\ncode  \n\n");
     }
 
     #[test]
