@@ -72,6 +72,12 @@ pub(crate) fn operation_lock_in(state_dir: &Path) -> PathBuf {
     store_dir_in(state_dir).join("operation")
 }
 
+/// Names the running operation, and is kept locked by it: see
+/// [`own_operation_in`].
+pub(crate) fn operation_owner_in(state_dir: &Path) -> PathBuf {
+    store_dir_in(state_dir).join("operation.owner")
+}
+
 /// The lock serializing captures and index writes.
 pub(crate) fn store_lock_path_in(state_dir: &Path) -> PathBuf {
     store_dir_in(state_dir).join("store")
@@ -1222,6 +1228,50 @@ pub fn read_marker_in(state_dir: &Path) -> Result<Option<OperationMarker>> {
 
 pub(crate) fn remove_marker_in(state_dir: &Path) {
     let _ = std::fs::remove_file(operation_marker_in(state_dir));
+}
+
+/// Proof that an operation is still running, held by its process.
+#[must_use = "the operation counts as running only while this is held"]
+pub(crate) struct OperationOwner {
+    _locked: std::fs::File,
+}
+
+/// Says that operation `uuid` is running, for as long as the result is held.
+///
+/// The operation lock says that some operation runs, and the marker names
+/// the last one that started. Neither says the two are the same: an
+/// operation that takes the lock recovers a dead one before it replaces that
+/// one's marker. So each operation writes a file of its own with its name,
+/// locks it, and only then gives it the path every operation uses. Whoever
+/// opens that path reads a name and probes a lock on one and the same file,
+/// which no other operation ever locks.
+pub(crate) fn own_operation_in(state_dir: &Path, uuid: &str) -> Result<OperationOwner> {
+    use std::io::Write;
+    let mut file = tempfile::NamedTempFile::new_in(store_dir_in(state_dir))?;
+    file.write_all(uuid.as_bytes())?;
+    // shared, so that the name stays readable where a lock is mandatory
+    file.as_file().lock_shared()?;
+    let locked = file.persist(operation_owner_in(state_dir))?;
+    Ok(OperationOwner { _locked: locked })
+}
+
+/// The operation whose process is running now, if it said so with
+/// [`own_operation_in`]. Only a history watcher asks: a second asker at the
+/// same instant would be mistaken for the operation.
+pub(crate) fn running_operation_in(state_dir: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut owner = std::fs::File::open(operation_owner_in(state_dir)).ok()?;
+    let mut uuid = String::new();
+    owner.read_to_string(&mut uuid).ok()?;
+    match owner.try_lock() {
+        // nobody holds it: the operation named there is gone
+        Ok(()) => {
+            let _ = owner.unlock();
+            None
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Some(uuid),
+        Err(std::fs::TryLockError::Error(_)) => None,
+    }
 }
 
 /// Loads every indexed checkpoint, oldest first.
