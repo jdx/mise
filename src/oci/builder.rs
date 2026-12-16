@@ -1859,12 +1859,14 @@ fn sanitize_label(s: &str) -> String {
     s.replace([':', '/'], ".")
 }
 
-/// Apply the npm backend's current PATH rule to an npm tool's entries from a
-/// cache image: `<install>/bin` alone whenever it is there. Images built by an
-/// older mise also list a bun install's `node_modules/.bin`, which holds every
-/// dependency's executables rather than the package's own. Used only when the
-/// tool isn't installed here, so a bun install that had no `bin/` keeps its
-/// cached entry: its PATH looks the same as an embedded aube install's.
+/// Drop a bun install's `node_modules/.bin` from an npm tool's entries in a
+/// cache image. Images built by an older mise list it next to `<install>/bin`;
+/// it holds every dependency's executables rather than the package's own. Of
+/// the package managers mise installs with, only bun leaves both directories,
+/// so `bin/` alone is kept when both are listed. Used only when the tool isn't
+/// installed here (the backend decides otherwise), so a bun install that had no
+/// `bin/` keeps its cached entry: its PATH looks the same as an embedded aube
+/// install's, and the image records no package manager.
 fn npm_cached_path_entries(entries: Vec<String>, tool_root: &str) -> Vec<String> {
     let bin_dir = format!("{tool_root}/bin");
     if entries.contains(&bin_dir) {
