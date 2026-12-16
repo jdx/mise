@@ -500,7 +500,10 @@ and `mise upgrade --deps` at this project root, including in PR mode, where
 all listed files must be committed. `--dry-run` prints the command.
 A shell refresh cannot select packages, bump individual requirements or
 enforce a release cutoff. Mise rejects those options before running it.
-Use `[deps]`'s `disable` list to skip a custom upgrade.
+Use the `disable` list under `[deps]` in project or global configuration to
+skip a custom upgrade. Upgrade templates can use `vars`, `env` and `get_env`.
+Mise filters GitHub credentials from the template environment and disables
+`exec()` during discovery, including in dry runs.
 
 ## Full-stack example {#example-full-stack-project}
 

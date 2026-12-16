@@ -1074,6 +1074,11 @@ auto = true
 [deps.uv]
 auto = true
 `,
+  "deps.cargo": toml`
+[deps.cargo]
+run = "cargo fetch --locked"
+sources = ["Cargo.toml", "Cargo.lock"]
+`,
   "deps.npm": toml`
 # Run \`npm install\` automatically when package-lock.json changes
 [deps.npm]

@@ -26,6 +26,9 @@ pub(super) async fn discover(
     let mut disabled = BTreeSet::new();
     for file in config.config_files.values() {
         let Some(project) = file.project_root() else {
+            if let Some(deps) = file.deps_config()? {
+                disabled.extend(deps.disable);
+            }
             continue;
         };
         if dunce::canonicalize(project)? != root {
@@ -120,7 +123,8 @@ impl Provider {
                 .wrap_err_with(|| format!("reading {}", path.display()))?;
             let copy = work.join(path.strip_prefix(&self.root)?);
             std::fs::create_dir_all(copy.parent().expect("project file"))?;
-            std::fs::write(copy, &before)?;
+            std::fs::write(&copy, &before)?;
+            std::fs::set_permissions(&copy, path.metadata()?.permissions())?;
             edits.insert(path.clone(), (before, String::new()));
         }
         let mut cmd = self.command.clone();

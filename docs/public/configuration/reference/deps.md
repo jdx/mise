@@ -204,9 +204,9 @@ auto = true
 ### `deps.cargo`
 
 ```toml
-# Run this provider before `mise exec` and `mise run` when it is stale
 [deps.cargo]
-auto = true
+run = "cargo fetch --locked"
+sources = ["Cargo.toml", "Cargo.lock"]
 ```
 
 ### `deps.<key>`

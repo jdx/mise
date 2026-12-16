@@ -116,7 +116,19 @@ impl DepsProviderConfig {
             vars.retain(|key, _| !removed.contains(key));
             context.insert("env", &vars);
             upgrade_strings(&mut upgrade, |field, input, shell_expand| {
-                *input = render_template_field(template, field, input, &context)?;
+                if contains_template_syntax(input) {
+                    let mut tera = crate::tera::get_tera_for_deps_upgrade(
+                        template.config_path.parent(),
+                        vars.clone(),
+                    );
+                    *input = crate::tera::render_config_str(
+                        &mut tera,
+                        input,
+                        &context,
+                        &template.config_path,
+                    )
+                    .wrap_err_with(|| template_error_context(template, field))?;
+                }
                 if shell_expand && input.contains('$') && Settings::get().env_shell_expand {
                     *input = expand_shell_vars(input, &vars, field, &template.config_path);
                 }

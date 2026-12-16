@@ -13,6 +13,7 @@ mkdir sub
 echo old >mix.exs
 echo old >sub/mix.lock
 cat >update <<'SH'
+#!/bin/sh
 set -eu
 test "$PACKAGE" = demo
 test -f mix.exs
@@ -43,6 +44,23 @@ assert "cat sub/mix.lock" "new"
   cd sub
   assert_fail_contains "mise deps upgrade hex" "unknown dependency upgrade provider"
 )
+printf '[deps]\ndisable = ["hex"]\n' >"$MISE_CONFIG_DIR/config.toml"
+assert_fail_contains "mise deps upgrade hex" "unknown dependency upgrade provider"
+rm "$MISE_CONFIG_DIR/config.toml"
+chmod +x update
+cat >mise.local.toml <<'TOML'
+[deps.hex.upgrade]
+files = ["update", "mix.exs", "sub/mix.lock"]
+run = "./update {{ get_env(name='GH_TOKEN', default='filtered') }}"
+TOML
+assert_contains "GH_TOKEN=sensitive mise deps upgrade hex --dry-run" "filtered"
+mise deps upgrade hex
+cat >mise.local.toml <<'TOML'
+[deps.hex.upgrade]
+files = ["mix.exs"]
+run = "{{ exec(command='echo should-not-run') }}"
+TOML
+assert_fail_contains "mise deps upgrade hex --dry-run" "upgrade.run"
 cat >mise.local.toml <<'TOML'
 [deps.hex]
 run = "true"
