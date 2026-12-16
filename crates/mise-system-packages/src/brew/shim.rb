@@ -457,6 +457,11 @@ class Pathname
   end
 
   def write_jar_script(target_jar, script_name, java_opts = "", java_version: nil)
+    # a launcher with no default JDK would only fail once it is run
+    if Language::Java.java_home(java_version).nil?
+      wanted = " matches Java #{java_version}" if java_version
+      raise "write_jar_script: no installed openjdk#{wanted}; the formula must depend on one"
+    end
     java_home = Language::Java.overridable_java_home_env(java_version)[:JAVA_HOME]
     (self + script_name.to_s).write_bash_script(
       %(export JAVA_HOME="#{java_home}"\n) +
@@ -888,15 +893,21 @@ module Language
   # The JAVA_HOME helpers from Library/Homebrew/language/java.rb, which formulae
   # pass to `write_env_script` and which `write_jar_script` uses.
   module Java
-    # The opt libexec of an installed openjdk: the unversioned one first, then
-    # the newest `openjdk@N`. `version` is a major ("21") or a minimum ("21+").
+    # The opt libexec of an installed openjdk. `version` is a major ("21") or a
+    # minimum ("21+"). One the formula depends on at run time comes first, since
+    # the receipt records it and prune keeps it; then, as in Homebrew, the
+    # unversioned one and the newest `openjdk@N`.
     def self.java_home(version = nil)
       can_be_newer = version.to_s.end_with?("+")
       wanted = version.to_i
       versioned = Dir.children((MISE_BREW_PREFIX + "opt").to_s)
         .grep(/\Aopenjdk@\d+\z/)
         .sort_by { |name| -name.split("@").last.to_i }
-      openjdk = ["openjdk", *versioned].map { |name| DependencyFormula.new(name) }.find do |dep|
+      formula = Formula.instance_variable_get(:@formula_subclass)
+      declared = (formula&.runtime_dependency_names || [])
+        .map { |name| name.split("/").last }
+        .grep(/\Aopenjdk(@\d+)?\z/)
+      openjdk = (declared + ["openjdk", *versioned]).uniq.map { |name| DependencyFormula.new(name) }.find do |dep|
         next false unless dep.installed?
         next true if wanted.zero?
         major = dep.version.major.to_s.to_i
@@ -1028,12 +1039,15 @@ class Formula
       name = spec.is_a?(Hash) ? spec.keys.first : spec
       return unless name.is_a?(String)
       declared_dependency_names << name
+      tags = spec.is_a?(Hash) ? Array(spec.values.first) : []
+      runtime_dependency_names << name if (tags & [:build, :test]).empty?
       if spec.is_a?(Hash) && Array(spec.values.first).include?(:recommended)
         BuildOptions.recommended << name.split("/").last
       end
     end
 
     def declared_dependency_names = (@declared_dependency_names ||= [])
+    def runtime_dependency_names = (@runtime_dependency_names ||= [])
     def uses_from_macos(*, **); end
     def keg_only(*); end
     def skip_clean(*); end

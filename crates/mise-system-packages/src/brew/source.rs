@@ -1428,6 +1428,74 @@ end
         Ok(())
     }
 
+    /// The JDK the formula depends on at run time wins over other installed
+    /// ones, and a jar launcher is not written without a matching one.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn shim_java_home_follows_runtime_dependencies() -> Result<()> {
+        let Some(ruby) = super::super::tap::test_ruby().await? else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("shim.rb");
+        let formula_rb = tmp.path().join("example.rb");
+        let buildpath = tmp.path().join("build");
+        mise_util::file::create_dir_all(&buildpath)?;
+        mise_util::file::write(&shim, SHIM_RB)?;
+        mise_util::file::create_dir_all(tmp.path().join("opt"))?;
+        for (name, version) in [("openjdk", "21.0.2"), ("openjdk@21", "21.0.1")] {
+            let keg = tmp.path().join("Cellar").join(name).join(version);
+            mise_util::file::create_dir_all(&keg)?;
+            std::os::unix::fs::symlink(&keg, tmp.path().join("opt").join(name))?;
+        }
+        let run = |body: &str| -> Result<std::process::Output> {
+            mise_util::file::write(
+                &formula_rb,
+                format!("class Example < Formula\n{body}\nend\n"),
+            )?;
+            Ok(std::process::Command::new(&ruby)
+                .arg(&shim)
+                .current_dir(&buildpath)
+                .env("MISE_BREW_PREFIX", tmp.path())
+                .env("MISE_BREW_CELLAR", tmp.path().join("Cellar"))
+                .env("MISE_BREW_FORMULA_FILE", &formula_rb)
+                .env("MISE_BREW_NAME", "example")
+                .env("MISE_BREW_VERSION", "1.0.0")
+                .env("MISE_BREW_PKG_VERSION", "1.0.0")
+                .env("MISE_BREW_BUILDPATH", &buildpath)
+                .env("MISE_BREW_CACHE", tmp.path().join("cache"))
+                .output()?)
+        };
+
+        for (depends_on, expected) in [
+            (r#"depends_on "openjdk@21""#, "opt/openjdk@21/"),
+            (r#"depends_on "openjdk@21" => :build"#, "opt/openjdk/"),
+        ] {
+            let output = run(&format!(
+                "  {depends_on}\n  def install\n    (prefix/\"home\").write(Language::Java.java_home(\"21\").to_s)\n  end"
+            ))?;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let home =
+                mise_util::file::read_to_string(tmp.path().join("Cellar/example/1.0.0/home"))?;
+            assert!(home.contains(expected), "{depends_on}: {home}");
+        }
+
+        let output = run(
+            "  def install\n    bin.write_jar_script libexec/\"app.jar\", \"app\", java_version: \"17\"\n  end",
+        )?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("no installed openjdk matches Java 17"),
+            "{stderr}"
+        );
+        Ok(())
+    }
+
     /// `bin.install` makes the installed file executable, as Homebrew does,
     /// but keeps it writable so a later `inreplace` works, even when the source was a plain download with mode 0644. Other
     /// directories keep the source's mode.
