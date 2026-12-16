@@ -423,6 +423,11 @@ A daemon gets neither your environment nor your home directory. Its
 paths: mise does not expand `~` for a daemon, and rejects a value that starts
 with `~` or is relative.
 
+Whoever can create or remove a daemon's `keep_alive_path_state` file, or a
+directory above it, decides when launchd starts the daemon, which may run as
+root. Put the file in a directory that only the account meant to signal the
+daemon can write, not in a shared one such as `/tmp`.
+
 ### Wait for a file before loading {#requires-paths}
 
 A daemon with `keep_alive = true` whose program is not installed yet would be
