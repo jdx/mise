@@ -122,6 +122,44 @@ def npm_env():
     return {"AUBE_MINIMUM_RELEASE_AGE_EXCLUDE": ",".join(pins)}
 
 
+def node_update(current, breaking, directory, env):
+    major = current.partition(".")[0]
+    request = "node" if breaking else "node@" + major
+    candidate = run(
+        "latest",
+        request,
+        "--minimum-release-age",
+        AGE,
+        directory=directory,
+        env=env,
+        capture=True,
+    ).strip()
+    if (
+        not candidate
+        or candidate == current
+        or (candidate.partition(".")[0] != major) != breaking
+    ):
+        return None
+    # The age cutoff may hide the existing pin. Use the Node backend's
+    # complete release order to avoid moving a fixture or major backwards.
+    releases = run(
+        "ls-remote",
+        "node",
+        "--minimum-release-age",
+        "0s",
+        directory=directory,
+        env=env,
+        capture=True,
+    ).splitlines()
+    seen_current = False
+    for release in releases:
+        if release == candidate:
+            return candidate if seen_current else None
+        if release == current or (current == major and release.startswith(major + ".")):
+            seen_current = True
+    return None
+
+
 def tools(group):
     directory = PROJECTS[group]
     pins = read(Path(directory) / "mise.toml")["tools"]
@@ -142,21 +180,20 @@ def tools(group):
     # Only the separate Node group may change this requirement.
     options = []
     if group.endswith("-breaking-node"):
+        target = node_update(pins["node"], True, directory, env)
+        if not target:
+            return
         names = ["node"]
-        exact = names
         if group == "benchmark-perf-breaking-node":
-            latest = run(
-                "latest", "node", directory=directory, env=env, capture=True
-            ).strip()
-            if latest.partition(".")[0] == pins["node"].partition(".")[0]:
-                return
-            exact = ["node@" + latest]
+            exact = ["node@" + target]
             options = ["--pin"]
+        else:
+            exact = ["node@" + target.partition(".")[0]]
     elif group == "benchmark-perf":
-        # Keep the exact benchmark pin, but ask the backend to resolve
-        # only the major line in use. A new major gets a different PR.
-        major = pins["node"].partition(".")[0]
-        exact = ["node@" + major, *(name for name in names if name != "node")]
+        target = node_update(pins["node"], False, directory, env)
+        exact = [name for name in names if name != "node"]
+        if target:
+            exact.append("node@" + target)
         options = ["--pin"]
     else:
         exact = [
