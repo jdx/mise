@@ -60,6 +60,7 @@ task runner tasks.
 - `tasks.<name>.tools.dotnet.runtime` (`string`): install a shared runtime instead of the sdk; the version is the runtime version. Choices: `"dotnet"`, `"aspnetcore"`, `"windowsdesktop"`.
 - `tasks.<name>.tools.dotnet-core` (`string | table`): the core dotnet tool.
 - `tasks.<name>.tools.dotnet-core.runtime` (`string`): install a shared runtime instead of the sdk; the version is the runtime version. Choices: `"dotnet"`, `"aspnetcore"`, `"windowsdesktop"`.
+- `tasks.<name>.enable_tools` (`string[]`): run the task with only these of the project's tools, on its `PATH` and in its cache key; the task's own `tools` are always included.
 - `tasks.<name>.matrix` (`table`, experimental): run the task once per combination of these tool versions, e.g. `{ node = ["20", "22"] }`.
 - `tasks.<name>.matrix.<key>` (`string[]`)
 - `tasks.<name>.hide` (`boolean`): do not display this task. Default: `false`.
