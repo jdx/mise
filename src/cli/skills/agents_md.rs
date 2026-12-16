@@ -25,7 +25,7 @@ pub(super) enum Outcome {
 /// that leads out of the project is refused.
 pub(super) fn add_pointer(root: &Path) -> Result<Outcome> {
     if let Some((path, target)) = pick_file(root)? {
-        return append(path, &target);
+        return append(root, path, &target);
     }
     let path = root.join("AGENTS.md");
     // only if it is still missing: a file that appeared since is appended to
@@ -39,7 +39,7 @@ pub(super) fn add_pointer(root: &Path) -> Result<Outcome> {
             Ok(Outcome::Created(path))
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => match pick_file(root)? {
-            Some((path, target)) => append(path, &target),
+            Some((path, target)) => append(root, path, &target),
             None => bail!("{} appeared and went away while writing it", path.display()),
         },
         Err(err) => Err(err).wrap_err_with(|| format!("creating {}", path.display())),
@@ -49,7 +49,7 @@ pub(super) fn add_pointer(root: &Path) -> Result<Outcome> {
 /// Appends [`POINTER`] to `target`, which `path` names, unless it is there.
 /// A read-only file that has it is fine; the file written is read again
 /// through the same handle.
-fn append(path: PathBuf, target: &Path) -> Result<Outcome> {
+fn append(root: &Path, path: PathBuf, target: &Path) -> Result<Outcome> {
     let has_marker = |content: &[u8]| content.windows(MARKER.len()).any(|w| w == MARKER);
     let content = std::fs::read(target).wrap_err_with(|| format!("reading {}", path.display()))?;
     if has_marker(&content) {
@@ -65,6 +65,16 @@ fn append(path: PathBuf, target: &Path) -> Result<Outcome> {
         .wrap_err_with(|| format!("reading {}", path.display()))?;
     if has_marker(&content) {
         return Ok(Outcome::Present(path));
+    }
+    // the guide may have been replaced since it was checked: write only to
+    // the file `path` still names, and only while that is in the project
+    let open = same_file::Handle::from_file(file.try_clone()?)?;
+    inside(root, &path)?;
+    if same_file::Handle::from_path(&path)? != open {
+        bail!(
+            "{} changed while mise was adding the line; run it again",
+            path.display()
+        );
     }
     // a blank line between the file's last line and the pointer
     let sep = match content.as_slice() {
@@ -90,19 +100,25 @@ fn pick_file(root: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
         if !path.is_file() {
             bail!("{} is not a file", path.display());
         }
-        // a link may lead to a file the project does not own, such as a
-        // shared guide or a dotfile, which only its owner should change
-        let target = path.canonicalize()?;
-        if !target.starts_with(root.canonicalize()?) {
-            bail!(
-                "{} links to {}, outside the project; add the line there by hand:\n{POINTER}",
-                path.display(),
-                target.display()
-            );
-        }
+        let target = inside(root, &path)?;
         return Ok(Some((path, target)));
     }
     Ok(None)
+}
+
+/// The file `path` leads to, if that is in the project. A link may lead to a
+/// file the project does not own, such as a shared guide or a dotfile, which
+/// only its owner should change.
+fn inside(root: &Path, path: &Path) -> Result<PathBuf> {
+    let target = path.canonicalize()?;
+    if !target.starts_with(root.canonicalize()?) {
+        bail!(
+            "{} links to {}, outside the project; add the line there by hand:\n{POINTER}",
+            path.display(),
+            target.display()
+        );
+    }
+    Ok(target)
 }
 
 #[cfg(test)]
