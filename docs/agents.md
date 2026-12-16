@@ -147,16 +147,18 @@ script.
 
 What mise takes over in a project that uses it:
 
-| Instead of                                    | Use                                                            |
-| --------------------------------------------- | -------------------------------------------------------------- |
-| nvm, pyenv, asdf                              | `[tools]` and [`mise use`](/cli/use.html)                      |
-| direnv and `.envrc`                           | `[env]` and [`mise set`](/cli/set.html)                        |
-| Makefile targets, `justfile` recipes, scripts | `[tasks]` and [`mise run`](/cli/run.html)                      |
-| Renovate or Dependabot for tool versions      | [`mise upgrade --bump --pr`](/cli/upgrade.html) (experimental) |
+| Instead of                                    | Use                                                                   |
+| --------------------------------------------- | --------------------------------------------------------------------- |
+| nvm, pyenv, asdf                              | `[tools]` and [`mise use`](/cli/use.html)                             |
+| direnv and `.envrc`                           | `[env]` and [`mise set`](/cli/set.html)                               |
+| Makefile targets, `justfile` recipes, scripts | `[tasks]` and [`mise run`](/cli/run.html)                             |
+| Renovate or Dependabot                        | [`mise upgrade --bump --pr --deps`](/cli/upgrade.html) (experimental) |
 
 npm, uv, cargo and the other package managers still install a project's
-packages; mise provides the tools that run them. A project that already
-standardizes on make or direnv keeps them until someone decides to move.
+packages; mise provides the tools that run them. With `--deps`, `mise upgrade`
+also refreshes existing Cargo, npm and uv lockfiles within the manifests'
+ranges, in the same pull request. A project that already standardizes on make
+or direnv keeps them until someone decides to move.
 
 To point an agent at this from `AGENTS.md` or `CLAUDE.md`, one line is enough:
 
