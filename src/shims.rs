@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::args::{BackendArg, ToolArg};
 use crate::backend::Backend;
+use crate::backend::backend_type::BackendType;
 use crate::config::{Config, ConfigMap, Settings, SettingsExt, load_command_wrappers};
 use crate::file::{GENERATED_SHELL_SHIM_HEADER, display_path, is_generated_shell_shim};
 use crate::lock_file::LockFile;
@@ -622,6 +623,7 @@ pub async fn reshim_for(
         &mise_bin,
         scope,
         &shims_to_stage,
+        &desired,
         &shim_mode,
         shim_version,
     )
@@ -647,7 +649,8 @@ async fn stage_shim_farm(
     shims_dir: &Path,
     mise_bin: &Path,
     scope: ShimScope,
-    desired: &BTreeSet<String>,
+    to_stage: &BTreeSet<String>,
+    desired: &HashSet<String>,
     shim_mode: &str,
     shim_version: &str,
 ) -> Result<tempfile::TempDir> {
@@ -661,10 +664,10 @@ async fn stage_shim_farm(
             )
         })?;
     write_shim_metadata(staging.path(), shim_mode, shim_version)?;
-    for shim in desired {
+    for shim in to_stage {
         add_shim(mise_bin, &staging.path().join(shim), shim)?;
     }
-    add_plugin_shims(staging.path(), scope).await?;
+    add_plugin_shims(staging.path(), scope, desired).await?;
     Ok(staging)
 }
 
@@ -679,42 +682,80 @@ fn write_shim_metadata(shims_dir: &Path, shim_mode: &str, shim_version: &str) ->
     Ok(())
 }
 
-async fn add_plugin_shims(shims_dir: &Path, scope: ShimScope) -> Result<()> {
+/// The launchers reshim publishes for plugins' own `shims/`, as (shim name, script to run).
+///
+/// A plugin keeps them while no version of it is installed, unless the name is in `desired`
+/// because another tool provides it: that name gets an ordinary mise shim instead.
+fn plugin_launchers(scope: ShimScope, desired: &HashSet<String>) -> Result<Vec<(String, PathBuf)>> {
+    let mut launchers = Vec::new();
     if !matches!(scope, ShimScope::User | ShimScope::Both) {
-        return Ok(());
+        return Ok(launchers);
     }
-    let mut jset = JoinSet::new();
-    let excluded = Settings::get().shims.exclude.clone();
+    let excluded = &Settings::get().shims.exclude;
+    let desired: HashSet<String> = desired.iter().map(|name| shim_name_key(name)).collect();
     // A plugin of a tool that a tool or backend filter excludes keeps its shims, as
     // other excluded tools do (see `get_desired_shims`).
+    // One name can list two backends, the recorded one and the replacement a backend filter
+    // resolves it to. Both are looked at, and the launchers written once.
     let plugins = backend::list()
         .into_iter()
         .chain(backend::list_installed_excluded_by_settings())
-        // A backend resolved earlier in this process can be cached in both lists, and two
-        // tasks writing the same plugin's shims would race.
-        .unique_by(|plugin| plugin.id().to_string());
-    for plugin in plugins {
-        let shims_dir = shims_dir.to_path_buf();
-        let excluded = excluded.clone();
-        jset.spawn(async move {
-            let Some(plugin_shims) = plugin_shims_dir(&dirs::PLUGINS, plugin.id()) else {
-                return Ok(());
-            };
-            if let Ok(files) = plugin_shims.read_dir() {
-                for bin in files {
-                    let bin = bin?;
-                    let bin_name = bin.file_name().into_string().unwrap();
-                    // Plugins publish straight into the shim farm without going through
-                    // get_desired_shims, so an excluded name would reappear on reshim.
-                    if shim_name_excluded(&excluded, &bin_name) {
-                        continue;
-                    }
-                    let symlink_path = shims_dir.join(bin_name);
-                    make_shim(&bin.path(), &symlink_path).await?;
-                }
-            }
-            Ok(())
+        .into_group_map_by(|plugin| plugin.id().to_string());
+    for (id, backends) in plugins {
+        let Some(plugin_shims) = plugin_shims_dir(&dirs::PLUGINS, &id) else {
+            continue;
+        };
+        let Ok(files) = plugin_shims.read_dir() else {
+            continue;
+        };
+        // Versions another backend installed under the same name are not the plugin's.
+        let installed = backends.iter().any(|backend| {
+            matches!(backend.get_type(), BackendType::Asdf | BackendType::Vfox)
+                && has_installed_version(backend.as_ref())
         });
+        for bin in files {
+            let bin = bin?;
+            let Ok(bin_name) = bin.file_name().into_string() else {
+                continue;
+            };
+            // Plugins publish straight into the shim farm without going through
+            // get_desired_shims, so an excluded name would reappear on reshim.
+            if shim_name_excluded(excluded, &bin_name)
+                || (!installed && desired.contains(&shim_name_key(&bin_name)))
+            {
+                continue;
+            }
+            launchers.push((bin_name, bin.path()));
+        }
+    }
+    Ok(launchers)
+}
+
+/// Whether any version listed for `backend` is really there. The listing keeps a `mise link`
+/// whose target is gone, so that it can still be seen and uninstalled.
+///
+/// A listed name is a directory name, not a version request (`system` or `a:b` are only names
+/// here), so it is looked up as it is.
+fn has_installed_version(backend: &dyn Backend) -> bool {
+    let ba = backend.ba();
+    backend.list_installed_versions().iter().any(|v| {
+        crate::install_layout::resolver::physical_dir(ba, v)
+            .unwrap_or_else(|| {
+                env::find_in_shared_installs(ba.installs_path().join(v), &ba.tool_dir_name(), v)
+            })
+            .exists()
+    })
+}
+
+async fn add_plugin_shims(
+    shims_dir: &Path,
+    scope: ShimScope,
+    desired: &HashSet<String>,
+) -> Result<()> {
+    let mut jset = JoinSet::new();
+    for (bin_name, target) in plugin_launchers(scope, desired)? {
+        let symlink_path = shims_dir.join(bin_name);
+        jset.spawn(async move { make_shim(&target, &symlink_path).await });
     }
     jset.join_all()
         .await
@@ -1902,7 +1943,23 @@ pub async fn get_shim_diffs(
         get_actual_shims(mise_bin, shims_dir),
         get_desired_shims(config, mise_bin, toolset, scope, strict_lazy_bins)
     );
-    let (actual_shims, desired_shims) = (actual_shims?, desired_shims?);
+    let (mut actual_shims, desired_shims) = (actual_shims?, desired_shims?);
+    // A plugin launcher that reshim would no longer publish is not the shim its name needs.
+    let launchers: HashSet<String> = plugin_launchers(scope, &desired_shims)?
+        .into_iter()
+        .map(|(name, _)| shim_name_key(&name))
+        .collect();
+    let stale: Vec<String> = desired_shims
+        .iter()
+        .filter(|name| {
+            !launchers.contains(&shim_name_key(name)) && is_plugin_launcher(&shims_dir.join(name))
+        })
+        .cloned()
+        .collect();
+    for name in stale {
+        actual_shims.current.remove(&name);
+        actual_shims.dedicated_present.remove(&name);
+    }
     let (missing, extra) = calculate_shim_diffs(
         &actual_shims,
         &desired_shims,
@@ -2362,6 +2419,16 @@ fn plugin_shim_contents(data_dir: &Path, fake_asdf_dir: &Path, target: &Path) ->
         fake_asdf_dir = fake_asdf_dir.display(),
         target = shell_escape::unix::escape(target.to_string_lossy()),
     )
+}
+
+/// Whether `path` is a launcher written by [`make_shim`].
+fn is_plugin_launcher(path: &Path) -> bool {
+    !path.is_symlink()
+        && path.is_file()
+        && read_file_prefix(path).is_ok_and(|contents| {
+            is_generated_shell_shim(&contents)
+                && String::from_utf8_lossy(&contents).contains("export ASDF_DATA_DIR=")
+        })
 }
 
 async fn make_shim(target: &Path, shim: &Path) -> Result<()> {
