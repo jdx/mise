@@ -12,7 +12,9 @@ use crate::config::config_file::config_trust_root;
 use crate::config::{self, Config};
 use crate::errors::Untrusted;
 use crate::file::display_path;
-use crate::toolset::{ResolveOptions, ToolRequest, ToolVersion, ToolsetBuilder, resolve_sub_base};
+use crate::toolset::{
+    ResolveOptions, ToolRequest, ToolVersion, ToolsetBuilder, names_a_release, resolve_sub_base,
+};
 use crate::version::VERSION_PLAIN;
 use mise_config::env::EnvDirective;
 
@@ -300,7 +302,8 @@ fn sort_by_precedence(
 /// run is deferred the same way. Anything else the resolver produced stands. For the two, only
 /// the cached version list can still answer, read from the cache alone while offline: the
 /// backend picks the version for the request from it, with the request's own options.
-/// An alias is expanded and a `sub-N:` subtracted first, from the cached latest for `latest`.
+/// The request is expanded first: an alias once, a `sub-N:` subtracted from the cached latest or
+/// base.
 async fn confirmed_version(
     config: &Arc<Config>,
     backend: &Arc<dyn Backend>,
@@ -310,12 +313,27 @@ async fn confirmed_version(
     if installed || tv.resolved_from_lockfile() || !(tv.is_unconfirmed() || tv.is_deferred()) {
         return Some(tv.version.clone());
     }
-    // The version handed back may still be an alias, or what one expands to. A `sub-N:` is
-    // subtracted from the cached latest or base first, leaving a prefix (`25`) to look up.
-    let expanded = config
-        .resolve_alias(backend, &tv.version)
-        .await
-        .unwrap_or_else(|_| tv.version.clone());
+    // The lookup starts from the request, expanded the way the resolver expands it, not from
+    // what came back, which may already be expanded or stripped. An explicit `prefix:` takes no
+    // alias; a `sub-N:` resolves its base's alias in `resolve_sub_base`.
+    let expanded = match &tv.request {
+        ToolRequest::Version { version, .. } => config
+            .resolve_alias(backend, version)
+            .await
+            .unwrap_or_else(|_| version.clone()),
+        ToolRequest::Prefix { prefix, .. } => format!("prefix:{prefix}"),
+        request => request.version(),
+    };
+    // What the alias names may need no lookup: a release, a ref, a path. This is the case the
+    // resolver hands back unexpanded when the tool's plugin is not installed.
+    let names_source = matches!(
+        expanded.split_once(':'),
+        Some(("ref" | "tag" | "branch" | "rev" | "path", _))
+    ) || expanded == "system";
+    if names_source || names_a_release(backend, &expanded) {
+        return Some(expanded);
+    }
+    // A `sub-N:` is subtracted from the cached latest or base first, leaving a prefix (`25`).
     let query = match expanded.split_once(':') {
         Some((part, base)) if part.starts_with("sub-") => {
             let sub = &part["sub-".len()..];
