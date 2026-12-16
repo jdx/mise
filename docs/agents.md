@@ -102,6 +102,69 @@ hook writes to a file instead of running `hook-env` itself. If the agent offers
 neither, the fallback is [shims on `PATH`](/ide-integration.html#adding-shims-to-path-default-shell)
 in the login profile, with the limits described above.
 
+## What mise covers in a project {#mise-status}
+
+An agent that knows mise only as a version manager reaches for direnv, a
+Makefile target or a setup script for work the project already gives to mise.
+`mise status` shows what the project in the current directory declares:
+
+```sh
+mise status
+```
+
+```text
+mise 2026.12.9 in ~/src/app
+
+Config files (lowest precedence first; `mise config ls`)
+  ~/.config/mise/config.toml  (global)
+  ~/src/app/mise.toml
+
+Tools (`mise ls --current`)
+  node    24.11.0 (requested 24)
+  python  3.13.1  missing
+  and 4 tools from global config
+
+Tasks (`mise run <task>`; `mise tasks ls`)
+  build  Build the app
+  test   Run the tests
+
+Environment (names only; `mise env` prints values)
+  sets: NODE_ENV, DATABASE_URL
+  loads: .env
+
+Lockfile
+  ~/src/app/mise.lock
+
+Next
+  `mise install` installs the missing tools.
+```
+
+It never prints an environment variable's value, and it lists an untrusted
+config without loading it or asking to trust it, so it is safe to run in a
+checkout nobody has reviewed. Versions resolve from what is installed and
+cached, without the network. `mise status --json` gives the same summary to a
+script.
+
+What mise takes over in a project that uses it:
+
+| Instead of                                    | Use                                                            |
+| --------------------------------------------- | -------------------------------------------------------------- |
+| nvm, pyenv, asdf                              | `[tools]` and [`mise use`](/cli/use.html)                      |
+| direnv and `.envrc`                           | `[env]` and [`mise set`](/cli/set.html)                        |
+| Makefile targets, `justfile` recipes, scripts | `[tasks]` and [`mise run`](/cli/run.html)                      |
+| Renovate or Dependabot for tool versions      | [`mise upgrade --bump --pr`](/cli/upgrade.html) (experimental) |
+
+npm, uv, cargo and the other package managers still install a project's
+packages; mise provides the tools that run them. A project that already
+standardizes on make or direnv keeps them until someone decides to move.
+
+To point an agent at this from `AGENTS.md` or `CLAUDE.md`, one line is enough:
+
+```md
+This project uses mise for its tools, environment variables and tasks. Run
+`mise status` before adding a version manager, an `.envrc`, or a Makefile target.
+```
+
 ## The mise skill {#mise-skill}
 
 mise carries an agent skill named `mise` for the version that is running. Its

@@ -117,6 +117,7 @@ mod shim;
 mod skills;
 mod sponsors;
 mod ssh;
+mod status;
 mod sync;
 pub(crate) mod system;
 mod tasks;
@@ -401,6 +402,7 @@ pub(crate) enum Commands {
     Settings(settings::Settings),
     Shell(shell::Shell),
     Ssh(ssh::Ssh),
+    Status(status::Status),
     ShellAlias(shell_alias::ShellAlias),
     Skills(skills::Skills),
     Sponsors(sponsors::Sponsors),
@@ -479,6 +481,7 @@ impl Commands {
                 | Self::Settings(_)
                 | Self::Shell(_)
                 | Self::Ssh(_)
+                | Self::Status(_)
                 | Self::Usage(_)
                 | Self::Version(_)
         )
@@ -502,7 +505,7 @@ impl Commands {
     /// cleanup will run on the next ordinary command instead. The cleanup also
     /// loads the current directory's config, which `trust` and `untrust` are
     /// deciding about and so must not load. `lock --check` only reads the
-    /// lockfile, so it must not uninstall tools either.
+    /// lockfile, so it must not uninstall tools either, and `status` only reads.
     fn allows_tool_purgatory_auto_prune(&self) -> bool {
         !matches!(
             self,
@@ -514,6 +517,7 @@ impl Commands {
                 | Self::PublishSystemInstall(_)
                 | Self::Sbom(_)
                 | Self::Ssh(_)
+                | Self::Status(_)
                 | Self::ToolUpdate(_)
                 | Self::Trust(_)
                 | Self::Untrust(_)
@@ -611,6 +615,7 @@ impl Commands {
             Self::Settings(cmd) => Box::pin(cmd.run()),
             Self::Shell(cmd) => Box::pin(cmd.run()),
             Self::Ssh(cmd) => Box::pin(cmd.run()),
+            Self::Status(cmd) => Box::pin(cmd.run()),
             Self::ShellAlias(cmd) => Box::pin(cmd.run()),
             Self::Skills(cmd) => Box::pin(cmd.run()),
             Self::Sponsors(cmd) => Box::pin(async move { cmd.run() }),

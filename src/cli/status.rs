@@ -1,0 +1,394 @@
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use console::style;
+use eyre::Result;
+use itertools::Itertools;
+use serde::Serialize;
+
+use crate::config::{self, Config};
+use crate::errors::Untrusted;
+use crate::file::display_path;
+use crate::toolset::{ResolveOptions, ToolsetBuilder};
+use crate::version::VERSION_PLAIN;
+use mise_config::env::EnvDirective;
+
+/// Summarize what mise sets up here
+///
+/// Prints the config files that apply, the tools they select and whether each
+/// is installed, the tasks, the names of the environment variables `[env]`
+/// declares, the lockfiles, and any config left unloaded because it is not
+/// trusted. It is the first command to run in a project you have not seen,
+/// and the one to point a coding agent at.
+///
+/// `mise status` only reads. An untrusted config is listed, never loaded, and
+/// nothing asks to trust it, so the summary is safe to run in a checkout you
+/// have not read. Versions resolve from what is installed and cached, without
+/// the network. Environment variables are listed by name, with the files and
+/// scripts that set more; `mise env` prints the values. A trusted config loads
+/// as it does for any mise command, templates and `[env]` included.
+#[derive(Debug, usage_rs::Args)]
+#[usage(
+    verbatim_doc_comment,
+    example("mise status", help = "Summarize the project in the current directory"),
+    example(
+        "mise status --json",
+        help = "The same summary as JSON, for scripts and agents"
+    )
+)]
+pub(crate) struct Status {
+    /// Output in JSON format
+    #[usage(short = 'J', long)]
+    json: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct Report {
+    version: String,
+    cwd: Option<PathBuf>,
+    config_files: Vec<ConfigFileStatus>,
+    tools: Vec<ToolStatus>,
+    tasks: Vec<TaskStatus>,
+    /// Set only when the tasks could not be listed
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tasks_error: Option<String>,
+    env: EnvStatus,
+    lockfiles: Vec<PathBuf>,
+}
+
+#[derive(Debug, Serialize)]
+struct ConfigFileStatus {
+    path: PathBuf,
+    global: bool,
+    /// Whether mise loaded it. An untrusted config is skipped.
+    loaded: bool,
+    /// Why mise skipped it, and what would load it
+    #[serde(skip_serializing_if = "Option::is_none")]
+    untrusted: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ToolStatus {
+    name: String,
+    request: String,
+    version: String,
+    installed: bool,
+    source: String,
+    /// Whether the request comes from global config rather than the project
+    global: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct TaskStatus {
+    name: String,
+    description: String,
+    source: PathBuf,
+    global: bool,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct EnvStatus {
+    /// Variables `[env]` sets, in the order mise applies them
+    names: Vec<String>,
+    /// Variables `[env]` requires something else to set
+    required: Vec<String>,
+    /// Dotenv files `_.file` loads
+    files: Vec<String>,
+    /// Scripts `_.source` runs
+    scripts: Vec<String>,
+    /// Entries `_.path` adds to `PATH`
+    paths: Vec<String>,
+    /// Virtualenvs `_.python.venv` activates
+    venvs: Vec<String>,
+    /// Env plugins a config loads
+    modules: Vec<String>,
+}
+
+impl Status {
+    pub(crate) async fn run(self) -> Result<()> {
+        // Reading is not consent: an untrusted config is reported, never loaded or prompted for.
+        config::config_file::require_strict_trust();
+        config::skip_untrusted_configs();
+        let config = Config::get().await?;
+        let report = report(&config).await?;
+        if self.json {
+            miseprintln!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print_report(&report)?;
+        }
+        Ok(())
+    }
+}
+
+async fn report(config: &Arc<Config>) -> Result<Report> {
+    let skipped = config::skipped_untrusted_configs_with_reasons();
+    // Lowest precedence first, as `mise config ls` prints them.
+    let mut config_files = config
+        .config_files
+        .keys()
+        .rev()
+        .map(|path| ConfigFileStatus {
+            path: path.clone(),
+            global: config::is_global_config(path),
+            loaded: true,
+            untrusted: None,
+        })
+        .collect_vec();
+    config_files.extend(skipped.iter().map(|(path, why)| ConfigFileStatus {
+        path: path.clone(),
+        global: config::is_global_config(path),
+        loaded: false,
+        untrusted: Some(untrusted_note(path, why)),
+    }));
+
+    // Like `hook-env`: what is installed or cached decides, and nothing is fetched.
+    let ts = ToolsetBuilder::new()
+        .with_resolve_options(ResolveOptions {
+            offline: true,
+            ..Default::default()
+        })
+        .build(config)
+        .await?;
+    let tools = ts
+        .list_current_versions()
+        .into_iter()
+        .map(|(backend, tv)| ToolStatus {
+            installed: backend.is_version_installed(config, &tv, true),
+            global: tv
+                .request
+                .source()
+                .path()
+                .is_none_or(config::is_global_config),
+            name: tv.ba().short.clone(),
+            request: tv.request.version(),
+            source: tv.request.source().to_string(),
+            version: tv.version.clone(),
+        })
+        .collect();
+
+    let (tasks, tasks_error) = match config.tasks().await {
+        Ok(tasks) => (
+            tasks
+                .values()
+                .filter(|t| !t.hide)
+                .map(|t| TaskStatus {
+                    name: if t.display_name.is_empty() {
+                        t.name.clone()
+                    } else {
+                        t.display_name.clone()
+                    },
+                    description: t.description.clone(),
+                    source: t.config_source.clone(),
+                    global: t.global,
+                })
+                .collect(),
+            None,
+        ),
+        Err(err) => (vec![], Some(format!("{err:#}"))),
+    };
+
+    let mut env = EnvStatus::default();
+    for cf in config.config_files.values().rev() {
+        for directive in cf.env_entries()? {
+            env.add(directive);
+        }
+    }
+
+    let monorepo_root = config.monorepo_root();
+    let lockfiles = config
+        .config_files
+        .keys()
+        .rev()
+        .filter(|path| !config::is_global_config(path))
+        .map(|path| crate::lockfile::lockfile_path_for_config(path, monorepo_root.as_deref()).0)
+        .filter(|lockfile| lockfile.is_file())
+        .unique()
+        .collect();
+
+    Ok(Report {
+        version: VERSION_PLAIN.to_string(),
+        cwd: crate::dirs::CWD.clone(),
+        config_files,
+        tools,
+        tasks,
+        tasks_error,
+        env,
+        lockfiles,
+    })
+}
+
+fn untrusted_note(path: &Path, why: &Untrusted) -> String {
+    match why {
+        Untrusted::NotTrusted => format!(
+            "not trusted: read it, then run `mise trust {}`",
+            shell_words::quote(&display_path(path))
+        ),
+        _ => why.remedy(path),
+    }
+}
+
+impl EnvStatus {
+    fn add(&mut self, directive: EnvDirective) {
+        fn push(list: &mut Vec<String>, item: String) {
+            if !list.contains(&item) {
+                list.push(item);
+            }
+        }
+        match directive {
+            EnvDirective::Val(key, ..)
+            | EnvDirective::Default(key, ..)
+            | EnvDirective::Age { key, .. } => push(&mut self.names, key),
+            EnvDirective::Required(key, _) => push(&mut self.required, key),
+            // A later config can remove what an earlier one set.
+            EnvDirective::Rm(key, _) => self.names.retain(|k| *k != key),
+            EnvDirective::File(file, _) => push(&mut self.files, file),
+            EnvDirective::FileGroup(files, _) => {
+                for file in files {
+                    push(&mut self.files, file);
+                }
+            }
+            EnvDirective::Source(script, _) => push(&mut self.scripts, script),
+            EnvDirective::Path(path, _) => push(&mut self.paths, path),
+            EnvDirective::PythonVenv { path, .. } => push(&mut self.venvs, path),
+            EnvDirective::Module(name, ..) => push(&mut self.modules, name),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.names.is_empty()
+            && self.required.is_empty()
+            && self.files.is_empty()
+            && self.scripts.is_empty()
+            && self.paths.is_empty()
+            && self.venvs.is_empty()
+            && self.modules.is_empty()
+    }
+}
+
+/// One line standing in for what global config adds, which is the same in every project.
+fn global_summary(what: &str, count: usize) -> String {
+    let s = if count == 1 { "" } else { "s" };
+    format!("and {count} {what}{s} from global config")
+}
+
+fn heading(title: &str) -> Result<()> {
+    miseprintln!("\n{}", style(title).bold());
+    Ok(())
+}
+
+fn print_report(report: &Report) -> Result<()> {
+    let here = report
+        .cwd
+        .as_deref()
+        .map(display_path)
+        .unwrap_or_else(|| "?".into());
+    miseprintln!("mise {} in {here}", report.version);
+
+    let project_configs = report
+        .config_files
+        .iter()
+        .filter(|c| !c.global && c.loaded)
+        .count();
+    heading("Config files (lowest precedence first; `mise config ls`)")?;
+    if report.config_files.is_empty() {
+        miseprintln!("  none");
+    }
+    for cf in &report.config_files {
+        let note = match (&cf.untrusted, cf.global) {
+            (Some(why), _) => format!("  skipped, {why}"),
+            (None, true) => "  (global)".into(),
+            (None, false) => String::new(),
+        };
+        miseprintln!("  {}{note}", display_path(&cf.path));
+    }
+    if project_configs == 0 && report.config_files.iter().all(|c| c.loaded) {
+        miseprintln!("  No project config here. `mise use <tool>@<version>` creates mise.toml.");
+    }
+
+    heading("Tools (`mise ls --current`)")?;
+    let (global_tools, tools): (Vec<_>, Vec<_>) = report.tools.iter().partition(|t| t.global);
+    if tools.is_empty() {
+        miseprintln!("  none from the project");
+    }
+    let width = tools.iter().map(|t| t.name.len()).max().unwrap_or(0);
+    for tool in &tools {
+        let request = if tool.request == tool.version {
+            String::new()
+        } else {
+            format!(" (requested {})", tool.request)
+        };
+        let state = if tool.installed {
+            String::new()
+        } else {
+            format!("  {}", style("missing").yellow())
+        };
+        miseprintln!("  {:width$}  {}{request}{state}", tool.name, tool.version);
+    }
+    if !global_tools.is_empty() {
+        miseprintln!("  {}", global_summary("tool", global_tools.len()));
+    }
+
+    heading("Tasks (`mise run <task>`; `mise tasks ls`)")?;
+    if let Some(err) = &report.tasks_error {
+        miseprintln!("  could not list tasks: {err}");
+    }
+    let (global_tasks, tasks): (Vec<_>, Vec<_>) = report.tasks.iter().partition(|t| t.global);
+    if report.tasks_error.is_none() && tasks.is_empty() {
+        miseprintln!("  none from the project");
+    }
+    let width = tasks.iter().map(|t| t.name.len()).max().unwrap_or(0);
+    for task in &tasks {
+        let description = task.description.lines().next().unwrap_or_default();
+        let line = format!("  {:width$}  {description}", task.name);
+        miseprintln!("{}", line.trim_end());
+    }
+    if !global_tasks.is_empty() {
+        miseprintln!("  {}", global_summary("task", global_tasks.len()));
+    }
+
+    heading("Environment (names only; `mise env` prints values)")?;
+    let env = &report.env;
+    if env.is_empty() {
+        miseprintln!("  none");
+    }
+    let rows: [(&str, &Vec<String>); 7] = [
+        ("sets", &env.names),
+        ("requires", &env.required),
+        ("loads", &env.files),
+        ("sources", &env.scripts),
+        ("adds to PATH", &env.paths),
+        ("venv", &env.venvs),
+        ("plugins", &env.modules),
+    ];
+    for (label, items) in rows {
+        if !items.is_empty() {
+            miseprintln!("  {label}: {}", items.join(", "));
+        }
+    }
+
+    if project_configs > 0 {
+        heading("Lockfile")?;
+        if report.lockfiles.is_empty() {
+            miseprintln!("  none (`mise lock` writes one)");
+        }
+        for lockfile in &report.lockfiles {
+            miseprintln!("  {}", display_path(lockfile));
+        }
+    }
+
+    let mut next = BTreeSet::new();
+    if report.config_files.iter().any(|c| c.untrusted.is_some()) {
+        next.insert("Untrusted config was skipped: read it before trusting it.");
+    }
+    if report.tools.iter().any(|t| !t.installed) {
+        next.insert("`mise install` installs the missing tools.");
+    }
+    if !next.is_empty() {
+        heading("Next")?;
+        for line in next {
+            miseprintln!("  {line}");
+        }
+    }
+    Ok(())
+}

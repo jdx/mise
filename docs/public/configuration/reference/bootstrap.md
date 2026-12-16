@@ -192,6 +192,8 @@ is `success` or `failure`.
 - `bootstrap.repos.<key>.filter` (`string`): partial clone filter passed to `git clone --filter`, such as `blob:none`; applies to the first clone only.
 - `bootstrap.repos.<key>.depth` (`integer`): shallow clone depth passed to `git clone --depth`; applies to the first clone only.
 - `bootstrap.repos.<key>.submodules` (`boolean`): clone with `--recurse-submodules`; applies to the first clone only.
+- `bootstrap.repos.<key>.bare` (`boolean`): clone with `--bare`, so the path is the repository itself with no working tree; `update` runs `git fetch` in it. Cannot be combined with `ref` or `submodules`.
+- `bootstrap.repos.<key>.config` (`string | string[]`): git config for the new repository as `key=value`, or a list of them, passed to `git clone --config`; applies to the first clone only.
 - `bootstrap.repos.<key>.optional` (`boolean`): when git cannot clone or update this repository, warn and go on with the run instead of stopping it.
 - `bootstrap.macos` (`table`): macOS-specific bootstrap config.
 - `bootstrap.macos.command_line_tools` (`boolean`): install the Xcode Command Line Tools (git, clang) with softwareupdate when they are missing, before system packages; works without a GUI, unlike `xcode-select --install`.
@@ -511,6 +513,9 @@ is `success` or `failure`.
 - `bootstrap.secrets.<key>.env` (`string`): environment variable that provides this secret's value.
 - `bootstrap.secrets.<key>.description` (`string`): human-readable description shown in status output and prompts.
 - `bootstrap.secrets.<key>.allow_empty` (`boolean`): accept an empty value; empty values are rejected by default. Default: `false`.
+- `bootstrap.secrets.<key>.fnox` (`string`): name of a fnox secret to fetch with `fnox get` when the environment variable is unset or
+empty; fnox runs only when a template needs the value.
+- `bootstrap.secrets.<key>.fnox_profile` (`string`): fnox profile for `fnox`; defaults to FNOX_PROFILE, then "default".
 - `bootstrap.groups` (`table`): Linux groups that bootstrap creates or removes, keyed by group name.
 - `bootstrap.groups.<key>` (`table`): local Linux or macOS group that bootstrap creates, updates, or removes.
 - `bootstrap.groups.<key>.state` (`string`): whether the group should exist. Choices: `"present"`, `"absent"`. Default: `"present"`.
@@ -1254,6 +1259,15 @@ GITHUB_TOKEN = "GITHUB_TOKEN"
 [bootstrap.secrets.NPM_TOKEN]
 env = "NPM_TOKEN"
 description = "Token for the private registry"
+```
+
+### `bootstrap.secrets.<key>.fnox_profile`
+
+```toml
+[bootstrap.secrets.NPM_TOKEN]
+env = "NPM_TOKEN"
+fnox = "NPM_TOKEN"
+fnox_profile = "prod"
 ```
 
 ### `bootstrap.groups`

@@ -1,28 +1,31 @@
 ---
 name: mise
-description: Read, change or debug a project's mise setup, including the tools, env, vars, tasks, hooks and settings in mise.toml, and running commands or tasks through mise. Use when a repository has mise.toml, .mise.toml, mise.lock, .tool-versions or a mise-tasks directory, before editing any of them, and when a mise command fails.
+description: Read, change or debug a project's mise setup, including the tools, env, vars, tasks, hooks and settings in mise.toml, and running commands or tasks through mise. Use when a repository has mise.toml, .mise.toml, mise.lock, .tool-versions or a mise-tasks directory, before editing any of them, before adding a version manager, direnv, make or just there, and when a mise command fails.
 ---
 
 # mise
 
-mise installs a project's tools, sets its environment variables and runs its tasks, all from `mise.toml`. This skill ships inside mise and describes the version that is running; `mise version` prints it. Where it is silent, trust `mise <command> --help` over memory: the help comes from the same binary. <https://mise.jdx.dev> describes the newest release, which may be newer than the mise here.
+mise installs a project's tools, sets its environment variables and runs its tasks, all from `mise.toml`, in place of nvm or pyenv, direnv, and make or just. Use what `mise.toml` declares: run a task, not the command it wraps, and add tools, variables and tasks there (commands below), not to a `.envrc`, `Makefile` or `justfile` the project does not already use. npm, uv and cargo still install packages. `mise status` lists all of it, and any untrusted config it skipped.
+
+This skill ships inside mise and matches the running version (`mise version`). Where it is silent, trust `mise <command> --help` over memory; <https://mise.jdx.dev> may describe a newer release.
 
 ## Ask mise instead of parsing mise.toml
 
 One file is not the configuration. mise merges the global config, every `mise.toml` from the filesystem root down to the current directory, `mise.local.toml` and environment files, and a request such as `latest` or `24` only becomes a version when mise resolves it. Run these from the directory you are working in:
 
-| Question                                                 | Command                                                |
-| -------------------------------------------------------- | ------------------------------------------------------ |
-| Which config files apply, lowest precedence first        | `mise config ls`                                       |
-| What each key of a file does, and which keys are ignored | `mise config explain`                                  |
-| Which tools are selected, and the version each resolved  | `mise ls --current --json`                             |
-| Which executable a command name runs                     | `mise which node`                                      |
-| The environment a command gets, with `PATH`              | `mise env --json`                                      |
-| Each `[env]` variable and the file that sets it          | `mise set`                                             |
-| Each `[vars]` value and the file that sets it            | `mise vars`                                            |
-| The effective value of a setting                         | `mise settings get jobs`                               |
-| The tasks, and everything about one of them              | `mise tasks ls --json`, `mise tasks info build --json` |
-| What is wrong with the setup                             | `mise doctor`                                          |
+| Question                                                 | Command                        |
+| -------------------------------------------------------- | ------------------------------ |
+| Which config files apply, lowest precedence first        | `mise config ls`               |
+| What each key of a file does, and which keys are ignored | `mise config explain`          |
+| Which tools are selected, and the version each resolved  | `mise ls --current --json`     |
+| Which executable a command name runs                     | `mise which node`              |
+| The environment a command gets, with `PATH`              | `mise env --json`              |
+| Each `[env]` variable and the file that sets it          | `mise set`                     |
+| Each `[vars]` value and the file that sets it            | `mise vars`                    |
+| The effective value of a setting                         | `mise settings get jobs`       |
+| The tasks                                                | `mise tasks ls --json`         |
+| Everything about one task                                | `mise tasks info build --json` |
+| What is wrong with the setup                             | `mise doctor`                  |
 
 `mise env`, `mise set` and `mise vars` print real values, secrets included. Do not paste their output anywhere.
 
@@ -37,6 +40,7 @@ mise set NODE_ENV=test      # set an [env] variable
 mise unset NODE_ENV         # remove it
 mise settings --local jobs=4
 mise tasks add lint -- cargo clippy
+mise upgrade --bump --pr    # experimental: a PR that upgrades the tools
 ```
 
 By default they write the shared `mise.toml`. `mise.local.toml` holds one person's overrides and is not committed, so write there only when asked: `mise use --env local node@25`. `mise unuse` is the exception: it edits the first config that declares the tool, which can be `mise.local.toml`, so name the file when that matters: `mise unuse --path mise.toml node`.

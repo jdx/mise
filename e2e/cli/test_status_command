@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+
+# An untrusted config is listed, never loaded: its templates do not run and its
+# tasks and variables are not reported.
+mkdir untrusted
+cat >untrusted/mise.toml <<'EOF'
+[env]
+FROM_UNTRUSTED = "{{ exec(command='touch ran') }}"
+
+[tasks.untrusted_task]
+run = "echo untrusted"
+EOF
+(
+  cd untrusted || exit 1
+  # The harness trusts the test directory, and mise trusts config in CI.
+  export MISE_TRUSTED_CONFIG_PATHS=""
+  unset CI GITHUB_ACTIONS GITHUB_ACTION
+  assert_contains "mise status </dev/null" "skipped, not trusted"
+  assert_contains "mise status" "Untrusted config was skipped"
+  assert_not_contains "mise status" "untrusted_task"
+  assert_not_contains "mise status" "FROM_UNTRUSTED"
+  assert "mise status --json | jq -r '.config_files[] | select(.loaded | not) | .untrusted != null'" "true"
+  [[ ! -e ran ]] || fail "mise status ran a template from an untrusted config"
+)
+
+cat >mise.toml <<'EOF'
+[tools]
+jq = "1.7.1"
+
+[env]
+SECRET_TOKEN = "hunter2"
+NODE_ENV = "development"
+_.file = ".env.local"
+_.path = ["./bin"]
+
+[tasks.build]
+description = "Build the project"
+run = "echo building"
+EOF
+
+assert_contains "mise status" "jq  1.7.1  missing"
+assert_contains "mise status" "mise install"
+assert_contains "mise status" "build  Build the project"
+assert_contains "mise status" "sets: SECRET_TOKEN, NODE_ENV"
+assert_contains "mise status" "loads: .env.local"
+assert_contains "mise status" "adds to PATH: ./bin"
+# names only, never a value
+assert_not_contains "mise status" "hunter2"
+assert_not_contains "mise status --json" "hunter2"
+
+assert "mise status --json | jq -r '.tools[] | select(.name == \"jq\") | .installed'" "false"
+assert "mise status --json | jq -r '.tasks | map(.name) | join(\",\")'" "build"
+assert "mise status --json | jq -r '.env.names | join(\",\")'" "SECRET_TOKEN,NODE_ENV"
