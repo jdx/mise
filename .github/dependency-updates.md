@@ -10,8 +10,10 @@ mise run deps:updates --apply npm-regular
 python3 -m unittest discover -s scripts/upgrades
 ```
 
-The default command lists groups and the direct requirements that would change.
-An empty list means the group can still refresh locks. Use `--apply` in a clean
+The default command lists groups and proposed direct package requirements.
+Tool groups always show an empty list. Applying one can change tool pins in
+`mise.toml`, including the benchmark fixtures. Any empty group can still
+refresh locks. Use `--apply` in a clean
 checkout to write one group. Inspect the diff and run the project's checks
 before merging. The task does not commit, push or merge.
 
