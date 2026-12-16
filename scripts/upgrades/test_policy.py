@@ -82,7 +82,7 @@ class Policy(unittest.TestCase):
 
     @patch.object(policy, "run")
     def test_nested_configs_are_isolated(self, run):
-        policy.tools("benchmark-sub")
+        policy.tools("benchmark-sub-breaking-node")
         env = run.call_args.kwargs["env"]
         self.assertIn(
             "benchmarks/large-fixture/mise.toml", env["MISE_IGNORED_CONFIG_PATHS"]
@@ -112,6 +112,56 @@ class Policy(unittest.TestCase):
                 self.assertEqual(
                     path.read_text(), before if "churn" in after else after
                 )
+
+    @patch.object(policy, "run")
+    def test_node_major_is_separate(self, run):
+        policy.tools("tools")
+        self.assertEqual([c.args[0] for c in run.call_args_list], ["lock"])
+        self.assertIn("node", run.call_args.args)
+        run.reset_mock()
+        policy.tools("tools-breaking-node")
+        self.assertEqual(
+            run.call_args_list[0].args,
+            ("upgrade", "--no-global", "--no-prune", "--bump", "node"),
+        )
+
+    def test_restore_aube_group_on_tool_mismatch(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as tmp, patch.object(policy, "ROOT", Path(tmp)):
+            files = [
+                Path(tmp) / name for name in ("Cargo.toml", "Cargo.lock", "mise.lock")
+            ]
+            for path in files:
+                path.write_bytes(b"original")
+
+            def mismatch(*args):
+                for path in files:
+                    path.write_bytes(b"updated")
+                raise ValueError("mismatch")
+
+            with (
+                patch.object(policy, "refresh", side_effect=mismatch),
+                self.assertRaises(ValueError),
+            ):
+                policy.packages("cargo", "aube", [])
+            self.assertTrue(all(path.read_bytes() == b"original" for path in files))
+
+    def test_consolidate_duplicate_crate(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as tmp, patch.object(policy, "ROOT", Path(tmp)):
+            path = Path(tmp) / "Cargo.lock"
+            one = '[[package]]\nname="usage-lib"\nversion="1.0.0"\nsource="registry+https://github.com/rust-lang/crates.io-index"\n'
+            two = one.replace("1.0.0", "2.0.0")
+            path.write_text(one + two)
+            with patch.object(
+                policy, "run", side_effect=lambda *args: path.write_text(two)
+            ):
+                policy.packages("cargo", "usage", [])
+            self.assertEqual(path.read_text(), two)
 
     def test_existing_npm_pins_are_exact(self):
         pins = policy.npm_env()["AUBE_MINIMUM_RELEASE_AGE_EXCLUDE"].split(",")
