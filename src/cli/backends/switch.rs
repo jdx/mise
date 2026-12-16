@@ -598,7 +598,9 @@ impl Snapshot {
         } else {
             lockfile.to_path_buf()
         };
-        let sidecars = lockfile::sidecar_root(&target);
+        // The directory the lockfile records, which a relock prunes, even when
+        // it is not the one this config mode would choose for a new lockfile.
+        let sidecars = lockfile::recorded_sidecar_dir(&target);
         let sidecar_snapshot =
             if lockfile::symlink_below(target.parent().unwrap_or(Path::new(".")), &sidecars)
                 .is_some()
@@ -729,6 +731,39 @@ mod tests {
 
         assert!(sidecars.is_dir());
         assert_eq!(std::fs::read_dir(&sidecars).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn snapshot_restore_keeps_graphs_in_the_layout_the_lockfile_records() {
+        // A lockfile written as the global config dir keeps its graphs in
+        // `locks/`, which a project relock prunes; rollback must restore them.
+        let temp = tempfile::tempdir().unwrap();
+        let lockfile = temp.path().join("project/mise.lock");
+        let graph = temp.path().join("project/locks/npm-fixture/1.0.0");
+        std::fs::create_dir_all(&graph).unwrap();
+        std::fs::write(graph.join("aube-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+        std::fs::write(graph.join("package.json"), "{}").unwrap();
+        let content = format!(
+            "[[tools.\"npm:fixture\"]]\nversion = \"1.0.0\"\naube = {{ path = \"locks/npm-fixture/1.0.0\", digest = \"sha256:{}\" }}\n",
+            "0".repeat(64)
+        );
+        std::fs::write(&lockfile, &content).unwrap();
+        assert_ne!(
+            lockfile::sidecar_root(&lockfile),
+            graph.parent().unwrap().parent().unwrap()
+        );
+        let snapshot = Snapshot::take(&lockfile, Some(content.clone())).unwrap();
+        assert_eq!(snapshot.sidecars, temp.path().join("project/locks"));
+
+        std::fs::remove_dir_all(temp.path().join("project/locks")).unwrap();
+        std::fs::write(&lockfile, "").unwrap();
+        snapshot.restore().unwrap();
+
+        assert_eq!(std::fs::read_to_string(&lockfile).unwrap(), content);
+        assert_eq!(
+            std::fs::read_to_string(graph.join("aube-lock.yaml")).unwrap(),
+            "lockfileVersion: '9.0'\n"
+        );
     }
 
     #[cfg(unix)]

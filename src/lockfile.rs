@@ -1275,6 +1275,16 @@ impl Lockfile {
     }
 }
 
+/// Where mise keeps the sidecars of the lockfile at `target`, which is not
+/// followed if it is a symlink: the directory its entries record, or
+/// [`sidecar_root`] for a lockfile that records none.
+pub fn recorded_sidecar_dir(target: &Path) -> PathBuf {
+    match Lockfile::read(target) {
+        Ok(lockfile) => graph::recorded_sidecar_root(target, lockfile.sidecar_dirs()),
+        Err(_) => sidecar_root(target),
+    }
+}
+
 /// Where mise keeps the sidecars of a lockfile. A symlinked lockfile keeps
 /// them beside its target, as [`Lockfile::read`] does.
 pub fn sidecar_dir_for(lockfile: &Path) -> Result<PathBuf> {
@@ -1283,10 +1293,7 @@ pub fn sidecar_dir_for(lockfile: &Path) -> Result<PathBuf> {
     } else {
         lockfile.to_path_buf()
     };
-    let root = match Lockfile::read(&target) {
-        Ok(lockfile) => graph::recorded_sidecar_root(&target, lockfile.sidecar_dirs()),
-        Err(_) => sidecar_root(&target),
-    };
+    let root = recorded_sidecar_dir(&target);
     Ok(if root.is_absolute() {
         root
     } else {
