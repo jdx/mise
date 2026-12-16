@@ -3,6 +3,7 @@ use eyre::Result;
 mod add;
 mod install;
 mod remove;
+pub(super) mod upgrade;
 
 /// [experimental] Manage project dependencies
 ///
@@ -42,6 +43,7 @@ enum Commands {
     Add(add::DepsAdd),
     Install(install::DepsInstall),
     Remove(remove::DepsRemove),
+    Upgrade(upgrade::DepsUpgrade),
 }
 
 impl Commands {
@@ -50,12 +52,17 @@ impl Commands {
             Self::Add(cmd) => cmd.run().await,
             Self::Install(cmd) => cmd.run().await,
             Self::Remove(cmd) => cmd.run().await,
+            Self::Upgrade(cmd) => cmd.run().await,
         }
     }
 }
 
 impl Deps {
-    pub(crate) async fn run(self) -> Result<()> {
+    pub(crate) async fn run(mut self) -> Result<()> {
+        // The flattened install flags also accept `mise deps --dry-run upgrade`.
+        if let Some(Commands::Upgrade(cmd)) = &mut self.command {
+            cmd.dry_run |= self.install.dry_run;
+        }
         let cmd = self.command.unwrap_or(Commands::Install(self.install));
 
         cmd.run().await

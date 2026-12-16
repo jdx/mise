@@ -6671,6 +6671,27 @@ such as `npm:lodash`.
         arg <PACKAGES>… help="Packages to remove, such as `npm:lodash`" var=#true
         example "mise deps remove npm:lodash" help="Remove lodash from package.json"
     }
+    cmd upgrade help="Refresh existing Cargo, npm and uv lockfiles within the project's version ranges" effect=write {
+        long_help #"""
+Refresh existing Cargo, npm and uv lockfiles within the project's version ranges
+
+Looks for each manifest and lockfile together in the current directory.
+Cargo and uv run in the mise environment. The npm provider uses embedded
+aube for npm, pnpm, Bun, Yarn and aube lockfiles. No external JavaScript
+package manager is required. This does not install packages or upgrade tools.
+
+Aube writes npm v3 and pnpm v9 lockfiles. Updating an older lockfile can
+make it unreadable by older clients such as npm 6.
+"""#
+        flag "-n --dry-run" help="List the commands without running them"
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg "[PROVIDER]" help="Update only this provider's lockfile" required=#false {
+            choices cargo npm uv
+        }
+        example "mise deps upgrade" help="Update all supported lockfiles here"
+        example "mise deps upgrade npm" help="Update the JavaScript lockfile with embedded aube"
+        example "mise deps upgrade uv" help="Update only uv.lock"
+    }
     example "mise deps" help="Run every provider that is out of date"
     example "mise deps install npm --explain" help="Show why the npm provider would or would not run"
     example "mise deps --monorepo" help="Include providers from every monorepo config root"
