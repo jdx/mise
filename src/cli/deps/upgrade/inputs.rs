@@ -21,7 +21,7 @@ impl ProjectLock {
                     }
                 }
                 local_manifests(&mut files, repo, |path, files| {
-                    cargo_paths(path, repo, files)
+                    cargo_paths(path, root, repo, files)
                 })?;
             }
             "uv" => {
@@ -158,7 +158,15 @@ fn values(value: Option<&Value>) -> impl Iterator<Item = &Value> {
         .flat_map(|table| table.values())
 }
 
-fn cargo_paths(path: &Path, repo: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+fn inherits_workspace(table: &toml::Table) -> bool {
+    table.get("workspace").and_then(Value::as_bool) == Some(true)
+        || table
+            .values()
+            .filter_map(Value::as_table)
+            .any(inherits_workspace)
+}
+
+fn cargo_paths(path: &Path, root: &Path, repo: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     let dir = path.parent().expect("absolute path");
     let doc = read(path)?;
     let base = if path.ends_with("Cargo.toml") {
@@ -168,10 +176,10 @@ fn cargo_paths(path: &Path, repo: &Path, files: &mut Vec<PathBuf>) -> Result<()>
             .and_then(Value::as_str)
         {
             files.push(dir.join(workspace).join("Cargo.toml"));
-        } else if !doc.contains_key("workspace") {
-            // Path dependencies can inherit from a different workspace
-            // without an explicit package.workspace. Follow its manifest
-            // through the same tracked-input walk as an explicit parent.
+        } else if !doc.contains_key("workspace") && inherits_workspace(&doc) {
+            // Cargo can resolve workspace = true for a path dependency
+            // even when the parent does not list it as a member. Without
+            // inheritance, an unrelated ancestor need not be tracked.
             for ancestor in dir.ancestors().skip(1).take_while(|p| p.starts_with(repo)) {
                 let parent = ancestor.join("Cargo.toml");
                 if parent.is_file() && read(&parent)?.contains_key("workspace") {
@@ -219,7 +227,9 @@ fn cargo_paths(path: &Path, repo: &Path, files: &mut Vec<PathBuf>) -> Result<()>
         base
     };
     let workspace = doc.get("workspace").and_then(Value::as_table);
-    if let Some(ws) = workspace {
+    // Only the workspace being upgraded contributes its full member list.
+    // A path dependency in another workspace does not pull in its siblings.
+    if let Some(ws) = workspace.filter(|_| dir == root) {
         let patterns = |key: &str| {
             ws.get(key)
                 .and_then(Value::as_array)

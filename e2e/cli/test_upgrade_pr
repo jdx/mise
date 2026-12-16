@@ -466,17 +466,26 @@ assert_fail_contains "mise --cd subproject upgrade --deps --pr" "otherws/Cargo.t
 assert_fail_contains "mise --cd subproject upgrade --deps --pr" "inherited/Cargo.toml"
 git add otherws inherited
 git commit -qm "track inherited manifests"
-mkdir -p separate/member separate/base
+mkdir -p separate/member separate/base separate/unrelated
+printf '[workspace]\nexclude=["member"]\nmembers=["unrelated"]\n' >separate/Cargo.toml
+touch separate/unrelated/Cargo.toml
 printf '[dependencies]\nmember={path="../separate/member"}\n' >>override/Cargo.toml
-printf '[package]\nname="member"\nversion="1.0.0"\n[dependencies]\nbase.workspace=true\n' >separate/member/Cargo.toml
-printf '[workspace]\nmembers=["member"]\n[workspace.dependencies]\nbase={path="base"}\n' >separate/Cargo.toml
+printf '[package]\nname="member"\nversion="1.0.0"\n' >separate/member/Cargo.toml
+git add override separate/member
+git commit -qm "depend on a package excluded by an unrelated parent"
+assert_contains "mise --cd subproject upgrade --deps --pr" "https://github.example/acme/app/pull/1"
+printf '[dependencies]\nbase.workspace=true\n' >>separate/member/Cargo.toml
+printf '[workspace]\nmembers=["unrelated"]\n[workspace.dependencies]\nbase={path="base"}\n' >separate/Cargo.toml
 touch separate/base/Cargo.toml
 git add override separate/member
 git commit -qm "use a path dependency with an implicit workspace"
 assert_fail_contains "mise --cd subproject upgrade --deps --pr" "separate/Cargo.toml"
 assert_fail_contains "mise --cd subproject upgrade --deps --pr" "separate/base/Cargo.toml"
-git add separate
+git add separate/Cargo.toml separate/base
 git commit -qm "track the implicit workspace"
+assert_contains "mise --cd subproject upgrade --deps --pr" "https://github.example/acme/app/pull/1"
+git add separate/unrelated
+git commit -qm "track the unrelated member"
 printf '[source.vendored]\ndirectory = "vendor"\n' >>config/extra.toml
 git add config/extra.toml
 git commit -qm "use a local source"
