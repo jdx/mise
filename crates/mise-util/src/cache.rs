@@ -969,6 +969,16 @@ fn prune_dir(dir: &Path, descended: bool, opts: &PruneOptions) -> Result<DirPrun
             removed.size += recheck.held.size;
             removed.count += recheck.held.count + 1;
         } else {
+            // A lock file goes with its lock held. A process that opened it just
+            // before waits until it is gone, then finds it no longer at its path
+            // and takes a new one, rather than keeping a lock nobody else can see.
+            let Reservation::Free {
+                _lock: _reservation,
+            } = reserve(&entry)
+            else {
+                all_stale = false;
+                continue;
+            };
             remove(&entry)?;
             removed.size += holds.size;
             removed.count += holds.count;
@@ -1418,6 +1428,24 @@ mod tests {
             !cache.path().join("side-effects").exists(),
             "a hollow directory tree was left behind"
         );
+    }
+
+    /// A lock file is deleted only with its lock taken, so one a process holds
+    /// stays, however stale, even with no folder beside it.
+    #[test]
+    fn a_held_lock_file_is_not_deleted() {
+        let cache = tempfile::tempdir().unwrap();
+        let lock_path = cache.path().join("lock-provenance.lock");
+        let held = std::fs::File::create(&lock_path).unwrap();
+        held.lock().unwrap();
+        backdate(&lock_path);
+
+        prune(cache.path(), &stale_prune_options()).unwrap();
+        assert!(lock_path.exists(), "prune deleted a held lock file");
+
+        drop(held);
+        prune(cache.path(), &stale_prune_options()).unwrap();
+        assert!(!lock_path.exists(), "an unheld, stale lock file was kept");
     }
 
     /// A package manager's lockfile is not a scratch lock: a stale tree that

@@ -74,8 +74,7 @@ impl LockScratch {
         if let Some(parent) = root.parent() {
             crate::file::create_dir_all(parent)?;
         }
-        let mut root_lock = fslock::LockFile::open(&root_lock_path)?;
-        root_lock.lock()?;
+        let _root_lock = lock_at(&root_lock_path)?;
         crate::file::create_dir_all(root)?;
         let lock_path = tempfile::Builder::new()
             .prefix(".tmp")
@@ -131,15 +130,45 @@ impl Drop for LockScratch {
     }
 }
 
-/// Whether `err` is a sweep removing `root` under a claim, or leaving a folder where the
-/// claim's new name points.
+/// The file at `path`, created if missing, locked by this process.
+///
+/// Cache pruning deletes a lock file with its lock held. A process that opened the file
+/// just before gets the lock only once the file is gone from `path`, and a lock on it then
+/// guards nothing anyone else can find, so it opens `path` again. Opened without
+/// truncating, so taking the lock does not make the file look freshly written.
+fn lock_at(path: &Path) -> Result<std::fs::File> {
+    const ATTEMPTS: usize = 10;
+    for _ in 0..ATTEMPTS {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        file.lock()?;
+        let locked = same_file::Handle::from_file(file.try_clone()?)?;
+        if same_file::Handle::from_path(path).is_ok_and(|at_path| at_path == locked) {
+            return Ok(file);
+        }
+    }
+    eyre::bail!(
+        "could not lock {}: it kept being removed",
+        crate::file::display_path(path)
+    )
+}
+
+/// Whether `err` is a sweep removing `root` or a lock file under a claim, or leaving a
+/// folder where the claim's new name points.
 fn is_a_lost_race(err: &eyre::Report) -> bool {
     err.chain()
         .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
         .any(|err| {
+            // Windows refuses to open a file that is being deleted.
             matches!(
                 err.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::AlreadyExists
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::AlreadyExists
+                    | std::io::ErrorKind::PermissionDenied
             )
         })
 }
@@ -231,6 +260,26 @@ mod tests {
 
         assert!(!dir.exists(), "the scratch directory was left behind");
         assert!(!lock_path.exists(), "the scratch lock file was left behind");
+    }
+
+    #[test]
+    fn lock_at_locks_the_file_at_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock-provenance.lock");
+        // A handle to a file that is then removed, as prune does, is not what
+        // `lock_at` hands back.
+        let stale = std::fs::File::create(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let locked = lock_at(&path).unwrap();
+
+        assert!(
+            same_file::Handle::from_path(&path).unwrap()
+                == same_file::Handle::from_file(locked.try_clone().unwrap()).unwrap()
+        );
+        let other = std::fs::File::open(&path).unwrap();
+        assert!(other.try_lock().is_err(), "the lock is not held");
+        drop(stale);
     }
 
     #[test]
