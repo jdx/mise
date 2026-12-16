@@ -531,6 +531,12 @@ pub(crate) fn ensure_node_option_unlocked(
 }
 
 /// The file in an install directory that records the Node its executables were bound to.
+/// An empty file mise writes into the install path of every npm tool it
+/// installs with bun.
+fn bun_install_marker(install_path: &Path) -> PathBuf {
+    install_path.join(".mise-bun")
+}
+
 pub(crate) fn bound_node_receipt(install_path: &Path) -> PathBuf {
     install_path.join(".mise-node.json")
 }
@@ -1876,6 +1882,9 @@ impl Backend for NPMBackend {
                 // `node_modules/.bin` that holds every dependency's executables.
                 let bin_dir = tv.install_path().join("bin");
                 crate::file::create_dir_all(&bin_dir)?;
+                // Marks the install for `bin_paths_for_install_path`, which
+                // cannot rely on bun's lockfile: `--no-save` skips it.
+                crate::file::write(bun_install_marker(&tv.install_path()), "")?;
                 let mut cmd =
                     CmdLineRunner::new(self.spawn_program(&ctx.config, Some(&ctx.ts), "bun").await)
                         .arg("install")
@@ -3837,12 +3846,14 @@ impl NPMBackend {
         paths
     }
 
-    /// `bun install --global` writes its lockfile into the global directory,
-    /// which mise points at the install path.
+    /// mise marks the bun installs it makes. Older ones carry only bun's
+    /// lockfile, which `bun install --global` writes into the global
+    /// directory, the install path, unless `--no-save` is set.
     fn is_bun_install(install_path: &Path) -> bool {
-        ["bun.lock", "bun.lockb"]
-            .iter()
-            .any(|lockfile| install_path.join(lockfile).exists())
+        bun_install_marker(install_path).exists()
+            || ["bun.lock", "bun.lockb"]
+                .iter()
+                .any(|lockfile| install_path.join(lockfile).exists())
     }
 }
 
@@ -6046,6 +6057,21 @@ pkg@1.2.0 '1.2.0'
         std::fs::create_dir_all(install_path.join("node_modules").join(".bin")).unwrap();
         std::fs::create_dir_all(install_path.join("bin")).unwrap();
         std::fs::write(install_path.join("bun.lock"), "").unwrap();
+
+        assert_eq!(
+            NPMBackend::bin_paths_for_install_path(&install_path),
+            vec![install_path.join("bin")]
+        );
+    }
+
+    #[test]
+    fn test_bin_paths_skip_dependency_bins_of_bun_installs_without_lockfile() {
+        // `bun_args = "--no-save"` leaves no bun.lock; mise's marker remains.
+        let tmp = tempfile::tempdir().unwrap();
+        let install_path = tmp.path().join("npm-argon2").join("0.44.0");
+        std::fs::create_dir_all(install_path.join("node_modules").join(".bin")).unwrap();
+        std::fs::create_dir_all(install_path.join("bin")).unwrap();
+        std::fs::write(bun_install_marker(&install_path), "").unwrap();
 
         assert_eq!(
             NPMBackend::bin_paths_for_install_path(&install_path),
