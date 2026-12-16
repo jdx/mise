@@ -14,10 +14,11 @@ impl ProjectLock {
         };
         match self.provider {
             "bundler" => {
-                // Bundler accepts whole days. Round up to avoid admitting a
-                // release after the deadline, even after a long tool upgrade.
-                let seconds = Timestamp::now().as_second() - cutoff.as_second();
-                let days = (seconds.max(0) + 86_399) / 86_400;
+                // Match the clock used to resolve the cutoff. A small delay
+                // between discovery and execution must not turn 7d into 8d.
+                let seconds =
+                    crate::duration::elapsed_seconds_ceil(cutoff, crate::duration::process_now());
+                let days = seconds.div_ceil(86_400);
                 cmd.args.insert(1, format!("--cooldown={days}"));
             }
             "uv" => cmd.args.push(format!("--exclude-newer={cutoff}")),
