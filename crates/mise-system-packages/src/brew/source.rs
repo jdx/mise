@@ -1341,6 +1341,95 @@ end
         Ok(())
     }
 
+    /// Once `install` has run, scripts and native binaries in `bin` and `sbin`
+    /// are executable and other files are not, however they got there, as
+    /// Homebrew's cleaner leaves them. `skip_clean` paths, other directories and
+    /// files written by `post_install` keep their mode.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn shim_cleans_exec_dir_modes_after_install() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(ruby) = super::super::tap::test_ruby().await? else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("shim.rb");
+        let buildpath = tmp.path().join("build");
+        mise_util::file::create_dir_all(&buildpath)?;
+        mise_util::file::write(&shim, SHIM_RB)?;
+        // ELF on Linux, a universal Mach-O on macOS
+        std::fs::write(buildpath.join("native"), std::fs::read("/bin/ls")?)?;
+        mise_util::file::write(buildpath.join("data"), "plain text\n")?;
+        mise_util::file::write(buildpath.join("kept"), "plain text\n")?;
+        for (name, mode) in [("native", 0o644), ("data", 0o755), ("kept", 0o600)] {
+            std::fs::set_permissions(buildpath.join(name), std::fs::Permissions::from_mode(mode))?;
+        }
+        let formula_rb = tmp.path().join("example.rb");
+        mise_util::file::write(
+            &formula_rb,
+            r##"class Example < Formula
+  skip_clean "bin/raw"
+
+  def install
+    (bin/"tool").write <<~SH
+      #!/bin/sh
+      echo tool
+    SH
+    (sbin/"admin").write "#!/bin/sh\n"
+    (bin/"sub/helper").write "#!/usr/bin/env bash\n"
+    bin.install "native", "data"
+    (bin/"raw").write "#!/bin/sh\n"
+    (libexec/"script").write "#!/bin/sh\n"
+    libexec.install "kept"
+    bin.install_symlink libexec/"kept"
+  end
+
+  def post_install
+    (bin/"late").write "#!/bin/sh\n"
+  end
+end
+"##,
+        )?;
+        let output = std::process::Command::new(&ruby)
+            .arg(&shim)
+            .current_dir(&buildpath)
+            .env("MISE_BREW_PREFIX", tmp.path())
+            .env("MISE_BREW_CELLAR", tmp.path().join("Cellar"))
+            .env("MISE_BREW_FORMULA_FILE", &formula_rb)
+            .env("MISE_BREW_NAME", "example")
+            .env("MISE_BREW_VERSION", "1.0.0")
+            .env("MISE_BREW_PKG_VERSION", "1.0.0")
+            .env("MISE_BREW_BUILDPATH", &buildpath)
+            .env("MISE_BREW_CACHE", tmp.path().join("cache"))
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let keg = tmp.path().join("Cellar/example/1.0.0");
+        let mode = |p: &str| -> Result<u32> {
+            Ok(std::fs::metadata(keg.join(p))?.permissions().mode() & 0o777)
+        };
+        for (path, expected) in [
+            ("bin/tool", 0o755),
+            ("sbin/admin", 0o755),
+            ("bin/sub/helper", 0o755),
+            ("bin/native", 0o755),
+            ("bin/data", 0o644),
+            // a symlink's target is outside bin and is left alone
+            ("libexec/kept", 0o600),
+        ] {
+            assert_eq!(mode(path)?, expected, "{path}");
+        }
+        for path in ["bin/raw", "bin/late", "libexec/script"] {
+            assert_eq!(mode(path)? & 0o111, 0, "{path}");
+        }
+        let tool = std::process::Command::new(keg.join("bin/tool")).output()?;
+        assert_eq!(String::from_utf8_lossy(&tool.stdout), "tool\n");
+        Ok(())
+    }
+
     /// A tap formula's `post_install` can rewrite install names through
     /// Homebrew's vendored ruby-macho. mise has no equivalent, but it does not
     /// relocate source-built kegs either, so each call is skipped with a
