@@ -1,6 +1,7 @@
-//! Where `mise lock` puts the files it downloads only to hash or verify: release artifacts,
-//! their checksum, provenance and signature files. Every backend that downloads an artifact
-//! at lock time uses [`download_dir`].
+//! Where `mise lock` puts the release artifacts it downloads only to hash or verify, with
+//! their checksum, provenance and signature files: aqua, the git forges, spm, the `http:`
+//! and core-plugin downloads in `lockfile::generate`, and the check of a locked download all
+//! use [`download_dir`].
 
 use std::path::{Path, PathBuf};
 
