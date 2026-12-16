@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+export MISE_EXPERIMENTAL=1
+cat >mise.toml <<'TOML'
+[env]
+_.path = ["./bin"]
+TOML
+mkdir bin
+cat >bin/bundle <<'SH'
+#!/bin/sh
+set -eu
+test "$1" = lock
+test "$2" = "--lockfile=$BUNDLE_LOCKFILE"
+test "$BUNDLE_GEMFILE" = "$PWD/Gemfile"
+test "$BUNDLE_LOCKFILE" != "$PWD/Gemfile.lock"
+cmp Gemfile.lock "$BUNDLE_LOCKFILE"
+shift 2
+echo "$*" >"$BUNDLE_LOCKFILE"
+test -z "${FAIL:-}"
+SH
+chmod +x bin/bundle
+touch Gemfile
+echo old >Gemfile.lock
+assert_contains "mise deps upgrade bundler --package rake --dry-run" "bundle lock --update rake"
+assert_fail "mise deps upgrade bundler --package=-bad"
+assert_fail "FAIL=1 mise deps upgrade bundler"
+assert "cat Gemfile.lock" "old"
+BUNDLE_GEMFILE=/other/Gemfile BUNDLE_LOCKFILE=/other/lock mise deps upgrade bundler --package rake --package rack --minimum-release-age 7d
+assert "cat Gemfile.lock" "--cooldown=7 --update rake rack"
+mise deps upgrade
+assert "cat Gemfile.lock" "--update"

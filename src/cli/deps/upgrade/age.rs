@@ -13,6 +13,14 @@ impl ProjectLock {
             return;
         };
         match self.provider {
+            "bundler" => {
+                // Match the clock used to resolve the cutoff. A small delay
+                // between discovery and execution must not turn 7d into 8d.
+                let seconds =
+                    crate::duration::elapsed_seconds_ceil(cutoff, crate::duration::process_now());
+                let days = seconds.div_ceil(86_400);
+                cmd.args.insert(1, format!("--cooldown={days}"));
+            }
             "uv" => cmd.args.push(format!("--exclude-newer={cutoff}")),
             "npm" => {
                 // The tool upgrade and workspace probes may have taken a
