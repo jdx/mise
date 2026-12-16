@@ -300,7 +300,7 @@ fn sort_by_precedence(
 /// run is deferred the same way. Anything else the resolver produced stands. For the two, only
 /// the cached version list can still answer, read from the cache alone while offline: the
 /// backend picks the version for the request from it, with the request's own options.
-/// A `sub-N:` request is subtracted first, from the cached latest for `sub-N:latest`.
+/// An alias is expanded and a `sub-N:` subtracted first, from the cached latest for `latest`.
 async fn confirmed_version(
     config: &Arc<Config>,
     backend: &Arc<dyn Backend>,
@@ -310,15 +310,21 @@ async fn confirmed_version(
     if installed || tv.resolved_from_lockfile() || !(tv.is_unconfirmed() || tv.is_deferred()) {
         return Some(tv.version.clone());
     }
-    // `sub-1:latest` is subtracted from the cached latest first; what is left (`25`) is
-    // looked up like any other prefix.
-    let query = match &tv.request {
-        ToolRequest::Sub {
-            sub, orig_version, ..
-        } => resolve_sub_base(config, backend, sub, orig_version, tv.before_date, false)
-            .await
-            .ok()?,
-        _ => tv.version.clone(),
+    // The version handed back may still be an alias, or what one expands to. A `sub-N:` is
+    // subtracted from the cached latest or base first, leaving a prefix (`25`) to look up.
+    let expanded = config
+        .resolve_alias(backend, &tv.version)
+        .await
+        .unwrap_or_else(|_| tv.version.clone());
+    let query = match expanded.split_once(':') {
+        Some((part, base)) if part.starts_with("sub-") => {
+            let sub = &part["sub-".len()..];
+            resolve_sub_base(config, backend, sub, base, tv.before_date, false)
+                .await
+                .ok()?
+        }
+        Some(("prefix", prefix)) => prefix.to_string(),
+        _ => expanded,
     };
     let query = (query != "latest").then_some(query);
     backend

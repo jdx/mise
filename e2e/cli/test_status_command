@@ -142,24 +142,29 @@ mkdir -p unconfirmed
 echo '[tools]' >unconfirmed/mise.toml
 cat <<'EOF' >unconfirmed/mise.toml
 [tools]
-node = ["20", "prefix:20.1", "stable", "exact", "ref:main", "20.11.1", "sub-1:latest"]
+node = ["20", "prefix:20.1", "stable", "exact", "ref:main", "20.11.1", "sub-1:latest", "oldlatest"]
 shellcheck = "latest"
+# a plugin that is not installed: nothing can look a version up
+"vfox:version-fox/vfox-nodejs" = ["20", "20.11.1"]
 
 [tool_alias.node.versions]
 stable = "prefix:20.1"
 exact = "20.11.1"
+oldlatest = "sub-1:latest"
 EOF
 (
   cd unconfirmed || exit 1
   # A source reference and an exact pin name what they install, also through an
   # alias.
   assert "mise status --json 2>/dev/null | jq -c '[.tools[] | select(.name != \"jq\") | [.request, .version, .resolved]]'" \
-    '[["20","20",false],["prefix:20.1","prefix:20.1",false],["stable","stable",false],["exact","20.11.1",true],["ref:main","ref:main",true],["20.11.1","20.11.1",true],["sub-1:latest","sub-1:latest",false],["latest","latest",false]]'
-  assert_contains "mise status 2>/dev/null" "node        20  not resolved offline"
+    '[["20","20",false],["prefix:20.1","prefix:20.1",false],["stable","stable",false],["exact","20.11.1",true],["ref:main","ref:main",true],["20.11.1","20.11.1",true],["sub-1:latest","sub-1:latest",false],["oldlatest","oldlatest",false],["latest","latest",false],["20","20",false],["20.11.1","20.11.1",true]]'
+  assert_succeed "mise status 2>/dev/null | grep -Eq '^  node +20  not resolved offline'"
   # Once the version list is cached, the backend picks from it.
   mise ls-remote node >/dev/null
   assert "mise status --json 2>/dev/null | jq -c '[.tools[] | select(.name == \"node\") | .resolved] | all'" "true"
   assert "mise status --json 2>/dev/null | jq -r '.tools[] | select(.request == \"stable\") | .version'" "20.1.0"
+  # `mise status` installs no plugin.
+  assert_fail "mise plugins ls | grep -q vfox-nodejs"
 )
 
 # With no channel list cached, dotnet `lts` is not looked up at all offline.

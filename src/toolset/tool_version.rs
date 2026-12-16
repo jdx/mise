@@ -445,7 +445,21 @@ impl ToolVersion {
                     Self::from_lockfile(request.clone(), lt).with_before_date(opts.before_date)
                 );
             }
+            // Nothing could look a version up, so only a request that names what it installs
+            // (a release, a ref, a path) stands for a version; anything else is handed back.
             let tv = Self::new(request.clone(), request.version());
+            let names_itself = match &request {
+                ToolRequest::Version { version, .. } => names_a_release(&backend, version),
+                ToolRequest::Ref { .. } | ToolRequest::Path { .. } | ToolRequest::System { .. } => {
+                    true
+                }
+                ToolRequest::Prefix { .. } | ToolRequest::Sub { .. } => false,
+            };
+            let tv = if names_itself {
+                tv
+            } else {
+                tv.into_unconfirmed()
+            };
             return Ok(tv.with_before_date(opts.before_date));
         }
         if Self::defers_missing_lazy(&request, &opts)
@@ -1509,10 +1523,7 @@ impl ToolVersion {
         // that names a release by the rule prefer-offline commands use below (`1.7.1`) is that
         // release; anything else (`20`, a channel) is only the request handed back.
         if is_offline {
-            let names_itself = (v.matches('.').count() >= 2
-                && backend.dotted_version_names_a_release(&v))
-                || backend.is_exact_version(&v);
-            return if names_itself {
+            return if names_a_release(&backend, &v) {
                 build(v)
             } else {
                 unconfirmed(v)
@@ -1788,6 +1799,14 @@ impl ToolVersion {
         let version = request.version();
         Ok(Self::new(request, version))
     }
+}
+
+/// Whether `v` names one release by itself, by the rule prefer-offline commands use to install
+/// a version as written (`1.7.1`, or what the backend calls exact), rather than standing for a
+/// lookup (`20`, `latest`, a channel).
+fn names_a_release(backend: &ABackend, v: &str) -> bool {
+    (v.matches('.').count() >= 2 && backend.dotted_version_names_a_release(v))
+        || backend.is_exact_version(v)
 }
 
 /// Resolve the base of a `sub-N:<base>` request and subtract from it.
