@@ -324,28 +324,31 @@ fn layout_root(lockfile: &Path, layout: &str) -> PathBuf {
 /// lockfile can be used both ways, such as a global config kept in a dotfiles
 /// repo that is locked there as a project. When every recorded graph is below
 /// another layout mise writes for this lockfile, that layout stays, so using
-/// the lockfile in the other mode does not move its graphs.
+/// the lockfile in the other mode does not move its graphs. Graphs outside
+/// every layout, such as those merged from a monorepo subproject's lockfile,
+/// say nothing about this lockfile's layout and are moved into it.
 pub(crate) fn recorded_sidecar_root<'a>(
     lockfile: &Path,
     recorded: impl IntoIterator<Item = &'a Path>,
 ) -> PathBuf {
     let root = sidecar_root(lockfile);
-    let recorded: Vec<&Path> = recorded.into_iter().collect();
-    if recorded.is_empty() {
-        return root;
-    }
-    let absolute_root = absolute(&root);
-    if recorded.iter().any(|dir| dir.starts_with(&absolute_root)) {
-        return root;
-    }
-    [LOCKS, DOT_MISE_LOCKS, CONFIG_MISE_LOCKS]
+    let layouts: Vec<(PathBuf, PathBuf)> = [LOCKS, DOT_MISE_LOCKS, CONFIG_MISE_LOCKS]
         .into_iter()
         .map(|layout| layout_root(lockfile, layout))
-        .find(|candidate| {
-            let candidate = absolute(candidate);
-            recorded.iter().all(|dir| dir.starts_with(&candidate))
-        })
-        .unwrap_or(root)
+        .map(|candidate| (absolute(&candidate), candidate))
+        .collect();
+    let recorded: Vec<&Path> = recorded
+        .into_iter()
+        .filter(|dir| layouts.iter().any(|(abs, _)| dir.starts_with(abs)))
+        .collect();
+    let absolute_root = absolute(&root);
+    if recorded.is_empty() || recorded.iter().any(|dir| dir.starts_with(&absolute_root)) {
+        return root;
+    }
+    layouts
+        .into_iter()
+        .find(|(abs, _)| recorded.iter().all(|dir| dir.starts_with(abs)))
+        .map_or(root, |(_, candidate)| candidate)
 }
 
 pub(crate) fn variant_suffix(
@@ -585,9 +588,6 @@ pub(super) struct SidecarWrites {
     pub remove: Vec<PathBuf>,
 }
 impl SidecarWrites {
-    pub(super) fn new(lockfile: &Path) -> Self {
-        Self::with_root(lockfile, sidecar_root(lockfile))
-    }
     /// For saving a lockfile whose entries record the sidecar directories
     /// `recorded`; see [`recorded_sidecar_root`].
     pub(super) fn keeping<'a>(
@@ -596,7 +596,7 @@ impl SidecarWrites {
     ) -> Self {
         Self::with_root(lockfile, recorded_sidecar_root(lockfile, recorded))
     }
-    fn with_root(lockfile: &Path, root: PathBuf) -> Self {
+    pub(super) fn with_root(lockfile: &Path, root: PathBuf) -> Self {
         Self {
             dir: absolute(lockfile.parent().unwrap_or(Path::new("."))),
             root: absolute(&root),
@@ -789,7 +789,7 @@ mod tests {
             digest: digest_bytes(b"missing"),
             cell: OnceLock::new(),
         };
-        let mut writes = SidecarWrites::new(&path);
+        let mut writes = SidecarWrites::with_root(&path, sidecar_root(&path));
         let retained = writes
             .prepare(
                 &graph,
@@ -813,6 +813,52 @@ mod tests {
     }
 
     #[test]
+    fn migration_cleanup_removes_graphs_from_the_recorded_layout() {
+        // A subproject lockfile that keeps its graphs in `locks/` instead of
+        // `.mise/locks/` is merged into a root lockfile that already uses `locks/`.
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("apps/a/mise.lock");
+        let target = temp.path().join("mise.lock");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        let mut lock = Lockfile::default();
+        let mut tool = entry("pypi:fixture");
+        tool.uv = Some(uv().into());
+        lock.tools.insert("pypi:fixture".into(), vec![tool.clone()]);
+        lock.save(&source).unwrap();
+        let mut root = Lockfile::default();
+        let mut other = entry("pypi:other");
+        other.uv = Some(uv().into());
+        root.tools.insert("pypi:other".into(), vec![other]);
+        root.save(&target).unwrap();
+        for path in [&source, &target] {
+            let dir = path.parent().unwrap();
+            std::fs::rename(dir.join(".mise/locks"), dir.join("locks")).unwrap();
+            std::fs::remove_dir(dir.join(".mise")).unwrap();
+            let text = std::fs::read_to_string(path)
+                .unwrap()
+                .replace("\".mise/locks/", "\"locks/");
+            std::fs::write(path, text).unwrap();
+        }
+        let source_graph = temp.path().join("apps/a/locks/pypi-fixture/1.0.0");
+        assert!(source_graph.is_dir());
+
+        let source_root = crate::lockfile::recorded_sidecar_dir(&source);
+        let mut merged = Lockfile::read(&target).unwrap();
+        merged.tools.extend(Lockfile::read(&source).unwrap().tools);
+        // The merged graph beside the subproject does not change the layout.
+        merged.save(&target).unwrap();
+        let saved = std::fs::read_to_string(&target).unwrap();
+        assert!(saved.contains("\"locks/pypi-fixture/1.0.0\""), "{saved}");
+        assert!(saved.contains("\"locks/pypi-other/1.0.0\""), "{saved}");
+        assert!(!temp.path().join(".mise").exists());
+
+        std::fs::remove_file(&source).unwrap();
+        crate::lockfile::remove_migrated_sidecars(&source, &source_root, &target).unwrap();
+        assert!(!source_graph.exists());
+        assert!(!temp.path().join("apps/a/locks").exists());
+    }
+
+    #[test]
     fn migration_cleanup_preserves_sibling_lockfile_graphs() {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("apps/a/mise.lock");
@@ -828,7 +874,12 @@ mod tests {
         let sibling_graph = sidecar_root(&sibling).join("pypi-fixture/1.0.0/uv.lock");
         let bytes = std::fs::read(&sibling_graph).unwrap();
         Lockfile::read(&source).unwrap().save(&target).unwrap();
-        crate::lockfile::remove_migrated_sidecars(&source, &target).unwrap();
+        crate::lockfile::remove_migrated_sidecars(
+            &source,
+            &crate::lockfile::recorded_sidecar_dir(&source),
+            &target,
+        )
+        .unwrap();
         assert!(!sidecar_root(&source).join("pypi-fixture/1.0.0").exists());
         assert_eq!(std::fs::read(&sibling_graph).unwrap(), bytes);
         let sibling_target = target.with_file_name("mise.local.lock");
@@ -836,7 +887,12 @@ mod tests {
             .unwrap()
             .save(&sibling_target)
             .unwrap();
-        crate::lockfile::remove_migrated_sidecars(&sibling, &sibling_target).unwrap();
+        crate::lockfile::remove_migrated_sidecars(
+            &sibling,
+            &crate::lockfile::recorded_sidecar_dir(&sibling),
+            &sibling_target,
+        )
+        .unwrap();
         assert_eq!(
             std::fs::read(sidecar_root(&sibling_target).join("pypi-fixture/1.0.0/uv.lock"))
                 .unwrap(),
@@ -894,6 +950,13 @@ mod tests {
                 ".mise/locks",
             ),
             ("mise.lock", vec!["elsewhere/a/1"], ".mise/locks"),
+            // A graph outside every layout, such as one merged from a monorepo
+            // subproject, does not decide the layout.
+            (
+                "mise.lock",
+                vec!["locks/a/1", "sub/.mise/locks/b/1"],
+                "locks",
+            ),
             ("mise.lock", vec![], ".mise/locks"),
         ] {
             let recorded: Vec<PathBuf> = recorded.iter().map(|dir| project.join(dir)).collect();
@@ -1235,7 +1298,12 @@ mod tests {
             lock.save(&path).unwrap();
             assert!(unrelated.is_file(), "{name} {link:?}");
             lock.save(&target).unwrap();
-            crate::lockfile::remove_migrated_sidecars(&path, &target).unwrap();
+            crate::lockfile::remove_migrated_sidecars(
+                &path,
+                &crate::lockfile::recorded_sidecar_dir(&path),
+                &target,
+            )
+            .unwrap();
             assert!(unrelated.is_file(), "{name} {link:?}");
             assert!(link.is_symlink());
         }

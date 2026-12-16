@@ -248,8 +248,11 @@ impl BackendsSwitch {
         // leave it pointing at files that are gone.
         let mut snapshots = originals
             .iter()
-            .map(|(path, content)| Snapshot::take(path, content.clone()))
-            .collect::<Result<Vec<_>>>()?;
+            .map(|(path, content)| Snapshot::take_all(path, content.clone()))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
         snapshots.sort_by(|a, b| a.sidecars.cmp(&b.sidecars));
         let result = self
             .write_and_relock(rewritten, relocks, &needs_platforms)
@@ -590,7 +593,11 @@ enum SidecarSnapshot {
 }
 
 impl Snapshot {
-    fn take(lockfile: &Path, content: Option<String>) -> Result<Self> {
+    /// Snapshots of a lockfile and of each sidecar directory a relock can
+    /// change: the one its entries record, which a relock prunes, and the one
+    /// this config mode chooses for a new lockfile, where a relock that drops
+    /// every recorded graph writes. Only the first restores the lockfile text.
+    fn take_all(lockfile: &Path, content: Option<String>) -> Result<Vec<Self>> {
         // A symlinked lockfile keeps its sidecars beside the target, where
         // reads and writes resolve it.
         let target = if lockfile.is_symlink() {
@@ -598,9 +605,21 @@ impl Snapshot {
         } else {
             lockfile.to_path_buf()
         };
-        // The directory the lockfile records, which a relock prunes, even when
-        // it is not the one this config mode would choose for a new lockfile.
-        let sidecars = lockfile::recorded_sidecar_dir(&target);
+        let recorded = lockfile::recorded_sidecar_dir(&target);
+        let default = lockfile::sidecar_root(&target);
+        let mut snapshots = vec![Self::take(lockfile, &target, content, recorded)?];
+        if snapshots[0].sidecars != default {
+            snapshots.push(Self::take(lockfile, &target, None, default)?);
+        }
+        Ok(snapshots)
+    }
+
+    fn take(
+        lockfile: &Path,
+        target: &Path,
+        content: Option<String>,
+        sidecars: PathBuf,
+    ) -> Result<Self> {
         let sidecar_snapshot =
             if lockfile::symlink_below(target.parent().unwrap_or(Path::new(".")), &sidecars)
                 .is_some()
@@ -701,13 +720,21 @@ fn has_version_path(tool_dir: &Path, tv: &ToolVersion) -> bool {
 mod tests {
     use super::*;
 
+    /// The snapshot of a lockfile with no recorded graphs, whose recorded and
+    /// default sidecar directories are the same.
+    fn take_one(lockfile: &Path) -> Snapshot {
+        let mut snapshots = Snapshot::take_all(lockfile, None).unwrap();
+        assert_eq!(snapshots.len(), 1);
+        snapshots.pop().unwrap()
+    }
+
     #[test]
     fn snapshot_restore_removes_sidecars_when_none_existed() {
         let temp = tempfile::tempdir().unwrap();
         let lockfile = temp.path().join("project/mise.lock");
         std::fs::create_dir_all(lockfile.parent().unwrap()).unwrap();
         let sidecars = lockfile::sidecar_root(&lockfile);
-        let snapshot = Snapshot::take(&lockfile, None).unwrap();
+        let snapshot = take_one(&lockfile);
         assert!(!sidecars.exists());
 
         std::fs::create_dir_all(&sidecars).unwrap();
@@ -724,7 +751,7 @@ mod tests {
         std::fs::create_dir_all(lockfile.parent().unwrap()).unwrap();
         let sidecars = lockfile::sidecar_root(&lockfile);
         std::fs::create_dir_all(&sidecars).unwrap();
-        let snapshot = Snapshot::take(&lockfile, None).unwrap();
+        let snapshot = take_one(&lockfile);
 
         std::fs::write(sidecars.join("partial"), "new sidecar").unwrap();
         snapshot.restore().unwrap();
@@ -752,12 +779,26 @@ mod tests {
             lockfile::sidecar_root(&lockfile),
             graph.parent().unwrap().parent().unwrap()
         );
-        let snapshot = Snapshot::take(&lockfile, Some(content.clone())).unwrap();
-        assert_eq!(snapshot.sidecars, temp.path().join("project/locks"));
+        let snapshots = Snapshot::take_all(&lockfile, Some(content.clone())).unwrap();
+        let roots: Vec<_> = snapshots.iter().map(|s| s.sidecars.clone()).collect();
+        assert_eq!(
+            roots,
+            [
+                temp.path().join("project/locks"),
+                lockfile::sidecar_root(&lockfile)
+            ]
+        );
 
+        // The relock pruned the recorded graph and wrote a new one where a
+        // lockfile with no recorded graphs keeps them.
         std::fs::remove_dir_all(temp.path().join("project/locks")).unwrap();
+        std::fs::create_dir_all(lockfile::sidecar_root(&lockfile).join("npm-fixture/2.0.0"))
+            .unwrap();
         std::fs::write(&lockfile, "").unwrap();
-        snapshot.restore().unwrap();
+        for snapshot in snapshots {
+            snapshot.restore().unwrap();
+        }
+        assert!(!lockfile::sidecar_root(&lockfile).exists());
 
         assert_eq!(std::fs::read_to_string(&lockfile).unwrap(), content);
         assert_eq!(
@@ -789,7 +830,7 @@ mod tests {
             std::fs::write(external_sidecars.join("keep"), "external data").unwrap();
             std::fs::create_dir_all(linked_path.parent().unwrap()).unwrap();
             std::os::unix::fs::symlink(&external, linked_path).unwrap();
-            let snapshot = Snapshot::take(&lockfile, None).unwrap();
+            let snapshot = take_one(&lockfile);
 
             snapshot.restore().unwrap();
 
@@ -816,7 +857,7 @@ mod tests {
         let sidecars = lockfile::sidecar_root(&lockfile);
         std::fs::create_dir_all(sidecars.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(temp.path().join("missing"), &sidecars).unwrap();
-        let snapshot = Snapshot::take(&lockfile, None).unwrap();
+        let snapshot = take_one(&lockfile);
 
         snapshot.restore().unwrap();
 

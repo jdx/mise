@@ -4843,9 +4843,11 @@ fn migrate_monorepo_lockfiles_inner(
         if !source.exists() {
             continue;
         }
+        // Read before the source lockfile is removed.
+        let source_sidecars = recorded_sidecar_dir(source);
         if generated_targets.is_some_and(|targets| targets.contains(target)) {
             fs::remove_file(source)?;
-            remove_migrated_sidecars(source, target)?;
+            remove_migrated_sidecars(source, &source_sidecars, target)?;
             migrated += 1;
             continue;
         }
@@ -4899,7 +4901,7 @@ fn migrate_monorepo_lockfiles_inner(
         {
             return Err(err.into());
         }
-        remove_migrated_sidecars(source, target)?;
+        remove_migrated_sidecars(source, &source_sidecars, target)?;
         migrated += 1;
     }
 
@@ -4914,13 +4916,13 @@ fn migrate_monorepo_lockfiles_inner(
 }
 
 /// Remove legacy graphs only after publication, retaining any dangling pointers.
-fn remove_migrated_sidecars(source: &Path, target: &Path) -> Result<()> {
-    let root = graph::sidecar_root(source);
-    if root == graph::sidecar_root(target) {
+/// `root` is the directory the source lockfile recorded its graphs in.
+fn remove_migrated_sidecars(source: &Path, root: &Path, target: &Path) -> Result<()> {
+    if graph::absolute(root) == graph::absolute(&recorded_sidecar_dir(target)) {
         return Ok(());
     }
     let published = Lockfile::read(target)?;
-    let mut cleanup = graph::SidecarWrites::new(source);
+    let mut cleanup = graph::SidecarWrites::with_root(source, root.to_path_buf());
     // A legacy root reached through a symlink is not part of this project.
     if cleanup.root_is_linked() {
         return Ok(());
@@ -4938,7 +4940,7 @@ fn remove_migrated_sidecars(source: &Path, target: &Path) -> Result<()> {
     cleanup.collect_garbage();
     cleanup.prune()?;
     // Remove an empty legacy root, but retain roots containing sibling lockfiles.
-    match fs::remove_dir(&root) {
+    match fs::remove_dir(root) {
         Ok(()) => {}
         Err(error)
             if matches!(
