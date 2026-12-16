@@ -8062,30 +8062,56 @@ fn skipped_task_include(
     let declared = config_files
         .values()
         .filter_map(|cf| Some((cf.task_config_includes().ok()??, cf.config_root())));
+    let real_root = follow_links(monorepo_root);
     for (includes, resolve_dir) in loaded.chain(declared) {
         for include in includes.iter().filter(|i| !is_remote_task_include(i)) {
             let path = resolve_dir.join(file::replace_path(include));
             let Ok(path) = path.absolutize() else {
                 continue;
             };
-            let Ok(path) = path.strip_prefix(monorepo_root) else {
-                continue;
-            };
-            let glob = is_glob_pattern(include)
-                .then(|| glob::Pattern::new(&path.to_string_lossy()).ok())
-                .flatten();
-            let holds = |file: &PathBuf| match &glob {
-                Some(glob) => file
-                    .ancestors()
-                    .any(|part| glob.matches_path_with(part, options)),
-                None => file.starts_with(path),
-            };
-            if skipped.iter().any(holds) {
-                return Some(path.to_path_buf());
+            for location in task_include_locations(&path) {
+                // Git lists the skipped files relative to the root.
+                let Ok(location) = location
+                    .strip_prefix(monorepo_root)
+                    .or_else(|_| location.strip_prefix(&real_root))
+                else {
+                    continue;
+                };
+                let glob = is_glob_pattern(include)
+                    .then(|| glob::Pattern::new(&location.to_string_lossy()).ok())
+                    .flatten();
+                let holds = |file: &PathBuf| match &glob {
+                    Some(glob) => file
+                        .ancestors()
+                        .any(|part| glob.matches_path_with(part, options)),
+                    None => file.starts_with(location),
+                };
+                if skipped.iter().any(holds) {
+                    return Some(path.strip_prefix(monorepo_root).unwrap_or(&path).into());
+                }
             }
         }
     }
     None
+}
+
+/// The places the task include at `path` reads from: `path` itself, where the
+/// links in it lead, and where the links below it lead.
+fn task_include_locations(path: &Path) -> Vec<PathBuf> {
+    // far more than a task directory holds
+    const MAX_ENTRIES: usize = 1000;
+    let linked_below = walkdir::WalkDir::new(path)
+        .min_depth(1)
+        .into_iter()
+        .take(MAX_ENTRIES)
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path_is_symlink())
+        .map(|entry| follow_links(entry.path()));
+    [path.to_path_buf(), follow_links(path)]
+        .into_iter()
+        .chain(linked_below)
+        .unique()
+        .collect()
 }
 
 /// Expands bootstrap root patterns using the normal mise config filenames.

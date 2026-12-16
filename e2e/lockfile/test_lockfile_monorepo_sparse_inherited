@@ -39,7 +39,17 @@ includes = []
 [tools]
 tiny = "3"
 EOT
+# Tasks reached through links: a linked directory, and a linked file.
+mkdir -p shared/linked packages/b/tasks
+printf '#!/usr/bin/env bash\n#MISE tools={tiny="1.0.0"}\n' >shared/linked/check
+printf '#!/usr/bin/env bash\n#MISE tools={tiny="1.0.1"}\n' >shared/deploy
+chmod +x shared/linked/check shared/deploy
+ln -s ../../shared/linked packages/b/linked
+ln -s ../../../shared/deploy packages/b/tasks/deploy
 cat >packages/b/mise.toml <<'EOT'
+[task_config]
+includes = ["linked", "tasks"]
+
 [tools]
 tiny = "2.1.0"
 EOT
@@ -51,6 +61,8 @@ assert_succeed "mise install"
 assert_succeed "mise lock"
 assert_contains "cat mise.lock" 'version = "1.0.0"'
 assert_contains "cat mise.lock" 'version = "2.0.0"'
+assert_contains "cat mise.lock" 'version = "1.0.0"'
+assert_contains "cat mise.lock" 'version = "1.0.1"'
 cp mise.lock mise.lock.full
 
 echo "=== a config the projects inherit, left out on its own ==="
@@ -67,6 +79,21 @@ assert_fail "test -d packages/a/.config/mise/conf.d/extra/tasks"
 assert_succeed "mise lock"
 assert "diff mise.lock.full mise.lock"
 assert_contains "mise lock 2>&1" "task include packages/a/.config/mise/conf.d/extra/tasks is not checked out"
+git -C .. sparse-checkout disable
+
+echo "=== the target of a linked task directory, left out ==="
+git -C .. sparse-checkout set --no-cone '/*' '!/mono/shared/linked/'
+assert_fail "test -e packages/b/linked"
+assert_succeed "mise lock"
+assert "diff mise.lock.full mise.lock"
+assert_contains "mise lock 2>&1" "task include packages/b/linked is not checked out"
+
+echo "=== and the target of a linked task file ==="
+git -C .. sparse-checkout set --no-cone '/*' '!/mono/shared/deploy'
+assert_fail "test -e packages/b/tasks/deploy"
+assert_succeed "mise lock"
+assert "diff mise.lock.full mise.lock"
+assert_contains "mise lock 2>&1" "task include packages/b/tasks is not checked out"
 git -C .. sparse-checkout disable
 
 echo "=== an upgrade in merge mode leaves no entry without a request ==="
