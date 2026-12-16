@@ -147,7 +147,7 @@ use self::release_age::{
 };
 use self::remote_versions::{has_local_version_listing_option_override, listing_option_digest};
 use self::version_match::{find_match_in_list, tool_option_bool};
-use self::which::{is_mise_binary, which_in_dirs, which_non_pristine_spawnable};
+use self::which::{which_in_dirs, which_non_pristine_spawnable};
 
 pub type ABackend = Arc<dyn Backend>;
 pub(crate) type BackendMap = BTreeMap<String, ABackend>;
