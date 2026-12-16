@@ -149,31 +149,35 @@ impl Status {
 
 async fn report(config: &Arc<Config>) -> Result<Report> {
     // Like `hook-env`: what is installed or cached decides, and nothing is fetched.
+    let opts = ResolveOptions {
+        offline: true,
+        ..Default::default()
+    };
     let ts = ToolsetBuilder::new()
-        .with_resolve_options(ResolveOptions {
-            offline: true,
-            ..Default::default()
-        })
+        .with_resolve_options(opts.clone())
         .build(config)
         .await?;
     let mut tools = vec![];
     for (backend, tvl) in ts.list_versions_by_plugin() {
-        let resolved = tvl
-            .os_supported_versions()
-            .map(|tv| ToolStatus {
-                installed: backend.is_version_installed(config, tv, true),
-                ..ToolStatus::new(&tv.request, Some(&tv.version))
-            })
-            .collect_vec();
-        if resolved.is_empty() {
-            // Offline, a request such as dotnet `lts` resolves only from a cache; without one
-            // it is still the project's, so it is listed as requested.
-            tools.extend(
-                tvl.os_supported_requests()
-                    .map(|tr| ToolStatus::new(tr, None)),
-            );
-        } else {
-            tools.extend(resolved);
+        // A tool's requests resolve in order and stop at the first that fails, keeping the
+        // versions before it, so `versions[i]` is `requests[i]`. Each request after that is
+        // resolved here on its own. One that still fails, such as dotnet `lts` offline with no
+        // cache, is the project's all the same and is listed as requested.
+        for (i, tr) in tvl.requests.iter().enumerate() {
+            if !tr.is_os_supported() {
+                continue;
+            }
+            let tv = match tvl.versions.get(i) {
+                Some(tv) => Some(tv.clone()),
+                None => tr.resolve(config, &opts).await.ok(),
+            };
+            tools.push(match tv {
+                Some(tv) => ToolStatus {
+                    installed: backend.is_version_installed(config, &tv, true),
+                    ..ToolStatus::new(&tv.request, Some(&tv.version))
+                },
+                None => ToolStatus::new(tr, None),
+            });
         }
     }
 

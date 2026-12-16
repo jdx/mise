@@ -127,4 +127,11 @@ echo 'dotnet = "lts"' >>dotnet_lts/mise.toml
   cd dotnet_lts || exit 1
   assert_contains "mise status 2>/dev/null" "dotnet  lts  not resolved offline"
   assert "mise status --json 2>/dev/null | jq -c '.tools[] | select(.name == \"dotnet\") | [.request, .resolved, .installed]'" '["lts",false,false]'
+  # Each request of a tool is decided on its own, whichever comes first.
+  echo '[tools]' >mise.toml
+  echo 'dotnet = ["lts", "8.0.100"]' >>mise.toml
+  assert "mise status --json 2>/dev/null | jq -c '[.tools[] | select(.name == \"dotnet\") | [.request, .resolved]]'" '[["lts",false],["8.0.100",true]]'
+  echo '[tools]' >mise.toml
+  echo 'dotnet = ["8.0.100", "lts"]' >>mise.toml
+  assert "mise status --json 2>/dev/null | jq -c '[.tools[] | select(.name == \"dotnet\") | [.request, .resolved]]'" '[["8.0.100",true],["lts",false]]'
 )
