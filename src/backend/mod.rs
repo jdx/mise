@@ -5176,8 +5176,10 @@ pub trait Backend: Debug + Send + Sync {
             && install_tree::same_options(recorded, options.as_deref())
             && recorded != digest
         {
+            // `mise lock` keeps a digest while the artifact is unchanged, so
+            // the one to record is this install's, by an unlocked install.
             let next = if ctx.locked {
-                "run `mise lock` to record it again"
+                "run `mise install` without `--locked` to record it"
             } else {
                 "recording the new one"
             };

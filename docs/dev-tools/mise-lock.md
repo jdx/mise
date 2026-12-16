@@ -872,6 +872,11 @@ Some tools are not covered and are reported as not verified:
 A digest is only as trustworthy as the `mise.lock` it comes from: take the
 lockfile from the commit being built, not from the cache.
 
+A mise version without this feature drops the digests when it rewrites
+`mise.lock`, and a tool without a digest is reported as not verified rather
+than failing the install. Have everyone who updates the lockfile use a mise
+that records them, and run `mise lock` again if a commit removed them.
+
 ## Provenance and verification {#provenance-and-security}
 
 For supported backends, `mise lock` records provenance such as SLSA, Cosign,

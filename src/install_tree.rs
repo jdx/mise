@@ -11,8 +11,9 @@
 //!
 //! - a file: `f`, its path, `x` when it is executable or `-`, the sha256 of its
 //!   contents;
-//! - a symlink: `l`, its path, its target, where an absolute target inside the
-//!   install directory is written relative to it after `@root/`;
+//! - a symlink: `l`, its path, its target, where a target inside the install
+//!   directory, absolute or relative, is written as its path there after
+//!   `@root/`;
 //! - a directory: `d` and its path, so that an empty directory counts too (an
 //!   empty `bin` changes which directory mise puts on PATH);
 //! - anything else: `o` and its path.
@@ -251,7 +252,7 @@ fn collect(dir: &Path, roots: &[&Path], root: &Path, records: &mut Vec<Record>) 
         if file_type.is_symlink() {
             let target = std::fs::read_link(&path)?;
             let mut record = b"l".to_vec();
-            record.extend(link_target(&target, roots));
+            record.extend(link_target(&target, relative.parent(), roots));
             records.push((name, record));
         } else if file_type.is_dir() {
             collect(&path, roots, root, records)?;
@@ -299,17 +300,46 @@ fn is_merged_appledouble(path: &Path) -> Result<bool> {
     Ok(read.is_ok() && magic == MAGIC)
 }
 
-/// A link's target as recorded: one into the install, wherever that is, the
-/// same for every location.
-fn link_target(target: &Path, roots: &[&Path]) -> Vec<u8> {
-    if target.is_absolute()
-        && let Some(inside) = roots.iter().find_map(|root| target.strip_prefix(root).ok())
-    {
-        let mut bytes = b"@root/".to_vec();
-        bytes.extend(path_bytes(inside));
-        return bytes;
+/// A link's target as recorded. One that points into the install is written as
+/// the path it reaches there, after `@root/`, whether the link is absolute or
+/// relative: the same for every location, and the same after publishing a
+/// system install, which makes absolute links relative. Any other target is
+/// written as it is. `parent` is the link's directory, relative to the root.
+fn link_target(target: &Path, parent: Option<&Path>, roots: &[&Path]) -> Vec<u8> {
+    let inside = if target.is_absolute() {
+        roots
+            .iter()
+            .find_map(|root| target.strip_prefix(root).ok())
+            .and_then(|inside| within_root(Path::new(""), inside))
+    } else {
+        within_root(parent.unwrap_or(Path::new("")), target)
+    };
+    match inside {
+        Some(inside) => {
+            let mut bytes = b"@root/".to_vec();
+            bytes.extend(path_bytes(&inside));
+            bytes
+        }
+        None => path_bytes(target),
     }
-    path_bytes(target)
+}
+
+/// `path` taken from `base`, both relative to the install root, with `.` and
+/// `..` worked out by name; `None` when it leaves the root.
+fn within_root(base: &Path, path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+    for component in base.components().chain(path.components()) {
+        match component {
+            Component::Normal(part) => parts.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop()?;
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(parts.iter().collect())
 }
 
 #[cfg(unix)]
@@ -433,6 +463,28 @@ mod tests {
             change(dir.path());
             assert_ne!(before, digest(dir.path()).unwrap(), "change {i}");
         }
+    }
+
+    /// Publishing a system install makes absolute links in it relative.
+    #[test]
+    fn absolute_and_relative_links_into_the_install_are_the_same() {
+        let absolute = tempfile::tempdir().unwrap();
+        tree(absolute.path());
+        let relative = tempfile::tempdir().unwrap();
+        tree(relative.path());
+        std::fs::remove_file(relative.path().join(".mise-bins/tool")).unwrap();
+        symlink("../bin/./tool", relative.path().join(".mise-bins/tool")).unwrap();
+        assert_eq!(
+            digest(absolute.path()).unwrap(),
+            digest(relative.path()).unwrap()
+        );
+        // A relative link that leaves the install is kept as it is.
+        std::fs::remove_file(relative.path().join("bin/alias")).unwrap();
+        symlink("../../tool", relative.path().join("bin/alias")).unwrap();
+        assert_ne!(
+            digest(absolute.path()).unwrap(),
+            digest(relative.path()).unwrap()
+        );
     }
 
     #[test]
