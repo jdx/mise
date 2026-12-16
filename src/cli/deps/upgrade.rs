@@ -37,7 +37,8 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 /// jactionlint. Existing actions.lock files also require gh-actions-lock.
 /// Configure additional providers with [deps.<name>.upgrade] in mise.toml.
 /// Looks for each manifest and lockfile together in the current directory.
-/// Bundler, Cargo and uv run in the mise environment. The npm provider uses embedded
+/// Go updates go.mod and go.sum together, with workspace mode disabled.
+/// Bundler, Cargo, Go and uv run in the mise environment. The npm provider uses embedded
 /// aube for npm, pnpm, Bun, Yarn and aube lockfiles. No external JavaScript
 /// package manager is required. This does not install packages or upgrade tools.
 ///
@@ -71,7 +72,7 @@ pub(super) struct DepsUpgrade {
     #[usage(long)]
     bump: bool,
 
-    /// Select packages for Bundler, Cargo, planners or --bump (repeatable)
+    /// Select packages for Bundler, Cargo, Go, planners or --bump (repeatable)
     #[usage(long, value_name = "NAME")]
     package: Vec<String>,
 
@@ -180,11 +181,33 @@ impl DepsUpgrade {
             return plan.apply(lock).await;
         }
         if !self.package.is_empty() {
-            if !matches!(self.provider.as_deref(), Some("cargo" | "bundler")) {
-                bail!("--package requires cargo, bundler or --bump");
+            if !matches!(self.provider.as_deref(), Some("cargo" | "bundler" | "go")) {
+                bail!("--package requires cargo, bundler, go or --bump");
             }
             let cmd = &mut locks[0].command;
+            if self.provider.as_deref() == Some("go") {
+                cmd.args.truncate(1);
+                cmd.description = "go get".to_owned();
+            }
             for package in self.package {
+                if self.provider.as_deref() == Some("go") {
+                    if package.starts_with('-')
+                        || matches!(package.as_str(), "all" | "std" | "cmd" | "go" | "toolchain")
+                        || package.contains("...")
+                        || package
+                            .split('/')
+                            .any(|part| part.is_empty() || matches!(part, "." | ".."))
+                        || !package.bytes().all(|b| {
+                            b.is_ascii_alphanumeric()
+                                || matches!(b, b'/' | b'.' | b'-' | b'_' | b'~')
+                        })
+                    {
+                        bail!("invalid Go module path {package:?}");
+                    }
+                    cmd.description.push_str(&format!(" {package}@upgrade"));
+                    cmd.args.push(format!("{package}@upgrade"));
+                    continue;
+                }
                 if self.provider.as_deref() == Some("bundler") {
                     if package.is_empty()
                         || package.starts_with('-')
@@ -258,7 +281,7 @@ impl ProjectLock {
                 .to_owned())
         };
         let owner = match self.provider {
-            "bundler" => return Ok(cmd),
+            "bundler" | "go" => return Ok(cmd),
             "cargo" => {
                 if self.cutoff.is_some() {
                     // Older Cargo silently ignores resolver.lockfile-path.
@@ -391,6 +414,11 @@ impl ProjectLock {
         Ok(cmd)
     }
 
+    // Unlike lock-only providers, go get updates the manifest as well.
+    pub(in crate::cli) fn outputs(&self) -> impl Iterator<Item = &PathBuf> {
+        std::iter::once(&self.lockfile).chain((self.provider == "go").then_some(&self.manifest))
+    }
+
     // Run the manager against copies, keeping partial writes out of the checkout.
     fn refresh_isolated(
         &self,
@@ -401,19 +429,25 @@ impl ProjectLock {
         let temp = private_tempdir()?;
         let dir = dunce::canonicalize(temp.path())?;
         let mut files = BTreeMap::new();
-        for path in std::iter::once(&self.lockfile) {
+        for path in self.outputs() {
             let original = std::fs::read_to_string(path)?;
             let copy = dir.join(path.file_name().unwrap());
             std::fs::write(&copy, &original)?;
             files.insert(dunce::canonicalize(path)?, (original, copy));
         }
-        let output = dir.join("Gemfile.lock");
-        cmd.env.insert(
-            "BUNDLE_LOCKFILE".into(),
-            output.to_string_lossy().into_owned(),
-        );
-        cmd.args
-            .insert(1, format!("--lockfile={}", output.display()));
+        if self.provider == "go" {
+            // Keep the module's original working directory for ./... and replace paths.
+            cmd.args
+                .insert(1, format!("-modfile={}", dir.join("go.mod").display()));
+        } else {
+            let output = dir.join("Gemfile.lock");
+            cmd.env.insert(
+                "BUNDLE_LOCKFILE".into(),
+                output.to_string_lossy().into_owned(),
+            );
+            cmd.args
+                .insert(1, format!("--lockfile={}", output.display()));
+        }
         execute(&cmd)?;
         let mut edits = BTreeMap::new();
         for (path, (original, copy)) in files {
@@ -548,6 +582,7 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
             "Gemfile",
             "Gemfile.lock",
         ),
+        ("go", &["get", "-u", "-t", "./..."], "go.mod", "go.sum"),
         ("cargo", &["update"][..], "Cargo.toml", "Cargo.lock"),
         (
             "npm",
@@ -576,6 +611,16 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
         // Keep uv on the selected project even if the calling shell or CI
         // points elsewhere. Older uv releases lack --no-frozen/--no-locked.
         let mut env = BTreeMap::new();
+        if provider == "go" {
+            if enforced.is_some() {
+                bail!(
+                    "go get cannot enforce --minimum-release-age, select another provider or use --minimum-release-age 0s"
+                );
+            }
+            for (key, value) in [("GO111MODULE", "on"), ("GOWORK", "off"), ("GOFLAGS", "")] {
+                env.insert(key.to_owned(), value.to_owned());
+            }
+        }
         if provider == "uv" {
             for (key, value) in [
                 ("UV_PROJECT", "."),
@@ -640,7 +685,7 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
         }
         locks.push(lock);
     }
-    let custom = if matches!(only, Some("bundler" | "cargo" | "npm" | "uv")) {
+    let custom = if matches!(only, Some("bundler" | "cargo" | "go" | "npm" | "uv")) {
         Vec::new()
     } else {
         let config = Config::get().await?;
@@ -805,7 +850,7 @@ pub(in crate::cli) async fn run_updates(
             )?;
             lock.check_files()
         };
-        if lock.provider == "bundler" {
+        if matches!(lock.provider, "bundler" | "go") {
             lock.refresh_isolated(cmd, execute, pr.is_some())?;
         } else if lock.provider == "cargo"
             && let Some(cutoff) = lock.cutoff

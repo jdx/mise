@@ -57,7 +57,9 @@ impl PrOptions {
             }
         }
         for lock in &self.upgrades.locks {
-            files.locks.insert(relative(&lock.lockfile)?);
+            for file in lock.outputs() {
+                files.locks.insert(relative(file)?);
+            }
             for manifest in lock.manifests(&root)? {
                 files.manifests.insert(relative(&manifest)?);
             }
