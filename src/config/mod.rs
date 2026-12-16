@@ -8069,7 +8069,12 @@ fn skipped_task_include(
             let Ok(path) = path.absolutize() else {
                 continue;
             };
-            for location in task_include_locations(&path) {
+            let spelled = || path.strip_prefix(monorepo_root).unwrap_or(&path).into();
+            // What was not looked through may link to a skipped file.
+            let Some(locations) = task_include_locations(&path, TASK_DIR_ENTRY_LIMIT) else {
+                return Some(spelled());
+            };
+            for location in locations {
                 // Git lists the skipped files relative to the root.
                 let Ok(location) = location
                     .strip_prefix(monorepo_root)
@@ -8087,7 +8092,7 @@ fn skipped_task_include(
                     None => file.starts_with(location),
                 };
                 if skipped.iter().any(holds) {
-                    return Some(path.strip_prefix(monorepo_root).unwrap_or(&path).into());
+                    return Some(spelled());
                 }
             }
         }
@@ -8096,30 +8101,27 @@ fn skipped_task_include(
 }
 
 /// The places the task include at `path` reads from: `path` itself, where the
-/// links in it lead, and where the links below it lead.
-fn task_include_locations(path: &Path) -> Vec<PathBuf> {
-    // far more than a task directory holds
-    const MAX_ENTRIES: usize = 1000;
+/// links in it lead, and where the links below it lead. `None` if there are
+/// more than `limit` entries below it, too many to know.
+fn task_include_locations(path: &Path, limit: usize) -> Option<Vec<PathBuf>> {
+    let mut locations = vec![path.to_path_buf(), follow_links(path)];
     // Into linked directories too, as task loading goes.
-    let linked_below = walkdir::WalkDir::new(path)
-        .follow_links(true)
-        .min_depth(1)
-        .into_iter()
-        .take(MAX_ENTRIES)
-        .filter_map(|entry| match entry {
+    let walk = walkdir::WalkDir::new(path).follow_links(true).min_depth(1);
+    for (visited, entry) in walk.into_iter().enumerate() {
+        if visited >= limit {
+            return None;
+        }
+        let link = match entry {
             Ok(entry) => entry.path_is_symlink().then(|| entry.into_path()),
             // A link whose target is not there cannot be followed.
             Err(err) => err
                 .path()
                 .filter(|path| path.is_symlink())
                 .map(Path::to_path_buf),
-        })
-        .map(|link| follow_links(&link));
-    [path.to_path_buf(), follow_links(path)]
-        .into_iter()
-        .chain(linked_below)
-        .unique()
-        .collect()
+        };
+        locations.extend(link.map(|link| follow_links(&link)));
+    }
+    Some(locations.into_iter().unique().collect())
 }
 
 /// Expands bootstrap root patterns using the normal mise config filenames.
@@ -11735,6 +11737,30 @@ mod sparse_checkout_tests {
                 "{skipped:?}"
             );
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod task_include_location_tests {
+    use super::*;
+
+    #[test]
+    fn a_walk_that_runs_out_is_not_a_complete_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let tasks = dir.path().join("tasks");
+        std::fs::create_dir_all(&tasks).unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(tasks.join(name), "").unwrap();
+        }
+        let target = dir.path().join("omitted");
+        std::os::unix::fs::symlink(&target, tasks.join("link")).unwrap();
+
+        assert_eq!(task_include_locations(&tasks, 3), None);
+        assert!(
+            task_include_locations(&tasks, 4)
+                .unwrap()
+                .contains(&follow_links(&target))
+        );
     }
 }
 
