@@ -12,6 +12,8 @@ use super::{Config, DepsCommand, DepsEngine, bump};
 pub(in crate::cli) struct Provider {
     root: PathBuf,
     pub files: Vec<PathBuf>,
+    name: String,
+    cutoff: Option<Timestamp>,
     pub(super) command: DepsCommand,
 }
 
@@ -79,7 +81,10 @@ pub(super) async fn discover(
                 bail!("expected a project-relative upgrade file: {file}");
             }
             let path = root.join(relative);
-            check_file(&path)?;
+            check_file(&root, &path)?;
+            // Use the actual spelling for snapshots on case-insensitive filesystems.
+            let path = dunce::canonicalize(path)?;
+            path.strip_prefix(&root)?;
             if !files.contains(&path) {
                 files.push(path);
             }
@@ -87,18 +92,27 @@ pub(super) async fn discover(
         providers.push(Provider {
             root: root.clone(),
             files,
+            name,
+            cutoff,
             command: DepsCommand::upgrade(&decl.run, &root)?,
         });
     }
     Ok(providers)
 }
 
-fn check_file(path: &Path) -> Result<()> {
+fn check_file(root: &Path, path: &Path) -> Result<()> {
+    for dir in path.ancestors().skip(1).take_while(|dir| *dir != root) {
+        if !dir.symlink_metadata()?.is_dir() {
+            bail!(
+                "expected a regular upgrade file without symlinks: {}",
+                path.display()
+            );
+        }
+    }
     if !path
         .symlink_metadata()
         .wrap_err_with(|| format!("checking {}", path.display()))?
         .is_file()
-        || dunce::canonicalize(path)? != path
     {
         bail!(
             "expected a regular upgrade file without symlinks: {}",
@@ -109,6 +123,19 @@ fn check_file(path: &Path) -> Result<()> {
 }
 
 impl Provider {
+    // Discovery fixes the PR file set. Render commands again against the
+    // upgraded tools, since --prune may have removed their old locations.
+    pub(super) async fn refreshed(&self, config: &std::sync::Arc<Config>) -> Result<Self> {
+        let next = discover(config, &self.root, Some(&self.name), self.cutoff)
+            .await?
+            .pop()
+            .ok_or_else(|| eyre::eyre!("upgrade provider {} disappeared", self.name))?;
+        if self.files != next.files {
+            bail!("upgrade inputs changed for {}", self.name);
+        }
+        Ok(next)
+    }
+
     // A custom JavaScript manager can explicitly own the same manifest
     // and lockfile that automatic npm discovery would otherwise update.
     pub(super) fn owns_javascript_project(&self, lock: &super::ProjectLock) -> bool {
@@ -126,7 +153,7 @@ impl Provider {
         let work = dunce::canonicalize(temp.path())?;
         let mut edits = BTreeMap::new();
         for path in &self.files {
-            check_file(path)?;
+            check_file(&self.root, path)?;
             let before = std::fs::read_to_string(path)
                 .wrap_err_with(|| format!("reading {}", path.display()))?;
             let copy = work.join(path.strip_prefix(&self.root)?);
@@ -147,7 +174,7 @@ impl Provider {
         DepsEngine::execute_command(&cmd, env, remove, None, None, None)?;
         for (path, (_, after)) in &mut edits {
             let copy = work.join(path.strip_prefix(&self.root)?);
-            check_file(&copy)?;
+            check_file(&work, &copy)?;
             *after = std::fs::read_to_string(copy)?;
         }
         bump::commit(&edits)
