@@ -26,6 +26,12 @@ pub fn from_str<T: DeserializeOwned>(text: &str) -> Result<T, Error> {
     serde_saphyr::from_str_with_options(text, options())
 }
 
+/// Every document of a `---` separated stream, in order. Empty and null
+/// documents are skipped.
+pub fn from_str_multiple<T: DeserializeOwned>(text: &str) -> Result<Vec<T>, Error> {
+    serde_saphyr::from_multiple_with_options(text, options())
+}
+
 pub fn to_string<T: Serialize>(value: &T) -> Result<String, serde_saphyr::ser::Error> {
     serde_saphyr::to_string(value)
 }
@@ -382,6 +388,14 @@ mod tests {
         // a field that asks for a string still gets the text
         let map: IndexMap<String, String> = from_str("a: .inf\n").unwrap();
         assert_eq!(map["a"], ".inf");
+    }
+
+    #[test]
+    fn reads_each_document_of_a_stream() {
+        let documents: Vec<Value> = from_str_multiple("---\na: yes\n---\n---\nb: 2\n").unwrap();
+        assert_eq!(documents.len(), 2);
+        assert_eq!(documents[0].get("a"), Some(&Value::from("yes")));
+        assert_eq!(documents[1].get("b"), Some(&Value::from(2)));
     }
 
     #[test]
