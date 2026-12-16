@@ -53,6 +53,11 @@ def allowed(group, path):
     if group.startswith("npm-"):
         return str(path) in ("package.json", "aube-lock.yaml")
     workflow = path.parent == Path(".github/workflows") and path.suffix == ".yml"
+    if group == "docker-perf-runner":
+        return path in (
+            Path(".github/workflows/perf.yml"),
+            Path(".github/workflows/perf-pr.yml"),
+        )
     if group == "docker" or group.startswith("docker-breaking-"):
         return (
             workflow
