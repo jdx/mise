@@ -1377,6 +1377,8 @@ end
     SH
     (sbin/"admin").write "#!/bin/sh\n"
     (bin/"sub/helper").write "#!/usr/bin/env bash\n"
+    (bin/"sub/locked").write "#!/bin/sh\n"
+    (bin/"sub/locked").chmod 0111
     bin.install "native", "data"
     (bin/"raw").write "#!/bin/sh\n"
     (libexec/"script").write "#!/bin/sh\n"
@@ -1415,6 +1417,7 @@ end
             ("bin/tool", 0o755),
             ("sbin/admin", 0o755),
             ("bin/sub/helper", 0o755),
+            ("bin/sub/locked", 0o755),
             ("bin/native", 0o755),
             ("bin/data", 0o644),
             // a symlink's target is outside bin and is left alone
@@ -1479,7 +1482,11 @@ end
         };
         // a Java class file shares the universal magic
         let class = [0xcafe_babe_u32, 61, 0, 0].map(u32::to_be_bytes).concat();
+        // a corrupt header, pointing at a slice past the end of the file
+        let mut outside = fat(true, &[EXECUTE]);
+        outside[16..24].copy_from_slice(&u64::MAX.to_be_bytes());
         let cases = [
+            ("outside", outside, 0o644),
             ("thin64", thin(0xfeed_facf, EXECUTE, false), 0o755),
             ("thin32", thin(0xfeed_face, EXECUTE, false), 0o755),
             ("thin64-be", thin(0xfeed_facf, EXECUTE, true), 0o755),

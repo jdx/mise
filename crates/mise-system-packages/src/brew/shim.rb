@@ -439,6 +439,8 @@ module MiseCleaner
       dir.find do |path|
         Find.prune if formula.class.skip_clean_paths.include?(path.relative_path_from(formula.prefix).to_s)
         next if path.symlink? || !path.file?
+        # reading the header needs a bit the file may not have; its mode is replaced anyway
+        path.chmod(0o644) unless path.readable?
         path.chmod(executable?(path) ? 0o755 : 0o644)
       end
     end
@@ -466,6 +468,8 @@ module MiseCleaner
       offsets = (0...count).filter_map { |i| head.byteslice(16 + i * entry_size, 8).to_s.unpack1(format) }
     end
     offsets.any? do |offset|
+      # a corrupt header can point anywhere, further than `seek` accepts
+      next false if offset >= file.size
       file.seek(offset)
       header = file.read(16).to_s
       order = MACH_O_FORMATS[header.byteslice(0, 4)]
