@@ -22,7 +22,27 @@ struct Requirement {
     span: Range<usize>,
 }
 
-fn cargo_requirements(text: &str) -> Result<Vec<Requirement>> {
+fn workspace_aliases(text: &str) -> Result<BTreeMap<String, String>> {
+    let doc = Document::parse(text)?;
+    let mut result = BTreeMap::new();
+    if let Some(deps) = doc
+        .get("workspace")
+        .and_then(|w| w.get("dependencies"))
+        .and_then(Item::as_table_like)
+    {
+        for (alias, spec) in deps.iter() {
+            let name = spec.get("package").and_then(Item::as_str).unwrap_or(alias);
+            result.insert(alias.to_owned(), name.to_owned());
+        }
+    }
+    Ok(result)
+}
+
+fn cargo_requirements(
+    text: &str,
+    workspace: &BTreeMap<String, String>,
+    excluded: &mut BTreeSet<String>,
+) -> Result<Vec<Requirement>> {
     let doc = Document::parse(text)?;
     let root = doc.as_table();
     let mut requirements = vec![];
@@ -41,7 +61,16 @@ fn cargo_requirements(text: &str) -> Result<Vec<Requirement>> {
                 continue;
             };
             for (alias, value) in deps.iter() {
-                if ["git", "path", "registry", "registry-index", "workspace"]
+                if value.get("workspace").and_then(Item::as_bool) == Some(true) {
+                    if let Some(name) = workspace.get(alias) {
+                        aliases
+                            .entry(name.clone())
+                            .or_default()
+                            .insert(alias.into());
+                    }
+                    continue;
+                }
+                if ["git", "path", "registry", "registry-index"]
                     .iter()
                     .any(|key| value.get(key).is_some())
                 {
@@ -62,7 +91,13 @@ fn cargo_requirements(text: &str) -> Result<Vec<Requirement>> {
     }
     // Cargo forbids resolving two aliases to the same package version.
     // Keep intentional parallel release lines such as tera and tera1.
-    requirements.retain(|dep| aliases[&dep.name].len() == 1);
+    // An inherited alias also protects the requirement in the root.
+    excluded.extend(
+        aliases
+            .into_iter()
+            .filter(|(_, keys)| keys.len() > 1)
+            .map(|(name, _)| name),
+    );
     Ok(requirements)
 }
 
@@ -180,6 +215,46 @@ fn valid_name(name: &str, cargo: bool) -> bool {
     valid(name)
 }
 
+#[derive(serde::Deserialize)]
+struct Member {
+    name: Option<String>,
+}
+
+// A member with its own lockfile edits only its own manifest. Its
+// siblings are still local dependencies, including bare semver links.
+fn sibling_names(root: &Path, excluded: &mut BTreeSet<String>) -> Result<()> {
+    let Some(workspace) = root
+        .ancestors()
+        .find(|dir| aube::embed::is_workspace_project_root(dir))
+    else {
+        return Ok(());
+    };
+    if workspace == root {
+        return Ok(());
+    }
+    let mut dirs = super::aube_members(workspace)?;
+    if !dirs.contains(&root.canonicalize()?) {
+        return Ok(());
+    }
+    if workspace.join("package.json").exists() {
+        dirs.push(workspace.to_owned());
+    }
+    for dir in dirs {
+        let path = dir.join("package.json");
+        if !path.symlink_metadata()?.is_file()
+            || !dunce::canonicalize(&path)?.starts_with(workspace)
+        {
+            bail!(
+                "refusing to read linked or external manifest {}",
+                path.display()
+            );
+        }
+        let member: Member = serde_json::from_slice(&std::fs::read(path)?)?;
+        excluded.extend(member.name);
+    }
+    Ok(())
+}
+
 impl ProjectLock {
     fn bump_manifests(&self) -> Result<BTreeSet<PathBuf>> {
         let root = dunce::canonicalize(self.manifest.parent().unwrap())?;
@@ -209,17 +284,22 @@ impl ProjectLock {
         let cargo = self.provider == "cargo";
         let mut inputs = vec![];
         let mut names = BTreeSet::new();
-        let mut members = BTreeSet::new();
+        let mut excluded = BTreeSet::new();
+        let workspace = if cargo {
+            workspace_aliases(&std::fs::read_to_string(&self.manifest)?)?
+        } else {
+            sibling_names(
+                &dunce::canonicalize(self.manifest.parent().unwrap())?,
+                &mut excluded,
+            )?;
+            BTreeMap::new()
+        };
         for path in self.bump_manifests()? {
             let text = std::fs::read_to_string(&path)?;
             let mut deps = if cargo {
-                cargo_requirements(&text)?
+                cargo_requirements(&text, &workspace, &mut excluded)?
             } else {
-                #[derive(serde::Deserialize)]
-                struct Member {
-                    name: Option<String>,
-                }
-                members.extend(serde_json::from_str::<Member>(&text)?.name);
+                excluded.extend(serde_json::from_str::<Member>(&text)?.name);
                 npm_requirements(&text)?
             };
             deps.retain(|dep| {
@@ -230,9 +310,8 @@ impl ProjectLock {
             names.extend(deps.iter().map(|d| d.name.clone()));
             inputs.push((path, text, deps));
         }
-        // A bare semver requirement may point to a local npm workspace.
-        // Never send those names to a registry or raise them independently.
-        names.retain(|name| !members.contains(name));
+        // Collect all exclusions before sending any name to a registry.
+        names.retain(|name| !excluded.contains(name));
         for (_, _, deps) in &mut inputs {
             deps.retain(|dep| names.contains(&dep.name));
         }
@@ -326,10 +405,7 @@ impl Drop for Edits<'_> {
 impl Plan {
     pub(super) async fn apply(&self, lock: &ProjectLock) -> Result<()> {
         lock.check_files()?;
-        let isolated = lock.provider == "cargo"
-            && lock
-                .cutoff
-                .is_some_and(|cutoff| cutoff < jiff::Timestamp::now());
+        let isolated = lock.provider == "cargo" && lock.cutoff.is_some();
         let original = if isolated {
             None
         } else {
@@ -379,13 +455,24 @@ mod tests {
     #[test]
     fn preserves_parallel_cargo_release_lines() {
         let text = "[dependencies]\ntera='2'\ntera1={package='tera', version='1'}";
-        assert!(cargo_requirements(text).unwrap().is_empty());
+        let mut excluded = BTreeSet::new();
+        cargo_requirements(text, &BTreeMap::new(), &mut excluded).unwrap();
+        assert!(excluded.contains("tera"));
+
+        let workspace = workspace_aliases(
+            "[workspace.dependencies]\ncurrent = { package = 'tera', version = '2' }",
+        )
+        .unwrap();
+        let member = "[dependencies]\ncurrent.workspace=true\ntera1={package='tera', version='1'}";
+        excluded.clear();
+        cargo_requirements(member, &workspace, &mut excluded).unwrap();
+        assert!(excluded.contains("tera"));
     }
 
     #[test]
     fn selects_only_registry_dependencies() {
         let text = "[workspace.dependencies]\na={package='real', version='1'}\nb={path='b',version='2'}\n[target.'cfg(unix)'.build-dependencies]\nc='3'";
-        let deps = cargo_requirements(text).unwrap();
+        let deps = cargo_requirements(text, &BTreeMap::new(), &mut BTreeSet::new()).unwrap();
         assert_eq!(deps.len(), 2);
         assert_eq!(deps[0].name, "real");
         assert_eq!(&text[deps[0].span.clone()], "'1'");
