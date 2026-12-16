@@ -55,6 +55,33 @@ def family(name):
     return "jdx" if name in OWNED else None
 
 
+def docs_release_changes(text):
+    def release(ref):
+        data = json.loads(
+            subprocess.check_output(
+                ["gh", "api", "repos/jdx/mise/releases/" + ref],
+                text=True,
+            )
+        )
+        return data["tag_name"].removeprefix("v"), data["published_at"]
+
+    version, published = release("latest")
+    if not re.fullmatch(r"\d{4}\.\d+\.\d+", version) or not published:
+        raise ValueError("expected a stable mise release")
+    pins = {}
+    for match in re.finditer(
+        r"^          version: (\d{4}\.\d+\.\d+)(?=\r?$)", text, re.M
+    ):
+        current = match[1]
+        if current == version:
+            continue
+        if current not in pins:
+            # GitHub can designate an older release as latest.
+            pins[current] = release("tags/v" + current)[1]
+        if pins[current] and pins[current] < published:
+            yield match.span(1), version
+
+
 def locked_crates():
     for pkg in read("Cargo.lock")["package"]:
         if pkg.get("source") == "registry+https://github.com/rust-lang/crates.io-index":
@@ -304,8 +331,14 @@ def refresh(provider, key, names):
                 raise ValueError("aube@latest must resolve to the embedded version")
 
 
-def plan(scope):
+def plan(scope, deferred=None):
     result = {}
+    if scope in ("ci", "all", "weekly"):
+        import ci
+
+        result.update(ci.plan(deferred))
+        if scope == "ci":
+            return result
     if scope in ("weekly", "all"):
         result.update({key: [] for key in PROJECTS})
         result["npm-regular"] = []
@@ -320,7 +353,11 @@ def plan(scope):
 
 
 def apply(group, names):
-    if group in PROJECTS:
+    if group.split("-")[0] in ("actions", "docker"):
+        import ci
+
+        ci.apply(group)
+    elif group in PROJECTS:
         tools(group)
     else:
         provider, key = group.split("-", 1)
@@ -331,7 +368,9 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--scope", choices=["weekly", "daily", "all"], default="all")
+    parser.add_argument(
+        "--scope", choices=["weekly", "daily", "ci", "all"], default="all"
+    )
     parser.add_argument("--apply", metavar="GROUP")
     args = parser.parse_args()
     jobs = plan(args.scope)
