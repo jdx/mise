@@ -60,13 +60,14 @@ pub(crate) fn apply(
             );
         }
     }
-    // The tools the run names itself are kept as the current config names them.
+    // The tools the run names itself are kept as they are, not through an alias: a config
+    // request the alias also names is a different entry of the toolset, and would put the
+    // config's version into the task's key.
     let own = tools
         .iter()
-        .map(|tool| tool.ba.short.clone())
+        .map(|tool| tool.ba.short.as_str())
         .collect::<BTreeSet<_>>();
     ts.retain_tools(|ba| {
-        enable_tools.iter().any(|name| selects(name, ba))
-            || tool_enabled_for_backend_in(Some(config), Some(&own), &BTreeSet::new(), ba)
+        enable_tools.iter().any(|name| selects(name, ba)) || own.contains(ba.short.as_str())
     });
 }
