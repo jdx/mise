@@ -574,3 +574,34 @@ assert_not_contains "mise tasks validate has_run_windows has_shell shebang inden
 assert "mise tasks validate --errors-only" "✓ All 11 task(s) validated successfully"
 assert_contains "mise tasks validate --json" '"warnings": 4'
 assert_contains "MISE_WINDOWS_DEFAULT_INLINE_SHELL_ARGS='pwsh -c' mise tasks validate expansion" "validated successfully"
+
+# A task that only starts daemons has something to do: `mise run` starts them
+cat <<'TOML' >mise.toml
+[daemons.db]
+run = "sleep 1000"
+
+[tasks.one]
+daemons = "db"
+
+[tasks.many]
+daemons = ["db"]
+
+[tasks.all]
+daemons = true
+TOML
+
+assert_contains "MISE_EXPERIMENTAL=1 mise tasks validate" "✓ All 3 task(s) validated successfully"
+
+# Asking for no daemons leaves the task empty
+cat <<'TOML' >mise.toml
+[tasks.no_names]
+daemons = []
+
+[tasks.disabled]
+daemons = false
+TOML
+
+assert_fail_contains "mise tasks validate 2>&1" "no_names"
+assert_fail_contains "mise tasks validate 2>&1" "disabled"
+assert_contains "mise tasks validate --json 2>&1 || true" '"errors": 2'
+assert_contains "mise tasks validate --json 2>&1 || true" '"category": "no-execution"'

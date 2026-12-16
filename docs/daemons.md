@@ -218,6 +218,13 @@ them ready. Daemons that are already running are reused, and they keep running
 after the task exits. This replaces prerequisite tasks that launch a background
 process and poll it.
 
+A task with `daemons` and no `run` only starts them:
+
+```toml
+[tasks."db:start"]
+daemons = ["postgres", "redis"]
+```
+
 Use a string for one daemon, a list for several, or `true` for every daemon
 the task's project declares. A task can also name a daemon
 [from another project](/daemons/sharing.html#use-a-daemon-from-another-project) by
