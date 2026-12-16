@@ -155,16 +155,15 @@ impl ProjectLock {
                 if contents != original
                     && let Err(error) = crate::file::write_atomic(&self.lockfile, &contents)
                 {
-                    // Directory sync can fail after rename. Restore only
-                    // our own output, leaving concurrent edits untouched.
-                    if self.check_files().is_ok()
-                        && std::fs::read_to_string(&self.lockfile)
-                            .as_ref()
-                            .is_ok_and(|s| s == &contents)
+                    // Directory sync can fail after rename. When the verified
+                    // result is already visible, keep its matching manifest.
+                    // A rollback write could clobber another writer's changes.
+                    if self.check_files().is_err()
+                        || std::fs::read_to_string(&self.lockfile).as_ref().ok() != Some(&contents)
                     {
-                        crate::file::write_atomic(&self.lockfile, &original)?;
+                        return Err(error);
                     }
-                    return Err(error);
+                    warn!("Cargo.lock was updated but its durability is uncertain: {error:#}");
                 }
                 return Ok(contents);
             }
