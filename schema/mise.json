@@ -652,6 +652,25 @@
                 }
               },
               "required": ["files", "plan", "apply"]
+            },
+            {
+              "type": "object",
+              "description": "Use an installed vfox plugin to plan and apply upgrades.",
+              "additionalProperties": false,
+              "properties": {
+                "files": {
+                  "type": "array",
+                  "description": "Existing project-relative text files.",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "plugin": {
+                  "type": "string",
+                  "description": "Installed plugin name. No plugin is installed automatically."
+                }
+              },
+              "required": ["files", "plugin"]
             }
           ]
         },

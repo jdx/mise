@@ -1,6 +1,8 @@
 //! Project-defined upgrades operate on copies. Only the declared files
 //! participate in a PR, even if a package manager also creates a cache.
+mod plugin;
 mod protocol;
+pub(in crate::cli) use plugin::try_upgrade_hook;
 
 use mise_config::deps::DepsUpgradeDecl;
 pub(super) use protocol::Selection;
@@ -87,6 +89,13 @@ pub(super) async fn discover(
                 }
                 (files, Action::Refresh(command(&run)?))
             }
+            DepsUpgradeDecl::Plugin { files, plugin } => (
+                files,
+                Action::Structured {
+                    plan: plugin::command(&plugin, "plan", &root)?,
+                    apply: plugin::command(&plugin, "apply", &root)?,
+                },
+            ),
             DepsUpgradeDecl::Scripts { files, plan, apply } => (
                 files,
                 Action::Structured {

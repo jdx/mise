@@ -569,6 +569,45 @@ lockfile. Exit nonzero on failure. Mise skips `apply` for an empty
 selection. A combined `mise upgrade --deps` requests a refresh with
 `bump` set to false, including in PR mode.
 
+### Share a provider as a plugin
+
+An installed vfox plugin can provide the same two operations. Configure
+it by its local plugin name in the project. This example assumes you
+installed a plugin named `mix-updates` that implements both hooks.
+
+```toml
+[deps.hex.upgrade]
+files = ["mix.exs", "mix.lock"]
+plugin = "mix-updates"
+```
+
+Run `mise deps upgrade hex --dry-run --json` to inspect the proposals,
+then `mise deps upgrade hex --package ecto` to apply one. Mise never
+installs a plugin just because an upgrade mentions it.
+
+The plugin receives [the same request](#plan-individual-upgrades) as a Lua
+table. Each hook runs in its own process in a fresh copy of the project
+files. Return an array of changes from `hooks/deps_upgrade_plan.lua`.
+An empty table means there is nothing to upgrade.
+
+```lua
+function PLUGIN:DepsUpgradePlan(ctx)
+    -- Project-specific code reads files and checks the package registry.
+    return require("mix").plan(ctx.files, ctx.bump, ctx.cutoff)
+end
+```
+
+In `hooks/deps_upgrade_apply.lua`, write only the selected changes,
+resolve the lockfile and return `true`. Raise an error or return
+`false, message` to abort. The example assumes the plugin supplies
+its own `mix` module.
+
+```lua
+function PLUGIN:DepsUpgradeApply(ctx)
+    return require("mix").apply(ctx.changes, ctx.cutoff)
+end
+```
+
 ## Full-stack example {#example-full-stack-project}
 
 This example assumes a repository with npm and uv projects at its root, both

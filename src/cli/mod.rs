@@ -1194,6 +1194,9 @@ impl Cli {
     }
 
     async fn run_inner(args: &Vec<String>) -> Result<()> {
+        if let Some(result) = deps::upgrade::try_upgrade_hook(args).await {
+            return result;
+        }
         // Git invokes this exact internal form while holding repository locks.
         // Avoid project configuration, shims, and normal CLI initialization.
         if args.len() == 5 && args[1..4] == ["token", "github", "--git-credential"] {
