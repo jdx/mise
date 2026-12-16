@@ -910,6 +910,8 @@ struct PreparedTarget {
 
 /// A target's lockfile after resolution, before binding and writing.
 struct ResolvedTarget {
+    /// The lockfile as it was before this run.
+    previous: Lockfile,
     lockfile: Lockfile,
     original_content: Option<Vec<u8>>,
     stale_tools: BTreeSet<String>,
@@ -1814,7 +1816,12 @@ impl Lock {
         self.report_lockfile_format(lockfile_path, &lockfile, true)?;
         if self.json {
             outcome.changes.extend(if unseen {
-                version_changes_between(&lockfile, &resolved, lockfile_path)
+                let mut written = resolved.clone();
+                if !run.setup.generate {
+                    self.bind_requests(run, &mut written, tools, target_platforms);
+                    written.remove_moved_entries(&lockfile);
+                }
+                version_changes_between(&lockfile, &written, lockfile_path)
             } else {
                 self.compute_version_changes(&lockfile, tools, lockfile_path)
             });
@@ -1997,11 +2004,6 @@ impl Lock {
             .map_err(|error| lockfile::write::in_lockfile(error, lockfile_path))?;
         let resolution_succeeded = resolution_errors.is_empty();
         outcome.resolution_errors.extend(resolution_errors);
-        if self.json && unseen {
-            outcome
-                .changes
-                .extend(version_changes_between(&previous, &lockfile, lockfile_path));
-        }
 
         let replaced = self.replaced_versions(
             &previous,
@@ -2034,6 +2036,7 @@ impl Lock {
             tools,
             target_platforms,
             ResolvedTarget {
+                previous,
                 lockfile,
                 original_content,
                 stale_tools,
@@ -2063,6 +2066,7 @@ impl Lock {
             ..
         } = target;
         let ResolvedTarget {
+            previous,
             mut lockfile,
             original_content,
             stale_tools,
@@ -2153,8 +2157,19 @@ impl Lock {
         }
 
         // Prune stale versions AFTER provenance checks complete
-        if !generate && !unseen {
-            self.prune_stale_versions(&mut lockfile, tools)?;
+        if !generate {
+            if *unseen {
+                // A merge keeps what it does not see, but not the entry that
+                // a request moved off.
+                lockfile.remove_moved_entries(&previous);
+            } else {
+                self.prune_stale_versions(&mut lockfile, tools)?;
+            }
+        }
+        if self.json && *unseen {
+            outcome
+                .changes
+                .extend(version_changes_between(&previous, &lockfile, lockfile_path));
         }
         // A conda package record replaced under an entry the merge keeps,
         // such as a configured version whose refresh failed, leaves the

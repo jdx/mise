@@ -2915,6 +2915,37 @@ impl Lockfile {
         true
     }
 
+    /// Drop the entries that every request they had in `previous` has moved
+    /// off. Left with no specifiers they would read as legacy entries, which
+    /// lookups match by version prefix. An entry whose request was only unbound
+    /// stays.
+    pub fn remove_moved_entries(&mut self, previous: &Lockfile) {
+        for (short, entries) in &mut self.tools {
+            let Some(previous) = previous.tools.get(short) else {
+                continue;
+            };
+            let moved = entries
+                .iter()
+                .map(|entry| {
+                    entry.specifiers.is_empty()
+                        && previous.iter().any(|old| {
+                            old.version == entry.version
+                                && old.options == entry.options
+                                && !old.specifiers.is_empty()
+                                && old.specifiers.iter().all(|specifier| {
+                                    entries.iter().any(|other| {
+                                        other.options == entry.options
+                                            && other.specifiers.contains(specifier)
+                                    })
+                                })
+                        })
+                })
+                .collect_vec();
+            let mut moved = moved.into_iter();
+            entries.retain(|_| !moved.next().unwrap_or_default());
+        }
+    }
+
     pub fn read<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
         // A lockfile name that is a pipe or links to a device is not a

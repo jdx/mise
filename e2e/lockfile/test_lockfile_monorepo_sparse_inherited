@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+
+export MISE_EXPERIMENTAL=1
+export MISE_LOCKFILE=1
+
+rm -rf "$MISE_DATA_DIR/plugins/tiny"
+ln -s "$ROOT/test/data/plugins/tiny" "$MISE_DATA_DIR/plugins/tiny"
+
+mkdir -p repo/mono
+cd repo/mono || exit 1
+git init -q ..
+
+cat >mise.toml <<'EOT'
+monorepo_root = true
+
+[monorepo]
+lockfile = true
+config_roots = ["packages/*"]
+EOT
+# Not a project itself: the projects below inherit it.
+mkdir -p packages/a packages/b
+cat >packages/mise.toml <<'EOT'
+[tools]
+dummy = "1.0.0"
+EOT
+cat >packages/a/mise.toml <<'EOT'
+[tools]
+tiny = "3"
+EOT
+cat >packages/b/mise.toml <<'EOT'
+[tools]
+tiny = "2.1.0"
+EOT
+git add -A
+git -c user.name=mise -c user.email=mise@example.com commit -qm init
+
+touch mise.lock
+assert_succeed "mise install"
+assert_succeed "mise lock"
+assert_contains "cat mise.lock" '[[tools.dummy]]'
+cp mise.lock mise.lock.full
+
+echo "=== a config the projects inherit, left out on its own ==="
+git -C .. sparse-checkout set --no-cone '/*' '!/mono/packages/mise.toml'
+assert_fail "test -f packages/mise.toml"
+assert_succeed "mise lock"
+assert "diff mise.lock.full mise.lock"
+assert_contains "mise lock 2>&1" "config or task file in packages is not checked out"
+git -C .. sparse-checkout disable
+
+echo "=== an upgrade in merge mode leaves no entry without a request ==="
+git -C .. sparse-checkout set --cone mono/packages/a
+assert_fail "test -d packages/b"
+sed -i.bak 's/^version = "3.1.0"/version = "3.0.0"/' mise.lock
+assert_contains "cat mise.lock" 'version = "3.0.0"'
+assert_contains "MISE_LOCKFILE_MODE=merge mise lock --bump --dry-run --json" '"3.0.0"'
+assert_not_contains "MISE_LOCKFILE_MODE=merge mise lock --bump --dry-run --json | jq -c '.[].new_versions'" '3.0.0'
+assert_contains "MISE_LOCKFILE_MODE=merge mise lock --bump --json | jq -c '.[].new_versions'" '3.1.0'
+assert_not_contains "cat mise.lock" 'version = "3.0.0"'
+assert_contains "cat mise.lock" 'version = "3.1.0"'
+assert_contains "cat mise.lock" 'version = "2.1.0"'

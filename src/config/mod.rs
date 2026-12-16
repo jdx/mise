@@ -1361,16 +1361,35 @@ impl Config {
         let projects = std::iter::once(monorepo.root.clone())
             .chain(self.monorepo_config_root_dirs(None).unwrap_or_default())
             .collect_vec();
+        // Projects inherit the configs of the directories between them and the
+        // monorepo root, whether or not `config_roots` names those.
+        let inherited = projects
+            .iter()
+            .flat_map(|project| {
+                project
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|dir| *dir != monorepo.root && dir.starts_with(&monorepo.root))
+            })
+            .filter_map(|dir| dir.strip_prefix(&monorepo.root).ok())
+            .map(|dir| PathBuf::from(glob::Pattern::escape(&dir.to_string_lossy())))
+            .collect_vec();
+        if let Some(dir) = config_root_of_skipped_file(&inherited, &filenames, &skipped) {
+            return Some(format!("a config or task file in {}", dir.display()));
+        }
         for project in &projects {
             // A project's settings can turn on version files that those of the
             // current directory do not.
             if let Ok(dir) = project.strip_prefix(&monorepo.root)
                 && let Ok(names) = idiomatic_filenames_for_root(project, &idiomatic_filenames).await
                 && let Some(file) = skipped.iter().find(|file| {
-                    file.strip_prefix(dir)
-                        .ok()
-                        .and_then(Path::to_str)
-                        .is_some_and(|name| names.contains_key(name))
+                    // Version files apply from the project's directory up.
+                    dir.ancestors().any(|dir| {
+                        file.strip_prefix(dir)
+                            .ok()
+                            .and_then(Path::to_str)
+                            .is_some_and(|name| names.contains_key(name))
+                    })
                 })
             {
                 return Some(format!("the version file {}", file.display()));
