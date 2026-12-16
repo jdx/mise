@@ -16,7 +16,9 @@ An agent skill is a directory holding `SKILL.md` and whatever it references,
 in the Agent Skills format. A tool installed with the `packslip:` backend may
 ship one, and mise knows which version of each tool is active here, so it can
 hand an agent the skill for exactly that version. `[skills]` in `mise.toml`
-declares others, from GitHub repositories.
+declares others, from GitHub repositories. mise also provides one of its own,
+named `mise`, that describes the version that is running; see
+<https://mise.jdx.dev/agents.html#mise-skill>
 
 `mise skills add` writes such an entry from a GitHub URL.
 

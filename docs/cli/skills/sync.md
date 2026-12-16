@@ -36,7 +36,7 @@ into. --dir takes every skill.
 - **`--dir <DIR>`** — The directory to link skills into
 - **`-g --global`** — Link into the skill directories under your home directory instead of the project's
 
-  Those are `skills.global_dirs`, or else what a project would use.
+  Those are `skills.global_dirs`, or else what a project would use. They take the skills of the tools the global config selects and mise's own skill, `mise`.
 - **`--prune`** — Remove links mise made for skills that are no longer active
 - **`-h --help`** — Print help
 
@@ -52,6 +52,12 @@ Link into .agents/skills and remove links for skills that are no longer active
 
 ```
 mise skills sync --dir .agents/skills --prune
+```
+
+Link the skills of global tools and mise's own skill under your home directory
+
+```
+mise skills sync --global
 ```
 
 <!-- generated reference navigation -->

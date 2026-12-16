@@ -34,8 +34,11 @@ assert_contains "head -5 .agents/skills/registry-submission/SKILL.md" "name: reg
 assert_contains "mise skills sync" "already linked"
 assert "git status --porcelain" "?? mise.toml"
 
-# Safe mode ignores a project's skills.
-assert_contains "MISE_SAFE=1 mise skills ls" "no skills declared"
+# Safe mode ignores a project's skills. mise's own skill is not the project's,
+# so it is still listed.
+assert_not_contains "MISE_SAFE=1 mise skills ls" "registry-submission"
+assert_contains "MISE_SAFE=1 mise skills ls" "builtin-skills/mise"
+assert_contains "MISE_SAFE=1 MISE_SKILLS_BUILTIN=0 mise skills ls" "no skills declared"
 
 # Paranoid config trust requires the ref to name the content.
 assert "mise trust --quiet mise.toml"

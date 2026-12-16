@@ -1,6 +1,8 @@
-//! Agent skills: the ones active tools ship and the ones `[skills]` declares,
-//! and the links `mise skills sync` makes to them.
+//! Agent skills: the ones active tools ship, the ones `[skills]` declares and
+//! the ones mise provides itself, and the links `mise skills sync` makes to
+//! them.
 
+mod builtin;
 mod declared;
 mod exclude;
 
@@ -96,6 +98,22 @@ impl DeclaredSkills {
         self.found.append(&mut other.found);
         self.missing.append(&mut other.missing);
     }
+
+    /// Add mise's own skills, each unless something already has its name:
+    /// a skill the config declares or a tool ships is the one that was
+    /// asked for.
+    fn append_builtin(&mut self, builtin: Vec<Skill>) {
+        for skill in builtin {
+            let taken = self.found.iter().any(|found| found.name == skill.name)
+                || self
+                    .missing
+                    .iter()
+                    .any(|missing| missing.from_config && missing.name == skill.name);
+            if !taken {
+                self.found.push(skill);
+            }
+        }
+    }
 }
 
 /// Where `sync_skills` records which links in a directory it made, so
@@ -145,13 +163,14 @@ fn write_sync_state(dir: &Path, state: &SyncState) -> Result<()> {
     file::write_atomic(&path, serde_json::to_string_pretty(state)?)
 }
 
-/// The skills of every tool active in the current directory.
+/// The skills of every tool active in the current directory, and mise's own.
 pub async fn active_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
     // Declared skills come first: where a tool ships one of the same name,
     // the config is what keeps it.
     let mut skills = declared::skills(config, SkillsScope::Active)?;
     let ts = config.get_toolset().await?;
     skills.append(skills_of_toolset(config, ts, |_| true)?);
+    skills.append_builtin(builtin::skills());
     Ok(skills)
 }
 
@@ -175,8 +194,9 @@ pub async fn project_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
 }
 
 /// The skills of the tools the global and system config select, wherever
-/// the command runs and whatever a project or `MISE_*_VERSION` asks for. It
-/// is what belongs in the home directory's skills.
+/// the command runs and whatever a project or `MISE_*_VERSION` asks for,
+/// and mise's own, which no project selects. It is what belongs in the home
+/// directory's skills.
 pub async fn global_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
     let mut skills = declared::skills(config, SkillsScope::Global)?;
     let ts = ToolsetBuilder::new()
@@ -185,6 +205,7 @@ pub async fn global_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
         .build(config)
         .await?;
     skills.append(skills_of_toolset(config, &ts, |_| true)?);
+    skills.append_builtin(builtin::skills());
     Ok(skills)
 }
 
@@ -407,6 +428,20 @@ pub async fn scoped_skills(config: &Arc<Config>, scope: SkillsScope) -> Result<D
     }
 }
 
+/// Whether `skills.auto_sync` links a skill that depends on no tool or
+/// `[skills]` entry: mise's own. An install with nothing to install has it to
+/// link all the same.
+pub fn auto_syncs_builtin() -> bool {
+    let settings = Settings::get();
+    settings.skills.auto_sync && settings.skills.builtin
+}
+
+/// Bring mise's own skill, if it was written before, up to date with this
+/// mise, so the links to it show this version's docs after an upgrade.
+pub fn refresh_builtin() {
+    builtin::refresh();
+}
+
 /// With `skills.auto_sync` on, link the active tools' skills into the
 /// project after an install or a version change, and the global tools' skills
 /// into the home directory. Nothing fails an install here: a problem is
@@ -523,6 +558,8 @@ fn resolved(path: &Path, links: u8) -> PathBuf {
 const MAX_LINKS: u8 = 64;
 
 async fn auto_sync(config: &Arc<Config>, syncs: Vec<PlannedSync>) {
+    // whatever is synced below, a link made earlier shows this mise's skill
+    builtin::refresh();
     let settings = Settings::get();
     if !settings.skills.auto_sync {
         if let Some(scope) = hint_scope(&syncs) {
@@ -561,12 +598,19 @@ async fn auto_sync_into(config: &Arc<Config>, target: &SkillsTarget, scope: Skil
             // Declared skills depend on no tool, so they are linked even when
             // the tools' cannot be listed. Nothing is pruned then.
             Err(err) => {
-                let declared = declared::skills(config, scope)?;
-                if declared.found.is_empty() {
+                let mut known = declared::skills(config, scope)?;
+                // mise's own skill depends on no tool either. A tool's skill
+                // of the same name comes before it, and which tools have one
+                // is what could not be listed: a link to another skill there
+                // is left as it is.
+                if scope != SkillsScope::Project && !builtin::name_is_taken_in(dir) {
+                    known.append_builtin(builtin::skills());
+                }
+                if known.found.is_empty() {
                     return Err(err);
                 }
                 warn!("could not list the skills of the tools: {err:#}");
-                (declared, false)
+                (known, false)
             }
         };
         // Reported, not warned: this runs after every install, and a skill
@@ -622,7 +666,8 @@ async fn hint_skills(config: &Arc<Config>, scope: SkillsScope) {
     let Ok(skills) = skills else {
         return;
     };
-    if skills.found.is_empty() {
+    // mise's own skill is always there, so it is no news after an install
+    if skills.found.iter().all(builtin::is_builtin) {
         return;
     }
     hint!(
@@ -639,6 +684,7 @@ pub fn link_roots() -> Vec<PathBuf> {
         crate::dirs::INSTALLS.to_path_buf(),
         crate::dirs::INSTALL_STORE.to_path_buf(),
         declared::store_dir(),
+        builtin::store_dir(),
     ]
 }
 

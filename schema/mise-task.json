@@ -393,7 +393,7 @@
             },
             "audit": {
               "type": "boolean",
-              "description": "report project files read or written outside declared cache sources and outputs",
+              "description": "report project files read or written outside declared cache sources and outputs. Needs Linux and strace: elsewhere mise warns and runs the task without auditing. A task that is raw or interactive, or that receives secrets, is not audited either",
               "default": false
             },
             "sandbox": {
@@ -909,7 +909,7 @@
               }
             },
             "source": {
-              "description": "bash scripts to run, taking the variables they export",
+              "description": "bash scripts to run, taking the variables they export; a table reads `path` or `paths`, `tools` and `redact`, and its `expand`, `find_up` and `required` have no effect",
               "oneOf": [
                 {
                   "$ref": "#/$defs/env_directive"
@@ -1095,7 +1095,7 @@
               ]
             },
             "source": {
-              "description": "bash scripts to run, taking the variables they export",
+              "description": "bash scripts to run, taking the variables they export; a table reads `path` or `paths`, `tools` and `redact`, and its `expand`, `find_up` and `required` have no effect",
               "oneOf": [
                 {
                   "$ref": "#/$defs/env_directive"
@@ -1172,7 +1172,17 @@
             "required": ["default"],
             "properties": {
               "default": {
-                "$ref": "#/$defs/env_default"
+                "description": "fallback value, used when the process environment, another config file and a saved answer all leave the variable unset or empty",
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "description": "fallback value, used when the process environment, another config file and a saved answer all leave the variable unset or empty"
+                  },
+                  {
+                    "type": "integer",
+                    "description": "fallback value, used when the process environment, another config file and a saved answer all leave the variable unset or empty"
+                  }
+                ]
               },
               "prompt": {
                 "type": "string",
@@ -1202,7 +1212,7 @@
                 "$ref": "#/$defs/env_redact"
               },
               "required": {
-                "description": "fail unless the process environment, a higher-precedence config file, or a saved answer supplies a value: true, or help text shown in the error",
+                "description": "fail unless the process environment, another config file, or a saved answer supplies a value: true, or help text shown in the error",
                 "oneOf": [
                   {
                     "const": true
@@ -2015,11 +2025,11 @@
       "description": "[experimental] age-encrypted value (simplified format)"
     },
     "env_required": {
-      "description": "require this environment variable to be defined before mise runs or in a later config file. Can be a boolean or a help string. A variable that carries its own `value` cannot also be `required = true`.",
+      "description": "require this environment variable to be defined before mise runs or in another config file. Can be a boolean or a help string. A variable that carries its own `value` cannot also be `required = true`.",
       "oneOf": [
         {
           "type": "boolean",
-          "description": "require this environment variable to be defined before mise runs or in a later config file"
+          "description": "require this environment variable to be defined before mise runs or in another config file"
         },
         {
           "type": "string",
@@ -2122,6 +2132,7 @@
           "$ref": "#/$defs/env_redact"
         },
         "required": {
+          "description": "no effect on a file or script: a path that does not exist is skipped whether or not this is set",
           "$ref": "#/$defs/env_required"
         }
       },
@@ -2309,7 +2320,7 @@
         },
         "slsa_signer_identity": {
           "type": "string",
-          "description": "expected fulcio certificate identity for slsa provenance, tera templated"
+          "description": "expected fulcio certificate identity for slsa provenance, tera templated; requires slsa_signer_issuer: slsa provenance is verified only when both are set"
         },
         "slsa_signer_issuer": {
           "type": "string",
@@ -2875,8 +2886,8 @@
                 "description": "index url, without credentials"
               },
               "explicit": {
-                "description": "only use this index for packages pinned to it in sources",
-                "$ref": "#/$defs/tool_bool"
+                "type": "boolean",
+                "description": "only use this index for packages pinned to it in sources"
               },
               "exclude-newer": {
                 "type": "boolean",
@@ -3478,7 +3489,7 @@
     },
     "env_file_find_up": {
       "type": "boolean",
-      "description": "search the config file's directory and each parent directory for a relative env._.file path. An absolute path searches its own directory and each parent for its file name",
+      "description": "search the config root and each parent directory for a relative env._.file path. The config root is not always the directory of the config file: for .mise/config.toml or .config/mise.toml it is the directory that holds .mise or .config. An absolute path searches its own directory and each parent for its file name",
       "default": false
     },
     "tool_bool_text": {

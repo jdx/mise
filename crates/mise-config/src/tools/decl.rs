@@ -51,7 +51,6 @@ pub struct PypiIndex {
     pub url: String,
     /// only use this index for packages pinned to it in sources
     #[serde(default)]
-    #[schemars(schema_with = "refs::tool_bool")]
     pub explicit: Option<bool>,
     /// false skips the minimum_release_age cutoff for this index, which serves no upload times
     #[serde(default, rename = "exclude-newer")]
@@ -183,7 +182,7 @@ pub struct ToolGithubOptions {
     pub github_attestations: Option<bool>,
     /// first version that must have a verified github artifact attestation, a complete semantic version
     pub attestations_since: Option<String>,
-    /// expected fulcio certificate identity for slsa provenance, tera templated
+    /// expected fulcio certificate identity for slsa provenance, tera templated; requires slsa_signer_issuer: slsa provenance is verified only when both are set
     pub slsa_signer_identity: Option<String>,
     /// expected oidc issuer for slsa provenance; requires slsa_signer_identity
     pub slsa_signer_issuer: Option<String>,

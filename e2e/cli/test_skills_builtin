@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+
+# mise lists its own skill with no tool installed and no `[skills]` entry.
+assert "mise skills ls --json | jq -r '.[] | .name + \" from \" + .tool'" "mise from mise"
+path="$(mise skills ls --json | jq -r '.[0].path')"
+assert_contains "head -3 $path/SKILL.md" "name: mise"
+# The docs of this mise are beside it as Markdown: every page SKILL.md names,
+# with the settings and the mise.toml reference written out.
+for file in $(grep -o '(docs/[^)]*\.md)' "$path/SKILL.md" | tr -d '()' | sort -u); do
+  assert "test -s $path/$file; echo \$?" "0"
+done
+assert "test -s $path/docs/cli/tasks/add.md; echo \$?" "0"
+assert_contains "cat $path/docs/index.md" "](configuration/reference.md)"
+assert_contains "grep -c 'Environment variable: .MISE_JOBS' $path/docs/configuration/settings.md" "1"
+assert_contains "cat $path/docs/configuration/reference/vars.md" "vars.<name>.default"
+assert_not_contains "cat $path/docs/lang/node.md" "<Settings"
+
+# A project's own sync leaves it to the home directory, as it does the skill
+# of a tool only the global config selects.
+mkdir project
+cd project || exit 1
+touch mise.toml
+assert_contains "mise skills sync" "nothing to link"
+assert_directory_not_exists .agents
+
+assert_contains "mise skills sync --global" "linked ~/.agents/skills/mise"
+assert_contains "head -3 $HOME/.agents/skills/mise/SKILL.md" "name: mise"
+assert_contains "mise skills sync --global" "already linked"
+assert_directory_not_exists .agents
+
+# A directory named outright takes every skill, this one included.
+assert_contains "mise skills sync --dir picked" "linked picked/mise"
+assert_contains "head -3 picked/mise/SKILL.md" "name: mise"
+
+# What an older mise wrote is brought up to date in place, so the links made
+# before an upgrade show the new skill. `.mise-version` says which mise wrote it.
+echo "old" >"$path/SKILL.md"
+echo "old" >"$path/docs/gone.md"
+echo "2020.1.0 0" >"$path/.mise-version"
+mise skills ls >/dev/null
+assert_contains "head -3 $HOME/.agents/skills/mise/SKILL.md" "name: mise"
+assert "test -e $path/docs/gone.md; echo \$?" "1"
+
+# A skill of the same name that `[skills]` declares is the one that is used.
+mkdir -p mine/mise
+printf -- '---\nname: mise\ndescription: the team notes on mise\n---\n' >mine/mise/SKILL.md
+cat >mise.toml <<'EOF'
+[settings]
+experimental = true
+
+[skills.mise]
+source = "path:mine/mise"
+EOF
+assert "mise skills ls --json | jq -r '.[] | .name + \" \" + .version'" "mise local"
+rm mise.toml
+touch mise.toml
+
+# `skills.builtin = false` leaves it out, and a prune then removes its link.
+assert_contains "MISE_SKILLS_BUILTIN=0 mise skills ls" "no skills declared"
+assert "MISE_SKILLS_BUILTIN=0 mise skills ls --json" "[]"
+assert_contains "MISE_SKILLS_BUILTIN=0 mise skills sync --global --prune" "removed ~/.agents/skills/mise"
+assert "test -e $HOME/.agents/skills/mise; echo \$?" "1"
+
+# An install with nothing to install brings a copy an older mise wrote up to
+# date, and with `skills.auto_sync` links the skill into the home directory.
+echo "old" >"$path/SKILL.md"
+echo "2020.1.0 0" >"$path/.mise-version"
+assert_succeed "mise install"
+assert_contains "head -3 $path/SKILL.md" "name: mise"
+assert "test -e $HOME/.agents/skills/mise; echo \$?" "1"
+MISE_SKILLS_AUTO_SYNC=1 assert_succeed "mise install"
+assert_contains "head -3 $HOME/.agents/skills/mise/SKILL.md" "name: mise"
+assert_directory_not_exists .agents
+MISE_SKILLS_AUTO_SYNC=1 MISE_SKILLS_BUILTIN=0 assert_succeed "mise install"

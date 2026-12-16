@@ -9,17 +9,19 @@ use crate::ui::table;
 /// Each line is a skill of a tool that is installed and active in the current
 /// directory, or one `[skills]` declares that `mise install` has fetched, with
 /// the version or commit it belongs to and the directory holding its
-/// `SKILL.md`.
+/// `SKILL.md`. mise's own skill, `mise`, is listed too unless the
+/// `skills.builtin` setting is off.
 #[derive(Debug, Default, usage_rs::Args)]
 #[usage(
     visible_alias = "list",
     verbatim_doc_comment,
     example(
         r###"mise skills ls
-Skill         Tool                        Version  Path
-hk-configure  packslip:github.com/jdx/hk  2.5.0    ~/.local/share/mise/installs/packslip-github-com-jdx-hk/2.5.0/skills/hk-configure
-hk-debug      packslip:github.com/jdx/hk  2.5.0    ~/.local/share/mise/installs/packslip-github-com-jdx-hk/2.5.0/skills/hk-debug"###,
-        help = "List the skills of the active tools"
+Skill         Tool                        Version    Path
+hk-configure  packslip:github.com/jdx/hk  2.5.0      ~/.local/share/mise/installs/packslip-github-com-jdx-hk/2.5.0/skills/hk-configure
+hk-debug      packslip:github.com/jdx/hk  2.5.0      ~/.local/share/mise/installs/packslip-github-com-jdx-hk/2.5.0/skills/hk-debug
+mise          mise                        2026.12.9  ~/.local/share/mise/builtin-skills/mise"###,
+        help = "List the skills of the active tools, and mise's own"
     )
 )]
 pub(super) struct SkillsLs {

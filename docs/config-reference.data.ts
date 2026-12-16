@@ -1,6 +1,5 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { createMarkdownRenderer } from "vitepress";
 import {
   choices,
   expand,
@@ -54,6 +53,9 @@ const elsewhere: Record<string, string> = {
 };
 
 async function markdownRenderer() {
+  // Imported here so that docs/.vitepress/reference-md.ts, which needs only
+  // referenceKeys and referenceMarkdown, runs without the site's dependencies.
+  const { createMarkdownRenderer } = await import("vitepress");
   const config = (globalThis as any).VITEPRESS_CONFIG;
   if (config) {
     return createMarkdownRenderer(
@@ -126,6 +128,14 @@ function placeholderChildren(nodes: Schema[]): Schema[] {
   return nodes
     .map((n) => n.additionalProperties)
     .filter((v) => v && typeof v === "object");
+}
+
+// Whether a `patternProperties` pattern names keys (`^github:`, `^(core:)?python(\[.*\])?$`)
+// and is not only the shape a key's name has: its labels are then free of pattern syntax.
+function names(pattern: string): boolean {
+  return patternLabels(pattern).every(
+    (label) => !/[\\[\]()*+?^$|]/.test(label),
+  );
 }
 
 // Every key below `key`, at any depth.
@@ -242,15 +252,30 @@ export function describeKey(
   }
   // An open table: its other keys are names the user picks.
   const value = placeholderChildren(nodes);
+  // A pattern that is the shape of a name, not a name (`^[A-Za-z][A-Za-z0-9-]*$` under
+  // `bootstrap.settings.git`), says what the keys the user picks hold when they match it.
+  // It is another form of the open table's key, and has no line of its own.
+  const shapes = nodes.flatMap((n) =>
+    Object.entries(n.patternProperties ?? {})
+      .filter(([pattern]) => !names(pattern))
+      .map(([, s]) => s as Schema),
+  );
   const hasNamed = key.children.length > 0;
   let shared = new Set<string>();
-  if (value.length > 0) {
+  if (value.length > 0 || shapes.length > 0) {
     // a section's open table has the same names wherever it is nested (`tasks.<name>.env`)
     const placeholder = placeholders[path] ?? placeholders[name] ?? "<key>";
+    const open = value.length === 1 ? value[0] : { allOf: value };
     const entry = describeKey(
       root,
       placeholder,
-      value.length === 1 ? value[0] : { allOf: value },
+      shapes.length === 0
+        ? open
+        : {
+            // the pattern's own words cover both forms; without them the forms speak
+            description: first(shapes, (s) => s.description),
+            anyOf: value.length > 0 ? [...shapes, open] : shapes,
+          },
       path,
       render,
       depth + 1,
@@ -264,6 +289,7 @@ export function describeKey(
     for (const [pattern, patternSchema] of Object.entries(
       n.patternProperties ?? {},
     )) {
+      if (!names(pattern)) continue;
       for (const label of patternLabels(pattern)) {
         const entry = describeKey(
           root,
@@ -422,18 +448,37 @@ export function referenceMarkdown(keys: Key[]): Map<string, string> {
     ]
       .filter(Boolean)
       .join(", ");
+  // A placeholder such as <name> is an HTML tag to a Markdown reader, which
+  // drops it, so the word it is in is written as code. A code span stays as it is.
+  const literal = (text: string) =>
+    text
+      .split(/(`[^`]*`)/)
+      .map((part, i) =>
+        i % 2
+          ? part
+          : part.replace(/\S*<[A-Za-z][^>\s]*>\S*/g, (word) => {
+              const start = word.match(/^\(+/)?.[0] ?? "";
+              const end = word.match(/[,.;:)]+$/)?.[0] ?? "";
+              const code = word.slice(start.length, word.length - end.length);
+              return `${start}\`${code}\`${end}`;
+            }),
+      )
+      .join("");
+  // What follows a description starts a sentence of its own.
+  const sentence = (text: string) =>
+    !text || /[.!?:]$/.test(text) ? text : `${text}.`;
   const details = (key: Key) =>
     [
-      key.description,
+      sentence(literal(key.description)),
       key.choices.length > 0 &&
         `Choices: ${key.choices.map((c) => `\`${c}\``).join(", ")}.`,
       key.default && `Default: \`${key.default}\`.`,
-      key.link && `Documented in ${SITE_URL}${key.link}.`,
+      key.link && `Documented in [the guide](${SITE_URL}${key.link}).`,
       key.sameAs &&
         `Same keys as \`${key.sameAs}\`${
           sectionOf.get(key.sameAs) === sectionOf.get(key.path)
             ? ""
-            : `, in ${SITE_URL}/${file(sectionOf.get(key.sameAs)!)}`
+            : `, in [\`${sectionOf.get(key.sameAs)}\`](${SITE_URL}/${file(sectionOf.get(key.sameAs)!)})`
         }.`,
     ]
       .filter(Boolean)
@@ -465,7 +510,7 @@ and \`<list>[].<key>\` is a key of each table in a list.`;
       file(key.path),
       [
         `# \`${key.path}\` in mise.toml`,
-        `Part of the mise.toml reference, ${SITE_URL}/configuration/reference.md, generated from ${SITE_URL}/schema/mise.json. ${conventions}`,
+        `Part of the [mise.toml reference](${SITE_URL}/configuration/reference.md), generated from ${SITE_URL}/schema/mise.json. ${conventions}`,
         `Type: ${about(key)}`,
         details(key),
         below(key).join("\n"),
@@ -480,7 +525,7 @@ and \`<list>[].<key>\` is a key of each table in a list.`;
       key.count > 0 && `(${key.count === 1 ? "1 key" : `${key.count} keys`})`;
     const summary = [
       [
-        key.description.split("\n")[0],
+        literal(key.description.split("\n")[0]),
         key.sameAs && `same keys as \`${key.sameAs}\``,
       ]
         .filter(Boolean)
