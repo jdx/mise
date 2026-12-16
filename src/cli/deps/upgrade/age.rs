@@ -91,6 +91,9 @@ impl ProjectLock {
                 {
                     bail!("invalid crate name {:?}", pkg.name);
                 }
+                if self.age_exclude.contains(&pkg.name) {
+                    continue;
+                }
                 let releases = match cache.entry(pkg.name.clone()) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
@@ -240,6 +243,7 @@ mod tests {
             manifest: dir.join("Cargo.toml"),
             lockfile: dir.join("Cargo.lock"),
             provider: "cargo",
+            age_exclude: BTreeSet::new(),
             cutoff: None,
             command: DepsCommand {
                 inline: false,

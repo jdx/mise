@@ -64,7 +64,7 @@ mise deps --monorepo
 - [`mise deps add [-D --dev] <PACKAGES>…`](/cli/deps/add.html)
 - [`mise deps install [FLAGS] [PROVIDER]`](/cli/deps/install.html)
 - [`mise deps remove <PACKAGES>…`](/cli/deps/remove.html)
-- [`mise deps upgrade [--minimum-release-age <MINIMUM_RELEASE_AGE>] [-n --dry-run] [PROVIDER]`](/cli/deps/upgrade.html)
+- [`mise deps upgrade [FLAGS] [PROVIDER]`](/cli/deps/upgrade.html)
 
 Configuration:
 

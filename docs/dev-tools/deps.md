@@ -379,7 +379,7 @@ the other providers, run the package manager directly, for example
 
 Run `mise deps upgrade` in the directory that owns the lockfiles. It finds
 each pair below, even without a `[deps]` entry, and runs the package manager
-in the mise environment. Install Cargo and uv first if you use them. Each manager
+in the mise environment. Install Cargo and uv first if you use them. By default, each manager
 chooses versions within the existing manifest ranges using its own release
 age policy.
 
@@ -413,6 +413,31 @@ mise deps upgrade npm        # update only the JavaScript lockfile
 mise deps upgrade uv         # update only uv.lock
 mise deps upgrade            # update all detected lockfiles
 ```
+
+### Raise version requirements
+
+Use `--bump` with a single provider to change the manifest and refresh the
+lockfile together. Preview the changes first, especially major releases.
+
+```sh
+mise deps upgrade cargo --bump --dry-run --json
+mise deps upgrade cargo --bump --package phf --package phf_codegen
+mise deps upgrade npm --bump --package typescript --minimum-release-age 7d
+```
+
+mise checks workspace members and the root. A bare Cargo requirement stays
+as written when it accepts the latest stable release. Otherwise mise uses the
+compatible series, such as `2` or `0.5`. Exact npm pins stay exact. Simple
+`^` and `~` ranges keep their operator and precision. Compound ranges, git,
+path and workspace references stay untouched. mise skips packages with multiple
+Cargo aliases in one manifest. npm workspace-wide bumps need a shared lockfile.
+npm also checks simple overrides
+and resolutions. Use `--age-exclude NAME` for individual crates.io exceptions.
+Without `--bump`, `mise deps upgrade cargo --package serde` limits the lockfile
+refresh to that crate and required transitive changes.
+A plain `mise upgrade --deps --bump` still bumps only tool requirements.
+
+### Limit release age
 
 To give new releases a week to settle, run `mise deps upgrade --minimum-release-age 7d`.
 The same flag works with `mise upgrade --deps`, including in PR mode. Without

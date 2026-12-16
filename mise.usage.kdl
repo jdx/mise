@@ -6678,9 +6678,9 @@ such as `npm:lodash`.
         arg <PACKAGES>… help="Packages to remove, such as `npm:lodash`" var=#true
         example "mise deps remove npm:lodash" help="Remove lodash from package.json"
     }
-    cmd upgrade help="Refresh existing Cargo, npm and uv lockfiles within the project's version ranges" effect=write {
+    cmd upgrade help="Refresh existing Cargo, npm and uv lockfiles and optionally bump requirements" effect=write {
         long_help #"""
-Refresh existing Cargo, npm and uv lockfiles within the project's version ranges
+Refresh existing Cargo, npm and uv lockfiles and optionally bump requirements
 
 Looks for each manifest and lockfile together in the current directory.
 Cargo and uv run in the mise environment. The npm provider uses embedded
@@ -6698,9 +6698,23 @@ Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against 
 """#
             arg <MINIMUM_RELEASE_AGE>
         }
+        flag --bump help="Raise simple Cargo or npm requirements to the latest stable release" {
+            long_help #"""
+Raise simple Cargo or npm requirements to the latest stable release
+
+Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and complex ranges.
+"""#
+        }
+        flag --package help="Select a direct dependency for --bump or a Cargo lockfile package (repeatable)" var=#true {
+            arg <NAME>
+        }
+        flag --age-exclude help="Exempt a crates.io package from --minimum-release-age (repeatable)" var=#true {
+            arg <NAME>
+        }
+        flag --json help="Print the proposed requirement changes as JSON with --bump --dry-run"
         flag "-n --dry-run" help="List the commands without running them"
         flag "-h --help" help="Print help" action=help builtin=#true
-        arg "[PROVIDER]" help="Update only this provider's lockfile" required=#false {
+        arg "[PROVIDER]" help="Update only this provider" required=#false {
             choices cargo npm uv
         }
         example "mise deps upgrade" help="Update all supported lockfiles here"

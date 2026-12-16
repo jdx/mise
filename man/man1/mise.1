@@ -861,7 +861,7 @@ Install project dependencies
 Remove packages from the project's dependencies
 .TP
 \fBdeps upgrade\fR
-Refresh existing Cargo, npm and uv lockfiles within the project's version ranges
+Refresh existing Cargo, npm and uv lockfiles and optionally bump requirements
 .TP
 \fBprune\fR
 Delete tool versions that nothing uses
@@ -9838,7 +9838,7 @@ Remove lodash from package.json
 mise deps remove npm:lodash
 .RE
 .SH "MISE DEPS UPGRADE"
-Refresh existing Cargo, npm and uv lockfiles within the project's version ranges
+Refresh existing Cargo, npm and uv lockfiles and optionally bump requirements
 
 Looks for each manifest and lockfile together in the current directory.
 Cargo and uv run in the mise environment. The npm provider uses embedded
@@ -9858,6 +9858,20 @@ Limit updates to releases older than a duration (7d) or published by a date (202
 
 Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against crates.io and retries young releases with cargo update \-\-precise.
 .TP
+\fB\-\-bump\fR
+Raise simple Cargo or npm requirements to the latest stable release
+
+Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and complex ranges.
+.TP
+\fB\-\-package\fR \fI<NAME>\fR
+Select a direct dependency for \-\-bump or a Cargo lockfile package (repeatable)
+.TP
+\fB\-\-age\-exclude\fR \fI<NAME>\fR
+Exempt a crates.io package from \-\-minimum\-release\-age (repeatable)
+.TP
+\fB\-\-json\fR
+Print the proposed requirement changes as JSON with \-\-bump \-\-dry\-run
+.TP
 \fB\-n, \-\-dry\-run\fR
 List the commands without running them
 .TP
@@ -9867,7 +9881,7 @@ Print help
 .PP
 .TP
 \fB<PROVIDER>\fR
-Update only this provider's lockfile
+Update only this provider
 \fBExamples:\fR
 .PP
 Update all supported lockfiles here
