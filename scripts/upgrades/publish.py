@@ -94,6 +94,19 @@ def check_workflow(group, name):
                     flags=re.M,
                 )
             return text
+        if name in (".github/workflows/perf.yml", ".github/workflows/perf-pr.yml"):
+            image = re.search(
+                r"^ +image: ghcr\.io/jdx/perf-runner:[\w.-]+@sha256:([0-9a-f]{64})$",
+                text,
+                re.M,
+            )
+            if image:
+                text = re.sub(
+                    r"^(  TAK_RUNNER: [\w.-]+-img)" + image[1][:8] + "$",
+                    r"\1PIN",
+                    text,
+                    flags=re.M,
+                )
         return re.sub(
             r"(ghcr.io/jdx/(?:perf-runner|mise)(?::[\w.-]+)?@sha256:)[0-9a-f]{64}",
             r"\1PIN",
