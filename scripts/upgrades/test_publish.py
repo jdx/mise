@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -8,6 +9,21 @@ import publish
 
 
 class Publication(unittest.TestCase):
+    @patch.object(publish.subprocess, "check_output")
+    def test_matching_fork_branch_is_unrelated(self, gh):
+        fork = {"isCrossRepository": True, "body": "", "headRefOid": "fork"}
+        local = {
+            "isCrossRepository": False,
+            "body": publish.MARKER,
+            "headRefOid": "local",
+        }
+        gh.return_value = json.dumps([fork])
+        self.assertEqual(publish.branch_prs("mise/deps/docker", ""), [])
+        gh.return_value = json.dumps([fork, local])
+        self.assertEqual(publish.branch_prs("mise/deps/docker", "local"), [local])
+        with self.assertRaises(ValueError):
+            publish.branch_prs("mise/deps/docker", "other")
+
     def test_file_boundaries(self):
         for group, path in [
             ("cargo-jdx", "crates/vfox/Cargo.toml"),

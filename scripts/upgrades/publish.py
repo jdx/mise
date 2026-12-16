@@ -30,6 +30,32 @@ def git(*args, **kwargs):
     ).removesuffix("\n")
 
 
+def branch_prs(branch, old):
+    prs = json.loads(
+        subprocess.check_output(
+            [
+                "gh",
+                "pr",
+                "list",
+                "--repo",
+                "jdx/mise",
+                "--head",
+                branch,
+                "--base",
+                "main",
+                "--json",
+                "number,body,headRefOid,isCrossRepository",
+            ]
+        )
+    )
+    # --head can match a fork with the same branch name. Only a PR
+    # from this repository represents the ref we would update.
+    prs = [pr for pr in prs if not pr["isCrossRepository"]]
+    if any(MARKER not in pr["body"] or pr["headRefOid"] != old for pr in prs):
+        raise ValueError(f"unmanaged or changed PR for {branch}")
+    return prs
+
+
 def allowed(group, path):
     if group in PROJECTS:
         root = Path(PROJECTS[group])
@@ -153,28 +179,7 @@ def publish(group, patch, preview):
     if tree == git("rev-parse", "HEAD^{tree}"):
         return
     old = git("ls-remote", "origin", ref).split("\t")[0]
-    prs = json.loads(
-        subprocess.check_output(
-            [
-                "gh",
-                "pr",
-                "list",
-                "--repo",
-                "jdx/mise",
-                "--head",
-                branch,
-                "--base",
-                "main",
-                "--json",
-                "number,body,headRefOid,isCrossRepository",
-            ]
-        )
-    )
-    if any(
-        pr["isCrossRepository"] or MARKER not in pr["body"] or pr["headRefOid"] != old
-        for pr in prs
-    ):
-        raise ValueError(f"unmanaged or changed PR for {branch}")
+    prs = branch_prs(branch, old)
     title = "chore(deps): update " + group.replace("-", " ")
     if old:
         git("fetch", "--no-tags", "origin", ref)
