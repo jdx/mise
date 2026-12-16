@@ -362,16 +362,28 @@ mod tests {
 
     #[test]
     fn a_hard_link_is_refused() {
-        let outside = tempfile::tempdir().unwrap();
-        let shared = outside.path().join("shared.md");
+        // one temp dir holds both, so they are on one volume
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().join("shared.md");
         std::fs::write(&shared, "x\n").unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        if std::fs::hard_link(&shared, dir.path().join("AGENTS.md")).is_err() {
-            return; // the two temp dirs are on different filesystems
-        }
-        let err = add_pointer(dir.path()).unwrap_err();
+        let project = tmp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::hard_link(&shared, project.join("AGENTS.md")).unwrap();
+        let err = add_pointer(&project).unwrap_err();
         assert!(format!("{err}").contains("hard links"), "{err}");
         assert_eq!(read(&shared), "x\n");
+        assert_eq!(read(&project.join("AGENTS.md")), "x\n");
+
+        // once it has one name again, it is written
+        std::fs::remove_file(&shared).unwrap();
+        assert_eq!(
+            add_pointer(&project).unwrap(),
+            Outcome::Added(project.join("AGENTS.md"))
+        );
+        assert_eq!(
+            read(&project.join("AGENTS.md")),
+            format!("x\n\n{POINTER}\n")
+        );
     }
 
     #[cfg(unix)]
