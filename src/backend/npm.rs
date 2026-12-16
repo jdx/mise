@@ -622,6 +622,46 @@ enum AllowBuilds {
     Packages(Vec<String>),
 }
 
+/// What `bun pm trust --all` prints, as an error, when no dependency has a
+/// blocked script left to run.
+const BUN_NOTHING_TO_TRUST: &str = "0 scripts ran";
+
+/// Point bun's dependency-script allowlist at `allow_builds`.
+///
+/// A global install reads `trustedDependencies` from `package.json` in
+/// `BUN_INSTALL_GLOBAL_DIR`. When that list is present, bun runs scripts only
+/// for the packages it names, and its built-in list of trusted packages no
+/// longer applies. Without `allow_builds` the list is empty, so no dependency
+/// script runs. `allow_builds = true` leaves the manifest alone, because bun
+/// can only trust every package after the install, with `bun pm trust --all`.
+fn write_bun_global_manifest(install_path: &Path, allow_builds: &AllowBuilds) -> Result<()> {
+    let trusted = match allow_builds {
+        AllowBuilds::All => return Ok(()),
+        AllowBuilds::None => vec![],
+        AllowBuilds::Packages(packages) => packages.clone(),
+    };
+    let manifest_path = install_path.join("package.json");
+    let mut manifest = match std::fs::read_to_string(&manifest_path) {
+        Ok(contents) => serde_json::from_str::<Value>(&contents)
+            .map_err(|err| eyre::eyre!("failed to parse {}: {err}", manifest_path.display()))?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(err) => return Err(err.into()),
+    };
+    let Some(fields) = manifest.as_object_mut() else {
+        eyre::bail!("{} is not a JSON object", manifest_path.display());
+    };
+    fields.insert(
+        "trustedDependencies".to_string(),
+        serde_json::json!(trusted),
+    );
+    crate::file::create_dir_all(install_path)?;
+    crate::file::write(
+        &manifest_path,
+        format!("{}\n", serde_json::to_string_pretty(&manifest)?),
+    )?;
+    Ok(())
+}
+
 /// How far a tool opts out of aube's non-registry-source gate.
 /// `Packages` is the scoped form and the one to prefer: it names the
 /// dependencies allowed an exotic source and leaves the rest of the graph
@@ -1871,33 +1911,62 @@ impl Backend for NPMBackend {
                     .await?;
             }
             NpmPackageManager::Bun => {
-                let mut cmd =
-                    CmdLineRunner::new(self.spawn_program(&ctx.config, Some(&ctx.ts), "bun").await)
-                        .arg("install")
-                        .arg(&package)
-                        .arg("--global")
-                        // Isolated linker does not symlink binaries into BUN_INSTALL_BIN properly.
-                        // https://github.com/jdx/mise/discussions/7541
-                        .arg("--linker")
-                        .arg("hoisted")
-                        .args(install_before_args)
+                let allow_builds = options.allow_builds()?;
+                write_bun_global_manifest(&tv.install_path(), &allow_builds)?;
+                let bun = self.spawn_program(&ctx.config, Some(&ctx.ts), "bun").await;
+                let install_env = ctx.ts.env_with_path_without_tools(&ctx.config).await?;
+                let tool_paths = ctx.ts.list_paths(&ctx.config).await;
+                let dependency_paths = self
+                    .dependency_toolset(&ctx.config)
+                    .await?
+                    .list_paths(&ctx.config)
+                    .await;
+                let bun_command = || -> Result<CmdLineRunner> {
+                    CmdLineRunner::new(&bun)
                         .with_pr(ctx.pr.as_ref())
-                        .envs(ctx.ts.env_with_path_without_tools(&ctx.config).await?)
+                        .envs(&install_env)
                         .env_values(tv.install_env())
                         .env("BUN_INSTALL_GLOBAL_DIR", tv.install_path())
                         .env("BUN_INSTALL_BIN", tv.install_path().join("bin"))
-                        .prepend_path(ctx.ts.list_paths(&ctx.config).await)?
-                        .prepend_path(
-                            self.dependency_toolset(&ctx.config)
-                                .await?
-                                .list_paths(&ctx.config)
-                                .await,
-                        )?
-                        .current_dir(tv.install_path());
+                        .prepend_path(tool_paths.clone())?
+                        .prepend_path(dependency_paths.clone())
+                        .map(|cmd| cmd.current_dir(tv.install_path()))
+                };
+                let mut cmd = bun_command()?
+                    .arg("install")
+                    .arg(&package)
+                    .arg("--global")
+                    // Isolated linker does not symlink binaries into BUN_INSTALL_BIN properly.
+                    // https://github.com/jdx/mise/discussions/7541
+                    .arg("--linker")
+                    .arg("hoisted")
+                    .args(install_before_args);
                 if let Some(args) = options.bun_args() {
                     cmd = cmd.args(shell_words::split(args)?);
                 }
                 cmd.execute()?;
+                if matches!(allow_builds, AllowBuilds::All) {
+                    // Bun has no install flag that trusts every dependency, and
+                    // the names are unknown until the install resolves them. Run
+                    // the scripts the install blocked, as `bun pm trust` does.
+                    let nothing_to_trust = std::sync::atomic::AtomicBool::new(false);
+                    let result = bun_command()?
+                        .args(["pm", "--global", "trust", "--all"])
+                        // Raw mode would hand stderr to the terminal, unobserved.
+                        .never_raw()
+                        .with_stderr_observer(|line| {
+                            if line.contains(BUN_NOTHING_TO_TRUST) {
+                                nothing_to_trust.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        })
+                        .execute();
+                    // `bun pm trust --all` fails when no blocked script is left.
+                    if result.is_err()
+                        && !nothing_to_trust.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        result?;
+                    }
+                }
             }
             NpmPackageManager::Pnpm => {
                 let bin_dir = tv.install_path().join("bin");
@@ -6971,6 +7040,75 @@ pkg@1.2.0 '1.2.0'
         assert_eq!(
             config["allowedUnpopularPackages"],
             toml::Value::Array(vec![toml::Value::String("bibtex-tidy".to_string())])
+        );
+    }
+
+    fn bun_trusted_dependencies(allow_builds: Option<toml::Value>) -> Option<Value> {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut raw_options = ToolVersionOptions::default();
+        if let Some(value) = allow_builds {
+            raw_options.opts.insert("allow_builds".to_string(), value);
+        }
+        let allow_builds = NpmOptions::new(&raw_options).allow_builds().unwrap();
+        write_bun_global_manifest(tmp.path(), &allow_builds).unwrap();
+        let manifest = std::fs::read_to_string(tmp.path().join("package.json")).ok()?;
+        let manifest: Value = serde_json::from_str(&manifest).unwrap();
+        manifest.get("trustedDependencies").cloned()
+    }
+
+    #[test]
+    fn test_bun_trusted_dependencies_follow_allow_builds() {
+        // An empty list turns off bun's built-in trusted packages too.
+        assert_eq!(bun_trusted_dependencies(None), Some(serde_json::json!([])));
+        assert_eq!(
+            bun_trusted_dependencies(Some(toml::Value::Boolean(false))),
+            Some(serde_json::json!([]))
+        );
+        assert_eq!(
+            bun_trusted_dependencies(Some(toml::Value::Array(vec![]))),
+            Some(serde_json::json!([]))
+        );
+        assert_eq!(
+            bun_trusted_dependencies(Some(toml::Value::Array(vec![
+                toml::Value::String("sharp".into()),
+                toml::Value::String("esbuild".into()),
+            ]))),
+            Some(serde_json::json!(["esbuild", "sharp"]))
+        );
+        assert_eq!(
+            bun_trusted_dependencies(Some(toml::Value::String("argon2".into()))),
+            Some(serde_json::json!(["argon2"]))
+        );
+        // `true` is applied after the install with `bun pm trust --all`.
+        assert_eq!(
+            bun_trusted_dependencies(Some(toml::Value::Boolean(true))),
+            None
+        );
+    }
+
+    #[test]
+    fn test_bun_global_manifest_keeps_existing_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("package.json"),
+            r#"{"dependencies":{"tiny":"^1"},"trustedDependencies":["old"]}"#,
+        )
+        .unwrap();
+        write_bun_global_manifest(
+            tmp.path(),
+            &AllowBuilds::Packages(vec!["argon2".to_string()]),
+        )
+        .unwrap();
+        let manifest: Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join("package.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            manifest,
+            serde_json::json!({
+                "dependencies": { "tiny": "^1" },
+                "trustedDependencies": ["argon2"],
+            })
         );
     }
 
