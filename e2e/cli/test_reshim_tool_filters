@@ -67,6 +67,11 @@ mise reshim
 assert "readlink $shimdir/specialbin" "$(which mise)"
 MISE_DISABLE_BACKENDS=asdf mise reshim --force
 assert "readlink $shimdir/specialbin" "$(which mise)"
+# A config that asks for the same version resolves it to the replacement backend.
+mkdir -p jqproject
+printf '[tools]\njq = "1.0.0"\n' >jqproject/mise.toml
+(cd jqproject && MISE_DISABLE_BACKENDS=asdf mise reshim --force)
+assert "readlink $shimdir/specialbin" "$(which mise)"
 
 # A core tool installed without manifest metadata keeps its shims too.
 core_install="$MISE_DATA_DIR/installs/node/20.0.0"
