@@ -38,3 +38,18 @@ assert_fail "test -e '$argon2_dir/bun.lock'"
 assert_succeed "test -e '$argon2_dir/node_modules/.bin/cross-env'"
 assert_fail "test -e '$MISE_DATA_DIR/shims/cross-env'"
 assert_not_contains "mise bin-paths npm:argon2" "node_modules"
+
+# A bun install made before mise wrote its marker is recognized by bun.lock.
+assert_succeed "mise uninstall npm:argon2@0.44.0"
+cat >mise.toml <<'TOML'
+[tools]
+bun = "latest"
+"npm:argon2" = "0.44.0"
+TOML
+assert_succeed "mise install"
+argon2_dir="$(mise where npm:argon2)"
+rm "$argon2_dir/.mise-bun"
+assert_succeed "test -e '$argon2_dir/bun.lock'"
+assert_succeed "mise reshim"
+assert_fail "test -e '$MISE_DATA_DIR/shims/cross-env'"
+assert_not_contains "mise bin-paths npm:argon2" "node_modules"

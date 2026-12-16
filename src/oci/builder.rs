@@ -315,8 +315,8 @@ impl Builder {
         let tool_reuse: Vec<Option<ReusedLayer>> = versions
             .iter()
             .zip(&plugins.tool_fingerprints)
-            .map(|((_, tv), plugin)| {
-                reuse_index
+            .map(|((backend, tv), plugin)| {
+                let reused = reuse_index
                     .get(&ReuseKey {
                         short: tv.ba().short.clone(),
                         version: tv.version.clone(),
@@ -325,7 +325,19 @@ impl Builder {
                         relocation: tool_layer_relocation_key(tv, &python_relocations),
                         plugin: plugin.clone(),
                     })
-                    .cloned()
+                    .cloned()?;
+                // An npm layer whose cached PATH lists both `node_modules/.bin`
+                // and `bin/` may be a bun install from an older mise, whose
+                // `node_modules/.bin` holds every dependency's executables. The
+                // image records no package manager, so when the tool is installed
+                // here the layer is rebuilt from it, and its PATH comes from the
+                // backend along with its files.
+                let ambiguous = backend.get_type() == BackendType::Npm
+                    && tv.install_path().is_dir()
+                    && self.opts.reuse_from.as_ref().is_some_and(|remote| {
+                        cached_npm_path_is_ambiguous(remote, &tool_in_image_path(&mount_point, tv))
+                    });
+                (!ambiguous).then_some(reused)
             })
             .collect();
 
@@ -972,19 +984,6 @@ impl Builder {
                     .as_ref()
                     .map(|remote| cached_tool_path_entries(remote, &in_image_tool_root))
                     .unwrap_or_default();
-                let cached_entries = if backend.get_type() == BackendType::Npm {
-                    let local = self
-                        .in_image_bin_paths(
-                            backend.as_ref(),
-                            tv,
-                            &install_path,
-                            &in_image_tool_root,
-                        )
-                        .await;
-                    npm_cached_path_entries(cached_entries, &in_image_tool_root, &local)
-                } else {
-                    cached_entries
-                };
                 if !cached_entries.is_empty() {
                     path_entries.extend(cached_entries);
                     continue;
@@ -1881,28 +1880,13 @@ fn sanitize_label(s: &str) -> String {
     s.replace([':', '/'], ".")
 }
 
-/// Choose an npm tool's PATH entries in a reused layer. They must come from
-/// the cache image: the reuse key records no package manager, so the tool
-/// installed here may have another layout than the layer has.
-///
-/// `local` is what the npm backend exposes for the tool installed here. When
-/// it names only directories the cached PATH lists too, it is used, so the
-/// backend's current rule (a bun install exposes `bin/` alone) applies.
-/// Otherwise, a bun install's `node_modules/.bin` is dropped when it is listed
-/// next to `<install>/bin`: images built by an older mise list both, and it
-/// holds every dependency's executables rather than the package's own. A bun
-/// layer that had no `bin/` keeps its cached entry, since its PATH looks the
-/// same as an embedded aube layer's.
-fn npm_cached_path_entries(entries: Vec<String>, tool_root: &str, local: &[String]) -> Vec<String> {
-    if !local.is_empty() && local.iter().all(|entry| entries.contains(entry)) {
-        return local.to_vec();
-    }
-    let bin_dir = format!("{tool_root}/bin");
-    if entries.contains(&bin_dir) {
-        vec![bin_dir]
-    } else {
-        entries
-    }
+/// Whether a reused npm layer's cached PATH lists both `node_modules/.bin`
+/// and `bin/`, the layout a bun global install had before mise stopped
+/// exposing its `node_modules/.bin`. A `mise link`ed project can have it too.
+fn cached_npm_path_is_ambiguous(remote: &registry::RemoteImage, tool_root: &str) -> bool {
+    let entries = cached_tool_path_entries(remote, tool_root);
+    entries.contains(&format!("{tool_root}/node_modules/.bin"))
+        && entries.contains(&format!("{tool_root}/bin"))
 }
 
 /// Recover the PATH entries that described a reused tool in the cache image.
@@ -2421,36 +2405,32 @@ mod tests {
     }
 
     #[test]
-    fn cached_npm_path_entries_drop_dependency_bins() {
+    fn cached_npm_path_with_both_dirs_is_ambiguous() {
+        let remote = |path: &str| registry::RemoteImage {
+            manifest: ImageManifest {
+                schema_version: 2,
+                media_type: manifest::MEDIA_TYPE_OCI_MANIFEST.to_string(),
+                config: layer(&[], "sha256:cfg"),
+                layers: vec![],
+                annotations: Default::default(),
+            },
+            diff_ids: vec![],
+            config: serde_json::json!({"config": {"Env": [format!("PATH={path}")]}}),
+        };
         let root = "/mise/installs/npm-argon2/0.44.0";
-        let node_bin = format!("{root}/node_modules/.bin");
-        let bin = format!("{root}/bin");
-        let old_bun = vec![node_bin.clone(), bin.clone()];
-        // not installed here
-        assert_eq!(
-            npm_cached_path_entries(old_bun.clone(), root, &[]),
-            vec![bin.clone()]
-        );
-        // installed here with the same layout
-        assert_eq!(
-            npm_cached_path_entries(old_bun.clone(), root, std::slice::from_ref(&bin)),
-            vec![bin.clone()]
-        );
-        // an install with both directories (`mise link`) keeps both
-        assert_eq!(
-            npm_cached_path_entries(old_bun.clone(), root, &old_bun),
-            old_bun
-        );
-        // embedded aube layers have no bin/ and keep node_modules/.bin
-        assert_eq!(
-            npm_cached_path_entries(vec![node_bin.clone()], root, &[]),
-            vec![node_bin.clone()]
-        );
-        // a local bun install doesn't redirect PATH away from an aube layer
-        assert_eq!(
-            npm_cached_path_entries(vec![node_bin.clone()], root, std::slice::from_ref(&bin)),
-            vec![node_bin]
-        );
+        assert!(cached_npm_path_is_ambiguous(
+            &remote(&format!("{root}/node_modules/.bin:{root}/bin:/usr/bin")),
+            root
+        ));
+        // embedded aube layers list only node_modules/.bin
+        assert!(!cached_npm_path_is_ambiguous(
+            &remote(&format!("{root}/node_modules/.bin:/usr/bin")),
+            root
+        ));
+        assert!(!cached_npm_path_is_ambiguous(
+            &remote(&format!("{root}/bin:/usr/bin")),
+            root
+        ));
     }
 
     #[test]

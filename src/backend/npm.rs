@@ -3848,12 +3848,31 @@ impl NPMBackend {
 
     /// mise marks the bun installs it makes. Older ones carry only bun's
     /// lockfile, which `bun install --global` writes into the global
-    /// directory, the install path, unless `--no-save` is set.
+    /// directory, the install path, unless `--no-save` is set. A project
+    /// registered with `mise link` may have a bun lockfile of its own, so the
+    /// lockfile counts only for an install that resolves into a directory
+    /// mise installs into.
     fn is_bun_install(install_path: &Path) -> bool {
-        bun_install_marker(install_path).exists()
-            || ["bun.lock", "bun.lockb"]
-                .iter()
-                .any(|lockfile| install_path.join(lockfile).exists())
+        if bun_install_marker(install_path).exists() {
+            return true;
+        }
+        ["bun.lock", "bun.lockb"]
+            .iter()
+            .any(|lockfile| install_path.join(lockfile).exists())
+            && Self::is_managed_install(install_path)
+    }
+
+    /// Whether an install path resolves into a directory mise installs tools
+    /// into, rather than to a project registered with `mise link`.
+    fn is_managed_install(install_path: &Path) -> bool {
+        let install_path = crate::file::canonicalize_or_self(install_path);
+        [
+            crate::dirs::INSTALLS.to_path_buf(),
+            crate::dirs::INSTALL_STORE.to_path_buf(),
+        ]
+        .into_iter()
+        .chain(crate::env::shared_install_dirs())
+        .any(|dir| install_path.starts_with(crate::file::canonicalize_or_self(&dir)))
     }
 }
 
@@ -6056,7 +6075,7 @@ pkg@1.2.0 '1.2.0'
         let install_path = tmp.path().join("npm-argon2").join("0.44.0");
         std::fs::create_dir_all(install_path.join("node_modules").join(".bin")).unwrap();
         std::fs::create_dir_all(install_path.join("bin")).unwrap();
-        std::fs::write(install_path.join("bun.lock"), "").unwrap();
+        std::fs::write(bun_install_marker(&install_path), "").unwrap();
 
         assert_eq!(
             NPMBackend::bin_paths_for_install_path(&install_path),
@@ -6076,6 +6095,26 @@ pkg@1.2.0 '1.2.0'
         assert_eq!(
             NPMBackend::bin_paths_for_install_path(&install_path),
             vec![install_path.join("bin")]
+        );
+    }
+
+    #[test]
+    fn test_bin_paths_keep_both_dirs_of_linked_bun_projects() {
+        // A project registered with `mise link` may have its own bun.lock; it
+        // lies outside mise's installs, so it isn't taken for a bun global
+        // install.
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("my-cli");
+        std::fs::create_dir_all(project.join("node_modules").join(".bin")).unwrap();
+        std::fs::create_dir_all(project.join("bin")).unwrap();
+        std::fs::write(project.join("bun.lock"), "").unwrap();
+
+        assert_eq!(
+            NPMBackend::bin_paths_for_install_path(&project),
+            vec![
+                project.join("node_modules").join(".bin"),
+                project.join("bin")
+            ]
         );
     }
 
@@ -6102,7 +6141,7 @@ pkg@1.2.0 '1.2.0'
         let tmp = tempfile::tempdir().unwrap();
         let install_path = tmp.path().join("npm-argon2").join("0.44.0");
         std::fs::create_dir_all(install_path.join("node_modules").join(".bin")).unwrap();
-        std::fs::write(install_path.join("bun.lock"), "").unwrap();
+        std::fs::write(bun_install_marker(&install_path), "").unwrap();
 
         assert!(NPMBackend::bin_paths_for_install_path(&install_path).is_empty());
         assert!(!NPMBackend::install_has_executables(&install_path));
