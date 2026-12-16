@@ -10354,12 +10354,57 @@
                 "type": "boolean",
                 "description": "clone with `--recurse-submodules`; applies to the first clone only"
               },
+              "bare": {
+                "type": "boolean",
+                "description": "clone with `--bare`, so the path is the repository itself with no working tree; `update` runs `git fetch` in it. Cannot be combined with `ref` or `submodules`"
+              },
+              "config": {
+                "description": "git config for the new repository as `key=value`, or a list of them, passed to `git clone --config`; applies to the first clone only",
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^[^=]*[^=\\s][^=]*="
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[^=]*[^=\\s][^=]*="
+                    }
+                  }
+                ]
+              },
               "optional": {
                 "type": "boolean",
                 "description": "when git cannot clone or update this repository, warn and go on with the run instead of stopping it"
               }
             },
             "required": ["url"],
+            "if": {
+              "properties": {
+                "bare": {
+                  "const": true
+                }
+              },
+              "required": ["bare"]
+            },
+            "then": {
+              "not": {
+                "anyOf": [
+                  {
+                    "required": ["ref"]
+                  },
+                  {
+                    "properties": {
+                      "submodules": {
+                        "const": true
+                      }
+                    },
+                    "required": ["submodules"]
+                  }
+                ]
+              }
+            },
             "additionalProperties": false
           }
         },

@@ -349,3 +349,53 @@ git -C "$SRC" branch dev
 sed -i.bak 's/branch = "main"/branch = "dev"/' mise.toml
 assert_succeed "mise bootstrap repos apply --yes"
 assert "git -C templated rev-parse --abbrev-ref HEAD" "dev"
+
+# a bare clone takes git config from `config` and fetches on update
+cat <<EOF2 >mise.toml
+[bootstrap.repos]
+"$PWD/bare.git" = { url = "$SRC_URL", bare = true, config = "remote.origin.fetch=+refs/heads/*:refs/remotes/origin/*" }
+EOF2
+assert_contains "mise bootstrap repos apply --dry-run" "git clone --bare '--config=remote.origin.fetch=+refs/heads/*:refs/remotes/origin/*' $SRC_URL"
+assert_succeed "mise bootstrap repos apply --yes"
+assert "git -C bare.git rev-parse --is-bare-repository" "true"
+assert "git -C bare.git config --get remote.origin.fetch" "+refs/heads/*:refs/remotes/origin/*"
+assert_contains "mise bootstrap repos status" "current"
+echo "v6" >"$SRC/version.txt"
+commit_all "$SRC" "v6"
+assert_contains "mise bootstrap repos update --dry-run" "fetch --prune --tags origin"
+assert_succeed "mise bootstrap repos update --yes"
+assert "git -C bare.git rev-parse refs/remotes/origin/main" "$(git -C "$SRC" rev-parse main)"
+
+# a declared bare repository works under safe.bareRepository=explicit
+git config --global safe.bareRepository explicit
+assert_contains "mise bootstrap repos status" "current"
+assert_contains "mise bootstrap repos update --dry-run" "safe.bareRepository=all"
+assert_contains "GIT_DIR=$SRC/.git mise bootstrap repos status" "current"
+assert_succeed "mise bootstrap repos update --yes"
+assert_contains "mise bootstrap repos exec -- git rev-parse --is-bare-repository" "true"
+# an inherited `-c safe.bareRepository=explicit`, as in a hook, does not undo it
+assert_contains "GIT_CONFIG_PARAMETERS=\"'safe.bareRepository'='explicit'\" mise bootstrap repos exec -- git rev-parse --is-bare-repository" "true"
+git config --global --unset safe.bareRepository
+# exec runs git in the declared repository, not one an inherited GIT_DIR names
+assert_contains "GIT_DIR=$SRC/.git mise bootstrap repos exec -- git rev-parse --absolute-git-dir" "$PWD/bare.git"
+assert_not_contains "GIT_INDEX_FILE=$SRC/.git/index mise bootstrap repos exec -- git ls-files" "version.txt"
+
+# git's ownership check still refuses a bare repository another user owns
+assert_contains "GIT_CONFIG_NOSYSTEM=1 GIT_TEST_ASSUME_DIFFERENT_OWNER=1 mise bootstrap repos status" "safe.directory"
+assert_fail "GIT_CONFIG_NOSYSTEM=1 GIT_TEST_ASSUME_DIFFERENT_OWNER=1 mise bootstrap repos update --yes" "safe.directory"
+
+# an empty directory is missing, even inside a repository another user owns
+mkdir -p "$SRC/nested.git"
+cat <<EOF2 >mise.toml
+[bootstrap.repos]
+"$SRC/nested.git" = { url = "$SRC_URL", bare = true }
+EOF2
+assert_contains "GIT_CONFIG_NOSYSTEM=1 GIT_TEST_ASSUME_DIFFERENT_OWNER=1 mise bootstrap repos status" "missing"
+
+# bare cannot be combined with ref
+# schema: invalid
+cat <<EOF2 >mise.toml
+[bootstrap.repos]
+"$PWD/bare.git" = { url = "$SRC_URL", bare = true, ref = "main" }
+EOF2
+assert_contains "mise bootstrap repos status 2>&1" "cannot be combined with"
