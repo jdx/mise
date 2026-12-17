@@ -554,16 +554,7 @@ impl RemoteExec {
                     files.insert(path, file.to_path_buf());
                 }
             }
-            // The dependency graphs a lockfile that is sent pins npm and pipx tools
-            // with live beside it (`.mise/locks/<tool>/<version>/`); without them the
-            // host refuses to install those tools.
-            if workspace_path(&self.root, &lockfile).is_some() {
-                for file in lockfile_sidecars(&lockfile)? {
-                    if let Some(path) = workspace_path(&self.root, &file) {
-                        files.insert(path, file);
-                    }
-                }
-            }
+            files.extend(lockfile_inputs(&self.root, &lockfile)?);
         }
         // What the task's direct dependencies produced, as it is in the working tree now:
         // built on the host, restored from the cache, or left by an earlier run.
@@ -715,6 +706,29 @@ async fn sources(
         files.insert(path, source);
     }
     Ok(files)
+}
+
+/// The dependency graphs that a lockfile of the project pins npm and pipx tools with,
+/// which live beside it (`.mise/locks/<tool>/<version>/`): without them the host refuses
+/// to install those tools. By their path in the host's workspace, also when the project
+/// is reached through a link. A lockfile outside the project, or one that is a link to
+/// a file outside it, is not sent and not read.
+fn lockfile_inputs(root: &Path, lockfile: &Path) -> Result<Vec<(String, PathBuf)>> {
+    if workspace_path(root, lockfile).is_none() {
+        return Ok(vec![]);
+    }
+    let real_root = fs::canonicalize(root)?;
+    if !fs::canonicalize(lockfile).is_ok_and(|real| real.starts_with(&real_root)) {
+        return Ok(vec![]);
+    }
+    Ok(lockfile_sidecars(lockfile)?
+        .into_iter()
+        .filter_map(|file| {
+            // A linked lockfile names its sidecars by its target's real path.
+            let path = workspace_path(root, &file).or_else(|| workspace_path(&real_root, &file))?;
+            Some((path, file))
+        })
+        .collect())
 }
 
 /// The files of the dependency sidecar directories that `lockfile` refers to: for each,
@@ -1395,6 +1409,60 @@ mod tests {
         fs::create_dir_all(broken.parent().unwrap()).unwrap();
         fs::write(&broken, "not = [toml").unwrap();
         assert!(lockfile_sidecars(&broken).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_lockfile_in_a_linked_project_sends_its_sidecars() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let sidecar = project.join("config/.mise/locks/npm-cowsay/1.6.0");
+        fs::create_dir_all(&sidecar).unwrap();
+        fs::write(sidecar.join("package.json"), "{}").unwrap();
+        fs::write(sidecar.join("aube-lock.yaml"), "").unwrap();
+        write_lockfile(
+            &project.join("config/mise.lock"),
+            &[("cowsay", ".mise/locks/npm-cowsay/1.6.0")],
+        );
+        symlink("config/mise.lock", project.join("mise.lock")).unwrap();
+        // the project is reached through a link, as its config root spells it
+        let alias = dir.path().join("alias");
+        symlink("project", &alias).unwrap();
+
+        let paths = lockfile_inputs(&alias, &alias.join("mise.lock"))
+            .unwrap()
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            paths,
+            [
+                "config/.mise/locks/npm-cowsay/1.6.0/aube-lock.yaml",
+                "config/.mise/locks/npm-cowsay/1.6.0/package.json",
+            ]
+        );
+
+        // a lockfile that is a link out of the project is not read
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(outside.join(".mise/locks/npm-cowsay/1.6.0")).unwrap();
+        fs::write(
+            outside.join(".mise/locks/npm-cowsay/1.6.0/package.json"),
+            "{}",
+        )
+        .unwrap();
+        write_lockfile(
+            &outside.join("mise.lock"),
+            &[("cowsay", ".mise/locks/npm-cowsay/1.6.0")],
+        );
+        let other = dir.path().join("other");
+        fs::create_dir_all(&other).unwrap();
+        symlink(outside.join("mise.lock"), other.join("mise.lock")).unwrap();
+        assert!(
+            lockfile_inputs(&other, &other.join("mise.lock"))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[cfg(unix)]
