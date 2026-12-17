@@ -16,6 +16,25 @@ const UNCONFIRMED: &str =
 /// is kept.
 const UNCONFIRMED_UNREADABLE: &str = "its files cannot be checked against a tree digest from mise-versions that no install has confirmed yet";
 
+/// `value` as one word of a command for the user's shell: as it is when it
+/// holds nothing a shell treats specially, otherwise quoted for `sh`, where
+/// single quotes also stop brace expansion, or for cmd.exe on Windows, where
+/// `'` is not a quote.
+fn shell_word(value: &str) -> String {
+    let plain = !value.is_empty()
+        && value.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '@' | ':' | '/' | '.' | '_' | '-' | '+' | '=' | ',')
+        });
+    if plain {
+        value.to_string()
+    } else if cfg!(windows) {
+        mise_util::path::escape_arg_for_cmd_line(value)
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
 /// What the check found for one installed version.
 pub(super) struct Checked {
     tool: String,
@@ -100,7 +119,7 @@ impl Checked {
         format!(
             "{} --force --verify {}",
             self.mise_install(),
-            shell_words::quote(&self.target)
+            shell_word(&self.target)
         )
     }
 
@@ -124,7 +143,7 @@ impl Checked {
                 "a reinstall would delete {kept}; move them out of {}, or run `{} --force {}` to replace the install",
                 self.install_path,
                 self.mise_install(),
-                shell_words::quote(&self.target),
+                shell_word(&self.target),
             ),
             None => format!("run `{}` to reinstall it", self.repair()),
         }
@@ -458,5 +477,17 @@ mod tests {
             warning.contains("run `mise install --force --verify 'github:o/r@prefix:1 && x'`"),
             "{warning}"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_shell_word_quotes_braces_and_globs() {
+        assert_eq!(shell_word("github:o/r@1.2"), "github:o/r@1.2");
+        assert_eq!(
+            shell_word("github:o/r@ref:release{1,2}"),
+            "'github:o/r@ref:release{1,2}'"
+        );
+        assert_eq!(shell_word("o/r@1*"), "'o/r@1*'");
+        assert_eq!(shell_word("o/r@it's"), "'o/r@it'\\''s'");
     }
 }
