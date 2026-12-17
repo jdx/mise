@@ -736,6 +736,15 @@ impl VersionsHostUnavailable {
     pub fn is_temporary(&self) -> bool {
         self.status != Some(403)
     }
+
+    /// Whether this is a 403 from a firewall in front of mise-versions (a
+    /// Cloudflare block page) rather than from mise-versions itself. The
+    /// mirror's own 403 is a plain-text sentence; a block page is HTML, and
+    /// says nothing about whether the mirror serves the request.
+    fn is_cdn_block(&self) -> bool {
+        let message = self.message.to_ascii_lowercase();
+        message.contains("<!doctype html") || message.contains("<html")
+    }
 }
 
 /// Whether `err` is, or was caused by, a temporary [`VersionsHostUnavailable`],
@@ -752,8 +761,9 @@ pub fn is_temporarily_unavailable(err: &eyre::Report) -> bool {
 
 /// Whether a failed lookup of GitHub metadata on mise-versions is asked of
 /// api.github.com instead: mise-versions timed out, lost the connection, or
-/// answered 429 or 5xx. Anything it answered is trusted, including a 404
-/// (a missing release, tag or repository), an empty list, and a 403 (the
+/// answered 429 or 5xx, or a firewall in front of it refused the request with
+/// an HTML 403. Anything else it answered is trusted, including a 404
+/// (a missing release, tag or repository), an empty list, and its own 403 (the
 /// mirror is disabled or restricted), so normal usage doesn't spend GitHub's
 /// rate limit of 60 requests an hour without a token. An answer that doesn't
 /// check out (a wrong tag, an asset URL off github.com) is an error too, and
@@ -764,6 +774,7 @@ pub fn retries_on_github(err: &eyre::Report) -> bool {
             .downcast_ref::<VersionsHostUnavailable>()
             .is_some_and(|e| match e.status {
                 None => true,
+                Some(403) => e.is_cdn_block(),
                 Some(status) => status == 429 || (500..=599).contains(&status),
             })
     })
@@ -1629,6 +1640,25 @@ mod tests {
         assert!(!is_temporarily_unavailable(&unavailable(Some(403))));
         assert!(!is_temporarily_unavailable(&eyre::eyre!(
             "invalid response"
+        )));
+    }
+
+    #[test]
+    fn test_cdn_block_403_retries_on_github() {
+        let forbidden = |message: &str| -> eyre::Report {
+            VersionsHostUnavailable {
+                status: Some(403),
+                message: message.to_string(),
+            }
+            .into()
+        };
+        // The mirror's own 403 is final.
+        assert!(!retries_on_github(&forbidden(
+            "HTTP status client error (403 Forbidden): GitHub repo is not in the mise registry"
+        )));
+        // A firewall's block page says nothing about the mirror.
+        assert!(retries_on_github(&forbidden(
+            "HTTP status client error (403 Forbidden): <!DOCTYPE html> <html>Attention Required"
         )));
     }
 
