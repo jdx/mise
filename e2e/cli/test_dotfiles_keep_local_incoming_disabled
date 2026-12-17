@@ -31,28 +31,28 @@ assert_succeed "b bootstrap --adopt file://$origin --yes"
 
 mkdir -p ~/.box "$second/.box"
 printf 'remote-note\n' >~/.box/note
-printf 'remote-secret\n' >~/.box/secret
+printf 'remote-secret\n' >~/.box/auth.json
 cat >"$MISE_CONFIG_DIR/config.toml" <<TOML
 [history.encryption]
 recipients = ["$PUB"]
 [dotfiles]
 "~/.native" = { mode = "track" }
 "~/.box" = { mode = "track" }
-"~/.box/secret" = { mode = "track", encrypt = true }
+"~/.box/auth.json" = { mode = "track", encrypt = true }
 TOML
 assert_succeed 'mise dot save'
 assert_succeed 'mise dot sync'
 
 printf 'local-note\n' >"$second/.box/note"
-printf 'local-secret\n' >"$second/.box/secret"
+printf 'local-secret\n' >"$second/.box/auth.json"
 assert_succeed 'b dot sync --fetch-only'
 assert_fail 'b dot pull --yes' paused
 
 mkdir -p "$second/.config/mise"
 cat >"$second/.config/mise/config.toml" <<TOML
 [dotfiles]
-"~/.box/secret" = { mode = "track", enabled = false }
+"~/.box/auth.json" = { mode = "track", enabled = false }
 TOML
 assert_succeed "b dot save"
 assert "git --git-dir=$second/.local/state/mise/history/repo.git show HEAD:home/.box/note" 'local-note'
-assert_fail "git --git-dir=$second/.local/state/mise/history/repo.git cat-file -e HEAD:home/.box/secret"
+assert_fail "git --git-dir=$second/.local/state/mise/history/repo.git cat-file -e HEAD:home/.box/auth.json"
