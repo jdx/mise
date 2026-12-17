@@ -10,6 +10,8 @@ use crate::config::{
 };
 use crate::file::display_path;
 
+use super::add::enter_project_of;
+
 /// Remove skills from mise.toml
 ///
 /// Deletes each named entry from `[skills]`. With `skills.auto_sync` and
@@ -70,18 +72,23 @@ impl SkillsRemove {
         let mut missing = vec![];
         for name in &self.names {
             let path = match &target {
-                Some(path) => path
-                    .exists()
-                    .then(|| MiseToml::from_file(path).ok())
-                    .flatten()
-                    .filter(|cf| cf.skills_config().contains_key(name))
-                    .map(|_| path.clone()),
+                Some(path) => {
+                    if path.exists()
+                        && MiseToml::from_file(path)?
+                            .skills_to_lock()
+                            .contains_key(name)
+                    {
+                        Some(path.clone())
+                    } else {
+                        None
+                    }
+                }
                 // files are listed from the one that wins down
                 None => config
                     .config_files
                     .iter()
                     .find(|(path, cf)| {
-                        !is_system_config(path) && cf.skills_config().contains_key(name)
+                        !is_system_config(path) && cf.skills_to_lock().contains_key(name)
                     })
                     .map(|(path, _)| path.clone()),
             };
@@ -100,7 +107,7 @@ impl SkillsRemove {
                 missing.join(", ")
             );
         }
-        let mut global = false;
+        let (mut global, mut project) = (false, false);
         for (path, names) in &plan {
             config_file::ensure_writable_as_toml(path).await?;
             // Re-read under the lock, so a concurrent edit is kept.
@@ -115,19 +122,37 @@ impl SkillsRemove {
                 display_path(path),
                 names.join(", ")
             );
-            global |= is_global_config(path);
-        }
-        let config = Config::reset().await?;
-        let settings = Settings::get();
-        if settings.skills.auto_sync && settings.skills.prune {
-            if global {
-                crate::skills::auto_sync_global_skills(&config).await;
+            if is_global_config(path) {
+                global = true;
             } else {
-                crate::skills::auto_sync_skills(&config).await;
+                project = true;
             }
-        } else {
-            let flag = if global { " --global" } else { "" };
-            info!("run `mise skills sync --prune{flag}` to remove their links");
+        }
+        let mut config = Config::reset().await?;
+        // `--path` may name another project, whose settings then apply
+        if let Some(path) = plan
+            .keys()
+            .next()
+            .filter(|p| self.path.is_some() && !is_global_config(p))
+        {
+            config = enter_project_of(path, config).await?;
+        }
+        let settings = Settings::get();
+        let sync = settings.skills.auto_sync && settings.skills.prune;
+        for (is_global, touched) in [(false, project), (true, global)] {
+            if !touched {
+                continue;
+            }
+            if sync {
+                if is_global {
+                    crate::skills::auto_sync_global_skills(&config).await;
+                } else {
+                    crate::skills::auto_sync_skills(&config).await;
+                }
+            } else {
+                let flag = if is_global { " --global" } else { "" };
+                info!("run `mise skills sync --prune{flag}` to remove their links");
+            }
         }
         Ok(())
     }
