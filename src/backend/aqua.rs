@@ -4554,7 +4554,10 @@ impl AquaBackend {
             srcs = Self::rename_installed_links(srcs, rename, &install_path)?;
         }
         for link in &srcs {
-            if link.src != link.dst && link.src.exists() {
+            // The case-aware `exists`: a source Windows finds only by folding
+            // case stops `mise lock` from recording a Windows digest without
+            // the link.
+            if link.src != link.dst && crate::backend::static_helpers::exists(&link.src) {
                 Self::create_file_link(link)?;
             }
         }
