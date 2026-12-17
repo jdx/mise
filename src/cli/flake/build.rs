@@ -25,7 +25,8 @@ pub(super) struct Build {
 
     /// On Linux, allow the trusted package builder to run in Bubblewrap
     /// if the signed cache lacks this output. Dependencies must be cached.
-    /// Requires an online cache lookup. Local results cannot be replayed.
+    /// An initial build requires an online lookup. Repeat with --build-local
+    /// to verify and reuse the same pinned local out build offline.
     #[usage(long)]
     build_local: bool,
 }

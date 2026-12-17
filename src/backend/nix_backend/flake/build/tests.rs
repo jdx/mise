@@ -59,7 +59,7 @@ fn local_build_requires_a_definite_miss_and_explicit_permission() -> Result<()> 
             "bin",
             root.path(),
             &client,
-            false,
+            output::Lookup::Online,
             fetch,
             |_, _| unreachable!(),
         )
@@ -182,17 +182,15 @@ fn sandboxed_local_build_after_miss() -> Result<()> {
     let root = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir()?;
-    let build = |fetch| {
-        realize(
-            &pkg,
-            "out",
-            root.path(),
-            &client,
-            false,
-            Some(&flake),
-            fetch,
-        )
+    let data = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let local = Local {
+        snapshot: &flake,
+        project: project.path(),
+        data: data.path(),
     };
+    let build = |fetch| realize(&pkg, "out", root.path(), &client, false, Some(local), fetch);
     assert!(build(miss).is_err());
     let selected = mise_pkg::narinfo_path(&pkg.closure.outputs()["out"]).unwrap();
     let mut probes = 0;
@@ -202,7 +200,7 @@ fn sandboxed_local_build_after_miss() -> Result<()> {
         root.path(),
         &client,
         false,
-        Some(&flake),
+        Some(local),
         |key| {
             if key == selected {
                 probes += 1;
@@ -212,8 +210,57 @@ fn sandboxed_local_build_after_miss() -> Result<()> {
         },
     )?;
     assert_eq!(probes, 1);
-    assert_eq!(fs::read_to_string(path)?, message);
+    assert_eq!(fs::read_to_string(&path)?, message);
     assert!(!project.path().join("result").exists());
+    let replay = || {
+        realize(
+            &pkg,
+            "out",
+            root.path(),
+            &client,
+            true,
+            Some(local),
+            no_fetch,
+        )
+    };
+    // Never grant permission to an ordinary build or trust an old relocation.
+    assert!(realize(&pkg, "out", root.path(), &client, true, None, no_fetch).is_err());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    fs::write(&path, "tampered")?;
+    let fresh = replay()?;
+    assert_ne!(fresh, path);
+    assert_eq!(fs::read_to_string(fresh)?, message);
+    assert!(
+        realize(
+            &pkg,
+            "out",
+            root.path(),
+            &Client::default(),
+            true,
+            Some(local),
+            no_fetch
+        )
+        .is_err()
+    );
+    let online = realize(&pkg, "out", root.path(), &client, false, Some(local), miss)?;
+    assert_eq!(fs::read_to_string(online)?, message);
+    assert!(
+        realize(
+            &pkg,
+            "out",
+            root.path(),
+            &client,
+            false,
+            Some(local),
+            |_| Ok(io::empty())
+        )
+        .is_err()
+    );
+    let changed = LocalFlake::snapshot(&project.path().canonicalize()?, |_| true)?;
+    let different = Local {
+        snapshot: &changed,
+        ..local
+    };
     assert!(
         realize(
             &pkg,
@@ -221,10 +268,55 @@ fn sandboxed_local_build_after_miss() -> Result<()> {
             root.path(),
             &client,
             true,
-            Some(&flake),
+            Some(different),
             no_fetch
         )
         .is_err()
     );
+    let pin = fs::read_dir(data.path().join("nix-local-pins"))?
+        .next()
+        .unwrap()?
+        .path();
+    let bytes = fs::read(&pin)?;
+    fs::remove_file(&pin)?;
+    assert!(replay().is_err());
+    fs::write(&pin, &bytes)?;
+    fs::set_permissions(&pin, fs::Permissions::from_mode(0o644))?;
+    assert!(replay().is_err());
+    fs::set_permissions(&pin, fs::Permissions::from_mode(0o600))?;
+    let mut corrupted = bytes.clone();
+    *corrupted.last_mut().unwrap() ^= 1;
+    fs::write(&pin, corrupted)?;
+    assert!(replay().is_err());
+    fs::write(&pin, bytes)?;
+    replay()?;
+    // A corrupt signed receipt must never redirect to a valid local pin.
+    let logical = &pkg.closure.outputs()["out"];
+    let signed = root.path().join("runtime").join(format!(
+        "{}.json",
+        hex::encode(Sha256::digest(format!("output:{logical}")))
+    ));
+    fs::write(&signed, "invalid")?;
+    assert!(replay().is_err());
+    fs::remove_file(signed)?;
+    let receipt = walkdir::WalkDir::new(root.path().join("runtime/local"))
+        .into_iter()
+        .flatten()
+        .find(|entry| entry.file_name() == "receipt")
+        .unwrap();
+    let original = fs::read(receipt.path())?;
+    fs::write(receipt.path(), "{}")?;
+    assert!(replay().is_err());
+    fs::write(receipt.path(), original)?;
+    // Damage the signed dependency store. A valid pin alone cannot authorize reuse.
+    let store = receipt.path().parent().unwrap().join("store");
+    let shell_file = walkdir::WalkDir::new(store)
+        .into_iter()
+        .flatten()
+        .find(|entry| entry.file_name() == "sh" && entry.file_type().is_file())
+        .unwrap();
+    fs::set_permissions(shell_file.path(), fs::Permissions::from_mode(0o600))?;
+    fs::write(shell_file.path(), "corrupted")?;
+    assert!(replay().is_err());
     Ok(())
 }

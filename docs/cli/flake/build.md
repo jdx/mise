@@ -19,7 +19,7 @@ on Linux or macOS. No hooks or result links are used.
 
 ## Flags
 - **`--output <NAME>`** — Select one derivation output (defaults to out or the sole output)
-- **`--build-local`** — On Linux, allow the trusted package builder to run in Bubblewrap if the signed cache lacks this output. Dependencies must be cached. Requires an online cache lookup. Local results cannot be replayed.
+- **`--build-local`** — On Linux, allow the trusted package builder to run in Bubblewrap if the signed cache lacks this output. Dependencies must be cached. An initial build requires an online lookup. Repeat with --build-local to verify and reuse the same pinned local out build offline.
 - **`-h --help`** — Print help
 
 ## Examples

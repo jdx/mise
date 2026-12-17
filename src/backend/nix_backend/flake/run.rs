@@ -112,7 +112,7 @@ fn stage<R: Read>(
         app.output(),
         root,
         client,
-        offline,
+        output::Lookup::signed(offline),
         fetch,
         |report, prefix| Ok(app.path(report, prefix)?),
     )?;

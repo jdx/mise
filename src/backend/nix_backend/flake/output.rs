@@ -76,14 +76,32 @@ pub(super) fn cache_error(key: &str, err: io::Error) -> io::Error {
     err
 }
 
-/// Only a confirmed root miss returns an absent path. Keep the prefix and
-/// its lease across the handoff to an explicitly authorized local build.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Lookup {
+    Online,
+    SignedOffline,
+    LocalOffline,
+}
+
+impl Lookup {
+    pub(super) fn signed(offline: bool) -> Self {
+        if offline {
+            Self::SignedOffline
+        } else {
+            Self::Online
+        }
+    }
+}
+
+// An absent path is a confirmed miss online, or a request to check the
+// independent local pin offline. Keep the prefix and
+// its lease across the handoff to an explicitly authorized local build.
 pub(super) fn stage<R: Read>(
     resolved: &ResolvedInstallable,
     name: &str,
     root: &Path,
     client: &Client,
-    offline: bool,
+    lookup: Lookup,
     mut fetch: impl FnMut(&str) -> io::Result<R>,
     validate: impl FnOnce(&Report, &Path) -> Result<PathBuf>,
 ) -> Result<(Prefix, Option<PathBuf>)> {
@@ -99,7 +117,7 @@ pub(super) fn stage<R: Read>(
         "build"
     };
     ensure!(
-        receipt.is_some() || !offline,
+        receipt.is_some() || lookup != Lookup::SignedOffline,
         "missing signed flake {kind} receipt for {logical} in offline mode"
     );
     let dir = Prefix::new(root, &cache.lease)?;
@@ -110,6 +128,7 @@ pub(super) fn stage<R: Read>(
             receipt.replay(closure, name, client, &cache.store, &prefix, &prefix)?,
             None,
         ),
+        None if lookup == Lookup::LocalOffline => return Ok((dir, None)),
         None => {
             let Some((report, receipt)) = ClosurePlan::substitute_recorded(
                 closure,

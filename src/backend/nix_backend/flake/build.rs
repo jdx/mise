@@ -10,6 +10,20 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[cfg(target_os = "linux")]
+mod local;
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub(super) struct Local<'a> {
+    snapshot: &'a LocalFlake,
+    project: &'a Path,
+    data: &'a Path,
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) type Local<'a> = &'a LocalFlake;
+
 /// Return the published local object, never its logical /nix/store identity.
 pub async fn build(
     config: Arc<Config>,
@@ -30,6 +44,13 @@ pub async fn build(
                 root.path(),
                 &Client::default(),
                 Settings::get().offline(),
+                #[cfg(target_os = "linux")]
+                build_local.then_some(Local {
+                    snapshot: flake,
+                    project: &project.root,
+                    data: &crate::dirs::DATA,
+                }),
+                #[cfg(not(target_os = "linux"))]
                 build_local.then_some(flake),
                 runtime::transport(),
             )
@@ -64,7 +85,7 @@ pub(super) fn realize<R: Read>(
     root: &Path,
     client: &Client,
     offline: bool,
-    local: Option<&LocalFlake>,
+    local: Option<Local<'_>>,
     mut fetch: impl FnMut(&str) -> io::Result<R>,
 ) -> Result<PathBuf> {
     let logical = &resolved.closure.outputs()[name];
@@ -84,80 +105,33 @@ pub(super) fn realize<R: Read>(
         name,
         root,
         client,
-        offline,
+        if offline && local.is_some() && cfg!(target_os = "linux") {
+            output::Lookup::LocalOffline
+        } else {
+            output::Lookup::signed(offline)
+        },
         &mut fetch,
         |report, _| validate(report),
     )?;
     let path = match path {
         Some(path) => path,
         None => {
-            let flake = local.ok_or_else(|| eyre!("{logical} is missing from the signed Nix cache. On Linux, review the builder before opting in with --build-local"))?;
-            let report = build_missing(flake, resolved, name, client, &dir, fetch)?;
-            validate(&report)?
+            let policy = local.ok_or_else(|| eyre!("{logical} is missing from the signed Nix cache. On Linux, review the builder before opting in with --build-local"))?;
+            #[cfg(target_os = "linux")]
+            {
+                ensure!(name == "out", "local replay requires the out output");
+                let report = policy.realize(resolved, root, client, &dir, offline, fetch)?;
+                validate(&report)?
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = policy;
+                eyre::bail!("--build-local requires Linux");
+            }
         }
     };
     dir.retain(logical)?;
     Ok(path)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn build_missing<R: Read>(
-    _: &LocalFlake,
-    _: &ResolvedInstallable,
-    _: &str,
-    _: &Client,
-    _: &output::Prefix,
-    _: impl FnMut(&str) -> io::Result<R>,
-) -> Result<mise_pkg::nix::Report> {
-    eyre::bail!("--build-local requires Linux")
-}
-
-// Called only after a confirmed root miss. Keep local objects out of
-// the signed runtime store and release its writer lock before execution.
-#[cfg(target_os = "linux")]
-fn build_missing<R: Read>(
-    flake: &LocalFlake,
-    resolved: &ResolvedInstallable,
-    name: &str,
-    client: &Client,
-    dir: &output::Prefix,
-    mut fetch: impl FnMut(&str) -> io::Result<R>,
-) -> Result<mise_pkg::nix::Report> {
-    use mise_pkg_nix_build::{BuildCache, SandboxCheck, check_sandbox};
-    ensure!(
-        check_sandbox()? == SandboxCheck::Verified,
-        "could not verify the Linux build sandbox"
-    );
-    let prefix = dir.path.join("r");
-    runtime::private_dir(&prefix)?;
-    let work = output::Prefix::new(&dir.path, &dir.lease)?;
-    let store = work.path.join("store");
-    let builds = work.path.join("builds");
-    runtime::private_dir(&store)?;
-    runtime::private_dir(&builds)?;
-    let closure = &resolved.closure;
-    let missing = mise_pkg::narinfo_path(&closure.outputs()[name])
-        .ok_or_else(|| eyre!("invalid output path"))?;
-    let plan = flake
-        .plan(closure, name, client, &store, &builds, |key| {
-            if key == missing {
-                return Err(io::ErrorKind::NotFound.into());
-            }
-            // No other miss may authorize another builder or upstream fetch.
-            fetch(key).map_err(io::Error::other)
-        })
-        .wrap_err("planning a local build with signed dependencies")?;
-    ensure!(
-        plan.builds() == [closure.drv_path.as_str()] && plan.fetches().is_empty(),
-        "only the selected package may be built locally"
-    );
-    let report = plan.execute_trusted(
-        &mut BuildCache::default(),
-        |_| -> io::Result<io::Empty> { Err(io::Error::other("upstream downloads are disabled")) },
-        &prefix,
-        &prefix,
-    )?;
-    Ok(report.relocation)
 }
 
 #[cfg(test)]
