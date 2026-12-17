@@ -29,6 +29,7 @@ fn signed_shard(mark: Option<&str>) -> Result<Shard> {
 #[test]
 fn signed_preference_and_exact_versions_are_independent() -> Result<()> {
     use super::super::{BackendArg, NixBackend};
+    use crate::backend::find_match_in_list;
     let backend = NixBackend::from_arg(BackendArg::new("jq".into(), Some("nix:jq".into())));
     let select = |shard: &Shard, version: Option<&str>| {
         Output::select(Source::Embedded, "jq", "linux-x64", version, shard)
@@ -74,13 +75,19 @@ fn signed_preference_and_exact_versions_are_independent() -> Result<()> {
         backend.catalog_matches(listing(&changed)?, "2.0", true)?,
         ["2.0"]
     );
+    let point_release = signed_shard(Some("2.0.1"))?;
+    assert_eq!(
+        backend.catalog_matches(listing(&point_release)?, "latest", true)?,
+        ["2.0.1"]
+    );
     let unmarked = signed_shard(None)?;
     assert!(select(&unmarked, None).is_err());
     let lock = latest.lock();
-    for shard in [&first, &changed, &unmarked] {
-        let version = backend.catalog_matches(listing(shard)?, "2.0", true)?;
-        assert_eq!(version, ["2.0"]);
-        select(shard, Some(&version[0]))?.check_lock(Some(&lock))?;
+    for shard in [&first, &changed, &point_release, &unmarked] {
+        let matches = backend.catalog_matches(listing(shard)?, "2.0", true)?;
+        let version = find_match_in_list(&matches, "2.0").expect("exact release matches");
+        assert_eq!(version, "2.0");
+        select(shard, Some(&version))?.check_lock(Some(&lock))?;
     }
     assert_eq!(
         backend.catalog_matches(listing(&unmarked)?, "edge", true)?,
