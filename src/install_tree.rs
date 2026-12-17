@@ -162,7 +162,7 @@ pub(crate) fn recordable(
 ) -> bool {
     supported_for(target)
         && tv.request.options().postinstall().is_none()
-        && backend.records_install_tree(tv)
+        && backend.records_install_tree_on(tv, target)
 }
 
 /// What install verification found for a version that is already installed.

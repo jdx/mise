@@ -991,13 +991,17 @@ impl Backend for AquaBackend {
         Ok(paths)
     }
 
-    /// Not for a tool with a platform `url`: an install may take that URL in place of
+    fn records_install_tree(&self, _tv: &ToolVersion) -> bool {
+        true
+    }
+
+    /// Not on a platform with a `url`: an install may take that URL in place of
     /// the recipe, which `mise lock` cannot tell without asking the registry, so
-    /// neither side records a tree for it.
-    fn records_install_tree(&self, tv: &ToolVersion) -> bool {
+    /// neither side records a tree for it. Other platforms of the tool still do.
+    fn records_install_tree_on(&self, tv: &ToolVersion, target: &PlatformTarget) -> bool {
         let options = tv.request.options();
         BackendOptions::new(&options)
-            .platform_string_for_target_without_base("url", &PlatformTarget::from_current())
+            .platform_string_for_target_without_base("url", target)
             .is_none()
     }
 
@@ -8817,6 +8821,29 @@ mod tree_tests {
         let backend = AquaBackend::from_arg(BackendArg::from("aqua:jqlang/jq"));
         let tv = crate::backend::static_helpers::test_tool_version(&backend, "1.7.1", &[]);
         assert!(backend.records_install_tree(&tv));
+    }
+
+    #[test]
+    fn a_platform_url_skips_only_that_platform() {
+        let backend = AquaBackend::from_arg(BackendArg::from("aqua:jqlang/jq"));
+        let mut options = crate::toolset::ToolVersionOptions::default();
+        options.opts.insert(
+            "platforms".to_string(),
+            toml::from_str::<toml::Value>("linux-x64 = { url = \"https://example.com/jq\" }")
+                .unwrap(),
+        );
+        let request = crate::toolset::ToolRequest::new_with_options(
+            backend.ba().clone(),
+            "1.7.1",
+            options,
+            crate::toolset::ToolSource::Argument,
+        )
+        .unwrap();
+        let tv = ToolVersion::new(request, "1.7.1".to_string());
+        let linux = PlatformTarget::new(Platform::parse("linux-x64").unwrap());
+        let macos = PlatformTarget::new(Platform::parse("macos-arm64").unwrap());
+        assert!(!backend.records_install_tree_on(&tv, &linux));
+        assert!(backend.records_install_tree_on(&tv, &macos));
     }
 
     /// A listed stand-in must unpack to the same tree as the real aqua

@@ -1827,7 +1827,7 @@ pub trait Backend: Debug + Send + Sync {
         if tv.request.options().postinstall().is_some() {
             return InstalledTree::NotVerified("it has a postinstall hook");
         }
-        if !self.records_install_tree(tv) {
+        if !self.records_install_tree_on(tv, &target) {
             return InstalledTree::NotVerified("its backend is not covered");
         }
         let key = self.get_platform_key_for(tv);
@@ -1966,6 +1966,12 @@ pub trait Backend: Debug + Send + Sync {
     /// fetches besides the artifacts, so that its tree can be a baseline.
     fn install_tree_complete(&self, _tv: &ToolVersion) -> bool {
         true
+    }
+
+    /// [`Self::records_install_tree`] for an install on `target`, for a backend
+    /// whose answer depends on the platform.
+    fn records_install_tree_on(&self, tv: &ToolVersion, _target: &PlatformTarget) -> bool {
+        self.records_install_tree(tv)
     }
 
     /// Unpack `artifacts`, the files of the artifacts a lock entry records (the
