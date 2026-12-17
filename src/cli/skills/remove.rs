@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eyre::{Result, bail};
 use indexmap::IndexMap;
@@ -6,7 +6,7 @@ use indexmap::IndexMap;
 use crate::config::config_file::{self, ConfigFile, mise_toml::MiseToml};
 use crate::config::settings::SettingsExt;
 use crate::config::{
-    Config, ConfigPathOptions, Settings, is_global_config, is_system_config,
+    Config, ConfigPathOptions, Settings, global_config_path, is_global_config, is_system_config,
     resolve_target_config_path,
 };
 use crate::file::{display_path, same_file};
@@ -113,7 +113,7 @@ impl SkillsRemove {
         if let Some(path) = plan
             .keys()
             .next()
-            .filter(|p| self.path.is_some() && !is_global_config(p))
+            .filter(|p| self.path.is_some() && !is_global_file(p))
         {
             config = enter_project_of(path, config).await?;
         }
@@ -138,7 +138,7 @@ impl SkillsRemove {
                 display_path(path),
                 names.join(", ")
             );
-            if is_global_config(path) {
+            if is_global_file(path) {
                 global = true;
             } else {
                 project = true;
@@ -147,46 +147,51 @@ impl SkillsRemove {
         let config = Config::reset().await?;
         let settings = Settings::get();
         // a sync acts on the project it runs in
-        let where_ = match &self.path {
-            Some(_) if project => ", the plain one from the project of that config",
-            _ => "",
-        };
-        // Safe mode hides every project `[skills]` entry from a sync, so a
-        // prune, even of a directory the global skills share, would take the
-        // links of skills that are still declared.
+        // `--global` first: it also visits a directory the project shares, and
+        // leaves out the project's links there, which the plain sync after it
+        // restores. Which directories are shared depends on settings that safe
+        // mode hides, so the order is fixed, not guessed.
+        let mut commands = vec![];
+        if global {
+            commands.push("`mise skills sync --prune --global`");
+        }
+        commands.push("`mise skills sync --prune`");
+        let commands = commands.join(" and ");
+        let mut notes = String::new();
+        if self.path.is_some() && project {
+            notes.push_str(", the plain one from the project of that config");
+        }
+        if !loaded {
+            notes.push_str(", with the environment that loads the edited file in `MISE_ENV`");
+        }
         if Settings::safe_mode() {
-            // Which directories the two syncs share depends on settings that
-            // safe mode hides, so the hint does not guess: `--global` first,
-            // as it also visits a shared directory and leaves out the
-            // project's links there, which the plain sync after it restores.
-            let mut commands = vec![];
-            if global {
-                commands.push("`mise skills sync --prune --global`");
-            }
-            commands.push("`mise skills sync --prune`");
-            let commands = commands.join(" and ");
-            let where_ = &where_;
+            // a sync cannot see the project's skills here, so it would prune
+            // the links of skills that are still declared
             info!(
-                "safe mode is on, so their links are left; outside it, run {commands}{where_} to remove them"
+                "safe mode is on, so their links are left; outside it, run {commands}{notes} to remove them"
             );
             return Ok(());
         }
-        let sync = settings.skills.auto_sync && settings.skills.prune && loaded;
-        for (is_global, touched) in [(false, project), (true, global)] {
-            if !touched {
-                continue;
+        if settings.skills.auto_sync && settings.skills.prune && loaded {
+            if global {
+                crate::skills::auto_sync_global_skills(&config).await;
             }
-            if sync {
-                if is_global {
-                    crate::skills::auto_sync_global_skills(&config).await;
-                } else {
-                    crate::skills::auto_sync_skills(&config).await;
-                }
-            } else {
-                let flag = if is_global { " --global" } else { "" };
-                info!("run `mise skills sync --prune{flag}`{where_} to remove their links");
-            }
+            // after the global one, which can leave out a shared directory's
+            // project links
+            crate::skills::auto_sync_skills(&config).await;
+        } else {
+            info!("run {commands}{notes} to remove their links");
         }
         Ok(())
     }
+}
+
+/// A global config file, including one of another environment that is not
+/// loaded, such as `config.staging.toml`.
+fn is_global_file(path: &Path) -> bool {
+    is_global_config(path)
+        || path
+            .parent()
+            .zip(global_config_path().parent())
+            .is_some_and(|(a, b)| same_file(a, b))
 }
