@@ -251,13 +251,19 @@ advance_package_version() {
 	fi
 }
 
-use_published_aqua_registry() {
-	local version="$1"
+# Point mise's [dependencies] and [build-dependencies] entries for a crate at
+# its crates.io release. Both must come off the path before either goes back:
+# cargo refuses a manifest where the two name different sources, and a
+# requirement on the published version may not match the local crate, whose
+# bumped version the publish run never commits.
+use_published_build_and_runtime_dependency() {
+	local crate_name="$1"
+	local version="$2"
 
-	cargo rm aqua-registry
-	cargo rm --build aqua-registry
-	cargo add "aqua-registry@$version"
-	cargo add --build "aqua-registry@$version"
+	cargo rm "$crate_name"
+	cargo rm --build "$crate_name"
+	cargo add "$crate_name@$version"
+	cargo add --build "$crate_name@$version"
 }
 
 # Check if the given git pathspecs have uncommitted changes (staged or unstaged)
@@ -412,6 +418,7 @@ if [[ $cur_version != "$latest_version" ]]; then
 	MISE_BREW_METADATA_VERSION=""
 	MISE_BOOTSTRAP_VERSION=""
 	MISE_LSP_VERSION=""
+	MISE_ARCHIVE_LIST_VERSION=""
 
 	# Publish in dependency order: mise-cache-core, mise-sigstore, vfox and
 	# mise-util need mise-tls, mise-settings needs mise-cache-core, and
@@ -441,6 +448,11 @@ if [[ $cur_version != "$latest_version" ]]; then
 	# mise-lsp has no workspace dependencies: mise hands it the schema at run time.
 	bump_and_publish_subcrate "mise-lsp" "crates/mise-lsp" "MISE_LSP_VERSION"
 	cargo add -p mise "mise-lsp@$MISE_LSP_VERSION"
+
+	# mise-archive-list has no workspace dependencies. mise uses it at run time
+	# and from build.rs.
+	bump_and_publish_subcrate "mise-archive-list" "crates/mise-archive-list" "MISE_ARCHIVE_LIST_VERSION"
+	use_published_build_and_runtime_dependency "mise-archive-list" "$MISE_ARCHIVE_LIST_VERSION"
 
 	# mise-settings re-exports TaskOutput from mise-config, so mise-config and its only
 	# workspace dependency, mise-bootstrap, publish first.
@@ -509,7 +521,7 @@ if [[ $cur_version != "$latest_version" ]]; then
 	cargo add -p mise "mise-daemons@$MISE_DAEMONS_VERSION"
 
 	bump_and_publish_subcrate "aqua-registry" "crates/aqua-registry" "AQUA_REGISTRY_VERSION"
-	use_published_aqua_registry "$AQUA_REGISTRY_VERSION"
+	use_published_build_and_runtime_dependency "aqua-registry" "$AQUA_REGISTRY_VERSION"
 
 	# Copy the schema into the crate directory so the published package includes it.
 	cp schema/mise.json crates/mise-interactive-config/mise.json

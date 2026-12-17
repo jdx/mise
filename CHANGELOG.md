@@ -1,5 +1,99 @@
 # Changelog
 
+## [2026.12.11](https://github.com/jdx/mise/releases/tag/v2026.12.11) - 2026-12-17
+
+### 🚀 Features
+
+- **(bootstrap)** run launchd jobs while a file exists with keep_alive_path_state by @jdx in [#16947](https://github.com/jdx/mise/pull/16947)
+- **(deps)** refresh Cargo, npm and uv lockfiles with mise deps upgrade by @jdx in [#16921](https://github.com/jdx/mise/pull/16921)
+- **(deps)** apply the release age cutoff to project lockfile upgrades by @jdx in [#16936](https://github.com/jdx/mise/pull/16936)
+- **(deps)** bump Cargo and npm requirements with their lockfiles by @jdx in [#16938](https://github.com/jdx/mise/pull/16938)
+- **(deps)** let projects register upgrade commands in mise.toml by @jdx in [#16944](https://github.com/jdx/mise/pull/16944)
+- **(deps)** let custom providers plan and apply selected upgrades by @jdx in [#16948](https://github.com/jdx/mise/pull/16948)
+- **(deps)** run dependency upgrades through vfox plugins by @jdx in [#16949](https://github.com/jdx/mise/pull/16949)
+- **(deps)** update GitHub Actions with jactionlint by @jdx in [#16950](https://github.com/jdx/mise/pull/16950)
+- **(deps)** update Dockerfile and GitHub workflow images by @jdx in [#16951](https://github.com/jdx/mise/pull/16951)
+- **(deps)** refresh Ruby lockfiles with Bundler by @jdx in [#16952](https://github.com/jdx/mise/pull/16952)
+- **(deps)** update Go modules and checksums together by @jdx in [#16953](https://github.com/jdx/mise/pull/16953)
+- **(generate)** include project lockfiles in scheduled upgrade workflows by @jdx in [#16923](https://github.com/jdx/mise/pull/16923)
+- **(install)** verify installed tools against mise.lock by @jdx in [#16974](https://github.com/jdx/mise/pull/16974)
+- **(lock)** compute tree digests from mise-versions archive lists by @jdx in [#16975](https://github.com/jdx/mise/pull/16975)
+- **(lock)** record install trees for gitlab and forgejo by @jdx in [#16987](https://github.com/jdx/mise/pull/16987)
+- **(lock)** record install trees for aqua by @jdx in [#16994](https://github.com/jdx/mise/pull/16994)
+- **(lock)** record install trees for http by @jdx in [#16996](https://github.com/jdx/mise/pull/16996)
+- **(lock)** record install trees for packslip by @jdx in [#17000](https://github.com/jdx/mise/pull/17000)
+- **(lock)** record install trees for node and go by @jdx in [#17015](https://github.com/jdx/mise/pull/17015)
+- **(lock)** list artifacts as they stream in, for mise-versions by @jdx in [#17008](https://github.com/jdx/mise/pull/17008)
+- **(lock)** record install trees for windows by @jdx in [#17011](https://github.com/jdx/mise/pull/17011)
+- **(skills)** add `mise skills sync --agents-md` to point AGENTS.md at `mise status` by @jdx in [#16943](https://github.com/jdx/mise/pull/16943)
+- **(skills)** add `mise skills remove` by @jdx in [#17016](https://github.com/jdx/mise/pull/17016)
+- **(status)** add `mise status`, a summary of tools, tasks and env that skips untrusted config by @jdx in [#16930](https://github.com/jdx/mise/pull/16930)
+- **(upgrade)** include project dependencies in tool upgrade pull requests by @jdx in [#16922](https://github.com/jdx/mise/pull/16922)
+
+### 🐛 Bug Fixes
+
+- **(dotfiles)** let save record incoming tracked files before keep-local by @jdx in [#16993](https://github.com/jdx/mise/pull/16993)
+- **(env)** keep a package manager's install-time bin dirs on PATH for shims and mise x by @jdx in [#16955](https://github.com/jdx/mise/pull/16955)
+- **(hint)** keep hints out of CI logs by @jdx in [#16966](https://github.com/jdx/mise/pull/16966)
+- **(install)** name the chosen artifact on the install summary line by @jdx in [#16967](https://github.com/jdx/mise/pull/16967)
+- **(install)** stop mise.run from printing ldd errors on NixOS by @jdx in [#16984](https://github.com/jdx/mise/pull/16984)
+- **(java)** resolve major-version queries like liberica-8 to 8u releases by @jdx in [#17005](https://github.com/jdx/mise/pull/17005)
+- **(lock)** keep lockfile entries of monorepo projects that are not checked out by @jdx in [#16937](https://github.com/jdx/mise/pull/16937)
+- **(lock)** say when safe mode ignores a lockfile's dependency graph by @jdx in [#16972](https://github.com/jdx/mise/pull/16972)
+- **(lock)** download lock-time artifacts to the cache dir, not /tmp by @jdx in [#16973](https://github.com/jdx/mise/pull/16973)
+- **(lock)** keep a lockfile's dependency graphs where it records them by @jdx in [#16971](https://github.com/jdx/mise/pull/16971)
+- **(npm)** apply allow_builds to bun installs by @jdx in [#16958](https://github.com/jdx/mise/pull/16958)
+- **(npm)** stop creating shims for dependency executables of bun installs by @jdx in [#16957](https://github.com/jdx/mise/pull/16957)
+- **(shim)** keep shims of installed tools whose backend is disabled by @jdx in [#16959](https://github.com/jdx/mise/pull/16959)
+- **(shim)** restore the mise shim when a plugin launcher's tool is uninstalled by @jdx in [#16961](https://github.com/jdx/mise/pull/16961)
+- **(shim)** run a shim's tool when mise is started with the shim's path as argv[0] by @jdx in [#17002](https://github.com/jdx/mise/pull/17002)
+- **(skills)** upgrade declared skills in parallel by @jdx in [#17014](https://github.com/jdx/mise/pull/17014)
+- **(task)** send a lockfile's dependency graphs with mise run --on by @jdx in [#16978](https://github.com/jdx/mise/pull/16978)
+
+### 🚜 Refactor
+
+- **(backend)** split backend/mod.rs into focused modules by @jdx in [#16976](https://github.com/jdx/mise/pull/16976)
+- **(bootstrap)** split cli/bootstrap.rs into focused modules by @jdx in [#16980](https://github.com/jdx/mise/pull/16980)
+- **(config)** split mise_toml.rs into focused modules by @jdx in [#16983](https://github.com/jdx/mise/pull/16983)
+- **(config)** split config/mod.rs into focused modules by @jdx in [#16981](https://github.com/jdx/mise/pull/16981)
+- **(task)** split task_executor.rs and task_source_checker.rs into focused modules by @jdx in [#16979](https://github.com/jdx/mise/pull/16979)
+- **(task)** split task/mod.rs into focused modules by @jdx in [#16985](https://github.com/jdx/mise/pull/16985)
+
+### 📚 Documentation
+
+- **(security)** warn that coding-agent edits to a trusted config stay trusted by @jdx in [#17006](https://github.com/jdx/mise/pull/17006)
+
+### 🧪 Testing
+
+- **(backend)** stop the gem wrapper quoting test from timing out on macOS CI by @jdx in [#16962](https://github.com/jdx/mise/pull/16962)
+- **(lock)** keep the verify_installs e2e test off mise-versions' archive lists by @jdx in [#17018](https://github.com/jdx/mise/pull/17018)
+
+### 📦️ Dependency Updates
+
+- group mise’s dependency updates by package family and project by @jdx in [#16939](https://github.com/jdx/mise/pull/16939)
+- refresh pinned actions and container images with mise tasks by @jdx in [#16940](https://github.com/jdx/mise/pull/16940)
+
+### Chore
+
+- **(ci)** retry unit-macos tests twice after a runner stall by @jdx in [#17001](https://github.com/jdx/mise/pull/17001)
+- **(ci)** make shfmt fixes follow .editorconfig and drop SC2016 by @jdx in [#16997](https://github.com/jdx/mise/pull/16997)
+
+### Ci
+
+- preview scheduled dependency upgrades before switching off Renovate by @jdx in [#16941](https://github.com/jdx/mise/pull/16941)
+- publish mise dependency pull requests and retire Renovate by @jdx in [#16942](https://github.com/jdx/mise/pull/16942)
+
+### Security
+
+- **(java)** refuse directory symlinks when installing a macOS JDK by @jdx in [#16995](https://github.com/jdx/mise/pull/16995)
+
+### 📦 Aqua Registry Updates
+
+#### New Packages (2)
+
+- [`getkeystile/keystile`](https://github.com/getkeystile/keystile)
+- [`github/gh-pr-artifact`](https://github.com/github/gh-pr-artifact)
+
 ## [2026.12.10](https://github.com/jdx/mise/releases/tag/v2026.12.10) - 2026-12-16
 
 ### 🚀 Features
