@@ -1,15 +1,40 @@
 //! Dispatch one effective scope as a unit. Only the tagged group is portable.
 //! The provider's installation inputs live for the duration of the plan.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::nix;
 use super::{NativeLock, Roots, package_name, spec};
 use eyre::{Result, bail, ensure};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use mise_pkg::nix::nixpkgs::Record;
 use mise_pkg_core::{PackageRequest, Provider};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+// Hosts without the evaluator must still preserve other platforms' pins.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Record {
+    source_nar_hash: String,
+    system: String,
+    attr: String,
+    output: String,
+    version: String,
+    drv_path: String,
+    store_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NixGroup {
+    pub(super) outputs: Vec<Record>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "provider", rename_all = "lowercase")]
 pub enum Group {
     Conda(CondaGroup),
+    Nix(NixGroup),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,11 +44,12 @@ pub struct CondaGroup {
     pub(super) lock: mise_pkg_conda::GroupLock,
 }
 
-/// Declarations without a qualifier do not constrain the provider of a group.
+/// An unqualified declaration can only participate in the default group.
 fn explicit(key: &str) -> Result<Option<Provider>, &str> {
     match key.split_once(':') {
         None => Ok(None),
         Some(("conda", _)) => Ok(Some(Provider::Conda)),
+        Some(("nix", _)) => Ok(Some(Provider::Nix)),
         Some((name, _)) => Err(name),
     }
 }
@@ -73,6 +99,12 @@ fn requests(roots: &Roots) -> Result<(Provider, Vec<PackageRequest>)> {
             outputs: Vec::new(),
         });
     }
+    if selected == Some(Provider::Nix) {
+        ensure!(
+            roots.keys().all(|key| key.starts_with("nix:")),
+            "Nix groups require an explicit nix: provider on every package"
+        );
+    }
     Ok((selected.unwrap_or(Provider::Conda), requests))
 }
 
@@ -80,12 +112,23 @@ impl Group {
     fn provider(&self) -> Provider {
         match self {
             Self::Conda(_) => Provider::Conda,
+            Self::Nix(_) => Provider::Nix,
         }
     }
 
     /// Keys include the provider so a provider switch is a removal and an addition.
     pub fn versions(&self) -> BTreeMap<String, String> {
         match self {
+            Self::Nix(group) => group
+                .outputs
+                .iter()
+                .map(|p| {
+                    (
+                        format!("nix:{}", p.attr),
+                        format!("nix:{}@{}", p.attr, p.version),
+                    )
+                })
+                .collect(),
             Self::Conda(group) => group
                 .lock
                 .packages
@@ -104,6 +147,10 @@ impl Group {
     pub(super) fn compatible_source(&self) -> Result<bool> {
         match self {
             Self::Conda(group) => super::conda::same_channel(group),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Nix(group) => nix::same_source(group),
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            Self::Nix(_) => bail!("Nix packages require Linux or macOS"),
         }
     }
 }
@@ -121,6 +168,10 @@ impl NativeLock {
     pub(super) fn check(&self, _path: &std::path::Path) -> Result<()> {
         let requests = self.requests()?;
         match &self.group {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Group::Nix(group) => nix::resolve(&requests, Some(group), None).map(|_| ()),
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            Group::Nix(_) => bail!("Nix packages require Linux or macOS"),
             #[cfg(unix)]
             Group::Conda(group) => super::conda::check_lock(group, &requests),
             #[cfg(not(unix))]
@@ -148,6 +199,10 @@ impl NativeLock {
             Group::Conda(group) => Ok(mise_pkg_env::from_output_roots([
                 super::conda::installed_for(group, &self.requests()?)?,
             ])?),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Group::Nix(group) => nix::environment(group, &self.requests()?),
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            Group::Nix(_) => bail!("Nix packages require Linux or macOS"),
         }
         #[cfg(not(unix))]
         bail!("native package installation requires Unix")
@@ -163,6 +218,8 @@ pub(super) struct Resolution {
 #[cfg(unix)]
 enum Inputs {
     Conda(Vec<rattler_conda_types::RepoDataRecord>),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Nix(Vec<mise_pkg::nix::nixpkgs::Output>),
 }
 
 #[cfg(unix)]
@@ -174,6 +231,9 @@ impl Resolution {
                     .await
                     .map(|_| ())
             }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            (Group::Nix(group), Inputs::Nix(outputs)) => nix::install(group, outputs),
+            _ => bail!("mismatched native package inputs"),
         }
     }
 
@@ -182,6 +242,9 @@ impl Resolution {
             (Group::Conda(group), Inputs::Conda(records)) => {
                 super::conda::installed(group, records)
             }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            (Group::Nix(group), Inputs::Nix(_)) => nix::installed(group),
+            _ => bail!("mismatched native package inputs"),
         }
     }
 }
@@ -193,15 +256,31 @@ pub(super) async fn resolve(
     before_date: Option<jiff::Timestamp>,
 ) -> Result<Resolution> {
     let (provider, requests) = requests(roots)?;
+    ensure!(
+        locked.is_none_or(|group| group.provider() == provider),
+        "locked native package provider differs from the requested provider"
+    );
     let (group, inputs) = match provider {
         Provider::Conda => {
-            let locked = locked.map(|group| match group {
-                Group::Conda(group) => group,
-            });
+            let locked = match locked {
+                Some(Group::Conda(group)) => Some(group),
+                _ => None,
+            };
             let (group, records) = super::conda::resolve(&requests, locked, before_date).await?;
             (Group::Conda(group), Inputs::Conda(records))
         }
-        Provider::Nix | Provider::Brew => bail!("native package provider is not available"),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Provider::Nix => {
+            let locked = match locked {
+                Some(Group::Nix(group)) => Some(group),
+                _ => None,
+            };
+            let (group, outputs) = nix::resolve(&requests, locked, before_date)?;
+            (Group::Nix(group), Inputs::Nix(outputs))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        Provider::Nix => bail!("Nix packages require Linux or macOS"),
+        Provider::Brew => bail!("native package provider is not available"),
     };
     Ok(Resolution {
         pin: NativeLock {

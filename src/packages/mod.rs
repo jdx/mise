@@ -16,6 +16,8 @@ pub mod activation;
 mod conda;
 #[cfg(unix)]
 mod fingerprint;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod nix;
 mod plan;
 mod provider;
 pub use provider::{Group, matches_name, package_key};

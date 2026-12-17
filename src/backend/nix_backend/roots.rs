@@ -17,7 +17,7 @@ fn short_root() -> io::Result<PathBuf> {
     Ok(dirs::HOME.canonicalize()?.join(".mpkg"))
 }
 
-pub(super) fn private(path: &Path) -> Result<()> {
+pub(crate) fn private(path: &Path) -> Result<()> {
     let meta = path.symlink_metadata()?;
     ensure!(
         meta.is_dir() && meta.uid() == nix::unistd::geteuid().as_raw() && meta.mode() & 0o077 == 0,
