@@ -206,6 +206,11 @@ fn control_file(path: &str) -> bool {
             && (path.starts_with("config.") || path.starts_with("mise.")))
 }
 
+/// Whether `object` is a stored encrypted-file envelope rather than plaintext.
+pub(super) fn is_envelope(repo: &HistoryRepo, object: &Object) -> Result<bool> {
+    Ok(envelope(repo, object, agecrypt::MAX_ENCRYPTED_BYTES)?.is_some())
+}
+
 fn envelope(repo: &HistoryRepo, object: &Object, limit: u64) -> Result<Option<Envelope>> {
     // A gitlink names a commit in another repository, not a readable blob.
     if object.0 == "160000" {
