@@ -614,7 +614,7 @@ pub(crate) fn is_executable(path: &Path) -> bool {
     file::has_shebang(path)
 }
 
-/// The default of `windows_executable_extensions`, lowercase.
+/// The default of `windows_executable_extensions`, as written.
 static DEFAULT_WINDOWS_EXTENSIONS: std::sync::LazyLock<std::collections::BTreeSet<String>> =
     std::sync::LazyLock::new(|| {
         mise_settings::load_defaults()
@@ -622,14 +622,15 @@ static DEFAULT_WINDOWS_EXTENSIONS: std::sync::LazyLock<std::collections::BTreeSe
                 defaults
                     .windows_executable_extensions
                     .iter()
-                    .map(|ext| ext.to_lowercase())
+                    .cloned()
                     .collect()
             })
             .unwrap_or_default()
     });
 
 /// Whether `path` has an extension the default `windows_executable_extensions`
-/// lists.
+/// lists, matched as [`file::has_known_executable_extension`] matches the
+/// setting: the file's extension lowercased, the listed one as written.
 fn has_default_windows_extension(path: &Path) -> bool {
     let ext = path
         .extension()
@@ -639,12 +640,13 @@ fn has_default_windows_extension(path: &Path) -> bool {
 
 /// Whether this machine's `windows_executable_extensions` counts the same
 /// files as executable as its default, by which `mise lock` lays out every
-/// Windows install ([`is_executable`]).
+/// Windows install ([`is_executable`]). Compared as written, as the setting
+/// is matched: `EXE` matches no file, so it is not the default's `exe`.
 pub(crate) fn windows_extensions_are_default() -> bool {
     let set: std::collections::BTreeSet<String> = crate::config::Settings::get()
         .windows_executable_extensions
         .iter()
-        .map(|ext| ext.to_lowercase())
+        .cloned()
         .collect();
     set == *DEFAULT_WINDOWS_EXTENSIONS
 }
