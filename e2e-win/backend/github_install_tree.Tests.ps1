@@ -14,9 +14,12 @@ Describe 'install tree digests on Windows' {
             $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
         }
 
-        Set-Location TestDrive:
+        Set-Location -LiteralPath $TestDrive
         $env:MISE_DATA_DIR = Join-Path $TestDrive 'data'
-        $env:MISE_CONFIG_FILE = Join-Path $TestDrive 'mise.toml'
+        # mise.toml in the working directory, as a project's: `mise lock` with no arguments locks
+        # the project's tools, and MISE_CONFIG_FILE would make it the global config.
+        Remove-Item Env:\MISE_CONFIG_FILE -ErrorAction SilentlyContinue
+        $configFile = Join-Path $TestDrive 'mise.toml'
         $env:MISE_TRUSTED_CONFIG_PATHS = $TestDrive
         $env:MISE_EXPERIMENTAL = '1'
         $env:MISE_LOCKFILE = '1'
@@ -31,7 +34,7 @@ version = "1.0.0"
 asset_pattern = "hello-world-1.0.0.tar.gz"
 bin_path = "hello-world-1.0.0/bin"
 filter_bins = "hello-world"
-'@ | Out-File -FilePath $env:MISE_CONFIG_FILE -Encoding utf8NoBOM
+'@ | Out-File -FilePath $configFile -Encoding utf8NoBOM
         $lockfile = Join-Path $TestDrive 'mise.lock'
         New-Item -ItemType File -Path $lockfile -Force | Out-Null
 
@@ -84,16 +87,10 @@ filter_bins = "hello-world"
         Set-Content -LiteralPath $lockfile -Value $kept
         @(Get-Trees).Count | Should -Be 0
 
-        $env:MISE_DEBUG = '1'
-        try {
-            $output = mise lock 2>&1 | Out-String
-        } finally {
-            Remove-Item Env:\MISE_DEBUG -ErrorAction SilentlyContinue
-        }
+        $output = mise lock 2>&1 | Out-String
         $LASTEXITCODE | Should -Be 0
         $trees = @(Get-Trees)
-        $lines = ($output -split "`r?`n" | Where-Object { $_ -notmatch '^DEBUG (GET|HEAD) ' } | Select-Object -First 80) -join "`n"
-        $trees.Count | Should -Be 1 -Because "mise lock printed:`n$lines`nand wrote:`n$(Get-Content -LiteralPath $lockfile -Raw)"
+        $trees.Count | Should -Be 1 -Because "mise lock printed:`n$output"
         $trees[0] | Should -Be $expected
     }
 }
