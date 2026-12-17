@@ -105,7 +105,7 @@ impl AssetVerification {
     };
 }
 
-const ADDITIONAL_ASSETS_STATE_FILENAME: &str = ".mise-additional-assets.toml";
+pub(crate) const ADDITIONAL_ASSETS_STATE_FILENAME: &str = ".mise-additional-assets.toml";
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct AdditionalAssetsInstallState {

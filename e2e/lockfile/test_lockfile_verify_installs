@@ -118,3 +118,18 @@ postinstall = "touch \$MISE_TOOL_INSTALL_PATH/hook-ran"
 EOF
 mise install --force
 assert_contains "mise install 2>&1" "is not verified: it has a postinstall hook"
+
+# mise's record of a tool's additional assets is left out, so the digest an
+# install records is the one `mise lock` computes for every other platform.
+cat <<EOF2 >mise.toml
+[tools."github:jdx/mise-test-fixtures"]
+version = "1.0.0"
+asset_pattern = "hello-world-1.0.0.tar.gz"
+additional_asset_patterns = ["fd-8.7.0.tar.gz"]
+EOF2
+rm mise.lock
+touch mise.lock
+mise install --force
+assert "test -f '$(mise where github:jdx/mise-test-fixtures)/.mise-additional-assets.toml' && echo yes" "yes"
+assert "grep '^tree = ' mise.lock | sort -u | wc -l | tr -d ' '" "1"
+assert_contains "mise install 2>&1" "1 installed tool matches mise.lock"
