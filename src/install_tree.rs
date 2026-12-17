@@ -233,15 +233,34 @@ pub(crate) fn digest_listed(
     lists: &[mise_archive_list::ArchiveList],
 ) -> Result<String> {
     digest_with(root, &|path| {
-        use std::io::Read;
-        let mut contents = Vec::new();
-        std::fs::File::open(path)?
-            .take(mise_archive_list::PLACEHOLDER_MAX_LEN as u64 + 1)
-            .read_to_end(&mut contents)?;
-        mise_archive_list::placeholder_index(&contents)
-            .and_then(|(artifact, entry)| lists.get(artifact)?.entries.get(entry)?.sha256.clone())
+        listed_file_hash(path, lists)
             .ok_or_else(|| eyre::eyre!("{} does not come from the artifacts", path.display()))
     })
+}
+
+/// Like [`digest_listed`], except a file that is not a placeholder counts as
+/// the sha256 of what is on disk. `mise lock` uses this when unpacking a
+/// listed artifact also writes files the list does not describe, such as a
+/// packslip statement or a fetched resource.
+pub(crate) fn digest_listed_with_local_files(
+    root: &Path,
+    lists: &[mise_archive_list::ArchiveList],
+) -> Result<String> {
+    digest_with(root, &|path| {
+        listed_file_hash(path, lists).map_or_else(|| crate::hash::file_hash_sha256(path, None), Ok)
+    })
+}
+
+fn listed_file_hash(path: &Path, lists: &[mise_archive_list::ArchiveList]) -> Option<String> {
+    use std::io::Read;
+    let mut contents = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(mise_archive_list::PLACEHOLDER_MAX_LEN as u64 + 1)
+        .read_to_end(&mut contents)
+        .ok()?;
+    mise_archive_list::placeholder_index(&contents)
+        .and_then(|(artifact, entry)| lists.get(artifact)?.entries.get(entry)?.sha256.clone())
 }
 
 /// The digest of the files under `root`, each file's contents hashed by
@@ -540,6 +559,19 @@ mod tests {
         let link = dir.path().join("link");
         symlink(&real, &link).unwrap();
         assert_eq!(digest(&real).unwrap(), digest(&link).unwrap());
+    }
+
+    #[test]
+    fn listed_digest_can_hash_files_that_are_not_placeholders() {
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path());
+        std::fs::write(dir.path().join(".mise-packslip.json"), b"{}").unwrap();
+        let lists: &[mise_archive_list::ArchiveList] = &[];
+        assert!(digest_listed(dir.path(), lists).is_err());
+        assert_eq!(
+            digest(dir.path()).unwrap(),
+            digest_listed_with_local_files(dir.path(), lists).unwrap()
+        );
     }
 
     #[test]

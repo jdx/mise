@@ -431,9 +431,10 @@ fn needs_install_tree(
 /// `tv` on `platform`, the digest of what an install there unpacks: download
 /// its artifacts, unpack them as that install would and hash the result. Not
 /// when `previous`, the entry the lockfile has, holds one for the same
-/// artifacts and tool options, which the merge keeps. A failure is reported and leaves the
-/// digest out: the entry is good without it, and the tool is then not
-/// verified on that platform.
+/// artifacts and tool options: that digest is copied onto `info`. Generate
+/// writes a new lockfile, so a digest left only on `previous` would be
+/// dropped. A failure is reported and leaves the digest out: the entry is
+/// good without it, and the tool is then not verified on that platform.
 async fn record_install_tree(
     tool: &crate::args::BackendArg,
     tv: &ToolVersion,
@@ -448,14 +449,17 @@ async fn record_install_tree(
         return;
     }
     let options = crate::install_tree::options_fingerprint(tv);
-    if previous.is_some_and(|old| {
-        old.tree
+    if let Some(old) = previous
+        && old
+            .tree
             .as_deref()
             .is_some_and(|tree| crate::install_tree::same_options(tree, options.as_deref()))
-            && old.url == info.url
-            && !checksum_changed(old.checksum.as_deref(), info.checksum.as_deref())
-            && !additional_artifacts_changed(&old.additional_artifacts, &info.additional_artifacts)
-    }) {
+        && old.url == info.url
+        && !checksum_changed(old.checksum.as_deref(), info.checksum.as_deref())
+        && !additional_artifacts_changed(&old.additional_artifacts, &info.additional_artifacts)
+    {
+        info.tree = old.tree.clone();
+        info.tree_source = old.tree_source;
         return;
     }
     let target = PlatformTarget::new(platform.clone());
@@ -598,7 +602,7 @@ async fn listed_install_tree(
     }
     let digest = backend
         .unpack_artifacts(tv, target, &paths, dest)
-        .and_then(|()| crate::install_tree::digest_listed(dest, &lists));
+        .and_then(|()| backend.digest_listed_tree(dest, &lists));
     match digest {
         Ok(digest) => Some(digest),
         Err(err) => {

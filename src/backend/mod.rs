@@ -1978,6 +1978,18 @@ pub trait Backend: Debug + Send + Sync {
             .collect()
     }
 
+    /// The digest of an install of listed stand-ins under `dest`. Archive
+    /// files hold placeholders and take their hashes from `lists`. A backend
+    /// that also writes files of its own, such as a verified statement, hashes
+    /// those as they are on disk.
+    fn digest_listed_tree(
+        &self,
+        dest: &Path,
+        lists: &[mise_archive_list::ArchiveList],
+    ) -> Result<String> {
+        crate::install_tree::digest_listed(dest, lists)
+    }
+
     /// Confirm a newly installed version still satisfies its request after
     /// tool-level postinstall hooks have run.
     async fn verify_install(&self, _ctx: &InstallContext, _tv: &ToolVersion) -> Result<()> {

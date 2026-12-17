@@ -712,7 +712,7 @@ for the tool and platform you care about.
 
 | Backend                                                                                            | What `mise.lock` records                                                                                    |
 | -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| aqua, github, gitlab, forgejo, http, s3                                                            | A URL per platform and a checksum where the release provides one or mise can compute it                     |
+| aqua, github, gitlab, forgejo, http, s3, packslip                                                  | A URL per platform and a checksum where the release provides one or mise can compute it                     |
 | packslip                                                                                           | URL and checksum per platform, and the signer the project committed to; policy is checked at installation   |
 | conda                                                                                              | URL and checksum per platform, and the package's dependencies                                               |
 | Core tools that download archives: Bun, Deno, Elixir, Erlang, Go, Java, Node.js, Python, Ruby, Zig | A URL per platform and a checksum where one is available                                                    |
@@ -842,12 +842,13 @@ mise asks only about an artifact with a sha256 checksum, an `https` URL on
 a host the [aqua registry](https://github.com/aquaproj/aqua-registry)
 downloads from, and no login or headers of its own (such as the http backend's
 `headers` option). An `http` artifact is listed only when its own URL is one
-of those. An `s3://` URL is not. A GitLab or Forgejo release can link to another host; that
-URL is listed only when its own host is one of those. A self-hosted GitLab or
-Forgejo is not. The GitHub token a release download sends does not count, so
-the URL of a private repository's asset is sent too, as its name is for
-mise-versions' GitHub mirror; mise-versions cannot download it. It never asks
-about a repository in
+of those. A packslip artifact is listed the same way, when the URL the
+statement signed is one of those hosts. An `s3://` URL is not. A GitLab or
+Forgejo release can link to another host; that URL is listed only when its
+own host is one of those. A self-hosted GitLab or Forgejo is not. The GitHub
+token a release download sends does not count, so the URL of a private
+repository's asset is sent too, as its name is for mise-versions' GitHub
+mirror; mise-versions cannot download it. It never asks about a repository in
 [`versions_host_exclude`](/configuration/settings.html#versions_host_exclude),
 or with [`use_versions_host`](/configuration/settings.html#use_versions_host)
 off.
@@ -901,14 +902,16 @@ digest again.
 
 Some tools are not covered and are reported as not verified:
 
-- Backends other than `github`, `gitlab`, `forgejo`, `aqua`, `http` and `s3`.
-  An `aqua` platform that installs from a `platforms.<target>.url` fallback
-  is not covered yet. An `http` tool with `shared_extraction = true`, or
-  whose URL file name does not say the archive format and has no `format`
-  option, is not covered. An `s3://` URL is recorded by downloading the
-  artifact; mise-versions does not list it. `packslip` is planned;
-  package-manager backends such as `npm` and `pipx` and source builds can't
-  be checked this way.
+- Backends other than `github`, `gitlab`, `forgejo`, `aqua`, `http`, `s3`
+  and `packslip`. An `aqua` platform that installs from a
+  `platforms.<target>.url` fallback is not covered yet. An `http` tool with
+  `shared_extraction = true`, or whose URL file name does not say the
+  archive format and has no `format` option, is not covered. An `s3://`
+  URL is recorded by downloading the artifact; mise-versions does not list
+  it. A packslip install also writes the verified statement and any
+  resources the packslip sources from outside the artifact; those files
+  are part of the digest. package-manager backends such as `npm` and
+  `pipx` and source builds can't be checked this way.
 - Tools with a `postinstall` hook, since the hook changes the files.
 - Windows, and Windows entries in `mise.lock`.
 - Entries locked with the deprecated
