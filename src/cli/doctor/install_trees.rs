@@ -44,7 +44,8 @@ pub(super) struct Checked {
     /// `lazy = true`: a bare `mise install` leaves it out.
     lazy: bool,
     /// `experimental` came from `MISE_EXPERIMENTAL`, which may be set for
-    /// this run only, and `mise install --verify` needs it too.
+    /// this run only, and `mise install --verify` needs it too. It is said
+    /// in words: no one assignment works in sh, PowerShell and cmd.exe.
     experimental_from_env: bool,
     audit: TreeAudit,
 }
@@ -95,7 +96,7 @@ impl Checked {
     /// reinstalls what differs from mise.lock and records what it confirms,
     /// whether or not `verify_installs` is on for that run.
     fn repair(&self) -> String {
-        let mut cmd = self.mise_install();
+        let mut cmd = "mise install".to_string();
         cmd.push_str(" --verify");
         if self.lazy {
             cmd.push_str(" --include-lazy");
@@ -108,7 +109,7 @@ impl Checked {
     /// tool would also replace installs that hold the user's files, such as
     /// node's global npm packages; a named tool is installed even when lazy.
     fn forced_repair(&self) -> String {
-        self.for_target(&format!("{} --force --verify", self.mise_install()))
+        self.run(&self.for_target("mise install --force --verify"))
     }
 
     /// `cmd` given [`Self::target`], in backticks: with the target in the
@@ -119,21 +120,20 @@ impl Checked {
             format!("`{cmd} {}`", self.target)
         } else {
             format!(
-                "`{cmd} <tool>`, with <tool> being `{}` quoted for your shell,",
+                "`{cmd} <tool>` (with <tool> being `{}` quoted for your shell)",
                 self.target
             )
         }
     }
 
-    /// `mise install`, with the `experimental` this run took from the
-    /// environment.
-    fn mise_install(&self) -> String {
-        let mut cmd = String::new();
+    /// `cmd`, a command in backticks, with the `experimental` this run took
+    /// from the environment.
+    fn run(&self, cmd: &str) -> String {
         if self.experimental_from_env {
-            cmd.push_str("MISE_EXPERIMENTAL=1 ");
+            format!("{cmd} with `MISE_EXPERIMENTAL` set to 1")
+        } else {
+            cmd.to_string()
         }
-        cmd.push_str("mise install");
-        cmd
     }
 
     /// What to do about an install that differs: reinstall it, unless that
@@ -144,9 +144,12 @@ impl Checked {
             Some(kept) => format!(
                 "a reinstall would delete {kept}; move them out of {}, or run {} to replace the install",
                 self.install_path,
-                self.for_target(&format!("{} --force", self.mise_install())),
+                self.run(&self.for_target("mise install --force")),
             ),
-            None => format!("run `{}` to reinstall it", self.repair()),
+            None => format!(
+                "run {} to reinstall it",
+                self.run(&format!("`{}`", self.repair()))
+            ),
         }
     }
 
@@ -390,11 +393,9 @@ mod tests {
     fn the_repair_keeps_experimental_from_the_environment() {
         let mut c = checked("github:o/r", "1.0.0", differs());
         c.experimental_from_env = true;
-        assert!(
-            c.error()
-                .unwrap()
-                .ends_with("run `MISE_EXPERIMENTAL=1 mise install --verify` to reinstall it")
-        );
+        assert!(c.error().unwrap().ends_with(
+            "run `mise install --verify` with `MISE_EXPERIMENTAL` set to 1 to reinstall it"
+        ));
     }
 
     #[test]
@@ -476,7 +477,7 @@ mod tests {
         let warning = c.warning().unwrap();
         assert!(
             warning.contains(
-                "run `mise install --force --verify <tool>`, with <tool> being `github:o/r@ref:release{1,2} && $(x)` quoted for your shell, without `--locked`"
+                "run `mise install --force --verify <tool>` (with <tool> being `github:o/r@ref:release{1,2} && $(x)` quoted for your shell) without `--locked`"
             ),
             "{warning}"
         );
