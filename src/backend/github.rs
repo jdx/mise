@@ -857,7 +857,7 @@ async fn checksum_of_download(
     headers: &reqwest::header::HeaderMap,
     expected: Option<&str>,
 ) -> Result<String> {
-    let dir = tempfile::tempdir()?;
+    let dir = super::lock_scratch::download_dir()?;
     let path = dir.path().join("artifact");
     HTTP.download_file_with_headers(url, &path, headers, None)
         .await?;
@@ -2532,7 +2532,7 @@ impl UnifiedGitBackend {
     ) -> Result<Option<ProvenanceType>> {
         let repo = self.repo();
         let api_url = opts.api_url();
-        let tmp_dir = tempfile::tempdir()?;
+        let tmp_dir = super::lock_scratch::download_dir()?;
         let filename = get_filename_from_url(&asset.url);
         let artifact_path = tmp_dir.path().join(&filename);
 

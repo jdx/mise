@@ -66,6 +66,7 @@ pub(crate) mod http;
 mod idiomatic;
 mod install;
 pub(crate) mod jq;
+pub(crate) mod lock_scratch;
 mod lookup;
 pub mod mise_bins;
 pub(crate) mod npm;

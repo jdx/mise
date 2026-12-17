@@ -28,8 +28,28 @@ alias = "b"
 run = "{{ get_env(name='MISE_CARGO_BUILD_COMMAND', default='cargo build') }} --all-features {{ get_env(name='MISE_CARGO_BUILD_EXTRA_ARGS', default='') }}"
 run_windows = "{{ get_env(name='MISE_CARGO_BUILD_COMMAND', default='cargo build') }} {{ get_env(name='MISE_CARGO_BUILD_EXTRA_ARGS', default='') }}"
 description = "Build the project"
-#sources = ["Cargo.*", "src/**/*.rs"]
-#outputs = ["target/debug/mise"]
+# What the build reads, so `mise run --on <host> test:e2e` can send it (see
+# CONTRIBUTING.md). `outputs = []` keeps freshness checks from ever skipping
+# the build: cargo decides what to rebuild.
+sources = [
+  "Cargo.toml",
+  "Cargo.lock",
+  ".cargo/config.toml",
+  "build.rs",
+  "build/**",
+  "src/**",
+  "crates/**",
+  "settings.toml",
+  "registry/**",
+  "vendor/aqua-registry/**",
+  "skills/**",
+  "schema/**",
+  "docs/**/*.md",
+  "docs/public/llms.txt",
+  "minisign.pub",
+  "zipsign.pub",
+]
+outputs = []
 
 [docs]
 description = 'Start the documentation development server'

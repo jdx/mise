@@ -63,7 +63,19 @@ get_arch() {
       # Android (Termux) always uses musl
       musl="-musl"
     else
-      libc=$(ldd /bin/ls | grep 'musl' | head -1 | cut -d ' ' -f1)
+      # Probe a binary that exists. NixOS has /bin/sh and no /bin/ls, so ldd
+      # /bin/ls prints "No such file or directory" even though install succeeds.
+      libc=""
+      for candidate in /bin/sh /usr/bin/sh /bin/ls /usr/bin/ls; do
+        if [ -x "$candidate" ]; then
+          libc=$(ldd "$candidate" 2>/dev/null | grep 'musl' | head -1 | cut -d ' ' -f1 || true)
+          # Keep going when this candidate is glibc, static, or not inspectable:
+          # a later musl-linked binary still means the musl build.
+          if [ -n "$libc" ]; then
+            break
+          fi
+        fi
+      done
       if [ -n "$libc" ]; then
         musl="-musl"
       fi

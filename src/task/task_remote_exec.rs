@@ -554,6 +554,7 @@ impl RemoteExec {
                     files.insert(path, file.to_path_buf());
                 }
             }
+            files.extend(lockfile_inputs(&self.root, &lockfile)?);
         }
         // What the task's direct dependencies produced, as it is in the working tree now:
         // built on the host, restored from the cache, or left by an earlier run.
@@ -703,6 +704,261 @@ async fn sources(
             );
         }
         files.insert(path, source);
+    }
+    Ok(files)
+}
+
+/// The dependency graphs that a lockfile of the project pins npm and pipx tools with,
+/// which live beside it (`.mise/locks/<tool>/<version>/`): without them the host refuses
+/// to install those tools. By their path in the host's workspace, also when the project
+/// is reached through a link. A lockfile outside the project, or one that is a link to
+/// a file outside it, is not sent and not read.
+fn lockfile_inputs(root: &Path, lockfile: &Path) -> Result<Vec<(String, PathBuf)>> {
+    if workspace_path(root, lockfile).is_none() {
+        return Ok(vec![]);
+    }
+    let real_root = fs::canonicalize(root)?;
+    if !fs::canonicalize(lockfile).is_ok_and(|real| real.starts_with(&real_root)) {
+        return Ok(vec![]);
+    }
+    // Nothing of `.git` is sent, also when a linked lockfile leads into it, and when
+    // `.git` is itself a link to another directory of the project.
+    let real_git = fs::canonicalize(root.join(".git")).ok();
+    let inputs = lockfile_sidecars(lockfile)?
+        .into_iter()
+        .filter_map(|file| {
+            // A linked lockfile names its sidecars by its target's real path.
+            let path = workspace_path(root, &file).or_else(|| workspace_path(&real_root, &file))?;
+            let in_git = path.split('/').any(|part| part == ".git")
+                || real_git.as_ref().is_some_and(|git| {
+                    fs::canonicalize(&file).is_ok_and(|real| real.starts_with(git))
+                });
+            (!in_git).then_some((path, file))
+        })
+        .collect::<Vec<_>>();
+    for (_, file) in &inputs {
+        refuse_credentials(file)?;
+    }
+    Ok(inputs)
+}
+
+/// Stops the run before a sidecar file that holds a URL with credentials in it, as
+/// userinfo or in a query parameter whose name says it carries one, goes to the host.
+/// mise stores graphs without them, but one written by an older mise may hold a token.
+/// Every string is checked on its own, as its reader decodes it (a JSON `https:\/\/`
+/// too), so a URL never runs on into the next value, and so is everything a parser
+/// discards but the file still holds: every JSON string, also a duplicate key's, and
+/// the comments of YAML and TOML. A file that does not parse is checked line by line.
+/// The message names the file and where, never the credential.
+fn refuse_credentials(file: &Path) -> Result<()> {
+    let text = String::from_utf8_lossy(&fs::read(file)?).into_owned();
+    let by_line = |text: &str| {
+        text.lines()
+            .position(holds_credentials)
+            .map(|line| format!("line {}", line + 1))
+    };
+    let structured = |value: Option<serde_json::Value>| {
+        value.map(|value| {
+            value_with_credentials(&value, "").or_else(|| {
+                // a comment, which the parser drops: from any `#` to the end of its line
+                text.lines()
+                    .position(|line| {
+                        line.match_indices('#')
+                            .any(|(i, _)| holds_credentials(&line[i..]))
+                    })
+                    .map(|line| format!("line {}", line + 1))
+            })
+        })
+    };
+    let at = match file.extension().and_then(|ext| ext.to_str()) {
+        Some("json") if serde_json::from_str::<serde::de::IgnoredAny>(&text).is_ok() => {
+            Some(json_string_with_credentials(&text).map(|line| format!("line {line}")))
+        }
+        Some("yaml" | "yml") => structured(mise_util::yaml::from_str(&text).ok()),
+        Some("toml" | "lock") => structured(toml::from_str(&text).ok()),
+        _ => None,
+    }
+    .unwrap_or_else(|| by_line(&text));
+    if let Some(at) = at {
+        bail!(
+            "mise run --on will not send {}: {at} has a URL with credentials in it; \
+             remove them, for example with `mise lock`, which stores the dependency graph without them",
+            display_path(file),
+        );
+    }
+    Ok(())
+}
+
+/// The line of the first string literal of a JSON `text`, key or value, that holds a URL
+/// with credentials once decoded. Every literal is read, so also the value of a key that
+/// a later duplicate replaces, which a parser drops but the file still holds.
+fn json_string_with_credentials(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += if bytes[i] == b'\\' { 2 } else { 1 };
+            }
+            let literal = &text[start..(i + 1).min(bytes.len())];
+            let decoded = serde_json::from_str::<String>(literal);
+            if holds_credentials(decoded.as_deref().unwrap_or(literal)) {
+                return Some(text[..start].matches('\n').count() + 1);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Where in `value` a key or a string holds a URL with credentials: the keys that lead
+/// to it, which were checked before, so none of them holds one.
+fn value_with_credentials(value: &serde_json::Value, path: &str) -> Option<String> {
+    let at = |key: &str| {
+        if path.is_empty() {
+            key.to_string()
+        } else {
+            format!("{path}.{key}")
+        }
+    };
+    match value {
+        serde_json::Value::String(text) => holds_credentials(text).then(|| {
+            if path.is_empty() {
+                "the document".to_string()
+            } else {
+                format!("the value of {path}")
+            }
+        }),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .find_map(|(i, item)| value_with_credentials(item, &at(&i.to_string()))),
+        serde_json::Value::Object(map) => map.iter().find_map(|(key, item)| {
+            if holds_credentials(key) {
+                Some(if path.is_empty() {
+                    "a top-level key".to_string()
+                } else {
+                    format!("a key of {path}")
+                })
+            } else {
+                value_with_credentials(item, &at(key))
+            }
+        }),
+        _ => None,
+    }
+}
+
+/// Whether `text` holds a URL with credentials, read as free text, where whitespace
+/// ends a URL, so prose that starts with one and names an email later is none. A value
+/// that is one URL whose password holds whitespace (`https://user:my pass@host/`) counts
+/// too: a `user:` before the first whitespace of what precedes the authority's `@`
+/// tells it from prose. Userinfo as the installer reads it, so an ssh user name such as
+/// `git@` is none; a query credential also as redaction finds it, which reads past an
+/// apostrophe that goes on with the URL (`bob's.tgz?token=...`), with its userinfo
+/// redaction left out by redacting that alone on the other side.
+fn holds_credentials(text: &str) -> bool {
+    use mise_util::redactions::{
+        redact_url_credentials, redact_url_userinfo, strip_credential_query_params,
+        strip_url_credentials, strip_url_credentials_in_value,
+    };
+    let password_with_whitespace = || {
+        let Some((_, rest)) = text.split_once("://") else {
+            return false;
+        };
+        let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+        let Some(at) = authority.rfind('@') else {
+            return false;
+        };
+        let userinfo = &authority[..at];
+        userinfo.contains(char::is_whitespace)
+            && userinfo
+                .split_whitespace()
+                .next()
+                .is_some_and(|first| first.contains(':'))
+            && strip_url_credentials_in_value(text) != text
+    };
+    strip_url_credentials(text) != text
+        || strip_credential_query_params(text) != text
+        || redact_url_credentials(text) != redact_url_userinfo(text)
+        || password_with_whitespace()
+}
+
+/// The files of the dependency sidecar directories that `lockfile` refers to: for each,
+/// the files of its graph kind (`aube-lock.yaml` and `package.json`, or `uv.lock` and
+/// `pyproject.toml`) and nothing else. A directory must lie beneath the lockfile's own
+/// sidecar root (`.mise/locks`), and no file is sent that is reached through a link
+/// below the lockfile's directory, so a lockfile cannot pick other files of the project
+/// to send. A lockfile that cannot be parsed sends none, as mise warns about it when it
+/// loads it; a sidecar file that exists but cannot be read stops the run here.
+fn lockfile_sidecars(lockfile: &Path) -> Result<Vec<PathBuf>> {
+    if !lockfile.is_file() {
+        return Ok(vec![]);
+    }
+    let parsed = match crate::lockfile::Lockfile::read(lockfile) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            debug!(
+                "not sending the sidecars of {}: {err}",
+                display_path(lockfile)
+            );
+            return Ok(vec![]);
+        }
+    };
+    // Sidecars belong to the lockfile's target when the lockfile is a link.
+    let target = if lockfile.is_symlink() {
+        fs::canonicalize(lockfile)?
+    } else {
+        lockfile.to_path_buf()
+    };
+    // The directory the lockfile resolves its sidecar paths from, as it does.
+    let parent = target.parent().unwrap_or(Path::new("."));
+    let base = if parent.is_absolute() {
+        parent.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(parent)
+    };
+    let locks = crate::lockfile::sidecar_dir_for(&target)?;
+    let mut files = vec![];
+    for sidecar in parsed.sidecar_refs() {
+        let beneath = sidecar
+            .dir
+            .strip_prefix(&locks)
+            .is_ok_and(|rest| rest.components().all(|c| matches!(c, Component::Normal(_))));
+        if !beneath {
+            debug!(
+                "not sending {}: it is not beneath {}",
+                display_path(&sidecar.dir),
+                display_path(&locks)
+            );
+            continue;
+        }
+        for name in sidecar.files {
+            let file = sidecar.dir.join(name);
+            if let Some(link) = crate::lockfile::symlink_below(&base, &file) {
+                debug!(
+                    "not sending {}: {} is a link",
+                    display_path(&file),
+                    display_path(link)
+                );
+                continue;
+            }
+            match fs::symlink_metadata(&file) {
+                Ok(metadata) if metadata.is_file() => files.push(file),
+                Ok(_) => debug!("not sending {}: not a regular file", display_path(&file)),
+                // Missing, also where a part of the path is a file: the host names the
+                // missing graph when it installs the tool.
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(err) => {
+                    return Err(err).wrap_err_with(|| format!("reading {}", display_path(&file)));
+                }
+            }
+        }
     }
     Ok(files)
 }
@@ -1237,5 +1493,320 @@ mod tests {
         assert_eq!(paths("away"), Vec::<String>::new());
         assert_eq!(paths("dangling"), Vec::<String>::new());
         assert_eq!(paths("through"), Vec::<String>::new());
+    }
+
+    fn write_lockfile(path: &Path, sidecars: &[(&str, &str)]) {
+        let digest = "sha256:7d22722d8ec96308dd1e63a35aab503a54ef7bd80d114b024f9ec53419fb13a3";
+        let mut text = String::new();
+        for (tool, dir) in sidecars {
+            text.push_str(&format!(
+                "[[tools.\"npm:{tool}\"]]\nversion = \"1.0.0\"\naube = {{ path = \"{dir}\", digest = \"{digest}\" }}\nbackend = \"npm:{tool}\"\n\n"
+            ));
+        }
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn sent_sidecars(root: &Path, lockfile: &Path) -> Vec<String> {
+        lockfile_sidecars(lockfile)
+            .unwrap()
+            .iter()
+            .filter_map(|file| workspace_path(root, file))
+            .collect()
+    }
+
+    #[test]
+    fn the_dependency_graphs_a_lockfile_pins_are_sent_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sidecar = root.join(".mise/locks/npm-cowsay/1.6.0");
+        fs::create_dir_all(&sidecar).unwrap();
+        fs::write(sidecar.join("package.json"), "{}").unwrap();
+        fs::write(sidecar.join("aube-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+        // only the files of the graph: nothing else in its directory
+        fs::write(sidecar.join("notes.txt"), "").unwrap();
+        // nor a graph the lockfile no longer names
+        fs::create_dir_all(root.join(".mise/locks/npm-cowsay/1.5.0")).unwrap();
+        fs::write(root.join(".mise/locks/npm-cowsay/1.5.0/package.json"), "{}").unwrap();
+        // nor a directory outside the sidecar root that a lockfile names
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".git/package.json"), "").unwrap();
+        let lockfile = root.join("mise.lock");
+        write_lockfile(
+            &lockfile,
+            &[
+                ("cowsay", ".mise/locks/npm-cowsay/1.6.0"),
+                ("other", ".git"),
+            ],
+        );
+
+        assert_eq!(
+            sent_sidecars(root, &lockfile),
+            [
+                ".mise/locks/npm-cowsay/1.6.0/aube-lock.yaml",
+                ".mise/locks/npm-cowsay/1.6.0/package.json",
+            ]
+        );
+        assert!(
+            lockfile_sidecars(&root.join("missing.lock"))
+                .unwrap()
+                .is_empty()
+        );
+        // a sidecar path through a file is a missing graph, which the host reports
+        let through_a_file = root.join("through-a-file/mise.lock");
+        write_lockfile(&through_a_file, &[("cowsay", ".mise/locks/npm-file/1.0.0")]);
+        fs::create_dir_all(root.join("through-a-file/.mise/locks")).unwrap();
+        fs::write(root.join("through-a-file/.mise/locks/npm-file"), "").unwrap();
+        assert!(lockfile_sidecars(&through_a_file).unwrap().is_empty());
+        // a lockfile mise cannot parse sends no sidecars and does not stop the run
+        let broken = root.join("broken/mise.lock");
+        fs::create_dir_all(broken.parent().unwrap()).unwrap();
+        fs::write(&broken, "not = [toml").unwrap();
+        assert!(lockfile_sidecars(&broken).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_lockfile_in_a_linked_project_sends_its_sidecars() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let sidecar = project.join("config/.mise/locks/npm-cowsay/1.6.0");
+        fs::create_dir_all(&sidecar).unwrap();
+        fs::write(sidecar.join("package.json"), "{}").unwrap();
+        fs::write(sidecar.join("aube-lock.yaml"), "").unwrap();
+        write_lockfile(
+            &project.join("config/mise.lock"),
+            &[("cowsay", ".mise/locks/npm-cowsay/1.6.0")],
+        );
+        symlink("config/mise.lock", project.join("mise.lock")).unwrap();
+        // the project is reached through a link, as its config root spells it
+        let alias = dir.path().join("alias");
+        symlink("project", &alias).unwrap();
+
+        let paths = lockfile_inputs(&alias, &alias.join("mise.lock"))
+            .unwrap()
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            paths,
+            [
+                "config/.mise/locks/npm-cowsay/1.6.0/aube-lock.yaml",
+                "config/.mise/locks/npm-cowsay/1.6.0/package.json",
+            ]
+        );
+
+        // nor are the sidecars of a lockfile that is a link into `.git`
+        let git_sidecar = project.join(".git/.mise/locks/npm-cowsay/1.6.0");
+        fs::create_dir_all(&git_sidecar).unwrap();
+        fs::write(git_sidecar.join("package.json"), "{}").unwrap();
+        write_lockfile(
+            &project.join(".git/mise.lock"),
+            &[("cowsay", ".mise/locks/npm-cowsay/1.6.0")],
+        );
+        fs::create_dir_all(project.join("sub")).unwrap();
+        symlink("../.git/mise.lock", project.join("sub/mise.lock")).unwrap();
+        assert!(
+            lockfile_inputs(&alias, &alias.join("sub/mise.lock"))
+                .unwrap()
+                .is_empty()
+        );
+
+        // nor when `.git` is a link to another directory of the project
+        let linked = dir.path().join("linked-git");
+        let git_data = linked.join("git-data/.mise/locks/npm-cowsay/1.6.0");
+        fs::create_dir_all(&git_data).unwrap();
+        fs::write(git_data.join("package.json"), "{}").unwrap();
+        write_lockfile(
+            &linked.join("git-data/mise.lock"),
+            &[("cowsay", ".mise/locks/npm-cowsay/1.6.0")],
+        );
+        symlink("git-data", linked.join(".git")).unwrap();
+        fs::create_dir_all(linked.join("sub")).unwrap();
+        symlink("../.git/mise.lock", linked.join("sub/mise.lock")).unwrap();
+        assert!(
+            lockfile_inputs(&linked, &linked.join("sub/mise.lock"))
+                .unwrap()
+                .is_empty()
+        );
+
+        // a lockfile that is a link out of the project is not read
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(outside.join(".mise/locks/npm-cowsay/1.6.0")).unwrap();
+        fs::write(
+            outside.join(".mise/locks/npm-cowsay/1.6.0/package.json"),
+            "{}",
+        )
+        .unwrap();
+        write_lockfile(
+            &outside.join("mise.lock"),
+            &[("cowsay", ".mise/locks/npm-cowsay/1.6.0")],
+        );
+        let other = dir.path().join("other");
+        fs::create_dir_all(&other).unwrap();
+        symlink(outside.join("mise.lock"), other.join("mise.lock")).unwrap();
+        assert!(
+            lockfile_inputs(&other, &other.join("mise.lock"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_sidecar_with_url_credentials_stops_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sidecar = root.join(".mise/locks/npm-cowsay/1.6.0");
+        fs::create_dir_all(&sidecar).unwrap();
+        fs::write(sidecar.join("aube-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+        // an ssh user name is no credential
+        fs::write(
+            sidecar.join("package.json"),
+            r#"{"dependencies":{"cowsay":"git+ssh://git@github.com/piuccio/cowsay.git"}}"#,
+        )
+        .unwrap();
+        let lockfile = root.join("mise.lock");
+        write_lockfile(&lockfile, &[("cowsay", ".mise/locks/npm-cowsay/1.6.0")]);
+        assert_eq!(lockfile_inputs(root, &lockfile).unwrap().len(), 2);
+
+        let secret = "ghp_s3cr3t";
+        fs::write(
+            sidecar.join("aube-lock.yaml"),
+            format!(
+                "lockfileVersion: '9.0'\npackages:\n  cowsay:\n    resolution: {{ tarball: git+https://user:{secret}@github.com/piuccio/cowsay.git }}\n"
+            ),
+        )
+        .unwrap();
+        let err = format!("{:#}", lockfile_inputs(root, &lockfile).unwrap_err());
+        assert!(
+            err.contains(
+                "aube-lock.yaml: the value of packages.cowsay.resolution.tarball has a URL with credentials"
+            ),
+            "{err}"
+        );
+        assert!(!err.contains(secret), "{err}");
+
+        // a query credential past an apostrophe in the URL
+        fs::write(
+            sidecar.join("aube-lock.yaml"),
+            format!(
+                "lockfileVersion: '9.0'\npackages:\n  cowsay:\n    resolution: {{ tarball: https://host/bob's.tgz?token={secret} }}\n"
+            ),
+        )
+        .unwrap();
+        let err = format!("{:#}", lockfile_inputs(root, &lockfile).unwrap_err());
+        assert!(err.contains("packages.cowsay.resolution.tarball"), "{err}");
+        fs::write(sidecar.join("aube-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+
+        // a URL in a key, which is not named
+        fs::write(
+            sidecar.join("package.json"),
+            format!(r#"{{"dependencies":{{"https://user:{secret}@host/c.tgz":"1"}}}}"#),
+        )
+        .unwrap();
+        let err = format!("{:#}", lockfile_inputs(root, &lockfile).unwrap_err());
+        assert!(err.contains("package.json: line 1 has a URL"), "{err}");
+        assert!(!err.contains(secret), "{err}");
+
+        // JSON may escape the slashes of a URL
+        fs::write(
+            sidecar.join("package.json"),
+            format!(r#"{{"dependencies":{{"cowsay":"https:\/\/user:{secret}@host\/c.tgz"}}}}"#),
+        )
+        .unwrap();
+        let err = format!("{:#}", lockfile_inputs(root, &lockfile).unwrap_err());
+        assert!(err.contains("package.json: line 1 has a URL"), "{err}");
+
+        // the value of a key that a later duplicate replaces
+        fs::write(
+            sidecar.join("package.json"),
+            format!(
+                "{{\"dependencies\":{{\n\"cowsay\":\"https://user:{secret}@host/c.tgz\",\n\"cowsay\":\"1.6.0\"}}}}"
+            ),
+        )
+        .unwrap();
+        let err = format!("{:#}", lockfile_inputs(root, &lockfile).unwrap_err());
+        assert!(err.contains("package.json: line 2 has a URL"), "{err}");
+        assert!(!err.contains(secret), "{err}");
+
+        // a URL does not run on into the next value
+        fs::write(
+            sidecar.join("package.json"),
+            r#"{"homepage":"https://example.com","author":"a@b.c"}"#,
+        )
+        .unwrap();
+        assert_eq!(lockfile_inputs(root, &lockfile).unwrap().len(), 2);
+        // nor into the rest of the prose it starts
+        fs::write(
+            sidecar.join("package.json"),
+            r#"{"description":"https://example.com docs, or mail a@b.c"}"#,
+        )
+        .unwrap();
+        assert_eq!(lockfile_inputs(root, &lockfile).unwrap().len(), 2);
+        fs::write(
+            sidecar.join("aube-lock.yaml"),
+            "description: https://example.com or a@b.c\n",
+        )
+        .unwrap();
+        assert_eq!(lockfile_inputs(root, &lockfile).unwrap().len(), 2);
+        // but a URL whose password holds whitespace is one
+        fs::write(
+            sidecar.join("aube-lock.yaml"),
+            format!("tarball: \"https://user:my\\t{secret} x@host/c.tgz\"\n"),
+        )
+        .unwrap();
+        let err = format!("{:#}", lockfile_inputs(root, &lockfile).unwrap_err());
+        assert!(err.contains("the value of tarball has a URL"), "{err}");
+        assert!(!err.contains(secret), "{err}");
+        fs::write(sidecar.join("aube-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+
+        // a file that does not parse is read line by line
+        fs::write(
+            sidecar.join("package.json"),
+            format!("{{\n\"cowsay\": \"https://user:{secret}@host/c.tgz\",\n"),
+        )
+        .unwrap();
+        let err = format!("{:#}", lockfile_inputs(root, &lockfile).unwrap_err());
+        assert!(err.contains("package.json: line 2 has a URL"), "{err}");
+        assert!(!err.contains(secret), "{err}");
+        fs::write(sidecar.join("package.json"), "{}").unwrap();
+
+        // a comment, which a YAML or TOML parser drops
+        fs::write(
+            sidecar.join("aube-lock.yaml"),
+            format!("lockfileVersion: '9.0'\n# was https://user:{secret}@host/c.tgz\n"),
+        )
+        .unwrap();
+        let err = format!("{:#}", lockfile_inputs(root, &lockfile).unwrap_err());
+        assert!(err.contains("aube-lock.yaml: line 2 has a URL"), "{err}");
+        let uv_lock = sidecar.join("uv.lock");
+        fs::write(
+            &uv_lock,
+            format!("version = 1 # https://host/s?token={secret}\n[[package]]\nname = \"a#b\"\n"),
+        )
+        .unwrap();
+        let err = format!("{:#}", refuse_credentials(&uv_lock).unwrap_err());
+        assert!(err.contains("uv.lock: line 1 has a URL"), "{err}");
+        assert!(!err.contains(secret), "{err}");
+        fs::write(&uv_lock, "version = 1 # see https://docs.astral.sh/uv/\n").unwrap();
+        refuse_credentials(&uv_lock).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_sidecar_root_sends_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // `.mise/locks` leads into `.git`, so `.mise/locks/hooks` is `.git/hooks`
+        fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        fs::write(root.join(".git/hooks/package.json"), "").unwrap();
+        fs::write(root.join(".git/hooks/aube-lock.yaml"), "").unwrap();
+        fs::create_dir_all(root.join(".mise")).unwrap();
+        std::os::unix::fs::symlink("../.git", root.join(".mise/locks")).unwrap();
+        let lockfile = root.join("mise.lock");
+        write_lockfile(&lockfile, &[("cowsay", ".mise/locks/hooks")]);
+
+        assert_eq!(sent_sidecars(root, &lockfile), Vec::<String>::new());
     }
 }

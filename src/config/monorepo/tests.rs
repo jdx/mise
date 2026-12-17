@@ -1,0 +1,239 @@
+use super::*;
+use crate::tera::BASE_CONTEXT;
+use dashmap::DashMap;
+use std::fs;
+use tempfile::TempDir;
+use tokio::sync::OnceCell;
+
+#[test]
+fn test_dir_is_in_enclosing_monorepo() {
+    // https://github.com/jdx/mise/discussions/11276: a worktree checked out inside
+    // the main checkout, both setting monorepo_root = true.
+    let selected = Path::new("/repo/.worktrees/wt");
+    let enclosing = vec![PathBuf::from("/repo")];
+
+    // the enclosing root itself, and anything between it and the selected root
+    assert!(dir_is_in_enclosing_monorepo(
+        Path::new("/repo"),
+        selected,
+        &enclosing
+    ));
+    assert!(dir_is_in_enclosing_monorepo(
+        Path::new("/repo/.worktrees"),
+        selected,
+        &enclosing
+    ));
+
+    // the selected root and its subprojects
+    assert!(!dir_is_in_enclosing_monorepo(
+        selected, selected, &enclosing
+    ));
+    assert!(!dir_is_in_enclosing_monorepo(
+        Path::new("/repo/.worktrees/wt/packages/api"),
+        selected,
+        &enclosing
+    ));
+
+    // above the enclosing root: still inherits normally
+    assert!(!dir_is_in_enclosing_monorepo(
+        Path::new("/"),
+        selected,
+        &enclosing
+    ));
+    assert!(!dir_is_in_enclosing_monorepo(
+        Path::new("/home/user"),
+        selected,
+        &enclosing
+    ));
+
+    // no enclosing monorepo: nothing is ever skipped
+    assert!(!dir_is_in_enclosing_monorepo(
+        Path::new("/repo"),
+        selected,
+        &[]
+    ));
+}
+
+#[test]
+#[cfg(unix)]
+fn test_dir_is_in_enclosing_monorepo_across_symlinked_prefix() {
+    // `dir` comes from the cwd walk and the roots from a config's project_root, so
+    // they can be different symlink spellings of the same path (Fedora Atomic's
+    // /home -> /var/home). The raw prefix check misses; the resolved one must not.
+    let tmp = TempDir::new().unwrap();
+    let real = tmp.path().join("real");
+    let selected = real.join("repo/.worktrees/wt");
+    fs::create_dir_all(&selected).unwrap();
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    let enclosing = vec![real.join("repo")];
+
+    // the enclosing root, reached through the symlinked prefix
+    let dir = link.join("repo");
+    assert!(
+        !dir.starts_with(&enclosing[0]),
+        "raw check should miss here"
+    );
+    assert!(dir_is_in_enclosing_monorepo(&dir, &selected, &enclosing));
+
+    // the selected root through that same prefix is still not skipped
+    let dir = link.join("repo/.worktrees/wt");
+    assert!(!dir_is_in_enclosing_monorepo(&dir, &selected, &enclosing));
+}
+
+#[test]
+fn test_monorepo_lockfile_rollout() {
+    let v = |s: &str| versions::Versioning::new(s).unwrap();
+
+    assert!(!monorepo_lockfile_enabled_for_version(
+        &v("2026.6.15"),
+        None
+    ));
+    assert!(monorepo_lockfile_enabled_for_version(
+        &v("2026.6.15"),
+        Some(true)
+    ));
+    assert!(!monorepo_lockfile_enabled_for_version(
+        &v("2027.6.0"),
+        Some(false)
+    ));
+    assert!(monorepo_lockfile_enabled_for_version(&v("2027.6.0"), None));
+
+    assert!(!should_warn_monorepo_lockfile_default(
+        &v("2026.11.9"),
+        None,
+        true,
+        true
+    ));
+    assert!(should_warn_monorepo_lockfile_default(
+        &v("2026.12.0"),
+        None,
+        true,
+        true
+    ));
+    assert!(should_warn_monorepo_lockfile_default(
+        &v("2027.5.9"),
+        None,
+        true,
+        true
+    ));
+    assert!(!should_warn_monorepo_lockfile_default(
+        &v("2026.12.0"),
+        None,
+        false,
+        true
+    ));
+    assert!(!should_warn_monorepo_lockfile_default(
+        &v("2026.12.0"),
+        None,
+        true,
+        false
+    ));
+    assert!(!should_warn_monorepo_lockfile_default(
+        &v("2026.12.0"),
+        Some(true),
+        true,
+        true
+    ));
+    assert!(!should_warn_monorepo_lockfile_default(
+        &v("2026.12.0"),
+        Some(false),
+        true,
+        true
+    ));
+    assert!(!should_warn_monorepo_lockfile_default(
+        &v("2027.6.0"),
+        None,
+        true,
+        true
+    ));
+}
+
+#[tokio::test]
+async fn test_monorepo_union_tool_request_set_preserves_matching_tools() -> Result<()> {
+    let temp_dir = TempDir::new()?;
+    let root = temp_dir.path();
+    let api = root.join("apps/api");
+    let web = root.join("apps/web");
+    fs::create_dir_all(&api)?;
+    fs::create_dir_all(&web)?;
+
+    let root_config = root.join(".test.mise.toml");
+    fs::write(
+        &root_config,
+        r#"
+monorepo_root = true
+
+[monorepo]
+config_roots = ["apps/api", "apps/web"]
+"#,
+    )?;
+    fs::write(
+        api.join(".test.mise.toml"),
+        r#"
+[tools]
+"github:jdx/mise-test-fixtures" = "1"
+"#,
+    )?;
+    fs::write(
+        web.join(".test.mise.toml"),
+        r#"
+[tools]
+"github:jdx/mise-test-fixtures" = "2"
+"#,
+    )?;
+
+    let mut config_files: ConfigMap = Default::default();
+    config_files.insert(
+        root_config.clone(),
+        Arc::new(config_file::mise_toml::MiseToml::from_file(&root_config)?),
+    );
+    let config = Config {
+        tera_ctx: BASE_CONTEXT.clone(),
+        config_files,
+        bootstrap_config_maps: vec![],
+        bootstrap_dry_run_unresolved_vars: Default::default(),
+        env: OnceCell::new(),
+        env_with_sources: OnceCell::new(),
+        shorthands: Default::default(),
+        shorthands_settings: Settings::get(),
+        hooks: OnceCell::new(),
+        tasks_cache: Arc::new(DashMap::new()),
+        workspace_project_graph_cache: Mutex::new(None),
+        daemons: Default::default(),
+        tool_request_set: OnceCell::new(),
+        toolset: OnceCell::new(),
+        dir_view: None,
+        all_aliases: Default::default(),
+        aliases: Default::default(),
+        project_root: Default::default(),
+        repo_urls: Default::default(),
+        shell_aliases: Default::default(),
+        tera_files: Default::default(),
+        vars: Default::default(),
+        vars_results: OnceCell::new(),
+        lockfile_discovery: Default::default(),
+        monorepo_lockfile_root: Default::default(),
+    };
+    let config = Arc::new(config);
+
+    assert_eq!(
+        config.monorepo_config_root_dirs_with_filenames(&DEFAULT_CONFIG_FILENAMES)?,
+        vec![api, web]
+    );
+    let trs = config.monorepo_union_tool_request_set().await?;
+    let fixture_versions = trs
+        .iter()
+        .find(|(ba, _, _)| ba.short.contains("mise-test-fixtures"))
+        .map(|(_, requests, _)| {
+            requests
+                .iter()
+                .map(|request| request.version().to_string())
+                .collect_vec()
+        })
+        .unwrap_or_default();
+
+    assert_eq!(fixture_versions, vec!["1", "2"]);
+    Ok(())
+}
