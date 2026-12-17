@@ -562,7 +562,9 @@ impl Manifest {
                         })
                 }
             };
-            if carry {
+            // a file this capture recorded itself (an incoming file saved
+            // before its enrollment) already has its newest contents
+            if carry && repo.object_at(tree, &file.path)?.is_none() {
                 overlays.push(Overlay {
                     path: file.path,
                     object: Some((file.mode, file.oid)),

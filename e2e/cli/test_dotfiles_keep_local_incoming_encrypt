@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# A paused pull can add an incoming encrypted file, including one nested
+# under an incoming directory. Save has to keep that file's encryption
+# policy and the incoming recipients when this machine has none yet.
+require_cmd git
+require_cmd jq
+export MISE_HISTORY_NOTIFY=false
+KEY="AGE-SECRET-KEY-142E7VJ8GUWR94MXDCYQJ7ZTQZRXKQSP9PUJU8HUQJ206QN7QPV4SM5QRL8"
+PUB="age1fuvsfq02qr5ju0nhh3rulrwracymjljlr5j49kres24ltd3fjq0s9z9d8l"
+export MISE_AGE_KEY="$KEY"
+origin="$PWD/incoming-encrypt-origin.git"
+git init -q --bare -b main "$origin"
+
+echo base >~/.native
+assert_succeed 'mise dot track ~/.native'
+assert_succeed "mise dot origin set file://$origin --sync manual --yes"
+
+second="$(dirname "$HOME")/incoming-encrypt-b"
+mkdir -p "$second/.config/mise"
+b() {
+  (
+    cd "$second" || exit
+    env HOME="$second" XDG_CONFIG_HOME="$second/.config" MISE_CONFIG_DIR="$second/.config/mise" \
+      MISE_STATE_DIR="$second/.local/state/mise" MISE_DATA_DIR="$second/.local/share/mise" \
+      MISE_CACHE_DIR="$second/.cache/mise" MISE_TRUSTED_CONFIG_PATHS="$second" mise "$@"
+  )
+}
+export second
+export -f b
+
+assert_succeed "b bootstrap --adopt file://$origin --yes"
+
+mkdir -p ~/.box "$second/.box"
+printf 'remote-note\n' >~/.box/note
+printf 'remote-secret\n' >~/.box/secret
+cat >"$MISE_CONFIG_DIR/config.toml" <<TOML
+[history.encryption]
+recipients = ["$PUB"]
+[dotfiles]
+"~/.native" = { mode = "track" }
+"~/.box" = { mode = "track" }
+"~/.box/secret" = { mode = "track", encrypt = true }
+TOML
+assert_succeed 'mise dot save'
+assert_succeed 'mise dot sync'
+
+printf 'local-note\n' >"$second/.box/note"
+printf 'local-secret\n' >"$second/.box/secret"
+assert_succeed 'b dot sync --fetch-only'
+assert_fail 'b dot pull --yes' paused
+
+assert_succeed "b dot save $second/.box/secret"
+assert_not_contains "git --git-dir=$second/.local/state/mise/history/repo.git show HEAD:home/.box/secret" 'local-secret'
+assert "git --git-dir=$second/.local/state/mise/history/repo.git show HEAD:home/.box/note" 'local-note'
+assert "git --git-dir=$second/.local/state/mise/history/repo.git show HEAD:.mise-history/manifest.json | jq -r '.enrollment[].path' | sort | paste -sd, -" "home/.native"
+assert "git --git-dir=$second/.local/state/mise/history/repo.git show HEAD:.mise-history/manifest.json | jq -r '.recipients | length'" "1"
+assert_fail "grep history.encryption $second/.config/mise/config.toml"
+
+# A later save replaces an incoming file's earlier saved contents.
+printf 'local-note-2\n' >"$second/.box/note"
+assert_succeed "b dot save $second/.box/note"
+assert "git --git-dir=$second/.local/state/mise/history/repo.git show HEAD:home/.box/note" 'local-note-2'
+
+# The saved encrypted file must still compare equal to the live one, so
+# keeping the local side publishes it instead of refusing as stale.
+assert_succeed "b dot pull --keep-local $second/.box/secret --yes"
+assert_succeed 'b dot sync'
+
+# Declaring encryption on a file whose last save is plaintext must not break
+# conflict inspection before the next save rewrites it.
+printf 'plain\n' >~/.later
+cat >>"$MISE_CONFIG_DIR/config.toml" <<TOML
+"~/.later" = { mode = "track" }
+TOML
+assert_succeed 'mise dot save'
+sed -i.bak 's|^"~/.later" = { mode = "track" }|"~/.later" = { mode = "track", encrypt = true }|' "$MISE_CONFIG_DIR/config.toml"
+assert_succeed 'mise dot conflicts'

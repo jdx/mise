@@ -277,6 +277,11 @@ pub struct TrackedSet {
     /// selected here declares as tracked. This machine does not see the
     /// declaration, but it is not an instruction to stop tracking.
     pub unselected: BTreeSet<String>,
+    /// Incoming entries a save records before the pull applies their
+    /// declarations. A capture started from local config does not list
+    /// them, so a pathless save inside that capture must not treat them
+    /// as already covered.
+    pub save_incoming: Vec<PathBuf>,
 }
 
 /// What a walk of the tracked set found.
@@ -539,15 +544,30 @@ impl TrackedSet {
     /// enters the manifest, so the name of a local path is not published
     /// either.
     pub(crate) fn keep_local_out(&mut self) {
-        if self.local.is_empty() {
+        let local = self.local.clone();
+        if local.is_empty() {
             return;
         }
-        let local = self.local.clone();
         self.entries
             .retain(|entry| !local.iter().any(|path| entry.path.starts_with(path)));
+        self.exclude_paths(&local);
+    }
+
+    /// Exclude `paths` from the entries above them, so no walk captures them.
+    /// Entries at or under them stay: an entry enabled beneath a disabled
+    /// directory is its own declaration. `paths` are normalized, so an entry
+    /// reached through a symlinked ancestor is matched by its resolved path too.
+    pub(crate) fn exclude_paths(&mut self, local: &[PathBuf]) {
+        if local.is_empty() {
+            return;
+        }
         for entry in &mut self.entries {
-            for path in &local {
-                let Ok(relative) = path.strip_prefix(&entry.path) else {
+            let resolved = normalize_target(&entry.path);
+            for path in local {
+                let Ok(relative) = path
+                    .strip_prefix(&entry.path)
+                    .or_else(|_| path.strip_prefix(&resolved))
+                else {
                     continue;
                 };
                 if relative.as_os_str().is_empty() {
