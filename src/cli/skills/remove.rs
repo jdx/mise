@@ -16,7 +16,7 @@ use super::add::enter_project_of;
 /// Remove skills from mise.toml
 ///
 /// Deletes each named entry from `[skills]`. With `skills.auto_sync` and
-/// `skills.prune`, the links mise made for it go too. In safe mode (`MISE_SAFE=1`) they are always left, since a sync there cannot see the project's skills; run `mise skills sync --prune` outside it. Without `--path`, `--global` or `--env`, mise edits
+/// `skills.prune`, the links mise made for it go too. In safe mode (`MISE_SAFE=1`) they are always left, since a sync there cannot see the project's skills; outside it, run `mise skills sync --prune --global` first if a global skill was removed, then `mise skills sync --prune`, the latter from the project of the config `--path` named. Without `--path`, `--global` or `--env`, mise edits
 /// the first loaded config that declares the skill. Skills that tools ship are
 /// not declared in `[skills]`; they go away with the tool.
 ///
@@ -139,6 +139,11 @@ impl SkillsRemove {
             config = enter_project_of(path, config).await?;
         }
         let settings = Settings::get();
+        // a sync acts on the project it runs in
+        let where_ = match &self.path {
+            Some(_) if project => ", the plain one from the project of that config",
+            _ => "",
+        };
         // Safe mode hides every project `[skills]` entry from a sync, so a
         // prune, even of a directory the global skills share, would take the
         // links of skills that are still declared.
@@ -153,8 +158,9 @@ impl SkillsRemove {
             }
             commands.push("`mise skills sync --prune`");
             let commands = commands.join(" and ");
+            let where_ = &where_;
             info!(
-                "safe mode is on, so their links are left; run {commands} outside it to remove them"
+                "safe mode is on, so their links are left; outside it, run {commands}{where_} to remove them"
             );
             return Ok(());
         }
@@ -171,7 +177,7 @@ impl SkillsRemove {
                 }
             } else {
                 let flag = if is_global { " --global" } else { "" };
-                info!("run `mise skills sync --prune{flag}` to remove their links");
+                info!("run `mise skills sync --prune{flag}`{where_} to remove their links");
             }
         }
         Ok(())
