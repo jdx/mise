@@ -172,8 +172,58 @@ fn removal_refuses_mounts_at_or_below_a_store() -> Result<()> {
     let mounts = b"1 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
 2 1 8:1 /other/store /data/nix rw - ext4 /dev/sda1 rw\n\
 3 1 8:1 /other/payload /home/.mpkg/store rw - ext4 /dev/sda1 rw\n";
-    assert!(check_mounts(Path::new("/data"), mounts).is_err());
-    assert!(check_mounts(Path::new("/data/nix"), mounts).is_err());
-    assert!(check_mounts(Path::new("/home/.mpkg"), mounts).is_err());
-    check_mounts(Path::new("/data/n"), mounts)
+    assert!(check_mounts(Path::new("/data"), mounts, false).is_err());
+    assert!(check_mounts(Path::new("/data/nix"), mounts, true).is_err());
+    assert!(check_mounts(Path::new("/home/.mpkg"), mounts, true).is_err());
+    assert!(!check_mounts(Path::new("/data/n"), mounts, false)?);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mounted_cache_root_is_emptied_without_crossing_mounts() -> Result<()> {
+    let tmp = private_home()?;
+    let cache = tmp.path().canonicalize()?;
+    let nested = cache.join("nested");
+    fs::create_dir(&nested)?;
+    fs::write(nested.join("file"), b"payload")?;
+    let outside = private_home()?;
+    symlink(outside.path(), cache.join("link"))?;
+    let mounts = format!(
+        "1 1 8:1 / / rw - ext4 /dev/sda1 rw\n2 1 8:1 /volume {} rw - ext4 /dev/sda1 rw\n",
+        cache.display()
+    );
+    let with_child = format!(
+        "{mounts}3 2 8:2 /other {} rw - ext4 /dev/sda2 rw\n",
+        nested.display()
+    );
+    assert!(check_mounts(&cache, with_child.as_bytes(), false).is_err());
+    assert!(check_mounts(&cache, mounts.as_bytes(), false)?);
+    NixStoreRemoval::clear_contents(&cache)?;
+    assert_eq!(cache.read_dir()?.count(), 0);
+    assert!(outside.path().exists());
+    Ok(())
+}
+
+#[test]
+fn publication_through_a_search_only_ancestor_still_locks_readable_parents() -> Result<()> {
+    let tmp = private_home()?;
+    let home = tmp.path().canonicalize()?;
+    let search = home.join("search");
+    let data = search.join("data");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&data)?;
+    fs::set_permissions(&search, fs::Permissions::from_mode(0o111))?;
+    let root = data.join("nix");
+    validate_root(&root)?;
+    let lock = NixStoreRemoval::lock_tree(&home)?;
+    assert!(create_root(&root, &data, false).is_err());
+    drop(lock);
+    let created = create_root(&root, &data, false);
+    fs::set_permissions(&search, fs::Permissions::from_mode(0o700))?;
+    created?;
+    assert!(owned_by_mise(&root, &data));
+    Ok(())
 }

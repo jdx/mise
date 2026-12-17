@@ -306,7 +306,13 @@ fn create_root(path: &Path, data: &Path, custom: bool) -> Result<()> {
         let mut publication = Vec::new();
         if !custom {
             for directory in parent.ancestors().filter(|p| p.parent().is_some()) {
-                let guard = open_directory(directory)?;
+                let guard = match open_directory(directory) {
+                    Ok(guard) => guard,
+                    // A search-only ancestor is valid (e.g. /home at 0711).
+                    // This user cannot open it for recursive cleanup either.
+                    Err(err) if err.kind() == io::ErrorKind::PermissionDenied => continue,
+                    Err(err) => return Err(err.into()),
+                };
                 guard.try_lock_shared()?;
                 check_locked_directory(&guard, directory)?;
                 publication.push(guard);

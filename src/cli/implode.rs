@@ -91,12 +91,21 @@ impl Implode {
                 continue;
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let _tree = if f.is_dir() {
+            let (_tree, mounted) = if f.is_dir() {
                 NixStoreRemoval::prepare_tree(f, data_lock.as_ref(), self.dry_run)?
             } else {
                 NixStoreRemoval::protect_custom(f)?;
-                None
+                (None, false)
             };
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if mounted {
+                if self.dry_run {
+                    miseprintln!("empty mounted directory {}", f.display());
+                } else {
+                    NixStoreRemoval::clear_contents(f)?;
+                }
+                continue;
+            }
             if self.dry_run {
                 miseprintln!("rm -rf {}", f.display());
             } else if f.is_dir() {

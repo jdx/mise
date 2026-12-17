@@ -94,20 +94,16 @@ impl CacheClear {
             for p in cache_dirs {
                 if p.exists() {
                     debug!("clearing cache from {}", display_path(&p));
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    let _tree = crate::backend::NixStoreRemoval::protect_cache(&p)?;
-                    handle_remove_result(&p, remove_all_with_retry(&p))?;
+                    clear_directory(&p, || remove_all_with_retry(&p))?;
                 }
             }
             // Also clear env cache when clearing all caches
             if self.tool.is_none() {
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                let _env = crate::backend::NixStoreRemoval::protect_cache(&CachedEnv::cache_dir())?;
-                CachedEnv::clear()?;
+                clear_directory(&CachedEnv::cache_dir(), CachedEnv::clear)?;
                 let task_cache_state = crate::dirs::STATE.join("task-artifacts");
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                let _tasks = crate::backend::NixStoreRemoval::protect_cache(&task_cache_state)?;
-                handle_remove_result(&task_cache_state, remove_all_with_retry(&task_cache_state))?;
+                clear_directory(&task_cache_state, || {
+                    remove_all_with_retry(&task_cache_state)
+                })?;
             }
             match &self.tool {
                 Some(tools) => info!("cache cleared for {}", tools.join(", ")),
@@ -116,6 +112,16 @@ impl CacheClear {
         }
         Ok(())
     }
+}
+
+fn clear_directory(path: &std::path::Path, remove: impl FnOnce() -> Result<()>) -> Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let (_tree, mounted) = crate::backend::NixStoreRemoval::protect_cache(path)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if mounted {
+        return handle_remove_result(path, crate::backend::NixStoreRemoval::clear_contents(path));
+    }
+    handle_remove_result(path, remove())
 }
 
 fn handle_remove_result(path: &std::path::Path, result: Result<()>) -> Result<()> {

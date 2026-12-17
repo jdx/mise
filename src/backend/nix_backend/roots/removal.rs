@@ -11,20 +11,25 @@ pub struct NixStoreRemoval {
     directory: File,
 }
 
-// A bind mount is an ordinary directory to remove_all, even if its contents
-// belong to another mise installation. Check the mount point itself as well
-// as descendants, before either store retirement or generic data removal.
+// A configured cache or data directory can be a volume. Empty that
+// volume in place, but never cross a nested mount or retire a mounted
+// Nix store (retirement requires renaming the store directory).
 #[cfg(target_os = "linux")]
-fn check_mounts(store: &Path, table: &[u8]) -> Result<()> {
+fn check_mounts(directory: &Path, table: &[u8], retiring_store: bool) -> Result<bool> {
+    let mut mounted = false;
     for mount in crate::linux_mounts::visible(table) {
-        ensure!(
-            !mount.mount_point.starts_with(store),
-            "Unmount {} before removing {}",
-            mount.mount_point.display(),
-            store.display()
-        );
+        if !retiring_store && mount.mount_point == directory {
+            mounted = true;
+        } else {
+            ensure!(
+                !mount.mount_point.starts_with(directory),
+                "Unmount {} before removing {}",
+                mount.mount_point.display(),
+                directory.display()
+            );
+        }
     }
-    Ok(())
+    Ok(mounted)
 }
 
 impl NixStoreRemoval {
@@ -67,10 +72,10 @@ impl NixStoreRemoval {
         directory: &Path,
         data_lock: Option<&File>,
         dry_run: bool,
-    ) -> Result<Option<File>> {
+    ) -> Result<(Option<File>, bool)> {
         Self::protect_custom(directory)?;
         if directory.is_symlink() {
-            return Ok(None);
+            return Ok((None, false));
         }
         let target = directory.canonicalize()?;
         let data = dirs::DATA
@@ -82,15 +87,15 @@ impl NixStoreRemoval {
         } else {
             None
         };
-        if let Some(data) = data.filter(|data| data.starts_with(&target)) {
+        let mounted = if let Some(data) = data.filter(|data| data.starts_with(&target)) {
             if !dry_run && data_lock.is_none() {
                 eyre::bail!("mise data directory appeared during removal, retry mise implode");
             }
-            Self::retire_in_data(&target, &data, data_lock.filter(|_| !dry_run))?;
+            Self::retire_in_data(&target, &data, data_lock.filter(|_| !dry_run))?
         } else {
-            Self::check_managed(&target, None)?;
-        }
-        Ok(lock)
+            Self::check_managed(&target, None)?
+        };
+        Ok((lock, mounted))
     }
 
     fn lock_tree(directory: &Path) -> Result<File> {
@@ -100,26 +105,41 @@ impl NixStoreRemoval {
         Ok(guard)
     }
 
-    pub fn protect_cache(directory: &Path) -> Result<Option<File>> {
+    pub fn protect_cache(directory: &Path) -> Result<(Option<File>, bool)> {
         if !directory.is_dir() || directory.is_symlink() {
-            return Ok(None);
+            return Ok((None, false));
         }
         Self::protect_custom(directory)?;
         let directory = directory.canonicalize()?;
         let lock = Self::lock_tree(&directory)?;
-        Self::check_managed(&directory, None)?;
-        Ok(Some(lock))
+        let mounted = Self::check_managed(&directory, None)?;
+        Ok((Some(lock), mounted))
     }
 
-    fn check_managed(directory: &Path, authorized: Option<&Path>) -> Result<()> {
+    pub fn clear_contents(directory: &Path) -> Result<()> {
+        for entry in directory.read_dir()? {
+            crate::file::remove_all_with_retry(entry?.path())?;
+        }
+        Ok(())
+    }
+
+    fn check_managed(directory: &Path, authorized: Option<&Path>) -> Result<bool> {
         #[cfg(target_os = "linux")]
-        check_mounts(directory, &fs::read("/proc/self/mountinfo")?)?;
+        let mounted = check_mounts(
+            directory,
+            &fs::read("/proc/self/mountinfo")?,
+            authorized == Some(directory),
+        )?;
+        #[cfg(not(target_os = "linux"))]
+        let mounted = false;
         for entry in walkdir::WalkDir::new(directory).follow_root_links(false) {
             let entry = entry?;
             if entry.file_name() == ".mise-data"
                 && entry.file_type().is_file()
                 && let Some(store) = entry.path().parent()
-                && (store.ends_with("nix") || store.ends_with(".mpkg"))
+                && (store.ends_with("nix")
+                    || store.ends_with(".mpkg")
+                    || (mounted && store == directory))
                 && Some(store) != authorized
             {
                 eyre::bail!(
@@ -128,7 +148,7 @@ impl NixStoreRemoval {
                 );
             }
         }
-        Ok(())
+        Ok(mounted)
     }
 
     pub fn discover() -> Option<Self> {
@@ -152,7 +172,8 @@ impl NixStoreRemoval {
     }
 
     pub fn preview(&self) -> Result<()> {
-        Self::check_managed(&self.path, Some(&self.path))
+        Self::check_managed(&self.path, Some(&self.path))?;
+        Ok(())
     }
 
     pub fn remove(self, data_lock: Option<&File>) -> Result<()> {
@@ -168,7 +189,7 @@ impl NixStoreRemoval {
         Ok(parent)
     }
 
-    fn retire_in_data(target: &Path, data: &Path, parent: Option<&File>) -> Result<()> {
+    fn retire_in_data(target: &Path, data: &Path, parent: Option<&File>) -> Result<bool> {
         if let Some(parent) = parent {
             check_locked_directory(parent, data)?;
         }
@@ -187,7 +208,7 @@ impl NixStoreRemoval {
             "Move the unowned Nix directory at {} before running mise implode",
             path.display()
         );
-        Self::check_managed(target, Some(&path))?;
+        let mounted = Self::check_managed(target, Some(&path))?;
         if let Some(parent) = parent {
             let store = Self {
                 directory: open_directory(&path)?,
@@ -195,7 +216,7 @@ impl NixStoreRemoval {
             };
             store.remove_owned(data, Some(parent))?;
         }
-        Ok(())
+        Ok(mounted)
     }
 
     fn remove_owned(self, data: &Path, data_lock: Option<&File>) -> Result<()> {
