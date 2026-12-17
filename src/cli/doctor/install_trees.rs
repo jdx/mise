@@ -16,6 +16,20 @@ const UNCONFIRMED: &str =
 /// is kept.
 const UNCONFIRMED_UNREADABLE: &str = "its files cannot be checked against a tree digest from mise-versions that no install has confirmed yet";
 
+/// The `MISE_<TOOL>_VERSION` variable that selected a version, and its
+/// value. `MISE_TOOL_VERSION` is left out: mise sets it for a tool's
+/// postinstall hook, and it selects nothing in a `mise install` of its own.
+fn selected_by(source: &crate::toolset::ToolSource) -> Option<(String, String)> {
+    match source {
+        crate::toolset::ToolSource::Environment(var, value)
+            if var != crate::env::MISE_TOOL_VERSION_ENV_VAR =>
+        {
+            Some((var.clone(), value.clone()))
+        }
+        _ => None,
+    }
+}
+
 /// Whether `value` can be one word of a command in any shell mise runs in
 /// (sh, PowerShell, cmd.exe) as it is: no shell quotes the same way, so a
 /// value that needs quoting is not put in a command at all.
@@ -83,12 +97,7 @@ pub(super) fn check(config: &Arc<Config>, ts: &Toolset) -> eyre::Result<Option<V
                 install_path: crate::file::display_path(tv.install_path()),
                 lazy: tv.request.options().lazy == Some(true),
                 experimental_from_env,
-                selected_by: match tv.request.source() {
-                    crate::toolset::ToolSource::Environment(var, value) => {
-                        Some((var.clone(), value.clone()))
-                    }
-                    _ => None,
-                },
+                selected_by: selected_by(tv.request.source()),
                 audit: backend.audit_installed_tree(&tv),
             })
             .collect(),
@@ -531,5 +540,25 @@ mod tests {
             "{}",
             c.error().unwrap()
         );
+    }
+
+    #[test]
+    fn only_a_tool_version_variable_is_named_in_repairs() {
+        use crate::toolset::ToolSource;
+        assert_eq!(
+            selected_by(&ToolSource::Environment(
+                "MISE_NODE_VERSION".into(),
+                "20".into()
+            )),
+            Some(("MISE_NODE_VERSION".into(), "20".into()))
+        );
+        assert_eq!(
+            selected_by(&ToolSource::Environment(
+                "MISE_TOOL_VERSION".into(),
+                "20.1.0".into()
+            )),
+            None
+        );
+        assert_eq!(selected_by(&ToolSource::Unknown), None);
     }
 }
