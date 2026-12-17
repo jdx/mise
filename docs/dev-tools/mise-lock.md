@@ -954,10 +954,11 @@ checked only when nothing else writes there:
   sets `GOBIN` to the install's `bin`, unless `GOBIN` is already set to
   another directory. Set
   [`go.set_gobin = false`](/configuration/settings.html#go.set_gobin), or
-  `GOBIN` outside the install, to check it. It is not checked while a `GOBIN`
-  or `GOPATH` from the environment, `[env]` or `go env -w` leads into the
-  install, through a version link such as `installs/go/1.23` too, or with
-  the deprecated `go.set_gopath`, which puts `GOPATH` there.
+  `GOBIN` outside the install, to check it. It is not checked while a
+  `GOBIN`, `GOPATH`, `GOMODCACHE` or `GOCACHE` from the environment, `[env]`
+  or `go env -w` leads into the install, through a version link such as
+  `installs/go/1.23` too, or with the deprecated `go.set_gopath`, which puts
+  `GOPATH` there.
 
 What `go install` put in the install before you turned this on stays there:
 commands in its `bin`, a module cache, or a `GOPATH` directory. mise lists

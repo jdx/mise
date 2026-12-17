@@ -419,6 +419,20 @@ impl Backend for GoPlugin {
         if go_env("GOBIN").is_some_and(|gobin| leads_into(Path::new(&gobin), &install)) {
             return Some("GOBIN is inside it, so `go install` writes into it");
         }
+        for (key, reason) in [
+            (
+                "GOMODCACHE",
+                "GOMODCACHE is inside it, so go writes modules into it",
+            ),
+            (
+                "GOCACHE",
+                "GOCACHE is inside it, so go writes its build cache into it",
+            ),
+        ] {
+            if go_env(key).is_some_and(|dir| leads_into(Path::new(&dir), &install)) {
+                return Some(reason);
+            }
+        }
         // With no GOPATH set, go uses $HOME/go.
         let gopath = go_env("GOPATH").or_else(|| {
             configured_env("HOME").map(|home| Path::new(&home).join("go").to_string_lossy().into())
@@ -564,6 +578,16 @@ pub(crate) const ARCHIVE_FILES: &str = ".mise-go-files";
 /// [`ARCHIVE_FILES`], before it is moved into place, where `go install`
 /// could add to it.
 fn write_archive_files(install: &Path) -> Result<()> {
+    // Replace whatever the archive has by that name, and write without
+    // following a link it might be.
+    let list = install.join(ARCHIVE_FILES);
+    if let Ok(meta) = std::fs::symlink_metadata(&list) {
+        if meta.is_dir() {
+            file::remove_all(&list)?;
+        } else {
+            file::remove_file(&list)?;
+        }
+    }
     let mut paths = Vec::new();
     for entry in walkdir::WalkDir::new(install)
         .min_depth(1)
@@ -574,7 +598,12 @@ fn write_archive_files(install: &Path) -> Result<()> {
         paths.push(slash_path(entry.path().strip_prefix(install)?));
     }
     paths.push(String::new());
-    file::write(install.join(ARCHIVE_FILES), paths.join("\n"))
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&list)?;
+    std::io::Write::write_all(&mut out, paths.join("\n").as_bytes())?;
+    Ok(())
 }
 
 fn slash_path(path: &Path) -> String {
@@ -1003,6 +1032,24 @@ mod tests {
         assert_eq!(
             backend.install_tree_kept_files(&tv).as_deref(),
             Some(".mise-tools, .mise.checksum, bin/gopls, bin/tool0, bin/tool1 and 3 more")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_list_replaces_a_link_the_archive_has_by_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let unpacked = dir.path().join("go");
+        std::fs::create_dir_all(unpacked.join("bin")).unwrap();
+        std::fs::write(unpacked.join("bin/go"), "").unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, "kept").unwrap();
+        std::os::unix::fs::symlink(&outside, unpacked.join(ARCHIVE_FILES)).unwrap();
+        write_archive_files(&unpacked).unwrap();
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "kept");
+        assert_eq!(
+            std::fs::read_to_string(unpacked.join(ARCHIVE_FILES)).unwrap(),
+            "bin\nbin/go\n"
         );
     }
 
