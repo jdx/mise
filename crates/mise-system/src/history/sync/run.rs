@@ -1357,9 +1357,12 @@ pub fn tracking_for_save(store: &Store, tracked: &TrackedSet) -> TrackedSet {
     let Ok(incoming) = incoming_tracking(repo, tracked) else {
         return tracked.clone();
     };
+    let incoming_recipients = incoming.manifest.recipients.clone();
     let mut save = tracked.clone();
     for entry in incoming.entries {
-        if save.entry_for(&entry.path).is_some() {
+        // A parent added earlier in this loop must not hide a nested
+        // incoming entry. Only this machine's current set decides coverage.
+        if tracked.entry_for(&entry.path).is_some() {
             continue;
         }
         save.save_incoming.push(entry.path.clone());
@@ -1373,6 +1376,17 @@ pub fn tracking_for_save(store: &Store, tracked: &TrackedSet) -> TrackedSet {
         .retain(|path| save.entries.iter().any(|entry| entry.path == *path));
     if save.save_incoming.is_empty() {
         return save;
+    }
+    // Local config has no recipients until the pull applies the incoming
+    // encryption setup. The save still has to encrypt those incoming files.
+    if save.manifest.recipients.is_empty()
+        && save.save_incoming.iter().any(|path| {
+            save.entries
+                .iter()
+                .any(|entry| entry.path == *path && entry.policy.encrypt)
+        })
+    {
+        save.manifest.recipients = incoming_recipients;
     }
     // Checkpoint creation rebuilds a set that still has local declarations
     // from the saved history, which would drop these incoming entries.

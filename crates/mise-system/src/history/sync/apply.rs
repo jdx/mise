@@ -1654,11 +1654,14 @@ pub(super) fn saved_permissions(
         .and_then(Path::parent)
         .unwrap_or_else(|| repo.dir());
     let display = display_path(local);
-    if let Some(entry) = crate::history::store::list_in(state_dir)?
-        .into_iter()
+    let index = crate::history::store::load_index_in(state_dir)?;
+    if let Some(line) = index
+        .entries
+        .iter()
         .rev()
         .find(|entry| entry.commit == commit)
-        && let Some(bits) = entry.checkpoint.tree.modes.get(&display)
+        && let Some(checkpoint) = crate::history::store::read_meta_cache_in(state_dir, &line.uuid)?
+        && let Some(bits) = checkpoint.tree.modes.get(&display)
     {
         return Ok(Some(*bits));
     }
