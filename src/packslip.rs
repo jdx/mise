@@ -1059,9 +1059,11 @@ enum RepoEntryAction {
 /// download a `file`, and leave out everything else. mise-versions reports a
 /// symlink as `symlink` and a submodule as `submodule` (GitHub's own contents
 /// API calls both `file`). An entry whose name could reach outside the
-/// directory is left out too.
+/// directory is left out too, and so is a `.github` directory: it holds
+/// workflows and issue templates, never part of a skill, and mise-versions
+/// refuses to list it with a 403 that would fail the whole fetch.
 fn repo_entry_action(name: &str, kind: &str) -> RepoEntryAction {
-    if !file::is_plain_file_name(name) {
+    if !file::is_plain_file_name(name) || (kind == "dir" && name == ".github") {
         return RepoEntryAction::Skip;
     }
     match kind {
@@ -3050,6 +3052,11 @@ mod tests {
             RepoEntryAction::Skip
         );
         // Names that could leave the directory, whatever their type.
+        assert_eq!(repo_entry_action(".github", "dir"), RepoEntryAction::Skip);
+        assert_eq!(
+            repo_entry_action(".github", "file"),
+            RepoEntryAction::Download
+        );
         assert_eq!(repo_entry_action("..", "dir"), RepoEntryAction::Skip);
         assert_eq!(repo_entry_action("a/b", "file"), RepoEntryAction::Skip);
     }
