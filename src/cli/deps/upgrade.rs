@@ -95,15 +95,104 @@ pub(super) struct DepsUpgrade {
     /// Preview changes from planners and print other commands without running them
     #[usage(long, short = 'n')]
     pub(super) dry_run: bool,
+
+    /// Commit the update to a branch and open a GitHub pull request for it
+    ///
+    /// Works with every provider and with --bump and --package. Commits only
+    /// the files the update is allowed to change (lockfiles, plus the manifests
+    /// --bump edits, or the workflows and Dockerfiles docker and github-actions
+    /// edit) to the `mise/deps/<provider>` branch (`--pr-branch`), pushes it to
+    /// the `origin` remote, and opens or updates a pull request against the
+    /// current branch (`--pr-base`). The checkout is left as it was.
+    ///
+    /// Needs a clean working tree and a GitHub token, as `mise upgrade --pr`
+    /// does. Experimental.
+    #[usage(long, conflicts = ["dry_run", "json"])]
+    pr: bool,
+
+    /// Branch to push the update to [default: mise/deps/<provider>]
+    #[usage(long, requires = "pr", value_name = "BRANCH")]
+    pr_branch: Option<String>,
+
+    /// Branch the pull request targets [default: the current branch]
+    #[usage(long, requires = "pr", value_name = "BRANCH")]
+    pr_base: Option<String>,
+
+    /// Run this task after updating, and open no pull request if it fails
+    #[usage(long, requires = "pr", value_name = "TASK")]
+    pr_verify: Option<String>,
+
+    /// Title of the pull request and its commit [default: Update <provider> dependencies]
+    #[usage(long, requires = "pr", value_name = "TITLE")]
+    pr_title: Option<String>,
+}
+
+/// What `--pr` turns into a pull request.
+struct PrFlags {
+    branch: Option<String>,
+    base: Option<String>,
+    verify: Option<String>,
+    title: Option<String>,
+}
+
+/// The title of a pull request that updates `provider`, or every provider.
+fn default_pr_title(provider: Option<&str>) -> String {
+    match provider {
+        None => "Update project dependencies".into(),
+        Some("github-actions") => "Update GitHub Actions".into(),
+        Some("docker") => "Update Docker images".into(),
+        Some("cargo") => "Update Cargo dependencies".into(),
+        Some(name) => format!("Update {name} dependencies"),
+    }
 }
 
 impl DepsUpgrade {
-    pub(super) async fn run(self) -> Result<()> {
+    pub(super) async fn run(mut self) -> Result<()> {
+        let pr = self.pr.then(|| PrFlags {
+            branch: self.pr_branch.take(),
+            base: self.pr_base.take(),
+            verify: self.pr_verify.take(),
+            title: self.pr_title.take(),
+        });
+        let provider = self.provider.clone();
+        let dry_run = self.dry_run;
+        // A preview, or a run that already wrote its edits, has nothing left.
+        let Some(upgrades) = self.prepare().await? else {
+            return Ok(());
+        };
+        let Some(pr) = pr else {
+            return update(&upgrades, dry_run).await;
+        };
+        let opts = crate::cli::upgrade_pr::PrOptions {
+            branch: Some(pr.branch.unwrap_or_else(|| match &provider {
+                Some(name) => format!("mise/deps/{name}"),
+                None => "mise/deps".into(),
+            })),
+            base: pr.base,
+            verify: pr.verify,
+            title: Some(
+                pr.title
+                    .unwrap_or_else(|| default_pr_title(provider.as_deref())),
+            ),
+            scope: Some(crate::toolset::ConfigScope::LocalOnly),
+            defer_lazy: true,
+            tools: false,
+            upgrades,
+        };
+        crate::cli::upgrade_pr::run(opts, async { Ok(()) }).await
+    }
+
+    /// Discovers and plans the update. Returns what is left to run, or
+    /// nothing when this was a preview or the update is already written.
+    async fn prepare(self) -> Result<Option<Upgrades>> {
         if self.provider.as_deref() != Some("docker") && !self.exclude_path.is_empty() {
             bail!("--exclude-path requires docker");
         }
         if matches!(self.provider.as_deref(), Some("github-actions" | "docker")) {
-            return ci::run(&self).await;
+            return Ok(ci::run(&self).await?.map(|planned| Upgrades {
+                planned: vec![planned],
+                ..Default::default()
+            }));
         }
         if !self.exclude_package.is_empty() {
             bail!("--exclude-package requires github-actions or docker");
@@ -137,7 +226,7 @@ impl DepsUpgrade {
                     json: self.json,
                 };
             }
-            return update(&upgrades, self.dry_run).await;
+            return Ok(Some(upgrades));
         }
         if self.json && !(self.bump && self.dry_run) {
             bail!("--json requires --bump --dry-run");
@@ -170,15 +259,19 @@ impl DepsUpgrade {
             let plan = lock.plan(&self.package, &env, &remove).await?;
             if self.json {
                 miseprintln!("{}", serde_json::to_string(&plan.changes)?);
-                return Ok(());
+                return Ok(None);
             }
             for change in &plan.changes {
                 miseprintln!("{change}");
             }
             if plan.changes.is_empty() || self.dry_run {
-                return Ok(());
+                return Ok(None);
             }
-            return plan.apply(lock).await;
+            let lock = upgrades.locks.remove(0);
+            return Ok(Some(Upgrades {
+                planned: vec![Planned::bump(lock, plan)],
+                ..Default::default()
+            }));
         }
         if !self.package.is_empty() {
             if !matches!(self.provider.as_deref(), Some("cargo" | "bundler" | "go")) {
@@ -232,7 +325,7 @@ impl DepsUpgrade {
                 cmd.description.push_str(&format!(" -p {package}"));
             }
         }
-        update(&upgrades, self.dry_run).await
+        Ok(Some(upgrades))
     }
 }
 
@@ -528,11 +621,91 @@ fn aube_members(root: &Path) -> Result<Vec<PathBuf>> {
 pub(in crate::cli) struct Upgrades {
     pub locks: Vec<ProjectLock>,
     pub custom: Vec<custom::Provider>,
+    /// Edits worked out before anything is written: requirement bumps and
+    /// docker or github-actions references.
+    pub planned: Vec<Planned>,
 }
 
 impl Upgrades {
     pub(in crate::cli) fn is_empty(&self) -> bool {
-        self.locks.is_empty() && self.custom.is_empty()
+        self.locks.is_empty() && self.custom.is_empty() && self.planned.is_empty()
+    }
+}
+
+/// One package or reference a planned update moves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::cli) struct PlannedChange {
+    /// The file it is in, relative to the project.
+    pub path: PathBuf,
+    pub name: String,
+    pub from: String,
+    pub to: String,
+}
+
+/// An update whose edits are known before it runs, so a pull request knows
+/// which manifests, workflows or Dockerfiles it may commit.
+#[derive(Debug)]
+pub(in crate::cli) struct Planned {
+    pub changes: Vec<PlannedChange>,
+    edit: PlannedEdit,
+}
+
+#[derive(Debug)]
+enum PlannedEdit {
+    /// New manifest requirements, then a lockfile refresh to match them.
+    Bump(Box<(ProjectLock, bump::Plan)>),
+    /// Whole files, keyed by absolute path, as (before, after). Unchanged
+    /// entries are inputs that must still read as they did when planned.
+    Files(BTreeMap<PathBuf, (String, String)>),
+}
+
+impl Planned {
+    fn bump(lock: ProjectLock, plan: bump::Plan) -> Self {
+        Self {
+            changes: plan.planned_changes(),
+            edit: PlannedEdit::Bump(Box::new((lock, plan))),
+        }
+    }
+
+    fn files(changes: Vec<PlannedChange>, files: BTreeMap<PathBuf, (String, String)>) -> Self {
+        Self {
+            changes,
+            edit: PlannedEdit::Files(files),
+        }
+    }
+
+    /// The absolute paths of the files this update rewrites.
+    pub(in crate::cli) fn edited(&self) -> Vec<&PathBuf> {
+        let files = match &self.edit {
+            PlannedEdit::Bump(bump) => bump.1.files(),
+            PlannedEdit::Files(files) => files,
+        };
+        files
+            .iter()
+            .filter(|(_, (before, after))| before != after)
+            .map(|(path, _)| path)
+            .collect()
+    }
+
+    /// The lockfile a bump refreshes after editing the manifests.
+    pub(in crate::cli) fn lock(&self) -> Option<&ProjectLock> {
+        match &self.edit {
+            PlannedEdit::Bump(bump) => Some(&bump.0),
+            PlannedEdit::Files(_) => None,
+        }
+    }
+
+    async fn apply(
+        &self,
+        pr: Option<(&Path, &BTreeSet<PathBuf>)>,
+    ) -> Result<Option<(PathBuf, String)>> {
+        match &self.edit {
+            PlannedEdit::Bump(bump) => bump.1.apply(&bump.0, pr).await,
+            PlannedEdit::Files(files) => {
+                bump::commit(files)?;
+                Ok(None)
+            }
+        }
     }
 }
 
@@ -715,7 +888,11 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
             bail!("multiple upgrade providers use {}", path.display());
         }
     }
-    Ok(Upgrades { locks, custom })
+    Ok(Upgrades {
+        locks,
+        custom,
+        planned: Vec::new(),
+    })
 }
 
 pub(in crate::cli) async fn update(upgrades: &Upgrades, dry_run: bool) -> Result<()> {
@@ -741,9 +918,25 @@ pub(in crate::cli) async fn update(upgrades: &Upgrades, dry_run: bool) -> Result
         }
         return Ok(());
     }
-    run_updates(&upgrades.locks, &upgrades.custom, None)
-        .await
-        .map(drop)
+    run_all(upgrades, None).await.map(drop)
+}
+
+/// Runs every update: lockfile refreshes and custom providers first, then
+/// the planned edits. Returns the Cargo.lock a release age check verified.
+pub(in crate::cli) async fn run_all(
+    upgrades: &Upgrades,
+    pr: Option<(&Path, &BTreeSet<PathBuf>)>,
+) -> Result<Option<(PathBuf, String)>> {
+    let mut verified = None;
+    if !upgrades.locks.is_empty() || !upgrades.custom.is_empty() {
+        verified = run_updates(&upgrades.locks, &upgrades.custom, pr).await?;
+    }
+    for planned in &upgrades.planned {
+        if let Some(lock) = planned.apply(pr).await? {
+            verified = Some(lock);
+        }
+    }
+    Ok(verified)
 }
 
 // Package resolution and verification can run code from newly resolved

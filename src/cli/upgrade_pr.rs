@@ -64,7 +64,37 @@ impl PrOptions {
                 files.manifests.insert(relative(&manifest)?);
             }
         }
+        // A planned update may rewrite the files it names, such as the
+        // manifests a bump raises or the workflows an action update pins.
+        for planned in &self.upgrades.planned {
+            let edited = planned
+                .edited()
+                .into_iter()
+                .map(|path| relative(path))
+                .collect::<Result<BTreeSet<_>>>()?;
+            if let Some(lock) = planned.lock() {
+                for file in lock.outputs() {
+                    files.locks.insert(relative(file)?);
+                }
+                for manifest in lock.manifests(&root)? {
+                    let manifest = relative(&manifest)?;
+                    if !edited.contains(&manifest) {
+                        files.manifests.insert(manifest);
+                    }
+                }
+            }
+            files.locks.extend(edited);
+        }
         Ok(files)
+    }
+
+    /// The command the messages name.
+    fn command(&self) -> &'static str {
+        if self.tools {
+            "`mise upgrade --pr`"
+        } else {
+            "`mise deps upgrade --pr`"
+        }
     }
 
     fn scope(&self) -> ConfigScope {
@@ -89,6 +119,9 @@ pub(super) struct PrOptions {
     pub scope: Option<ConfigScope>,
     /// Leave a lazy tool with nothing installed unresolved, as a bare upgrade does.
     pub defer_lazy: bool,
+    /// Whether tools are upgraded. Without them, only the files the
+    /// dependency updates own go into the pull request.
+    pub tools: bool,
     pub upgrades: deps_upgrade::Upgrades,
 }
 
@@ -123,6 +156,12 @@ impl Snapshot {
     /// The versions of the tools whose request comes from a file in `root`:
     /// only those files go into the pull request.
     async fn take(config: &Arc<Config>, opts: &PrOptions, root: &Path) -> Result<Self> {
+        if !opts.tools {
+            return Ok(Self {
+                config: config.clone(),
+                items: vec![],
+            });
+        }
         let builder = ToolsetBuilder::new().with_scope(opts.scope());
         let builder = if opts.defer_lazy {
             builder.with_deferred_lazy_resolution_online()
@@ -327,13 +366,14 @@ pub(super) async fn run<F>(opts: PrOptions, run: F) -> Result<()>
 where
     F: std::future::Future<Output = Result<()>>,
 {
-    Settings::get().ensure_experimental("mise upgrade --pr")?;
+    let command = opts.command();
+    Settings::get().ensure_experimental(command.trim_matches('`'))?;
     #[cfg(target_os = "linux")]
     if !opts.upgrades.is_empty() {
         mise_util::sandbox::hide_environment_from_children()?;
     }
-    let root =
-        crate::git::Git::get_root().wrap_err("`mise upgrade --pr` runs in a git repository")?;
+    let root = crate::git::Git::get_root()
+        .wrap_err_with(|| format!("{command} runs in a git repository"))?;
     let git = GitRepo::new(root, !opts.upgrades.is_empty())?;
     let base = match opts.base.clone() {
         Some(base) => base,
@@ -352,7 +392,7 @@ where
     git.check_push_urls(&repo)?;
     if crate::github::resolve_token_for_api_url(&repo.api_url).is_none() {
         bail!(
-            "`mise upgrade --pr` needs a GitHub token for {}; set GITHUB_TOKEN or see https://mise.jdx.dev/dev-tools/github-tokens.html",
+            "{command} needs a GitHub token for {}; set GITHUB_TOKEN or see https://mise.jdx.dev/dev-tools/github-tokens.html",
             repo.host
         );
     }
@@ -365,7 +405,7 @@ where
         .collect_vec();
     if !dirty.is_empty() {
         bail!(
-            "commit or stash these changes before `mise upgrade --pr`, which commits what the upgrade changes:\n{}",
+            "commit or stash these changes before {command}, which commits what the upgrade changes:\n{}",
             dirty
                 .iter()
                 .map(|p| format!("  {}", p.display()))
@@ -435,7 +475,7 @@ where
         .collect_vec();
     if !untracked.is_empty() {
         bail!(
-            "commit, ignore or remove these files before `mise upgrade --pr`, which would otherwise commit them:\n{}",
+            "commit, ignore or remove these files before {command}, which would otherwise commit them:\n{}",
             untracked
                 .iter()
                 .map(|p| format!("  {}", p.display()))
@@ -700,12 +740,9 @@ where
     let mut verified_cargo = None;
     if !opts.upgrades.is_empty() {
         let fragments = config_fragments(&git.root);
-        let update = deps_upgrade::run_updates(
-            &opts.upgrades.locks,
-            &opts.upgrades.custom,
-            Some((&git.root, &start.project.manifests)),
-        )
-        .await;
+        let update =
+            deps_upgrade::run_all(&opts.upgrades, Some((&git.root, &start.project.manifests)))
+                .await;
         git.check_head(&start.head)?;
         let created = remove_new_fragments(&git.root, &fragments);
         verified_cargo = update?;
@@ -773,7 +810,20 @@ where
     if opts.project_files(git)? != start.project {
         bail!("workspace membership changed during the upgrade, so no pull request was opened");
     }
+    // Without a tool upgrade, nothing but the update's own files belongs in it.
+    if !opts.tools
+        && let Some(file) = files.iter().find(|f| !start.project.locks.contains(*f))
+    {
+        bail!(
+            "{} changed during the dependency update, so no pull request was opened",
+            file.display()
+        );
+    }
     if files.is_empty() {
+        if !opts.tools {
+            info!("the update changed nothing, so there is no pull request to open");
+            return Ok(None);
+        }
         info!(
             "the upgrade changed no config or lockfile, so there is no pull request to open; without a lockfile, pass --bump to write new versions to the config"
         );
@@ -798,8 +848,14 @@ where
             "Upgrade tools and project dependencies".to_string()
         }
     });
-    let body = pr_body(&tools, &advisories, &files);
-    let message = commit_message(&title, &tools);
+    let changes = opts
+        .upgrades
+        .planned
+        .iter()
+        .flat_map(|planned| planned.changes.iter().cloned())
+        .collect_vec();
+    let body = pr_body(&tools, &changes, &advisories, &files, opts.command());
+    let message = commit_message(&title, &tools, &changes);
     // Committed before verification, so nothing the task writes can get in.
     git.check_head(&start.head)?;
     let commit = git.commit_paths(
@@ -1354,9 +1410,13 @@ fn versions_text(versions: &[String]) -> String {
     }
 }
 
-pub(super) fn commit_message(title: &str, tools: &[ToolChange]) -> String {
+pub(super) fn commit_message(
+    title: &str,
+    tools: &[ToolChange],
+    changes: &[deps_upgrade::PlannedChange],
+) -> String {
     let mut message = format!("{title}\n");
-    if !tools.is_empty() {
+    if !tools.is_empty() || !changes.is_empty() {
         message.push('\n');
         for tool in tools {
             let _ = writeln!(
@@ -1365,6 +1425,13 @@ pub(super) fn commit_message(title: &str, tools: &[ToolChange]) -> String {
                 tool.name,
                 versions_text(&tool.from),
                 versions_text(&tool.to)
+            );
+        }
+        for change in changes {
+            let _ = writeln!(
+                message,
+                "- {}: {} -> {}",
+                change.name, change.from, change.to
             );
         }
     }
@@ -1378,8 +1445,10 @@ fn cell(text: &str) -> String {
 
 pub(super) fn pr_body(
     tools: &[ToolChange],
+    changes: &[deps_upgrade::PlannedChange],
     advisories: &[FixedAdvisory],
     files: &[PathBuf],
+    command: &str,
 ) -> String {
     let mut body = String::new();
     if !tools.is_empty() {
@@ -1404,6 +1473,22 @@ pub(super) fn pr_body(
             );
         }
     }
+    if !changes.is_empty() {
+        if !tools.is_empty() {
+            body.push('\n');
+        }
+        body.push_str("| Dependency | From | To | File |\n| --- | --- | --- | --- |\n");
+        for change in changes {
+            let _ = writeln!(
+                body,
+                "| {} | {} | {} | `{}` |",
+                cell(&change.name),
+                cell(&change.from),
+                cell(&change.to),
+                cell(&change.path.display().to_string())
+            );
+        }
+    }
     if !advisories.is_empty() {
         body.push_str("\n### Fixed advisories\n\n");
         for a in advisories {
@@ -1425,7 +1510,7 @@ pub(super) fn pr_body(
     }
     let _ = write!(
         body,
-        "\nOpened by `mise upgrade --pr`. A later run replaces this branch and description.\n\n{BODY_MARKER}\n"
+        "\nOpened by {command}. A later run replaces this branch and description.\n\n{BODY_MARKER}\n"
     );
     body
 }
@@ -2253,6 +2338,7 @@ mod tests {
         node.release_urls = vec![Some("https://example.com/v22.3.0".into())];
         let body = pr_body(
             &[node, change("a|b", &[], &["1.0.0"])],
+            &[],
             &[FixedAdvisory {
                 id: "GHSA-1".into(),
                 tool: "node".into(),
@@ -2261,6 +2347,7 @@ mod tests {
                 url: "https://osv.dev/GHSA-1".into(),
             }],
             &[PathBuf::from("mise.toml"), PathBuf::from("mise.lock")],
+            "`mise upgrade --pr`",
         );
         assert!(
             body.contains("| node | 20.1.0 | 22.3.0 | [22.3.0](https://example.com/v22.3.0) |")
@@ -2276,9 +2363,38 @@ mod tests {
         assert_eq!(
             commit_message(
                 "Upgrade node to 22.3.0",
-                &[change("node", &["20.1.0"], &["22.3.0"])]
+                &[change("node", &["20.1.0"], &["22.3.0"])],
+                &[]
             ),
             "Upgrade node to 22.3.0\n\n- node: 20.1.0 -> 22.3.0\n"
+        );
+    }
+
+    fn planned(name: &str, from: &str, to: &str) -> deps_upgrade::PlannedChange {
+        deps_upgrade::PlannedChange {
+            path: PathBuf::from(".github/workflows/ci.yml"),
+            name: name.into(),
+            from: from.into(),
+            to: to.into(),
+        }
+    }
+
+    #[test]
+    fn dependency_changes_go_in_the_body_and_commit() {
+        let changes = [planned("actions/checkout", "abc", "def")];
+        let body = pr_body(
+            &[],
+            &changes,
+            &[],
+            &[PathBuf::from(".github/workflows/ci.yml")],
+            "`mise deps upgrade --pr`",
+        );
+        assert!(body.starts_with("| Dependency | From | To | File |"));
+        assert!(body.contains("| actions/checkout | abc | def | `.github/workflows/ci.yml` |"));
+        assert!(body.contains("Opened by `mise deps upgrade --pr`."));
+        assert_eq!(
+            commit_message("Update GitHub Actions", &[], &changes),
+            "Update GitHub Actions\n\n- actions/checkout: abc -> def\n"
         );
     }
 }

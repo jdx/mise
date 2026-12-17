@@ -509,6 +509,28 @@ after the project's test task passes:
 mise upgrade --bump --deps --pr --pr-verify test
 ```
 
+### Open a pull request for one provider {#pull-requests}
+
+`mise deps upgrade --pr` opens a pull request for any provider, including the
+`docker` and `github-actions` providers and `--bump`, which
+`mise upgrade --deps` does not run. Each provider gets its own branch,
+`mise/deps/<provider>`, so separate updates can land separately:
+
+```sh
+mise deps upgrade github-actions --minimum-release-age 7d --pr
+mise deps upgrade docker --minimum-release-age 7d --pr
+mise deps upgrade cargo --bump --package serde --pr --pr-branch mise/deps/serde
+mise deps upgrade --pr      # every detected lockfile, on mise/deps
+```
+
+The commit holds only the files that update owns: the lockfile, the manifests
+`--bump` raises, or the workflows, Dockerfiles and `actions.lock` the CI
+providers edit. A change to any other file stops the pull request. The
+description lists each package or reference that moved. As with
+`mise upgrade --pr`, the checkout is left as it was, a later run updates the
+open pull request, and `--pr-base`, `--pr-title` and `--pr-verify` work the
+same way. The command needs a clean working tree and a GitHub token.
+
 ### Docker images
 
 Run `mise deps upgrade docker` to pin or refresh digests for public Docker

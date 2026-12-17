@@ -349,7 +349,9 @@ includes must also be tracked. Remove local Cargo patches and source
 overrides outside these tracked inputs before updating. PR mode does not
 support Cargo directory sources or local registries. Unset `UV_CONFIG_FILE`
 so uv uses the project configuration.
-The pull request can contain just a package lockfile if all tools are current. An explicit
+The pull request can contain just a package lockfile if all tools are current. To give
+Docker images, GitHub Actions or requirement bumps a pull request of their own, use
+[`mise deps upgrade --pr`](/dev-tools/deps.html#pull-requests). An explicit
 `--minimum-release-age` also applies to [project updates](./deps.md#upgrade).
 `--bump` applies only to tools.
 

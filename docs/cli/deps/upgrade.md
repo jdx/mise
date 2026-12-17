@@ -41,6 +41,15 @@ make it unreadable by older clients such as npm 6.
 - **`--age-exclude <NAME>`** — Exempt a crate, GitHub Actions repository or Docker image from --minimum-release-age (repeatable)
 - **`--json`** — Print proposed changes with --dry-run for a planner or --bump
 - **`-n --dry-run`** — Preview changes from planners and print other commands without running them
+- **`--pr`** — Commit the update to a branch and open a GitHub pull request for it
+
+  Works with every provider and with --bump and --package. Commits only the files the update is allowed to change (lockfiles, plus the manifests --bump edits, or the workflows and Dockerfiles docker and github-actions edit) to the `mise/deps/<provider>` branch (`--pr-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`--pr-base`). The checkout is left as it was.
+
+  Needs a clean working tree and a GitHub token, as `mise upgrade --pr` does. Experimental.
+- **`--pr-branch <BRANCH>`** — Branch to push the update to [default: mise/deps/&lt;provider>]
+- **`--pr-base <BRANCH>`** — Branch the pull request targets [default: the current branch]
+- **`--pr-verify <TASK>`** — Run this task after updating, and open no pull request if it fails
+- **`--pr-title <TITLE>`** — Title of the pull request and its commit [default: Update &lt;provider> dependencies]
 - **`-h --help`** — Print help
 
 ## Examples
