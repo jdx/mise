@@ -16,6 +16,8 @@ const UNCONFIRMED: &str =
 pub(super) struct Checked {
     tool: String,
     version: String,
+    /// `lazy = true`: a bare `mise install` leaves it out.
+    lazy: bool,
     audit: TreeAudit,
 }
 
@@ -34,6 +36,7 @@ pub(super) fn check(config: &Arc<Config>, ts: &Toolset) -> eyre::Result<Option<V
             .map(|(backend, tv)| Checked {
                 tool: backend.ba().to_string(),
                 version: tv.version.clone(),
+                lazy: tv.request.options().lazy == Some(true),
                 audit: backend.audit_installed_tree(&tv),
             })
             .collect(),
@@ -44,6 +47,22 @@ impl Checked {
     /// The tool and version, as `mise install` takes them.
     pub(super) fn label(&self) -> String {
         format!("{}@{}", self.tool, self.version)
+    }
+
+    /// The `mise install` that repairs this install from the configuration,
+    /// with the options the tool is configured with. With `--verify` it
+    /// reinstalls what differs from mise.lock and records what it confirms,
+    /// whether or not `verify_installs` is on for that run.
+    fn repair(&self, force: bool) -> String {
+        let mut cmd = "mise install".to_string();
+        if force {
+            cmd.push_str(" --force");
+        }
+        cmd.push_str(" --verify");
+        if self.lazy {
+            cmd.push_str(" --include-lazy");
+        }
+        cmd
     }
 
     /// The result as one line of the `install_trees` section.
@@ -60,16 +79,17 @@ impl Checked {
     /// A problem that makes `mise doctor` fail, for an install that differs.
     pub(super) fn error(&self) -> Option<String> {
         let tool = self.label();
+        let repair = self.repair(false);
         match &self.audit {
             TreeAudit::Differs {
                 platform,
                 recorded,
                 actual,
             } => Some(format!(
-                "{tool}: the installed files differ from mise.lock (tree {recorded} for {platform}, found {actual}); run `mise install --force {tool}` to reinstall it"
+                "{tool}: the installed files differ from mise.lock (tree {recorded} for {platform}, found {actual}); run `{repair}` to reinstall it"
             )),
             TreeAudit::Unreadable { error, .. } => Some(format!(
-                "{tool}: cannot check the installed files against mise.lock: {error}; run `mise install --force {tool}` to reinstall it"
+                "{tool}: cannot check the installed files against mise.lock: {error}; run `{repair}` to reinstall it"
             )),
             _ => None,
         }
@@ -87,8 +107,9 @@ impl Checked {
             return None;
         };
         Some(format!(
-            "{}: the installed files differ from the tree digest mise-versions gave for {platform} ({recorded}, found {actual}), which no install has confirmed; run `mise install --force --verify` without `--locked` or the `locked` setting to reinstall it from its checked artifacts and record its digest",
+            "{}: the installed files differ from the tree digest mise-versions gave for {platform} ({recorded}, found {actual}), which no install has confirmed; run `{}` without `--locked` or the `locked` setting to reinstall it from its checked artifacts and record its digest",
             self.label(),
+            self.repair(true),
         ))
     }
 
@@ -138,6 +159,7 @@ pub(super) fn checked(tool: &str, version: &str, audit: TreeAudit) -> Checked {
     Checked {
         tool: tool.to_string(),
         version: version.to_string(),
+        lazy: false,
         audit,
     }
 }
@@ -160,7 +182,7 @@ mod tests {
         assert_eq!(c.status(), "differs from mise.lock");
         assert_eq!(
             c.error().unwrap(),
-            "github:o/r@1.0.0: the installed files differ from mise.lock (tree v1-sha256:aa for linux-x64, found v1-sha256:bb); run `mise install --force github:o/r@1.0.0` to reinstall it"
+            "github:o/r@1.0.0: the installed files differ from mise.lock (tree v1-sha256:aa for linux-x64, found v1-sha256:bb); run `mise install --verify` to reinstall it"
         );
         assert!(c.warning().is_none());
         assert_eq!(
@@ -229,5 +251,16 @@ mod tests {
         assert_eq!(c.status(), "not verified: its backend is not covered");
         assert_eq!(c.json()["reason"], "its backend is not covered");
         assert!(c.error().is_none());
+    }
+
+    #[test]
+    fn a_lazy_tool_is_repaired_with_include_lazy() {
+        let mut c = checked("github:o/r", "1.0.0", differs());
+        c.lazy = true;
+        assert!(
+            c.error()
+                .unwrap()
+                .ends_with("run `mise install --verify --include-lazy` to reinstall it")
+        );
     }
 }

@@ -894,7 +894,7 @@ install_trees:
 
 1 problem found:
 
-1. github:BurntSushi/ripgrep@14.1.1: the installed files differ from mise.lock (tree v1-sha256:b886… for linux-x64, found v1-sha256:3f1a…); run `mise install --force github:BurntSushi/ripgrep@14.1.1` to reinstall it
+1. github:BurntSushi/ripgrep@14.1.1: the installed files differ from mise.lock (tree v1-sha256:b886… for linux-x64, found v1-sha256:3f1a…); run `mise install --verify` to reinstall it
 ```
 
 `mise doctor --json` reports the same as `install_trees`, one object per tool
