@@ -664,24 +664,29 @@ pub(crate) fn exists(path: &Path) -> bool {
     false
 }
 
-/// Whether the first component of `path` that is missing has an entry in its
-/// directory whose name differs from it only in case.
+/// Whether `path`, which is missing, is there when each component is matched
+/// regardless of case, as Windows matches it, Unicode case included.
 fn has_case_variant(path: &Path) -> bool {
     let Some(missing) = path.ancestors().take_while(|p| !p.exists()).last() else {
         return false;
     };
-    let (Some(dir), Some(name)) = (missing.parent(), missing.file_name()) else {
+    let Some(mut found) = missing.parent().map(Path::to_path_buf) else {
         return false;
     };
-    let name = name.to_string_lossy();
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|entry| {
-            let entry = entry.file_name();
-            entry.to_string_lossy().eq_ignore_ascii_case(&name) && entry != name.as_ref()
-        })
+    let rest = path.strip_prefix(&found).unwrap_or(path);
+    for component in rest.components() {
+        let name = component.as_os_str().to_string_lossy().to_lowercase();
+        let entry = std::fs::read_dir(&found)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .find(|entry| entry.file_name().to_string_lossy().to_lowercase() == name);
+        match entry {
+            Some(entry) => found = entry.path(),
+            None => return false,
+        }
+    }
+    true
 }
 
 /// Whether the last [`for_target`] on this thread laid the install out by a
@@ -2664,6 +2669,20 @@ mod tests {
     use super::*;
     use crate::toolset::ToolVersionOptions;
     use indexmap::IndexMap;
+
+    /// A missing path is a case variant only when every component is there
+    /// regardless of case, as Windows would find it.
+    #[test]
+    fn a_case_variant_must_be_there_all_the_way_down() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("Bin")).unwrap();
+        std::fs::write(dir.path().join("Bin/Ä.exe"), "x").unwrap();
+        assert!(has_case_variant(&dir.path().join("bin/ä.exe")));
+        assert!(has_case_variant(&dir.path().join("BIN")));
+        // `Bin` is there, but not the file: Windows misses it too.
+        assert!(!has_case_variant(&dir.path().join("bin/tool.exe")));
+        assert!(!has_case_variant(&dir.path().join("lib")));
+    }
 
     /// `mise lock` picks a Windows install's programs by the default
     /// extensions, whatever this machine's setting says.

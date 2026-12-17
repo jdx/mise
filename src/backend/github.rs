@@ -8800,9 +8800,11 @@ mod listed_tree_tests {
     #[test]
     fn a_layout_that_depends_on_case_is_noticed() {
         let backend = UnifiedGitBackend::from_arg(BackendArg::from("github:test/repo"));
-        let cases: [(&[ZipFile], &str); 3] = [
+        // The first ones depend on case, Unicode case too; the rest do not.
+        let cases: [(&[ZipFile], &str); 4] = [
             (&[("tool-1.0.0/Bin/tool.exe", b"MZ")], "tool.exe"),
             (&[("tool-1.0.0/bin/tool.exe", b"MZ")], "TOOL.exe"),
+            (&[("tool-1.0.0/bin/Ä.exe", b"MZ")], "ä.exe"),
             (&[("tool-1.0.0/bin/tool.exe", b"MZ")], "tool.exe"),
         ];
         for (index, (files, bins)) in cases.into_iter().enumerate() {
@@ -8821,7 +8823,7 @@ mod listed_tree_tests {
                         &dir.path().join(key),
                     )
                     .unwrap();
-                let expected = key == "windows-x64" && index < 2;
+                let expected = key == "windows-x64" && index < 3;
                 assert_eq!(
                     crate::backend::static_helpers::unpack_depends_on_case(),
                     expected,

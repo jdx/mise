@@ -445,11 +445,27 @@ impl Walk<'_> {
     }
 }
 
-/// Device names Windows reserves, with or without an extension.
-const WINDOWS_DEVICES: [&str; 22] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-];
+/// Whether `name` is a device name Windows reserves, with or without an
+/// extension: `CON`, `PRN`, `AUX`, `NUL`, and `COM` or `LPT` followed by a
+/// digit from 1 to 9 or a superscript 1 to 3.
+fn is_windows_device(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end()
+        .to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|n| {
+                matches!(
+                    n,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+}
 
 /// Fail on a name Windows cannot give a file: one that is not Unicode, holds
 /// a character Windows reserves, ends in a space or a dot, which Windows
@@ -457,10 +473,7 @@ const WINDOWS_DEVICES: [&str; 22] = [
 /// have the file under that name.
 fn ensure_windows_name(name: &std::ffi::OsStr, relative: &Path) -> Result<()> {
     let allowed = name.to_str().is_some_and(|name| {
-        let stem = name.split('.').next().unwrap_or(name).trim_end();
-        !WINDOWS_DEVICES
-            .iter()
-            .any(|device| stem.eq_ignore_ascii_case(device))
+        !is_windows_device(name)
             && !name.ends_with([' ', '.'])
             && !name.chars().any(|c| {
                 c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
@@ -857,6 +870,9 @@ mod tests {
             }),
             ("a device name", |root| {
                 write(&root.join("share/nul.txt"), "x", 0o644)
+            }),
+            ("a superscript device name", |root| {
+                write(&root.join("bin/COM¹.exe"), "x", 0o644)
             }),
             ("a trailing dot", |root| {
                 write(&root.join("share/doc."), "x", 0o644)
