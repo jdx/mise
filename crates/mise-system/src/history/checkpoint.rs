@@ -1171,7 +1171,11 @@ impl Store {
             // derived before the record is replaced, while the coverage
             // entries that decide a path's stream are still here
             let skipped = skipped_as_rebuilt(&checkpoint, &nested);
+            // the manifest can record a mode only for an enrolled stream;
+            // a save of an incoming file happens before the pull enrolls it
+            let captured_modes = checkpoint.tree.modes.clone();
             checkpoint = repo.read_meta(&commit)?;
+            retain_unenrolled_modes(&mut checkpoint, &captured_modes, repo, &commit)?;
             // The trailer carried each of them as an ordinary omission,
             // which is how another machine learns about the skip at all.
             // On this one the better answer has just come back, so the
@@ -1372,6 +1376,11 @@ impl Store {
                     checkpoint
                 }
             };
+            // the commit cache is derived from Git, which cannot hold a mode
+            // the manifest does not enroll; the local record still can
+            if let Some(previous) = store::read_meta_cache_in(&self.state_dir, &checkpoint.uuid)? {
+                retain_unenrolled_modes(&mut checkpoint, &previous.tree.modes, repo, &commit)?;
+            }
             if let Some(annotations) = annotations.get(&commit) {
                 for annotation in annotations {
                     annotation.apply_to(&mut checkpoint);
@@ -1404,6 +1413,40 @@ impl Store {
         caches.finish(&index)?;
         Ok(index)
     }
+}
+
+/// Modes a capture observed for paths the saved manifest does not enroll.
+///
+/// Permission records are published only for enrolled streams. A paused pull
+/// can still save an incoming file, and `--keep-local` has to see the mode
+/// that save recorded. Those modes stay in this machine's checkpoint cache
+/// until the pull enrolls the path and a later save writes them to the
+/// manifest.
+fn retain_unenrolled_modes(
+    checkpoint: &mut Checkpoint,
+    captured: &BTreeMap<String, u32>,
+    repo: &HistoryRepo,
+    commit: &str,
+) -> Result<()> {
+    let Some(manifest) = super::manifest::Manifest::read(repo, commit)? else {
+        return Ok(());
+    };
+    let enrolled = manifest.saved_tracking()?;
+    for (display, bits) in captured {
+        if checkpoint.tree.modes.contains_key(display) {
+            continue;
+        }
+        let local = mise_util::file::replace_path(display);
+        if enrolled.entry_for(&local).is_some() {
+            continue;
+        }
+        let portable = super::tracked::display_to_tree_path(display);
+        if manifest.owns_stream(&portable) {
+            continue;
+        }
+        checkpoint.tree.modes.insert(display.clone(), *bits);
+    }
+    Ok(())
 }
 
 /// Append annotation metadata to ordinary history and rebuild its derived view.
