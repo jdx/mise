@@ -67,7 +67,7 @@ pub(super) fn inherited_local_paths(config: &Config, file: &Path, base: &Path) -
         .config_files
         .iter()
         .filter_map(|(overlay, decl)| {
-            if !super::is_local_config(overlay) || decl.packages().is_empty() {
+            if decl.packages().is_empty() {
                 return None;
             }
             let parent = project_by_name(overlay);
@@ -77,7 +77,14 @@ pub(super) fn inherited_local_paths(config: &Config, file: &Path, base: &Path) -
             {
                 return None;
             }
-            Some(lock.with_file_name(crate::packages::inherited_local_name(file, overlay)))
+            if super::is_local_config(overlay) {
+                Some(lock.with_file_name(crate::packages::inherited_local_name(file, overlay)))
+            } else {
+                let env = super::extract_env_from_config_path(overlay)?;
+                super::extract_env_from_config_path(file)
+                    .is_none()
+                    .then(|| lock.with_file_name(format!("mise.{env}.lock")))
+            }
         })
         .collect()
 }
@@ -121,14 +128,11 @@ fn trusted_child_groups(config: &Config, base: &Path, path: &Path, locks: &Nativ
     let Ok(children) = config.monorepo_config_root_dirs_for_lockfiles() else {
         return false;
     };
-    for child in children {
+    for child in children.into_iter().chain([base.to_path_buf()]) {
         let Ok(relative) = child.strip_prefix(base) else {
             continue;
         };
-        if relative.as_os_str().is_empty()
-            || super::symlink_below(base, &child).is_some()
-            || !is_trusted(&child)
-        {
+        if super::symlink_below(base, &child).is_some() || !is_trusted(&child) {
             continue;
         }
         let owns = config_paths_in_dir(&child).into_iter().any(|file| {
@@ -155,7 +159,11 @@ fn trusted_child_groups(config: &Config, base: &Path, path: &Path, locks: &Nativ
                 })
         });
         if owns && let Ok(dir) = crate::packages::scope_dir(relative) {
-            allowed.insert(format!("{dir}/project"));
+            allowed.insert(if dir.is_empty() {
+                "project".into()
+            } else {
+                format!("{dir}/project")
+            });
         }
     }
     locks
@@ -172,12 +180,20 @@ pub(super) fn trusted_inherited_local(config: &Config, path: &Path, locks: &Nati
     };
     if locks.is_empty()
         || crate::config::Settings::safe_mode()
-        || !super::is_local_config(path)
         || path.is_symlink()
         || config
             .config_files
             .iter()
             .any(|(file, decl)| !decl.packages().is_empty() && !trusted(file))
+    {
+        return false;
+    }
+    let local = super::is_local_config(path);
+    if !local
+        && (super::extract_env_from_config_path(&path.with_extension("toml")).is_none()
+            || locks
+                .values()
+                .any(|groups| groups.keys().any(|key| key != "project")))
     {
         return false;
     }
@@ -189,7 +205,7 @@ pub(super) fn trusted_inherited_local(config: &Config, path: &Path, locks: &Nati
     {
         return trusted_child_groups(config, &base, path, locks);
     }
-    if crate::packages::Scope::project(config)
+    if crate::packages::Scope::project_for_lock(config, false, local)
         .is_ok_and(|scope| scope.is_some_and(|s| s.path == path))
     {
         return true;
@@ -233,8 +249,10 @@ pub(super) fn merge_legacy(
         legacy_configs(source, base)
             .find(|file| super::lockfile_path_for_config(file, None).0 == source)
             .or_else(|| {
-                // No local config beside this lock: its name came from an ancestor.
-                if !super::is_local_config(source) {
+                // The lock's local or environment name came from an ancestor.
+                if !super::is_local_config(source)
+                    && super::extract_env_from_config_path(&source.with_extension("toml")).is_none()
+                {
                     return None;
                 }
                 legacy_configs(source, base).find(|file| {

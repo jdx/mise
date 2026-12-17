@@ -79,3 +79,50 @@ unlink orphan/mise.local.toml
 cp merged/mise.toml orphan/mise.toml
 assert_succeed "env MISE_LOCKFILE_MODE=merge mise --cd orphan install tiny@1.1.0"
 assert_succeed "cmp original.local.lock orphan/app/mise.local.lock"
+assert_succeed "env MISE_LOCKFILE_MODE=generate mise --cd orphan install tiny@1.0.1"
+assert_succeed "env MISE_LOCKFILE_MODE=merge mise --cd orphan lock tiny"
+assert_succeed "cmp original.local.lock orphan/app/mise.local.lock"
+
+# Explicit tool generation must not adopt the native child lock.
+mkdir -p mixed/app
+cp mise.toml mixed/app/mise.toml
+cp mise.lock mixed/app/mise.lock
+printf '\n[[tools.tiny]]\nversion = "1.1.0"\n' >>mixed/app/mise.lock
+cp mixed/app/mise.lock mixed.before
+cp merged/mise.toml mixed/mise.toml
+assert_succeed "env MISE_LOCKFILE_MODE=generate mise --cd mixed install tiny@1.1.0"
+assert_succeed "cmp mixed.before mixed/app/mise.lock"
+if [[ -f mixed/mise.lock ]]; then
+  assert_not_contains "cat mixed/mise.lock" "native-packages"
+fi
+
+# Native errors must leave the machine-readable tool report intact.
+mkdir report
+printf '[tools]\ntiny = "1.1.0"\n' >report/mise.toml
+assert_succeed "mise --cd report lock"
+printf '\n[packages]\nexample = "*"\n' >>report/mise.toml
+assert_fail "mise --cd report lock --check --json >entries.json"
+assert_contains "cat entries.json" '"tool": "tiny"'
+
+# GNU and glibc are aliases for the unqualified Linux host.
+if [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]]; then
+  assert_fail_contains "env MISE_LIBC=gnu mise --cd report lock --check --platform linux-x64-gnu" "missing or stale native package"
+fi
+
+# The shared lock must never retire its own target.
+mkdir -p aliases/app
+cp merged/mise.toml aliases/mise.toml
+cp mise.toml aliases/app/mise.toml
+cp mise.lock aliases/app/mise.lock
+ln -s app/mise.lock aliases/mise.lock
+assert_fail "mise --cd aliases lock"
+assert_succeed "cmp mise.lock aliases/app/mise.lock"
+assert_succeed "test -L aliases/mise.lock"
+unlink aliases/mise.lock
+unlink aliases/app/mise.lock
+cp mise.toml aliases/app/mise.local.toml
+touch aliases/actual.lock
+ln -s actual.lock aliases/mise.lock
+ln -s actual.lock aliases/mise.local.lock
+assert_fail_contains "mise --cd aliases install --monorepo" "distinct files"
+assert_fail "test -s aliases/actual.lock"

@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 fn private(dir: &Path) -> Result<()> {
     let meta = dir.symlink_metadata()?;
     ensure!(
-        meta.is_dir() && meta.uid() == nix::unistd::geteuid().as_raw() && meta.mode() & 0o077 == 0,
+        meta.is_dir()
+            && meta.uid() == nix::unistd::geteuid().as_raw()
+            && meta.mode() & 0o577 == 0o500,
         "expected a private Conda package directory at {}",
         dir.display()
     );
@@ -83,6 +85,7 @@ struct Receipt {
 struct Fingerprint {
     contents: String,
     metadata: String,
+    stable: bool,
 }
 
 const FINGERPRINT_FILE: &str = "fingerprint.json";
@@ -104,7 +107,8 @@ fn child(parent: &Path, name: &str, tag: &str) -> Result<PathBuf> {
 
 // Both digests include the original absolute paths because package text may
 // have been relocated to them. Only the content digest opens package files.
-fn digest(prefix: &Path, verification: Verification) -> Result<String> {
+fn scan(prefix: &Path, verification: Verification) -> Result<(String, (i64, i64))> {
+    let mut newest = (i64::MIN, 0);
     let mut digest = Sha256::new();
     if matches!(verification, Verification::Metadata) {
         digest.update(b"conda-prefix-metadata-v1");
@@ -136,6 +140,9 @@ fn digest(prefix: &Path, verification: Verification) -> Result<String> {
             }
             Verification::Contents => {}
             Verification::Metadata => {
+                newest = newest
+                    .max((meta.ctime(), meta.ctime_nsec()))
+                    .max((meta.mtime(), meta.mtime_nsec()));
                 for field in [meta.dev(), meta.ino(), meta.size()] {
                     digest.update(field.to_le_bytes());
                 }
@@ -150,16 +157,32 @@ fn digest(prefix: &Path, verification: Verification) -> Result<String> {
             }
         }
     }
-    Ok(hex::encode(digest.finalize()))
+    Ok((hex::encode(digest.finalize()), newest))
 }
 
-fn fingerprint(prefix: &Path, metadata: String) -> Result<Fingerprint> {
+fn digest(prefix: &Path, verification: Verification) -> Result<String> {
+    Ok(scan(prefix, verification)?.0)
+}
+
+fn fingerprint(dir: &Path, prefix: &Path, metadata: String) -> Result<Fingerprint> {
+    // Use the store's filesystem clock before reading any contents. A write
+    // within the same timestamp tick may not change even the inode's ctime.
+    // In that case (or on a read-only store), rehash on the next activation.
+    let tick = tempfile::tempfile_in(dir)
+        .and_then(|file| file.metadata())
+        .map(|meta| (meta.ctime(), meta.ctime_nsec()));
+
     let contents = digest(prefix, Verification::Contents)?;
+    let (after, newest) = scan(prefix, Verification::Metadata)?;
     ensure!(
-        metadata == digest(prefix, Verification::Metadata)?,
+        metadata == after,
         "Conda prefix changed during verification"
     );
-    Ok(Fingerprint { contents, metadata })
+    Ok(Fingerprint {
+        contents,
+        metadata,
+        stable: tick.is_ok_and(|now| newest < now),
+    })
 }
 
 fn verify(expected: &str, actual: &str) -> Result<()> {
@@ -197,11 +220,11 @@ fn verified_prefix(
         {
             return Ok(None);
         }
-        if repair && path == &prefix {
+        if repair {
             let meta = path.symlink_metadata()?;
             if meta.is_dir()
                 && meta.uid() == nix::unistd::geteuid().as_raw()
-                && meta.mode() & 0o077 != 0
+                && meta.mode() & 0o577 != 0o500
             {
                 return Ok(None);
             }
@@ -225,9 +248,9 @@ fn verified_prefix(
             let metadata = digest(&prefix, Verification::Metadata)?;
             let cached = read::<Fingerprint>(dir, FINGERPRINT_FILE).ok().flatten();
             if !cached.is_some_and(|cached| {
-                cached.contents == receipt.digest && cached.metadata == metadata
+                cached.stable && cached.contents == receipt.digest && cached.metadata == metadata
             }) {
-                let fingerprint = fingerprint(&prefix, metadata)?;
+                let fingerprint = fingerprint(dir, &prefix, metadata)?;
                 verify(&receipt.digest, &fingerprint.contents)?;
                 // The receipt is authoritative. A failed or concurrent cache refresh
                 // can only cause another full verification.
@@ -268,7 +291,12 @@ pub(super) fn publish(
         let live = read::<Receipt>(dir, "receipt.json")?;
         if live.is_none_or(|r| r.attempt != pending) && path.try_exists()? {
             private(&path)?;
-            fs::remove_dir_all(path)?;
+            if let Err(err) = fs::remove_dir_all(&path) {
+                warn!(
+                    "could not remove interrupted Conda install {}: {err}",
+                    path.display()
+                );
+            }
         }
     }
     let attempt = tempfile::Builder::new()
@@ -278,7 +306,7 @@ pub(super) fn publish(
     let name = basename(attempt.path())?;
     write(dir, "pending.json", &name)?;
     let path = install(attempt.path())?;
-    let fingerprint = fingerprint(&path, digest(&path, Verification::Metadata)?)?;
+    let fingerprint = fingerprint(dir, &path, digest(&path, Verification::Metadata)?)?;
     let receipt = Receipt {
         attempt: name,
         prefix: basename(&path)?,
@@ -315,8 +343,7 @@ mod tests {
         assert_eq!(publish(&dir, |_| panic!("already installed"))?, root);
         let library = root.join("library.h");
         let modified = library.metadata()?.modified()?;
-        // Cross a filesystem clock tick before replacing bytes in the same inode.
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        // Do not wait for the filesystem clock to advance.
         fs::write(&library, "modified")?;
         File::open(&library)?.set_modified(modified)?;
         assert!(prefix(&dir, Verification::Metadata).is_err());
@@ -364,6 +391,25 @@ mod tests {
     }
 
     #[test]
+    fn inaccessible_owned_attempt_can_be_replaced() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("group");
+        save_records(&dir, &[])?;
+        for mode in [0o600, 0o755] {
+            let old = publish(&dir, install)?;
+            let attempt = old.parent().unwrap();
+            fs::set_permissions(attempt, fs::Permissions::from_mode(mode))?;
+            assert!(prefix(&dir, Verification::Metadata).is_err());
+            assert!(reusable(&dir)?.is_none());
+            let new = publish(&dir, install)?;
+            fs::set_permissions(attempt, fs::Permissions::from_mode(0o700))?;
+            assert_ne!(old, new);
+            assert!(old.is_dir());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn activation_refreshes_the_cache_after_content_verification() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let dir = temp.path().join("group");
@@ -379,10 +425,41 @@ mod tests {
         let cached = read::<Fingerprint>(&dir, FINGERPRINT_FILE)?.expect("refreshed fingerprint");
         assert_eq!(cached.metadata, digest(&root, Verification::Metadata)?);
 
+        // Model a same-tick rewrite by supplying matching metadata and an
+        // uncacheable prior content check. Activation must still read bytes.
+        let changed = root.join("library.h");
+        fs::write(&changed, "modified")?;
+        let stale = Fingerprint {
+            metadata: digest(&root, Verification::Metadata)?,
+            stable: false,
+            ..cached
+        };
+        write(&dir, FINGERPRINT_FILE, &stale)?;
+        assert!(prefix(&dir, Verification::Metadata).is_err());
+
         let moved = root.with_file_name("moved");
         fs::rename(&root, &moved)?;
         symlink(moved, &root)?;
         assert!(prefix(&dir, Verification::Metadata).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_cleanup_does_not_block_a_new_attempt() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("group");
+        save_records(&dir, &[])?;
+        let attempt = dir.join("attempt-stale");
+        fs::DirBuilder::new().mode(0o700).create(&attempt)?;
+        let nested = install(&attempt)?;
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o500))?;
+        write(&dir, "pending.json", &"attempt-stale")?;
+        let live = publish(&dir, install)?;
+        if nested.try_exists()? {
+            fs::set_permissions(&nested, fs::Permissions::from_mode(0o700))?;
+        }
+        assert!(!live.starts_with(&attempt));
+        assert_eq!(reusable(&dir)?, Some(live));
         Ok(())
     }
 

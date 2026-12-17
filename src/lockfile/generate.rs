@@ -146,10 +146,27 @@ pub fn has_previous_file(config: &Config, path: &Path) -> bool {
             .any(|(source, target)| target == path && source.exists())
 }
 
-pub fn read_previous(config: &Config, path: &Path, upgrade: bool) -> Result<Lockfile> {
+/// Tool maintenance must leave mixed legacy files for a native writer.
+/// Filter the same inputs during planning, generation and retirement.
+pub fn migration_paths(config: &Config, tools_only: bool) -> Vec<(PathBuf, PathBuf)> {
+    let mut paths = monorepo_lockfile_migration_paths(config);
+    if tools_only {
+        paths.retain(|(source, _)| {
+            !Lockfile::read(source).is_ok_and(|file| !file.native_packages.is_empty())
+        });
+    }
+    paths
+}
+
+pub fn read_previous(
+    config: &Config,
+    path: &Path,
+    upgrade: bool,
+    tools_only: bool,
+) -> Result<Lockfile> {
     let mut previous = Lockfile::read(path)?;
     let mut exists = path.exists();
-    for (source, target) in monorepo_lockfile_migration_paths(config) {
+    for (source, target) in migration_paths(config, tools_only) {
         if target != path || !source.exists() {
             continue;
         }
@@ -189,7 +206,7 @@ pub(crate) async fn prepare_install(config: &Arc<Config>, tv: &ToolVersion) -> R
     {
         return Ok(());
     }
-    let previous = read_previous(config, &path, false)?;
+    let previous = read_previous(config, &path, false, true)?;
     let mut platforms =
         determine_target_platforms_from_lockfile(&path, &previous.all_platform_keys())?;
     // The installer owns the host artifact (and may fall back to a source build).

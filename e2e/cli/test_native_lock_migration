@@ -69,3 +69,24 @@ assert_fail_contains "mise --cd layered/app lock --local --check" "stale native 
 assert_succeed "mise --cd layered/app lock --local"
 assert_not_contains "cat layered/app/mise.local.lock" "native-packages"
 assert_contains "cat layered/mise.local.lock" "native-packages"
+
+# Environment-specific roots can come from a parent of the child owner.
+mkdir -p variants/app
+cp repo/web/mise.toml variants/app/mise.toml
+cp repo/web/mise.toml variants/mise.dev.toml
+cp repo/web/mise.toml variants/mise.prod.toml
+assert_succeed "env MISE_ENV=dev mise --cd variants/app lock"
+assert_succeed "env MISE_ENV=prod mise --cd variants/app lock"
+assert_contains "cat variants/app/mise.dev.lock" "native-packages"
+assert_contains "cat variants/app/mise.prod.lock" "native-packages"
+assert_succeed "env MISE_ENV=dev mise --cd variants/app lock --check"
+
+# A shared inherited local variant can contain both root and child.
+cp repo/mise.toml variants/mise.toml
+cp repo/web/mise.toml variants/mise.local.toml
+cp repo/web/mise.toml variants/app/mise.dev.toml
+assert_fail_contains "env MISE_ENV=dev mise --cd variants install --locked" "mise lock --local"
+assert_succeed "env MISE_ENV=dev mise --cd variants lock --local"
+assert_contains "cat variants/mise.dev.local.lock" "app/project"
+assert_contains "cat variants/mise.dev.local.lock" ".project"
+assert_succeed "env MISE_ENV=dev mise --cd variants lock --local --check"

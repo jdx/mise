@@ -25,8 +25,11 @@ pub async fn lock_scopes(config: &Config, global: bool, local: bool) -> Result<V
         // remove task groups, other platforms or absent monorepo siblings.
         for (file, decl) in &view.config_files {
             let scope = Scope::new(view, file, "project".into(), Default::default())?;
-            if local && !global && !scope.global && !scope.local {
+            if !global && !scope.global && !scope.local {
                 for (inherited, overlay_active) in inherited_candidates(view, file) {
+                    if inherited.local != local {
+                        continue;
+                    }
                     let key = (inherited.path.clone(), inherited.id.clone());
                     if overlay_active && !decl.packages().is_empty() {
                         declared.insert(key);
@@ -89,9 +92,7 @@ pub(crate) fn inherited_candidates(config: &Config, file: &std::path::Path) -> V
         .config_files
         .iter()
         .filter_map(|(overlay, decl)| {
-            if !crate::lockfile::is_local_config(overlay)
-                || crate::config::is_global_config(overlay)
-            {
+            if crate::config::is_global_config(overlay) {
                 return None;
             }
             let parent = project_by_name(overlay);
@@ -102,10 +103,18 @@ pub(crate) fn inherited_candidates(config: &Config, file: &std::path::Path) -> V
                 return None;
             }
             let mut scope = Scope::new(config, file, "project".into(), Default::default()).ok()?;
-            scope.local = true;
-            scope
-                .path
-                .set_file_name(super::inherited_local_name(file, overlay));
+            scope.local = crate::lockfile::is_local_config(overlay);
+            if scope.local {
+                scope
+                    .path
+                    .set_file_name(super::inherited_local_name(file, overlay));
+            } else {
+                if crate::lockfile::extract_env_from_config_path(file).is_some() {
+                    return None;
+                }
+                let env = crate::lockfile::extract_env_from_config_path(overlay)?;
+                scope.path.set_file_name(format!("mise.{env}.lock"));
+            }
             (scope.path.is_file() && !scope.path.is_symlink() && trusted(file) && trusted(overlay))
                 .then(|| (scope, !decl.packages().is_empty()))
         })

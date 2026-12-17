@@ -5346,6 +5346,13 @@ fn migrate_monorepo_lockfiles_inner(
         if !source.exists() {
             continue;
         }
+        if transaction::write_target(source)? == transaction::write_target(target)? {
+            bail!(
+                "cannot migrate {} onto the same file at {}",
+                display_path(source),
+                display_path(target)
+            );
+        }
         // Read before the source lockfile is removed.
         let source_sidecars = migrated_sidecar_dir(source);
         if generated_targets.is_some_and(|targets| targets.contains(target)) {
@@ -5371,8 +5378,6 @@ fn migrate_monorepo_lockfiles_inner(
             &local_targets
         };
         let target_existed = target.exists();
-        let mut root_lockfile =
-            Lockfile::read(target).unwrap_or_else(|err| handle_lockfile_read_error(err, target));
         let subproject_lockfile = match Lockfile::read(source) {
             Ok(lockfile) => lockfile,
             Err(err) if is_not_found_report(&err) => continue,
@@ -5381,6 +5386,7 @@ fn migrate_monorepo_lockfiles_inner(
         if preserve_native && !subproject_lockfile.native_packages.is_empty() {
             continue;
         }
+        let mut root_lockfile = Lockfile::read(target)?;
         if !target_existed {
             root_lockfile.lockfile_version = subproject_lockfile.lockfile_version;
         } else if root_lockfile.lockfile_version != subproject_lockfile.lockfile_version
@@ -5985,7 +5991,7 @@ pub(crate) async fn update_lockfiles(
         });
         let guard = transaction::GuardedLockfile::lock(&lockfile_path, None)?;
 
-        let mut existing_lockfile = guard.read_for_auto_lock()?;
+        let mut existing_lockfile = guard.read()?;
 
         // Collect all tools from all contributing configs. This starts from the
         // resolved toolset, then overlays newly installed versions because a
@@ -7120,7 +7126,7 @@ pub(crate) async fn auto_lock_new_versions(
         }
 
         let guard = transaction::GuardedLockfile::lock(&lockfile_path, None)?;
-        let mut lockfile = guard.read_for_auto_lock()?;
+        let mut lockfile = guard.read()?;
 
         let existing_keys;
         let pre_install_keys = if deferred_retry_only {
@@ -8817,26 +8823,37 @@ pub fn read_lockfile_as_trusted(config: &Config, path: &Path) -> Result<Lockfile
         }
         Ok(lockfile)
     };
-    // A writer publishes the shared target before retiring the sources.
-    // Read the children first. If one disappears during the handoff,
-    // refresh the target rather than using a view that missed both copies.
-    let mut legacy = Vec::new();
-    for (source, target) in monorepo_lockfile_migration_paths(config) {
-        if target == path && source.try_exists()? {
-            let child = read(&source)?;
-            legacy.push((source, child));
+    // Publication and rollback both move sources. A partial refresh can
+    // miss a restored child, so retry the entire view on a membership change.
+    let sources = || -> Result<Vec<PathBuf>> {
+        let mut paths = Vec::new();
+        for (source, target) in monorepo_lockfile_migration_paths(config) {
+            if target == path && source.try_exists()? {
+                paths.push(source);
+            }
         }
+        Ok(paths)
+    };
+    let mut before = sources()?;
+    for _ in 0..3 {
+        let mut lockfile = read(path)?;
+        let children = before
+            .iter()
+            .map(|source| read(source))
+            .collect::<Result<Vec<_>>>()?;
+        let after = sources()?;
+        if before == after {
+            for (source, child) in before.iter().zip(children) {
+                merge_legacy_lockfile(&mut lockfile, child, source, config)?;
+            }
+            return Ok(lockfile);
+        }
+        before = after;
     }
-    let mut lockfile = read(path)?;
-    let before = legacy.len();
-    legacy.retain(|(source, _)| !matches!(source.try_exists(), Ok(false)));
-    if legacy.len() != before {
-        lockfile = read(path)?;
-    }
-    for (source, child) in legacy {
-        merge_legacy_lockfile(&mut lockfile, child, &source, config)?;
-    }
-    Ok(lockfile)
+    bail!(
+        "lockfile migration changed while reading {}, retry the command",
+        display_path(path)
+    )
 }
 
 /// Read the lockfile at `lockfile_path`, merged with a legacy monorepo

@@ -31,6 +31,16 @@ pub struct Plan {
     pub changes: Vec<Change>,
 }
 
+fn distinct_targets<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Result<()> {
+    let paths = paths.into_iter().collect::<BTreeSet<_>>();
+    let targets = crate::lockfile::transaction::PublicationTargets::capture(&paths)?;
+    ensure!(
+        targets.lock_paths().len() == paths.len(),
+        "native package lockfiles must point to distinct files"
+    );
+    Ok(())
+}
+
 impl Plan {
     /// Resolve every affected scope before writing either declarations or locks.
     pub async fn prepare(config: &Config, scopes: Vec<Scope>, mode: Mode) -> Result<Self> {
@@ -43,6 +53,7 @@ impl Plan {
         mode: Mode,
         before_date: Option<jiff::Timestamp>,
     ) -> Result<Self> {
+        distinct_targets(scopes.iter().map(|scope| scope.path.as_path()))?;
         let mut views = super::LockViews::default();
         let mut changes = Vec::new();
         for scope in scopes {
@@ -179,6 +190,7 @@ impl Plan {
             .collect::<Result<Vec<_>>>()?;
         use crate::lockfile::transaction::{LockfileSnapshot, publish_or_restore};
         targets.verify()?;
+        distinct_targets(paths.iter().copied())?;
         let snapshots = paths
             .iter()
             .map(|path| {

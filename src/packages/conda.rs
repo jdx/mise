@@ -25,6 +25,14 @@ struct Target {
     virtual_packages: Vec<GenericVirtualPackage>,
 }
 
+// Authentication can change independently of the pinned channel. Still
+// hash the path, which can itself contain a private identifier.
+fn channel_identity(mut url: Url) -> String {
+    let _ = url.set_password(None);
+    let _ = url.set_username("");
+    format!("sha256:{}", hash::hash_sha256_to_str(url.as_str()))
+}
+
 impl Target {
     fn current() -> Result<Self> {
         let config = ChannelConfig::default_with_root_dir(std::env::current_dir()?);
@@ -49,11 +57,7 @@ impl Target {
     }
 
     fn identity(&self) -> String {
-        // Even a path component can carry a channel token.
-        format!(
-            "sha256:{}",
-            hash::hash_sha256_to_str(self.channel.base_url.as_str())
-        )
+        channel_identity(self.channel.base_url.url().clone().into())
     }
 
     fn check(&self, group: &Group) -> Result<()> {
@@ -351,6 +355,28 @@ pub(super) async fn install(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn channel_identity_excludes_credentials_but_preserves_the_source() -> Result<()> {
+        let id = channel_identity(Url::parse("https://example.com:8080/base/")?);
+        for login in ["user:old", "alice:new", "token"] {
+            assert_eq!(
+                id,
+                channel_identity(Url::parse(&format!(
+                    "https://{login}@example.com:8080/base/"
+                ))?)
+            );
+        }
+        assert_ne!(
+            id,
+            channel_identity(Url::parse("https://example.com:8080/other/")?)
+        );
+        assert_ne!(
+            id,
+            channel_identity(Url::parse("https://example.com/base/")?)
+        );
+        Ok(())
+    }
 
     #[test]
     fn archive_reader_rejects_fifos_and_symlinks() -> Result<()> {

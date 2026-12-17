@@ -617,7 +617,7 @@ impl Upgrade {
             });
         }
         if !self.is_dry_run() && !self.for_auto_update && !Settings::get().generate_lockfiles() {
-            crate::lockfile::migrate_monorepo_lockfiles(&config, false)?;
+            crate::lockfile::migrate_tool_lockfiles(&config)?;
         }
         let skills = self.upgrade_skills(&mut config).await?;
         let ts = self

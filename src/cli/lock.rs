@@ -998,8 +998,18 @@ impl Lock {
         }
         // Native groups are host-specific. Tool locking still visits every
         // requested platform, including selections that exclude this host.
+        let host = Platform::current();
         if !self.platform.is_empty()
-            && !Platform::parse_multiple(&self.platform)?.contains(&Platform::current())
+            && !Platform::parse_multiple(&self.platform)?
+                .iter()
+                .any(|target| {
+                    target == &host
+                        || (host.os == "linux"
+                            && host.qualifier.is_none()
+                            && target.os == host.os
+                            && target.arch == host.arch
+                            && target.libc() == Some("gnu"))
+                })
         {
             return Ok(Plan::default());
         }
@@ -1008,8 +1018,12 @@ impl Lock {
             return Ok(Plan::default());
         }
         if self.check {
-            for group in groups {
-                group.check_lock(config)?;
+            let problems = groups
+                .into_iter()
+                .filter_map(|group| group.check_lock(config).err().map(|err| format!("{err:#}")))
+                .collect::<Vec<_>>();
+            if !problems.is_empty() {
+                bail!("{}", problems.join("\n"));
             }
             return Ok(Plan::default());
         }
@@ -1125,14 +1139,24 @@ impl Lock {
             .chain(local_task_files(&tasks))
             .map(|path| Ok((path.clone(), read_optional_file(path)?)))
             .collect::<Result<BTreeMap<_, _>>>()?;
-        let packages = if installed.is_none() {
-            self.native_packages(&config).await?
+        let (packages, native_problem) = if installed.is_none() {
+            match self.native_packages(&config).await {
+                Ok(plan) => (plan, None),
+                Err(err) if self.check && self.json => {
+                    (crate::packages::Plan::default(), Some(err))
+                }
+                Err(err) => return Err(err),
+            }
         } else {
-            crate::packages::Plan::default()
+            (crate::packages::Plan::default(), None)
         };
         let atomic = self.upgrade || generate || !packages.changes.is_empty();
         if !self.dry_run && !self.check && !atomic && self.lockfiles.is_none() {
-            lockfile::migrate_monorepo_lockfiles(&config, self.upgrade)?;
+            if self.tool.is_empty() {
+                lockfile::migrate_monorepo_lockfiles(&config, self.upgrade)?;
+            } else {
+                lockfile::migrate_tool_lockfiles(&config)?;
+            }
         }
         let not_checked_out = match &monorepo_union {
             Some(union) => {
@@ -1174,7 +1198,12 @@ impl Lock {
             for problem in &skill_problems {
                 warn!("{problem}");
             }
-            self.check_lockfiles(&setup, &inputs).await?;
+            let result = self.check_lockfiles(&setup, &inputs).await;
+            if let Some(problem) = native_problem {
+                result.wrap_err_with(|| format!("{problem:#}"))?;
+                return Err(problem);
+            }
+            result?;
             if !skill_problems.is_empty() {
                 bail!("`[skills]` is not locked as configured; run `mise lock`");
             }
@@ -1313,7 +1342,7 @@ impl Lock {
                 !locked
             });
         }
-        let migration_inputs = self.monorepo_migration_paths(config);
+        let migration_inputs = self.monorepo_migration_paths(setup);
         let can_skip_generation = setup.generate
             && setup.installed.is_some_and(|versions| versions.is_empty())
             && !self.upgrade
@@ -1503,7 +1532,12 @@ impl Lock {
     /// Read the lockfile as this run sees it before changing it.
     fn read_lockfile(&self, run: &LockRun<'_>, lockfile_path: &Path) -> Result<Lockfile> {
         if run.setup.generate || run.setup.merge_before_pruning {
-            lockfile::generate::read_previous(run.setup.config, lockfile_path, self.upgrade)
+            lockfile::generate::read_previous(
+                run.setup.config,
+                lockfile_path,
+                self.upgrade,
+                run.setup.installed.is_some() || !self.tool.is_empty(),
+            )
         } else {
             Lockfile::read(lockfile_path)
         }
@@ -2378,7 +2412,7 @@ impl Lock {
         let config_snapshots = &run.inputs.config_snapshots;
         let initial_lockfiles = &run.inputs.initial_lockfiles;
         verify_generation_snapshots(config_snapshots.iter().chain(initial_lockfiles.iter()))?;
-        let migration_paths = self.monorepo_migration_paths(config);
+        let migration_paths = self.monorepo_migration_paths(&run.setup);
         let mutation_paths: BTreeSet<PathBuf> = staged_upgrade_writes
             .iter()
             .map(|staged| staged.path.clone())
@@ -3425,11 +3459,14 @@ impl Lock {
 
     /// Legacy monorepo lockfiles to migrate. A run restricted to particular
     /// lockfiles migrates none: its caller snapshots only those lockfiles.
-    fn monorepo_migration_paths(&self, config: &Config) -> Vec<(PathBuf, PathBuf)> {
+    fn monorepo_migration_paths(&self, setup: &LockSetup<'_>) -> Vec<(PathBuf, PathBuf)> {
         if self.lockfiles.is_some() {
             return vec![];
         }
-        lockfile::monorepo_lockfile_migration_paths(config)
+        lockfile::generate::migration_paths(
+            setup.config,
+            setup.installed.is_some() || !self.tool.is_empty(),
+        )
     }
 
     /// The lockfiles a run with these flags writes for the loaded config, each

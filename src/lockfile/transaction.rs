@@ -12,6 +12,13 @@ use std::{
 // Resolve parents even for a new file. A dangling final link, unlike a
 // live link, is replaced in place by Lockfile::prepare_write.
 fn location(path: &Path) -> PathBuf {
+    // Use the on-disk spelling on case-insensitive volumes. A final
+    // symlink still names the directory entry that could be replaced.
+    if !path.is_symlink()
+        && let Ok(target) = fs::canonicalize(path)
+    {
+        return target;
+    }
     let path = super::graph::absolute(path);
     match (path.parent(), path.file_name()) {
         (Some(parent), Some(name)) => crate::file::desymlink_path(parent).join(name),
@@ -129,15 +136,6 @@ impl<'a> GuardedLockfile<'a> {
     pub fn read(&self) -> Result<super::Lockfile> {
         self.targets.verify()?;
         self.read_target()
-    }
-
-    // Auto-lock recovers from parse errors, but a changed target must
-    // never be mistaken for an empty file, even if the link switches back.
-    pub(super) fn read_for_auto_lock(&self) -> Result<super::Lockfile> {
-        self.targets.verify()?;
-        Ok(self
-            .read_target()
-            .unwrap_or_else(|err| super::handle_lockfile_read_error(err, self.path)))
     }
 
     fn read_target(&self) -> Result<super::Lockfile> {
@@ -274,6 +272,22 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     #[test]
+    fn a_malformed_native_section_cannot_be_replaced_by_auto_lock() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("mise.lock");
+        let guard = GuardedLockfile::lock(&path, None)?;
+        for text in [
+            "lockfile_version = 5\n[native-packages]",
+            "lockfile_version = 7\nnative-packages = 1",
+        ] {
+            fs::write(&path, text)?;
+            assert!(guard.read().is_err());
+            assert_eq!(fs::read_to_string(&path)?, text);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn direct_writer_rejects_retargeted_links_before_read_and_before_write() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let alias = dir.path().join("mise.lock");
@@ -287,7 +301,6 @@ mod tests {
         fs::remove_file(&alias)?;
         symlink(&new, &alias)?;
         assert!(guard.read().is_err());
-        assert!(guard.read_for_auto_lock().is_err());
         assert!(guard.write(&file).is_err());
         assert_eq!(fs::read_to_string(&old)?, "# old");
         assert_eq!(fs::read_to_string(&new)?, "# new");

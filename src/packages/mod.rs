@@ -184,25 +184,23 @@ impl Scope {
         // The nearest declaration owns the directory. A base local file
         // can override an environment declaration without losing its name.
         let mut scope = Self::new(config, path, "project".into(), roots)?;
-        if let Some(local) = local_source {
-            let variant = inherited_local_name(
-                path,
-                environment
-                    .filter(|file| {
-                        crate::config::config_file::config_root::project_by_name(file)
-                            == crate::config::config_file::config_root::project_by_name(path)
-                    })
-                    .unwrap_or(local),
+        let variant = if let Some(local) = local_source {
+            Some(inherited_local_name(path, environment.unwrap_or(local)))
+        } else {
+            environment
+                .and_then(crate::lockfile::extract_env_from_config_path)
+                .map(|env| format!("mise.{env}.lock"))
+        };
+        if let Some(variant) = variant
+            && scope.path.file_name() != Some(variant.as_ref())
+        {
+            scope.path.set_file_name(variant);
+            scope.local = local_source.is_some();
+            ensure!(
+                !scope.path.is_symlink(),
+                "inherited native package lock {} must be a regular file",
+                scope.path.display()
             );
-            if !scope.local || scope.path.file_name() != Some(variant.as_ref()) {
-                scope.path.set_file_name(variant);
-                scope.local = true;
-                ensure!(
-                    !scope.path.is_symlink(),
-                    "inherited native package lock {} must be a regular file",
-                    scope.path.display()
-                );
-            }
         }
         Ok(Some(scope))
     }
@@ -270,9 +268,11 @@ impl Scope {
             .filter(|pin| pin.roots == self.roots)
             .ok_or_else(|| {
                 eyre!(
-                    "missing or stale native package lock for {} in {}. Run `mise lock`",
+                    "missing or stale native package lock for {} in {}. Run `mise lock{}{}`",
                     self.id,
-                    self.path.display()
+                    self.path.display(),
+                    if self.global { " --global" } else { "" },
+                    if self.local { " --local" } else { "" },
                 )
             })
     }
