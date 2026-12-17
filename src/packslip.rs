@@ -342,11 +342,18 @@ pub(crate) async fn fetch_files(
     pr: &dyn SingleReport,
 ) -> Result<()> {
     let from_first_sources = fetch_files_inner(tv, statement, artifact, pr, false).await?;
-    if !from_first_sources {
-        // For install_tree_complete: this install is not a baseline.
-        let _ = file::write(tv.install_path().join(FALLBACK_FILE), "");
+    mark_fallback(&tv.install_path(), from_first_sources)
+}
+
+/// For `install_tree_complete`: an install with a fallback skill is not a
+/// baseline. Failing closed: an install that cannot say so is an error, not
+/// a baseline.
+fn mark_fallback(install_path: &Path, from_first_sources: bool) -> Result<()> {
+    if from_first_sources {
+        return Ok(());
     }
-    Ok(())
+    file::write(install_path.join(FALLBACK_FILE), "")
+        .wrap_err("cannot mark the install as using a fallback skill source")
 }
 
 /// Written in an install where a skill came from a lower source than its
@@ -3808,6 +3815,16 @@ mod tests {
             root,
             &format!("{RESOURCES_DIR}/repo/skills/b")
         )));
+    }
+
+    #[test]
+    fn a_fallback_that_cannot_be_marked_is_an_error() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(mark_fallback(root.path(), true).is_ok());
+        assert!(!root.path().join(FALLBACK_FILE).exists());
+        mark_fallback(root.path(), false).unwrap();
+        assert!(root.path().join(FALLBACK_FILE).is_file());
+        assert!(mark_fallback(&root.path().join("missing"), false).is_err());
     }
 
     #[test]
