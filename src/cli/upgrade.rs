@@ -442,26 +442,13 @@ impl Upgrade {
             ConfigScope::LocalOnly => SkillsScope::Project,
             ConfigScope::All => SkillsScope::Active,
         };
-        // a bump writes the config, which the upgrade then reads again
-        if self.bump {
-            let bumped = crate::skills::bump_declared(
-                config,
-                scope,
-                &[],
-                self.get_before_date()?,
-                self.is_dry_run(),
-            )
-            .await?;
-            if !bumped.bumps.is_empty() && !self.is_dry_run() {
-                *config = Config::reset().await?;
-            }
-        }
-        let upgrade = crate::skills::upgrade_declared(
+        let upgrade = crate::skills::upgrade_bumped(
             config,
             scope,
             &[],
             self.get_before_date()?,
             self.is_dry_run(),
+            self.bump,
         )
         .await?;
         if upgrade.upgraded > 0 && !self.is_dry_run() {

@@ -1772,6 +1772,77 @@ pub async fn bump_declared(
     Ok(found)
 }
 
+/// With `bump`, move the `version` of the skills in `scope`, or the ones in
+/// `names`, to the newest release, then upgrade them as [`upgrade_declared`]
+/// does, reading the config again once it is written. A skill that cannot be
+/// moved to its new release has its old `version` put back, and a release that
+/// could not be looked up counts as a failure. A dry run counts a bump as a
+/// skill that would move, and leaves the skill out of the upgrade it prints.
+pub async fn upgrade_bumped(
+    config: &mut Arc<Config>,
+    scope: SkillsScope,
+    names: &[String],
+    cutoff: Option<Timestamp>,
+    dry_run: bool,
+    bump: bool,
+) -> Result<DeclaredUpgrade> {
+    let bumped = if bump {
+        bump_declared(config, scope, names, cutoff, dry_run).await?
+    } else {
+        DeclaredBump::default()
+    };
+    if !bumped.bumps.is_empty() && !dry_run {
+        *config = Config::reset().await?;
+    }
+    let skip = if dry_run {
+        bumped.bumps.iter().map(|b| b.name.clone()).collect_vec()
+    } else {
+        vec![]
+    };
+    let mut upgrade = upgrade_declared_except(config, scope, names, &skip, cutoff, dry_run).await?;
+    if dry_run {
+        upgrade.upgraded += bumped.bumps.len();
+        upgrade.declared = upgrade.declared.max(bumped.bumps.len());
+        for b in &bumped.bumps {
+            if is_global_config(&b.config) {
+                upgrade.global_moved = true;
+            } else {
+                upgrade.project_moved = true;
+            }
+        }
+    } else {
+        // a skill that is not at its new release stays as it was
+        let mut reverted = false;
+        for b in bumped
+            .bumps
+            .iter()
+            .filter(|b| upgrade.failed.contains(&b.name))
+        {
+            let back = SkillBump {
+                old: b.new.clone(),
+                new: b.old.clone(),
+                ..b.clone()
+            };
+            match write_bump(&back).await {
+                Ok(()) => reverted = true,
+                Err(err) => warn!(
+                    "could not put back version {} of skill {}: {err:#}",
+                    b.old, b.name
+                ),
+            }
+        }
+        if reverted {
+            *config = Config::reset().await?;
+        }
+    }
+    for name in bumped.unchecked {
+        if !upgrade.failed.contains(&name) {
+            upgrade.failed.push(name);
+        }
+    }
+    Ok(upgrade)
+}
+
 async fn write_bump(bump: &SkillBump) -> Result<()> {
     // Read under the lock, as another run may be writing the file.
     let (_lock, _) = config_file::lock_and_parse_or_init(&bump.config).await?;
@@ -1797,8 +1868,10 @@ fn bump_release_version(old: &str, tag: &str) -> Option<String> {
     let (old_bare, tag_bare) = (bare(old), bare(tag));
     let old_version = old_bare.as_deref().unwrap_or(old);
     let new_version = tag_bare.as_deref().unwrap_or(tag);
-    // never moves back to an older release
+    // never moves back to an older release, and a tag with another prefix,
+    // such as `cli@2.0.0`, is not one `version` can write
     if !old_version.starts_with(|c: char| c.is_ascii_digit())
+        || !new_version.starts_with(|c: char| c.is_ascii_digit())
         || !is_outdated_version(old_version, new_version)
     {
         return None;
@@ -1818,6 +1891,18 @@ pub async fn upgrade_declared(
     config: &Arc<Config>,
     scope: SkillsScope,
     names: &[String],
+    cutoff: Option<Timestamp>,
+    dry_run: bool,
+) -> Result<DeclaredUpgrade> {
+    upgrade_declared_except(config, scope, names, &[], cutoff, dry_run).await
+}
+
+/// [`upgrade_declared`] that leaves the skills in `skip` alone.
+async fn upgrade_declared_except(
+    config: &Arc<Config>,
+    scope: SkillsScope,
+    names: &[String],
+    skip: &[String],
     cutoff: Option<Timestamp>,
     dry_run: bool,
 ) -> Result<DeclaredUpgrade> {
@@ -1852,7 +1937,7 @@ pub async fn upgrade_declared(
             names.contains(&d.name) || groups.contains(&(d.name.clone(), d.config.clone()))
         });
     }
-    declarations.retain(|d| d.member.is_none());
+    declarations.retain(|d| d.member.is_none() && !skip.contains(&d.name));
     let mut outcome = DeclaredUpgrade {
         declared: declarations.len(),
         ..Default::default()
@@ -3273,6 +3358,7 @@ mod tests {
         assert_eq!(bump_release_version("2", "v2.17.0"), None);
         assert_eq!(bump_release_version("3.1", "v2.17.0"), None);
         assert_eq!(bump_release_version("latest", "v2.17.0"), None);
+        assert_eq!(bump_release_version("2.12", "cli@2.17.0"), None);
     }
 
     #[test]

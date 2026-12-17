@@ -23,6 +23,8 @@ assert_contains "mise outdated --bump --json" '"bump":'
 assert_contains "cat mise.toml" 'version = "2026.11"'
 assert_contains "mise skills upgrade --bump --dry-run 2>&1" "Would bump skill registry-submission version 2026.11 ->"
 assert_contains "mise upgrade --bump --dry-run 2>&1" "Would bump skill registry-submission version 2026.11 ->"
+assert_fail "mise upgrade --bump --dry-run-code"
+assert_not_contains "mise skills upgrade --bump --dry-run 2>&1" "Would upgrade"
 assert_contains "cat mise.toml" 'version = "2026.11"'
 
 # naming a skill that is not declared is an error

@@ -53,21 +53,15 @@ impl SkillsUpgrade {
             SkillsScope::Active
         };
         let cutoff = resolve_cli_minimum_release_age(self.minimum_release_age.as_deref())?;
-        let mut failed = vec![];
-        if self.bump {
-            let bumped =
-                crate::skills::bump_declared(&config, scope, &self.names, cutoff, self.dry_run)
-                    .await?;
-            failed = bumped.unchecked;
-            if !bumped.bumps.is_empty() && !self.dry_run {
-                config = Config::reset().await?;
-            }
-        }
-        let mut upgrade =
-            crate::skills::upgrade_declared(&config, scope, &self.names, cutoff, self.dry_run)
-                .await?;
-        failed.append(&mut upgrade.failed);
-        upgrade.failed = failed;
+        let upgrade = crate::skills::upgrade_bumped(
+            &mut config,
+            scope,
+            &self.names,
+            cutoff,
+            self.dry_run,
+            self.bump,
+        )
+        .await?;
         if upgrade.declared == 0 {
             miseprintln!("no skills declared in [skills]");
         } else if upgrade.upgraded == 0 && upgrade.failed.is_empty() {
