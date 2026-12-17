@@ -134,7 +134,12 @@ assert_contains "cat mise.lock" "base-lib"
 assert_not_contains "cat mise.lock" "$PWD"
 assert_succeed "mise lock --check"
 assert_fail "mise install --dry-run-code"
-assert_succeed "mise install --locked"
+# A stricter cutoff must preserve existing pins with fresh and cached metadata.
+cp mise.lock pinned.lock
+assert_succeed "mise lock --minimum-release-age 2020-01-01"
+assert_succeed "mise install --locked --minimum-release-age 2020-01-01"
+assert_succeed "mise lock --minimum-release-age 2020-01-01"
+assert_succeed "cmp pinned.lock mise.lock"
 assert_succeed "mise install --dry-run-code"
 assert_succeed "env MISE_SAFE=1 mise x -- true"
 prefix=$(mise x -- printenv CMAKE_PREFIX_PATH)

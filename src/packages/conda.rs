@@ -123,11 +123,6 @@ impl Target {
             Some(records) => records,
             None => self.query(requests).await?,
         };
-        if let Some(before) = crate::install_before::resolve_before_date(before_date, None)? {
-            records.retain(|r| {
-                CondaBackend::record_released_at(&r.package_record).is_none_or(|t| t <= before)
-            });
-        }
         let lock = if let Some(group) = locked {
             self.host_lock(group)?
                 .verify(requests, self.platform, &self.virtual_packages, &records)
@@ -136,6 +131,13 @@ impl Target {
                 )?;
             group.lock.clone()
         } else {
+            // Release age limits new selections. A matching pin still needs
+            // its original records for verification, even after a stricter cutoff.
+            if let Some(before) = crate::install_before::resolve_before_date(before_date, None)? {
+                records.retain(|r| {
+                    CondaBackend::record_released_at(&r.package_record).is_none_or(|t| t <= before)
+                });
+            }
             let solved = file::run_blocking(|| {
                 solve_group(requests, self.platform, &self.virtual_packages, &records)
             })?;
