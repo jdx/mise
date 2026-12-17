@@ -218,6 +218,19 @@ fn tool_config_locked_at_root(config_files: &ConfigMap, is_global: bool, root: &
 }
 pub(crate) type EnvWithSources = IndexMap<String, (String, PathBuf)>;
 
+pub(crate) struct CachedTasks {
+    visible: Arc<BTreeMap<String, Task>>,
+    // An override changes the runnable task, but the original owner still
+    // vouches for its own lock alongside other inherited tasks.
+    shadowed_package_tasks: Vec<Task>,
+}
+
+impl CachedTasks {
+    pub(crate) fn package_declarations(&self) -> impl Iterator<Item = &Task> {
+        self.visible.values().chain(&self.shadowed_package_tasks)
+    }
+}
+
 pub struct Config {
     pub config_files: ConfigMap,
     bootstrap_config_maps: Vec<BootstrapConfigMap>,
@@ -245,7 +258,7 @@ pub struct Config {
     env: OnceCell<EnvResults>,
     env_with_sources: OnceCell<EnvWithSources>,
     hooks: OnceCell<Vec<(PathBuf, Option<PathBuf>, Hook)>>,
-    tasks_cache: Arc<DashMap<crate::task::TaskLoadContext, Arc<BTreeMap<String, Task>>>>,
+    tasks_cache: Arc<DashMap<crate::task::TaskLoadContext, Arc<CachedTasks>>>,
     /// Lenient graph shared across task-loading and strict inspection contexts.
     /// Provider errors remain on the graph so strict consumers can reject it.
     workspace_project_graph_cache:
@@ -1633,7 +1646,7 @@ impl Debug for Config {
         if let Some(tasks) = self.tasks_cache.get(&default_ctx) {
             s.field(
                 "Tasks",
-                &tasks.values().map(|t| t.to_string()).collect_vec(),
+                &tasks.visible.values().map(|t| t.to_string()).collect_vec(),
             );
         }
         if let Some(env) = self.env_maybe()

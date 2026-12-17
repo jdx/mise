@@ -271,10 +271,10 @@ pub(super) fn trusted_inherited_local(
         // includes scripts and TOML includes after template resolution.
         return task_view.loaded_task_maps().iter().any(|tasks| {
             let mut allowed = std::collections::BTreeSet::new();
-            for task in tasks.values() {
+            for task in tasks.package_declarations() {
                 if !task.global
                     && !task.packages.is_empty()
-                    && task.secrets_remote_source().is_none()
+                    && task.remote_file_source.is_none()
                     && let Some(overlay) = task.package_overlay_path.as_deref()
                     && let Some(file) = task.package_lock_owner(config)
                     && file.parent() == path.parent()
@@ -288,7 +288,15 @@ pub(super) fn trusted_inherited_local(
                         == path
                     && trusted(&file)
                     && trusted(overlay)
-                    && task.config_sources().into_iter().all(trusted)
+                    && task
+                        .additional_config_sources
+                        .iter()
+                        .all(|path| trusted(path))
+                    && if task.remote_include.is_some() {
+                        config.pins_included_task_packages(task, &file, overlay)
+                    } else {
+                        trusted(&task.config_source)
+                    }
                 {
                     allowed.insert(format!("task:{}", task.name));
                 }

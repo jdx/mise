@@ -1,3 +1,4 @@
+use super::CachedTasks;
 use super::settings::{Settings, SettingsExt};
 use crate::config::config_file::ConfigFile;
 use crate::config::config_file::mise_toml::Tasks;
@@ -79,7 +80,7 @@ impl Config {
 
         // Check if already cached
         if let Some(cached) = self.tasks_cache.get(&cache_key) {
-            return Ok(cached.value().clone());
+            return Ok(cached.visible.clone());
         }
 
         // Not cached, load tasks
@@ -87,21 +88,43 @@ impl Config {
             self.load_all_tasks_with_context(expanded_ctx.as_ref())
                 .await?
         });
-        let tasks_arc = Arc::new(tasks);
-
-        // Insert into cache
-        self.tasks_cache.insert(cache_key, tasks_arc.clone());
-
-        Ok(tasks_arc)
+        let visible = tasks.visible.clone();
+        self.tasks_cache.insert(cache_key, Arc::new(tasks));
+        Ok(visible)
     }
 
     /// Snapshot the completed task maps without holding a cache guard across trust checks.
-    pub(crate) fn loaded_task_maps(&self) -> Vec<Arc<BTreeMap<String, Task>>> {
+    pub(crate) fn loaded_task_maps(&self) -> Vec<Arc<CachedTasks>> {
         self.tasks_cache
             .iter()
             .filter(|entry| !entry.key().shared_only)
             .map(|entry| entry.value().clone())
             .collect()
+    }
+
+    /// A remote include cannot vouch for its cache file. The trusted owner
+    /// must name the immutable source literally, and its local template must
+    /// supply the entire package declaration without remote overrides.
+    pub(crate) fn pins_included_task_packages(
+        &self,
+        task: &Task,
+        owner: &Path,
+        overlay: &Path,
+    ) -> bool {
+        let (Some(source), Some(name)) = (&task.remote_include, &task.extends) else {
+            return false;
+        };
+        super::remote_include::is_pinned(source)
+            && self
+                .config_files
+                .get(owner)
+                .and_then(|cf| cf.task_config().includes.as_ref())
+                .is_some_and(|includes| includes.contains(source))
+            && self.config_files.get(overlay).is_some_and(|cf| {
+                cf.task_templates()
+                    .get(name)
+                    .is_some_and(|template| template.packages == task.packages)
+            })
     }
 
     pub(crate) async fn reload_tasks_with_context(
@@ -155,7 +178,7 @@ impl Config {
     async fn load_all_tasks_with_context(
         &self,
         ctx: Option<&crate::task::TaskLoadContext>,
-    ) -> Result<BTreeMap<String, Task>> {
+    ) -> Result<CachedTasks> {
         let mut config = Config::get().await?;
         // Filtering tasks after the name map is built would lose any shared
         // definition shadowed by a local task or template of the same name.
@@ -186,7 +209,9 @@ impl Config {
         // Loaded tasks are cached and shared, so they load alike for every command, also one
         // that runs no command of its own (`mise tasks plan`).
         let loading = load_scoped_tasks(&config, ctx, &task_definitions);
-        let mut tasks: BTreeMap<String, Task> = Box::pin(crate::tera::with_exec(loading))
+        let mut tasks = BTreeMap::new();
+        let mut shadowed_package_tasks = Vec::new();
+        for task in Box::pin(crate::tera::with_exec(loading))
             .await
             .map_err(|err| {
                 if task_definitions.saw_task_packages.load(Ordering::Relaxed) {
@@ -205,8 +230,15 @@ impl Config {
                     display_path(&t.config_source)
                 )
             })
-            .map(|t| (t.name.clone(), t))
-            .collect();
+        {
+            if let Some(previous) = tasks.insert(task.name.clone(), task)
+                && !previous.packages.is_empty()
+                && previous.package_overlay_path.is_some()
+                && !previous.global
+            {
+                shadowed_package_tasks.push(previous);
+            }
+        }
         let settings = Settings::get();
         if !settings.task.auto_infer.is_empty() && globals.allows(false) {
             let inferred_tasks = match workspace_graph.as_ref() {
@@ -360,7 +392,10 @@ impl Config {
             task.display_name = task.display_name(&all_tasks);
         }
         time!("load_all_tasks {count}", count = tasks.len(),);
-        Ok(tasks)
+        Ok(CachedTasks {
+            visible: Arc::new(tasks),
+            shadowed_package_tasks,
+        })
     }
 }
 
