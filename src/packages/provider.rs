@@ -165,7 +165,9 @@ impl NativeLock {
         Ok(requests)
     }
 
-    pub(super) fn check(&self, _path: &std::path::Path) -> Result<()> {
+    /// Explicit `mise lock --check` can re-evaluate a source. Incidental
+    /// lock reads and child activation must never take this path.
+    pub(super) fn verify_for_lock_check(&self, _path: &std::path::Path) -> Result<()> {
         let requests = self.requests()?;
         match &self.group {
             #[cfg(any(target_os = "linux", target_os = "macos"))]

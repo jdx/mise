@@ -130,7 +130,50 @@ fn signed_group_replay_and_private_discovery() -> Result<()> {
         &client,
         |name| Ok(cache[name].as_slice()),
     )?;
-    let environment = read(&parent, &group)?.unwrap();
+    let mut env = mise_util::testing::EnvVarGuard::new();
+    env.set("MISE_NIX_ROOT", &parent)
+        .set("MISE_NIXPKGS_NAR_HASH", &sri)
+        .set("MISE_NIXPKGS_NAR", parent.join("absent.nar"));
+    // A signed install remains usable without the source archive. Explicit
+    // source replay still has to verify the archive independently.
+    drop(NixRoot::prepare()?);
+    assert!(resolve(&requests, Some(&group), None).is_err());
+    let active = environment(&group, &requests)?;
+    assert_eq!(active, read(&parent, &group)?.unwrap());
+    let mut wrong = requests.clone();
+    wrong[0].version = "other".into();
+    assert!(environment(&group, &wrong).is_err());
+    assert!(read(&parent, &changed)?.is_none());
+    let single = changed;
+    check_requests(&single, &requests)?;
+    assert!(environment(&single, &requests).is_err());
+    for field in [
+        "source_nar_hash",
+        "system",
+        "attr",
+        "output",
+        "version",
+        "drv_path",
+        "store_path",
+    ] {
+        let mut data = serde_json::to_value(&group)?;
+        data["outputs"][0][field] =
+            format!("{}x", data["outputs"][0][field].as_str().unwrap()).into();
+        let forged: NixGroup = serde_json::from_value(data)?;
+        assert!(environment(&forged, &requests).is_err(), "{field}");
+    }
+    // Even a receipt copied to the expected filename must match the group.
+    fs::copy(
+        receipt_path(&parent, &group)?,
+        receipt_path(&parent, &single)?,
+    )?;
+    assert!(
+        environment(&single, &requests)
+            .unwrap_err()
+            .to_string()
+            .contains("wrong Nix package receipt")
+    );
+    let environment = active;
     assert_eq!(environment.pkg_config_dirs.len(), 1);
     assert_eq!(environment.cmake_prefixes.len(), 1);
     assert!(environment.pkg_config_dirs[0].join("demo.pc").is_file());
@@ -139,7 +182,6 @@ fn signed_group_replay_and_private_discovery() -> Result<()> {
             .join("lib/cmake/demo.cmake")
             .is_file()
     );
-    assert!(read(&parent, &changed)?.is_none());
     let root = environment.pkg_config_dirs[0]
         .strip_prefix(&parent)?
         .components()
@@ -158,7 +200,7 @@ fn signed_group_replay_and_private_discovery() -> Result<()> {
     fs::write(&marker, expected)?;
     assert!(read(&parent, &group)?.is_some());
     fs::write(root.join("changed"), "modified")?;
-    assert!(read(&parent, &group).is_err());
+    assert!(super::environment(&group, &requests).is_err());
     for entry in walkdir::WalkDir::new(parent) {
         let entry = entry?;
         if entry.file_type().is_dir() {

@@ -349,7 +349,7 @@ impl Scope {
             );
             return Ok(());
         }
-        self.matching(&file)?.check(&self.path)
+        self.matching(&file)?.verify_for_lock_check(&self.path)
     }
 
     fn matching<'a>(&self, lockfile: &'a Lockfile) -> Result<&'a NativeLock> {

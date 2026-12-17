@@ -201,11 +201,54 @@ pub(super) fn installed(group: &NixGroup) -> Result<bool> {
     file::run_blocking(|| Ok(existing(group)?.is_some()))
 }
 
+// Activation has no evaluator or cache client. Match the active requests
+// against the lock first. Only an exact receipt from a verified install can
+// authenticate the selected identities, including whether dev was present.
+fn check_requests(group: &NixGroup, requests: &[PackageRequest]) -> Result<()> {
+    ensure!(!requests.is_empty(), "empty Nix package group");
+    ensure!(same_source(group)?, "Nix package source pin changed");
+    let system = system()?;
+    let mut records = group.outputs.iter().peekable();
+    let mut paths = BTreeSet::new();
+    for request in requests {
+        let attr = &request.name;
+        let dev = records.next_if(|record| record.output == "dev");
+        let out = records
+            .next()
+            .ok_or_else(|| eyre!("missing nix:{attr} output"))?;
+        ensure!(
+            out.output == "out"
+                && !out.version.is_empty()
+                && !out.version.chars().any(char::is_control)
+                && (request.version == "*" || request.version == out.version),
+            "invalid output or version for nix:{attr}"
+        );
+        for record in dev.into_iter().chain([out]) {
+            ensure!(
+                record.attr == *attr
+                    && record.system == system
+                    && record.version == out.version
+                    && record.drv_path == out.drv_path
+                    && record.drv_path.ends_with(".drv")
+                    && mise_pkg::narinfo_path(&record.drv_path).is_some()
+                    && mise_pkg::narinfo_path(&record.store_path).is_some()
+                    && paths.insert(&record.store_path),
+                "invalid locked output for nix:{attr}"
+            );
+        }
+    }
+    ensure!(
+        records.next().is_none(),
+        "unexpected trailing locked Nix outputs"
+    );
+    Ok(())
+}
+
 pub(super) fn environment(
     group: &NixGroup,
     requests: &[PackageRequest],
 ) -> Result<PackageEnvironment> {
-    resolve(requests, Some(group), None)?;
+    check_requests(group, requests)?;
     file::run_blocking(|| {
         existing(group)?.ok_or_else(|| eyre!("native Nix packages are not installed"))
     })

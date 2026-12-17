@@ -49,6 +49,40 @@ assert_not_contains "cat mise.lock" "$PWD"
 assert_not_contains "cat mise.lock" "[tools."
 assert_not_contains "mise ls --current" "nix:demo"
 cp mise.lock saved.lock
+# Lock inspection and activation must never fetch or re-evaluate nixpkgs.
+# A missing receipt still fails locally, even when network access is enabled.
+mv source.nar saved.nar
+python3 - <<'PY'
+import os
+import socketserver
+import subprocess
+import threading
+
+traffic = []
+
+
+class Trap(socketserver.BaseRequestHandler):
+    def handle(self):
+        traffic.append(self.client_address)
+
+
+with socketserver.TCPServer(("127.0.0.1", 0), Trap) as server:
+    proxy = f"http://127.0.0.1:{server.server_address[1]}"
+    env = dict(os.environ, MISE_OFFLINE="0", RUST_BACKTRACE="0", HTTP_PROXY=proxy, HTTPS_PROXY=proxy,
+               http_proxy=proxy, https_proxy=proxy, NO_PROXY="", no_proxy="")
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    for args in [["pkg", "ls"], ["exec", "--", "true"], ["run", "build"]]:
+        result = subprocess.run(["mise", *args], env=env, capture_output=True, text=True, timeout=20)
+        if args[0] == "pkg":
+            assert result.returncode == 0 and "nix:demo@rolling" in result.stdout, result
+        else:
+            assert result.returncode and "native Nix packages are not installed" in result.stderr, result
+    server.shutdown()
+    assert not traffic, traffic
+PY
+assert_fail "mise lock --check"
+assert_fail "mise install --locked"
+mv saved.nar source.nar
 assert_succeed "mise install --locked --dry-run"
 assert_directory_not_exists "$MISE_NIX_ROOT"
 assert_fail_contains "MISE_NIX_ROOT=/nix mise install --locked" "outside /nix"
