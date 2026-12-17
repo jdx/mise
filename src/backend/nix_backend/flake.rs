@@ -116,6 +116,12 @@ pub async fn resolve(config: Arc<Config>, reference: String, target: Target) -> 
             Target::DevShell => Installable::DevShell((!output.is_empty()).then_some(output)),
         };
         let resolved = root.resolve_installable(&inputs, system, selection)?;
+        if !resolved.ignored_nix_config.is_empty() {
+            warn!(
+                "Ignored untrusted flake settings {}",
+                resolved.ignored_nix_config.join(", ")
+            );
+        }
         let plan = resolved.closure;
         Ok(Resolution {
             program: resolved.program,

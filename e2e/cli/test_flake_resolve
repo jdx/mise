@@ -127,3 +127,30 @@ assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD/nested mise flake resolve p
 assert_succeed "cmp ../pins nested/flake.lock"
 assert_succeed "cmp ../mise-pins mise.lock"
 assert_fail "test -e nested/mise.lock"
+
+# A flake can suggest caches, but it cannot authorize them. Only setting
+# names are suitable for diagnostics. Keep JSON on stdout machine-readable.
+cat >nested/flake.nix <<'NIX'
+{
+  nixConfig = {
+    extra-substituters = [ "https://untrusted-cache.invalid" ];
+    extra-trusted-public-keys = [ "untrusted-key.invalid:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" ];
+  };
+  outputs = { self }: {
+    packages.HOST_SYSTEM.default = derivation {
+      name = "local-only";
+      system = "HOST_SYSTEM";
+      builder = "/never-built";
+    };
+  };
+}
+NIX
+sed "s/HOST_SYSTEM/$system/g" nested/flake.nix >../hinted-flake
+cp ../hinted-flake nested/flake.nix
+assert_succeed "mise flake resolve ./nested --json >../result.json 2>../ignored"
+assert_contains "cat ../ignored" "Ignored untrusted flake settings extra-substituters, extra-trusted-public-keys"
+assert_fail "grep -E 'untrusted-(cache|key)\.invalid' ../ignored ../result.json"
+assert_contains "cat ../result.json" "local-only"
+assert_fail "grep 'Ignored untrusted' ../result.json"
+assert_succeed "cmp ../pins nested/flake.lock"
+assert_succeed "cmp ../mise-pins mise.lock"
