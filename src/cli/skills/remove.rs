@@ -162,12 +162,14 @@ impl SkillsRemove {
                     .iter()
                     .any(|dir| crate::skills::same_dir(dir, &t.dir))
             });
+            // `--global` first: it visits shared directories too, and the
+            // plain sync after it restores what it left out there.
             let mut commands = vec![];
-            if project || global && !shared.is_empty() {
-                commands.push("`mise skills sync --prune`");
-            }
             if global && separate {
                 commands.push("`mise skills sync --prune --global`");
+            }
+            if project || global && !shared.is_empty() {
+                commands.push("`mise skills sync --prune`");
             }
             let commands = commands.join(" and ");
             info!(
