@@ -1695,6 +1695,13 @@ impl Backend for HttpBackend {
         BackendType::Http
     }
 
+    fn configured_lock_url(&self, tv: &ToolVersion, target: &PlatformTarget) -> Option<String> {
+        let raw_opts = tv.request.options();
+        let opts = HttpOptions::new(&raw_opts);
+        self.lock_url_for_target(&opts, tv, target)
+            .map(|(_, url)| url)
+    }
+
     /// A URL template that picks its build with `avx2()` or `libc()` downloads a
     /// different artifact on a no-AVX2 host, so the lockfile key carries the
     /// `baseline` qualifier the way `mise lock` writes it for that variant.

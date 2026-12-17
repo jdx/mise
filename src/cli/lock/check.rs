@@ -564,6 +564,9 @@ impl Lock {
                         backend
                             .locked_entry_error(&tv, &key, locked_platform)
                             .or_else(|| {
+                                backend.locked_url_error(&tv, &target, &key, locked_platform)
+                            })
+                            .or_else(|| {
                                 backend.locked_dependencies_error(
                                     config,
                                     &tv,
