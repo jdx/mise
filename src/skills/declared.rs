@@ -1766,7 +1766,12 @@ pub async fn bump_declared(
             );
             continue;
         }
-        write_bump(bump).await?;
+        if let Err(err) = write_bump(bump).await {
+            // what was written stays only if the whole run succeeds
+            let written = found.bumps.iter().take_while(|b| !std::ptr::eq(*b, bump));
+            put_back(written).await;
+            return Err(err);
+        }
         info!(
             "bumped skill {} version {} -> {}",
             bump.name, bump.old, bump.new
@@ -1795,7 +1800,13 @@ pub async fn upgrade_bumped(
         DeclaredBump::default()
     };
     if !bumped.bumps.is_empty() && !dry_run {
-        *config = Config::reset().await?;
+        match Config::reset().await {
+            Ok(reset) => *config = reset,
+            Err(err) => {
+                put_back(bumped.bumps.iter()).await;
+                return Err(err);
+            }
+        }
     }
     let skip = if dry_run {
         bumped
@@ -1806,7 +1817,16 @@ pub async fn upgrade_bumped(
     } else {
         vec![]
     };
-    let mut upgrade = upgrade_declared_except(config, scope, names, &skip, cutoff, dry_run).await?;
+    let mut upgrade =
+        match upgrade_declared_except(config, scope, names, &skip, cutoff, dry_run).await {
+            Ok(upgrade) => upgrade,
+            Err(err) => {
+                if !dry_run {
+                    put_back(bumped.bumps.iter()).await;
+                }
+                return Err(err);
+            }
+        };
     if dry_run {
         upgrade.upgraded += bumped.bumps.len();
         upgrade.declared = upgrade.declared.max(bumped.bumps.len());
@@ -1819,25 +1839,12 @@ pub async fn upgrade_bumped(
         }
     } else {
         // a skill that is not at its new release stays as it was
-        let mut reverted = false;
-        for b in bumped.bumps.iter().filter(|b| {
+        let failed = bumped.bumps.iter().filter(|b| {
             upgrade
                 .failed_in
                 .contains(&(b.config.clone(), b.name.clone()))
-        }) {
-            let back = SkillBump {
-                old: b.new.clone(),
-                new: b.old.clone(),
-                ..b.clone()
-            };
-            match write_bump(&back).await {
-                Ok(()) => reverted = true,
-                Err(err) => warn!(
-                    "could not put back version {} of skill {}: {err:#}",
-                    b.old, b.name
-                ),
-            }
-        }
+        });
+        let reverted = put_back(failed).await;
         if reverted {
             *config = Config::reset().await?;
         }
@@ -1848,6 +1855,27 @@ pub async fn upgrade_bumped(
         }
     }
     Ok(upgrade)
+}
+
+/// Write back the `version` each of `bumps` replaced, where it is still the one
+/// the bump wrote. Returns whether any went back.
+async fn put_back<'a>(bumps: impl Iterator<Item = &'a SkillBump>) -> bool {
+    let mut reverted = false;
+    for b in bumps {
+        let back = SkillBump {
+            old: b.new.clone(),
+            new: b.old.clone(),
+            ..b.clone()
+        };
+        match write_bump(&back).await {
+            Ok(()) => reverted = true,
+            Err(err) => warn!(
+                "could not put back version {} of skill {}: {err:#}",
+                b.old, b.name
+            ),
+        }
+    }
+    reverted
 }
 
 async fn write_bump(bump: &SkillBump) -> Result<()> {
