@@ -30,52 +30,76 @@ fn signed_shard(mark: Option<&str>) -> Result<Shard> {
 fn signed_preference_and_exact_versions_are_independent() -> Result<()> {
     use super::super::{BackendArg, NixBackend};
     let backend = NixBackend::from_arg(BackendArg::new("jq".into(), Some("nix:jq".into())));
-    let select = |shard: &Shard, version| {
+    let select = |shard: &Shard, version: Option<&str>| {
         Output::select(Source::Embedded, "jq", "linux-x64", version, shard)
     };
+    let listing = |shard| Output::listing(Source::Embedded, "jq", "linux-x64", shard);
     let first = signed_shard(Some("2.0"))?;
     let latest = select(&first, None)?;
     assert_eq!(latest.version(), "2.0");
-    let versions = latest.listing(&first);
-    assert_eq!(versions.len(), 5);
+    assert_eq!(listing(&first)?.versions.len(), 5);
     assert_eq!(
-        backend.catalog_matches(versions.clone(), "1.8", true)?,
+        backend.catalog_matches(listing(&first)?, "1.8", true)?,
         ["1.8"]
     );
     assert_eq!(
-        backend.catalog_matches(versions.clone(), "1", true)?,
+        backend.catalog_matches(listing(&first)?, "1", true)?,
         ["1.8"]
     );
     assert_eq!(
         backend
-            .catalog_matches(versions.clone(), "2", true)?
+            .catalog_matches(listing(&first)?, "2", true)?
             .last()
             .unwrap(),
         "2.0"
     );
-    assert_eq!(backend.catalog_matches(versions, "latest", true)?, ["2.0"]);
+    assert_eq!(
+        backend.catalog_matches(listing(&first)?, "latest", true)?,
+        ["2.0"]
+    );
 
     let changed = signed_shard(Some("edge"))?;
     let other = select(&changed, None)?;
     assert_eq!(other.version(), "edge");
     assert_eq!(
-        backend.catalog_matches(other.listing(&changed), "latest", true)?,
+        backend.catalog_matches(listing(&changed)?, "latest", true)?,
         ["edge"]
     );
     assert!(
         backend
-            .catalog_matches(other.listing(&changed), "2", true)
+            .catalog_matches(listing(&changed)?, "2", true)
             .is_err()
     );
     assert_eq!(
-        backend.catalog_matches(other.listing(&changed), "2.0", true)?,
+        backend.catalog_matches(listing(&changed)?, "2.0", true)?,
         ["2.0"]
     );
     let unmarked = signed_shard(None)?;
     assert!(select(&unmarked, None).is_err());
+    let lock = latest.lock();
     for shard in [&first, &changed, &unmarked] {
-        assert_eq!(select(shard, Some("2.0"))?.identity, latest.identity);
+        let version = backend.catalog_matches(listing(shard)?, "2.0", true)?;
+        assert_eq!(version, ["2.0"]);
+        select(shard, Some(&version[0]))?.check_lock(Some(&lock))?;
     }
+    assert_eq!(
+        backend.catalog_matches(listing(&unmarked)?, "edge", true)?,
+        ["edge"]
+    );
+    assert_eq!(
+        backend.catalog_matches(listing(&unmarked)?, "1", true)?,
+        ["1.8"]
+    );
+    assert!(
+        backend
+            .catalog_matches(listing(&unmarked)?, "2", true)
+            .is_err()
+    );
+    assert!(
+        backend
+            .catalog_matches(listing(&unmarked)?, "latest", true)
+            .is_err()
+    );
     Ok(())
 }
 

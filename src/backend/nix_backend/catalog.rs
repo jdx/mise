@@ -97,6 +97,11 @@ pub(super) struct Output {
     pub(super) identity: String,
 }
 
+pub(super) struct CatalogVersions {
+    pub(super) versions: Vec<String>,
+    pub(super) preferred: Option<String>,
+}
+
 fn target(name: &str, platform: &str) -> Result<(&'static str, &'static str)> {
     match platform {
         "linux-x64" => Ok(("linux-x64", "x86_64-linux")),
@@ -172,12 +177,8 @@ impl Output {
         .await
     }
 
-    pub(super) async fn versions(name: &str, platform: &str) -> Result<Vec<String>> {
-        Self::fetch_with(name, platform, |source, name, platform, shard| {
-            let latest = Self::select(source, name, platform, None, shard)?;
-            Ok(latest.listing(shard))
-        })
-        .await
+    pub(super) async fn versions(name: &str, platform: &str) -> Result<CatalogVersions> {
+        Self::fetch_with(name, platform, Self::listing).await
     }
 
     // Refresh and read once so all candidates and the preference come from
@@ -201,21 +202,39 @@ impl Output {
         source.read(name, system, |shard| read(source, name, platform, shard))
     }
 
-    // Shard storage order carries no release semantics. The backend treats
-    // only the last entry as preferred. Exclude library-only outputs.
-    fn listing(&self, shard: &Shard) -> Vec<String> {
-        let name = &self.record.resolution.attr;
-        shard
+    // A shard can serve exact versions without authorizing a preference.
+    // Keep the signed preference separate from the listing order.
+    fn listing(
+        source: Source,
+        name: &str,
+        platform: &'static str,
+        shard: &Shard,
+    ) -> Result<CatalogVersions> {
+        let preferred = if shard.preferred_install()?.is_some() {
+            Some(
+                Self::select(source, name, platform, None, shard)?
+                    .record
+                    .resolution
+                    .version,
+            )
+        } else {
+            None
+        };
+        let versions = shard
             .versions(name)
-            .filter(|&version| version != "latest" && version != self.version())
+            .filter(|&version| version != "latest" && Some(version) != preferred.as_deref())
             .filter(|version| {
                 ["bin", "out"]
                     .iter()
                     .any(|output| shard.lookup(name, version, output).is_some())
             })
-            .chain(std::iter::once(self.version()))
+            .chain(preferred.as_deref())
             .map(str::to_owned)
-            .collect()
+            .collect();
+        Ok(CatalogVersions {
+            versions,
+            preferred,
+        })
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

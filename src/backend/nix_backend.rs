@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use eyre::{Result, ensure};
+use eyre::{Result, ensure, eyre};
 
 use crate::args::BackendArg;
 use crate::backend::backend_type::BackendType;
@@ -17,7 +17,7 @@ use crate::toolset::{ToolVersion, ToolVersionOptions};
 mod catalog;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod hosted;
-use catalog::Output;
+use catalog::{CatalogVersions, Output};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod install;
@@ -45,15 +45,20 @@ impl NixBackend {
 
     fn catalog_matches(
         &self,
-        mut versions: Vec<String>,
+        listing: CatalogVersions,
         query: &str,
         filter_prereleases: bool,
     ) -> Result<Vec<String>> {
-        // The signed preference is last, even for a nonnumeric version.
+        let CatalogVersions {
+            versions,
+            preferred,
+        } = listing;
         if query == "latest" {
-            return Ok(versions.pop().into_iter().collect());
+            let version = preferred.ok_or_else(|| {
+                eyre!("ambiguous Nix version preference for {}", self.tool_name())
+            })?;
+            return Ok(vec![version]);
         }
-        let preferred = versions.last().cloned();
         let matches = self.fuzzy_match_filter(versions, query, filter_prereleases);
         if matches.len() > 1 && matches.last() != preferred.as_ref() {
             // A prefix: request takes the last candidate. With no matching
@@ -137,6 +142,7 @@ impl Backend for NixBackend {
         Ok(
             Output::versions(&self.tool_name(), &self.get_platform_key())
                 .await?
+                .versions
                 .into_iter()
                 .map(|version| VersionInfo {
                     version,
@@ -146,15 +152,32 @@ impl Backend for NixBackend {
         )
     }
 
-    async fn match_request(
+    async fn list_versions_matching_with_selection_options(
         &self,
-        _config: &Arc<Config>,
-        versions: Vec<String>,
+        config: &Arc<Config>,
         query: &str,
-        _selection_opts: &ToolVersionOptions,
-        filter_prereleases: bool,
+        selection_opts: &ToolVersionOptions,
+        before_date: Option<jiff::Timestamp>,
+        _refresh: bool,
     ) -> Result<Vec<String>> {
-        self.catalog_matches(versions, query, filter_prereleases)
+        Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
+        let order = self.version_order(selection_opts)?;
+        let listing = Output::versions(&self.tool_name(), &self.get_platform_key()).await?;
+        let mut matches = order.order(self.catalog_matches(
+            listing,
+            query,
+            !self.include_prereleases(selection_opts),
+        )?);
+        if let Some(before) = before_date {
+            self.drop_matches_hidden_by_cutoff(config, &mut matches, before, selection_opts, query)
+                .await?;
+            ensure!(
+                query != "latest" || !matches.is_empty(),
+                "the preferred Nix version for {} is newer than the release cutoff",
+                self.tool_name()
+            );
+        }
+        Ok(matches)
     }
 
     async fn resolve_lock_info(
