@@ -63,22 +63,11 @@ local linters = new Mapping<String, Step> {
         effect = "read"
       }
     }
+    // hk's own check, list and fix commands pass `--apply-ignore`, so they
+    // follow .editorconfig (2-space indents, `simplify = true`). Adding `-s`
+    // would make shfmt ignore .editorconfig and reindent with tabs.
     ["shfmt"] = (Builtins.shfmt) {
       match_any = null
-      check_list_files = new CommandSpec {
-        command = """
-files=$(shfmt -l -s {{ files }})
-if [ -n "$files" ]; then
-  echo "$files"
-  exit 1
-fi
-"""
-        effect = "read"
-      }
-      fix = new CommandSpec {
-        command = "shfmt -w -s {{ files }}"
-        effect = "write"
-      }
       glob = bash_glob
       exclude = bash_exclude
     }

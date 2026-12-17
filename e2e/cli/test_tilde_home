@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
 # MISE_TILDE_HOME moves the directory `~` stands for, as under MSYS2 or Cygwin
 # on Windows, where the shell's home is not the user profile mise would
 # otherwise use. Dotfiles deploy there, files there can be tracked and land

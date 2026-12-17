@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016 # the backticks are part of the expected messages
 
 # A table under [vars] or [env] with neither a value nor `required` names the keys mise does not
 # read, instead of only saying that the variable has no value.

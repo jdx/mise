@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
 # A directory with its own .git under a tracked tree is skipped whole:
 # nothing is recorded for it, not its files and not a commit pointer.
 # Capture, status and paths name it and say what to do instead, and

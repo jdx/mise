@@ -9,7 +9,6 @@
 # Waits until the lock record names the task in $HOLDER, so a task can let that
 # task take its lock before starting the nested run that needs it. It expands in
 # the task, not here.
-# shellcheck disable=SC2016
 wait_for_holder='i=0; until grep -qs "\"task\":\"$HOLDER\"" "$MISE_STATE_DIR"/task-locks/*.json; do i=$((i + 1)); [ "$i" -lt 50 ] || break; sleep 0.1; done'
 
 # 1. With one slot, the locked task keeps it while its run entry's task runs.

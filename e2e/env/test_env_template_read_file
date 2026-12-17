@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
 
 # Test basic read_file functionality
 cat <<EOF >test_version.txt

@@ -30,7 +30,6 @@ git -C "$repo" config gpg.format ssh
 # commit <key|unsigned> <marker> [task command]
 commit() {
   local key=$1 marker=$2
-  # shellcheck disable=SC2016 # expanded by the bootstrap task, not here
   local task=${3:-'cat marker > "$HOME/pull-out"'}
   printf '%s' "$marker" >"$repo/marker"
   cat <<EOF >"$repo/mise.toml"

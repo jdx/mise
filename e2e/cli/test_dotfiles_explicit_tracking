@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
 # Deployment and referencing a source never enroll either path in history.
 require_cmd git
 

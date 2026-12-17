@@ -4,7 +4,6 @@
 # repository runs the task from the configuration that just arrived, and a
 # later shared change reaches an existing machine through a pull followed by
 # `mise bootstrap`, which runs the updated task.
-# shellcheck disable=SC2016
 
 require_cmd git
 

@@ -81,7 +81,6 @@ git init -q -b main "$repo"
 git -C "$repo" config user.email ops@example.com
 git -C "$repo" config user.name "mise test"
 git -C "$repo" config gpg.format ssh
-# shellcheck disable=SC2016 # expanded by the bootstrap task, not here
 cat <<'EOF' >"$repo/mise.toml"
 [tasks.bootstrap]
 run = 'test ! -e "$HOME/apply-fail" && echo v1 > "$HOME/pull-out"'

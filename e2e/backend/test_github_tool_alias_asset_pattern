@@ -67,7 +67,6 @@ version = "1.0.0"
 asset_pattern = "definitely-not-a-real-hello-world-asset"
 EOF
 
-# shellcheck disable=SC2016
 tool='hw[asset_pattern=hello-world-1.0.0.tar.gz,bin_path=hello-world-1.0.0/bin,postinstall="chmod +x $MISE_TOOL_INSTALL_PATH/hello-world-1.0.0/bin/hello-world"]@1.0.0'
 assert "mise install --force '$tool'"
 assert "test -d ~/.local/share/mise/installs/hw/1.0.0/hello-world-1.0.0"

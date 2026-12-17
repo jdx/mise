@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
 # Capture and read-only history inspection must not store secret plaintext.
 require_cmd git
 

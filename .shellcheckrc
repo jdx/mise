@@ -4,3 +4,6 @@ disable=SC2088
 disable=SC2129
 disable=SC2164
 disable=SC2317
+# shfmt (`simplify` in .editorconfig) writes a literal string that holds `$`
+# or backticks in single quotes, which is what SC2016 flags.
+disable=SC2016

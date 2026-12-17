@@ -41,5 +41,4 @@ cat >.mise.toml <<EOF
 [env]
 _.source = "source.d/{{ env.SCRIPT }}.s*"
 EOF
-# shellcheck disable=SC2016 # the message names $VAR literally
 assert_fail "SCRIPT=1 mise env -s bash" 'a template or $VAR is part of the glob, which starts after "source.d/"'

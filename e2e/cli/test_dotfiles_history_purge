@@ -2,7 +2,6 @@
 # `mise dot history purge`: erasing one path's saved versions while the other
 # files' checkpoints, IDs, and annotations survive, and refusing to rewrite
 # history the origin already has.
-# shellcheck disable=SC2016
 require_cmd git
 export MISE_HISTORY_NOTIFY=false
 repository="$MISE_STATE_DIR/history/repo.git"

@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
 # A machine variant keeps a separate stream on every machine: sync shares the
 # other files, and never applies one machine's copy on another, even when
 # both machines have the same hostname.
