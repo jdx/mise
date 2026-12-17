@@ -94,9 +94,14 @@ pub(crate) fn recorded_value(digest: &str, options: Option<&str>) -> String {
     }
 }
 
+/// The fingerprint of the options `recorded` was taken with, if any.
+pub(crate) fn recorded_options(recorded: &str) -> Option<&str> {
+    recorded.split_once(OPTIONS).map(|(_, o)| o)
+}
+
 /// Whether `recorded` was taken with the options whose fingerprint is `options`.
 pub(crate) fn same_options(recorded: &str, options: Option<&str>) -> bool {
-    recorded.split_once(OPTIONS).map(|(_, o)| o) == options
+    recorded_options(recorded) == options
 }
 
 /// Set by a command's `--verify` flag, for the rest of the process: lockfile
@@ -229,11 +234,42 @@ pub(crate) fn compare(root: &Path, recorded: &str, options: Option<&str>) -> Res
 
 /// The digest of the files under `root`.
 pub(crate) fn digest(root: &Path) -> Result<String> {
+    digest_with(root, &|path| crate::hash::file_hash_sha256(path, None))
+}
+
+/// The digest of the files under `root`, an install of stand-ins for the
+/// artifacts `lists` describe (see [`mise_archive_list::stand_in`]): each file
+/// holds a placeholder, and counts as the contents the list gives for it.
+pub(crate) fn digest_listed(
+    root: &Path,
+    lists: &[mise_archive_list::ArchiveList],
+) -> Result<String> {
+    digest_with(root, &|path| {
+        use std::io::Read;
+        let mut contents = Vec::new();
+        std::fs::File::open(path)?
+            .take(mise_archive_list::PLACEHOLDER_MAX_LEN as u64 + 1)
+            .read_to_end(&mut contents)?;
+        mise_archive_list::placeholder_index(&contents)
+            .and_then(|(artifact, entry)| lists.get(artifact)?.entries.get(entry)?.sha256.clone())
+            .ok_or_else(|| eyre::eyre!("{} does not come from the artifacts", path.display()))
+    })
+}
+
+/// The digest of the files under `root`, each file's contents hashed by
+/// `file_hash` (sha256, in hex).
+fn digest_with(root: &Path, file_hash: &dyn Fn(&Path) -> Result<String>) -> Result<String> {
     let resolved = std::fs::canonicalize(root)
         .wrap_err_with(|| format!("cannot read the install at {}", root.display()))?;
     let mut records = Vec::new();
-    collect(&resolved, &[root, &resolved], &resolved, &mut records)
-        .wrap_err_with(|| format!("cannot hash the install at {}", root.display()))?;
+    collect(
+        &resolved,
+        &[root, &resolved],
+        &resolved,
+        file_hash,
+        &mut records,
+    )
+    .wrap_err_with(|| format!("cannot hash the install at {}", root.display()))?;
     records.sort_by(|a, b| a.0.cmp(&b.0));
     let mut hasher = Sha256::new();
     for (path, record) in records {
@@ -250,7 +286,13 @@ pub(crate) fn digest(root: &Path) -> Result<String> {
 /// One record: its path, then its kind followed by its remaining fields.
 type Record = (Vec<u8>, Vec<u8>);
 
-fn collect(dir: &Path, roots: &[&Path], root: &Path, records: &mut Vec<Record>) -> Result<()> {
+fn collect(
+    dir: &Path,
+    roots: &[&Path],
+    root: &Path,
+    file_hash: &dyn Fn(&Path) -> Result<String>,
+    records: &mut Vec<Record>,
+) -> Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -267,13 +309,13 @@ fn collect(dir: &Path, roots: &[&Path], root: &Path, records: &mut Vec<Record>) 
             record.extend(link_target(&target, relative.parent(), roots));
             records.push((name, record));
         } else if file_type.is_dir() {
-            collect(&path, roots, root, records)?;
+            collect(&path, roots, root, file_hash, records)?;
             records.push((name, b"d".to_vec()));
         } else if file_type.is_file() {
             let mut record = b"f".to_vec();
             record.extend(execute_bits(&meta));
             record.push(0);
-            record.extend(crate::hash::file_hash_sha256(&path, None)?.as_bytes());
+            record.extend(file_hash(&path)?.as_bytes());
             records.push((name, record));
         } else {
             records.push((name, b"o".to_vec()));

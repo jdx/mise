@@ -5430,6 +5430,13 @@ that GitHub metadata; the replacement is the only source, because this host
 describes only github.com. Rules that reroute only release downloads do not
 change this, and version lists for registry tools still come from this host.
 
+With [`verify_installs`](#verify_installs), `mise lock` also asks the host for
+the list of entries in a platform's release artifact, to record its `tree`
+digest without downloading it. It sends the artifact's sha256 and URL, and only
+for an `https` URL on github.com or a host the aqua registry downloads from, with
+no login or headers of its own (a GitHub token does not count), and not for a
+repository in [`versions_host_exclude`](#versions_host_exclude).
+
 Every request to the host sends the mise version and invoking shell in the
 User-Agent. When mise runs in CI, these requests also send an
 `x-mise-ci: true` header and end the User-Agent with ` ci`, for example
@@ -5479,9 +5486,13 @@ docs = """
 With this on, `mise install` and `mise lock` record a `tree` digest next to each
 platform's `checksum` in `mise.lock`: a hash of every file, executable bit and
 symlink the install unpacks, taken before any `postinstall` hook runs.
-`mise lock` downloads and unpacks each platform's artifacts to record it, so a
-Linux CI job gets a digest even when nobody installs the tool on Linux. The
-deprecated `lockfile_mode = "merge"` records only the platform installed on.
+`mise lock` records it for each platform, so a Linux CI job gets a digest even
+when nobody installs the tool on Linux: from the list of the artifact's entries
+that mise-versions has for a public artifact (marked
+`tree_source = "mise-versions"` until an install without `--locked` confirms
+it), or else by
+downloading and unpacking the artifact. The deprecated
+`lockfile_mode = "merge"` records only the platform installed on.
 
 `mise install` then hashes each tool that is already installed and compares it
 with that digest. A tool whose files differ is reinstalled from its
@@ -5513,8 +5524,9 @@ never sees its name: use this for internal or private repositories while keeping
 versions_host_exclude = ["my-org/*", "other-org/internal-cli"]
 ```
 
-Covers release, tag, contents and attestation lookups of the `github:` backend and
-mise's own releases. A listing already cached while the repository was not excluded
+Covers release, tag, contents and attestation lookups of the `github:` backend,
+the archive lists [`verify_installs`](#verify_installs) asks for (wherever the
+tool's artifacts are downloaded from), and mise's own releases. A listing already cached while the repository was not excluded
 is not reused.
 """
 env = "MISE_VERSIONS_HOST_EXCLUDE"

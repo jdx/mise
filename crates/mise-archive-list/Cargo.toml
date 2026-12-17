@@ -1,0 +1,30 @@
+[package]
+name = "mise-archive-list"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Lists what a release archive holds, entry by entry, as mise extracts it; builds for wasm32"
+repository = "https://github.com/jdx/mise"
+
+# Only pure-Rust decoders, so the crate builds for wasm32-unknown-unknown and
+# mise-versions runs the same code mise does.
+[dependencies]
+bzip2 = "0.6"
+flate2 = "1"
+hex = "0.4"
+jdx-tar = { version = "1.2", default-features = false }
+lzma-rust2 = { version = "0.26", default-features = false, features = [
+  "std",
+  "xz",
+  "encoder",
+] }
+ruzstd = "0.9"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.11"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+serde_json = "1"
+
+[lib]
+doctest = false

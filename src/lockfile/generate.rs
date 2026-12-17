@@ -435,12 +435,18 @@ fn needs_install_tree(
 /// artifacts and tool options, which the merge keeps. A failure is reported and leaves the
 /// digest out: the entry is good without it, and the tool is then not
 /// verified on that platform.
+///
+/// `resolved` says `info` was resolved in this run, so it carries the logins
+/// and headers its downloads need ([`may_ask_for_lists`]). An entry an install
+/// in this run used may have come from `mise.lock`, which records none of
+/// them, so its URLs are never sent to mise-versions.
 async fn record_install_tree(
     tool: &crate::args::BackendArg,
     tv: &ToolVersion,
     platform: &Platform,
     previous: Option<&PlatformInfo>,
     info: &mut PlatformInfo,
+    resolved: bool,
 ) {
     let Ok(backend) = tv.backend() else {
         return;
@@ -463,24 +469,150 @@ async fn record_install_tree(
     let unpacked = async {
         let dir = crate::install_tree::scratch_dir()?;
         let dest = dir.path().join("install");
-        backend
-            .unpack_locked_artifacts(tv, &target, info, &dest)
-            .await?;
-        crate::install_tree::digest(&dest)
+        if resolved
+            && let Some(digest) = listed_install_tree(
+                backend.as_ref(),
+                tv,
+                &target,
+                info,
+                &dir.path().join("listed"),
+                &dest,
+            )
+            .await
+        {
+            return Ok((digest, Some(ChecksumSource::VersionsHost)));
+        }
+        crate::file::remove_all(&dest)?;
+        let artifacts =
+            download_locked_artifacts(&tv.request, info, &dir.path().join("artifacts")).await?;
+        backend.unpack_artifacts(tv, &target, &artifacts, &dest)?;
+        eyre::Ok((crate::install_tree::digest(&dest)?, None))
     };
     // It downloads the tool's artifacts, as `complete_artifact_checksums` does.
     match crate::toolset::with_safe_mode_tool_scope(tool, unpacked).await {
-        Ok(digest) => {
+        Ok((digest, source)) => {
             info.tree = Some(crate::install_tree::recorded_value(
                 &digest,
                 options.as_deref(),
-            ))
+            ));
+            info.tree_source = source;
         }
         Err(err) => warn!(
             "{}: cannot record the tree digest for {}: {err:#}",
             tv.style(),
             target.to_key()
         ),
+    }
+}
+
+/// Whether mise-versions may be asked to list `info`'s artifacts: none is
+/// downloaded with a login, or with headers that are its own, which a
+/// private artifact needs. A forge release asset is downloaded with the
+/// forge's headers for its API URL (`url_api`): the configured token, if
+/// any, which every install of a public release sends too, so those say
+/// nothing about the artifact. An http backend's `headers` option or a vfox
+/// plugin's headers do. Whether each URL may be sent at all is
+/// [`crate::versions_host::may_list_artifact`]'s call.
+pub(crate) fn may_ask_for_lists(info: &PlatformInfo) -> bool {
+    let public = |download_url: &Option<crate::lockfile::LoginUrl>,
+                  download_url_api: &Option<crate::lockfile::LoginUrl>,
+                  headers: &Option<DownloadHeaders>,
+                  url_api: Option<&str>| {
+        download_url.is_none()
+            && download_url_api.is_none()
+            && match headers {
+                None => true,
+                Some(DownloadHeaders::Client(_)) => url_api.is_some(),
+                Some(DownloadHeaders::Plugin(_)) => false,
+            }
+    };
+    public(
+        &info.download_url,
+        &info.download_url_api,
+        &info.download_headers,
+        info.url_api.as_deref(),
+    ) && info.additional_artifacts.iter().all(|a| {
+        public(
+            &a.download_url,
+            &a.download_url_api,
+            &a.download_headers,
+            a.url_api.as_deref(),
+        )
+    })
+}
+
+/// The tree digest of `info`'s artifacts on `target`, from the lists of their
+/// entries mise-versions has ([`crate::versions_host::archive_list`]), without
+/// downloading them: each is rebuilt under `dir` with the same entries holding
+/// placeholders ([`mise_archive_list::stand_in`]), unpacked into `dest` by the
+/// backend's own install code, and hashed as the contents the lists give.
+/// `None` when mise-versions does not have every list, or may not be asked
+/// ([`may_ask_for_lists`]): an artifact with no sha256, a login, headers of
+/// its own, a URL it may not be sent
+/// ([`crate::versions_host::may_list_artifact`]), or a tool from a repository
+/// in `versions_host_exclude`, wherever its artifacts are downloaded from.
+async fn listed_install_tree(
+    backend: &dyn crate::backend::Backend,
+    tv: &ToolVersion,
+    target: &PlatformTarget,
+    info: &PlatformInfo,
+    dir: &std::path::Path,
+    dest: &std::path::Path,
+) -> Option<String> {
+    // The URL check only sees github.com downloads; a tool of an excluded
+    // repository may download from another host, and stays private there too.
+    if !may_ask_for_lists(info)
+        || mise_util::versions_host::backend_excluded(&backend.ba().full_without_opts())
+    {
+        return None;
+    }
+    let mut artifacts = vec![(info.url.as_deref()?, info.checksum.as_deref()?)];
+    for artifact in &info.additional_artifacts {
+        artifacts.push((artifact.url.as_str(), artifact.checksum.as_deref()?));
+    }
+    // Named as `download_locked_artifacts` names the downloads: the install
+    // reads a format and a binary's name off the file name.
+    let paths: Vec<std::path::PathBuf> = artifacts
+        .iter()
+        .enumerate()
+        .map(|(index, (url, _))| {
+            dir.join(index.to_string())
+                .join(crate::backend::static_helpers::get_filename_from_url(url))
+        })
+        .collect();
+    let formats = backend.artifact_formats(tv, target, &paths);
+    let mut lists = Vec::with_capacity(artifacts.len());
+    for (index, (((url, checksum), path), format)) in
+        artifacts.iter().zip(&paths).zip(formats).enumerate()
+    {
+        let sha256 = checksum.strip_prefix("sha256:")?;
+        let format = mise_archive_list::Format::from_name(&format.to_string())?;
+        let list = crate::versions_host::archive_list(sha256, format, url).await?;
+        let written = mise_archive_list::stand_in(index, &list)
+            .map_err(eyre::Report::from)
+            .and_then(|bytes| {
+                crate::file::create_dir_all(path.parent().unwrap())?;
+                crate::file::write(path, bytes)
+            });
+        if let Err(err) = written {
+            debug!("mise lock: cannot rebuild {url} from its list: {err:#}");
+            return None;
+        }
+        lists.push(list);
+    }
+    let digest = backend
+        .unpack_artifacts(tv, target, &paths, dest)
+        .and_then(|()| crate::install_tree::digest_listed(dest, &lists));
+    match digest {
+        Ok(digest) => Some(digest),
+        Err(err) => {
+            debug!(
+                "mise lock: cannot take {}'s tree digest for {} from mise-versions' lists: {err:#}",
+                tv.style(),
+                target.to_key()
+            );
+            None
+        }
     }
 }
 
@@ -1246,6 +1378,7 @@ pub async fn generate(
         tasks.spawn(async move {
             let _permit = semaphore.acquire().await?;
             let tool = ba.clone();
+            let resolved = actual.is_none();
             let mut resolution = if let Some((info, conda)) = actual {
                 (
                     crate::toolset::install_state::state_short(&ba.short).into_owned(),
@@ -1281,7 +1414,15 @@ pub async fn generate(
                     eyre::Ok(())
                 };
                 crate::toolset::with_safe_mode_tool_scope(&tool, checksums).await?;
-                record_install_tree(&tool, &tv, &resolution.3, previous_info.as_ref(), info).await;
+                record_install_tree(
+                    &tool,
+                    &tv,
+                    &resolution.3,
+                    previous_info.as_ref(),
+                    info,
+                    resolved,
+                )
+                .await;
                 if let Some(old) = previous_info {
                     preserve_legacy_metadata(&old, info);
                 }

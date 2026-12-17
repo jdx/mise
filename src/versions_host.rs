@@ -187,6 +187,155 @@ fn gunzip_text(gz: &[u8], limit: usize) -> eyre::Result<String> {
     );
     Ok(raw)
 }
+/// The download hosts of the vendored aqua registry, sorted (`build.rs`).
+static ARCHIVE_LIST_HOSTS: &[&str] = include!(concat!(env!("OUT_DIR"), "/archive_list_hosts.rs"));
+
+/// Whether mise may ask mise-versions to list the artifact at `url`: one on
+/// GitHub or on a host the aqua registry downloads from, over https, with no
+/// login, port, query or fragment, and not from a repository in
+/// `versions_host_exclude`. Others may be private, and their URLs are never
+/// sent: a query is how a signed URL carries its credential.
+pub(crate) fn may_list_artifact(url: &str) -> bool {
+    !url.contains(['?', '#'])
+        && mise_archive_list::allowed_url(url, ARCHIVE_LIST_HOSTS)
+        && !github_url_excluded(url)
+}
+
+/// Whether `url` is a github.com download of a repository that
+/// `versions_host_exclude` keeps away from mise-versions.
+fn github_url_excluded(url: &str) -> bool {
+    let Some(path) = url
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split_once('/'))
+        .filter(|(host, _)| host.eq_ignore_ascii_case("github.com"))
+        .map(|(_, path)| path)
+    else {
+        return false;
+    };
+    let mut parts = path.split('/');
+    match (parts.next(), parts.next()) {
+        (Some(owner), Some(repo)) => backend_excluded(&format!("github:{owner}/{repo}")),
+        _ => false,
+    }
+}
+
+/// What mise-versions knows of the artifact at `url` whose sha256 is `sha256`
+/// (hex), read as `format`: the list of its entries
+/// ([`mise_archive_list::ArchiveList`]), or `None` when it has none. One it has
+/// not listed yet is queued there, for the next request. Any failure is `None`
+/// too: the caller then unpacks the artifact itself.
+pub(crate) async fn archive_list(
+    sha256: &str,
+    format: mise_archive_list::Format,
+    url: &str,
+) -> Option<mise_archive_list::ArchiveList> {
+    let ctx = VersionsHostLogContext::archive_list(sha256);
+    let settings = Settings::get();
+    if settings.prefer_offline() || !settings.use_versions_host {
+        log_versions_host_trace(ctx, "disabled", "fallback=true");
+        return None;
+    }
+    if !may_list_artifact(url) {
+        log_versions_host_trace(ctx, "not_allowed", "fallback=true");
+        return None;
+    }
+
+    static CACHE: LazyLock<Mutex<ListCache>> = LazyLock::new(Default::default);
+    let key = format!("{sha256}:{}", format.name());
+    if let Some(found) = CACHE.lock().await.lists.get(&key) {
+        return found.clone();
+    }
+    let found = match HTTP_FETCH
+        .get_text_request(archive_list_url(sha256, format, url))
+        .headers(&VERSIONS_HOST_HEADERS)
+        .retries(VERSION_LIST_RETRIES)
+        .send()
+        .await
+    {
+        Ok(body) => match parse_archive_list(&body, sha256, format) {
+            Ok(list) => {
+                log_versions_host_trace(ctx, "success", &format!("entries={}", list.entries.len()));
+                Some(list)
+            }
+            // A 202 (queued) answers with a status, not a list.
+            Err(err) => {
+                log_versions_host_trace(
+                    ctx,
+                    "not_listed",
+                    &format!("fallback=true error={}", log_value(&err.to_string())),
+                );
+                None
+            }
+        },
+        Err(err) => {
+            let status = http::error_code(&err).unwrap_or(0);
+            log_versions_host_trace(ctx, "failed", &format!("status={status} fallback=true"));
+            None
+        }
+    };
+    CACHE.lock().await.keep(key, &found);
+    found
+}
+
+/// Answers [`archive_list`] already had in this process. Lists are kept up to
+/// [`ListCache::MAX_ENTRIES`] entries in all, as much as one list may hold; a
+/// list past that is not kept, and asked for again if it is needed again.
+#[derive(Default)]
+struct ListCache {
+    lists: HashMap<String, Option<mise_archive_list::ArchiveList>>,
+    entries: usize,
+}
+
+impl ListCache {
+    const MAX_ENTRIES: usize = 200_000;
+
+    fn keep(&mut self, key: String, found: &Option<mise_archive_list::ArchiveList>) {
+        let entries = found.as_ref().map_or(0, |list| list.entries.len());
+        // Two lookups of one artifact may both have missed: count it once.
+        if self.lists.contains_key(&key) || self.entries + entries > Self::MAX_ENTRIES {
+            return;
+        }
+        self.entries += entries;
+        self.lists.insert(key, found.clone());
+    }
+}
+
+/// The list in `body`, checked to be of the artifact asked for, read as asked,
+/// in the list format this mise reads.
+fn parse_archive_list(
+    body: &str,
+    sha256: &str,
+    format: mise_archive_list::Format,
+) -> eyre::Result<mise_archive_list::ArchiveList> {
+    let list: mise_archive_list::ArchiveList = serde_json::from_str(body)?;
+    list.check_limits()?;
+    eyre::ensure!(
+        list.v == mise_archive_list::VERSION,
+        "list format v{}",
+        list.v
+    );
+    eyre::ensure!(
+        list.sha256.eq_ignore_ascii_case(sha256),
+        "list of another artifact"
+    );
+    eyre::ensure!(list.format == format.name(), "list read as {}", list.format);
+    Ok(list)
+}
+
+fn archive_list_url(sha256: &str, format: mise_archive_list::Format, url: &str) -> String {
+    let mut endpoint = reqwest::Url::parse(&format!(
+        "https://mise-versions.jdx.dev/api/archive-list/v{}/sha256/{}",
+        mise_archive_list::VERSION,
+        sha256.to_ascii_lowercase()
+    ))
+    .expect("a valid URL");
+    endpoint
+        .query_pairs_mut()
+        .append_pair("format", format.name())
+        .append_pair("url", url);
+    endpoint.to_string()
+}
+
 fn python_precompiled_url(file: &str) -> String {
     format!("https://mise-versions.jdx.dev/data/{file}")
 }
@@ -197,6 +346,113 @@ fn version_list_url(tool: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_public_artifact_urls_are_sent_for_listing() {
+        assert!(may_list_artifact(
+            "https://github.com/jdx/mise/releases/download/v1/mise.tar.gz"
+        ));
+        assert!(may_list_artifact(
+            "https://dl.k8s.io/release/v1.30.0/bin/linux/amd64/kubectl"
+        ));
+        assert!(!may_list_artifact(
+            "https://internal.example.com/tool.tar.gz"
+        ));
+        assert!(!may_list_artifact(
+            "https://ci:token@github.com/o/r/releases/download/v1/x.tar.gz"
+        ));
+        assert!(!may_list_artifact(
+            "http://github.com/o/r/releases/download/v1/x.tar.gz"
+        ));
+        // A signed URL carries its credential in the query.
+        assert!(!may_list_artifact(
+            "https://github.com/o/r/releases/download/v1/x.tar.gz?token=secret"
+        ));
+        assert!(!may_list_artifact(
+            "https://dl.k8s.io/release/v1.30.0/bin/linux/amd64/kubectl#frag"
+        ));
+    }
+
+    #[test]
+    fn the_list_cache_keeps_one_lists_worth_of_entries() {
+        let list = |entries: usize| {
+            Some(mise_archive_list::ArchiveList {
+                v: mise_archive_list::VERSION,
+                format: "tar".into(),
+                sha256: String::new(),
+                entries: vec![
+                    mise_archive_list::Entry {
+                        path: "d/".into(),
+                        kind: mise_archive_list::Kind::Dir,
+                        mode: None,
+                        target: None,
+                        sha256: None,
+                        appledouble: false,
+                    };
+                    entries
+                ],
+            })
+        };
+        let mut cache = ListCache::default();
+        cache.keep("a".into(), &list(ListCache::MAX_ENTRIES - 1));
+        cache.keep("b".into(), &list(2));
+        cache.keep("c".into(), &None);
+        cache.keep("d".into(), &list(1));
+        // The same answer again is not counted again, with room to spare too.
+        let mut roomy = ListCache::default();
+        roomy.keep("x".into(), &list(1));
+        roomy.keep("x".into(), &list(1));
+        assert_eq!(roomy.entries, 1);
+        cache.keep("c".into(), &list(1));
+        cache.keep("d".into(), &list(1));
+        assert!(cache.lists["c"].is_none());
+        assert!(cache.lists.contains_key("a"));
+        assert!(!cache.lists.contains_key("b"));
+        assert!(cache.lists.contains_key("c"));
+        assert!(cache.lists.contains_key("d"));
+        assert_eq!(cache.entries, ListCache::MAX_ENTRIES);
+    }
+
+    #[test]
+    fn the_aqua_hosts_are_built_in() {
+        assert!(ARCHIVE_LIST_HOSTS.len() > 20);
+        assert!(ARCHIVE_LIST_HOSTS.is_sorted());
+    }
+
+    #[test]
+    fn a_list_must_be_of_the_artifact_asked_for() {
+        let list = mise_archive_list::list(mise_archive_list::Format::Raw, b"bin").unwrap();
+        let body = serde_json::to_string(&list).unwrap();
+        let format = mise_archive_list::Format::Raw;
+        assert!(parse_archive_list(&body, &list.sha256, format).is_ok());
+        assert!(parse_archive_list(&body, &list.sha256.to_uppercase(), format).is_ok());
+        assert!(parse_archive_list(&body, &"0".repeat(64), format).is_err());
+        assert!(parse_archive_list(&body, &list.sha256, mise_archive_list::Format::Gz).is_err());
+        assert!(parse_archive_list(r#"{"status":"queued"}"#, &list.sha256, format).is_err());
+        let newer = body.replacen("\"v\":1", "\"v\":2", 1);
+        assert!(parse_archive_list(&newer, &list.sha256, format).is_err());
+        // No larger than a list mise would make itself.
+        let huge = body.replacen(
+            "\"path\":\"\"",
+            &format!("\"path\":\"{}\"", "a".repeat(17 << 20)),
+            1,
+        );
+        assert!(huge.len() > 17 << 20);
+        assert!(parse_archive_list(&huge, &list.sha256, format).is_err());
+    }
+
+    #[test]
+    fn the_listing_url_names_the_artifact() {
+        let url = archive_list_url(
+            "ABCD",
+            mise_archive_list::Format::TarGz,
+            "https://github.com/o/r/releases/download/v1/x y.tar.gz",
+        );
+        assert_eq!(
+            url,
+            "https://mise-versions.jdx.dev/api/archive-list/v1/sha256/abcd?format=tar.gz&url=https%3A%2F%2Fgithub.com%2Fo%2Fr%2Freleases%2Fdownload%2Fv1%2Fx+y.tar.gz"
+        );
+    }
 
     #[test]
     fn test_python_is_left_to_its_own_listing() {

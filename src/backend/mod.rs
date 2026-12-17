@@ -1831,10 +1831,10 @@ pub trait Backend: Debug + Send + Sync {
             return InstalledTree::NotVerified("its backend is not covered");
         }
         let key = self.get_platform_key_for(tv);
-        let Some(recorded) = tv
+        let Some(info) = tv
             .lock_platforms
             .get(&key)
-            .and_then(|info| info.tree.as_deref())
+            .filter(|info| info.tree.is_some())
         else {
             return InstalledTree::NotVerified("mise.lock records no tree digest; run `mise lock`");
         };
@@ -1843,8 +1843,16 @@ pub trait Backend: Debug + Send + Sync {
         } else {
             "reinstalling"
         };
+        let recorded = info.tree.as_deref().unwrap_or_default();
         let options = install_tree::options_fingerprint(tv);
         match install_tree::compare(&tv.install_path(), recorded, options.as_deref()) {
+            // A digest no install has confirmed only says what mise-versions
+            // listed: the install is kept, but not reported as verified.
+            Ok(install_tree::Comparison::Matches) if info.tree_source.is_some() => {
+                InstalledTree::NotVerified(
+                    "it matches a tree digest from mise-versions that no install has confirmed yet",
+                )
+            }
             Ok(install_tree::Comparison::Matches) => InstalledTree::Verified,
             Ok(install_tree::Comparison::UnknownFormat) => {
                 InstalledTree::NotVerified("mise.lock records a tree digest this mise cannot check")
@@ -1852,6 +1860,18 @@ pub trait Backend: Debug + Send + Sync {
             Ok(install_tree::Comparison::OtherOptions) => InstalledTree::NotVerified(
                 "mise.lock records its tree digest for other tool options; run `mise lock`",
             ),
+            // Nor does a mismatch with one prove the files wrong: the list may
+            // be. A forced reinstall would remove a working install before
+            // fetching its replacement, so it is kept and reported instead.
+            Ok(install_tree::Comparison::Differs(actual)) if info.tree_source.is_some() => {
+                warn!(
+                    "{}: the installed files differ from the tree digest mise-versions gave for {key} ({recorded}, found {actual}), which no install has confirmed; keeping the install, run `mise install --force` without `--locked` to reinstall it from its checked artifacts and record its digest",
+                    tv.style()
+                );
+                InstalledTree::NotVerified(
+                    "its files differ from a tree digest from mise-versions that no install has confirmed yet",
+                )
+            }
             Ok(install_tree::Comparison::Differs(actual)) => {
                 warn!(
                     "{}: the installed files differ from mise.lock (tree {recorded} for {key}, found {actual}); {next}",
@@ -1896,44 +1916,78 @@ pub trait Backend: Debug + Send + Sync {
             && recorded != digest
         {
             // `mise lock` keeps a digest while the artifact is unchanged, so
-            // the one to record is this install's, by an unlocked install.
-            let next = if ctx.locked {
-                "run `mise install` without `--locked` to record it"
-            } else {
-                "recording the new one"
+            // the one to record is this install's, by an unlocked install. A
+            // plain one reinstalls a tool that differs from a digest an install
+            // computed, but keeps one that differs from a digest mise-versions
+            // gave, so that takes `--force`.
+            let next = match (ctx.locked, info.tree_source) {
+                (false, _) => "recording the new one",
+                (true, None) => "run `mise install` without `--locked` to record it",
+                (true, Some(_)) => "run `mise install --force` without `--locked` to record it",
             };
-            warn!(
-                "{style}: mise.lock records tree {recorded} for {key}, but this install unpacked {digest}; {next}"
-            );
+            match info.tree_source {
+                // The artifacts passed their checksums, so what they unpack to
+                // here is right and the digest mise-versions gave is not.
+                Some(source) => warn!(
+                    "{style}: the tree digest {source} gave for {key} ({recorded}) does not match the files this install unpacked from the same artifacts ({digest}); {next}"
+                ),
+                None => warn!(
+                    "{style}: mise.lock records tree {recorded} for {key}, but this install unpacked {digest}; {next}"
+                ),
+            }
         }
         // A locked install changes nothing mise.lock records.
         if ctx.locked && info.tree.is_some() {
             return;
         }
+        // Computed here from the artifacts: a digest from mise-versions that
+        // matched is now confirmed.
         info.tree = Some(digest);
+        info.tree_source = None;
     }
 
     /// Whether `mise.lock` can record the digest of the files an install of
     /// `tv` unpacks (`tree`, see [`crate::install_tree`]). Only for a backend
     /// whose install does nothing to its files but unpack the artifacts the
     /// lockfile records, and that unpacks them the same way for any platform in
-    /// [`Self::unpack_locked_artifacts`].
+    /// [`Self::unpack_artifacts`].
     fn records_install_tree(&self, _tv: &ToolVersion) -> bool {
         false
     }
 
-    /// Unpack the artifacts `info` records into `dest` as an install of `tv` on
-    /// `target` lays them out, for `mise lock` to record their digest. Each
-    /// artifact must match the checksum `info` has for it. Only called when
-    /// [`Self::records_install_tree`] is true.
-    async fn unpack_locked_artifacts(
+    /// Unpack `artifacts`, the files of the artifacts a lock entry records (the
+    /// main one, then the additional ones, each named as an install names its
+    /// download), into `dest` as an install of `tv` on `target` lays them out,
+    /// for `mise lock` to record their digest. They are the downloads, or
+    /// stand-ins with the same entries (see [`crate::install_tree`]). Only
+    /// called when [`Self::records_install_tree`] is true.
+    fn unpack_artifacts(
         &self,
         _tv: &ToolVersion,
         _target: &PlatformTarget,
-        _info: &PlatformInfo,
+        _artifacts: &[PathBuf],
         _dest: &Path,
     ) -> Result<()> {
         bail!("{} cannot unpack its artifacts for mise lock", self.id())
+    }
+
+    /// The formats [`Self::unpack_artifacts`] reads `artifacts` as, on
+    /// `target`: what each file's name says, unless the backend's options say
+    /// otherwise.
+    fn artifact_formats(
+        &self,
+        _tv: &ToolVersion,
+        _target: &PlatformTarget,
+        artifacts: &[PathBuf],
+    ) -> Vec<crate::file::ExtractionFormat> {
+        artifacts
+            .iter()
+            .map(|path| {
+                crate::file::ExtractionFormat::from_file_name(
+                    &path.file_name().unwrap_or_default().to_string_lossy(),
+                )
+            })
+            .collect()
     }
 
     /// Confirm a newly installed version still satisfies its request after

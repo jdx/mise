@@ -32,6 +32,23 @@ fn main() -> Result<()> {
     let aqua_registry = load_aqua_registry()?;
     codegen_registry(&aqua_registry.packages);
     codegen_aqua_standard_registry(&aqua_registry)?;
+    codegen_archive_list_hosts()?;
+    Ok(())
+}
+
+/// The download hosts of the vendored aqua registry, which `mise lock` may ask
+/// mise-versions to list artifacts from (see `src/versions_host.rs`).
+fn codegen_archive_list_hosts() -> Result<()> {
+    let registry = fs::read_to_string("vendor/aqua-registry/registry.yml")?;
+    let hosts = mise_archive_list::registry_hosts(&registry);
+    if hosts.len() < 20 {
+        return Err(eyre!(
+            "vendor/aqua-registry/registry.yml names only {} download hosts",
+            hosts.len()
+        ));
+    }
+    let out = Path::new(&env::var("OUT_DIR")?).join("archive_list_hosts.rs");
+    fs::write(out, format!("&{hosts:?}"))?;
     Ok(())
 }
 

@@ -148,6 +148,18 @@ impl<'a> VersionsHostLogContext<'a> {
         }
     }
 
+    /// The archive list of the artifact whose sha256 is `digest`.
+    pub fn archive_list(digest: &'a str) -> Self {
+        Self {
+            endpoint: "archive_list",
+            tool: None,
+            repo: None,
+            tag: None,
+            digest: Some(digest),
+            page: None,
+        }
+    }
+
     fn github_release(repo: &'a str, tag: &'a str) -> Self {
         Self {
             endpoint: "github_release",

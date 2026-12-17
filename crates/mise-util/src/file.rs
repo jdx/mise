@@ -3564,6 +3564,25 @@ fn is_appledouble_name(path: &Path) -> bool {
         .is_some_and(|described| !matches!(described, "" | "." | ".."))
 }
 
+thread_local! {
+    static MERGE_APPLEDOUBLE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Run `f`, whose tar extractions on this thread remove AppleDouble sidecars on macOS too, as
+/// they do elsewhere, instead of folding them into the files they describe. For unpacking an
+/// artifact only to take its digest: folding them in would apply a stand-in's made-up
+/// attributes, and the digest does not hold attributes anyway.
+pub fn without_appledouble_merge<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MERGE_APPLEDOUBLE.set(self.0);
+        }
+    }
+    let _restore = Restore(MERGE_APPLEDOUBLE.replace(false));
+    f()
+}
+
 /// The AppleDouble sidecars under `dir`, each with the file it describes: files named
 /// `._<name>` next to an existing `<name>` that start with the AppleDouble magic number. A
 /// file that is not valid AppleDouble, or that has no file to describe, is not one. A
@@ -3599,14 +3618,19 @@ fn appledouble_sidecars(dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
 /// file it describes. Elsewhere the sidecars carry nothing a tool reads, and removing them
 /// makes an unpack leave the same files on every OS, which `mise.lock` install digests rely
 /// on.
-#[cfg(not(target_os = "macos"))]
-fn merge_appledouble_files(dir: &Path) -> Result<()> {
+fn remove_appledouble_files(dir: &Path) -> Result<()> {
     for (sidecar, _) in appledouble_sidecars(dir)? {
         if let Err(e) = remove_file(&sidecar) {
             warn!("failed to remove {}: {e:#}", display_path(&sidecar));
         }
     }
     Ok(())
+}
+
+/// Off macOS the sidecars are removed: see [`remove_appledouble_files`].
+#[cfg(not(target_os = "macos"))]
+fn merge_appledouble_files(dir: &Path) -> Result<()> {
+    remove_appledouble_files(dir)
 }
 
 /// Folds each AppleDouble sidecar under `dir` into the file it describes and removes it, as
@@ -3617,6 +3641,9 @@ fn merge_appledouble_files(dir: &Path) -> Result<()> {
 fn merge_appledouble_files(dir: &Path) -> Result<()> {
     use std::ffi::CString;
 
+    if !MERGE_APPLEDOUBLE.get() {
+        return remove_appledouble_files(dir);
+    }
     for (sidecar, target) in appledouble_sidecars(dir)? {
         let from = CString::new(sidecar.as_os_str().as_bytes())?;
         let to = CString::new(target.as_os_str().as_bytes())?;
