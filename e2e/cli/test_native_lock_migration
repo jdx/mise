@@ -90,3 +90,17 @@ assert_succeed "env MISE_ENV=dev mise --cd variants lock --local"
 assert_contains "cat variants/mise.dev.local.lock" "app/project"
 assert_contains "cat variants/mise.dev.local.lock" ".project"
 assert_succeed "env MISE_ENV=dev mise --cd variants lock --local --check"
+
+# Removing the child environment file leaves both overlays at the root.
+unlink variants/app/mise.dev.toml
+assert_succeed "env MISE_ENV=dev mise --cd variants lock --local --check"
+printf '[packages]\nexample = "==1.0"\n' >variants/app/mise.toml
+assert_succeed "env MISE_ENV=dev mise --cd variants lock --local"
+assert_succeed "env MISE_ENV=dev mise --cd variants lock --local --check"
+
+# The same pair cannot vouch for an unrelated project in this shared file.
+sed 's|\.project\.|."foreign/project".|g' variants/mise.dev.local.lock >foreign.lock
+cp foreign.lock variants/mise.dev.local.lock
+cp repo/web/mise.toml variants/app/mise.toml
+assert_fail_contains "env MISE_ENV=dev mise --cd variants lock --local" "untrusted group"
+assert_succeed "cmp foreign.lock variants/mise.dev.local.lock"

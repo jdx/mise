@@ -153,7 +153,7 @@ impl Plan {
             }
             ensure!(
                 current == change.before.as_ref(),
-                "native package lock changed concurrently in {}. Retry the command",
+                "native package lock changed concurrently or contains an untrusted group in {}. Check the lockfile and config trust before retrying",
                 path.display()
             );
             let platform = Platform::current().to_key();

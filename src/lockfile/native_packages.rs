@@ -135,6 +135,20 @@ fn trusted_child_groups(config: &Config, base: &Path, path: &Path, locks: &Nativ
         if super::symlink_below(base, &child).is_some() || !is_trusted(&child) {
             continue;
         }
+        // A child can inherit both the environment and the local overlay.
+        // Only an active, trusted ancestor declaration can supply that
+        // environment when neither file names one itself.
+        let inherited_env = config.config_files.iter().find_map(|(file, decl)| {
+            let parent = project_by_name(file);
+            (!decl.packages().is_empty()
+                && !super::is_local_config(file)
+                && super::extract_env_from_config_path(file).is_some()
+                && parent != child
+                && child.starts_with(&parent)
+                && is_trusted(&parent)
+                && trusted_config(file))
+            .then_some(file.as_path())
+        });
         let owns = config_paths_in_dir(&child).into_iter().any(|file| {
             if super::is_local_config(&file)
                 || !trusted_config(&file)
@@ -154,7 +168,13 @@ fn trusted_child_groups(config: &Config, base: &Path, path: &Path, locks: &Nativ
                     super::is_local_config(&overlay)
                         && trusted_config(&overlay)
                         && path.file_name().is_some_and(|name| {
-                            name == crate::packages::inherited_local_name(&file, &overlay).as_str()
+                            let variant = if super::extract_env_from_config_path(&overlay).is_some()
+                            {
+                                overlay.as_path()
+                            } else {
+                                inherited_env.unwrap_or(&overlay)
+                            };
+                            name == crate::packages::inherited_local_name(&file, variant).as_str()
                         })
                 })
         });
