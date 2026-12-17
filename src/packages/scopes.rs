@@ -1,5 +1,6 @@
 //! Select package groups for the command and each task's owning project.
 use super::Scope;
+use crate::config::config_file::ConfigFile;
 use crate::config::{Config, Settings, SettingsExt};
 use crate::task::task_list::GlobalTasks;
 use crate::task::{Task, TaskLoadContext};
@@ -112,12 +113,8 @@ async fn collect_scopes(
         {
             // The hierarchy loader reads from disk. Resolve each inheriting
             // child against the proposed document before publishing any lock.
-            if let Discovery::Edit(path) = discovery
-                && view.config_files.contains_key(path)
-            {
-                let mut files = view.config_files.clone();
-                files[path] = config.config_files[path].clone();
-                view = view.with_config_files(files);
+            if let Discovery::Edit(path) = discovery {
+                view = edited_view(config, view, path);
             }
             let roots = match discovery {
                 Discovery::Lock { global, local } => Scope::project_for(&view, global, local)?,
@@ -195,10 +192,31 @@ async fn collect_scopes(
         } else {
             None
         };
+        // A local task or template can hide a shared group of the same name.
+        let shared = if let Discovery::Edit(path) = discovery
+            && !crate::lockfile::is_local_config(path)
+        {
+            Some(
+                config
+                    .tasks_with_context(Some(&TaskLoadContext {
+                        shared_only: true,
+                        globals: if crate::config::is_global_config(path) {
+                            GlobalTasks::Only
+                        } else {
+                            GlobalTasks::Exclude
+                        },
+                        ..context.clone()
+                    }))
+                    .await?,
+            )
+        } else {
+            None
+        };
         let mut inherited = BTreeSet::new();
         for task in tasks
             .iter()
             .chain(globals.iter())
+            .chain(shared.iter())
             .flat_map(|tasks| tasks.values())
         {
             // An inherited task without its own requirements still runs
@@ -219,6 +237,10 @@ async fn collect_scopes(
                 && !projects.contains_key(dir)
                 && let Some(view) = task_config(config, task).await?
             {
+                let view = match discovery {
+                    Discovery::Edit(path) => edited_view(config, view, path),
+                    _ => view,
+                };
                 let roots = match discovery {
                     Discovery::Lock { global, local } => Scope::project_for(&view, global, local)?,
                     Discovery::Install | Discovery::Edit(_) => Scope::project(&view)?,
@@ -282,6 +304,48 @@ async fn collect_scopes(
         prune_projects(config, views, global, local, &seen, &mut result)?;
     }
     Ok(result)
+}
+
+impl Config {
+    /// Replace an existing file in place. ConfigMap is highest precedence
+    /// first, so a new file follows overrides and any descendant configs.
+    pub fn with_package_edit(
+        &self,
+        path: &std::path::Path,
+        next: Arc<dyn ConfigFile>,
+    ) -> Arc<Config> {
+        let mut files = self.config_files.clone();
+        if let Some(file) = files.get_mut(path) {
+            *file = next;
+        } else {
+            let root = next.config_root();
+            let index = files
+                .iter()
+                .take_while(|(p, file)| {
+                    crate::config::is_override_config(p) || file.config_root().starts_with(&root)
+                })
+                .count();
+            files.shift_insert(index, path.to_owned(), next);
+        }
+        self.with_config_files(files)
+    }
+}
+
+fn edited_view(config: &Config, view: Arc<Config>, path: &std::path::Path) -> Arc<Config> {
+    let next = &config.config_files[path];
+    // A new file is visible to descendants. Never inject an existing
+    // config omitted by discovery or a proposal from an unrelated project.
+    if view.config_files.contains_key(path)
+        || (matches!(path.try_exists(), Ok(false))
+            && view
+                .project_root
+                .as_ref()
+                .is_some_and(|dir| dir.starts_with(next.config_root())))
+    {
+        view.with_package_edit(path, next.clone())
+    } else {
+        view
+    }
 }
 
 fn prune_projects<'a>(
@@ -393,4 +457,40 @@ pub(crate) fn inherited_candidates(config: &Config, file: &std::path::Path) -> V
                 .then(|| (scope, !decl.packages().is_empty()))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::config_file::mise_toml::MiseToml;
+
+    #[tokio::test]
+    async fn proposed_parent_stays_between_child_and_inherited_configs() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let config = Config::get().await?;
+        let file = |name: &str, packages: &str| {
+            let path = tmp.path().join(name);
+            let file: Arc<dyn ConfigFile> =
+                Arc::new(MiseToml::from_str(&format!("[packages]\n{packages}"), &path).unwrap());
+            (path, file)
+        };
+        let ancestor = file("mise.toml", "example = '1'");
+        let parent = file("app/mise.toml", "example = '2'\ntest-lib = '2'");
+        let child = file("app/web/mise.toml", "test-lib = '3'");
+        let path = parent.0.clone();
+        let base = config.with_config_files([ancestor.clone()].into());
+        let proposed = base.with_package_edit(&path, parent.1);
+        assert_eq!(Scope::project(&proposed)?.unwrap().roots["example"], "2");
+        let child = config.with_config_files([child, ancestor].into());
+        let view = edited_view(&proposed, child, &path);
+        let group = Scope::project(&view)?.unwrap();
+        assert_eq!(group.roots["example"], "2");
+        assert_eq!(group.roots["test-lib"], "3");
+        assert!(
+            !edited_view(&proposed, base, &path)
+                .config_files
+                .contains_key(&path)
+        );
+        Ok(())
+    }
 }

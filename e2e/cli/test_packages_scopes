@@ -199,6 +199,10 @@ assert_contains "cat mise.local.lock" "app/task://app:shared"
 assert_succeed "cd app && mise lock --check"
 assert_succeed "mise install --monorepo --locked"
 assert_contains "mise run //app:shared" "local-shared"
+# The local task hides the shared task during ordinary discovery.
+assert_succeed "mise pkg add base-lib"
+assert_succeed "mise lock --check"
+assert_succeed "mise lock --local --check"
 # The local child config cannot authorize a link at the root.
 mv mise.local.lock held.local.lock
 ln -s held.local.lock mise.local.lock
@@ -284,6 +288,16 @@ TOML
   assert_not_contains "cat mise.local.lock" "task:explicit"
   assert_succeed "mise install --locked"
   assert_contains "mise run check" "local-template"
+  # A shared edit must refresh both versions of the task. A task with
+  # only a local template still has no shared group.
+  assert_succeed "mise pkg add --task check example"
+  assert_succeed "mise lock --check"
+  assert_succeed "mise lock --local --check"
+  assert_succeed "mise pkg rm --task check example"
+  assert_succeed "mise pkg add --task personal base-lib"
+  assert_not_contains "cat mise.lock" "task:personal"
+  assert_succeed "mise lock --check"
+  assert_succeed "mise lock --local --check"
   mv mise.local.toml disabled.toml
   assert_fail_contains "mise run personal" "extends template 'personal' which was not found"
 )

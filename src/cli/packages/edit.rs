@@ -116,14 +116,8 @@ impl Edit {
         let after = doc.to_string();
         // Let config and task template inheritance see the proposed TOML before
         // installing or writing it. Failed resolution leaves both files alone.
-        let mut files = config.config_files.clone();
         let next = Arc::new(MiseToml::from_str(&after, &path)?);
-        if let Some(file) = files.get_mut(&path) {
-            *file = next;
-        } else {
-            files.shift_insert(0, path.clone(), next);
-        }
-        let proposed = config.with_config_files(files);
+        let proposed = config.with_package_edit(&path, next);
         let project = Scope::project(&proposed)?;
         let scopes = if let Some((name, local_name)) = local_task {
             // Normal task discovery may reload from disk, which still has the
@@ -131,33 +125,31 @@ impl Edit {
             let root = proposed.config_files[&path].config_root();
             let tasks =
                 crate::config::load_tasks_in_dir(&proposed, &root, &proposed.config_files).await?;
-            let local = &tasks
-                .iter()
+            let edited = tasks
+                .into_iter()
                 .find(|t| t.name == local_name && t.config_source == path)
-                .ok_or_else(|| eyre!("task {name} is no longer defined"))?
-                .packages;
+                .ok_or_else(|| eyre!("task {name} is no longer defined"))?;
+            let local = &edited.packages;
             if action == Action::Remove
                 && let Some(project) = &project
             {
                 for key in project.roots.keys() {
                     if specs.iter().any(|spec| matches_name(key, spec))
-                        && !local.keys().any(|k| matches_name(k, package_name(key)))
+                        && !local.keys().any(|k| matches_name(k, key))
                     {
                         miseprintln!("{key} remains available from [packages]");
                     }
                 }
             }
-            vec![Scope::for_task(
-                &proposed,
-                if local.is_empty() {
-                    None
-                } else {
-                    project.as_ref()
-                },
-                &path,
-                name,
-                local,
-            )?]
+            let shared = proposed.shared_package_task(&edited).await?;
+            std::iter::once(edited)
+                .chain(shared)
+                .map(|mut task| {
+                    task.name = name.to_owned();
+                    let roots = project.as_ref().filter(|_| !task.packages.is_empty());
+                    Scope::from_task(&proposed, roots, &task)
+                })
+                .collect::<Result<Vec<_>>>()?
         } else {
             let mut groups = packages::edit_scopes(&proposed, project, &path).await?;
             // Adding a child's first declaration shadows its inherited group.
@@ -249,7 +241,7 @@ pub(super) fn matches_name(key: &str, requested: &str) -> bool {
     if conda(key) && conda(requested) {
         package_name(key).eq_ignore_ascii_case(package_name(requested))
     } else {
-        key == requested || package_name(key) == requested
+        key == requested
     }
 }
 
@@ -333,7 +325,7 @@ fn update_packages(
             let (name, version) = packages::parse_spec(spec)?;
             let previous = table
                 .iter()
-                .find(|(key, _)| matches_name(key, package_name(&name)))
+                .find(|(key, _)| package_name(key).eq_ignore_ascii_case(package_name(&name)))
                 .map(|(key, _)| key.to_owned());
             let name = previous
                 .as_ref()

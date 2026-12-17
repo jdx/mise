@@ -345,12 +345,12 @@ pub(super) fn insert_package(table: &mut dyn TableLike, name: &str, version: Val
     use crate::packages::package_name;
     let previous = table
         .iter()
-        .find(|(key, _)| package_name(key) == package_name(name))
+        .find(|(key, _)| package_name(key).eq_ignore_ascii_case(package_name(name)))
         .map(|(key, _)| key.to_owned());
     if let Some(old) = previous
         && old != name
     {
-        if !name.contains(':') {
+        if !name.contains(':') && old.contains(':') {
             bail!("use {old} to change this provider-qualified package");
         }
         table.remove(&old);

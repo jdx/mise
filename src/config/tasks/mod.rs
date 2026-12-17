@@ -175,6 +175,32 @@ impl Config {
         Ok(map)
     }
 
+    fn shared_task_config(&self) -> Arc<Config> {
+        let mut files = self.config_files.clone();
+        files.retain(|path, _| !crate::lockfile::is_local_config(path));
+        self.with_config_files(files)
+    }
+
+    /// Reload a shared task whose effective packages use a local overlay.
+    /// Task discovery reads from disk, so use the proposed config directly.
+    pub async fn shared_package_task(&self, task: &Task) -> Result<Option<Task>> {
+        if task.package_overlay_path.is_none()
+            || crate::lockfile::is_local_config(&task.config_source)
+        {
+            return Ok(None);
+        }
+        let shared = self.shared_task_config();
+        let root = shared
+            .config_files
+            .get(&task.config_source)
+            .ok_or_else(|| eyre::eyre!("missing shared config for task {}", task.name))?
+            .config_root();
+        let tasks = load_tasks_in_dir_inner(&shared, &root, &shared.config_files, true).await?;
+        Ok(tasks
+            .into_iter()
+            .find(|t| t.name == task.name && t.config_source == task.config_source))
+    }
+
     async fn load_all_tasks_with_context(
         &self,
         ctx: Option<&crate::task::TaskLoadContext>,
@@ -184,9 +210,7 @@ impl Config {
         // definition shadowed by a local task or template of the same name.
         let shared_only = ctx.is_some_and(|ctx| ctx.shared_only);
         if shared_only {
-            let mut files = config.config_files.clone();
-            files.retain(|path, _| !crate::lockfile::is_local_config(path));
-            config = config.with_config_files(files);
+            config = config.shared_task_config();
         }
         time!("load_all_tasks");
 
@@ -979,17 +1003,27 @@ pub async fn load_tasks_in_dir(
     dir: &Path,
     config_files: &ConfigMap,
 ) -> Result<Vec<Task>> {
+    load_tasks_in_dir_inner(config, dir, config_files, false).await
+}
+
+async fn load_tasks_in_dir_inner(
+    config: &Arc<Config>,
+    dir: &Path,
+    config_files: &ConfigMap,
+    shared_only: bool,
+) -> Result<Vec<Task>> {
     let workspace_graph = config
         .monorepo_root()
         .is_some()
         .then(|| config.workspace_project_graph_for_task_loading());
-    let definitions = collect_task_definitions(
+    let mut definitions = collect_task_definitions(
         config_files,
         workspace_graph
             .as_ref()
             .and_then(|graph| graph.as_ref().ok())
             .map(Arc::as_ref),
     );
+    definitions.shared_only = shared_only;
     load_tasks_in_dir_with_definitions(config, dir, config_files, &definitions).await
 }
 

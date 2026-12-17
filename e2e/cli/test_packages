@@ -16,6 +16,14 @@ TOML
 assert_contains "mise --cd templated pkg why --task build test-lib" "effective requirements of task build"
 assert_not_contains "mise --cd templated pkg ls --task build" "[tasks.build.packages]"
 
+# Bare names never select a different provider.
+mkdir qualified
+printf '[packages]\n"nix:example" = "*"\n' >qualified/mise.toml
+assert_fail_contains "mise --cd qualified pkg why example" "not in the selected package group"
+assert_contains "mise --cd qualified pkg why nix:example" "[packages]"
+assert_fail_contains "mise --cd qualified pkg rm example" "not declared"
+assert_succeed "mise --cd qualified pkg rm nix:example"
+
 # Reading an include does not grant permission to edit a linked file.
 mkdir included
 printf '[task_config]\nincludes = ["tasks.toml"]\n' >included/mise.toml
@@ -196,6 +204,9 @@ assert_not_contains "mise pkg ls --task test" "test-lib"
 assert_not_contains "cat mise.lock" "test-lib"
 mise tasks add another --packages test-lib -- echo ok
 assert_contains "cat mise.toml" "test-lib"
+assert_succeed "mise tasks set another --packages TEST-lib@1.0"
+assert_contains "mise pkg ls --task another" "TEST-lib@1.0"
+assert_succeed "mise tasks set another --packages test-lib"
 assert_fail_contains "mise install --locked" "missing or stale"
 mise lock
 mise install --locked
