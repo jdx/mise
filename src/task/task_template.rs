@@ -81,7 +81,11 @@ impl Task {
 
         if !template.packages.is_empty() {
             let local = std::mem::replace(&mut self.packages, template.packages.clone());
+            let explicit = local.len();
             self.merge_packages(local);
+            if usage_merge == UsageMerge::FillOnly {
+                self.default_package_count = self.packages.len() - explicit;
+            }
         }
 
         // enable_tools: local overrides completely if set
@@ -523,6 +527,21 @@ mod tests {
             task.tools.get("python"),
             Some(&TaskToolValue::String("3.12".to_string()))
         );
+    }
+
+    #[test]
+    fn description_overlay_does_not_reapply_workspace_packages() {
+        let defaults: TaskTemplate =
+            toml::from_str(r#"packages = { zlib = "*", sqlite = "*" }"#).unwrap();
+        let mut script =
+            Task::from_decl(toml::from_str(r#"packages = { "conda:zlib" = ">=1" }"#).unwrap());
+        let mut overlay = Task::from_decl(toml::from_str(r#"description = "test""#).unwrap());
+        script.merge_template(&defaults);
+        overlay.merge_template(&defaults);
+        script.merge_toml_overlay(overlay);
+        assert_eq!(script.packages["conda:zlib"], ">=1");
+        assert_eq!(script.packages["sqlite"], "*");
+        assert_eq!(script.packages.len(), 2);
     }
 
     #[test]

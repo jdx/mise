@@ -303,6 +303,8 @@ pub struct Task {
     pub output: Option<TaskOutput>,
     pub tools: IndexMap<String, TaskToolValue>,
     pub packages: IndexMap<String, String>,
+    /// Leading entries supplied by the workspace default, before explicit requirements.
+    pub(crate) default_package_count: usize,
     /// The project tools the task runs with, besides its own `tools`; `None` for all of them.
     /// See `task_tool_scope`.
     pub enable_tools: Option<Vec<String>>,
@@ -788,6 +790,7 @@ impl Default for Task {
             quiet: false,
             tools: Default::default(),
             packages: Default::default(),
+            default_package_count: 0,
             enable_tools: None,
             matrix: Default::default(),
             matrix_cell: None,

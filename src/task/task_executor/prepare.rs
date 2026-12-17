@@ -279,11 +279,15 @@ impl TaskExecutor {
         for (key, value) in
             crate::packages::activation::paths_for_child(package_prefix, &mut env, &mut env_remove)?
         {
-            // The diff stores originals in plaintext. Never copy a redacted task value into it.
-            if nested_mise_diff_exclude_keys.remove(&key)
+            if nested_mise_diff_exclude_keys.contains(&key)
                 && let Some(original) = env.get(&key)
-                && config.redact(original) == *original
             {
+                // The diff stores originals in plaintext. Leave a redacted
+                // task path untouched so nested commands still inherit it.
+                if config.redact(original) != *original {
+                    continue;
+                }
+                nested_mise_diff_exclude_keys.remove(&key);
                 pristine.to_mut().insert(key.clone(), original.clone());
             }
             mise_env_keys.insert(key.clone());

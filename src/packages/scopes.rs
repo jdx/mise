@@ -100,7 +100,11 @@ async fn collect_scopes(
             Ok(tasks) => Some(tasks),
             // An unreachable task include must not break a plain install.
             // Leave existing task locks alone, as for tool lock updates.
-            Err(err) if matches!(discovery, Discovery::Install) && !declared => {
+            Err(err)
+                if matches!(discovery, Discovery::Install)
+                    && !declared
+                    && !(enabled() && Settings::get().locked) =>
+            {
                 warn!("skipping task package discovery: failed to load tasks: {err:#}");
                 None
             }

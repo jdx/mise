@@ -356,3 +356,19 @@ assert_succeed "mise install --monorepo --locked"
 assert_contains "mise run //app:check" "child-visible"
 assert_contains "cd app && mise run check-lib" "file-task-visible"
 assert_contains "mise run //app:check-lib" "file-task-visible"
+
+# Included TOML tasks use the same base lock when loaded from root or child.
+cat >>app/mise.toml <<'TOML'
+[task_config]
+includes = [".mise/tasks", "tasks.toml"]
+TOML
+cat >app/tasks.toml <<'TOML'
+[extra]
+packages = { test-lib = "*" }
+run = 'test -f "$PKG_CONFIG_PATH/test-lib.pc" && echo included-visible'
+TOML
+assert_succeed "mise lock"
+assert_contains "cat mise.lock" "app/task://app:extra"
+assert_succeed "mise install --monorepo --locked"
+assert_contains "cd app && mise run extra" "included-visible"
+assert_contains "mise run //app:extra" "included-visible"

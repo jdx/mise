@@ -596,8 +596,18 @@ impl TaskExecutor {
         };
         // Neither source freshness nor artifact keys account for a native
         // group or the local prefix a build can embed in its outputs.
-        let unkeyed_run =
-            shard_slice.is_some() || package_prefix.is_some() || package_error.is_some();
+        let remote_packages = self.remote.is_some()
+            && (!task.packages.is_empty()
+                || config
+                    .config_files
+                    .values()
+                    .any(|cf| !cf.packages().is_empty())
+                || (config.monorepo_root().is_some()
+                    && Settings::get().experimental_enabled(&mise_config::experimental::PACKAGES)));
+        let unkeyed_run = shard_slice.is_some()
+            || package_prefix.is_some()
+            || package_error.is_some()
+            || remote_packages;
         // The dependency state this run builds on, taken before anything runs so a dependency
         // that finishes in another invocation meanwhile is not recorded as consumed.
         // Only a task with `sources` is judged by freshness or the artifact cache, so only it

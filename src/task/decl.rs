@@ -46,6 +46,7 @@ impl Task {
     /// local override was used to render the script from a monorepo root.
     pub(crate) fn package_lock_config_path(&self, config: &Config) -> Option<PathBuf> {
         if !self.is_file_task()
+            && !self.is_toml_include
             && let Some(cf) = self.cf(config)
         {
             return Some(cf.get_path().to_path_buf());
@@ -295,7 +296,15 @@ impl Task {
         for (k, v) in other.tools {
             self.tools.insert(k, v);
         }
-        self.merge_packages(other.packages);
+        // Both sides already inherited workspace defaults. A metadata-only
+        // overlay must not reapply them on top of explicit script requirements.
+        self.merge_packages(
+            other
+                .packages
+                .into_iter()
+                .skip(other.default_package_count)
+                .collect(),
+        );
         if other.enable_tools.is_some() {
             self.enable_tools = other.enable_tools;
         }
