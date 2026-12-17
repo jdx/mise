@@ -22,6 +22,8 @@ mod hosted;
 use catalog::{CatalogVersions, Output};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod gc;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod install;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod nixpkgs;
