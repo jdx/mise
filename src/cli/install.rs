@@ -116,8 +116,6 @@ pub(crate) struct Install {
     ///
     /// Requires `monorepo_root = true` and an explicit `config_roots` list in the
     /// monorepo root's config. Uses the active MISE_ENV.
-    ///
-    /// The monorepo root itself is included only if `config_roots` lists `"."`.
     #[usage(long, env = "MISE_MONOREPO", verbatim_doc_comment)]
     monorepo: bool,
 
@@ -376,7 +374,7 @@ impl Install {
         task_requests: Vec<ToolRequest>,
     ) -> Result<()> {
         let monorepo_union = if self.monorepo {
-            Some(config.monorepo_union().await?)
+            Some(config.monorepo_install_union().await?)
         } else {
             None
         };
@@ -722,7 +720,7 @@ impl Install {
         task_requests: Vec<ToolRequest>,
     ) -> eyre::Result<()> {
         let monorepo_union = if self.monorepo {
-            Some(config.monorepo_union().await?)
+            Some(config.monorepo_install_union().await?)
         } else {
             None
         };
@@ -966,7 +964,7 @@ impl Install {
         let (config_files, repo_urls) = match monorepo_union {
             Some(union) => (union.config_files.clone(), union.repo_urls.clone()),
             None => {
-                let union = config.monorepo_union().await?;
+                let union = config.monorepo_install_union().await?;
                 (union.config_files, union.repo_urls)
             }
         };

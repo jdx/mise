@@ -442,6 +442,13 @@ impl Config {
         self.monorepo_union_with_root_toolset(false).await
     }
 
+    /// Like [`Self::monorepo_union`], plus the monorepo root directory's own
+    /// requests, so installing everything does not need `"."` in
+    /// `config_roots`. A request a config root overrides is still included.
+    pub async fn monorepo_install_union(self: &Arc<Self>) -> Result<MonorepoUnion> {
+        self.monorepo_union_with_root_toolset(true).await
+    }
+
     async fn monorepo_union_with_root_toolset(
         self: &Arc<Self>,
         include_root_toolset: bool,
