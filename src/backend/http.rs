@@ -1696,16 +1696,11 @@ impl Backend for HttpBackend {
         BackendType::Http
     }
 
-    fn configured_lock_url(
-        &self,
-        tv: &ToolVersion,
-        target: &PlatformTarget,
-        run_commands: bool,
-    ) -> Option<String> {
+    fn configured_lock_url(&self, tv: &ToolVersion, target: &PlatformTarget) -> Option<String> {
         let raw_opts = tv.request.options();
         let opts = HttpOptions::new(&raw_opts);
         // Unknown, not different, where the template does not render.
-        try_template_string_for_target(&opts.url_for_target(target)?, tv, target, run_commands)
+        try_template_string_for_target(&opts.url_for_target(target)?, tv, target)
     }
 
     /// A URL template that picks its build with `avx2()` or `libc()` downloads a
