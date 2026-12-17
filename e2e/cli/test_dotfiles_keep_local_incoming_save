@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# A paused pull can conflict on a file the incoming setup tracks before this
+# machine's config lists it. Save has to record that live copy, or
+# `--keep-local` asks for a checkpoint that save cannot write.
+require_cmd git
+require_cmd jq
+export MISE_HISTORY_NOTIFY=false
+origin="$PWD/incoming-save-origin.git"
+git init -q --bare -b main "$origin"
+
+echo base >~/.native
+assert_succeed 'mise dot track ~/.native'
+assert_succeed "mise dot origin set file://$origin --sync manual --yes"
+
+second="$(dirname "$HOME")/incoming-save-b"
+mkdir -p "$second/.config/app"
+b() {
+  (
+    cd "$second" || exit
+    env HOME="$second" XDG_CONFIG_HOME="$second/.config" MISE_CONFIG_DIR="$second/.config/mise" \
+      MISE_STATE_DIR="$second/.local/state/mise" MISE_DATA_DIR="$second/.local/share/mise" \
+      MISE_CACHE_DIR="$second/.cache/mise" MISE_TRUSTED_CONFIG_PATHS="$second" mise "$@"
+  )
+}
+export second
+export -f b
+
+assert_succeed "b bootstrap --adopt file://$origin --yes"
+printf 'local-value=1\n' >"$second/.config/app/config.toml"
+
+mkdir -p ~/.config/app
+printf 'remote-value=1\n' >~/.config/app/config.toml
+# schema: skip
+cat >>~/.config/mise/config.toml <<'TOML'
+"~/.config/app/config.toml" = { mode = "track", variants = [{ default = true }] }
+TOML
+assert_succeed 'mise dot save'
+assert_succeed 'mise dot sync'
+
+assert_succeed 'b dot sync --fetch-only'
+assert_fail 'b dot pull --yes' paused
+assert_contains 'b dot status' 'unsaved edits: save or discard them first'
+assert_contains "b dot conflicts $second/.config/app/config.toml" 'mode: absent -> 100644'
+
+# Without incoming enrollment, save cannot see the conflicted path, so the
+# keep-local advice and save used to point at each other.
+# An unrelated save records the live copy and leaves enrollment as it was.
+printf 'local-native\n' >"$second/.native"
+assert_succeed "b dot save $second/.native"
+assert_contains "git --git-dir=$second/.local/state/mise/history/repo.git show HEAD:home@default/.config/app/config.toml" 'local-value=1'
+assert "git --git-dir=$second/.local/state/mise/history/repo.git show HEAD:.mise-history/manifest.json | jq -r '.enrollment[].path' | sort | paste -sd, -" "home/.native"
+assert_fail "git --git-dir=$second/.local/state/mise/history/repo.git show HEAD:.mise-history/manifest.json | jq -e '.permissions[\"home@default/.config/app/config.toml\"]'"
+
+assert_succeed "b dot save $second/.config/app/config.toml"
+assert_contains "git --git-dir=$second/.local/state/mise/history/repo.git show HEAD:home@default/.config/app/config.toml" 'local-value=1'
+assert "git --git-dir=$second/.local/state/mise/history/repo.git show HEAD:.mise-history/manifest.json | jq -r '.enrollment[].path' | sort | paste -sd, -" "home/.native"
+assert_succeed "b dot pull --keep-local $second/.config/app/config.toml --yes"
+assert "cat $second/.config/app/config.toml" 'local-value=1'
+assert_succeed 'b dot sync'
+assert "git --git-dir=$origin show main:home@default/.config/app/config.toml" 'local-value=1'
+
+# After an origin is connected, a new local declaration is still saved.
+echo later >~/.later
+# schema: skip
+cat >>~/.config/mise/config.toml <<'TOML'
+"~/.later" = { mode = "track" }
+TOML
+assert_succeed 'mise dot save ~/.later'
+assert_contains "git --git-dir=$HOME/.local/state/mise/history/repo.git show HEAD:home/.later" 'later'
+
+# A machine with no checkpoints keeps the live file by adopting, not by
+# saving a separate root first.
+fresh="$(dirname "$HOME")/incoming-save-fresh"
+mkdir -p "$fresh/.config/mise"
+printf 'fresh-local\n' >"$fresh/.native"
+fresh_mise() {
+  (
+    cd "$fresh" || exit
+    env HOME="$fresh" XDG_CONFIG_HOME="$fresh/.config" MISE_CONFIG_DIR="$fresh/.config/mise" \
+      MISE_STATE_DIR="$fresh/.local/state/mise" MISE_DATA_DIR="$fresh/.local/share/mise" \
+      MISE_CACHE_DIR="$fresh/.cache/mise" MISE_TRUSTED_CONFIG_PATHS="$fresh" mise "$@"
+  )
+}
+export fresh
+export -f fresh_mise
+assert_fail "fresh_mise bootstrap --adopt file://$origin --yes"
+assert_fail "git --git-dir=$fresh/.local/state/mise/history/repo.git rev-parse --verify refs/heads/main"
+assert_fail "fresh_mise dot save $fresh/.native"
+assert_fail "git --git-dir=$fresh/.local/state/mise/history/repo.git rev-parse --verify refs/heads/main"
+assert_succeed "fresh_mise dot pull --keep-local $fresh/.native --yes"
+assert "cat $fresh/.native" 'fresh-local'
