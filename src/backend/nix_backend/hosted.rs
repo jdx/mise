@@ -10,7 +10,7 @@ use mise_pkg_index::{
 };
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -95,6 +95,32 @@ fn lock_index(path: &Path, create: bool) -> Result<File> {
     Ok(lock)
 }
 
+// Broken symlinks also count as existing state.
+fn missing(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+// Publish the first checkpoint and its marker together. The staged directory
+// can only exist before the first refresh. Moving it out leaves a permanent
+// empty marker so deleting a live index can never reset the rollback floor.
+fn stage_index(state: &Path, marker: &Path, key: [u8; 32]) -> Result<()> {
+    let temp = tempfile::Builder::new()
+        .prefix(".nix-index-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(state)?;
+    let staged = temp.path().join(INDEX);
+    fs::DirBuilder::new().mode(0o700).create(&staged)?;
+    Client::new(&staged, key, FLOOR.parse()?).initialize()?;
+    File::open(temp.path())?.sync_all()?;
+    fs::rename(temp.path(), marker)?;
+    let _ = temp.keep();
+    Ok(())
+}
+
 // STATE is mise's persistent trust directory. Serialize first use there,
 // before the feed's own namespace and publication lock exist. Release this
 // lock before any transport or caller callback.
@@ -127,39 +153,27 @@ fn open(state: &Path, initialize: bool) -> Result<Client> {
     let _lock = lock_index(&state.join(LOCK), initialize)?;
     let mut key = [0; 32];
     hex::decode_to_slice(KEY, &mut key)?;
-    let client = Client::new(&root, key, FLOOR.parse()?);
-    match marker.symlink_metadata() {
-        Ok(meta) => {
-            ensure!(
-                private_empty_file(&meta),
-                "invalid Nix index initialization marker"
-            );
-            roots::private(&root)?;
-            // Confirm the accepted checkpoint after any interrupted sync.
-            // A missing or damaged namespace must never restart at FLOOR.
-            client.checkpoint()?;
-            guard.sync_all()?;
-        }
-        Err(e) if initialize && e.kind() == io::ErrorKind::NotFound => {
-            // Never adopt or repair an existing tree. The separate marker
-            // survives removal of the entire index directory.
-            ensure!(
-                matches!(root.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound),
-                "refusing to initialize an existing Nix index"
-            );
-            File::options()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(marker)?
-                .sync_all()?;
-            guard.sync_all()?;
-            fs::DirBuilder::new().mode(0o700).create(&root)?;
-            guard.sync_all()?;
-            client.initialize()?;
-        }
-        Err(e) => return Err(e.into()),
+    if initialize && missing(&marker)? {
+        ensure!(
+            missing(&root)?,
+            "refusing to initialize an existing Nix index"
+        );
+        stage_index(state, &marker, key)?;
     }
+    roots::private(&marker)?;
+    let staged = marker.join(INDEX);
+    if !missing(&staged)? {
+        ensure!(initialize && missing(&root)?, "unfinished Nix index setup");
+        roots::private(&staged)?;
+        Client::new(&staged, key, FLOOR.parse()?).checkpoint()?;
+        guard.sync_all()?;
+        fs::rename(&staged, &root)?;
+        File::open(&marker)?.sync_all()?;
+    }
+    roots::private(&root)?;
+    let client = Client::new(&root, key, FLOOR.parse()?);
+    client.checkpoint()?;
+    guard.sync_all()?;
     Ok(client)
 }
 

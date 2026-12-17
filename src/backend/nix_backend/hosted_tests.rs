@@ -59,6 +59,36 @@ fn first_use_is_serialized_and_offline_reads_never_bootstrap() {
 }
 
 #[test]
+fn interrupted_first_use_resumes_only_online_with_a_valid_staged_checkpoint() {
+    let tmp = state();
+    let state = tmp.path();
+    let marker = state.join(MARKER);
+    let staged = marker.join(INDEX);
+    let root = state.join(INDEX);
+    let mut key = [0; 32];
+    hex::decode_to_slice(KEY, &mut key).unwrap();
+    drop(lock_index(&state.join(LOCK), true).unwrap());
+    stage_index(state, &marker, key).unwrap();
+    let original = staged.metadata().unwrap().ino();
+    assert!(open(state, false).is_err());
+    assert!(!root.exists());
+    assert_eq!(
+        open(state, true).unwrap().checkpoint().unwrap().to_string(),
+        FLOOR
+    );
+    assert_eq!(root.metadata().unwrap().ino(), original);
+    assert!(!staged.exists());
+    open(state, false).unwrap();
+
+    fs::DirBuilder::new().mode(0o700).create(&staged).unwrap();
+    assert!(open(state, true).is_err());
+    assert_eq!(root.metadata().unwrap().ino(), original);
+    fs::remove_dir_all(&root).unwrap();
+    assert!(open(state, true).is_err());
+    assert!(!root.exists());
+}
+
+#[test]
 fn missing_or_corrupt_rollback_state_never_reinitializes() {
     let tmp = state();
     let state = tmp.path();
@@ -92,7 +122,7 @@ fn index_must_be_private_and_must_not_be_a_link() {
     fs::rename(&root, &target).unwrap();
     symlink(target, &root).unwrap();
     assert!(open(state, true).is_err());
-    fs::remove_file(state.join(MARKER)).unwrap();
+    fs::remove_dir(state.join(MARKER)).unwrap();
     assert!(open(state, true).is_err());
     assert!(root.is_symlink());
 }
