@@ -750,6 +750,14 @@ export const commands: { [key: string]: Command } = {
   exec: {
     hide: false,
   },
+  flake: {
+    hide: false,
+    subcommands: {
+      resolve: {
+        hide: false,
+      },
+    },
+  },
   fmt: {
     hide: false,
   },
