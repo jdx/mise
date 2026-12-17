@@ -223,6 +223,10 @@ pub(crate) fn compare(root: &Path, recorded: &str, options: Option<&str>) -> Res
         return Ok(Comparison::OtherOptions);
     }
     let recorded = recorded.split_once(OPTIONS).map_or(recorded, |(d, _)| d);
+    // The digest leaves generated caches out, and a completion script cached
+    // there is evaluated by a shell: they are discarded, to be generated again
+    // from the verified install, so a verified install holds none.
+    discard_generated_caches(root)?;
     let actual = digest(root)?;
     Ok(if actual.eq_ignore_ascii_case(recorded) {
         Comparison::Matches
@@ -364,6 +368,18 @@ const MISE_RECORDS: [&str; 4] = [
     crate::toolset::install_state::CHECKSUM_FILE,
     crate::backend::github::ADDITIONAL_ASSETS_STATE_FILENAME,
 ];
+
+fn discard_generated_caches(root: &Path) -> Result<()> {
+    for cache in CACHE_DIRS {
+        let dir = root.join(cache);
+        if std::fs::symlink_metadata(&dir).is_ok() {
+            crate::file::remove_all(&dir).wrap_err_with(|| {
+                format!("cannot discard the generated cache {}", dir.display())
+            })?;
+        }
+    }
+    Ok(())
+}
 
 /// Directories under the install that mise fills after it, with caches that
 /// are generated on use (packslip's completion scripts and CLI specs): they
