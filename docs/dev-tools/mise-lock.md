@@ -905,10 +905,13 @@ digest again.
 
 Some tools are not covered and are reported as not verified:
 
-- Backends other than `github`, `gitlab` and `forgejo`. Release-archive
-  backends such as `aqua`, `http` and `packslip` are planned; package-manager
-  backends such as `npm` and `pipx` and source builds can't be checked this
-  way.
+- Backends other than `github`, `gitlab`, `forgejo` and `aqua`. An `aqua`
+  platform that installs from a `platforms.<target>.url` fallback is not
+  covered yet, and an `aqua` DMG or PKG needs a macOS `mise lock` run to get
+  its digest: other hosts have no native tool to unpack it and record only the
+  checksum. Release-archive backends such as `http` and `packslip` are
+  planned; package-manager backends such as `npm` and `pipx` and source
+  builds can't be checked this way.
 - Tools with a `postinstall` hook, since the hook changes the files.
 - Windows, and Windows entries in `mise.lock`.
 - Entries locked with the deprecated

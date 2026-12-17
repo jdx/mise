@@ -1827,7 +1827,7 @@ pub trait Backend: Debug + Send + Sync {
         if tv.request.options().postinstall().is_some() {
             return InstalledTree::NotVerified("it has a postinstall hook");
         }
-        if !self.records_install_tree(tv) {
+        if !self.records_install_tree_on(tv, &target) {
             return InstalledTree::NotVerified("its backend is not covered");
         }
         let key = self.get_platform_key_for(tv);
@@ -1955,6 +1955,12 @@ pub trait Backend: Debug + Send + Sync {
         false
     }
 
+    /// [`Self::records_install_tree`] for an install on `target`, for a backend
+    /// whose answer depends on the platform.
+    fn records_install_tree_on(&self, tv: &ToolVersion, _target: &PlatformTarget) -> bool {
+        self.records_install_tree(tv)
+    }
+
     /// Unpack `artifacts`, the files of the artifacts a lock entry records (the
     /// main one, then the additional ones, each named as an install names its
     /// download), into `dest` as an install of `tv` on `target` lays them out,
@@ -1969,6 +1975,18 @@ pub trait Backend: Debug + Send + Sync {
         _dest: &Path,
     ) -> Result<()> {
         bail!("{} cannot unpack its artifacts for mise lock", self.id())
+    }
+
+    /// Whether [`Self::unpack_artifacts`] must be given the downloads rather than
+    /// stand-ins: the install reads the bytes of a file, such as the zip magic of
+    /// a jar it wraps in a launcher, so a placeholder would lay out another tree.
+    fn needs_real_artifacts(
+        &self,
+        _tv: &ToolVersion,
+        _target: &PlatformTarget,
+        _artifacts: &[PathBuf],
+    ) -> bool {
+        false
     }
 
     /// The formats [`Self::unpack_artifacts`] reads `artifacts` as, on

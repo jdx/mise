@@ -466,13 +466,17 @@ async fn record_install_tree(
         return;
     }
     let target = PlatformTarget::new(platform.clone());
+    // The backend unpacks the entry `mise lock` just resolved. Some backends
+    // read the recorded URL back from the tool version, as an install does.
+    let mut tv = tv.clone();
+    tv.lock_platforms.insert(target.to_key(), info.clone());
     let unpacked = async {
         let dir = crate::install_tree::scratch_dir()?;
         let dest = dir.path().join("install");
         if resolved
             && let Some(digest) = listed_install_tree(
                 backend.as_ref(),
-                tv,
+                &tv,
                 &target,
                 info,
                 &dir.path().join("listed"),
@@ -485,7 +489,7 @@ async fn record_install_tree(
         crate::file::remove_all(&dest)?;
         let artifacts =
             download_locked_artifacts(&tv.request, info, &dir.path().join("artifacts")).await?;
-        backend.unpack_artifacts(tv, &target, &artifacts, &dest)?;
+        backend.unpack_artifacts(&tv, &target, &artifacts, &dest)?;
         eyre::Ok((crate::install_tree::digest(&dest)?, None))
     };
     // It downloads the tool's artifacts, as `complete_artifact_checksums` does.
@@ -580,6 +584,9 @@ async fn listed_install_tree(
                 .join(crate::backend::static_helpers::get_filename_from_url(url))
         })
         .collect();
+    if backend.needs_real_artifacts(tv, target, &paths) {
+        return None;
+    }
     let formats = backend.artifact_formats(tv, target, &paths);
     let mut lists = Vec::with_capacity(artifacts.len());
     for (index, (((url, checksum), path), format)) in

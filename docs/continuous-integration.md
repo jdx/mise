@@ -120,8 +120,9 @@ holds up to [`download_cache_max_size`](/configuration/settings.html#download_ca
 If you cache installs anyway, the experimental
 [`verify_installs`](/dev-tools/mise-lock.html#verifying-installed-tools)
 setting checks restored tools against digests `mise.lock` records and
-reinstalls any whose files differ. It covers the `github`, `gitlab` and
-`forgejo` backends so far.
+reinstalls any whose files differ. It covers the `github`, `gitlab`,
+`forgejo` and `aqua` backends so far. An `aqua` platform that installs from a
+`platforms.<target>.url` fallback is not covered yet.
 
 ## GitLab CI {#gitlab-ci}
 

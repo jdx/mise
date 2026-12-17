@@ -566,7 +566,7 @@ pub(crate) fn for_target<T>(target: &PlatformTarget, f: impl FnOnce() -> T) -> T
 }
 
 /// The platform [`for_target`] is unpacking for, if any.
-fn unpack_target() -> Option<PlatformTarget> {
+pub(crate) fn unpack_target() -> Option<PlatformTarget> {
     UNPACK_TARGET.with(|current| current.borrow().clone())
 }
 
