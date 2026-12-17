@@ -57,3 +57,27 @@ short=${rev:0:7}
 assert_contains "mise flake resolve ./sub" "clean-$rev-$short-2"
 ln -snf lib-file current
 assert_contains "mise flake resolve ./sub" "modified-$short-dirty"
+
+# Nix excludes submodule contents by default. Changes elsewhere still count.
+git restore current
+mkdir -p vendor/lib
+git update-index --add --cacheinfo "160000,$rev,vendor/lib"
+git commit -qm "add submodule"
+rev=$(git rev-parse HEAD)
+short=${rev:0:7}
+echo ignored >vendor/lib/README
+assert_contains "mise flake resolve ./sub" "clean-$rev-$short-3"
+git update-index --cacheinfo "160000,$rev,vendor/lib"
+assert_contains "mise flake resolve ./sub" "clean-$rev-$short-3"
+mv vendor ../unchecked-out
+assert_contains "mise flake resolve ./sub" "clean-$rev-$short-3"
+printf 'another\n' >lib/input
+assert_contains "mise flake resolve ./sub" "modified-$short-dirty"
+
+# A source without representable revision metadata is still usable.
+cd .. || exit
+git init -q --object-format=sha256 sha256
+cp fixture sha256/flake.nix
+git -C sha256 add flake.nix
+git -C sha256 -c user.name=Test -c user.email=test@example.invalid commit -qm fixture
+assert_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD/sha256 mise flake resolve ./sha256" "local-source"

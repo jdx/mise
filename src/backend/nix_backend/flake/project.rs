@@ -15,6 +15,7 @@ pub(super) struct Project {
     /// Directory containing flake.nix, relative to the source root.
     pub(super) flake_dir: PathBuf,
     tracked: Option<BTreeSet<PathBuf>>,
+    pub(super) gitlinks: BTreeSet<PathBuf>,
     pub(super) repository: Option<gix::Repository>,
 }
 
@@ -71,6 +72,7 @@ impl Project {
             root,
             flake_dir: PathBuf::new(),
             tracked: None,
+            gitlinks: BTreeSet::new(),
             repository: None,
         }
     }
@@ -96,6 +98,7 @@ impl Project {
             "sparse Git indexes are unsupported for local flakes"
         );
 
+        let mut gitlinks = BTreeSet::new();
         let mut tracked = BTreeSet::new();
         for entry in index.entries() {
             let bytes: &[u8] = entry.path(&index).as_ref();
@@ -111,6 +114,9 @@ impl Project {
             );
             let relative = Path::new(OsStr::from_bytes(bytes));
             let gitlink = entry.mode == gix::index::entry::Mode::COMMIT;
+            if gitlink {
+                gitlinks.insert(relative.to_owned());
+            }
             if present(root, relative, gitlink)? {
                 tracked.extend(relative.ancestors().map(Path::to_owned));
             }
@@ -125,6 +131,7 @@ impl Project {
             root: root.to_owned(),
             flake_dir,
             tracked: Some(tracked),
+            gitlinks,
             repository: Some(repo),
         })
     }

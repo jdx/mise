@@ -79,9 +79,8 @@ pub async fn resolve(config: Arc<Config>, reference: String, target: Target) -> 
         let root = LocalFlake::snapshot_at(&project.root, flake_dir, |path| project.includes(path))
             .wrap_err("snapshotting the local flake")?;
         let root = match project.repository.as_ref() {
-            Some(repo) => {
-                revision::attach(repo, root).wrap_err("checking the flake's Git revision")?
-            }
+            Some(repo) => revision::attach(repo, root, &project.gitlinks)
+                .wrap_err("checking the flake's Git revision")?,
             None => root,
         };
         let cache_dir = dirs::CACHE.join("nix-inputs");
