@@ -329,7 +329,10 @@ fn collect(
         let relative = path.strip_prefix(root)?;
         let meta = std::fs::symlink_metadata(&path)?;
         let file_type = meta.file_type();
-        if dir == root && is_mise_record(&entry.file_name(), &meta) {
+        if dir == root
+            && (is_mise_record(&entry.file_name(), &meta)
+                || is_packslip_instance(&entry.file_name(), &meta, root))
+        {
             continue;
         }
         let name = path_bytes(relative);
@@ -360,13 +363,24 @@ fn collect(
 /// `.mise-bins` holds links on PATH, so it counts too. A backend that comes to
 /// record digests ([`crate::backend::Backend::records_install_tree`]) adds the
 /// state files its install writes here.
-const MISE_RECORDS: [&str; 5] = [
+const MISE_RECORDS: [&str; 4] = [
     crate::install_layout::record::RECEIPT_FILE,
     crate::backend::release_dates::MARKER,
     crate::toolset::install_state::CHECKSUM_FILE,
     crate::backend::github::ADDITIONAL_ASSETS_STATE_FILENAME,
-    crate::backend::packslip::INSTANCE_FILE,
 ];
+
+/// The nonce a packslip install writes. Only in a packslip install, which
+/// holds its statement: the same name in another backend's install is a file
+/// of the artifact.
+fn is_packslip_instance(name: &std::ffi::OsStr, meta: &std::fs::Metadata, root: &Path) -> bool {
+    name == crate::backend::packslip::INSTANCE_FILE
+        && meta.file_type().is_file()
+        && !is_executable(meta)
+        && root
+            .join(crate::backend::packslip::STATEMENT_FILE)
+            .is_file()
+}
 
 fn is_mise_record(name: &std::ffi::OsStr, meta: &std::fs::Metadata) -> bool {
     MISE_RECORDS.iter().any(|record| name == *record)
@@ -508,6 +522,28 @@ mod tests {
         assert!(matches!(compared.unwrap(), Comparison::Matches));
         assert!(outside.path().join("kept/x").is_file());
         assert!(dir.path().join("completions-v2").is_file());
+    }
+
+    #[test]
+    fn the_packslip_instance_file_is_left_out_only_of_a_packslip_install() {
+        let name = crate::backend::packslip::INSTANCE_FILE;
+        let plain = tempfile::tempdir().unwrap();
+        tree(plain.path());
+        let before = digest(plain.path()).unwrap();
+        write(&plain.path().join(name), "x", 0o644);
+        assert_ne!(before, digest(plain.path()).unwrap());
+        let packslip = tempfile::tempdir().unwrap();
+        tree(packslip.path());
+        write(
+            &packslip
+                .path()
+                .join(crate::backend::packslip::STATEMENT_FILE),
+            "{}",
+            0o644,
+        );
+        let before = digest(packslip.path()).unwrap();
+        write(&packslip.path().join(name), "x", 0o644);
+        assert_eq!(before, digest(packslip.path()).unwrap());
     }
 
     #[test]

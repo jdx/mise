@@ -3333,7 +3333,8 @@ impl Backend for PackslipBackend {
     }
 
     /// An install whose external resources are not all there, a completion
-    /// that could not be fetched, say, is not a baseline: the tree `mise
+    /// that could not be fetched, say, or with a skill the tool generated, is
+    /// not a baseline: the tree `mise
     /// lock` records needs them, and the next install would differ.
     fn install_tree_complete(&self, tv: &ToolVersion) -> bool {
         let install_path = tv.install_path();
@@ -3348,6 +3349,11 @@ impl Backend for PackslipBackend {
                 .as_deref(),
         );
         crate::packslip::fetched_resources_present(tv, &statement, artifact.as_ref())
+            && !crate::packslip::has_exec_generated_skill(
+                &install_path,
+                &statement,
+                artifact.as_ref(),
+            )
     }
 
     fn unpack_artifacts(
