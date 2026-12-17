@@ -128,3 +128,44 @@ assert_succeed "mise uninstall nix:jq@1.8.2"
 assert_succeed "test -f batch-ran"
 assert_contains "cat replacement.log" "already being uninstalled"
 assert_directory_not_exists "$managed/ab"
+
+# Pruning is best effort. A slot whose private root is unavailable must
+# survive, stay out of the batch hook and leave other removals unblocked.
+old="$MISE_INSTALLS_DIR/nix-jq/1.8.1"
+other=$(mktemp -d "$(dirname "$HOME")/o.XXXXXX")
+mkdir -p "$old/bin" "$slot/bin"
+mkdir -m 700 "$other/cd" "$managed/ab"
+ln -s "$other/cd" "$old/.mise-nix"
+ln -s "$managed/ab" "$slot/.mise-nix"
+printf %s "$(cd "$old" && pwd -P)" >"$other/cd/.owner"
+printf %s "$(cd "$slot" && pwd -P)" >"$managed/ab/.owner"
+cat >mise.toml <<'TOML'
+[tools]
+"nix:jq" = "1.8.1"
+[hooks]
+preuninstall = 'echo "$MISE_UNINSTALLED_TOOLS" >batch.json'
+TOML
+export MISE_LOCKFILE=0
+mise upgrade --bump --prune >upgrade.log 2>&1 || {
+  cat upgrade.log; exit 1
+}
+assert_contains "cat upgrade.log" "original private directory"
+assert_contains "cat mise.toml" "1.8.2"
+assert_fail "test -e batch.json"
+assert_directory_exists "$old"
+
+sed -i.bak '/^"nix:jq"/d' mise.toml
+printf '%s\n' 'short = "nix:jq"' 'full = "nix:jq"' >"$MISE_INSTALLS_DIR/nix-jq/.mise.backend.toml"
+receipts="$MISE_STATE_DIR/tool-purgatory.json"
+cat >"$receipts" <<JSON
+{"schema_version":1,"entries":{
+  "blocked":{"install_path":"$old","display":"nix:jq@1.8.1","remove_after":0},
+  "ready":{"install_path":"$slot","display":"nix:jq@1.8.2","remove_after":0}
+}}
+JSON
+mise current >/dev/null
+assert_directory_exists "$old"
+assert_directory_not_exists "$slot"
+assert_contains "cat batch.json" "1.8.2"
+assert_not_contains "cat batch.json" "1.8.1"
+assert "jq '.entries | (keys == [\"blocked\"]) and (.blocked.remove_after > now)' '$receipts'" "true"

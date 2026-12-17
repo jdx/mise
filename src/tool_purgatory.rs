@@ -255,16 +255,22 @@ pub async fn auto_prune() -> Result<()> {
     let system_installs = Settings::get().system_installs_dir().to_path_buf();
     let installs_roots = [crate::dirs::INSTALLS.to_path_buf(), system_installs];
 
-    // The due versions the loop below will uninstall.
-    let uninstalling = due
-        .iter()
-        .filter(|(_, entry)| !needs_sudo_to_prune(&entry.install_path))
-        .filter_map(|(_, entry)| prunable_by_path.get(&entry.install_path))
-        .map(|(backend, tv)| {
-            backend.check_install_resources(tv)?;
-            Ok(UninstalledToolInfo::from(tv))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    // Keep blocked versions out of both the hook batch and the removal
+    // loop, and retry their receipts on the usual recheck interval.
+    let mut uninstalling = Vec::new();
+    let (due, mut entries_to_recheck): (Vec<_>, Vec<_>) =
+        due.into_iter().partition(|(_, entry)| {
+            if !needs_sudo_to_prune(&entry.install_path)
+                && let Some((backend, tv)) = prunable_by_path.get(&entry.install_path)
+            {
+                if let Err(err) = backend.check_install_resources(tv) {
+                    warn!("failed to prune deferred {}: {err:#}", entry.display);
+                    return false;
+                }
+                uninstalling.push(UninstalledToolInfo::from(tv));
+            }
+            true
+        });
     hooks::run_uninstall_hooks(&config, Hooks::Preuninstall, &uninstalling, false).await;
     let mut uninstalled = Vec::with_capacity(uninstalling.len());
 
@@ -272,7 +278,6 @@ pub async fn auto_prune() -> Result<()> {
     let mut install_state_changed = false;
     let mut entries_awaiting_reconciliation = vec![];
     let mut entries_to_remove = vec![];
-    let mut entries_to_recheck = vec![];
     for (key, entry) in due {
         let install_path = &entry.install_path;
         let display = &entry.display;
