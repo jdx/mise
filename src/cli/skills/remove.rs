@@ -144,11 +144,32 @@ impl SkillsRemove {
         // prune, even of a directory the global skills share, would take the
         // links of skills that are still declared.
         if Settings::safe_mode() {
-            let commands = [(project, ""), (global, " --global")]
+            // A global directory that a project's sync writes too needs the
+            // plain sync, which takes both; `--global` alone would prune the
+            // project's links there. The others need `--global`.
+            let root = config
+                .project_root
+                .clone()
+                .map(Ok)
+                .unwrap_or_else(std::env::current_dir)?;
+            let shared = crate::skills::project_syncs(&root)
                 .into_iter()
-                .filter(|(touched, _)| *touched)
-                .map(|(_, flag)| format!("`mise skills sync --prune{flag}`"))
-                .join(" and ");
+                .filter(|sync| sync.scope == crate::skills::SkillsScope::Active)
+                .map(|sync| sync.target.dir)
+                .collect_vec();
+            let separate = crate::skills::global_targets().iter().any(|t| {
+                !shared
+                    .iter()
+                    .any(|dir| crate::skills::same_dir(dir, &t.dir))
+            });
+            let mut commands = vec![];
+            if project || global && !shared.is_empty() {
+                commands.push("`mise skills sync --prune`");
+            }
+            if global && separate {
+                commands.push("`mise skills sync --prune --global`");
+            }
+            let commands = commands.join(" and ");
             info!(
                 "safe mode is on, so their links are left; run {commands} outside it to remove them"
             );
