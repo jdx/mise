@@ -850,15 +850,20 @@ fn value_with_credentials(value: &serde_json::Value, path: &str) -> Option<Strin
     }
 }
 
-/// Whether `text` holds a URL with credentials. Userinfo as the installer reads it, so
-/// an ssh user name such as `git@` is none; a query credential also as redaction finds
-/// it, which reads past an apostrophe that goes on with the URL (`bob's.tgz?token=...`),
-/// with its userinfo redaction left out by redacting that alone on the other side.
+/// Whether `text` holds a URL with credentials, read as free text, where whitespace
+/// ends a URL, so prose that starts with one and names an email later is none (a
+/// lockfile writes a URL with its whitespace encoded). Userinfo as the installer reads
+/// it, so an ssh user name such as `git@` is none; a query credential also as redaction
+/// finds it, which reads past an apostrophe that goes on with the URL
+/// (`bob's.tgz?token=...`), with its userinfo redaction left out by redacting that
+/// alone on the other side.
 fn holds_credentials(text: &str) -> bool {
     use mise_util::redactions::{
-        redact_url_credentials, redact_url_userinfo, strip_credentials_in_value,
+        redact_url_credentials, redact_url_userinfo, strip_credential_query_params,
+        strip_url_credentials,
     };
-    strip_credentials_in_value(text) != text
+    strip_url_credentials(text) != text
+        || strip_credential_query_params(text) != text
         || redact_url_credentials(text) != redact_url_userinfo(text)
 }
 
@@ -1714,6 +1719,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(lockfile_inputs(root, &lockfile).unwrap().len(), 2);
+        // nor into the rest of the prose it starts
+        fs::write(
+            sidecar.join("package.json"),
+            r#"{"description":"https://example.com docs, or mail a@b.c"}"#,
+        )
+        .unwrap();
+        assert_eq!(lockfile_inputs(root, &lockfile).unwrap().len(), 2);
+        fs::write(
+            sidecar.join("aube-lock.yaml"),
+            "description: https://example.com or a@b.c\n",
+        )
+        .unwrap();
+        assert_eq!(lockfile_inputs(root, &lockfile).unwrap().len(), 2);
+        fs::write(sidecar.join("aube-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
 
         // a file that does not parse is read line by line
         fs::write(
