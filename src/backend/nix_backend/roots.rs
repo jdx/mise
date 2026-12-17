@@ -388,13 +388,40 @@ pub struct NixRoot {
     _publication: File,
 }
 
+// A missing directory followed by ".." can turn recursive creation into
+// a write inside the checkout even when the final path is elsewhere.
+pub(super) fn outside_project(project: &Path, path: &Path) -> Result<bool> {
+    Ok(!path
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+        && !NixStoreRemoval::contains(project, path)?)
+}
+
 impl NixRoot {
     /// Create the data directory and configured or managed short root as needed.
     pub fn prepare() -> Result<Self> {
+        Self::prepare_checked(None)
+    }
+
+    pub(super) fn for_project(project: &Path) -> Result<Self> {
+        ensure!(
+            outside_project(project, &dirs::DATA)?,
+            "the mise data directory must be outside the flake project"
+        );
+        Self::prepare_checked(Some(project))
+    }
+
+    fn prepare_checked(project: Option<&Path>) -> Result<Self> {
         prepare_data()?;
         let data = dirs::DATA.canonicalize()?;
         let publication = lock_publication(&data)?;
         let path = select_root(None, false)?;
+        if let Some(project) = project {
+            ensure!(
+                outside_project(project, &path)? && !NixStoreRemoval::contains(&path, project)?,
+                "the Nix store and flake project must be separate"
+            );
+        }
         let guard = open_root(&path, &data, true)?;
         Ok(Self {
             path,
