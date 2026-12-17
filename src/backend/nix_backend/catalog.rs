@@ -44,7 +44,6 @@ impl Catalog {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
     Embedded,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Hosted,
 }
 
@@ -52,12 +51,7 @@ impl Source {
     fn configured() -> Result<Self> {
         match std::env::var("MISE_NIX_INDEX").as_deref() {
             Ok("embedded") => Ok(Self::Embedded),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Err(std::env::VarError::NotPresent) | Ok("hosted") => Ok(Self::Hosted),
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            Err(std::env::VarError::NotPresent) | Ok("hosted") => {
-                eyre::bail!("the hosted Nix index requires Linux or macOS")
-            }
             _ => eyre::bail!("MISE_NIX_INDEX must be embedded or hosted"),
         }
     }
@@ -86,6 +80,8 @@ impl Source {
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Hosted => super::hosted::with_cached(name, system, consume),
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            Self::Hosted => eyre::bail!("the hosted Nix index requires Linux or macOS"),
         }
     }
 }
@@ -158,12 +154,43 @@ pub(super) fn check_entry(
         Source::Embedded => {
             Output::read(Source::Embedded, name, platform, Some(version))?.check_lock(info)
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Source::Hosted => {
             target(name, platform)?;
-            super::hosted::check_entry(info)
+            check_hosted_pin(info)
         }
     }
+}
+
+fn check_hosted_pin(info: Option<&PlatformInfo>) -> Result<()> {
+    fn digest(value: Option<&str>, prefix: &str) -> bool {
+        value.and_then(|s| s.strip_prefix(prefix)).is_some_and(|s| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+    }
+    let info = info.ok_or_else(|| eyre::eyre!("missing Nix lock entry"))?;
+    ensure!(
+        digest(info.nix_record.as_deref(), "v1-sha256:"),
+        "missing or invalid Nix record in mise.lock"
+    );
+    ensure!(
+        digest(info.checksum.as_deref(), "sha256:"),
+        "missing or invalid Nix catalog checksum in mise.lock"
+    );
+    if let Some(url) = &info.url {
+        let hash = url
+            .strip_prefix(CACHE)
+            .and_then(|s| s.strip_prefix('/'))
+            .and_then(|s| s.strip_suffix(".narinfo"));
+        ensure!(
+            hash.is_some_and(|h| h.len() == 32
+                && h.bytes()
+                    .all(|b| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&b))),
+            "invalid Nix cache URL in mise.lock"
+        );
+    }
+    Ok(())
 }
 
 impl Output {

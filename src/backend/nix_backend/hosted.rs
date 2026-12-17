@@ -27,38 +27,6 @@ const INDEX: &str = "nix-index";
 const MARKER: &str = "nix-index.initialized";
 const LOCK: &str = "nix-index.lock";
 
-pub(super) fn check_entry(info: Option<&super::PlatformInfo>) -> Result<()> {
-    fn digest(value: Option<&str>, prefix: &str) -> bool {
-        value.and_then(|s| s.strip_prefix(prefix)).is_some_and(|s| {
-            s.len() == 64
-                && s.bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        })
-    }
-    let info = info.ok_or_else(|| eyre::eyre!("missing Nix lock entry"))?;
-    ensure!(
-        digest(info.nix_record.as_deref(), "v1-sha256:"),
-        "missing or invalid Nix record in mise.lock"
-    );
-    ensure!(
-        digest(info.checksum.as_deref(), "sha256:"),
-        "missing or invalid Nix catalog checksum in mise.lock"
-    );
-    if let Some(url) = &info.url {
-        let hash = url
-            .strip_prefix(super::CACHE)
-            .and_then(|s| s.strip_prefix('/'))
-            .and_then(|s| s.strip_suffix(".narinfo"));
-        ensure!(
-            hash.is_some_and(|h| h.len() == 32
-                && h.bytes()
-                    .all(|b| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&b))),
-            "invalid Nix cache URL in mise.lock"
-        );
-    }
-    Ok(())
-}
-
 fn now() -> io::Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -192,8 +160,14 @@ fn lookup_error(tool: &str, system: &str, error: ClientError) -> eyre::Report {
 
 /// Called on the blocking pool, before reserving installation paths.
 pub(super) fn refresh(tool: &str, system: &str) -> Result<()> {
-    if Settings::get().offline() {
-        return with_cached(tool, system, |_| Ok(()));
+    let settings = Settings::get();
+    // The caller reads and verifies the selected shard after refresh. In
+    // offline mode let that read report a missing or expired entry. A
+    // preference permits fetching only when the cache cannot answer.
+    if settings.offline()
+        || (settings.prefer_offline() && with_cached(tool, system, |_| Ok(())).is_ok())
+    {
+        return Ok(());
     }
     let client = open(&dirs::STATE, true).wrap_err("opening hosted Nix index state")?;
     let http = install::client()?;

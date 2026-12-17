@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+
+detect_platform
+if [[ $MISE_PLATFORM != linux-x64 && $MISE_PLATFORM != macos-arm64 ]]; then
+  exit 0
+fi
+
+# Start with a fresh trust directory and use a different versions cache for
+# every lookup so the second and third calls must verify the saved shard.
+unset MISE_NIX_INDEX
+export MISE_EXPERIMENTAL=1 MISE_STATE_DIR="$PWD/state"
+assert_succeed "MISE_CACHE_DIR=$PWD/online mise ls-remote nix:jq >online.out"
+assert_succeed "test -s online.out"
+assert_succeed "test -d state/nix-index.initialized"
+assert_succeed "MISE_CACHE_DIR=$PWD/offline MISE_OFFLINE=1 mise ls-remote nix:jq >offline.out"
+assert_succeed "cmp online.out offline.out"
+
+# A prefer-offline cache hit must succeed even with an unreachable proxy.
+export HTTPS_PROXY=http://127.0.0.1:1 https_proxy=http://127.0.0.1:1 NO_PROXY='' no_proxy=''
+assert_succeed "MISE_CACHE_DIR=$PWD/preferred MISE_PREFER_OFFLINE=1 mise ls-remote nix:jq >preferred.out"
+assert_succeed "cmp online.out preferred.out"

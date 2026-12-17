@@ -1,5 +1,30 @@
 use super::*;
 
+#[test]
+fn hosted_check_requires_complete_digests_and_a_canonical_cache_url() {
+    let mut pin = Output::lookup("jq", "linux-x64").unwrap().lock();
+    assert!(check_hosted_pin(None).is_err());
+    check_hosted_pin(Some(&pin)).unwrap();
+    let url = pin.url.take().unwrap();
+    check_hosted_pin(Some(&pin)).unwrap();
+    for bad in [
+        format!("{url}?other"),
+        url.replace(".org/", ".org//"),
+        url.replace("m3y", "e3y"),
+    ] {
+        pin.url = Some(bad);
+        assert!(check_hosted_pin(Some(&pin)).is_err());
+    }
+    pin.url = None;
+    let checksum = pin.checksum.take();
+    assert!(check_hosted_pin(Some(&pin)).is_err());
+    pin.checksum = Some("sha256:abcd".into());
+    assert!(check_hosted_pin(Some(&pin)).is_err());
+    pin.checksum = checksum;
+    pin.nix_record = Some(format!("v1-sha256:{}", "z".repeat(64)));
+    assert!(check_hosted_pin(Some(&pin)).is_err());
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn signed_shard(mark: Option<&str>) -> Result<Shard> {
     use ed25519_dalek::{Signer, SigningKey};
