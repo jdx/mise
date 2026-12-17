@@ -34,8 +34,8 @@ impl Task {
     /// `self` is the file-task base (keeps its `run`/`file`/`config_source`);
     /// `other` contributes its non-default fields.
     ///
-    /// Env/vars directives from `other` are stored in [`overlay_env`] /
-    /// [`overlay_vars`] alongside the overlay's own config path, so path-based
+    /// Env/vars directives from `other` are stored in [`overlay_env`](Task::overlay_env) /
+    /// [`overlay_vars`](Task::overlay_vars) alongside the overlay's own config path, so path-based
     /// directives (e.g. `_.file = ".env"`) keep resolving relative to the
     /// TOML file they were written in rather than the file task's script path.
     pub(crate) fn merge_toml_overlay(&mut self, other: Task) {

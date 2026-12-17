@@ -283,7 +283,7 @@ fn parse_usage_lib_script(file: &Path, text: &str) -> usage::Result<usage::Spec>
     parse_usage_lib_raw(file, &usage_lib_script_text(text).0)
 }
 
-/// The usage text usage-lib's rules find in the script `text`: see [`parse_usage_lib_script`].
+/// The usage text usage-lib's rules find in the script `text`: see `parse_usage_lib_script`.
 /// With it, the 0-based lines it was read from.
 fn usage_lib_script_text(text: &str) -> (String, Vec<usize>) {
     let usage_regex = regex!(r"^(?:#|//|::)(?:USAGE| ?\[USAGE\])(.*)$");
