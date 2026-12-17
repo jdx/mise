@@ -335,6 +335,23 @@ assert_succeed "mise install --monorepo --locked"
 assert_contains "cd app && mise run extra" "included-visible"
 assert_contains "mise run //app:extra" "included-visible"
 
+# Editing a parent task from a child must not merge in child-only requirements.
+cat >>mise.toml <<'TOML'
+[tasks.rootcheck]
+run = 'test -f "$PKG_CONFIG_PATH/test-lib.pc" && test ! -f "$PKG_CONFIG_PATH/example.pc" && echo root-visible'
+TOML
+assert_succeed "cd app && mise pkg add --task //:rootcheck test-lib"
+assert_contains "mise run //:rootcheck" "root-visible"
+assert_succeed "mise lock --check"
+
+# Project edits must update both child project and task packages in place.
+assert_succeed "mise pkg add base-lib"
+assert_succeed "mise lock --check"
+assert_contains "cd app && mise pkg ls --task //app:check" "base-lib"
+assert_succeed "mise pkg rm base-lib"
+assert_succeed "mise lock --check"
+assert_succeed "mise install --monorepo --locked"
+
 cd "$fixtures/project"
 # The config file determines global scope, even with a project overlay.
 cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'

@@ -71,7 +71,7 @@ impl Edit {
                 document: None,
             });
         }
-        let (path, local_task) = if let Some(name) = task {
+        let (path, local_task, owner) = if let Some(name) = task {
             let tasks = config.tasks().await?;
             let task = tasks
                 .get(name)
@@ -87,7 +87,11 @@ impl Edit {
             } else {
                 name
             };
-            (task.config_source.clone(), Some((name, local_name)))
+            (
+                task.config_source.clone(),
+                Some((name, local_name)),
+                packages::task_config(config, task).await?,
+            )
         } else {
             (
                 resolve_target_config_path(ConfigPathOptions {
@@ -96,8 +100,10 @@ impl Edit {
                     ..Default::default()
                 })?,
                 None,
+                None,
             )
         };
+        let config = owner.as_deref().unwrap_or(config);
         ensure!(
             path.extension().is_some_and(|ext| ext == "toml"),
             "native packages require a TOML config"
@@ -151,7 +157,7 @@ impl Edit {
                 local,
             )?]
         } else {
-            let mut groups = packages::scopes(&proposed, project).await?;
+            let mut groups = packages::edit_scopes(&proposed, project, &path).await?;
             if let Some(mut old) = Scope::project(config)?
                 && !groups
                     .iter()

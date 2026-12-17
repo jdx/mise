@@ -43,12 +43,19 @@ pub async fn lock_scopes(
     Ok(groups)
 }
 
-pub async fn scopes(config: &Config, project: Option<Scope>) -> Result<Vec<Scope>> {
+pub async fn edit_scopes(
+    config: &Config,
+    project: Option<Scope>,
+    path: &std::path::Path,
+) -> Result<Vec<Scope>> {
     collect_scopes(
         config,
         project,
-        TaskLoadContext::default(),
-        Discovery::Install,
+        TaskLoadContext {
+            load_all: config.monorepo_lockfile_root().is_some(),
+            ..Default::default()
+        },
+        Discovery::Edit(path),
     )
     .await
 }
@@ -66,7 +73,8 @@ pub async fn install_scopes(config: &Config, monorepo: bool) -> Result<Vec<Scope
     .await
 }
 
-enum Discovery {
+enum Discovery<'a> {
+    Edit(&'a std::path::Path),
     Lock { global: bool, local: bool },
     Install,
 }
@@ -93,18 +101,27 @@ async fn collect_scopes(
     config: &Config,
     project: Option<Scope>,
     context: TaskLoadContext,
-    discovery: Discovery,
+    discovery: Discovery<'_>,
 ) -> Result<Vec<Scope>> {
     let mut result = Vec::new();
     let mut projects = BTreeMap::new();
     if context.load_all && enabled() {
-        for view in config
+        for mut view in config
             .monorepo_hierarchies(matches!(discovery, Discovery::Install))
             .await?
         {
+            // The hierarchy loader reads from disk. Resolve each inheriting
+            // child against the proposed document before publishing any lock.
+            if let Discovery::Edit(path) = discovery
+                && view.config_files.contains_key(path)
+            {
+                let mut files = view.config_files.clone();
+                files[path] = config.config_files[path].clone();
+                view = view.with_config_files(files);
+            }
             let roots = match discovery {
                 Discovery::Lock { global, local } => Scope::project_for(&view, global, local)?,
-                Discovery::Install => Scope::project(&view)?,
+                Discovery::Install | Discovery::Edit(_) => Scope::project(&view)?,
             };
             result.extend(roots.clone());
             if let Some(root) = &view.project_root {
@@ -204,7 +221,7 @@ async fn collect_scopes(
             {
                 let roots = match discovery {
                     Discovery::Lock { global, local } => Scope::project_for(&view, global, local)?,
-                    Discovery::Install => Scope::project(&view)?,
+                    Discovery::Install | Discovery::Edit(_) => Scope::project(&view)?,
                 };
                 projects.insert(dir.clone(), (view, roots));
             }
