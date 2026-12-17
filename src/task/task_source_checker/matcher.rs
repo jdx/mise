@@ -249,7 +249,7 @@ fn outer_root(match_root: &Path, task_cwd: &Path, sources: &[String]) -> Option<
 ///
 /// Only for paths and patterns that are *matched*. A directory the task will
 /// actually run in must keep its `..` for the OS to resolve at `chdir` time, so
-/// [`normalize_task_cwd`] collapses `.` alone.
+/// [`normalize_task_cwd`](super::normalize_task_cwd) collapses `.` alone.
 pub(crate) fn lexical_normalize(path: &Path) -> PathBuf {
     let absolute = path.is_absolute();
     let mut normalized = PathBuf::new();

@@ -19,7 +19,7 @@ use walkdir::{DirEntry, Error as WalkError, WalkDir};
 /// `sources` only an entry ending in `/**` excludes a subtree, because files
 /// are matched by their own path (`!**/node_modules` excludes the directory
 /// but not what is inside it). In `outputs` every entry covers its subtree,
-/// as [`build_output_matcher`] adds a `/**` twin to each. Anything the pruner
+/// as [`build_output_matcher`](super::matcher::build_output_matcher) adds a `/**` twin to each. Anything the pruner
 /// cannot read with certainty is left out, so it only ever walks too much.
 ///
 /// In `sources`, a `!@gitignore` entry that no positive entry follows also

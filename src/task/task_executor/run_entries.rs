@@ -37,6 +37,16 @@ struct TaskInjectionContext<'a> {
     covered: Cover,
 }
 
+/// The task that runs `script`, the `n`th script of `parent`'s `parallel` run entries.
+///
+/// It is `parent` reduced to that one script: the same directory, env, tools, shell, usage,
+/// arguments and secrets, so the script runs as a script entry of `parent` would, but without
+/// anything `parent` has already done before its run entries start (dependencies,
+/// confirmation, skip check, locks, daemons). It keeps `parent`'s `cache`, `sources` and
+/// `outputs` so that a cache sandbox restricts it as it restricts `parent`; its
+/// [`TaskRunPhase::Script`] phase keeps it out of the cache and the sources check, and keeps
+/// it apart from a configured task with the same name, and from the arguments a task without
+/// a `usage` spec appends to its last script.
 fn parallel_script_task(parent: &Task, script: &str, n: usize) -> Task {
     let mut t = parent.clone();
     t.name = format!("{}#{n}", parent.name);
