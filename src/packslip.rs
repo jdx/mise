@@ -1616,14 +1616,25 @@ fn completion_bin<'a>(statement: &'a Statement, tool: Option<&'a str>) -> Option
         .or_else(|| statement.sole_bin())
 }
 
+/// Where what mise generates from an install is kept: in mise's cache, keyed
+/// by the install's path, not in the install. The install is what
+/// `verify_installs` hashes and what a restored build cache brings back, so a
+/// completion script a shell evaluates must not live in it, and a read-only
+/// install can still have its completions generated.
+fn generated_dir(install_path: &Path) -> PathBuf {
+    let key = mise_util::hash::hash_sha256_to_str(&install_path.to_string_lossy());
+    crate::dirs::CACHE
+        .join("packslip-generated")
+        .join(&key[..16])
+}
+
 fn completion_cache_path(install_path: &Path, tool: &str, shell: &str) -> Result<PathBuf> {
     let bin = packslip::command_name(tool);
     if !file::is_plain_file_name(bin) || !file::is_plain_file_name(shell) {
         bail!("invalid completion cache identity");
     }
-    Ok(install_path
-        .join(RESOURCES_DIR)
-        .join("completions-v2")
+    Ok(generated_dir(install_path)
+        .join("completions")
         .join(bin)
         .join(format!("{shell}.completion")))
 }
@@ -1757,7 +1768,7 @@ pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) ->
                     // shells generating at once must not read each other's
                     // half-written file. `shell` is a plain file name: the
                     // cache path above refuses anything else.
-                    let dir = install_path.join(RESOURCES_DIR).join("specs").join(shell);
+                    let dir = generated_dir(&install_path).join("specs").join(shell);
                     file::create_dir_all(&dir)?;
                     let path = dir.join(format!("{bin}.{format}"));
                     file::write_atomic(&path, &spec)?;
@@ -2834,6 +2845,12 @@ mod tests {
             completion_cache_path(root.path(), "t", "zsh").unwrap()
         );
         assert!(completion_cache_path(root.path(), "../t", "zsh").is_err());
+        // Generated scripts are not in the install the lockfile checks.
+        assert!(
+            !completion_cache_path(root.path(), "t", "zsh")
+                .unwrap()
+                .starts_with(root.path())
+        );
     }
 
     #[test]

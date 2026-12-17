@@ -223,10 +223,6 @@ pub(crate) fn compare(root: &Path, recorded: &str, options: Option<&str>) -> Res
         return Ok(Comparison::OtherOptions);
     }
     let recorded = recorded.split_once(OPTIONS).map_or(recorded, |(d, _)| d);
-    // The digest leaves generated caches out, and a completion script cached
-    // there is evaluated by a shell: they are discarded, to be generated again
-    // from the verified install, so a verified install holds none.
-    discard_generated_caches(root)?;
     let actual = digest(root)?;
     Ok(if actual.eq_ignore_ascii_case(recorded) {
         Comparison::Matches
@@ -324,9 +320,6 @@ fn collect(
         if dir == root && is_mise_record(&entry.file_name(), &meta) {
             continue;
         }
-        if file_type.is_dir() && CACHE_DIRS.iter().any(|cache| relative == Path::new(cache)) {
-            continue;
-        }
         let name = path_bytes(relative);
         if file_type.is_symlink() {
             let target = std::fs::read_link(&path)?;
@@ -334,15 +327,8 @@ fn collect(
             record.extend(link_target(&target, relative.parent(), roots));
             records.push((name, record));
         } else if file_type.is_dir() {
-            let before = records.len();
             collect(&path, roots, root, file_hash, records)?;
-            // A directory only a skipped cache made is not part of the tree.
-            let cache_parent = CACHE_DIRS
-                .iter()
-                .any(|cache| Path::new(cache).parent() == Some(relative));
-            if !(cache_parent && records.len() == before) {
-                records.push((name, b"d".to_vec()));
-            }
+            records.push((name, b"d".to_vec()));
         } else if file_type.is_file() {
             let mut record = b"f".to_vec();
             record.extend(execute_bits(&meta));
@@ -368,23 +354,6 @@ const MISE_RECORDS: [&str; 4] = [
     crate::toolset::install_state::CHECKSUM_FILE,
     crate::backend::github::ADDITIONAL_ASSETS_STATE_FILENAME,
 ];
-
-fn discard_generated_caches(root: &Path) -> Result<()> {
-    for cache in CACHE_DIRS {
-        let dir = root.join(cache);
-        if std::fs::symlink_metadata(&dir).is_ok() {
-            crate::file::remove_all(&dir).wrap_err_with(|| {
-                format!("cannot discard the generated cache {}", dir.display())
-            })?;
-        }
-    }
-    Ok(())
-}
-
-/// Directories under the install that mise fills after it, with caches that
-/// are generated on use (packslip's completion scripts and CLI specs): they
-/// are not part of what an install unpacks.
-const CACHE_DIRS: [&str; 2] = [".mise-packslip/completions-v2", ".mise-packslip/specs"];
 
 fn is_mise_record(name: &std::ffi::OsStr, meta: &std::fs::Metadata) -> bool {
     MISE_RECORDS.iter().any(|record| name == *record)
@@ -501,14 +470,31 @@ mod tests {
     }
 
     #[test]
-    fn generated_caches_are_left_out() {
+    fn comparing_changes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let outside = tempfile::tempdir().unwrap();
+        write(&outside.path().join("kept/x"), "x", 0o644);
         let dir = tempfile::tempdir().unwrap();
         tree(dir.path());
-        let before = digest(dir.path()).unwrap();
-        for cache in CACHE_DIRS {
-            write(&dir.path().join(cache).join("t/zsh.completion"), "x", 0o644);
+        // A link out of the install, and files where a cache once lived.
+        symlink(outside.path(), dir.path().join(".mise-packslip")).unwrap();
+        write(&dir.path().join("completions-v2"), "x", 0o644);
+        let recorded = digest(dir.path()).unwrap();
+        let mut modes = Vec::new();
+        for path in ["bin", "share"] {
+            let p = dir.path().join(path);
+            modes.push((p.clone(), std::fs::metadata(&p).unwrap().permissions()));
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o555)).unwrap();
         }
-        assert_eq!(before, digest(dir.path()).unwrap());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let compared = compare(dir.path(), &recorded, None);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (p, perms) in modes {
+            std::fs::set_permissions(p, perms).unwrap();
+        }
+        assert!(matches!(compared.unwrap(), Comparison::Matches));
+        assert!(outside.path().join("kept/x").is_file());
+        assert!(dir.path().join("completions-v2").is_file());
     }
 
     #[test]

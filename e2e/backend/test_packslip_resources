@@ -186,8 +186,10 @@ cd ../project-1.0.0
 
 # What an interrupted generation leaves is not a completion, and the shells
 # asking at once run the tool once between them rather than once each.
-cache="../1.0.0/.mise-packslip/completions-v2/probe"
-mkdir -p "$cache"
+# The cache is mise's, not the install's: a first completion shows where.
+mise completion zsh --tool probe >/dev/null
+cache=$(dirname "$(find "$MISE_CACHE_DIR/packslip-generated" -name zsh.completion | head -1)")
+assert_not_contains "find ../1.0.0 -name '*.completion'" "completion"
 printf ' \n' >"$cache/fish.completion"
 for i in 1 2 3 4; do
   mise completion fish --tool probe >"completion-$i" &
@@ -205,8 +207,9 @@ mise completion zsh --tool probe >zsh.completion
 wait
 assert_contains "cat bash.completion" "__usage_complete_word"
 assert_contains "cat zsh.completion" "__usage_complete_word"
-assert_contains "cat ../1.0.0/.mise-packslip/specs/bash/probe.usage" "// bash 1.0.0"
-assert_contains "cat ../1.0.0/.mise-packslip/specs/zsh/probe.usage" "// zsh 1.0.0"
+specs="$(dirname "$cache")/../specs"
+assert_contains "cat '$specs/bash/probe.usage'" "// bash 1.0.0"
+assert_contains "cat '$specs/zsh/probe.usage'" "// zsh 1.0.0"
 
 # The skill the release ships is the skill, and the link follows the
 # version that is active here.
@@ -274,7 +277,7 @@ assert_contains "cat ../skills/probe/SKILL.md" "# probe 1.0.0"
 # system or shared install, which is read-only, complete at all.
 cd ../project-3.0.0
 assert_contains "mise completion bash --tool probe" "complete -W 'shipped' probe"
-assert "test ! -e ../3.0.0/.mise-packslip/completions-v2 && echo clean" "clean"
+assert "find ../3.0.0 -name '*.completion' | wc -l | tr -d ' '" "0"
 if [ "$(id -u)" != 0 ]; then
   chmod -R a-w ../3.0.0
   assert_contains "mise completion bash --tool probe" "complete -W 'shipped' probe"
