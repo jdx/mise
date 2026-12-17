@@ -156,16 +156,41 @@ fn verify(expected: &str, actual: &str) -> Result<()> {
 }
 
 pub(super) fn prefix(dir: &Path, verification: Verification) -> Result<Option<PathBuf>> {
+    verified_prefix(dir, verification, false)
+}
+
+/// A writer may replace missing or changed contents, never malformed metadata.
+pub(super) fn reusable(dir: &Path) -> Result<Option<PathBuf>> {
+    verified_prefix(dir, Verification::Contents, true)
+}
+
+fn verified_prefix(
+    dir: &Path,
+    verification: Verification,
+    repair: bool,
+) -> Result<Option<PathBuf>> {
     let Some(receipt) = read::<Receipt>(dir, "receipt.json")? else {
         return Ok(None);
     };
     let parent = child(&dir.canonicalize()?, &receipt.attempt, "attempt-")?;
-    private(&parent)?;
     let prefix = child(&parent, &receipt.prefix, "conda-")?;
-    private(&prefix)?;
+    for path in [&parent, &prefix] {
+        if repair
+            && path
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            return Ok(None);
+        }
+        private(path)?;
+    }
     match verification {
         Verification::Contents => {
-            verify(&receipt.digest, &digest(&prefix, Verification::Contents)?)?;
+            let actual = digest(&prefix, Verification::Contents)?;
+            if repair && actual != receipt.digest {
+                return Ok(None);
+            }
+            verify(&receipt.digest, &actual)?;
         }
         Verification::Metadata => {
             let metadata = digest(&prefix, Verification::Metadata)?;
@@ -203,14 +228,16 @@ pub(super) fn publish(
         .custom_flags(nix::libc::O_NOFOLLOW)
         .open(dir.join("install.lock"))?;
     lock.lock()?;
-    if let Some(path) = prefix(dir, Verification::Contents)? {
+    if let Some(path) = reusable(dir)? {
         return Ok(path);
     }
     // Only reclaim a previous writer's recorded, unpublished attempt. Do
     // not infer ownership from the names of other directories in the store.
     if let Some(pending) = read::<String>(dir, "pending.json")? {
         let path = child(dir, &pending, "attempt-")?;
-        if path.try_exists()? {
+        // Publication may have completed before the writer removed pending.json.
+        let live = read::<Receipt>(dir, "receipt.json")?;
+        if live.is_none_or(|r| r.attempt != pending) && path.try_exists()? {
             private(&path)?;
             fs::remove_dir_all(path)?;
         }
@@ -273,6 +300,30 @@ mod tests {
         fs::remove_file(root.join("alias.h"))?;
         symlink("../outside", root.join("alias.h"))?;
         assert!(prefix(&dir, Verification::Metadata).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn repair_publishes_a_new_attempt_without_removing_the_old_one() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("group");
+        save_records(&dir, &[])?;
+        let old = publish(&dir, install)?;
+        let receipt = read::<Receipt>(&dir, "receipt.json")?.unwrap();
+        write(&dir, "pending.json", &receipt.attempt)?;
+        fs::write(old.join("library.h"), "damaged")?;
+        assert!(reusable(&dir)?.is_none());
+        assert!(prefix(&dir, Verification::Metadata).is_err());
+        let replacement = publish(&dir, install)?;
+        assert_ne!(old, replacement);
+        assert_eq!(fs::read(old.join("library.h"))?, b"damaged");
+        assert_eq!(
+            prefix(&dir, Verification::Metadata)?,
+            Some(replacement.clone())
+        );
+        fs::remove_dir_all(&replacement)?;
+        assert!(prefix(&dir, Verification::Metadata).is_err());
+        assert_ne!(publish(&dir, install)?, replacement);
         Ok(())
     }
 

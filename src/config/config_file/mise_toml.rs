@@ -616,6 +616,9 @@ impl ConfigFile for MiseToml {
     }
 
     fn packages(&self) -> IndexMap<String, String> {
+        if Settings::safe_mode() && !is_global_config(&self.path) {
+            return IndexMap::new();
+        }
         self.packages.clone()
     }
 

@@ -482,6 +482,8 @@ impl Exec {
         // project group there would replace a task's own package selection.
         if !*env::IS_RUNNING_AS_SHIM && env::MISE_SHIM_PATH.read().unwrap().is_none() {
             crate::packages::activation::exec(&config, &mut env, &mut env_remove)?;
+        } else {
+            crate::packages::activation::forward(&mut env, &env_remove);
         }
 
         // Ensure MISE_ENV is set in the spawned shell if it was specified via -E flag

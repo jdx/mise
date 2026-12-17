@@ -62,11 +62,19 @@ impl Target {
             "locked Conda channel differs from the configured channel"
         );
         ensure!(
-            group.lock.platform == self.platform
-                && group.lock.virtual_packages == self.virtual_packages,
+            group.lock.platform == self.platform,
             "locked Conda target differs from this host"
         );
         Ok(())
+    }
+
+    // Host facts can change without changing any selected package. Replay the
+    // exact locked archives against the actual host, keeping the pin immutable.
+    fn host_lock(&self, group: &Group) -> Result<mise_pkg_conda::GroupLock> {
+        self.check(group)?;
+        let mut lock = group.lock.clone();
+        lock.virtual_packages.clone_from(&self.virtual_packages);
+        Ok(lock)
     }
 
     async fn query(&self, requests: &[PackageRequest]) -> Result<Vec<RepoDataRecord>> {
@@ -102,10 +110,20 @@ impl Target {
         &self,
         requests: &[PackageRequest],
         locked: Option<&Group>,
+        before_date: Option<jiff::Timestamp>,
     ) -> Result<(Group, Vec<RepoDataRecord>)> {
         let cached = if let Some(group) = locked {
             self.check(group)?;
-            receipt::records(&group_dir(group)?)?
+            match receipt::records(&group_dir(group)?) {
+                Err(err)
+                    if err
+                        .downcast_ref::<serde_json::Error>()
+                        .is_some_and(|json| !json.is_io()) =>
+                {
+                    None
+                }
+                result => result?,
+            }
         } else {
             None
         };
@@ -114,14 +132,13 @@ impl Target {
             Some(records) => records,
             None => self.query(requests).await?,
         };
-        if let Some(before) = crate::install_before::resolve_before_date(None, None)? {
+        if let Some(before) = crate::install_before::resolve_before_date(before_date, None)? {
             records.retain(|r| {
                 CondaBackend::record_released_at(&r.package_record).is_none_or(|t| t <= before)
             });
         }
         let lock = if let Some(group) = locked {
-            group
-                .lock
+            self.host_lock(group)?
                 .verify(requests, self.platform, &self.virtual_packages, &records)
                 .wrap_err(
                     "locked Conda packages do not match these requests and channel metadata",
@@ -171,24 +188,55 @@ fn group_dir(group: &Group) -> Result<PathBuf> {
 pub(super) async fn resolve(
     requests: &[PackageRequest],
     locked: Option<&Group>,
+    before_date: Option<jiff::Timestamp>,
 ) -> Result<(Group, Vec<RepoDataRecord>)> {
-    Target::current()?.snapshot(requests, locked).await
+    Target::current()?
+        .snapshot(requests, locked, before_date)
+        .await
+}
+
+pub(super) fn same_channel(group: &Group) -> Result<bool> {
+    Ok(Target::current()?.identity() == group.channel)
+}
+
+pub(super) fn installed(group: &Group) -> Result<bool> {
+    let dir = group_dir(group)?;
+    file::run_blocking(|| Ok(receipt::reusable(&dir)?.is_some()))
+}
+
+pub(super) fn check_lock(group: &Group, requests: &[PackageRequest]) -> Result<()> {
+    let target = Target::current()?;
+    target.check(group)?;
+    // The lock contains dependency digests, not the rules themselves. A
+    // different host needs the selected records to prove compatibility offline.
+    if target.virtual_packages != group.lock.virtual_packages {
+        let records = receipt::records(&group_dir(group)?)?.ok_or_else(|| {
+            eyre!("cannot verify changed Conda host offline, run mise install --locked")
+        })?;
+        target.host_lock(group)?.verify(
+            requests,
+            target.platform,
+            &target.virtual_packages,
+            &records,
+        )?;
+    }
+    Ok(())
 }
 
 pub(super) fn installed_for(group: &Group, requests: &[PackageRequest]) -> Result<PathBuf> {
     let dir = group_dir(group)?;
     let records = receipt::records(&dir)?
         .ok_or_else(|| eyre!("missing verified Conda metadata, run mise install"))?;
-    group
-        .lock
+    let target = Target::current()?;
+    target
+        .host_lock(group)?
         .verify(
             requests,
-            group.lock.platform,
-            &group.lock.virtual_packages,
+            target.platform,
+            &target.virtual_packages,
             &records,
         )
         .wrap_err("installed Conda group does not match these requests")?;
-    Target::current()?.check(group)?;
     receipt::prefix(&dir, receipt::Verification::Metadata)?
         .ok_or_else(|| eyre!("native Conda packages are not installed"))
 }
@@ -231,9 +279,18 @@ async fn archive(channel: &Channel, package: &LockedPackage, temp: &Path) -> Res
 fn read_archive(path: &Path) -> io::Result<Vec<u8>> {
     // materialize checks both the 128 MiB limit and SHA-256 on these exact bytes.
     let mut data = Vec::new();
-    fs::File::open(path)?
-        .take((128 << 20) + 1)
-        .read_to_end(&mut data)?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let archive = fs::File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOFOLLOW)
+        .open(path)?;
+    if !archive.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a regular Conda archive",
+        ));
+    }
+    archive.take((128 << 20) + 1).read_to_end(&mut data)?;
     Ok(data)
 }
 
@@ -243,12 +300,10 @@ pub(super) async fn install(
     records: &[RepoDataRecord],
 ) -> Result<PathBuf> {
     let target = Target::current()?;
-    target.check(group)?;
+    let host_lock = target.host_lock(group)?;
     let dir = group_dir(group)?;
     receipt::save_records(&dir, records)?;
-    if let Some(prefix) =
-        file::run_blocking(|| receipt::prefix(&dir, receipt::Verification::Contents))?
-    {
+    if let Some(prefix) = file::run_blocking(|| receipt::reusable(&dir))? {
         return Ok(prefix);
     }
     let temp = tempfile::tempdir_in(&dir)?;
@@ -261,7 +316,7 @@ pub(super) async fn install(
     }
     file::run_blocking(|| {
         receipt::publish(&dir, |parent| {
-            let installed = group.lock.materialize(
+            let installed = host_lock.materialize(
                 requests,
                 target.platform,
                 &target.virtual_packages,
@@ -278,6 +333,21 @@ pub(super) async fn install(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn archive_reader_rejects_fifos_and_symlinks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fifo = dir.path().join("archive");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR)?;
+        assert_eq!(
+            read_archive(&fifo).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&fifo, &link)?;
+        assert!(read_archive(&link).is_err());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn local_channel_verifies_transitive_records_and_ignores_repodata_urls() -> Result<()> {
@@ -342,6 +412,34 @@ mod tests {
                 .verify(&requests, target.platform, &[], &records)
                 .is_err()
         );
+        let mut records = records;
+        records[0].package_record.depends.push("__test >=1".into());
+        let original = serde_json::from_value(json!("__test=1=0"))?;
+        let Availability::Available(lock) =
+            solve_group(&requests, target.platform, &[original], &records)?
+        else {
+            bail!("expected a compatible group");
+        };
+        group.lock = lock;
+        let mut target = target;
+        for (version, compatible) in [("2", true), ("0", false)] {
+            target.virtual_packages = vec![serde_json::from_value(json!(format!(
+                "__test={version}=0"
+            )))?];
+            let host = target.host_lock(&group)?;
+            assert_eq!(
+                host.verify(
+                    &requests,
+                    target.platform,
+                    &target.virtual_packages,
+                    &records
+                )
+                .is_ok(),
+                compatible
+            );
+            assert_eq!(host.packages, group.lock.packages);
+            assert_ne!(host.virtual_packages, group.lock.virtual_packages);
+        }
         group.channel = "file:///elsewhere".into();
         assert!(target.check(&group).is_err());
         Ok(())

@@ -1047,13 +1047,8 @@ impl Lock {
             config = Toolset::install_config_plugins_and_reload(config, self.dry_run).await?;
         }
         let packages = self.native_packages(&config).await?;
-        let publish = !self.check && !self.dry_run;
-        self.run_with_installed(None, LockfileUpdateMode::AllowLocked, config)
-            .await?;
-        if publish && !packages.changes.is_empty() {
-            packages.publish(|| Ok(()))?;
-        }
-        Ok(())
+        self.run_with_installed(None, LockfileUpdateMode::AllowLocked, config, packages)
+            .await
     }
 
     async fn native_packages(&self, config: &Config) -> Result<crate::packages::Plan> {
@@ -1078,7 +1073,8 @@ impl Lock {
             }
             return Ok(Plan::default());
         }
-        let plan = Plan::prepare(config, groups, Mode::Sync).await?;
+        let plan =
+            Plan::prepare_before(config, groups, Mode::Sync, self.get_before_date()?).await?;
         if self.show_human_status() {
             super::packages::preview(&plan, self.dry_run)?;
         }
@@ -1106,7 +1102,12 @@ impl Lock {
             verify: false,
             lockfiles: None,
         }
-        .run_with_installed(Some(installed), mode, config)
+        .run_with_installed(
+            Some(installed),
+            mode,
+            config,
+            crate::packages::Plan::default(),
+        )
         .await
     }
 
@@ -1115,6 +1116,7 @@ impl Lock {
         installed: Option<&[crate::toolset::ToolVersion]>,
         mode: LockfileUpdateMode,
         config: Arc<Config>,
+        packages: crate::packages::Plan,
     ) -> Result<()> {
         lockfile::suppress_outdated_lockfile_warning(&config);
         if self.upgrade && !self.tool.is_empty() {
@@ -1127,7 +1129,7 @@ impl Lock {
         let settings = Settings::get();
         let generate = settings.generate_lockfiles();
         let auto_prune = settings.lockfile_auto_prune;
-        let atomic = self.upgrade || generate;
+        let atomic = self.upgrade || generate || !packages.changes.is_empty();
         if !self.dry_run && !self.check && !atomic && self.lockfiles.is_none() {
             lockfile::migrate_monorepo_lockfiles(&config, self.upgrade)?;
         }
@@ -1206,7 +1208,7 @@ impl Lock {
             tasks: &tasks,
         };
         // The generation locks stay held until the tools are locked.
-        let (inputs, generation_locks) = self.snapshot_inputs(&setup)?;
+        let (inputs, generation_locks) = self.snapshot_inputs(&setup, &packages)?;
         // `[skills]` entries are locked by a run over every tool; an install
         // records its own.
         let locks_skills = installed.is_none() && self.tool.is_empty();
@@ -1315,7 +1317,7 @@ impl Lock {
             if let Some(skill_locks) = &mut skill_locks {
                 self.stage_skills(&run, skill_locks, &mut staged_writes)?;
             }
-            self.publish_staged_writes(&run, &staged_writes, &deferred_config_bumps)?;
+            self.publish_staged_writes(&run, &staged_writes, &deferred_config_bumps, &packages)?;
         }
 
         if let Some(skill_locks) = skill_locks {
@@ -1338,6 +1340,7 @@ impl Lock {
     fn snapshot_inputs(
         &self,
         setup: &LockSetup<'_>,
+        packages: &crate::packages::Plan,
     ) -> Result<(LockInputs, Vec<fslock::LockFile>)> {
         let config = setup.config;
         let config_snapshots = setup
@@ -1383,6 +1386,7 @@ impl Lock {
                 lockfile_targets
                     .keys()
                     .cloned()
+                    .chain(packages.paths().map(Path::to_path_buf))
                     .chain(config_snapshots.keys().cloned())
                     .chain(
                         migration_inputs
@@ -1397,8 +1401,10 @@ impl Lock {
         for path in &generation_lock_paths {
             generation_locks.push(crate::lock_file::LockFile::new(path).lock()?);
         }
+        let package_paths: Vec<_> = packages.paths().map(Path::to_path_buf).collect();
         let initial_lockfiles = lockfile_targets
             .keys()
+            .chain(package_paths.iter())
             .chain(
                 migration_inputs
                     .iter()
@@ -2410,6 +2416,7 @@ impl Lock {
         run: &LockRun<'_>,
         staged_upgrade_writes: &[StagedUpgradeWrite],
         deferred_config_bumps: &[crate::toolset::outdated_info::ConfigBump],
+        packages: &crate::packages::Plan,
     ) -> Result<()> {
         let config = run.setup.config;
         let generate = run.setup.generate;
@@ -2420,6 +2427,7 @@ impl Lock {
         let mutation_paths: BTreeSet<PathBuf> = staged_upgrade_writes
             .iter()
             .map(|staged| staged.path.clone())
+            .chain(packages.paths().map(Path::to_path_buf))
             .chain(
                 deferred_config_bumps
                     .iter()
@@ -2501,7 +2509,18 @@ impl Lock {
                             .collect::<BTreeSet<_>>()
                     })
                     .as_ref(),
-            )
+            )?;
+            // The plan was resolved against the merged lock. Apply it after
+            // migration, under the same locks and rollback snapshots as tools.
+            for path in packages.paths().collect::<BTreeSet<_>>() {
+                let mut file = Lockfile::read(path)?;
+                if packages.apply_to(path, &mut file)?
+                    && let Some(write) = file.prepare_write(path)?
+                {
+                    graph_cleanups.push(write.publish_deferred()?);
+                }
+            }
+            Ok(())
         })?;
         for cleanup in graph_cleanups {
             cleanup.prune()?;

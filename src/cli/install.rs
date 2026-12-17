@@ -240,22 +240,34 @@ impl Install {
         if !self.is_dry_run() && !Settings::get().generate_lockfiles() {
             crate::lockfile::migrate_monorepo_lockfiles(&config, false)?;
         }
+        let mut packages_pending = false;
         if self.tool.is_none() && !self.system && self.shared.is_none() {
             let scopes = crate::packages::install_scopes(&config, self.monorepo).await?;
             if !scopes.is_empty() {
+                eyre::ensure!(
+                    Settings::get().lockfile_enabled(),
+                    "native packages require lockfile = true"
+                );
                 let locked = Settings::get().locked;
                 let mode = if locked {
                     crate::packages::Mode::Locked
                 } else {
                     crate::packages::Mode::Sync
                 };
-                let plan = crate::packages::Plan::prepare(&config, scopes, mode).await?;
+                let plan = crate::packages::Plan::prepare_before(
+                    &config,
+                    scopes,
+                    mode,
+                    self.get_before_date()?,
+                )
+                .await?;
                 if self.is_dry_run() {
                     super::packages::preview(&plan, true)?;
+                    packages_pending = self.dry_run_code && plan.pending_install()?;
                 } else {
                     plan.install().await?;
                     if !locked {
-                        plan.publish(|| Ok(()))?;
+                        plan.publish(&config, || Ok(()))?;
                     }
                 }
             }
@@ -269,7 +281,10 @@ impl Install {
                 self.install_runtimes(config, runtime, original_tool_args, task_requests)
                     .await?
             }
-            None => self.install_missing_runtimes(config, task_requests).await?,
+            None => {
+                self.install_missing_runtimes(config, task_requests, packages_pending)
+                    .await?
+            }
         };
         crate::install_tree::report();
         self.hint_missing_system_packages().await;
@@ -738,6 +753,7 @@ impl Install {
         &self,
         config: Arc<Config>,
         task_requests: Vec<ToolRequest>,
+        packages_pending: bool,
     ) -> eyre::Result<()> {
         let monorepo_union = if self.monorepo {
             Some(config.monorepo_install_union().await?)
@@ -912,7 +928,8 @@ impl Install {
         }
         if self.is_dry_run() {
             if self.dry_run_code
-                && (skills.pending
+                && (packages_pending
+                    || skills.pending
                     || has_work && versions.iter().any(|tv| tv.install_satisfied != Some(true)))
             {
                 return Err(exit::request(1));

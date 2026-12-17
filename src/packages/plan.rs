@@ -5,7 +5,8 @@ use crate::lockfile::{Lockfile, read_lockfile_as_trusted};
 use crate::platform::Platform;
 use eyre::{Result, ensure};
 use rattler_conda_types::RepoDataRecord;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -33,6 +34,15 @@ pub struct Plan {
 impl Plan {
     /// Resolve every affected scope before writing either declarations or locks.
     pub async fn prepare(config: &Config, scopes: Vec<Scope>, mode: Mode) -> Result<Self> {
+        Self::prepare_before(config, scopes, mode, None).await
+    }
+
+    pub async fn prepare_before(
+        config: &Config,
+        scopes: Vec<Scope>,
+        mode: Mode,
+        before_date: Option<jiff::Timestamp>,
+    ) -> Result<Self> {
         let mut changes = Vec::new();
         for scope in scopes {
             ensure_enabled()?;
@@ -51,7 +61,14 @@ impl Plan {
                     Mode::Sync => before.as_ref().filter(|pin| pin.roots == scope.roots),
                     Mode::Upgrade => None,
                 };
-                let (group, records) = resolve(&scope, locked).await?;
+                #[cfg(unix)]
+                let locked = match locked {
+                    Some(pin) if mode == Mode::Sync && !super::conda::same_channel(&pin.group)? => {
+                        None
+                    }
+                    other => other,
+                };
+                let (group, records) = resolve(&scope, locked, before_date).await?;
                 (
                     Some(NativeLock {
                         roots: scope.roots.clone(),
@@ -89,48 +106,84 @@ impl Plan {
         Ok(())
     }
 
-    /// Tool writes and installs can run concurrently. Re-read under the same
-    /// locks as mise lock and update only the platform and scopes we planned.
-    pub fn publish(&self, edit: impl FnOnce() -> Result<()>) -> Result<()> {
-        let mut by_path = BTreeMap::new();
+    pub fn pending_install(&self) -> Result<bool> {
         for change in &self.changes {
-            by_path
-                .entry(&change.scope.path)
-                .or_insert_with(Vec::new)
-                .push(change);
+            if change.before != change.after {
+                return Ok(true);
+            }
+            #[cfg(unix)]
+            if let Some(pin) = &change.after
+                && !super::conda::installed(&pin.group)?
+            {
+                return Ok(true);
+            }
         }
-        let _guards = by_path
-            .keys()
+        Ok(false)
+    }
+
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.changes
+            .iter()
+            .map(|change| change.scope.path.as_path())
+    }
+
+    /// Update the migrated lock in memory, before publishing any tool changes.
+    pub fn apply_to(&self, path: &Path, file: &mut Lockfile) -> Result<bool> {
+        let mut changed = false;
+        for change in self
+            .changes
+            .iter()
+            .filter(|change| change.scope.path == path)
+        {
+            let current = change.scope.locked(file);
+            if current == change.after.as_ref() {
+                continue;
+            }
+            ensure!(
+                current == change.before.as_ref(),
+                "native package lock changed concurrently in {}. Retry the command",
+                path.display()
+            );
+            let platform = Platform::current().to_key();
+            let locks = file.native_packages_mut();
+            let table = locks.entry(platform.clone()).or_default();
+            if let Some(pin) = &change.after {
+                table.insert(change.scope.id.clone(), pin.clone());
+            } else {
+                table.remove(&change.scope.id);
+                if table.is_empty() {
+                    locks.remove(&platform);
+                }
+            }
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    /// Match the view used by prepare, including trusted legacy groups. Take
+    /// source and target guards together so migration cannot race a writer.
+    pub fn publish(&self, config: &Config, edit: impl FnOnce() -> Result<()>) -> Result<()> {
+        let paths: BTreeSet<_> = self.paths().collect();
+        let migrations: Vec<_> = crate::lockfile::monorepo_lockfile_migration_paths(config)
+            .into_iter()
+            .filter(|(_, target)| paths.contains(target.as_path()))
+            .collect();
+        let mut guarded = paths.clone();
+        guarded.extend(migrations.iter().map(|(source, _)| source.as_path()));
+        let _guards = guarded
+            .into_iter()
             .map(|path| LockFile::new(path).lock())
             .collect::<Result<Vec<_>>>()?;
+        crate::lockfile::migrate_monorepo_lockfiles_already_locked(
+            config,
+            false,
+            &migrations,
+            None,
+        )?;
         let mut writes = Vec::new();
-        for (path, changes) in by_path {
+        for path in paths {
             let mut file = Lockfile::read(path)?;
-            let mut changed = false;
-            for change in changes {
-                let current = change.scope.locked(&file);
-                if current == change.after.as_ref() {
-                    continue;
-                }
-                ensure!(
-                    current == change.before.as_ref(),
-                    "native package lock changed concurrently in {}. Retry the command",
-                    path.display()
-                );
-                let platform = Platform::current().to_key();
-                let locks = file.native_packages_mut();
-                let table = locks.entry(platform.clone()).or_default();
-                if let Some(pin) = &change.after {
-                    table.insert(change.scope.id.clone(), pin.clone());
-                } else {
-                    table.remove(&change.scope.id);
-                    if table.is_empty() {
-                        locks.remove(&platform);
-                    }
-                }
-                changed = true;
-            }
-            if changed {
+            if self.apply_to(path, &mut file)? {
                 ensure!(
                     !file.needs_upgrade(),
                     "run `mise lock --upgrade` before adding native packages to {}",
@@ -153,15 +206,21 @@ impl Plan {
 async fn resolve(
     scope: &Scope,
     locked: Option<&NativeLock>,
+    before_date: Option<jiff::Timestamp>,
 ) -> Result<(super::Group, Vec<RepoDataRecord>)> {
     super::conda::resolve(
         &super::requests(&scope.roots)?,
         locked.map(|pin| &pin.group),
+        before_date,
     )
     .await
 }
 
 #[cfg(not(unix))]
-async fn resolve(_: &Scope, _: Option<&NativeLock>) -> Result<(super::Group, Vec<RepoDataRecord>)> {
+async fn resolve(
+    _: &Scope,
+    _: Option<&NativeLock>,
+    _: Option<jiff::Timestamp>,
+) -> Result<(super::Group, Vec<RepoDataRecord>)> {
     eyre::bail!("native package installation requires Unix")
 }

@@ -16,7 +16,12 @@ native packages for this project, keyed by name or `provider:name` with provider
 ```toml
 [settings]
 experimental = true
+lockfile = true
 
+# Use a mise version that supports lockfile revision 7 on every machine.
+# Older writers can replace the lockfile and discard pins.
+# Resolution uses Conda metadata. Installation rejects archives requiring
+# binary prefix relocation, package hooks or a Python environment.
 [packages]
 zlib = "*"
 "conda:openssl" = ">=3"

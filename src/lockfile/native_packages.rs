@@ -52,9 +52,9 @@ pub(super) fn merge_legacy(
     }
     let dir = monorepo
         .and_then(|base| source.parent()?.strip_prefix(base).ok())
-        .and_then(Path::to_str)
-        .ok_or_else(|| eyre!("cannot determine native package scope for legacy lockfile"))?
-        .replace('\\', "/");
+        .filter(|dir| dir.to_str().is_some())
+        .ok_or_else(|| eyre!("cannot determine native package scope for legacy lockfile"))?;
+    let dir = crate::packages::scope_dir(dir);
     for (platform, scopes) in other {
         let kept = root.entry(platform).or_default();
         for (scope, group) in scopes {
@@ -172,6 +172,29 @@ mod tests {
             .group
             .channel = "different".into();
         assert!(merge_legacy(&mut root, other, source, base).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn literal_backslash_is_not_a_scope_separator() {
+        let mut root = NativeLocks::new();
+        for dir in [r"a\b", "a/b"] {
+            let mut other = NativeLocks::new();
+            other
+                .entry("linux-x64".into())
+                .or_default()
+                .insert("project".into(), group());
+            let base = Path::new("/workspace");
+            merge_legacy(
+                &mut root,
+                other,
+                &base.join(dir).join("mise.lock"),
+                Some(base),
+            )
+            .unwrap();
+        }
+        assert!(root["linux-x64"].contains_key(r"a\b/project"));
+        assert!(root["linux-x64"].contains_key("a/b/project"));
     }
 
     #[test]

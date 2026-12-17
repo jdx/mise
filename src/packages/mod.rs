@@ -95,32 +95,60 @@ pub struct Scope {
     pub roots: Roots,
 }
 
+/// Normalize separators without changing literal Unix backslashes.
+pub(crate) fn scope_dir(dir: &Path) -> String {
+    dir.components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 impl Scope {
     pub fn project(config: &Config) -> Result<Option<Self>> {
-        Self::project_for(config, false)
+        Self::project_for(config, false, true)
     }
 
-    fn project_for(config: &Config, global_only: bool) -> Result<Option<Self>> {
+    /// Shared locks must be reproducible without the user's local overlays.
+    pub fn project_for_lock(config: &Config, global: bool, local: bool) -> Result<Option<Self>> {
+        Ok(Self::project_for(config, global, local)?
+            .filter(|scope| scope.global == global && scope.local == local))
+    }
+
+    fn project_for(
+        config: &Config,
+        global_only: bool,
+        include_local: bool,
+    ) -> Result<Option<Self>> {
         let mut source = None;
+        let mut local_source = None;
         let mut roots = Roots::new();
         for (path, file) in config.config_files.iter().rev() {
+            let is_local = crate::lockfile::is_local_config(path);
+            if is_local && !include_local {
+                continue;
+            }
             let local = file.packages();
             if !local.is_empty() && (!global_only || crate::config::is_global_config(path)) {
                 overlay(&mut roots, &local)?;
                 source = Some(path.as_path());
+                if is_local {
+                    local_source = source;
+                }
             }
         }
-        Ok(source.map(|path| Self::new(config, path, "project".into(), roots)))
+        Ok(local_source
+            .or(source)
+            .map(|path| Self::new(config, path, "project".into(), roots)))
     }
 
     fn new(config: &Config, file: &Path, mut id: String, roots: Roots) -> Self {
+        use crate::config::config_file::config_root::project_by_name;
         let monorepo = config.monorepo_lockfile_root();
         if let Some(root) = &monorepo
-            && let Some(parent) = file.parent()
-            && let Ok(dir) = parent.strip_prefix(root)
+            && let Ok(dir) = project_by_name(file).strip_prefix(root)
             && !dir.as_os_str().is_empty()
         {
-            id = format!("{}/{}", dir.to_string_lossy().replace('\\', "/"), id);
+            id = format!("{}/{}", scope_dir(dir), id);
         }
         let (path, local) = lockfile_path_for_config(file, monorepo.as_deref());
         Self {
@@ -142,8 +170,20 @@ impl Scope {
     pub fn check_lock(&self, config: &Config) -> Result<()> {
         ensure_enabled()?;
         let file = crate::lockfile::read_lockfile_as_trusted(config, &self.path)?;
+        if self.roots.is_empty() {
+            ensure!(
+                self.locked(&file).is_none(),
+                "stale native package lock for {} in {}",
+                self.id,
+                self.path.display()
+            );
+            return Ok(());
+        }
         let pin = self.matching(&file)?;
-        for request in requests(&self.roots)? {
+        let requests = requests(&self.roots)?;
+        #[cfg(unix)]
+        conda::check_lock(&pin.group, &requests)?;
+        for request in requests {
             ensure!(
                 pin.group
                     .lock

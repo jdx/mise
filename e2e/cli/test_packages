@@ -39,9 +39,67 @@ for name, deps in [("base-lib", []), ("example", ["base-lib >=1"]), ("test-lib",
             info.size = len(data)
             tar.addfile(info, io.BytesIO(data))
     data = archive.read_bytes()
-    records[archive.name] = dict(index, sha256=hashlib.sha256(data).hexdigest(), size=len(data))
+    records[archive.name] = dict(index, timestamp=1609459200000, sha256=hashlib.sha256(data).hexdigest(), size=len(data))
 (channel / "noarch/repodata.json").write_text(json.dumps({"info": {"subdir": "noarch"}, "packages": records}))
 PY
+# The shared project stays lockable even with an extra local package.
+cp -R channel alternate
+mkdir layered
+(
+  cd layered
+  cat >mise.toml <<'TOML'
+[packages]
+example = "*"
+TOML
+  cat >mise.local.toml <<'TOML'
+[packages]
+test-lib = "*"
+TOML
+  assert_fail_contains "env MISE_LOCKFILE=0 mise install" "native packages require lockfile"
+  assert_fail "test -f mise.lock"
+  assert_fail "mise lock --minimum-release-age 2020-01-01"
+  assert_fail "mise install --minimum-release-age 2020-01-01"
+  assert_fail "mise lock --check"
+  assert_succeed "mise lock"
+  assert_contains "cat mise.lock" "example"
+  assert_not_contains "cat mise.lock" "test-lib"
+  assert_succeed "mise lock --check"
+  assert_succeed "mise lock --local"
+  assert_contains "cat mise.local.lock" "example"
+  assert_contains "cat mise.local.lock" "test-lib"
+  assert_succeed "mise lock --local --check"
+  assert_fail_contains "env MISE_CONDA_CHANNEL=file:///different-channel mise lock --check" "locked Conda channel differs"
+  assert_fail_contains "env MISE_CONDA_CHANNEL=file://$PWD/../alternate mise install --locked" "locked Conda channel differs"
+  assert_succeed "env MISE_CONDA_CHANNEL=file://$PWD/../alternate mise lock"
+  assert_succeed "env MISE_CONDA_CHANNEL=file://$PWD/../alternate mise lock --check"
+  : >mise.toml
+  assert_fail_contains "mise lock --check" "stale native package"
+  assert_succeed "mise lock"
+  if [[ -f mise.lock ]]; then
+    assert_not_contains "cat mise.lock" "native-packages"
+  fi
+  assert_contains "cat mise.local.lock" "test-lib"
+  assert_succeed "mise lock --check"
+)
+
+mkdir -p mono/.mise/conf.d mono/packages/api
+: >mono/packages/api/mise.toml
+cat >mono/mise.toml <<'TOML'
+monorepo_root = true
+[monorepo]
+lockfile = true
+config_roots = ["packages/*"]
+[packages]
+example = "*"
+TOML
+cat >mono/.mise/conf.d/libs.toml <<'TOML'
+[packages]
+test-lib = "*"
+TOML
+assert_succeed "mise --cd mono lock"
+assert_contains "cat mono/mise.lock" "test-lib"
+assert_not_contains "cat mono/mise.lock" "conf.d/project"
+
 mkdir project
 cd project
 cat >mise.toml <<'TOML'
@@ -54,7 +112,21 @@ assert_contains "cat mise.lock" "native-packages"
 assert_contains "cat mise.lock" "base-lib"
 assert_not_contains "cat mise.lock" "$PWD"
 assert_succeed "mise lock --check"
+assert_fail "mise install --dry-run-code"
 assert_succeed "mise install --locked"
+assert_succeed "mise install --dry-run-code"
+assert_succeed "env MISE_SAFE=1 mise x -- true"
+prefix=$(mise x -- printenv CMAKE_PREFIX_PATH)
+records="$(dirname "$(dirname "$prefix")")/records.json"
+assert_succeed "test -f '$records'"
+echo '{' >"$records"
+assert_succeed "mise install --locked"
+assert_succeed "mise x -- true"
+echo damaged >"$prefix/include/example.h"
+assert_fail "mise install --dry-run-code"
+assert_fail_contains "mise x -- true" "does not match its receipt"
+assert_succeed "mise install --locked"
+assert_contains "cat $prefix/include/example.h" "damaged"
 if command -v pkg-config >/dev/null && command -v cc >/dev/null; then
   cat >check.c <<'EOF'
 #include <example.h>
@@ -72,3 +144,33 @@ test ! -f "$PKG_CONFIG_PATH/test-lib.pc"
 test -f "$CMAKE_PREFIX_PATH/lib/cmake/base-lib.cmake"
 SH
 assert_succeed "mise x -- sh check-paths.sh"
+
+# The shim forwards the outer package paths, but a nested explicit exec
+# in a project without packages must not inherit them.
+mkdir ../empty
+cat >forward.sh <<'SH'
+set -eu
+sh check-paths.sh
+unset __MISE_SHIM_PATH
+mise --cd ../empty x -- sh -c 'test -z "$PKG_CONFIG_PATH" && test -z "$CMAKE_PREFIX_PATH"'
+SH
+assert_succeed "mise x -- env __MISE_SHIM_PATH=$PWD/fake/sh mise x -- sh forward.sh"
+
+# A newly shared lock sees the same legacy child group when planning
+# and publishing an unlocked installation.
+mkdir -p ../legacy/packages/api
+cat >../legacy/packages/api/mise.toml <<'TOML'
+[packages]
+test-lib = "*"
+TOML
+assert_succeed "mise --cd ../legacy/packages/api lock"
+assert_contains "cat ../legacy/packages/api/mise.lock" "native-packages"
+cat >../legacy/mise.toml <<'TOML'
+monorepo_root = true
+[monorepo]
+lockfile = true
+config_roots = ["packages/*"]
+TOML
+assert_succeed "mise --cd ../legacy install --monorepo"
+assert_contains "cat ../legacy/mise.lock" "packages/api/project"
+assert_succeed "mise --cd ../legacy lock --check"

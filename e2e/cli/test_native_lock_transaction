@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# A failed native write must restore the legacy tool entries pruned in the
+# same lock operation. Both inputs are local and the group needs no download.
+export MISE_EXPERIMENTAL=1 MISE_OFFLINE=1 MISE_LOCKFILE=1 MISE_LOCKFILE_AUTO_PRUNE=1
+export MISE_CONDA_CHANNEL="file://$PWD/channel"
+for subdir in linux-64 linux-aarch64 osx-64 osx-arm64; do
+  mkdir -p "channel/$subdir"
+  echo '{"packages":{}}' >"channel/$subdir/repodata.json"
+done
+mkdir -p channel/noarch
+cat >channel/noarch/repodata.json <<'JSON'
+{"info":{"subdir":"noarch"},"packages":{"example-1.0-0.tar.bz2":{"name":"example","version":"1.0","build":"0","build_number":0,"subdir":"noarch","depends":[],"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":10}}}
+JSON
+cat >mise.toml <<'TOML'
+[packages]
+example = "*"
+TOML
+cat >mise.lock <<'TOML'
+lockfile_version = 4
+[[tools.node]]
+version = "22.0.0"
+TOML
+cp mise.lock before.lock
+assert_fail_contains "mise lock" "mise lock --upgrade"
+assert_succeed "cmp before.lock mise.lock"
+assert_succeed "mise lock --upgrade"
+assert_contains "cat mise.lock" "native-packages"
+assert_not_contains "cat mise.lock" "22.0.0"

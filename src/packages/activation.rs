@@ -8,6 +8,20 @@ use std::path::Path;
 
 const DISCOVERY_PATHS: [&str; 2] = ["PKG_CONFIG_PATH", "CMAKE_PREFIX_PATH"];
 
+/// A shim inherits the selected package paths. Record just those managed
+/// values so a nested explicit exec can restore the pristine environment.
+pub fn forward(env: &mut EnvMap, remove: &BTreeSet<String>) {
+    for key in DISCOVERY_PATHS {
+        if env::__MISE_DIFF.new.contains_key(key)
+            && !remove.contains(key)
+            && !env.contains_key(key)
+            && let Ok(value) = std::env::var(key)
+        {
+            env.insert(key.into(), value);
+        }
+    }
+}
+
 /// Apply the installed project group to the environment of an explicit `mise exec`.
 pub fn exec(config: &Config, env: &mut EnvMap, remove: &mut BTreeSet<String>) -> Result<()> {
     let prefix = super::prefix(config)?;

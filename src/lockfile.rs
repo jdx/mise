@@ -5511,6 +5511,14 @@ fn merge_legacy_lockfile(
     source: &Path,
     config: &Config,
 ) -> Result<()> {
+    // A trusted shared lock must not lend trust to a legacy project's
+    // package sources. Leave both files intact until the owner is trusted.
+    if !legacy.native_packages.is_empty() && !lockfile_is_trusted(config, source) {
+        bail!(
+            "cannot migrate native packages from untrusted lockfile {}",
+            display_path(source)
+        );
+    }
     native_packages::merge_legacy(
         &mut root.native_packages,
         std::mem::take(&mut legacy.native_packages),
