@@ -18,7 +18,7 @@ mod deno;
 mod dotnet;
 mod elixir;
 mod erlang;
-mod go;
+pub(crate) mod go;
 mod java;
 mod node;
 pub(crate) mod python;
@@ -171,6 +171,16 @@ pub(crate) async fn fetch_patch_contents(sources: &[String]) -> Result<Vec<Strin
         }
     }
     Ok(patches)
+}
+
+/// Whether the `default_packages_file` at `path` names a package. An install
+/// then adds it to the tool's own directory, which is not what unpacking the
+/// artifact left there, so `mise.lock` records no tree for it.
+pub(crate) fn lists_default_packages(path: impl AsRef<std::path::Path>) -> bool {
+    crate::file::read_to_string(crate::file::replace_path(path))
+        .unwrap_or_default()
+        .lines()
+        .any(|line| Settings::parse_default_package_line(line).is_some())
 }
 
 /// The definition name to hand ruby-build or python-build for a version.

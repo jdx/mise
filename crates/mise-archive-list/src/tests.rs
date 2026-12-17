@@ -345,6 +345,9 @@ fn a_zip_lists_modes_links_and_names() {
             ("tool/doc.txt", Kind::File, None),
         ]
     );
+    // zip stores a Unix mode only when the writer runs on Unix; elsewhere it
+    // marks entries as DOS and the reader reports a default mode.
+    #[cfg(unix)]
     assert_eq!(list.entries[1].mode.map(|m| m & 0o777), Some(0o755));
     assert_eq!(
         list.entries[3].sha256.as_deref(),
