@@ -541,6 +541,14 @@ jobs:
             env:
               CARGO_TARGET_DIR: ${{ runner.temp }}/clippy-all
             run: cargo clippy --all-features --all-targets --ignore-rust-version -- -D warnings
+          # mise-versions runs mise-archive-list as WebAssembly, so it must
+          # keep building for a target with no filesystem.
+          - name: Run Clippy on mise-archive-list for wasm32
+            env:
+              CARGO_TARGET_DIR: ${{ runner.temp }}/clippy-wasm32
+            run: |
+              rustup target add wasm32-unknown-unknown
+              cargo clippy -p mise-archive-list --lib --target wasm32-unknown-unknown --ignore-rust-version -- -D warnings
 
   e2e:
     name: e2e

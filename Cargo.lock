@@ -6330,9 +6330,9 @@ checksum = "4754a1731458af0443709c9667302793d3f63cc90ec4ba4c8259f2b9515478e5"
 
 [[package]]
 name = "jdx-tar"
-version = "1.1.3"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "257a6b37adbbd1ca9ae9331b1543419841cf49dacc31dc1b51b36b9bd0e4ea94"
+checksum = "3354210952f17f200ccbd42ff8524096bc9781819997c8e0188d3d99d4095f3e"
 dependencies = [
  "filetime",
 ]
