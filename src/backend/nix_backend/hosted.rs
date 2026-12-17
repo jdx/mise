@@ -168,12 +168,14 @@ fn open(state: &Path, initialize: bool) -> Result<Client> {
         Client::new(&staged, key, FLOOR.parse()?).checkpoint()?;
         guard.sync_all()?;
         fs::rename(&staged, &root)?;
-        File::open(&marker)?.sync_all()?;
     }
+    // Persist the destination before the removal of the staged entry.
+    // Repeat both syncs if an earlier process stopped after the rename.
+    guard.sync_all()?;
+    File::open(&marker)?.sync_all()?;
     roots::private(&root)?;
     let client = Client::new(&root, key, FLOOR.parse()?);
     client.checkpoint()?;
-    guard.sync_all()?;
     Ok(client)
 }
 
