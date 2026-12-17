@@ -775,9 +775,10 @@ impl HistoryRepo {
         let Some(head) = head else {
             return Ok(false);
         };
-        Ok(self
-            .object_at(head, path)?
-            .is_some_and(|(mode, _)| mode == "100755"))
+        match self.object_at(head, path)? {
+            Some(previous) => self.previous_executable(&previous),
+            None => Ok(false),
+        }
     }
 
     /// Whether a previously saved object of an encrypted path was executable:
@@ -790,10 +791,17 @@ impl HistoryRepo {
         if !matches!(previous.0.as_str(), "100644" | "100755") {
             return Ok(false);
         }
-        Ok(match super::sync::files::envelope_mode(self, previous)? {
-            Some(mode) => mode == "100755",
-            None => previous.0 == "100755",
-        })
+        // an unparsable envelope marker is plaintext that merely starts like
+        // one, so it only falls back to the entry's own mode
+        Ok(
+            match super::sync::files::envelope_mode(self, previous)
+                .ok()
+                .flatten()
+            {
+                Some(mode) => mode == "100755",
+                None => previous.0 == "100755",
+            },
+        )
     }
 
     /// One level of tree from an `ls-tree`-style listing.
@@ -3775,6 +3783,12 @@ mod tests {
                 .unwrap()
         );
         assert!(!repo.previous_executable(&("100644".into(), blob)).unwrap());
+        // plaintext that only starts like an envelope is not one
+        let marker = repo.hash_blob(b"mise-encrypted-file-v1\n").unwrap();
+        assert!(
+            repo.previous_executable(&("100755".into(), marker))
+                .unwrap()
+        );
         let tree = repo.empty_object("tree").unwrap();
         assert!(!repo.previous_executable(&("040000".into(), tree)).unwrap());
     }
