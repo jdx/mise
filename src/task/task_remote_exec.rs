@@ -721,13 +721,19 @@ fn lockfile_inputs(root: &Path, lockfile: &Path) -> Result<Vec<(String, PathBuf)
     if !fs::canonicalize(lockfile).is_ok_and(|real| real.starts_with(&real_root)) {
         return Ok(vec![]);
     }
+    // Nothing of `.git` is sent, also when a linked lockfile leads into it, and when
+    // `.git` is itself a link to another directory of the project.
+    let real_git = fs::canonicalize(root.join(".git")).ok();
     Ok(lockfile_sidecars(lockfile)?
         .into_iter()
         .filter_map(|file| {
             // A linked lockfile names its sidecars by its target's real path.
             let path = workspace_path(root, &file).or_else(|| workspace_path(&real_root, &file))?;
-            // nothing of `.git` is sent, also when a linked lockfile leads into it
-            (!path.split('/').any(|part| part == ".git")).then_some((path, file))
+            let in_git = path.split('/').any(|part| part == ".git")
+                || real_git.as_ref().is_some_and(|git| {
+                    fs::canonicalize(&file).is_ok_and(|real| real.starts_with(git))
+                });
+            (!in_git).then_some((path, file))
         })
         .collect())
 }
@@ -1456,6 +1462,24 @@ mod tests {
         symlink("../.git/mise.lock", project.join("sub/mise.lock")).unwrap();
         assert!(
             lockfile_inputs(&alias, &alias.join("sub/mise.lock"))
+                .unwrap()
+                .is_empty()
+        );
+
+        // nor when `.git` is a link to another directory of the project
+        let linked = dir.path().join("linked-git");
+        let git_data = linked.join("git-data/.mise/locks/npm-cowsay/1.6.0");
+        fs::create_dir_all(&git_data).unwrap();
+        fs::write(git_data.join("package.json"), "{}").unwrap();
+        write_lockfile(
+            &linked.join("git-data/mise.lock"),
+            &[("cowsay", ".mise/locks/npm-cowsay/1.6.0")],
+        );
+        symlink("git-data", linked.join(".git")).unwrap();
+        fs::create_dir_all(linked.join("sub")).unwrap();
+        symlink("../.git/mise.lock", linked.join("sub/mise.lock")).unwrap();
+        assert!(
+            lockfile_inputs(&linked, &linked.join("sub/mise.lock"))
                 .unwrap()
                 .is_empty()
         );
