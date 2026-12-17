@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# shellcheck source=e2e/cli/package_channel
+source "${TEST_ROOT}/cli/package_channel"
+
+# A parent supplies both the local project packages and the task template.
+# The child owns the combined lock without a local config of its own.
+mkdir -p parent/app
+cd parent
+cat >mise.local.toml <<'TOML'
+[packages]
+example = "*"
+[task_templates.libs]
+packages = { test-lib = "*" }
+TOML
+cd app
+cat >mise.toml <<'TOML'
+[packages]
+base-lib = "*"
+[tasks.check]
+extends = "libs"
+run = 'test -f "$PKG_CONFIG_PATH/test-lib.pc" && echo inherited-check'
+TOML
+assert_succeed "mise lock --local"
+assert_contains "cat mise.local.lock" ".project."
+assert_contains "cat mise.local.lock" "task:check"
+assert_succeed "mise install --locked"
+assert_contains "mise x -- env" "PKG_CONFIG_PATH="
+assert_contains "mise run check" "inherited-check"
+
+# A project declaration does not vouch for extra task groups.
+cp mise.local.lock valid.lock
+awk '/^\[/ { copy = /task:check/ } copy { sub(/task:check/, "task:foreign"); print }' valid.lock >>mise.local.lock
+assert_contains "cat mise.local.lock" "task:foreign"
+assert_fail_contains "mise install --locked" "missing or stale"
