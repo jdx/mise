@@ -510,7 +510,9 @@ impl Config {
                     let files = load_config_hierarchy(&root, &idiomatic_filenames).await?;
                     // Rendered with the root's own vars and env, not the
                     // current project's.
-                    let cfg = self.seen_from(&root, files.clone(), false).await?;
+                    // Best effort: a root var or env that does not resolve here
+                    // must not stop installing a tool that only a child uses.
+                    let cfg = self.seen_from(&root, files.clone(), true).await?;
                     (cfg, files)
                 }
                 _ => (self.clone(), base_config_files),
