@@ -55,7 +55,7 @@ filter_bins = "hello-world"
     It 'records the digest Linux computes for windows-x64, and none for other platforms' {
         mise install
         $LASTEXITCODE | Should -Be 0
-        $trees = Get-Trees
+        $trees = @(Get-Trees)
         $trees.Count | Should -Be 1
         $trees[0] | Should -Be $expected
     }
@@ -86,7 +86,7 @@ filter_bins = "hello-world"
 
         mise lock
         $LASTEXITCODE | Should -Be 0
-        $trees = Get-Trees
+        $trees = @(Get-Trees)
         $trees.Count | Should -Be 1
         $trees[0] | Should -Be $expected
     }
