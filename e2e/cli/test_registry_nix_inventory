@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+detect_platform
+if [[ $MISE_PLATFORM != linux-x64 && $MISE_PLATFORM != macos-arm64 ]]; then
+  exit 0
+fi
+export MISE_EXPERIMENTAL=1 MISE_OFFLINE=1 MISE_NIX_PREFER=1 MISE_LOCKFILE=0
+# shellcheck source=e2e/fixtures/nixpkgs.sh
+source "$ROOT/e2e/fixtures/nixpkgs.sh"
+export MISE_INSTALLS_DIR="$PWD/isolated-installs"
+mkdir -p "$MISE_INSTALLS_DIR/jq/1.7.1/bin"
+printf 'short = "jq"\nfull = "aqua:jqlang/jq"\nexplicit_backend = false\n' >"$MISE_INSTALLS_DIR/jq/.mise.backend.toml"
+assert_contains "mise ls --installed --json" "1.7.1"
+mkdir -p "$MISE_INSTALLS_DIR/nix-jq/1.8.2/"{bin,.mise-nix}
+printf 'short = "nix:jq"\nfull = "nix:jq"\nexplicit_backend = true\n' >"$MISE_INSTALLS_DIR/nix-jq/.mise.backend.toml"
+printf '[tools]\njq = "1.8.2"\n' >mise.toml
+assert_contains "mise ls --installed --json" "1.7.1"
+assert_contains "mise ls --installed --json" "1.8.2"
+# Track the project, then prune from outside it.
+mise ls --current >/dev/null
+cd "$(mktemp -d)" || exit 1
+assert_contains "mise prune --dry-run 2>&1" "1.7.1"
+assert_not_contains "mise prune --dry-run 2>&1" "1.8.2"
