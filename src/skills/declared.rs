@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use eyre::{Result, WrapErr, bail, ensure, eyre};
+use futures_util::StreamExt;
 use indexmap::IndexMap;
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -1700,24 +1701,52 @@ pub async fn upgrade_declared(
     let mut held = vec![];
     // the groups that moved, or would
     let mut moved: Vec<&str> = vec![];
-    for declaration in &declarations {
+    let mut results: Vec<(&Declaration, Result<bool>)> = vec![];
+    // Groups go one at a time, as they share state and decide what moves
+    // after them. The skills on their own then move concurrently.
+    let (groups, singles): (Vec<_>, Vec<_>) = declarations.iter().partition(|d| d.is_group());
+    for declaration in groups {
         // nothing to move to
         if !declaration.pins_a_name() {
             continue;
         }
-        let name = &declaration.name;
         if declaration.held_by_locked_mode() {
-            held.push(name.as_str());
+            held.push(declaration.name.as_str());
             continue;
         }
-        let upgraded = if declaration.is_group() {
-            upgrade_group(config, &mut all, declaration, cutoff, dry_run).await
-        } else {
-            upgrade(config, declaration, &moved, cutoff, dry_run).await
-        };
-        if declaration.is_group() && matches!(upgraded, Ok(true)) {
+        let upgraded = upgrade_group(config, &mut all, declaration, cutoff, dry_run).await;
+        if matches!(upgraded, Ok(true)) {
             moved.push(&declaration.name);
         }
+        results.push((declaration, upgraded));
+    }
+    let mut pending = vec![];
+    for declaration in singles {
+        if !declaration.pins_a_name() {
+            continue;
+        }
+        if declaration.held_by_locked_mode() {
+            held.push(declaration.name.as_str());
+            continue;
+        }
+        pending.push(declaration);
+    }
+    // a dry run prints as it goes, so it keeps its order
+    let jobs = if dry_run { 1 } else { settings.jobs.max(1) };
+    let moved = &moved;
+    let singles = futures_util::stream::iter(pending)
+        .map(|declaration| async move {
+            (
+                declaration,
+                upgrade(config, declaration, moved, cutoff, dry_run).await,
+            )
+        })
+        .buffered(jobs)
+        .collect::<Vec<_>>()
+        .await;
+    results.extend(singles);
+    for (declaration, upgraded) in results {
+        let name = &declaration.name;
         match upgraded {
             Ok(true) => {
                 outcome.upgraded += 1;
