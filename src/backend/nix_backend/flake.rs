@@ -140,9 +140,7 @@ async fn evaluate<T: Send + 'static>(
         let cache = cache::Cache::new(cache_dir)?;
         let inputs = inputs::fetch(&root, &cache).wrap_err("verifying locked flake inputs")?;
         let selection = match target {
-            Target::Package => {
-                Installable::Package(if output.is_empty() { "default" } else { output })
-            }
+            Target::Package => Installable::Package(output),
             Target::App => Installable::App((!output.is_empty()).then_some(output)),
             Target::DevShell => Installable::DevShell((!output.is_empty()).then_some(output)),
         };
