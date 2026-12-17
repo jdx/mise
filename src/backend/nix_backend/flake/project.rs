@@ -15,6 +15,7 @@ pub(super) struct Project {
     /// Directory containing flake.nix, relative to the source root.
     pub(super) flake_dir: PathBuf,
     tracked: Option<BTreeSet<PathBuf>>,
+    pub(super) repository: Option<gix::Repository>,
 }
 
 impl Project {
@@ -70,6 +71,7 @@ impl Project {
             root,
             flake_dir: PathBuf::new(),
             tracked: None,
+            repository: None,
         }
     }
 
@@ -123,6 +125,7 @@ impl Project {
             root: root.to_owned(),
             flake_dir,
             tracked: Some(tracked),
+            repository: Some(repo),
         })
     }
 

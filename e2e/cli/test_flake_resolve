@@ -122,7 +122,8 @@ git add name.nix nested/flake.nix nested/flake.lock
 echo 'invalid root lock' >flake.lock
 assert_contains "cd nested/deeper && mise flake resolve" "from-parent"
 assert_contains "mise flake resolve ./nested" "from-parent"
-assert_fail "mise flake resolve path:./nested"
+assert_fail_contains "mise flake resolve path:./nested" "untrusted flake project"
+assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD/nested mise flake resolve path:./nested" "invalid virtual source path"
 assert_succeed "cmp ../pins nested/flake.lock"
 assert_succeed "cmp ../mise-pins mise.lock"
 assert_fail "test -e nested/mise.lock"

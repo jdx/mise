@@ -3,6 +3,7 @@
 mod cache;
 mod inputs;
 mod project;
+mod revision;
 
 use crate::config::{Config, Settings, SettingsExt, config_file};
 use crate::dirs;
@@ -77,6 +78,12 @@ pub async fn resolve(config: Arc<Config>, reference: String, target: Target) -> 
             .ok_or_else(|| eyre!("the flake directory must be valid UTF-8"))?;
         let root = LocalFlake::snapshot_at(&project.root, flake_dir, |path| project.includes(path))
             .wrap_err("snapshotting the local flake")?;
+        let root = match project.repository.as_ref() {
+            Some(repo) => {
+                revision::attach(repo, root).wrap_err("checking the flake's Git revision")?
+            }
+            None => root,
+        };
         let cache_dir = dirs::CACHE.join("nix-inputs");
         ensure!(
             !crate::file::desymlink_path(&cache_dir).starts_with(&project.root),
