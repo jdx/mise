@@ -779,8 +779,13 @@ fn lockfile_sidecars(lockfile: &Path) -> Result<Vec<PathBuf>> {
             match fs::symlink_metadata(&file) {
                 Ok(metadata) if metadata.is_file() => files.push(file),
                 Ok(_) => debug!("not sending {}: not a regular file", display_path(&file)),
-                // the host names the missing graph when it installs the tool
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                // Missing, also where a part of the path is a file: the host names the
+                // missing graph when it installs the tool.
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) => {}
                 Err(err) => {
                     return Err(err).wrap_err_with(|| format!("reading {}", display_path(&file)));
                 }
@@ -1379,6 +1384,12 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        // a sidecar path through a file is a missing graph, which the host reports
+        let through_a_file = root.join("through-a-file/mise.lock");
+        write_lockfile(&through_a_file, &[("cowsay", ".mise/locks/npm-file/1.0.0")]);
+        fs::create_dir_all(root.join("through-a-file/.mise/locks")).unwrap();
+        fs::write(root.join("through-a-file/.mise/locks/npm-file"), "").unwrap();
+        assert!(lockfile_sidecars(&through_a_file).unwrap().is_empty());
         // a lockfile mise cannot parse sends no sidecars and does not stop the run
         let broken = root.join("broken/mise.lock");
         fs::create_dir_all(broken.parent().unwrap()).unwrap();
