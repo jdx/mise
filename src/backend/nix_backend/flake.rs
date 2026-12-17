@@ -4,6 +4,7 @@ mod cache;
 #[cfg(target_os = "linux")]
 mod develop;
 mod inputs;
+mod output;
 mod project;
 mod revision;
 mod run;

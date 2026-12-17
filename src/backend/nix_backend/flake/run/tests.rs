@@ -3,6 +3,8 @@ use base64::prelude::*;
 use ed25519_dalek::{Signer, SigningKey};
 use mise_pkg_nix_build::{Installable, LocalFlake};
 use sha2::{Digest, Sha256};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 
 fn no_fetch(key: &str) -> io::Result<io::Empty> {
     panic!("unexpected download of {key}")
@@ -146,7 +148,7 @@ fn signed_app_replays_offline_and_rejects_tampering() -> Result<()> {
     let cache = root.join("runtime");
     let metadata = cache.join(format!(
         "{}.json",
-        hex::encode(Sha256::digest(format!("app:{path}")))
+        hex::encode(Sha256::digest(format!("output:{path}")))
     ));
     let original = fs::read_to_string(&metadata)?;
     fs::write(&metadata, original.replace("Sig: test:", "Sig: untrusted:"))?;
@@ -168,7 +170,7 @@ fn signed_app_replays_offline_and_rejects_tampering() -> Result<()> {
 }
 
 fn check_invocation(app: Staged, code: i32) -> Result<()> {
-    let prefix = app._dir.0.clone();
+    let prefix = app._dir.path.clone();
     fs::set_permissions(
         app.program.parent().unwrap(),
         fs::Permissions::from_mode(0o555),
