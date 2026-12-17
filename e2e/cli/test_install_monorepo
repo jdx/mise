@@ -97,3 +97,85 @@ echo "=== deferred --monorepo commands are explicit stubs ==="
 assert_fail_contains "cd monorepo && mise upgrade --monorepo 2>&1" "is not supported by mise"
 assert_fail_contains "cd monorepo && mise prune --monorepo 2>&1" "is not supported by mise"
 assert_fail_contains "cd monorepo && mise outdated --monorepo 2>&1" "is not supported by mise"
+
+echo "=== install --monorepo includes the monorepo root's own tools ==="
+rm -rf "$MISE_DATA_DIR/installs/tiny" "$MISE_DATA_DIR/installs/dummy"
+mkdir -p rootmono/sub
+cat >rootmono/mise.toml <<'EOF2'
+monorepo_root = true
+
+[monorepo]
+config_roots = ["sub"]
+
+[tools]
+tiny = "3.1.0"
+EOF2
+cat >rootmono/sub/mise.toml <<'EOF2'
+[tools]
+dummy = "1.0.0"
+tiny = "2.1.0"
+EOF2
+assert "cd rootmono && mise install --monorepo"
+assert "test -d '$MISE_DATA_DIR/installs/tiny/3.1.0'"
+assert "test -d '$MISE_DATA_DIR/installs/tiny/2.1.0'"
+assert "test -d '$MISE_DATA_DIR/installs/dummy/1.0.0'"
+
+echo "=== install --monorepo from a subdirectory still includes the root's tools ==="
+rm -rf "$MISE_DATA_DIR/installs/tiny" "$MISE_DATA_DIR/installs/dummy"
+assert "cd rootmono/sub && mise install --monorepo"
+assert "test -d '$MISE_DATA_DIR/installs/tiny/3.1.0'"
+assert "test -d '$MISE_DATA_DIR/installs/tiny/2.1.0'"
+assert "test -d '$MISE_DATA_DIR/installs/dummy/1.0.0'"
+
+echo "=== install --monorepo renders the root's tools with the root's vars ==="
+rm -rf "$MISE_DATA_DIR/installs/tiny"
+mkdir -p varmono/sub
+cat >varmono/mise.toml <<'EOF2'
+monorepo_root = true
+
+[monorepo]
+config_roots = ["sub"]
+
+[vars]
+tiny_version = "3.1.0"
+
+[tools]
+tiny = "{{ vars.tiny_version }}"
+EOF2
+cat >varmono/sub/mise.toml <<'EOF2'
+[vars]
+tiny_version = "2.1.0"
+
+[tools]
+tiny = "1.0.0"
+EOF2
+assert "cd varmono/sub && mise install --monorepo"
+assert "test -d '$MISE_DATA_DIR/installs/tiny/3.1.0'"
+assert "test -d '$MISE_DATA_DIR/installs/tiny/1.0.0'"
+
+echo "=== install --monorepo keeps the root's resolvable vars when a required one comes from a child ==="
+rm -rf "$MISE_DATA_DIR/installs/tiny"
+mkdir -p reqmono/sub
+cat >reqmono/mise.toml <<'EOF2'
+monorepo_root = true
+
+[monorepo]
+config_roots = ["sub"]
+
+[vars]
+tiny_version = "3.1.0"
+child_only = { required = true }
+
+[tools]
+tiny = "{{ vars.tiny_version }}"
+EOF2
+cat >reqmono/sub/mise.toml <<'EOF2'
+[vars]
+child_only = "ok"
+
+[tools]
+tiny = "1.0.0"
+EOF2
+assert "cd reqmono/sub && mise install --monorepo"
+assert "test -d '$MISE_DATA_DIR/installs/tiny/3.1.0'"
+assert "test -d '$MISE_DATA_DIR/installs/tiny/1.0.0'"
