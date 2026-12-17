@@ -745,31 +745,81 @@ fn lockfile_inputs(root: &Path, lockfile: &Path) -> Result<Vec<(String, PathBuf)
 /// Stops the run before a sidecar file that holds a URL with credentials in it, as
 /// userinfo or in a query parameter whose name says it carries one, goes to the host.
 /// mise stores graphs without them, but one written by an older mise may hold a token.
-/// The message names the file and the line, never the credential.
+/// Each key and value is checked as its reader decodes it (a JSON `https:\/\/` too), one
+/// at a time, so a URL never runs on into the next value; a file that does not parse
+/// is checked line by line. The message names the file and where, never the credential.
 fn refuse_credentials(file: &Path) -> Result<()> {
-    use mise_util::redactions::{
-        redact_url_credentials, redact_url_userinfo, strip_credential_query_params,
-        strip_url_credentials,
-    };
     let text = String::from_utf8_lossy(&fs::read(file)?).into_owned();
-    let line = text.lines().position(|line| {
-        // Userinfo as the installer reads it: an ssh user name such as `git@` is none.
-        strip_url_credentials(line) != line
-            || strip_credential_query_params(line) != line
-            // A query credential as redaction finds it, which reads past an apostrophe
-            // that goes on with the URL (`bob's.tgz?token=...`); its userinfo
-            // redaction is left out by redacting that alone on the other side.
-            || redact_url_credentials(line) != redact_url_userinfo(line)
-    });
-    if let Some(line) = line {
+    let parsed: Option<serde_json::Value> = match file.extension().and_then(|ext| ext.to_str()) {
+        Some("json") => serde_json::from_str(&text).ok(),
+        Some("yaml" | "yml") => mise_util::yaml::from_str(&text).ok(),
+        Some("toml" | "lock") => toml::from_str(&text).ok(),
+        _ => None,
+    };
+    let at = match parsed {
+        Some(value) => value_with_credentials(&value, ""),
+        None => text
+            .lines()
+            .position(holds_credentials)
+            .map(|line| format!("line {}", line + 1)),
+    };
+    if let Some(at) = at {
         bail!(
-            "mise run --on will not send {}: line {} has a URL with credentials in it; \
+            "mise run --on will not send {}: {at} has a URL with credentials in it; \
              remove them, for example with `mise lock`, which stores the dependency graph without them",
             display_path(file),
-            line + 1
         );
     }
     Ok(())
+}
+
+/// Where in `value` a key or a string holds a URL with credentials: the keys that lead
+/// to it, which were checked before, so none of them holds one.
+fn value_with_credentials(value: &serde_json::Value, path: &str) -> Option<String> {
+    let at = |key: &str| {
+        if path.is_empty() {
+            key.to_string()
+        } else {
+            format!("{path}.{key}")
+        }
+    };
+    match value {
+        serde_json::Value::String(text) => holds_credentials(text).then(|| {
+            if path.is_empty() {
+                "the document".to_string()
+            } else {
+                format!("the value of {path}")
+            }
+        }),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .find_map(|(i, item)| value_with_credentials(item, &at(&i.to_string()))),
+        serde_json::Value::Object(map) => map.iter().find_map(|(key, item)| {
+            if holds_credentials(key) {
+                Some(if path.is_empty() {
+                    "a top-level key".to_string()
+                } else {
+                    format!("a key of {path}")
+                })
+            } else {
+                value_with_credentials(item, &at(key))
+            }
+        }),
+        _ => None,
+    }
+}
+
+/// Whether `text` holds a URL with credentials. Userinfo as the installer reads it, so
+/// an ssh user name such as `git@` is none; a query credential also as redaction finds
+/// it, which reads past an apostrophe that goes on with the URL (`bob's.tgz?token=...`),
+/// with its userinfo redaction left out by redacting that alone on the other side.
+fn holds_credentials(text: &str) -> bool {
+    use mise_util::redactions::{
+        redact_url_credentials, redact_url_userinfo, strip_credentials_in_value,
+    };
+    strip_credentials_in_value(text) != text
+        || redact_url_credentials(text) != redact_url_userinfo(text)
 }
 
 /// The files of the dependency sidecar directories that `lockfile` refers to: for each,
@@ -1567,7 +1617,9 @@ mod tests {
         .unwrap();
         let err = format!("{:#}", lockfile_inputs(root, &lockfile).unwrap_err());
         assert!(
-            err.contains("aube-lock.yaml: line 4 has a URL with credentials"),
+            err.contains(
+                "aube-lock.yaml: the value of packages.cowsay.resolution.tarball has a URL with credentials"
+            ),
             "{err}"
         );
         assert!(!err.contains(secret), "{err}");
@@ -1581,7 +1633,48 @@ mod tests {
         )
         .unwrap();
         let err = format!("{:#}", lockfile_inputs(root, &lockfile).unwrap_err());
-        assert!(err.contains("line 4 has a URL with credentials"), "{err}");
+        assert!(err.contains("packages.cowsay.resolution.tarball"), "{err}");
+        fs::write(sidecar.join("aube-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+
+        // a URL in a key, which is not named
+        fs::write(
+            sidecar.join("package.json"),
+            format!(r#"{{"dependencies":{{"https://user:{secret}@host/c.tgz":"1"}}}}"#),
+        )
+        .unwrap();
+        let err = format!("{:#}", lockfile_inputs(root, &lockfile).unwrap_err());
+        assert!(err.contains("a key of dependencies has a URL"), "{err}");
+        assert!(!err.contains(secret), "{err}");
+
+        // JSON may escape the slashes of a URL
+        fs::write(
+            sidecar.join("package.json"),
+            format!(r#"{{"dependencies":{{"cowsay":"https:\/\/user:{secret}@host\/c.tgz"}}}}"#),
+        )
+        .unwrap();
+        let err = format!("{:#}", lockfile_inputs(root, &lockfile).unwrap_err());
+        assert!(
+            err.contains("the value of dependencies.cowsay has a URL"),
+            "{err}"
+        );
+
+        // a URL does not run on into the next value
+        fs::write(
+            sidecar.join("package.json"),
+            r#"{"homepage":"https://example.com","author":"a@b.c"}"#,
+        )
+        .unwrap();
+        assert_eq!(lockfile_inputs(root, &lockfile).unwrap().len(), 2);
+
+        // a file that does not parse is read line by line
+        fs::write(
+            sidecar.join("package.json"),
+            format!("{{\n\"cowsay\": \"https://user:{secret}@host/c.tgz\",\n"),
+        )
+        .unwrap();
+        let err = format!("{:#}", lockfile_inputs(root, &lockfile).unwrap_err());
+        assert!(err.contains("package.json: line 2 has a URL"), "{err}");
+        assert!(!err.contains(secret), "{err}");
     }
 
     #[cfg(unix)]
