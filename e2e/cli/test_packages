@@ -286,6 +286,8 @@ cat >.mise/tasks/check-lib <<'SH'
 test -f "$PKG_CONFIG_PATH/test-lib.pc" && echo file-task-visible
 SH
 chmod +x .mise/tasks/check-lib
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise lock" "experimental"
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise install" "experimental"
 assert_fail_contains "mise install --locked" "missing or stale"
 assert_succeed "mise lock"
 assert_contains "cat mise.lock" "task:check-lib"
@@ -293,6 +295,25 @@ assert_succeed "test ! -f .mise/tasks/mise.lock"
 assert_succeed "mise lock --check"
 assert_succeed "mise install --locked"
 assert_contains "mise run check-lib" "file-task-visible"
+assert_contains "mise run '$PWD/.mise/tasks/check-lib'" "file-task-visible"
+
+# Tasks inherit only the roots of their declaring project.
+mkdir nested
+printf '[packages]\nexample = "*"\n' >nested/mise.toml
+assert_succeed "cd nested && mise lock"
+assert_not_contains "cat mise.lock" "example"
+assert_succeed "cd nested && mise install --locked"
+assert_contains "cd nested && mise run check-lib" "file-task-visible"
+
+cat >>mise.toml <<'TOML'
+[tasks.optional]
+packages = { test-lib = "*" }
+skip_if = "true"
+run = "echo should-not-run"
+TOML
+assert_succeed "mise run optional"
+assert_fail_contains "mise run --force optional" "missing or stale"
+
 # A local project overlay cannot leak into a base task lock.
 printf '[packages]\nexample = "*"\n' >mise.local.toml
 assert_succeed "mise lock"

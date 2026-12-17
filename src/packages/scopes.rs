@@ -54,8 +54,8 @@ enum Discovery {
     Install,
 }
 
-/// With packages enabled, discover script headers and included task files too.
-/// Otherwise only load explicit declarations so the feature gate can report them.
+/// Check local task directories for package declarations even when disabled.
+/// Avoid loading tasks for an ordinary install with no local task sources.
 async fn collect_scopes(
     config: &Config,
     project: Option<Scope>,
@@ -83,7 +83,19 @@ async fn collect_scopes(
                 .values()
                 .any(|t| !t.packages.is_empty())
     });
-    if enabled() || declared {
+    if enabled()
+        || declared
+        || matches!(discovery, Discovery::Lock { .. })
+        || config
+            .project_root
+            .clone()
+            .into_iter()
+            .chain(config.config_files.values().map(|cf| cf.config_root()))
+            .any(|root| {
+                crate::config::task_includes_for_dir(&root, &config.config_files)
+                    .is_ok_and(|paths| paths.iter().any(|path| path.exists()))
+            })
+    {
         let tasks = match config.tasks_with_context(Some(&context)).await {
             Ok(tasks) => Some(tasks),
             // An unreachable task include must not break a plain install.
@@ -99,6 +111,17 @@ async fn collect_scopes(
             .flat_map(|tasks| tasks.values())
             .filter(|t| !t.packages.is_empty())
         {
+            super::ensure_enabled()?;
+            if let Some(dir) = &task.config_root
+                && !projects.contains_key(dir)
+                && let Some(view) = task_config(config, task).await?
+            {
+                let roots = match discovery {
+                    Discovery::Lock { global, local } => Scope::project_for(&view, global, local)?,
+                    Discovery::Install => Scope::project(&view)?,
+                };
+                projects.insert(dir.clone(), (view, roots));
+            }
             let (view, owner) = task
                 .config_root
                 .as_ref()
@@ -175,17 +198,13 @@ fn prune_projects<'a>(
     Ok(())
 }
 
-/// A task invoked from another monorepo directory inherits packages from its
+/// A task invoked from another directory inherits packages from its
 /// own config hierarchy, regardless of where the caller happens to be.
 pub async fn task_config(config: &Config, task: &Task) -> Result<Option<Arc<Config>>> {
     let Some(dir) = task.config_root.as_deref() else {
         return Ok(None);
     };
-    if !enabled()
-        || config.monorepo_root().is_none()
-        || Some(dir) == config.project_root.as_deref()
-        || task.global
-    {
+    if !enabled() || Some(dir) == config.project_root.as_deref() || task.global {
         return Ok(None);
     }
     let (paths, idiomatic) = crate::config::load_config_hierarchy_from_dir(dir).await?;

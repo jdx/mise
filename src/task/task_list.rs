@@ -666,6 +666,19 @@ pub async fn get_task_lists(
             let mut task =
                 Task::from_path(config, &abs_path, &PathBuf::new(), &config_root).await?;
             task.name = name_from_path(PathBuf::new(), &path)?;
+            // A direct script still executes its own header. Only borrow the
+            // identity that package discovery used to lock the same file.
+            if !task.packages.is_empty()
+                && let Some(owner) = config
+                    .tasks()
+                    .await?
+                    .values()
+                    .find(|t| t.is_file_task() && t.file.as_deref() == Some(abs_path.as_ref()))
+            {
+                task.name.clone_from(&owner.name);
+                task.config_root.clone_from(&owner.config_root);
+                task.global = owner.global;
+            }
             return Ok(vec![task.with_args(args)]);
         }
         // Load tasks with the appropriate context

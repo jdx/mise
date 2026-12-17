@@ -583,13 +583,21 @@ impl TaskExecutor {
         };
         // A remote task resolves its packages on the host that runs it.
         let package_prefix = if self.dry_run || self.remote.is_some() {
-            None
+            Ok(None)
         } else {
-            Box::pin(task_package_prefix(config, task)).await?
+            Box::pin(task_package_prefix(config, task)).await
+        };
+        // Give skip_if the installed libraries when available. A missing or stale
+        // group only prevents execution if the condition decides to run the task.
+        let (package_prefix, package_error) = match package_prefix {
+            Ok(prefix) => (prefix, None),
+            Err(err) if task.skip_if.is_some() && !self.force => (None, Some(err)),
+            Err(err) => return Err(err),
         };
         // Neither source freshness nor artifact keys account for a native
         // group or the local prefix a build can embed in its outputs.
-        let unkeyed_run = shard_slice.is_some() || package_prefix.is_some();
+        let unkeyed_run =
+            shard_slice.is_some() || package_prefix.is_some() || package_error.is_some();
         // The dependency state this run builds on, taken before anything runs so a dependency
         // that finishes in another invocation meanwhile is not recorded as consumed.
         // Only a task with `sources` is judged by freshness or the artifact cache, so only it
@@ -696,6 +704,10 @@ impl TaskExecutor {
                     return Ok(TaskRunOutcome::default());
                 }
             }
+        }
+
+        if let Some(err) = package_error {
+            return Err(err);
         }
 
         // Confirmation must happen before a cache restore because restoring
