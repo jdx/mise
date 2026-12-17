@@ -396,6 +396,7 @@ mkdir -p "$fixtures/plain"
   printf '#!/usr/bin/env bash\necho plain\n' >plain.sh
   chmod +x plain.sh
   assert_succeed "mise install --locked"
+  assert_succeed "MISE_EXPERIMENTAL=0 mise install --locked"
   assert_contains "mise run ./plain.sh" "plain"
 )
 
@@ -430,8 +431,43 @@ mkdir -p "$fixtures/inherited-template/child"
   assert_succeed "mise install --locked"
   assert_contains "mise run check" "inherited"
   assert_fail "test -e ../mise.local.lock"
+  mkdir scripts
+  printf '[task_config]\nincludes = ["scripts", "included.toml"]\n' >>mise.toml
+  printf '[included]\nextends="lib"\nrun="echo from-include"\n' >included.toml
+  printf '#!/bin/sh\n#MISE extends="lib"\necho file-task\n' >scripts/script
+  chmod +x scripts/script
+  assert_succeed "mise lock --local"
+  assert_contains "cat mise.local.lock" "task:included"
+  assert_contains "cat mise.local.lock" "task:script"
+  assert_succeed "mise install --locked"
+  assert_contains "mise run included" "from-include"
+  assert_contains "mise run script" "file-task"
+  mkdir nested
+  touch nested/mise.toml
+  assert_contains "mise -C nested run script" "file-task"
   # An unrelated task group cannot inherit trust from this template.
-  sed -n '/^\[tools\]/q; /^\[native-packages/,$ { s/task:check/task:other/g; p; }' mise.local.lock >extra
+  sed -n '/^\[tools\]/q; /^\[native-packages/,$ { s/task:/task:other-/g; p; }' mise.local.lock >extra
   cat extra >>mise.local.lock
   assert_fail_contains "mise install --locked" "missing or stale"
+)
+
+# A successfully loaded remote include may declare packages before a
+# sibling fails. Redirect Git to a local fixture and disallow networking.
+mkdir -p "$fixtures/mixed-includes"
+(
+  cd "$fixtures/mixed-includes"
+  export GIT_ALLOW_PROTOCOL=file
+  git init -q upstream.git
+  printf '[included]\npackages = { test-lib = "*" }\nrun="echo unused"\n' >upstream.git/tasks.toml
+  git -C upstream.git add tasks.toml
+  git -C upstream.git -c user.email=a@invalid -c user.name=a commit -qm init
+  rev=$(git -C upstream.git rev-parse HEAD)
+  export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file://$PWD/upstream.git.insteadOf" GIT_CONFIG_VALUE_0="https://example.invalid/upstream.git"
+  url="git::https://example.invalid/upstream.git//tasks.toml?ref=$rev"
+  printf '[task_config]\nincludes=["%s"]\n' "$url" >mise.toml
+  assert_fail_contains "mise install --locked" "task:included"
+  echo '[invalid' >broken.toml
+  printf '[task_config]\nincludes=["%s","broken.toml"]\n' "$url" >mise.toml
+  assert_fail_contains "mise install --locked" "Error parsing task file"
+  assert_succeed "MISE_EXPERIMENTAL=0 mise install --locked"
 )
