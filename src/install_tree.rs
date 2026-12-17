@@ -22,7 +22,8 @@
 //! Fields end with a NUL byte and records with a newline. Paths are relative to
 //! the install directory and joined with `/`. The files mise writes at the top
 //! of the install directory as its records of the install (`.mise-install.toml`,
-//! `.mise.published-at`, `.mise.checksum`, `.mise-additional-assets.toml`) are
+//! `.mise.published-at`, `.mise.checksum`, `.mise-additional-assets.toml`,
+//! `.mise-go-files`) are
 //! left out when they are plain, non-executable files. Anything else is recorded,
 //! whatever its name: `.mise-bins`, or a `.mise-env` an artifact brings.
 //! Every other file is recorded: unpacking removes the AppleDouble sidecars
@@ -80,6 +81,8 @@ const OPTIONS: &str = ";options=";
 /// versions or order installs are left out, and credentials in values are
 /// redacted before hashing, as for an install's identity. Every platform's
 /// options take part, so an install and `mise lock` for another target agree.
+/// So do the settings the backend names
+/// ([`crate::backend::Backend::install_tree_settings`]).
 pub(crate) fn options_fingerprint(tv: &crate::toolset::ToolVersion) -> Option<String> {
     let options: BTreeMap<String, String> = tv
         .request
@@ -95,6 +98,12 @@ pub(crate) fn options_fingerprint(tv: &crate::toolset::ToolVersion) -> Option<St
             (key, value)
         })
         .collect();
+    let mut options = options;
+    // Settings that change what the backend's install leaves on disk, so that
+    // a tree taken with one value is not another's.
+    if let Ok(backend) = tv.backend() {
+        options.extend(backend.install_tree_settings());
+    }
     if options.is_empty() {
         return None;
     }
@@ -157,7 +166,7 @@ pub fn ensure_available(verify_flag: bool) -> Result<()> {
 /// How an install's files are recorded, which depends on the platform the
 /// install is for, never on the one hashing it (see the module docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Rule {
+pub enum Rule {
     /// Linux and macOS: execute bits and link targets count.
     Unix,
     /// Windows: no execute bits, and a link counts as the file it names.
@@ -206,7 +215,27 @@ pub(crate) fn recordable(
 ) -> bool {
     supported_for(target)
         && tv.request.options().postinstall().is_none()
-        && backend.records_install_tree(tv)
+        && covers(backend, tv, target)
+        && backend.install_tree_skipped(tv).is_none()
+}
+
+/// Whether `backend` records a tree for `tv` on `target`: a Windows target
+/// only for a backend whose Windows layout is checked
+/// ([`crate::backend::Backend::records_windows_install_tree`]).
+pub(crate) fn covers(
+    backend: &(impl crate::backend::Backend + ?Sized),
+    tv: &crate::toolset::ToolVersion,
+    target: &PlatformTarget,
+) -> bool {
+    backend.records_install_tree_on(tv, target)
+        && (Rule::for_target(target) == Rule::Unix || backend.records_windows_install_tree())
+}
+
+/// Whether `info` is an entry for a tool built from its source (`install =
+/// "source"`), not unpacked from a prebuilt artifact. A build leaves other
+/// files on each machine, so its tree is never recorded.
+pub(crate) fn built(info: &crate::lockfile::PlatformInfo) -> bool {
+    info.install.is_some()
 }
 
 /// What install verification found for a version that is already installed.
@@ -220,6 +249,11 @@ pub enum InstalledTree {
     NotVerified(&'static str),
     /// The files differ from the digest, or cannot be read.
     Differs,
+    /// The files differ from the digest, but a reinstall would delete files
+    /// the user put in the install
+    /// ([`crate::backend::Backend::install_tree_kept_files`]): the install
+    /// fails instead of replacing them.
+    Refused,
 }
 
 /// What install verification found for each version this process checked,
@@ -311,26 +345,42 @@ pub(crate) fn digest_listed(
     lists: &[mise_archive_list::ArchiveList],
     rule: Rule,
 ) -> Result<String> {
-    digest_with(root, rule, &|path| {
-        use std::io::Read;
-        let mut contents = Vec::new();
-        std::fs::File::open(path)?
-            .take(mise_archive_list::PLACEHOLDER_MAX_LEN as u64 + 1)
-            .read_to_end(&mut contents)?;
-        match mise_archive_list::placeholder_index(&contents) {
-            Some((artifact, entry)) => lists
-                .get(artifact)
-                .and_then(|list| list.entries.get(entry)?.sha256.clone())
-                .ok_or_else(|| eyre::eyre!("{} does not come from the artifacts", path.display())),
-            None if crate::backend::mise_bins::is_source_record(path) => {
-                crate::hash::file_hash_sha256(path, None)
-            }
-            None => Err(eyre::eyre!(
-                "{} does not come from the artifacts",
-                path.display()
-            )),
+    digest_with(root, rule, &|path| match listed_file_hash(path, lists) {
+        Some(sha256) => Ok(sha256),
+        None if crate::backend::mise_bins::is_source_record(path) => {
+            crate::hash::file_hash_sha256(path, None)
         }
+        None => Err(eyre::eyre!(
+            "{} does not come from the artifacts",
+            path.display()
+        )),
     })
+}
+
+/// Like [`digest_listed`], except a file that is not a placeholder counts as
+/// the sha256 of what is on disk. `mise lock` uses this when unpacking a
+/// listed artifact also writes files the list does not describe, such as a
+/// packslip statement or a fetched resource.
+pub(crate) fn digest_listed_with_local_files(
+    root: &Path,
+    lists: &[mise_archive_list::ArchiveList],
+    rule: Rule,
+) -> Result<String> {
+    digest_with(root, rule, &|path| {
+        listed_file_hash(path, lists).map_or_else(|| crate::hash::file_hash_sha256(path, None), Ok)
+    })
+}
+
+fn listed_file_hash(path: &Path, lists: &[mise_archive_list::ArchiveList]) -> Option<String> {
+    use std::io::Read;
+    let mut contents = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(mise_archive_list::PLACEHOLDER_MAX_LEN as u64 + 1)
+        .read_to_end(&mut contents)
+        .ok()?;
+    mise_archive_list::placeholder_index(&contents)
+        .and_then(|(artifact, entry)| lists.get(artifact)?.entries.get(entry)?.sha256.clone())
 }
 
 /// The digest of the files under `root` by `rule`, each file's contents hashed
@@ -393,7 +443,10 @@ impl Walk<'_> {
             let relative = path.strip_prefix(self.root)?;
             let meta = std::fs::symlink_metadata(&path)?;
             let file_type = meta.file_type();
-            if dir == self.root && is_mise_record(&entry.file_name(), &meta, self.rule) {
+            if dir == self.root
+                && (is_mise_record(&entry.file_name(), &meta, self.rule)
+                    || is_packslip_instance(&entry.file_name(), &meta, self.root, self.rule))
+            {
                 continue;
             }
             if self.rule == Rule::Windows {
@@ -508,16 +561,36 @@ fn ensure_case_distinct(records: &[Record]) -> Result<()> {
 /// `.mise-bins` holds links on PATH, so it counts too. A backend that comes to
 /// record digests ([`crate::backend::Backend::records_install_tree`]) adds the
 /// state files its install writes here.
-const MISE_RECORDS: [&str; 4] = [
+const MISE_RECORDS: [&str; 5] = [
     crate::install_layout::record::RECEIPT_FILE,
     crate::backend::release_dates::MARKER,
     crate::toolset::install_state::CHECKSUM_FILE,
     crate::backend::github::ADDITIONAL_ASSETS_STATE_FILENAME,
+    crate::plugins::core::go::ARCHIVE_FILES,
 ];
 
+/// The nonce a packslip install writes. Only in a packslip install, which
+/// holds its statement: the same name in another backend's install is a file
+/// of the artifact. Under [`Rule::Windows`] whether it looks executable does
+/// not count, as for [`is_mise_record`].
+fn is_packslip_instance(
+    name: &std::ffi::OsStr,
+    meta: &std::fs::Metadata,
+    root: &Path,
+    rule: Rule,
+) -> bool {
+    name == crate::backend::packslip::INSTANCE_FILE
+        && meta.file_type().is_file()
+        && (rule == Rule::Windows || !is_executable(meta))
+        && root
+            .join(crate::backend::packslip::STATEMENT_FILE)
+            .is_file()
+}
+
+/// Whether `name`, at the top of an install, is one of mise's records of it.
 /// Under [`Rule::Windows`] whether the file looks executable does not count:
 /// Windows has no execute bits.
-fn is_mise_record(name: &std::ffi::OsStr, meta: &std::fs::Metadata, rule: Rule) -> bool {
+pub(crate) fn is_mise_record(name: &std::ffi::OsStr, meta: &std::fs::Metadata, rule: Rule) -> bool {
     MISE_RECORDS.iter().any(|record| name == *record)
         && meta.file_type().is_file()
         && (rule == Rule::Windows || !is_executable(meta))
@@ -637,6 +710,56 @@ mod tests {
     }
 
     #[test]
+    fn comparing_changes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let outside = tempfile::tempdir().unwrap();
+        write(&outside.path().join("kept/x"), "x", 0o644);
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path());
+        // A link out of the install, and files where a cache once lived.
+        symlink(outside.path(), dir.path().join(".mise-packslip")).unwrap();
+        write(&dir.path().join("completions-v2"), "x", 0o644);
+        let recorded = digest(dir.path()).unwrap();
+        let mut modes = Vec::new();
+        for path in ["bin", "share"] {
+            let p = dir.path().join(path);
+            modes.push((p.clone(), std::fs::metadata(&p).unwrap().permissions()));
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let compared = compare(dir.path(), &recorded, None, Rule::Unix);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (p, perms) in modes {
+            std::fs::set_permissions(p, perms).unwrap();
+        }
+        assert!(matches!(compared.unwrap(), Comparison::Matches));
+        assert!(outside.path().join("kept/x").is_file());
+        assert!(dir.path().join("completions-v2").is_file());
+    }
+
+    #[test]
+    fn the_packslip_instance_file_is_left_out_only_of_a_packslip_install() {
+        let name = crate::backend::packslip::INSTANCE_FILE;
+        let plain = tempfile::tempdir().unwrap();
+        tree(plain.path());
+        let before = digest(plain.path()).unwrap();
+        write(&plain.path().join(name), "x", 0o644);
+        assert_ne!(before, digest(plain.path()).unwrap());
+        let packslip = tempfile::tempdir().unwrap();
+        tree(packslip.path());
+        write(
+            &packslip
+                .path()
+                .join(crate::backend::packslip::STATEMENT_FILE),
+            "{}",
+            0o644,
+        );
+        let before = digest(packslip.path()).unwrap();
+        write(&packslip.path().join(name), "x", 0o644);
+        assert_eq!(before, digest(packslip.path()).unwrap());
+    }
+
+    #[test]
     fn mise_records_are_left_out() {
         let dir = tempfile::tempdir().unwrap();
         tree(dir.path());
@@ -737,6 +860,19 @@ mod tests {
         let link = dir.path().join("link");
         symlink(&real, &link).unwrap();
         assert_eq!(digest(&real).unwrap(), digest(&link).unwrap());
+    }
+
+    #[test]
+    fn listed_digest_can_hash_files_that_are_not_placeholders() {
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path());
+        std::fs::write(dir.path().join(".mise-packslip.json"), b"{}").unwrap();
+        let lists: &[mise_archive_list::ArchiveList] = &[];
+        assert!(digest_listed(dir.path(), lists, Rule::Unix).is_err());
+        assert_eq!(
+            digest(dir.path()).unwrap(),
+            digest_listed_with_local_files(dir.path(), lists, Rule::Unix).unwrap()
+        );
     }
 
     #[test]

@@ -7,10 +7,10 @@ use crate::backend::platform_target::PlatformTarget;
 use crate::backend::static_helpers::{
     apply_rename_exe, bin_name_for_download, clean_binary_name, ensure_plain_bin_name,
     ensure_safe_relative_bin_path, eval_checksum_expr, fetch_checksum_from_file_with_headers,
-    fetch_checksum_from_shasums_with_headers, get_filename_from_url, lookup_value_with_fallback,
-    pinned_checksum, platform_download, rename_binary_name, render_bin_path, resolve_lock_url,
-    shasums_has_entries, template_string, template_string_for_target, template_string_strict,
-    verify_artifact,
+    fetch_checksum_from_shasums_with_headers, for_target, get_filename_from_url,
+    lookup_value_with_fallback, pinned_checksum, platform_download, rename_binary_name,
+    render_bin_path, resolve_lock_url, shasums_has_entries, template_string,
+    template_string_for_target, template_string_strict, verify_artifact,
 };
 use crate::backend::version_list;
 use crate::backend::{MISE_BINS_DIR, runtime_path_for_install_path};
@@ -86,6 +86,30 @@ struct CachePlan {
 struct CacheTarget<'a> {
     dir: &'a Path,
     plan: &'a CachePlan,
+}
+
+/// The name an install gives a download of `tr` that was redirected to a file
+/// called `effective`, when it differs from `path`'s: `mise lock` names the
+/// file so, so that its unpack reads the same format and binary name.
+pub(crate) fn locked_artifact_name(
+    tr: &crate::toolset::ToolRequest,
+    target: &PlatformTarget,
+    path: &Path,
+    effective: &str,
+) -> Option<String> {
+    let raw_opts = tr.options();
+    let opts = HttpOptions::new(&raw_opts);
+    // `format` may be set per platform: the install's is the target's.
+    let format = for_target(target, || opts.format());
+    if format.is_some()
+        || effective.contains(['/', '\\'])
+        || effective == ".."
+        || path.file_name().is_some_and(|name| name == effective)
+        || file::ExtractionFormat::from_file_name(effective) == file::ExtractionFormat::Raw
+    {
+        return None;
+    }
+    Some(effective.to_string())
 }
 
 impl FileInfo {
@@ -1764,6 +1788,82 @@ impl Backend for HttpBackend {
             result.insert("rename_exe".to_string(), rename);
         }
         Ok(result)
+    }
+
+    /// A normal install extracts into its own directory. `shared_extraction`
+    /// points that directory at a cache whose `metadata.json` changes with
+    /// `extracted_at`, so a tree taken from it would not stay the same.
+    fn records_install_tree(&self, tv: &ToolVersion) -> bool {
+        let raw_opts = tv.request.options();
+        let opts = HttpOptions::new(&raw_opts);
+        tv.install_path_is_explicit || !opts.shared_extraction()
+    }
+
+    fn unpack_artifacts(
+        &self,
+        tv: &ToolVersion,
+        target: &PlatformTarget,
+        artifacts: &[PathBuf],
+        dest: &Path,
+    ) -> Result<()> {
+        let Some(artifact) = artifacts.first() else {
+            bail!("mise.lock records no artifact");
+        };
+        if artifacts.len() > 1 {
+            bail!("{} records more than one artifact", self.id());
+        }
+        let raw_opts = tv.request.options();
+        let opts = HttpOptions::new(&raw_opts);
+        if !self.records_install_tree(tv) {
+            bail!(
+                "{} uses shared_extraction, which this digest does not unpack yet",
+                self.id()
+            );
+        }
+        let mut tv = tv.clone();
+        tv.install_path = Some(dest.to_path_buf());
+        // `install_path_for` otherwise rewrites the destination to a sibling
+        // named after the cache key, and lock would hash an empty directory.
+        tv.install_path_is_exact = true;
+        for_target(target, || {
+            let file_info = FileInfo::new(artifact, None, &opts);
+            // Without `format`, a URL whose file name says nothing can still
+            // unpack as an archive when the download is redirected or named by
+            // Content-Disposition. Lock only has the recorded URL's file name.
+            if file_info.format == file::ExtractionFormat::Raw && opts.format().is_none() {
+                bail!(
+                    "{} unpacks {} from a URL whose file name does not say the format, which this digest does not unpack yet",
+                    self.id(),
+                    target.to_key()
+                );
+            }
+            let bin_path = opts
+                .bin_path()
+                .map(|bin_path| render_bin_path(&bin_path, &tv))
+                .transpose()?;
+            let cache_plan = self.cache_plan(artifact, None, &opts, bin_path.as_deref())?;
+            self.extract_to_install_path(&tv, artifact, &cache_plan, &opts, None)?;
+            if let Some(bins) = opts.filter_bins() {
+                self.create_symlink_bin_dir(&tv, &opts, bins)?;
+            }
+            eyre::Ok(())
+        })
+    }
+
+    fn artifact_formats(
+        &self,
+        tv: &ToolVersion,
+        target: &PlatformTarget,
+        artifacts: &[PathBuf],
+    ) -> Vec<file::ExtractionFormat> {
+        let raw_opts = tv.request.options();
+        let opts = HttpOptions::new(&raw_opts);
+        for_target(target, || {
+            artifacts
+                .iter()
+                .map(|path| FileInfo::new(path, None, &opts).format)
+                .collect()
+        })
     }
 
     /// Resolve URL + published checksum for a target platform during `mise lock`,
@@ -3472,5 +3572,168 @@ mod tests {
         for url in &registry_urls {
             assert!(sends(&scope, url), "{url}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tree_tests {
+    use super::*;
+    use crate::backend::platform_target::PlatformTarget;
+    use crate::lockfile::PlatformInfo;
+    use crate::platform::Platform;
+    use std::io::Write;
+
+    fn backend() -> HttpBackend {
+        HttpBackend::from_arg(BackendArg::from("http:hello"))
+    }
+
+    fn tar_gz(files: &[(&str, &[u8], u32)]) -> Vec<u8> {
+        let mut builder = jdx_tar::Builder::new(Vec::new());
+        for (path, data, mode) in files {
+            let mut header = jdx_tar::Header::new_gnu(jdx_tar::EntryType::File);
+            header.set_mode(*mode);
+            header.set_size(data.len() as u64);
+            builder.append_data(&mut header, path, *data).unwrap();
+        }
+        let tar = builder.into_inner().unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&tar).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn listed_matches(options: &[(&str, &str)], name: &str, bytes: &[u8], url: &str) {
+        let backend = backend();
+        let mut tv = crate::backend::static_helpers::test_tool_version(&backend, "1.0.0", options);
+        let target = PlatformTarget::new(Platform::parse("linux-x64").unwrap());
+        tv.lock_platforms.insert(
+            target.to_key(),
+            PlatformInfo {
+                url: Some(url.to_string()),
+                ..Default::default()
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let write = |root: &str, bytes: &[u8]| {
+            let path = dir.path().join(root).join("0").join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let real = write("real", bytes);
+        let formats = backend.artifact_formats(&tv, &target, std::slice::from_ref(&real));
+        let format = mise_archive_list::Format::from_name(&formats[0].to_string()).unwrap();
+        let list = mise_archive_list::list(format, bytes).unwrap();
+        let stand_in = write("stand-in", &mise_archive_list::stand_in(0, &list).unwrap());
+        let real_dest = dir.path().join("real-install");
+        backend
+            .unpack_artifacts(&tv, &target, &[real], &real_dest)
+            .unwrap();
+        let listed_dest = dir.path().join("listed-install");
+        backend
+            .unpack_artifacts(&tv, &target, &[stand_in], &listed_dest)
+            .unwrap();
+        assert_eq!(
+            crate::install_tree::digest(&real_dest, crate::install_tree::Rule::Unix).unwrap(),
+            crate::install_tree::digest_listed(
+                &listed_dest,
+                &[list],
+                crate::install_tree::Rule::Unix
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn http_records_install_trees() {
+        let backend = backend();
+        let tv = crate::backend::static_helpers::test_tool_version(
+            &backend,
+            "1.0.0",
+            &[("url", "https://example.com/hello-world-1.0.0.tar.gz")],
+        );
+        assert!(backend.records_install_tree(&tv));
+    }
+
+    #[test]
+    fn a_redirected_download_is_named_as_an_install_names_it() {
+        let backend = backend();
+        let linux = PlatformTarget::new(Platform::parse("linux-x64").unwrap());
+        let name = |options: &[(&str, &str)], recorded: &str, effective: &str| {
+            let tv = crate::backend::static_helpers::test_tool_version(&backend, "1.0.0", options);
+            locked_artifact_name(&tv.request, &linux, Path::new(recorded), effective)
+        };
+        let url = ("url", "https://example.com/download.gz");
+        assert_eq!(
+            name(&[url], "download.gz", "hello.gz").as_deref(),
+            Some("hello.gz")
+        );
+        assert_eq!(
+            name(&[url], "tool.gz", "tool.tar.gz").as_deref(),
+            Some("tool.tar.gz")
+        );
+        assert_eq!(name(&[url], "download.gz", "download.gz"), None);
+        assert_eq!(name(&[url], "download.gz", "hello"), None);
+        assert_eq!(name(&[url], "download.gz", "../hello.gz"), None);
+        assert_eq!(
+            name(&[url, ("format", "tar.gz")], "download", "hello.gz"),
+            None
+        );
+    }
+
+    #[test]
+    fn shared_extraction_does_not_record_an_install_tree() {
+        let backend = backend();
+        let tv = crate::backend::static_helpers::test_tool_version(
+            &backend,
+            "1.0.0",
+            &[
+                ("url", "https://example.com/hello-world-1.0.0.tar.gz"),
+                ("shared_extraction", "true"),
+            ],
+        );
+        assert!(!backend.records_install_tree(&tv));
+    }
+
+    #[test]
+    fn listed_http_archive_matches_the_unpacked_archive() {
+        let bytes = tar_gz(&[
+            (
+                "hello-world-1.0.0/bin/hello-world",
+                b"#!/bin/sh\necho hello world\n",
+                0o755,
+            ),
+            ("hello-world-1.0.0/README.md", b"read me", 0o644),
+        ]);
+        listed_matches(
+            &[
+                ("url", "https://example.com/hello-world-1.0.0.tar.gz"),
+                ("bin_path", "hello-world-1.0.0/bin"),
+            ],
+            "hello-world-1.0.0.tar.gz",
+            &bytes,
+            "https://example.com/hello-world-1.0.0.tar.gz",
+        );
+    }
+
+    #[test]
+    fn a_url_whose_name_hides_the_format_is_not_unpacked_for_lock() {
+        let backend = backend();
+        let tv = crate::backend::static_helpers::test_tool_version(
+            &backend,
+            "1.0.0",
+            &[("url", "https://example.com/download")],
+        );
+        let target = PlatformTarget::new(Platform::parse("linux-x64").unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let artifact = dir.path().join("download");
+        std::fs::write(&artifact, b"raw").unwrap();
+        let err = backend
+            .unpack_artifacts(&tv, &target, &[artifact], &dir.path().join("install"))
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("whose file name does not say the format"),
+            "{err:#}"
+        );
     }
 }

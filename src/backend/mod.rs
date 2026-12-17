@@ -1832,10 +1832,19 @@ pub trait Backend: Debug + Send + Sync {
         if tv.request.options().postinstall().is_some() {
             return InstalledTree::NotVerified("it has a postinstall hook");
         }
-        if !self.records_install_tree(tv) {
+        if !install_tree::covers(self, tv, &target) {
             return InstalledTree::NotVerified("its backend is not covered");
         }
+        if let Some(why) = self
+            .install_tree_skipped(tv)
+            .or_else(|| self.install_tree_unchecked(tv))
+        {
+            return InstalledTree::NotVerified(why);
+        }
         let key = self.get_platform_key_for(tv);
+        if tv.lock_platforms.get(&key).is_some_and(install_tree::built) {
+            return InstalledTree::NotVerified("it was built from source");
+        }
         let Some(info) = tv
             .lock_platforms
             .get(&key)
@@ -1879,6 +1888,15 @@ pub trait Backend: Debug + Send + Sync {
                 )
             }
             Ok(install_tree::Comparison::Differs(actual)) => {
+                if let Some(kept) = self.install_tree_kept_files(tv) {
+                    warn!(
+                        "{}: the installed files differ from mise.lock (tree {recorded} for {key}, found {actual}), but a reinstall would delete {kept}; move them out of {}, or run `mise install --force {}` to replace the install",
+                        tv.style(),
+                        display_path(tv.install_path()),
+                        tv.ba().short,
+                    );
+                    return InstalledTree::Refused;
+                }
                 warn!(
                     "{}: the installed files differ from mise.lock (tree {recorded} for {key}, found {actual}); {next}",
                     tv.style()
@@ -1896,6 +1914,16 @@ pub trait Backend: Debug + Send + Sync {
                 )
             }
             Err(err) => {
+                // Replaced as a mismatch is, so it keeps the user's files too.
+                if let Some(kept) = self.install_tree_kept_files(tv) {
+                    warn!(
+                        "{}: cannot check the installed files against mise.lock ({err:#}), but a reinstall would delete {kept}; move them out of {}, or run `mise install --force {}` to replace the install",
+                        tv.style(),
+                        display_path(tv.install_path()),
+                        tv.ba().short,
+                    );
+                    return InstalledTree::Refused;
+                }
                 warn!(
                     "{}: cannot check the installed files against mise.lock, {next}: {err:#}",
                     tv.style()
@@ -1915,6 +1943,27 @@ pub trait Backend: Debug + Send + Sync {
         {
             return;
         }
+        if !self.install_tree_complete(tv) {
+            warn!(
+                "{}: not recording its tree digest, the install is missing files it fetches",
+                tv.style()
+            );
+            return;
+        }
+        let key = self.get_platform_key_for(tv);
+        // A build's files are not what unpacking an artifact leaves, and
+        // differ from one build to the next.
+        if let Some(info) = tv
+            .lock_platforms
+            .get_mut(&key)
+            .filter(|info| install_tree::built(info))
+        {
+            if !ctx.locked {
+                info.tree = None;
+                info.tree_source = None;
+            }
+            return;
+        }
         let options = install_tree::options_fingerprint(tv);
         let rule = install_tree::Rule::for_target(&PlatformTarget::from_current());
         let digest = match install_tree::digest(&tv.install_path(), rule) {
@@ -1924,7 +1973,6 @@ pub trait Backend: Debug + Send + Sync {
                 return;
             }
         };
-        let key = self.get_platform_key_for(tv);
         let style = tv.style();
         let info = tv.lock_platforms.entry(key.clone()).or_default();
         // A digest recorded for other options is replaced without a warning:
@@ -1973,6 +2021,70 @@ pub trait Backend: Debug + Send + Sync {
         false
     }
 
+    /// Whether the install of `tv` just made holds everything the backend
+    /// fetches besides the artifacts, so that its tree can be a baseline.
+    fn install_tree_complete(&self, _tv: &ToolVersion) -> bool {
+        true
+    }
+
+    /// Whether [`Self::unpack_artifacts`] lays out a Windows install as an
+    /// install on Windows does, on every host, so that its tree digest can be
+    /// recorded for a Windows target. Each backend opts in once that is
+    /// checked: Windows copies what other platforms link and finds files
+    /// whatever their case ([`crate::install_tree`]).
+    fn records_windows_install_tree(&self) -> bool {
+        false
+    }
+
+    /// [`Self::records_install_tree`] for an install on `target`, for a backend
+    /// whose answer depends on the platform.
+    fn records_install_tree_on(&self, tv: &ToolVersion, _target: &PlatformTarget) -> bool {
+        self.records_install_tree(tv)
+    }
+
+    /// Why `mise.lock` records no tree for `tv` although the backend records
+    /// them, such as a setting under which the install changes the files it
+    /// unpacked; `None` when it records one. Said when an install is not
+    /// verified.
+    fn install_tree_skipped(&self, _tv: &ToolVersion) -> Option<&'static str> {
+        None
+    }
+
+    /// Why an install of `tv` is not checked against the tree `mise.lock`
+    /// records for it, although one is recorded: in normal use something
+    /// other than mise writes into it, such as a package manager whose global
+    /// packages live there. A mismatch would reinstall the tool and delete
+    /// them. `None` when it is checked.
+    fn install_tree_unchecked(&self, _tv: &ToolVersion) -> Option<&'static str> {
+        None
+    }
+
+    /// Files in the install of `tv` that the user, not the artifact, put
+    /// there, such as commands a package manager installed, said as a short
+    /// list; `None` when there are none. A tree mismatch then fails the
+    /// install instead of reinstalling, which would delete them.
+    fn install_tree_kept_files(&self, _tv: &ToolVersion) -> Option<String> {
+        None
+    }
+
+    /// Settings that change what an install leaves on disk, by name, with
+    /// their values. They take part in the fingerprint a tree is recorded
+    /// with ([`crate::install_tree::options_fingerprint`]), as the tool's
+    /// options do, so that a tree taken with one value is not checked against
+    /// an install made with another. A setting at its default is best left
+    /// out, so that adding it does not change the trees already recorded.
+    fn install_tree_settings(&self) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
+
+    /// Whether `mise lock` may ask mise-versions for the lists of `tv`'s
+    /// artifacts ([`crate::versions_host::archive_list`]). Not when the tool
+    /// downloads from a mirror the user configured: its URLs stay here, even
+    /// on a host mise-versions would list.
+    fn lists_artifacts(&self, _tv: &ToolVersion) -> bool {
+        true
+    }
+
     /// Unpack `artifacts`, the files of the artifacts a lock entry records (the
     /// main one, then the additional ones, each named as an install names its
     /// download), into `dest` as an install of `tv` on `target` lays them out,
@@ -1987,6 +2099,18 @@ pub trait Backend: Debug + Send + Sync {
         _dest: &Path,
     ) -> Result<()> {
         bail!("{} cannot unpack its artifacts for mise lock", self.id())
+    }
+
+    /// Whether [`Self::unpack_artifacts`] must be given the downloads rather than
+    /// stand-ins: the install reads the bytes of a file, such as the zip magic of
+    /// a jar it wraps in a launcher, so a placeholder would lay out another tree.
+    fn needs_real_artifacts(
+        &self,
+        _tv: &ToolVersion,
+        _target: &PlatformTarget,
+        _artifacts: &[PathBuf],
+    ) -> bool {
+        false
     }
 
     /// The formats [`Self::unpack_artifacts`] reads `artifacts` as, on
@@ -2006,6 +2130,19 @@ pub trait Backend: Debug + Send + Sync {
                 )
             })
             .collect()
+    }
+
+    /// The digest of an install of listed stand-ins under `dest`. Archive
+    /// files hold placeholders and take their hashes from `lists`. A backend
+    /// that also writes files of its own, such as a verified statement, hashes
+    /// those as they are on disk.
+    fn digest_listed_tree(
+        &self,
+        dest: &Path,
+        lists: &[mise_archive_list::ArchiveList],
+        rule: crate::install_tree::Rule,
+    ) -> Result<String> {
+        crate::install_tree::digest_listed(dest, lists, rule)
     }
 
     /// Confirm a newly installed version still satisfies its request after

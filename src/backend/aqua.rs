@@ -63,6 +63,17 @@ pub(crate) struct AquaBackend {
     keep_registry_asset: bool,
 }
 
+/// What [`AquaBackend::install`] unpacks: the resolved package, the archive on
+/// disk, and whether this asset is the libc sibling of the registry default.
+struct AquaInstall<'a> {
+    tv: &'a ToolVersion,
+    pkg: &'a AquaPackage,
+    version: &'a str,
+    tarball_path: &'a Path,
+    filename: &'a str,
+    selected_libc_sibling: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct AquaOptions<'a> {
     values: BackendOptions<'a>,
@@ -352,7 +363,9 @@ impl Backend for AquaBackend {
             Ok(pkg) => pkg,
             Err(_) => return 3, // fall back to default
         };
-        let format = pkg.format(&tv.version, os(), arch()).unwrap_or_default();
+        let format = pkg
+            .format(&tv.version, os().as_ref(), arch().as_ref())
+            .unwrap_or_default();
 
         let mut count = 1; // download
         // Count checksum operation if explicitly configured OR if this is a GitHub release
@@ -660,7 +673,7 @@ impl Backend for AquaBackend {
                     None => vec![v.as_str()],
                 };
                 let matches = version_variants.iter().any(|ver| {
-                    pkg.asset_strs(ver, os(), arch())
+                    pkg.asset_strs(ver, os().as_ref(), arch().as_ref())
                         .unwrap_or_default()
                         .iter()
                         .any(|expected| {
@@ -691,35 +704,14 @@ impl Backend for AquaBackend {
         {
             let url = validated_url;
             let filename = get_filename_from_url(&url);
-            // Determine which version variant was used. A GitHub release URL names it as the
-            // tag, while the asset name can add a `v` of its own (Godot releases
-            // `Godot_v4.8-stable_linux.x86_64.zip` under `4.8-stable`). Otherwise guess from
-            // the URL or filename: version_prefix (e.g., "jq-" for jq), "v" prefix, or raw
-            // version
-            let tag = (pkg.package_type() == AquaPackageType::GithubRelease)
-                .then(|| github_release_tag_from_url(&url))
-                .flatten()
-                .filter(|tag| *tag == v || v_prefixed.as_ref() == Some(tag));
-            let v = if let Some(tag) = tag {
-                tag
-            } else if let Some(prefix) = &pkg.version_prefix {
-                let prefixed_version = format!("{prefix}{}", tv.version);
-                if url.contains(&prefixed_version) || filename.contains(&prefixed_version) {
-                    prefixed_version
-                } else if url.contains(&format!("v{}", tv.version))
-                    || filename.contains(&format!("v{}", tv.version))
-                {
-                    format!("v{}", tv.version)
-                } else {
-                    tv.version.clone()
-                }
-            } else if url.contains(&format!("v{}", tv.version))
-                || filename.contains(&format!("v{}", tv.version))
-            {
-                format!("v{}", tv.version)
-            } else {
-                tv.version.clone()
-            };
+            let v = locked_install_version(
+                &pkg,
+                &tv.version,
+                &v,
+                v_prefixed.as_deref(),
+                &url,
+                &filename,
+            );
             // mise.lock names the archive without the login of the package's `url`.
             let url = locked_download_url(&pkg, &v, url);
             (url, existing_url_api.clone(), v, filename, None)
@@ -736,8 +728,14 @@ impl Backend for AquaBackend {
             );
         } else {
             let (url, url_api, v, digest) = if pkg.package_type() == AquaPackageType::Http {
-                let (url, resolved_version) =
-                    resolve_aqua_http_url(&pkg, &v, v_prefixed.as_deref(), os(), arch()).await?;
+                let (url, resolved_version) = resolve_aqua_http_url(
+                    &pkg,
+                    &v,
+                    v_prefixed.as_deref(),
+                    os().as_ref(),
+                    arch().as_ref(),
+                )
+                .await?;
                 (url, None, resolved_version, None)
             } else if let Some(v_prefixed) = v_prefixed {
                 // Try v-prefixed version first because most aqua packages use v-prefixed versions
@@ -784,11 +782,13 @@ impl Backend for AquaBackend {
 
         let original_pkg = pkg.clone();
         let original_linux_replacement = pkg.replacements.get("linux").cloned();
-        pkg = Self::apply_selected_asset_libc_replacement(pkg, os(), &filename);
+        pkg = Self::apply_selected_asset_libc_replacement(pkg, os().as_ref(), &filename);
         let selected_libc_sibling =
             original_linux_replacement != pkg.replacements.get("linux").cloned();
 
-        let format = pkg.format(&v, os(), arch()).unwrap_or_default();
+        let format = pkg
+            .format(&v, os().as_ref(), arch().as_ref())
+            .unwrap_or_default();
 
         // Public repos download from the browser URL; private repos return 404/HTML there
         // and must be fetched from the API asset endpoint instead.
@@ -844,7 +844,18 @@ impl Backend for AquaBackend {
         if needs_extraction(format, &pkg.package_type()) {
             ctx.pr.next_operation();
         }
-        let srcs = self.install(ctx, &tv, &pkg, &v, &filename, selected_libc_sibling)?;
+        let tarball_path = tv.download_path().join(&filename);
+        let srcs = self.install(
+            Some(ctx.pr.as_ref()),
+            AquaInstall {
+                tv: &tv,
+                pkg: &pkg,
+                version: &v,
+                tarball_path: &tarball_path,
+                filename: &filename,
+                selected_libc_sibling,
+            },
+        )?;
 
         if let Some((needed, host)) = unmet_glibc(&srcs).await {
             let problem = format!("{filename} needs glibc {needed}, but this host has {host}");
@@ -946,8 +957,8 @@ impl Backend for AquaBackend {
                     &pkg,
                     &tv.version,
                     &install_path,
-                    os(),
-                    arch(),
+                    os().as_ref(),
+                    arch().as_ref(),
                 )
             })
             .await
@@ -978,6 +989,149 @@ impl Backend for AquaBackend {
             paths.push(runtime_path);
         }
         Ok(paths)
+    }
+
+    fn records_install_tree(&self, _tv: &ToolVersion) -> bool {
+        true
+    }
+
+    /// Not on a platform with a `url`: an install may take that URL in place of
+    /// the recipe, which `mise lock` cannot tell without asking the registry, so
+    /// neither side records a tree for it. Other platforms of the tool still do.
+    fn records_install_tree_on(&self, tv: &ToolVersion, target: &PlatformTarget) -> bool {
+        let options = tv.request.options();
+        BackendOptions::new(&options)
+            .platform_string_for_target_without_base("url", target)
+            .is_none()
+    }
+
+    fn unpack_artifacts(
+        &self,
+        tv: &ToolVersion,
+        target: &PlatformTarget,
+        artifacts: &[PathBuf],
+        dest: &Path,
+    ) -> Result<()> {
+        let Some(artifact) = artifacts.first() else {
+            bail!("mise.lock records no artifact");
+        };
+        if artifacts.len() > 1 {
+            bail!("{} records more than one artifact", self.id);
+        }
+        let backend = match self.with_tool_libc(tv)? {
+            Some(backend) => backend,
+            None => self.duplicate(),
+        };
+        let filename = artifact
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let mut tv = tv.clone();
+        tv.install_path = Some(dest.to_path_buf());
+        crate::backend::static_helpers::for_target(target, || {
+            let (pkg, v, selected_libc_sibling) =
+                backend.package_for_unpack(&tv, target, &filename)?;
+            backend.install(
+                None,
+                AquaInstall {
+                    tv: &tv,
+                    pkg: &pkg,
+                    version: &v,
+                    tarball_path: artifact,
+                    filename: &filename,
+                    selected_libc_sibling,
+                },
+            )?;
+            eyre::Ok(())
+        })
+    }
+
+    fn needs_real_artifacts(
+        &self,
+        tv: &ToolVersion,
+        target: &PlatformTarget,
+        artifacts: &[PathBuf],
+    ) -> bool {
+        let is_jar = |name: &std::ffi::OsStr| {
+            name.to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with(".jar")
+        };
+        let filename = artifacts
+            .first()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if artifacts
+            .iter()
+            .any(|path| path.file_name().is_some_and(is_jar))
+        {
+            return true;
+        }
+        // An install refuses a binary Android's loader cannot run, which reads the
+        // bytes' interpreter, and a renamed executable may become a wrapped jar.
+        if target.os_name() == "android" {
+            return true;
+        }
+        let raw_opts = tv.request.options().literal();
+        if AquaOptions::new(&raw_opts)
+            .rename_exe()
+            .is_some_and(names_a_jar)
+        {
+            return true;
+        }
+        // An archive's jar is wrapped too, and the list holds no bytes to tell a jar from
+        // a program.
+        crate::backend::static_helpers::for_target(target, || {
+            let Ok((pkg, v, _)) = self.package_for_unpack(tv, target, &filename) else {
+                return false;
+            };
+            Self::srcs_for_platform(
+                &pkg,
+                &v,
+                Path::new("install"),
+                os().as_ref(),
+                arch().as_ref(),
+            )
+            .is_ok_and(|links| {
+                links
+                    .iter()
+                    .any(|link| link.src.file_name().is_some_and(is_jar))
+            })
+        })
+    }
+
+    fn artifact_formats(
+        &self,
+        tv: &ToolVersion,
+        target: &PlatformTarget,
+        artifacts: &[PathBuf],
+    ) -> Vec<ExtractionFormat> {
+        let filename = artifacts
+            .first()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let format = crate::backend::static_helpers::for_target(target, || {
+            self.package_for_unpack(tv, target, &filename)
+                .ok()
+                .and_then(|(pkg, v, _)| {
+                    let format = pkg.format(&v, os().as_ref(), arch().as_ref()).ok()?;
+                    Self::effective_extraction_format(&pkg, format).ok()
+                })
+        });
+        let format = format.unwrap_or_else(|| ExtractionFormat::from_file_name(&filename));
+        // `dmg` and `pkg` unpack, but mise-versions has no list for them.
+        if matches!(format, ExtractionFormat::Raw)
+            && artifacts.first().is_some_and(|path| {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                name.ends_with(".dmg") || name.ends_with(".pkg")
+            })
+        {
+            return vec![ExtractionFormat::from_file_name("tool.7z")];
+        }
+        vec![format]
     }
 
     fn resolve_lockfile_options(
@@ -1388,11 +1542,11 @@ impl AquaBackend {
             .unwrap_or_else(PlatformTarget::from_current)
     }
 
-    fn verification_os(&self) -> &str {
+    fn verification_os(&self) -> Cow<'static, str> {
         self.verification_target
             .as_ref()
-            .map(|target| Self::to_aqua_platform(target).0)
-            .unwrap_or_else(|| os())
+            .map(|target| Cow::Owned(Self::to_aqua_platform(target).0.to_string()))
+            .unwrap_or_else(os)
     }
 
     /// Whether `target` installs from the `platforms.<target>.url` option: the
@@ -1487,11 +1641,11 @@ impl AquaBackend {
             .then(|| HttpBackend::from_arg((*self.ba).clone())))
     }
 
-    fn verification_arch(&self) -> &str {
+    fn verification_arch(&self) -> Cow<'static, str> {
         self.verification_target
             .as_ref()
-            .map(|target| Self::to_aqua_platform(target).1)
-            .unwrap_or_else(|| arch())
+            .map(|target| Cow::Owned(Self::to_aqua_platform(target).1.to_string()))
+            .unwrap_or_else(arch)
     }
     /// Resolve the registry entry for `tv` and decide whether it can be installed here at all.
     ///
@@ -1728,6 +1882,78 @@ impl AquaBackend {
         Ok(Some(backend))
     }
 
+    /// The registry package and version an install of `tv` on `target` unpacks
+    /// `filename` as. `mise lock` has already recorded the URL on `tv`.
+    fn package_for_unpack(
+        &self,
+        tv: &ToolVersion,
+        target: &PlatformTarget,
+        filename: &str,
+    ) -> Result<(AquaPackage, String, bool)> {
+        let pkg = self.load_package()?;
+        let raw_opts = tv.request.options().literal();
+        let opts = AquaOptions::new(&raw_opts);
+        let tool_libc = opts.libc()?.or(self.tool_libc);
+        let url = tv
+            .lock_platforms
+            .get(&target.to_key())
+            .and_then(|info| info.url.as_deref());
+        // The tag an install of the locked URL selects overrides by, and no other
+        // (`resolve_package`): another pick could lay out another tree.
+        let tag = url.and_then(|url| locked_release_tag(&pkg, url, &tv.version, target, tool_libc));
+        let versions = resolved_package_version_candidates(&tv.version, tag.as_deref(), &pkg);
+        let versions = versions.iter().map(|v| v.as_ref()).collect_vec();
+        let mut pkg = Self::package_for_target(target, pkg, &versions, &opts)?;
+        let (target_os, target_arch) = Self::to_aqua_platform(target);
+        if !is_platform_supported(&pkg.supported_envs, target_os, target_arch)
+            && BackendOptions::new(&tv.request.options())
+                .platform_string_for_target_without_base("url", target)
+                .is_some()
+        {
+            bail!(
+                "{} installs {} from a platform URL, which this digest does not unpack yet",
+                self.id,
+                target.to_key()
+            );
+        }
+        let mut v = tag.clone().unwrap_or_else(|| tv.version.clone());
+        let v_prefixed = (tag.is_none() && !tv.version.starts_with('v')).then(|| format!("v{v}"));
+        if let Some(prefix) = &pkg.version_prefix
+            && !v.starts_with(prefix)
+        {
+            v = format!("{prefix}{v}");
+        }
+        if let Some(url) = url {
+            // The install's own reconstruction from the locked URL, so the tree
+            // recorded is the one an install of that URL produces.
+            let url_filename = get_filename_from_url(url);
+            v = locked_install_version(
+                &pkg,
+                &tv.version,
+                &v,
+                v_prefixed.as_deref(),
+                url,
+                &url_filename,
+            );
+        }
+        let before = pkg.replacements.get("linux").cloned();
+        pkg = Self::apply_selected_asset_libc_replacement(pkg, target_os, filename);
+        let selected_libc_sibling = before != pkg.replacements.get("linux").cloned();
+        Ok((pkg, v, selected_libc_sibling))
+    }
+
+    fn load_package(&self) -> Result<AquaPackage> {
+        let id = self.id.clone();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(AQUA_REGISTRY.package(&id))
+        })
+        .join()
+        .map_err(|_| eyre!("aqua registry lookup panicked"))?
+    }
+
     fn duplicate(&self) -> Self {
         let mut backend = Self::from_arg(self.ba.as_ref().clone());
         backend.verification_target = self.verification_target.clone();
@@ -1759,7 +1985,7 @@ impl AquaBackend {
             .any(|token| matches!(token.as_str(), "gnu" | "glibc"));
         Ok(is_gnu
             && !pkg
-                .asset_strs(v, os(), arch())?
+                .asset_strs(v, os().as_ref(), arch().as_ref())?
                 .iter()
                 .any(|expected| expected.eq_ignore_ascii_case(filename)))
     }
@@ -2474,15 +2700,15 @@ impl AquaBackend {
             slsa.signer_identity.as_deref().unwrap(),
             version,
             &Default::default(),
-            self.verification_os(),
-            self.verification_arch(),
+            self.verification_os().as_ref(),
+            self.verification_arch().as_ref(),
         )?;
         let issuer = pkg.parse_aqua_str(
             slsa.signer_issuer.as_deref().unwrap(),
             version,
             &Default::default(),
-            self.verification_os(),
-            self.verification_arch(),
+            self.verification_os().as_ref(),
+            self.verification_arch().as_ref(),
         )?;
         Ok(Some((identity, issuer)))
     }
@@ -2517,8 +2743,8 @@ impl AquaBackend {
             .resolve_slsa_url(
                 pkg,
                 v,
-                self.verification_os(),
-                self.verification_arch(),
+                self.verification_os().as_ref(),
+                self.verification_arch().as_ref(),
                 &target,
             )
             .await?;
@@ -2565,7 +2791,11 @@ impl AquaBackend {
         v: &str,
         signer: crate::github::sigstore::SlsaSignerIdentity<'_>,
     ) -> Result<bool> {
-        let format = pkg.format(v, self.verification_os(), self.verification_arch())?;
+        let format = pkg.format(
+            v,
+            self.verification_os().as_ref(),
+            self.verification_arch().as_ref(),
+        )?;
         let format = Self::effective_extraction_format(pkg, format)?;
         if !format.is_archive() {
             return Err(eyre!(
@@ -2602,8 +2832,8 @@ impl AquaBackend {
                 checksum.template_ctx(
                     check.pkg,
                     check.version,
-                    self.verification_os(),
-                    self.verification_arch(),
+                    self.verification_os().as_ref(),
+                    self.verification_arch().as_ref(),
                 )
             })
             .transpose()?;
@@ -2616,16 +2846,16 @@ impl AquaBackend {
                         check.config.asset.as_ref().unwrap(),
                         check.version,
                         &overrides,
-                        self.verification_os(),
-                        self.verification_arch(),
+                        self.verification_os().as_ref(),
+                        self.verification_arch().as_ref(),
                     )?
                 } else {
                     check.config.asset(
                         check.pkg,
                         check.artifact_filename,
                         check.version,
-                        self.verification_os(),
-                        self.verification_arch(),
+                        self.verification_os().as_ref(),
+                        self.verification_arch().as_ref(),
                     )?
                 };
                 let asset_strs = IndexSet::from([asset]);
@@ -2651,15 +2881,15 @@ impl AquaBackend {
                         check.config.url.as_ref().unwrap(),
                         check.version,
                         ctx,
-                        self.verification_os(),
-                        self.verification_arch(),
+                        self.verification_os().as_ref(),
+                        self.verification_arch().as_ref(),
                     )?
                 } else {
                     check.config.url(
                         check.pkg,
                         check.version,
-                        self.verification_os(),
-                        self.verification_arch(),
+                        self.verification_os().as_ref(),
+                        self.verification_arch().as_ref(),
                     )?
                 };
                 let path = check
@@ -2677,8 +2907,8 @@ impl AquaBackend {
             &check.config.public_key(
                 check.pkg,
                 check.version,
-                self.verification_os(),
-                self.verification_arch(),
+                self.verification_os().as_ref(),
+                self.verification_arch().as_ref(),
             )?,
             &data,
             &sig,
@@ -2704,13 +2934,22 @@ impl AquaBackend {
                 resolve_repo_info(key.repo_owner.as_ref(), key.repo_name.as_ref(), pkg);
             let (key_url, key_download_url) = match key.r#type.as_deref().unwrap_or_default() {
                 "github_release" => {
-                    let asset_strs =
-                        key.asset_strs(pkg, v, self.verification_os(), self.verification_arch())?;
+                    let asset_strs = key.asset_strs(
+                        pkg,
+                        v,
+                        self.verification_os().as_ref(),
+                        self.verification_arch().as_ref(),
+                    )?;
                     self.github_release_asset_urls(&key_pkg, v, asset_strs)
                         .await?
                 }
                 "http" => {
-                    let url = key.url(pkg, v, self.verification_os(), self.verification_arch())?;
+                    let url = key.url(
+                        pkg,
+                        v,
+                        self.verification_os().as_ref(),
+                        self.verification_arch().as_ref(),
+                    )?;
                     (url.clone(), url)
                 }
                 t => return Err(eyre!("unsupported cosign key type: {t}")),
@@ -2731,8 +2970,8 @@ impl AquaBackend {
                             let asset_strs = signature.asset_strs(
                                 pkg,
                                 v,
-                                self.verification_os(),
-                                self.verification_arch(),
+                                self.verification_os().as_ref(),
+                                self.verification_arch().as_ref(),
                             )?;
                             self.github_release_asset_urls(&sig_pkg, v, asset_strs)
                                 .await?
@@ -2741,8 +2980,8 @@ impl AquaBackend {
                             let url = signature.url(
                                 pkg,
                                 v,
-                                self.verification_os(),
-                                self.verification_arch(),
+                                self.verification_os().as_ref(),
+                                self.verification_arch().as_ref(),
                             )?;
                             (url.clone(), url)
                         }
@@ -2779,15 +3018,19 @@ impl AquaBackend {
                         let asset_strs = bundle.asset_strs(
                             pkg,
                             v,
-                            self.verification_os(),
-                            self.verification_arch(),
+                            self.verification_os().as_ref(),
+                            self.verification_arch().as_ref(),
                         )?;
                         self.github_release_asset_urls(&bundle_pkg, v, asset_strs)
                             .await?
                     }
                     "http" => {
-                        let url =
-                            bundle.url(pkg, v, self.verification_os(), self.verification_arch())?;
+                        let url = bundle.url(
+                            pkg,
+                            v,
+                            self.verification_os().as_ref(),
+                            self.verification_arch().as_ref(),
+                        )?;
                         (url.clone(), url)
                     }
                     t => return Err(eyre!("unsupported cosign bundle type: {t}")),
@@ -2796,7 +3039,12 @@ impl AquaBackend {
             HTTP.download_file(&bundle_download_url, &bundle_path, pr)
                 .await?;
 
-            let opts = cosign.opts(pkg, v, self.verification_os(), self.verification_arch())?;
+            let opts = cosign.opts(
+                pkg,
+                v,
+                self.verification_os().as_ref(),
+                self.verification_arch().as_ref(),
+            )?;
             let result = if let Some(key_url) = cosign_opt_value(&opts, "--key") {
                 let key_path = download_dir.join(get_filename_from_url(key_url));
                 HTTP.download_file(key_url, &key_path, pr).await?;
@@ -2857,13 +3105,18 @@ impl AquaBackend {
                 let asset_strs = checksum.asset_strs(
                     pkg,
                     v,
-                    self.verification_os(),
-                    self.verification_arch(),
+                    self.verification_os().as_ref(),
+                    self.verification_arch().as_ref(),
                 )?;
                 self.github_release_asset_urls(pkg, v, asset_strs).await
             }
             AquaChecksumType::Http => checksum
-                .url(pkg, v, self.verification_os(), self.verification_arch())
+                .url(
+                    pkg,
+                    v,
+                    self.verification_os().as_ref(),
+                    self.verification_arch().as_ref(),
+                )
                 .map(|url| (url.clone(), url)),
         }
     }
@@ -3252,7 +3505,9 @@ impl AquaBackend {
                 false,
                 None,
             )),
-            AquaPackageType::Http => pkg.url(v, os(), arch()).map(|url| (url, None, false, None)),
+            AquaPackageType::Http => pkg
+                .url(v, os().as_ref(), arch().as_ref())
+                .map(|url| (url, None, false, None)),
             ref t => bail!("unsupported aqua package type: {t}"),
         }
     }
@@ -3263,7 +3518,7 @@ impl AquaBackend {
         v: &str,
     ) -> Result<(String, Option<String>, Option<String>)> {
         let target = PlatformTarget::from_current();
-        let asset_strs = pkg.asset_strs(v, os(), arch())?;
+        let asset_strs = pkg.asset_strs(v, os().as_ref(), arch().as_ref())?;
         self.github_release_asset_for_target(pkg, v, asset_strs, &target)
             .await
     }
@@ -4181,26 +4436,33 @@ impl AquaBackend {
 
     fn install(
         &self,
-        ctx: &InstallContext,
-        tv: &ToolVersion,
-        pkg: &AquaPackage,
-        v: &str,
-        filename: &str,
-        selected_libc_sibling: bool,
+        pr: Option<&dyn SingleReport>,
+        install: AquaInstall<'_>,
     ) -> Result<Vec<AquaFileLink>> {
-        let tarball_path = tv.download_path().join(filename);
-        ctx.pr.set_message(format!("extract {filename}"));
+        let AquaInstall {
+            tv,
+            pkg,
+            version: v,
+            tarball_path,
+            filename,
+            selected_libc_sibling,
+        } = install;
+        if let Some(pr) = pr {
+            pr.set_message(format!("extract {filename}"));
+        }
         let install_path = tv.install_path();
         file::remove_all(&install_path)?;
-        let format = pkg.format(v, os(), arch())?;
+        let format = pkg.format(v, os().as_ref(), arch().as_ref())?;
         let mut bin_names: Vec<Cow<'_, str>> = pkg
             .files
             .iter()
-            .filter_map(|file| match file.src(pkg, v, os(), arch()) {
-                Ok(Some(s)) => Some(Cow::Owned(s)),
-                Ok(None) => Some(Cow::Borrowed(file.name.as_str())),
-                Err(_) => None,
-            })
+            .filter_map(
+                |file| match file.src(pkg, v, os().as_ref(), arch().as_ref()) {
+                    Ok(Some(s)) => Some(Cow::Owned(s)),
+                    Ok(None) => Some(Cow::Borrowed(file.name.as_str())),
+                    Err(_) => None,
+                },
+            )
             .collect();
         if bin_names.is_empty() {
             let fallback_name = pkg
@@ -4213,21 +4475,21 @@ impl AquaBackend {
         let bin_paths: Vec<_> = bin_names
             .iter()
             .map(|name| join_registry_path(&install_path, name))
-            .map_ok(|path| complete_windows_ext(path, pkg, os(), v))
-            .map_ok(|path| complete_raw_windows_exe(path, pkg, os(), arch(), v))
+            .map_ok(|path| complete_windows_ext(path, pkg, os().as_ref(), v))
+            .map_ok(|path| complete_raw_windows_exe(path, pkg, os().as_ref(), arch().as_ref(), v))
             .collect::<Result<_>>()?;
         let first_bin_path = bin_paths
             .first()
             .expect("at least one bin path should exist");
         let extract_opts = ExtractOptions {
-            pr: Some(ctx.pr.as_ref()),
+            pr,
             ..Default::default()
         };
         let extraction_format = Self::effective_extraction_format(pkg, format)?;
         let mut make_executable = false;
         if let AquaPackageType::GithubArchive = pkg.package_type() {
             file::extract_archive(
-                &tarball_path,
+                tarball_path,
                 &install_path,
                 extraction_format,
                 &extract_opts,
@@ -4240,24 +4502,24 @@ impl AquaBackend {
             if let Some(parent) = first_bin_path.parent() {
                 file::create_dir_all(parent)?;
             }
-            file::copy(&tarball_path, first_bin_path)?;
+            file::copy(tarball_path, first_bin_path)?;
             make_executable = true;
         } else if matches!(format, "" | "raw") {
             if let Some(parent) = first_bin_path.parent() {
                 file::create_dir_all(parent)?;
             }
-            file::copy(&tarball_path, first_bin_path)?;
+            file::copy(tarball_path, first_bin_path)?;
             make_executable = true;
         } else if format == "dmg" {
-            file::un_dmg(&tarball_path, &install_path, extract_opts.pr)?;
+            file::un_dmg(tarball_path, &install_path, extract_opts.pr)?;
         } else if format == "pkg" {
-            file::un_pkg(&tarball_path, &install_path)?;
+            file::un_pkg(tarball_path, &install_path)?;
         } else if extraction_format.is_compressed_file() {
-            file::decompress_file(&tarball_path, first_bin_path, extraction_format)?;
+            file::decompress_file(tarball_path, first_bin_path, extraction_format)?;
             make_executable = true;
         } else {
             file::extract_archive(
-                &tarball_path,
+                tarball_path,
                 &install_path,
                 extraction_format,
                 &extract_opts,
@@ -4271,16 +4533,23 @@ impl AquaBackend {
         }
 
         if make_executable {
-            let candidates: Vec<_> = Self::srcs_for_platform(pkg, v, &install_path, os(), arch())?
-                .into_iter()
-                .map(|link| link.src)
-                .collect();
+            let candidates: Vec<_> =
+                Self::srcs_for_platform(pkg, v, &install_path, os().as_ref(), arch().as_ref())?
+                    .into_iter()
+                    .map(|link| link.src)
+                    .collect();
             Self::make_bins_executable(&bin_paths, &candidates)?;
         }
 
         let raw_opts = tv.request.options().literal();
         let opts = AquaOptions::new(&raw_opts);
-        let mut srcs = Self::srcs_for_platform(pkg, v, &install_path, os(), arch())?;
+        let mut srcs =
+            Self::srcs_for_platform(pkg, v, &install_path, os().as_ref(), arch().as_ref())?;
+        // A disk image or package keeps the links it ships, and the renames, links,
+        // permissions and launchers below would follow one out of the install.
+        if matches!(format, "dmg" | "pkg") {
+            ensure_layout_within(&install_path, &srcs)?;
+        }
         if let Some(rename) = opts.rename_exe() {
             srcs = Self::rename_installed_links(srcs, rename, &install_path)?;
         }
@@ -4296,7 +4565,10 @@ impl AquaBackend {
         // Bionic provides no glibc or musl loader, so an asset that names no
         // libc can still be linked against one and die at exec. The interpreter
         // says which build it is, whatever the file is called.
-        if Settings::get().os() == "android" {
+        let host_os = crate::backend::static_helpers::unpack_target()
+            .map(|target| target.os_name().to_string())
+            .unwrap_or_else(|| Settings::get().os().to_string());
+        if host_os == "android" {
             Self::ensure_binaries_run_on_android(&srcs)?;
         }
 
@@ -4372,9 +4644,26 @@ impl AquaBackend {
             if launcher.is_symlink() || launcher.exists() {
                 fs::remove_file(launcher)?;
             }
+            // Relative, so a digest of a scratch unpack matches the install it
+            // stands for. The launcher and the jar are both inside the install.
+            // Both are taken through their real directories, as the launcher's
+            // `pwd -P` sees them: a link such as `bin -> x/y/bin` moves it.
+            let real_dir = |path: &Path| -> Result<PathBuf> {
+                let parent = path.parent().unwrap_or(path);
+                Ok(fs::canonicalize(parent)?)
+            };
+            let launcher_dir = real_dir(launcher)?;
+            let jar_real = real_dir(&jar)?.join(jar.file_name().unwrap_or_default());
+            let jar_arg = relative_path(&launcher_dir, &jar_real)
+                .ok_or_else(|| eyre!("jar launcher is not inside the install"))?
+                .to_string_lossy()
+                .into_owned();
+            // `java` resolves a relative jar from the caller's directory, so the
+            // launcher finds its own directory first, following the links the
+            // `.mise-bins` entries are. The working directory stays the caller's.
             let script = format!(
-                "#!/bin/sh\nexec java -jar '{}' \"$@\"\n",
-                jar.to_string_lossy().replace('\'', "'\\''")
+                "#!/bin/sh\nself=$0\ncase $self in /*) ;; *) self=./$self ;; esac\nwhile [ -L \"$self\" ]; do\n  target=$(readlink \"$self\") || target=\n  if [ -z \"$target\" ]; then\n    echo \"mise: cannot resolve $self (readlink failed)\" >&2\n    exit 1\n  fi\n  case $target in\n    /*) self=$target ;;\n    *) self=${{self%/*}}/$target ;;\n  esac\ndone\nhere=$(cd -P \"${{self%/*}}/\" && pwd -P)\nexec java -jar \"$here\"/'{}' \"$@\"\n",
+                jar_arg.replace('\'', "'\\''")
             );
             file::write(launcher, script)?;
             file::make_executable(launcher)?;
@@ -5242,7 +5531,7 @@ fn locked_download_url(pkg: &AquaPackage, v: &str, url: String) -> String {
     if pkg.package_type() != AquaPackageType::Http {
         return url;
     }
-    let Ok(template) = pkg.url(v, os(), arch()) else {
+    let Ok(template) = pkg.url(v, os().as_ref(), arch().as_ref()) else {
         return url;
     };
     match (Url::parse(&url), Url::parse(&template)) {
@@ -5416,6 +5705,94 @@ enum ListedTagCheck {
 /// and dropping the response avoids downloading the artifact.
 async fn artifact_url_exists(url: &str) -> bool {
     HTTP.head(url).await.is_ok() || HTTP.get_async(url).await.is_ok()
+}
+
+/// Fail unless everything an install does to `srcs` stays inside `root`, once the
+/// links the image ships are followed: the directories holding each source and
+/// destination, a source that is itself a link (a jar's mode is changed), and the
+/// `.mise-bins` directory, which must be neither a link nor outside.
+fn ensure_layout_within(root: &Path, srcs: &[AquaFileLink]) -> Result<()> {
+    let real_root = fs::canonicalize(root)?;
+    let outside = |path: &Path, what: &str| -> Result<()> {
+        bail!(
+            "{} is outside of {} through a link the image ships ({what})",
+            path.display(),
+            root.display()
+        )
+    };
+    let parent_within = |path: &Path| -> Result<()> {
+        let mut dir = path.parent();
+        while let Some(candidate) = dir {
+            if fs::symlink_metadata(candidate).is_ok() {
+                if !fs::canonicalize(candidate)?.starts_with(&real_root) {
+                    outside(path, "its directory")?;
+                }
+                return Ok(());
+            }
+            dir = candidate.parent();
+        }
+        Ok(())
+    };
+    let bins = root.join(MISE_BINS_DIR);
+    if fs::symlink_metadata(&bins).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        outside(&bins, "the bins directory")?;
+    }
+    parent_within(&bins.join("x"))?;
+    for link in srcs {
+        parent_within(&link.src)?;
+        parent_within(&link.dst)?;
+        if fs::symlink_metadata(&link.src).is_ok_and(|meta| meta.file_type().is_symlink())
+            && fs::canonicalize(&link.src).is_ok_and(|real| !real.starts_with(&real_root))
+        {
+            outside(&link.src, "the file")?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a `rename_exe` value (a name, or a table of names) names a jar.
+fn names_a_jar(value: &toml::Value) -> bool {
+    match value {
+        toml::Value::String(name) => name.to_ascii_lowercase().ends_with(".jar"),
+        toml::Value::Table(table) => table.values().any(names_a_jar),
+        _ => false,
+    }
+}
+
+/// The version spelling an install from the locked `url` fills into the recipe's
+/// templates. `v` and `v_prefixed` are the candidates the install started from.
+///
+/// A GitHub release URL names it as the tag, while the asset name can add a `v` of
+/// its own (Godot releases `Godot_v4.8-stable_linux.x86_64.zip` under `4.8-stable`).
+/// Otherwise it is guessed from the URL or filename: version_prefix (e.g., "jq-" for
+/// jq), "v" prefix, or the raw version.
+fn locked_install_version(
+    pkg: &AquaPackage,
+    version: &str,
+    v: &str,
+    v_prefixed: Option<&str>,
+    url: &str,
+    filename: &str,
+) -> String {
+    let tag = (pkg.package_type() == AquaPackageType::GithubRelease)
+        .then(|| github_release_tag_from_url(url))
+        .flatten()
+        .filter(|tag| tag == v || v_prefixed == Some(tag.as_str()));
+    if let Some(tag) = tag {
+        return tag;
+    }
+    let has = |needle: &str| url.contains(needle) || filename.contains(needle);
+    if let Some(prefix) = &pkg.version_prefix {
+        let prefixed_version = format!("{prefix}{version}");
+        if has(&prefixed_version) {
+            return prefixed_version;
+        }
+    }
+    if has(&format!("v{version}")) {
+        format!("v{version}")
+    } else {
+        version.to_string()
+    }
 }
 
 fn github_release_tag_from_url(url: &str) -> Option<String> {
@@ -5953,11 +6330,11 @@ fn validate(pkg: &AquaPackage, version: &str) -> Result<()> {
     if let Some(message) = &pkg.error_message {
         bail!("{}", message);
     }
-    if !is_platform_supported(&pkg.supported_envs, os(), arch()) {
+    if !is_platform_supported(&pkg.supported_envs, os().as_ref(), arch().as_ref()) {
         bail!(
             "unsupported env: {}/{} (supported: {:?})",
-            os(),
-            arch(),
+            os().as_ref(),
+            arch().as_ref(),
             pkg.supported_envs
         );
     }
@@ -6002,7 +6379,13 @@ fn validate(pkg: &AquaPackage, version: &str) -> Result<()> {
 
 fn go_install_backend(pkg: &AquaPackage, version: &str) -> Result<String> {
     let path = match pkg.path.as_deref() {
-        Some(path) => pkg.parse_aqua_str(path, version, &Default::default(), os(), arch())?,
+        Some(path) => pkg.parse_aqua_str(
+            path,
+            version,
+            &Default::default(),
+            os().as_ref(),
+            arch().as_ref(),
+        )?,
         None => format!("github.com/{}/{}", pkg.repo_owner, pkg.repo_name),
     };
     Ok(format!("go:{path}"))
@@ -6430,16 +6813,22 @@ fn to_aqua_os(os: &str) -> &str {
 }
 
 /// The aqua platform name for the binaries this host installs.
-pub(crate) fn os() -> &'static str {
-    AQUA_OS.as_str()
+pub(crate) fn os() -> Cow<'static, str> {
+    if let Some(target) = crate::backend::static_helpers::unpack_target() {
+        return Cow::Owned(to_aqua_os(target.os_name()).to_string());
+    }
+    Cow::Borrowed(AQUA_OS.as_str())
 }
 
 static AQUA_ARCH: LazyLock<String> =
     LazyLock::new(|| to_aqua_arch(Settings::get().arch()).to_string());
 
 /// The aqua architecture name for the binaries this host installs.
-pub(crate) fn arch() -> &'static str {
-    AQUA_ARCH.as_str()
+pub(crate) fn arch() -> Cow<'static, str> {
+    if let Some(target) = crate::backend::static_helpers::unpack_target() {
+        return Cow::Owned(to_aqua_arch(target.arch_name()).to_string());
+    }
+    Cow::Borrowed(AQUA_ARCH.as_str())
 }
 
 fn to_aqua_arch(arch: &str) -> &str {
@@ -8240,8 +8629,252 @@ no_asset: true
         AquaBackend::wrap_jar_bins(&[link], "tool.jar").unwrap();
 
         let script = std::fs::read_to_string(&jar).unwrap();
-        assert!(script.starts_with("#!/bin/sh\nexec java -jar "));
+        assert!(script.starts_with("#!/bin/sh\n"));
+        assert!(script.contains("exec java -jar "));
+        assert!(
+            !script.contains(&dir.path().to_string_lossy().into_owned()),
+            "{script}"
+        );
         assert!(dir.path().join("tool.jar.jar").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_wrap_jar_bins_launcher_finds_its_jar_from_another_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let install = dir.path().join("install");
+        let bins = dir.path().join("bins");
+        let elsewhere = dir.path().join("project");
+        for d in [&install, &bins, &elsewhere] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let jar = install.join("tool.jar");
+        std::fs::write(&jar, b"PK\x03\x04").unwrap();
+        // A jar of the same name in the caller's directory must not be run.
+        std::fs::write(elsewhere.join("tool.jar.jar"), b"PK\x03\x04").unwrap();
+        let link = AquaFileLink {
+            src: jar.clone(),
+            dst: jar.clone(),
+            hard: false,
+            explicit_link: false,
+        };
+        AquaBackend::wrap_jar_bins(&[link], "tool.jar").unwrap();
+        // The command is a link elsewhere, as `.mise-bins` entries are.
+        let via_link = bins.join("tool");
+        std::os::unix::fs::symlink(&jar, &via_link).unwrap();
+        // `java` stand-in that reports where it was told to look.
+        let fake = dir.path().join("fakebin");
+        std::fs::create_dir_all(&fake).unwrap();
+        let java = fake.join("java");
+        std::fs::write(&java, "#!/bin/sh\necho \"$PWD|$2\"\n").unwrap();
+        std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", fake.display());
+        // Also through a relative link, and under each POSIX shell present.
+        let rel_link = elsewhere.join("rel");
+        std::os::unix::fs::symlink("../install/tool.jar", &rel_link).unwrap();
+        let mut runs: Vec<(PathBuf, Option<&str>)> = vec![
+            (jar.clone(), None),
+            (via_link.clone(), None),
+            (rel_link.clone(), None),
+        ];
+        for shell in ["dash", "busybox"] {
+            let probe: &[&str] = if shell == "busybox" {
+                &["sh", "-c", "exit 0"]
+            } else {
+                &["-c", "exit 0"]
+            };
+            if std::process::Command::new(shell)
+                .args(probe)
+                .status()
+                .is_ok_and(|status| status.success())
+            {
+                runs.push((via_link.clone(), Some(shell)));
+            }
+        }
+        for (launcher, shell) in &runs {
+            let mut cmd = match shell {
+                Some("busybox") => {
+                    let mut c = std::process::Command::new("busybox");
+                    c.arg("sh").arg(launcher);
+                    c
+                }
+                Some(sh) => {
+                    let mut c = std::process::Command::new(sh);
+                    c.arg(launcher);
+                    c
+                }
+                None => std::process::Command::new(launcher),
+            };
+            let out = cmd
+                .current_dir(&elsewhere)
+                .env("PATH", &path)
+                .output()
+                .unwrap();
+            let out = String::from_utf8(out.stdout).unwrap();
+            let (cwd, arg) = out.trim().split_once('|').unwrap();
+            assert_eq!(
+                std::fs::canonicalize(cwd).unwrap(),
+                std::fs::canonicalize(&elsewhere).unwrap()
+            );
+            assert_eq!(
+                std::fs::canonicalize(arg).unwrap(),
+                std::fs::canonicalize(install.join("tool.jar.jar")).unwrap(),
+                "{launcher:?}: {arg}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_wrap_jar_bins_launcher_in_a_linked_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = dir.path().join("install");
+        std::fs::create_dir_all(install.join("x/y/bin")).unwrap();
+        std::os::unix::fs::symlink("x/y/bin", install.join("bin")).unwrap();
+        let jar = install.join("tool.jar");
+        std::fs::write(&jar, b"PK\x03\x04").unwrap();
+        let link = AquaFileLink {
+            src: jar.clone(),
+            dst: install.join("bin/tool"),
+            hard: false,
+            explicit_link: false,
+        };
+        AquaBackend::wrap_jar_bins(&[link], "tool.jar").unwrap();
+        let fake = dir.path().join("fakebin");
+        std::fs::create_dir_all(&fake).unwrap();
+        std::fs::write(fake.join("java"), "#!/bin/sh\necho \"$2\"\n").unwrap();
+        std::fs::set_permissions(
+            fake.join("java"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let out = std::process::Command::new(install.join("bin/tool"))
+            .current_dir(dir.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", fake.display()))
+            .output()
+            .unwrap();
+        let arg = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(arg.trim()).unwrap(),
+            std::fs::canonicalize(install.join("tool.jar")).unwrap(),
+            "{arg}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_wrap_jar_bins_keeps_a_backslash_in_the_jar_name_and_stops_without_readlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let jar = dir.path().join("to\\ol.jar");
+        std::fs::write(&jar, b"PK\x03\x04").unwrap();
+        let link = AquaFileLink {
+            src: jar.clone(),
+            dst: dir.path().join("tool"),
+            hard: false,
+            explicit_link: false,
+        };
+        AquaBackend::wrap_jar_bins(&[link], "to\\ol.jar").unwrap();
+        let launcher = dir.path().join("tool");
+        let script = std::fs::read_to_string(&launcher).unwrap();
+        assert!(script.contains("/'to\\ol.jar'"), "{script}");
+        let fake = dir.path().join("fakebin");
+        std::fs::create_dir_all(&fake).unwrap();
+        std::fs::write(fake.join("java"), "#!/bin/sh\necho \"$2\"\n").unwrap();
+        std::fs::set_permissions(fake.join("java"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let run = |launcher: &Path| {
+            std::process::Command::new(launcher)
+                .env("PATH", &fake)
+                .output()
+                .unwrap()
+        };
+        let out = run(&launcher);
+        assert!(String::from_utf8_lossy(&out.stdout).ends_with("to\\ol.jar\n"));
+        // Reached through a link, the launcher needs `readlink`; without it, it
+        // stops instead of handing java a wrong path.
+        let linked = dir.path().join("linked");
+        std::os::unix::fs::symlink(&launcher, &linked).unwrap();
+        let out = run(&linked);
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("cannot resolve"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_ensure_layout_within_refuses_what_leaves_the_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = dir.path().join("install");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(install.join("real")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("file"), b"PK\x03\x04").unwrap();
+        let link = |src: PathBuf, dst: PathBuf| AquaFileLink {
+            src,
+            dst,
+            hard: false,
+            explicit_link: false,
+        };
+        let ok = link(install.join("real/tool"), install.join("later/tool"));
+        assert!(ensure_layout_within(&install, std::slice::from_ref(&ok)).is_ok());
+        // `Applications -> /Applications` style links nothing declared uses are fine.
+        std::os::unix::fs::symlink("/Applications", install.join("Applications")).unwrap();
+        assert!(ensure_layout_within(&install, std::slice::from_ref(&ok)).is_ok());
+
+        // A shipped directory link in front of a source or destination.
+        std::os::unix::fs::symlink(&outside, install.join("bin")).unwrap();
+        let through = link(install.join("bin/tool"), install.join("bin/tool"));
+        assert!(ensure_layout_within(&install, &[through]).is_err());
+
+        // A jar that is a link to a file outside.
+        std::os::unix::fs::symlink(outside.join("file"), install.join("real/tool.jar")).unwrap();
+        let jar = link(install.join("real/tool.jar"), install.join("real/tool"));
+        assert!(ensure_layout_within(&install, &[jar]).is_err());
+        std::fs::remove_file(install.join("real/tool.jar")).unwrap();
+
+        // A shipped `.mise-bins` that is a link.
+        std::os::unix::fs::symlink(&outside, install.join(MISE_BINS_DIR)).unwrap();
+        assert!(ensure_layout_within(&install, std::slice::from_ref(&ok)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_wrap_jar_bins_launcher_resolves_nested_links_physically() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let install = dir.path().join("install");
+        std::fs::create_dir_all(install.join("real/bin")).unwrap();
+        std::fs::create_dir_all(install.join("real/x")).unwrap();
+        std::os::unix::fs::symlink("real/bin", install.join("bin")).unwrap();
+        let jar = install.join("real/x/tool.jar");
+        std::fs::write(&jar, b"PK\x03\x04").unwrap();
+        let link = AquaFileLink {
+            src: jar.clone(),
+            dst: install.join("real/x/tool"),
+            hard: false,
+            explicit_link: false,
+        };
+        AquaBackend::wrap_jar_bins(&[link], "tool.jar").unwrap();
+        // bin/alias -> ../x/tool, reached as bin/alias: `bin/..` is not `real`.
+        std::os::unix::fs::symlink("../x/tool", install.join("real/bin/alias")).unwrap();
+        let fake = dir.path().join("fakebin");
+        std::fs::create_dir_all(&fake).unwrap();
+        std::fs::write(fake.join("java"), "#!/bin/sh\necho \"$2\"\n").unwrap();
+        std::fs::set_permissions(fake.join("java"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let out = std::process::Command::new(install.join("bin/alias"))
+            .current_dir(dir.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", fake.display()))
+            .output()
+            .unwrap();
+        let arg = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(arg.trim()).unwrap(),
+            std::fs::canonicalize(&jar).unwrap(),
+            "{arg}"
+        );
     }
 
     #[cfg(unix)]
@@ -8276,5 +8909,187 @@ no_asset: true
             .permissions()
             .mode();
         assert_eq!(mode & 0o111, 0);
+        for name in ["tool", "tool-alt"] {
+            let script = std::fs::read_to_string(dir.path().join(name)).unwrap();
+            assert!(
+                !script.contains(&dir.path().to_string_lossy().into_owned()),
+                "{name}: {script}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tree_tests {
+    use super::*;
+    use crate::backend::platform_target::PlatformTarget;
+    use crate::platform::Platform;
+
+    #[test]
+    fn aqua_platform_names_follow_the_unpack_target() {
+        let macos = PlatformTarget::new(Platform::parse("macos-arm64").unwrap());
+        crate::backend::static_helpers::for_target(&macos, || {
+            assert_eq!(os().as_ref(), "darwin");
+            assert_eq!(arch().as_ref(), "arm64");
+        });
+        let linux = PlatformTarget::new(Platform::parse("linux-x64").unwrap());
+        crate::backend::static_helpers::for_target(&linux, || {
+            assert_eq!(os().as_ref(), "linux");
+            assert_eq!(arch().as_ref(), "amd64");
+        });
+    }
+
+    #[test]
+    fn aqua_records_install_trees() {
+        let backend = AquaBackend::from_arg(BackendArg::from("aqua:jqlang/jq"));
+        let tv = crate::backend::static_helpers::test_tool_version(&backend, "1.7.1", &[]);
+        assert!(backend.records_install_tree(&tv));
+    }
+
+    #[test]
+    fn a_platform_url_skips_only_that_platform() {
+        let backend = AquaBackend::from_arg(BackendArg::from("aqua:jqlang/jq"));
+        let mut options = crate::toolset::ToolVersionOptions::default();
+        options.opts.insert(
+            "platforms".to_string(),
+            toml::from_str::<toml::Value>("linux-x64 = { url = \"https://example.com/jq\" }")
+                .unwrap(),
+        );
+        let request = crate::toolset::ToolRequest::new_with_options(
+            backend.ba().clone(),
+            "1.7.1",
+            options,
+            crate::toolset::ToolSource::Argument,
+        )
+        .unwrap();
+        let tv = ToolVersion::new(request, "1.7.1".to_string());
+        let linux = PlatformTarget::new(Platform::parse("linux-x64").unwrap());
+        let macos = PlatformTarget::new(Platform::parse("macos-arm64").unwrap());
+        assert!(!backend.records_install_tree_on(&tv, &linux));
+        assert!(backend.records_install_tree_on(&tv, &macos));
+    }
+
+    /// A listed stand-in must unpack to the same tree as the real aqua
+    /// archive, including the registry `files` link, on a target other than
+    /// the host.
+    #[cfg(unix)]
+    #[test]
+    fn listed_ripgrep_matches_the_unpacked_archive() {
+        use crate::lockfile::PlatformInfo;
+        use std::io::Write;
+
+        enum Item<'a> {
+            File(&'a str, &'a [u8], u32),
+            Dir(&'a str),
+        }
+
+        fn tar(items: &[Item]) -> Vec<u8> {
+            let mut builder = jdx_tar::Builder::new(Vec::new());
+            for item in items {
+                match item {
+                    Item::File(path, data, mode) => {
+                        let mut header = jdx_tar::Header::new_gnu(jdx_tar::EntryType::File);
+                        header.set_mode(*mode);
+                        header.set_size(data.len() as u64);
+                        builder.append_data(&mut header, path, *data).unwrap();
+                    }
+                    Item::Dir(path) => {
+                        let mut header = jdx_tar::Header::new_gnu(jdx_tar::EntryType::Directory);
+                        header.set_mode(0o755);
+                        header.set_size(0);
+                        builder
+                            .append_data(&mut header, format!("{path}/"), std::io::empty())
+                            .unwrap();
+                    }
+                }
+            }
+            builder.into_inner().unwrap()
+        }
+
+        fn gz(bytes: &[u8]) -> Vec<u8> {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(bytes).unwrap();
+            encoder.finish().unwrap()
+        }
+
+        fn digests(target: &str, name: &str, bytes: &[u8], url: &str) -> (String, String) {
+            let backend = AquaBackend::from_arg(BackendArg::from("aqua:BurntSushi/ripgrep"));
+            let mut tv = crate::backend::static_helpers::test_tool_version(&backend, "14.1.1", &[]);
+            let target = PlatformTarget::new(Platform::parse(target).unwrap());
+            tv.lock_platforms.insert(
+                target.to_key(),
+                PlatformInfo {
+                    url: Some(url.to_string()),
+                    ..Default::default()
+                },
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let write = |root: &str, bytes: &[u8]| {
+                let path = dir.path().join(root).join("0").join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, bytes).unwrap();
+                path
+            };
+            let real = write("real", bytes);
+            let formats = backend.artifact_formats(&tv, &target, std::slice::from_ref(&real));
+            let format = mise_archive_list::Format::from_name(&formats[0].to_string()).unwrap();
+            let list = mise_archive_list::list(format, bytes).unwrap();
+            let stand_in = write("stand-in", &mise_archive_list::stand_in(0, &list).unwrap());
+            let real_dest = dir.path().join("real-install");
+            backend
+                .unpack_artifacts(&tv, &target, &[real], &real_dest)
+                .unwrap();
+            let listed_dest = dir.path().join("listed-install");
+            backend
+                .unpack_artifacts(&tv, &target, &[stand_in], &listed_dest)
+                .unwrap();
+            (
+                crate::install_tree::digest(&real_dest, crate::install_tree::Rule::Unix).unwrap(),
+                crate::install_tree::digest_listed(
+                    &listed_dest,
+                    &[list],
+                    crate::install_tree::Rule::Unix,
+                )
+                .unwrap(),
+            )
+        }
+
+        let linux_bytes = gz(&tar(&[
+            Item::Dir("ripgrep-14.1.1-x86_64-unknown-linux-musl"),
+            Item::File(
+                "ripgrep-14.1.1-x86_64-unknown-linux-musl/rg",
+                b"#!/bin/sh\necho rg\n",
+                0o755,
+            ),
+            Item::File(
+                "ripgrep-14.1.1-x86_64-unknown-linux-musl/README.md",
+                b"read me",
+                0o644,
+            ),
+        ]));
+        let (real, listed) = digests(
+            "linux-x64",
+            "ripgrep-14.1.1-x86_64-unknown-linux-musl.tar.gz",
+            &linux_bytes,
+            "https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-unknown-linux-musl.tar.gz",
+        );
+        assert_eq!(real, listed);
+
+        let macos_bytes = gz(&tar(&[
+            Item::Dir("ripgrep-14.1.1-aarch64-apple-darwin"),
+            Item::File(
+                "ripgrep-14.1.1-aarch64-apple-darwin/rg",
+                b"#!/bin/sh\necho rg\n",
+                0o755,
+            ),
+        ]));
+        let (real, listed) = digests(
+            "macos-arm64",
+            "ripgrep-14.1.1-aarch64-apple-darwin.tar.gz",
+            &macos_bytes,
+            "https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-aarch64-apple-darwin.tar.gz",
+        );
+        assert_eq!(real, listed);
     }
 }

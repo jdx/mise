@@ -187,17 +187,11 @@ impl NodePlugin {
     ) -> Result<()> {
         match self
             .fetch_binary(ctx, tv, opts, || {
-                file::untar(
+                unpack_binary(
                     &opts.binary_tarball_path,
                     &opts.install_path,
-                    ExtractionFormat::TarGz,
-                    &ExtractOptions {
-                        strip_components: 1,
-                        pr: Some(ctx.pr.as_ref()),
-                        ..Default::default()
-                    },
-                )?;
-                Ok(())
+                    Some(ctx.pr.as_ref()),
+                )
             })
             .await?
         {
@@ -599,10 +593,7 @@ impl NodePlugin {
     }
 
     fn install_npm_shim(&self, tv: &ToolVersion) -> Result<()> {
-        file::remove_file(self.npm_path(tv)).ok();
-        file::write(self.npm_path(tv), include_str!("assets/node_npm_shim"))?;
-        file::make_executable(self.npm_path(tv))?;
-        Ok(())
+        write_npm_shim(&self.npm_path(tv))
     }
 
     fn enable_default_corepack_shims(&self, tv: &ToolVersion, pr: &dyn SingleReport) -> Result<()> {
@@ -1014,6 +1005,77 @@ impl Backend for NodePlugin {
         Ok(opts)
     }
 
+    /// A precompiled node is an archive unpacked into the install, with mise's
+    /// `bin/npm` wrapper in place of npm's link (`node.npm_shim`). A source
+    /// build records no tree ([`crate::install_tree::built`]).
+    fn records_install_tree(&self, _tv: &ToolVersion) -> bool {
+        true
+    }
+
+    /// Corepack's shims and default packages are added to the install by
+    /// running node and npm, which `mise lock` cannot do for another platform.
+    fn install_tree_skipped(&self, _tv: &ToolVersion) -> Option<&'static str> {
+        let node = &Settings::get().node;
+        if node.corepack {
+            Some("node.corepack adds files to it")
+        } else if plugins::core::lists_default_packages(node.default_packages_file()) {
+            Some("node.default_packages_file adds packages to it")
+        } else {
+            None
+        }
+    }
+
+    /// The install is npm's global prefix: `npm install --global` puts its
+    /// packages in it, and a reinstall would delete them.
+    fn install_tree_unchecked(&self, _tv: &ToolVersion) -> Option<&'static str> {
+        Some("`npm install --global` writes packages into it")
+    }
+
+    fn install_tree_settings(&self) -> BTreeMap<String, String> {
+        let mut settings = BTreeMap::new();
+        if !Settings::get().node.npm_shim {
+            settings.insert("node.npm_shim".to_string(), "false".to_string());
+        }
+        settings
+    }
+
+    /// Only from the default mirror: one the user configured is not sent.
+    fn lists_artifacts(&self, _tv: &ToolVersion) -> bool {
+        Settings::get().node.mirror_url().as_str() == DEFAULT_NODE_MIRROR_URL
+    }
+
+    fn unpack_artifacts(
+        &self,
+        _tv: &ToolVersion,
+        target: &PlatformTarget,
+        artifacts: &[PathBuf],
+        dest: &Path,
+    ) -> Result<()> {
+        let [tarball] = artifacts else {
+            bail!("mise.lock records {} artifacts for node", artifacts.len());
+        };
+        ensure!(
+            target.os_name() != "windows",
+            "node's Windows archive is not unpacked for mise lock"
+        );
+        // As `install_precompiled` and `install_version_` do.
+        unpack_binary(tarball, dest, None)?;
+        if Settings::get().node.npm_shim {
+            write_npm_shim(&dest.join("bin").join("npm"))?;
+        }
+        Ok(())
+    }
+
+    /// The `bin/npm` wrapper is mise's, not the archive's.
+    fn digest_listed_tree(
+        &self,
+        dest: &Path,
+        lists: &[mise_archive_list::ArchiveList],
+        rule: crate::install_tree::Rule,
+    ) -> Result<String> {
+        crate::install_tree::digest_listed_with_local_files(dest, lists, rule)
+    }
+
     /// The lockfile options say which node is downloaded or built. Two settings also change
     /// the files mise adds to that node after it is unpacked: the `bin/npm` wrapper
     /// (`node.npm_shim`, on by default, and not installed on Windows) and the corepack shims
@@ -1387,6 +1449,28 @@ impl BuildOpts {
     }
 }
 
+/// Unpack a precompiled node archive (not Windows') into `install_path`.
+fn unpack_binary(tarball: &Path, install_path: &Path, pr: Option<&dyn SingleReport>) -> Result<()> {
+    file::untar(
+        tarball,
+        install_path,
+        ExtractionFormat::TarGz,
+        &ExtractOptions {
+            strip_components: 1,
+            pr,
+            ..Default::default()
+        },
+    )
+}
+
+/// Replace node's `bin/npm` link with mise's wrapper (`node.npm_shim`).
+fn write_npm_shim(npm: &Path) -> Result<()> {
+    file::remove_file(npm).ok();
+    file::write(npm, include_str!("assets/node_npm_shim"))?;
+    file::make_executable(npm)?;
+    Ok(())
+}
+
 fn parse_http_date(date: &str) -> Result<String> {
     let timestamp = jiff::fmt::rfc2822::DateTimeParser::new()
         .parse_timestamp(date)
@@ -1583,6 +1667,70 @@ mod tests {
     use crate::config::settings::{SettingsNode, SettingsPartial};
     use crate::toolset::ToolSource;
     use confique::Layer;
+
+    fn node_tv(backend: &NodePlugin) -> ToolVersion {
+        let request = ToolRequest::new(backend.ba().clone(), "22.12.0", ToolSource::Unknown)
+            .expect("valid node request");
+        ToolVersion::new(request, "22.12.0".to_string())
+    }
+
+    /// A tree is recorded unless a setting makes the install add files by
+    /// running node, and never checked: `npm install --global` writes into it.
+    #[test]
+    fn install_trees_are_recorded_but_not_checked() {
+        let _guard = crate::test::SettingsGuard::lock();
+        Settings::reset(Some(SettingsPartial::empty()));
+        let backend = NodePlugin::new();
+        let tv = node_tv(&backend);
+        assert!(backend.records_install_tree(&tv));
+        assert!(backend.install_tree_skipped(&tv).is_none());
+        assert!(backend.install_tree_unchecked(&tv).is_some());
+
+        let mut settings = SettingsPartial::empty();
+        settings.node.corepack = Some(true);
+        Settings::reset(Some(settings));
+        assert!(backend.install_tree_skipped(&tv).is_some());
+
+        let packages = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(packages.path(), "# none yet\n\n").unwrap();
+        let mut settings = SettingsPartial::empty();
+        settings.node.default_packages_file = Some(packages.path().to_path_buf());
+        Settings::reset(Some(settings.clone()));
+        assert!(backend.install_tree_skipped(&tv).is_none());
+        std::fs::write(packages.path(), "typescript\n").unwrap();
+        assert!(backend.install_tree_skipped(&tv).is_some());
+    }
+
+    /// The `bin/npm` wrapper is in the tree, so turning it off makes another.
+    #[test]
+    fn npm_shim_off_takes_part_in_the_tree_fingerprint() {
+        let _guard = crate::test::SettingsGuard::lock();
+        Settings::reset(Some(SettingsPartial::empty()));
+        let backend = NodePlugin::new();
+        assert!(backend.install_tree_settings().is_empty());
+        let mut settings = SettingsPartial::empty();
+        settings.node.npm_shim = Some(false);
+        Settings::reset(Some(settings));
+        assert_eq!(
+            backend.install_tree_settings(),
+            BTreeMap::from([("node.npm_shim".to_string(), "false".to_string())])
+        );
+    }
+
+    #[test]
+    fn artifacts_are_listed_only_from_the_default_mirror() {
+        let _guard = crate::test::SettingsGuard::lock();
+        Settings::reset(Some(SettingsPartial::empty()));
+        let backend = NodePlugin::new();
+        let tv = node_tv(&backend);
+        if std::env::var_os("NODE_BUILD_MIRROR_URL").is_none() {
+            assert!(backend.lists_artifacts(&tv));
+        }
+        let mut settings = SettingsPartial::empty();
+        settings.node.mirror_url = Some("https://corp.example/node/".to_string());
+        Settings::reset(Some(settings));
+        assert!(!backend.lists_artifacts(&tv));
+    }
 
     #[test]
     fn test_failed_lookup_expires() {

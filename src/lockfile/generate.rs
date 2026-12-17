@@ -424,6 +424,7 @@ fn needs_install_tree(
         .as_deref()
         .is_some_and(|tree| crate::install_tree::same_options(tree, options.as_deref()))
         && info.url.is_some()
+        && !crate::install_tree::built(info)
         && crate::install_tree::enabled(false)
         && crate::install_tree::recordable(backend, tv, &PlatformTarget::new(platform.clone()))
 }
@@ -432,8 +433,9 @@ fn needs_install_tree(
 /// `tv` on `platform`, the digest of what an install there unpacks: download
 /// its artifacts, unpack them as that install would and hash the result. Not
 /// when `previous`, the entry the lockfile has, holds one for the same
-/// artifacts and tool options, which the merge keeps. A failure is reported and leaves the
-/// digest out: the entry is good without it, and the tool is then not
+/// artifacts and tool options (a packslip's is recomputed, as the statement
+/// decides it too), which the merge keeps. A failure is reported and leaves
+/// the digest out: the entry is good without it, and the tool is then not
 /// verified on that platform.
 ///
 /// `resolved` says `info` was resolved in this run, so it carries the logins
@@ -455,24 +457,34 @@ async fn record_install_tree(
         return;
     }
     let options = crate::install_tree::options_fingerprint(tv);
-    if previous.is_some_and(|old| {
-        old.tree
+    if let Some(old) = previous
+        && old
+            .tree
             .as_deref()
             .is_some_and(|tree| crate::install_tree::same_options(tree, options.as_deref()))
-            && old.url == info.url
-            && !checksum_changed(old.checksum.as_deref(), info.checksum.as_deref())
-            && !additional_artifacts_changed(&old.additional_artifacts, &info.additional_artifacts)
-    }) {
+        && old.url == info.url
+        && !checksum_changed(old.checksum.as_deref(), info.checksum.as_deref())
+        && !additional_artifacts_changed(&old.additional_artifacts, &info.additional_artifacts)
+        // The tree also holds what the statement, not the artifact, decides:
+        // linked executables and fetched resources.
+        && backend.get_type() != crate::backend::backend_type::BackendType::Packslip
+    {
+        info.tree = old.tree.clone();
+        info.tree_source = old.tree_source;
         return;
     }
     let target = PlatformTarget::new(platform.clone());
+    // The backend unpacks the entry `mise lock` just resolved. Some backends
+    // read the recorded URL back from the tool version, as an install does.
+    let mut tv = tv.clone();
+    tv.lock_platforms.insert(target.to_key(), info.clone());
     let unpacked = async {
         let dir = crate::install_tree::scratch_dir()?;
         let dest = dir.path().join("install");
         if resolved
             && let Some(digest) = listed_install_tree(
                 backend.as_ref(),
-                tv,
+                &tv,
                 &target,
                 info,
                 &dir.path().join("listed"),
@@ -484,8 +496,9 @@ async fn record_install_tree(
         }
         crate::file::remove_all(&dest)?;
         let artifacts =
-            download_locked_artifacts(&tv.request, info, &dir.path().join("artifacts")).await?;
-        backend.unpack_artifacts(tv, &target, &artifacts, &dest)?;
+            download_locked_artifacts(&tv.request, &target, info, &dir.path().join("artifacts"))
+                .await?;
+        backend.unpack_artifacts(&tv, &target, &artifacts, &dest)?;
         ensure_layout_as_on_target()?;
         let rule = crate::install_tree::Rule::for_target(&target);
         eyre::Ok((crate::install_tree::digest(&dest, rule)?, None))
@@ -575,7 +588,19 @@ async fn listed_install_tree(
 ) -> Option<String> {
     // The URL check only sees github.com downloads; a tool of an excluded
     // repository may download from another host, and stays private there too.
-    if !may_ask_for_lists(info)
+    // A packslip tool's repository is the statement's, not its name: with
+    // any exclusion set, its artifacts are downloaded, not listed.
+    let packslip_excluded = backend.get_type()
+        == crate::backend::backend_type::BackendType::Packslip
+        && !crate::config::Settings::get()
+            .versions_host_exclude
+            .is_empty();
+    // An http install may name its download after a redirect, which a list of
+    // the artifact's entries cannot say.
+    if backend.ba().backend_type() == crate::backend::backend_type::BackendType::Http
+        || packslip_excluded
+        || !backend.lists_artifacts(tv)
+        || !may_ask_for_lists(info)
         || mise_util::versions_host::backend_excluded(&backend.ba().full_without_opts())
     {
         return None;
@@ -594,6 +619,9 @@ async fn listed_install_tree(
                 .join(crate::backend::static_helpers::get_filename_from_url(url))
         })
         .collect();
+    if backend.needs_real_artifacts(tv, target, &paths) {
+        return None;
+    }
     let formats = backend.artifact_formats(tv, target, &paths);
     let mut lists = Vec::with_capacity(artifacts.len());
     for (index, (((url, checksum), path), format)) in
@@ -626,7 +654,7 @@ async fn listed_install_tree(
                 "laying the install out reads file contents, which the lists do not have"
             );
             ensure_layout_as_on_target()?;
-            crate::install_tree::digest_listed(dest, &lists, rule)
+            backend.digest_listed_tree(dest, &lists, rule)
         });
     match digest {
         Ok(digest) => Some(digest),
@@ -2615,6 +2643,7 @@ async fn download_artifact(
 /// ([`crate::install_tree`]).
 pub(crate) async fn download_locked_artifacts(
     tr: &crate::toolset::ToolRequest,
+    target: &PlatformTarget,
     info: &PlatformInfo,
     dir: &std::path::Path,
 ) -> Result<Vec<std::path::PathBuf>> {
@@ -2649,12 +2678,18 @@ pub(crate) async fn download_locked_artifacts(
         };
         // Each in a directory of its own, so that two artifacts of the same
         // name do not overwrite each other.
-        let path = dir.join(index.to_string()).join(
+        let mut path = dir.join(index.to_string()).join(
             crate::backend::static_helpers::get_filename_from_url(&recorded),
         );
         crate::file::create_dir_all(path.parent().unwrap())?;
+        let mut effective = None;
         match local_artifact(Some(tr), &url)? {
             Some(local) => crate::file::copy(&local, &path)?,
+            // An http install names its download after the URL it was
+            // redirected to, so the unpack has to as well.
+            None if tr.ba().backend_type() == crate::backend::backend_type::BackendType::Http => {
+                effective = download_with_effective_filename(&url, &path, headers).await?;
+            }
             None => download_artifact(&url, url_api.as_deref(), headers, &path).await?,
         }
         crate::hash::ensure_checksum(&path, hash, None, algorithm).wrap_err_with(|| {
@@ -2663,9 +2698,40 @@ pub(crate) async fn download_locked_artifacts(
                 what: LOCKED_CHECKSUM.to_string(),
             }
         })?;
+        if let Some(name) = effective
+            .as_deref()
+            .and_then(|name| crate::backend::http::locked_artifact_name(tr, target, &path, name))
+        {
+            let renamed = path.with_file_name(name);
+            std::fs::rename(&path, &renamed)?;
+            path = renamed;
+        }
         paths.push(path);
     }
     Ok(paths)
+}
+
+/// Download `url` to `path` as an http install does, and return the file name
+/// of the URL it ended up at after redirects.
+async fn download_with_effective_filename(
+    url: &str,
+    path: &std::path::Path,
+    headers: Option<&DownloadHeaders>,
+) -> Result<Option<String>> {
+    let metadata = match headers {
+        Some(DownloadHeaders::Client(headers)) if !headers.is_empty() => {
+            let headers = crate::http::with_host_auth(&reqwest::Url::parse(url)?, headers)?;
+            crate::http::HTTP
+                .download_file_with_headers_metadata(url, path, &headers, None)
+                .await?
+        }
+        _ => {
+            crate::http::HTTP
+                .download_file_with_metadata(url, path, None)
+                .await?
+        }
+    };
+    Ok(metadata.effective_filename)
 }
 
 /// Download `url` to `path` with `headers`, through the downloader that sends
@@ -2823,6 +2889,48 @@ mod tests {
         let tv = ToolVersion::new(request, "1.0".into());
         let result = resolve_tool_lock_info(ba.clone(), tv, Platform::current(), None).await;
         assert_eq!(result.2, ba.stored_full());
+    }
+
+    /// A source build leaves other files on each machine, so `mise lock`
+    /// takes no tree for it, while the prebuilt archive of the same tool gets
+    /// one. Not on Windows, where no tree is recorded.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_source_build_needs_no_install_tree() {
+        crate::backend::load_tools().await.unwrap();
+        let _guard = crate::test::SettingsGuard::lock();
+        use confique::Layer;
+        let mut settings = crate::config::settings::SettingsPartial::empty();
+        settings.experimental = Some(true);
+        settings.verify_installs = Some(true);
+        crate::config::Settings::reset(Some(settings));
+        let ba = BackendArg::from("node");
+        let request = ToolRequest::new(Arc::new(ba), "22.12.0", ToolSource::Argument).unwrap();
+        let tv = ToolVersion::new(request, "22.12.0".into());
+        let backend = tv.backend().unwrap();
+        let platform = Platform::parse("linux-x64").unwrap();
+        let prebuilt = PlatformInfo {
+            url: Some("https://nodejs.org/dist/v22.12.0/node-v22.12.0-linux-x64.tar.gz".into()),
+            checksum: Some("sha256:00".into()),
+            ..Default::default()
+        };
+        assert!(needs_install_tree(
+            backend.as_ref(),
+            &tv,
+            &platform,
+            &prebuilt
+        ));
+        let source = PlatformInfo {
+            install: Some("source".into()),
+            url: Some("https://nodejs.org/dist/v22.12.0/node-v22.12.0.tar.gz".into()),
+            ..prebuilt
+        };
+        assert!(!needs_install_tree(
+            backend.as_ref(),
+            &tv,
+            &platform,
+            &source
+        ));
     }
 
     #[test]
