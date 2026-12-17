@@ -100,6 +100,27 @@ assert_succeed "mise --cd mono lock"
 assert_contains "cat mono/mise.lock" "test-lib"
 assert_not_contains "cat mono/mise.lock" "conf.d/project"
 
+# An inherited local package must not collapse siblings into the root group.
+mkdir -p layered/api layered/web mono/packages/web
+printf '[packages]\nexample = "*"\n' >layered/api/mise.toml
+printf '[packages]\nbase-lib = "*"\n' >layered/web/mise.toml
+assert_succeed "mise --cd layered/api lock --local"
+assert_succeed "mise --cd layered/web lock --local"
+assert_contains "cat layered/api/mise.local.lock" "example"
+assert_contains "cat layered/api/mise.local.lock" "test-lib"
+assert_contains "cat layered/web/mise.local.lock" "base-lib"
+assert_not_contains "cat layered/web/mise.local.lock" "example"
+assert_succeed "mise --cd layered/api install --locked"
+assert_succeed "mise --cd layered/web install --locked"
+
+cp layered/api/mise.toml mono/packages/api/mise.toml
+cp layered/web/mise.toml mono/packages/web/mise.toml
+cp layered/mise.local.toml mono/mise.local.toml
+assert_succeed "mise --cd mono lock --local"
+assert_contains "cat mono/mise.local.lock" "packages/api/project"
+assert_contains "cat mono/mise.local.lock" "packages/web/project"
+assert_succeed "mise --cd mono lock --local --check"
+
 mkdir project
 cd project
 cat >mise.toml <<'TOML'

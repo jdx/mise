@@ -8631,7 +8631,24 @@ pub fn read_lockfile_as_trusted(config: &Config, path: &Path) -> Result<Lockfile
     let read = |path: &Path| -> Result<Lockfile> {
         let mut lockfile = Lockfile::read(path)?;
         if !lockfile_is_trusted(config, path) {
+            // A child inheriting local packages owns a local package lock
+            // without a matching local config beside it. Only the native
+            // entries can inherit trust from the contributing configs.
+            let native = (!lockfile.native_packages.is_empty()
+                && !Settings::safe_mode()
+                && is_local_config(path)
+                && crate::packages::Scope::project(config)
+                    .is_ok_and(|scope| scope.is_some_and(|s| s.path == path))
+                && config.config_files.iter().all(|(file, decl)| {
+                    decl.packages().is_empty()
+                        || (!crate::config::is_project_link_to_global_config(file)
+                            && crate::config::config_file::is_path_trusted(file))
+                }))
+            .then(|| std::mem::take(&mut lockfile.native_packages));
             lockfile.drop_what_needs_trust(path);
+            if let Some(native) = native {
+                lockfile.native_packages = native;
+            }
         }
         Ok(lockfile)
     };

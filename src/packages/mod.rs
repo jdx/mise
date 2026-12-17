@@ -136,9 +136,21 @@ impl Scope {
                 }
             }
         }
-        Ok(local_source
-            .or(source)
-            .map(|path| Self::new(config, path, "project".into(), roots)))
+        Ok(source.map(|path| {
+            // The nearest declaration owns the directory and monorepo ID.
+            // An inherited local overlay only selects the local lock filename.
+            let mut scope = Self::new(config, path, "project".into(), roots);
+            if let Some(local) = local_source
+                && !scope.local
+            {
+                let (lock, _) = lockfile_path_for_config(local, None);
+                scope
+                    .path
+                    .set_file_name(lock.file_name().expect("lockfile name"));
+                scope.local = true;
+            }
+            scope
+        }))
     }
 
     fn new(config: &Config, file: &Path, mut id: String, roots: Roots) -> Self {
