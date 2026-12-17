@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+
+# `mise skills remove` takes entries out of `[skills]` and nothing else.
+
+cat >mise.toml <<EOF
+# keep this
+[tools]
+node = "22"
+
+[skills.pdf]
+source = "github:anthropics/skills"
+path = "skills/pdf"
+
+[skills.review]
+source = "github:o/r"
+EOF
+
+assert_fail "MISE_EXPERIMENTAL=0 mise skills remove pdf" "experimental"
+assert_fail "mise skills remove pdf nope" "not declared in [skills]: nope"
+assert_contains "cat mise.toml" "[skills.pdf]"
+
+assert_contains "mise skills remove pdf 2>&1" "removed skills pdf"
+assert "cat mise.toml" '# keep this
+[tools]
+node = "22"
+
+[skills.review]
+source = "github:o/r"'
+
+assert_succeed "mise skills rm review"
+assert "cat mise.toml" '# keep this
+[tools]
+node = "22"'
+assert_fail "mise skills remove review" "not declared in [skills]"

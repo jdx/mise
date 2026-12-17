@@ -7875,10 +7875,10 @@ defined in a project's mise.toml has to be removed there.
         example "mise shell-alias unset ll" help="Remove ll from the global config"
     }
 }
-cmd skills help="Add, list and link agent skills" effect=read {
+cmd skills help="Add, remove, list and link agent skills" effect=read {
     alias skill
     long_help #"""
-Add, list and link agent skills
+Add, remove, list and link agent skills
 
 An agent skill is a directory holding `SKILL.md` and whatever it references,
 in the Agent Skills format. A tool installed with the `packslip:` backend may
@@ -7888,7 +7888,8 @@ declares others, from GitHub repositories. mise also provides one of its own,
 named `mise`, that describes the version that is running; see
 https://mise.jdx.dev/agents.html#mise-skill
 
-`mise skills add` writes such an entry from a GitHub URL.
+`mise skills add` writes such an entry from a GitHub URL, and
+`mise skills remove` takes it out again.
 
 With no subcommand, lists the skills (same as `mise skills ls`).
 See https://mise.jdx.dev/dev-tools/packslip-resources.html#skills
@@ -7980,6 +7981,37 @@ hk-configure  packslip:github.com/jdx/hk  2.5.0      ~/.local/share/mise/install
 hk-debug      packslip:github.com/jdx/hk  2.5.0      ~/.local/share/mise/installs/packslip-github-com-jdx-hk/2.5.0/skills/hk-debug
 mise          mise                        2026.12.9  ~/.local/share/mise/builtin-skills/mise
 """# help="List the skills of the active tools, and mise's own"
+    }
+    cmd remove help="Remove skills from mise.toml" effect=write {
+        alias rm
+        long_help #"""
+Remove skills from mise.toml
+
+Deletes each named entry from `[skills]`. With `skills.auto_sync` and
+`skills.prune`, the links mise made for it go too. Without `--path`, `--global` or `--env`, mise edits
+the first loaded config that declares the skill. Skills that tools ship are
+not declared in `[skills]`; they go away with the tool.
+
+The skill's entry in `mise.lock` is dropped the next time `mise lock`
+runs. Links are removed by `mise skills sync --prune`, or by the
+`skills.prune` setting.
+
+See https://mise.jdx.dev/dev-tools/packslip-resources.html#adding-skills
+"""#
+        flag "-g --global" help="Edit the global config file" {
+            conflicts "--path" "--env"
+        }
+        flag "-p --path" help="Edit this config file, or the config file in this directory" conflicts=--env {
+            arg <PATH>
+        }
+        flag "-e --env" help="Edit the config file of this environment, `mise.<ENV>.toml`" {
+            arg <ENV>
+        }
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg <NAME>… help="Skills to remove, by their names in `[skills]`" var=#true
+        example "mise skills remove pdf" help="Remove the skill declared as `pdf`"
+        example "mise skills remove -g pdf" help="Remove it from the global config"
+        complete path type=path
     }
     cmd sync help="Link skills where an agent looks for them" effect=write {
         long_help #"""

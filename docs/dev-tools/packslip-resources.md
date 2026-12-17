@@ -606,6 +606,22 @@ its skills. If two skills share a directory name, mise adds none and lists
 both paths. The search is one request to GitHub's git trees API, and mise stops
 with an error for a repository too large for GitHub to list in one answer.
 
+#### Removing a skill {#removing-skills}
+
+`mise skills remove` (alias `rm`) deletes the `[skills.<name>]` entry from the
+first config that declares it, or from the file `--global`, `--path` or `--env`
+names, and leaves everything else in the file as it was:
+
+```sh
+mise skills remove pdf
+mise skills remove --global review
+```
+
+The links mise made for the skill go with the next `mise skills sync --prune`,
+or at once with `skills.auto_sync` and `skills.prune` on. Its `mise.lock` entry
+is dropped the next time `mise lock` runs. A skill that a tool ships is not in
+`[skills]`; it goes away with the tool.
+
 #### Every skill of a directory {#skill-groups}
 
 A `path` that ends in `/*` declares every skill in a directory, so that one

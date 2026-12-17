@@ -1,0 +1,134 @@
+use std::path::PathBuf;
+
+use eyre::{Result, bail};
+use indexmap::IndexMap;
+
+use crate::config::config_file::{self, ConfigFile, mise_toml::MiseToml};
+use crate::config::{
+    Config, ConfigPathOptions, Settings, is_global_config, is_system_config,
+    resolve_target_config_path,
+};
+use crate::file::display_path;
+
+/// Remove skills from mise.toml
+///
+/// Deletes each named entry from `[skills]`. With `skills.auto_sync` and
+/// `skills.prune`, the links mise made for it go too. Without `--path`, `--global` or `--env`, mise edits
+/// the first loaded config that declares the skill. Skills that tools ship are
+/// not declared in `[skills]`; they go away with the tool.
+///
+/// The skill's entry in `mise.lock` is dropped the next time `mise lock`
+/// runs. Links are removed by `mise skills sync --prune`, or by the
+/// `skills.prune` setting.
+///
+/// See https://mise.jdx.dev/dev-tools/packslip-resources.html#adding-skills
+#[derive(Debug, usage_rs::Args)]
+#[usage(
+    visible_alias = "rm",
+    example("mise skills remove pdf", help = "Remove the skill declared as `pdf`"),
+    example("mise skills remove -g pdf", help = "Remove it from the global config"),
+    verbatim_doc_comment,
+    effect = "write"
+)]
+pub(super) struct SkillsRemove {
+    /// Skills to remove, by their names in `[skills]`
+    #[usage(value_name = "NAME", required = true)]
+    names: Vec<String>,
+
+    /// Edit the global config file
+    #[usage(long, short, conflicts = ["path", "env"])]
+    global: bool,
+
+    /// Edit this config file, or the config file in this directory
+    #[usage(long, short, conflicts = ["env"], value_hint = usage_rs::ValueHint::FilePath)]
+    path: Option<PathBuf>,
+
+    /// Edit the config file of this environment, `mise.<ENV>.toml`
+    #[usage(long, short)]
+    env: Option<String>,
+}
+
+impl SkillsRemove {
+    pub(super) async fn run(self) -> Result<()> {
+        Settings::get().ensure_experimental(mise_config::experimental::SKILLS.what)?;
+        let config = Config::get().await?;
+        let explicit = self.global || self.path.is_some() || self.env.is_some();
+        let target = if explicit {
+            Some(resolve_target_config_path(ConfigPathOptions {
+                global: self.global,
+                path: self.path.clone(),
+                env: self.env.clone(),
+                prefer_toml: true,
+                prevent_home_local: true,
+                ..Default::default()
+            })?)
+        } else {
+            None
+        };
+        // the file to edit, for each file the names that go from it
+        let mut plan: IndexMap<PathBuf, Vec<&str>> = IndexMap::new();
+        let mut missing = vec![];
+        for name in &self.names {
+            let path = match &target {
+                Some(path) => path
+                    .exists()
+                    .then(|| MiseToml::from_file(path).ok())
+                    .flatten()
+                    .filter(|cf| cf.skills_config().contains_key(name))
+                    .map(|_| path.clone()),
+                // files are listed from the one that wins down
+                None => config
+                    .config_files
+                    .iter()
+                    .find(|(path, cf)| {
+                        !is_system_config(path) && cf.skills_config().contains_key(name)
+                    })
+                    .map(|(path, _)| path.clone()),
+            };
+            match path {
+                Some(path) => plan.entry(path).or_default().push(name),
+                None => missing.push(name.as_str()),
+            }
+        }
+        if !missing.is_empty() {
+            bail!(
+                "not declared in [skills]{}: {}",
+                target
+                    .as_ref()
+                    .map(|path| format!(" of {}", display_path(path)))
+                    .unwrap_or_default(),
+                missing.join(", ")
+            );
+        }
+        let mut global = false;
+        for (path, names) in &plan {
+            config_file::ensure_writable_as_toml(path).await?;
+            // Re-read under the lock, so a concurrent edit is kept.
+            let (_lock, _) = config_file::lock_and_parse_or_init(path).await?;
+            let mut cf = MiseToml::from_file(path)?;
+            for name in names {
+                cf.remove_skill(name)?;
+            }
+            cf.save()?;
+            info!(
+                "{}: removed skills {}",
+                display_path(path),
+                names.join(", ")
+            );
+            global |= is_global_config(path);
+        }
+        let config = Config::reset().await?;
+        let settings = Settings::get();
+        if settings.skills.auto_sync && settings.skills.prune {
+            if global {
+                crate::skills::auto_sync_global_skills(&config).await;
+            } else {
+                crate::skills::auto_sync_skills(&config).await;
+            }
+        } else {
+            let flag = if global { " --global" } else { "" };
+            info!("run `mise skills sync --prune{flag}` to remove their links");
+        }
+        Ok(())
+    }
+}
