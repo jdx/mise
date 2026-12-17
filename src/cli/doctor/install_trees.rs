@@ -21,6 +21,11 @@ const UNCONFIRMED_UNREADABLE: &str = "its files cannot be checked against a tree
 /// single quotes also stop brace expansion, or for cmd.exe on Windows, where
 /// `'` is not a quote.
 fn shell_word(value: &str) -> String {
+    shell_word_for(value, cfg!(windows))
+}
+
+/// [`shell_word`] for cmd.exe when `windows`, for `sh` otherwise.
+fn shell_word_for(value: &str, windows: bool) -> String {
     let plain = !value.is_empty()
         && value.chars().all(|c| {
             c.is_ascii_alphanumeric()
@@ -28,7 +33,7 @@ fn shell_word(value: &str) -> String {
         });
     if plain {
         value.to_string()
-    } else if cfg!(windows) {
+    } else if windows {
         mise_util::path::escape_arg_for_cmd_line(value)
     } else {
         format!("'{}'", value.replace('\'', "'\\''"))
@@ -473,21 +478,36 @@ mod tests {
         );
         c.target = "github:o/r@prefix:1 && x".into();
         let warning = c.warning().unwrap();
+        let quoted = shell_word("github:o/r@prefix:1 && x");
+        assert_ne!(quoted, "github:o/r@prefix:1 && x");
         assert!(
-            warning.contains("run `mise install --force --verify 'github:o/r@prefix:1 && x'`"),
+            warning.contains(&format!("run `mise install --force --verify {quoted}`")),
             "{warning}"
         );
     }
 
     #[test]
-    #[cfg(unix)]
-    fn a_shell_word_quotes_braces_and_globs() {
-        assert_eq!(shell_word("github:o/r@1.2"), "github:o/r@1.2");
+    fn a_shell_word_quotes_braces_and_globs_for_sh() {
+        assert_eq!(shell_word_for("github:o/r@1.2", false), "github:o/r@1.2");
         assert_eq!(
-            shell_word("github:o/r@ref:release{1,2}"),
+            shell_word_for("github:o/r@ref:release{1,2}", false),
             "'github:o/r@ref:release{1,2}'"
         );
-        assert_eq!(shell_word("o/r@1*"), "'o/r@1*'");
-        assert_eq!(shell_word("o/r@it's"), "'o/r@it'\\''s'");
+        assert_eq!(shell_word_for("o/r@1*", false), "'o/r@1*'");
+        assert_eq!(shell_word_for("o/r@it's", false), "'o/r@it'\\''s'");
+    }
+
+    #[test]
+    fn a_shell_word_uses_cmd_quoting_on_windows() {
+        assert_eq!(shell_word_for("github:o/r@1.2", true), "github:o/r@1.2");
+        for value in ["o/r@prefix:1 && x", "o/r@it's", "o/r@100%"] {
+            let quoted = shell_word_for(value, true);
+            assert_eq!(
+                quoted,
+                mise_util::path::escape_arg_for_cmd_line(value),
+                "{value}"
+            );
+            assert!(!quoted.starts_with('\''), "{quoted}");
+        }
     }
 }
