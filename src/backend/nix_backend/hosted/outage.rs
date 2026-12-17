@@ -21,7 +21,13 @@ pub(super) fn first_use(state: &Path) -> Result<bool> {
     );
     for parent in state.ancestors() {
         if !missing(parent)? {
-            let meta = parent.symlink_metadata()?;
+            // open() follows links in parent components, but opens the state
+            // directory itself with O_NOFOLLOW. Check the same directory here.
+            let meta = if parent == state {
+                parent.symlink_metadata()?
+            } else {
+                parent.metadata()?
+            };
             ensure!(
                 meta.is_dir() && crate::config::config_file::metadata_owned_by_user(&meta),
                 "expected a trusted mise state directory at {}",
@@ -50,7 +56,7 @@ fn unavailable(error: &io::Error) -> bool {
     let Some(request) = cause.downcast_ref::<reqwest::Error>() else {
         return false;
     };
-    if request.is_timeout() {
+    if request.is_timeout() || request.is_dns() {
         return true;
     }
     // A TLS failure is also a connect error. Require an actual socket
@@ -116,6 +122,24 @@ mod tests {
     }
 
     #[test]
+    fn only_trusted_parent_links_allow_first_use() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let parent = tmp.path().join("real");
+        let link = tmp.path().join("link");
+        let state = link.join("missing/state");
+        symlink(&parent, &link)?;
+        assert!(first_use(&state).is_err());
+        fs::create_dir(&parent)?;
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700))?;
+        assert!(first_use(&state)?);
+        assert!(!parent.join("missing").exists());
+        assert!(first_use(&link).is_err());
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o777))?;
+        assert!(first_use(&state).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn rejects_redirects_missing_objects_and_malformed_pointers() -> Result<()> {
         for status in [301, 302, 403, 404, 429, 500, 502, 503, 504] {
             let error = pointer(|_| {
@@ -135,6 +159,36 @@ mod tests {
         })?;
         assert_eq!(bytes.len(), 257);
         assert!(mise_pkg_index::feed::Checkpoint::from_pointer(&bytes).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_resolver_failure_is_an_outage_only_at_the_pointer() -> Result<()> {
+        struct Unresolved;
+        impl reqwest::dns::Resolve for Unresolved {
+            fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                Box::pin(async { Err(io::Error::from(io::ErrorKind::Other).into()) })
+            }
+        }
+
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(Unresolved)
+            .build()?;
+        let failure = || async {
+            let error = http
+                .get("https://catalog.invalid/")
+                .send()
+                .await
+                .unwrap_err();
+            assert!(error.is_dns());
+            io::Error::other(error)
+        };
+        let error = failure().await;
+        let outage = pointer(|_| Err(error)).unwrap_err();
+        assert!(outage.is::<Unavailable>());
+        let later = super::super::lookup_error("jq", "x86_64-linux", failure().await.into());
+        assert!(!later.is::<Unavailable>() && !later.is::<super::super::Absent>());
         Ok(())
     }
 
