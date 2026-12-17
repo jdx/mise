@@ -1698,6 +1698,8 @@ pub struct SkillBump {
     pub config: PathBuf,
     pub old: String,
     pub new: String,
+    /// The `source` the release was looked up in.
+    pub source: String,
 }
 
 /// What [`bump_declared`] found.
@@ -1725,9 +1727,12 @@ pub async fn bump_declared(
     let mut found = DeclaredBump::default();
     let settings = Settings::get();
     let declarations = every_declaration(config, scope, false)?;
-    if let Some(unknown) = names
-        .iter()
-        .find(|name| !declarations.iter().any(|d| &d.name == *name))
+    // a group's skills are not known until it is listed, which the upgrade
+    // does, and which then refuses a name nothing declares
+    if !declarations.iter().any(Declaration::is_group)
+        && let Some(unknown) = names
+            .iter()
+            .find(|name| !declarations.iter().any(|d| &d.name == *name))
     {
         bail!("no skill {unknown} is declared in [skills]");
     }
@@ -1744,6 +1749,7 @@ pub async fn bump_declared(
         match declaration.bumped_version(cutoff).await {
             Ok(Some(new)) => found.bumps.push(SkillBump {
                 old: declaration.requested().to_string(),
+                source: declaration.decl.source.clone(),
                 name: declaration.name,
                 config: declaration.config,
                 new,
@@ -1899,16 +1905,17 @@ async fn write_bump(bump: &SkillBump) -> Result<bool> {
     let (_lock, _) = config_file::lock_and_parse_or_init(&bump.config).await?;
     let mut cf = crate::config::config_file::mise_toml::MiseToml::from_file(&bump.config)?;
     // only the change this run decided on: the file may have been edited since
-    let current = cf
-        .skills_to_lock()
-        .get(&bump.name)
-        .and_then(|decl| decl.version.clone());
-    if current.as_deref() != Some(bump.old.as_str()) {
+    let skills = cf.skills_to_lock();
+    let current = skills.get(&bump.name);
+    if current.and_then(|decl| decl.version.as_deref()) != Some(bump.old.as_str())
+        || current.is_some_and(|decl| decl.source != bump.source)
+    {
         warn!(
-            "skill {} in {} no longer has version {}, so it is left as it is",
+            "skill {} in {} no longer has version {} from {}, so it is left as it is",
             bump.name,
             display_path(&bump.config),
-            bump.old
+            bump.old,
+            bump.source
         );
         return Ok(false);
     }
