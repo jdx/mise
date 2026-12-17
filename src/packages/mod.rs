@@ -142,7 +142,7 @@ impl Scope {
     /// A shared declaration with an inherited local overlay can own two
     /// locks. Retire only inactive groups belonging to the edited project.
     pub fn retire_removed(config: &Config, file: &Path, groups: &mut Vec<Self>) -> Result<()> {
-        let removed = Self::new(config, file, "project".into(), Roots::new());
+        let removed = Self::new(config, file, "project".into(), Roots::new())?;
         let overlay = Self::project(config)?.filter(|old| {
             old.local && old.id == removed.id && old.path.parent() == removed.path.parent()
         });

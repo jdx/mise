@@ -214,6 +214,24 @@ assert_succeed "mise lock --check"
 assert_succeed "mise install --monorepo --locked"
 assert_contains "mise run //app:shared" "shared-check"
 
+# A trusted template between the registered child and workspace owns a
+# local task lock even when the child has no local config.
+mkdir -p "$fixtures/intermediate/area/app"
+(
+  cd "$fixtures/intermediate"
+  cat >mise.toml <<'TOML'
+monorepo_root = true
+[monorepo]
+config_roots = ["area/app"]
+lockfile = true
+TOML
+  printf '[task_templates.lib]\npackages = { test-lib = "*" }\n' >area/mise.local.toml
+  printf '[tasks.check]\nextends = "lib"\nrun = "echo intermediate"\n' >area/app/mise.toml
+  assert_succeed "mise lock --local"
+  assert_contains "cat mise.local.lock" "area/app/task:"
+  assert_succeed "mise install --monorepo --locked"
+)
+
 # A local TOML overlay on a shared script belongs only in the local lock.
 cd "$fixtures/scripts-only"
 printf '[tasks.check-lib]\npackages = { example = "*" }\n' >mise.local.toml
@@ -300,6 +318,36 @@ TOML
   assert_succeed "mise lock --local --check"
   mv mise.local.toml disabled.toml
   assert_fail_contains "mise run personal" "extends template 'personal' which was not found"
+)
+
+# A metadata-only overlay cannot move an explicit script requirement
+# to the lock for the workspace default it overrode.
+mkdir -p "$fixtures/defaults/app/.mise/tasks"
+(
+  cd "$fixtures/defaults"
+  cat >mise.toml <<'TOML'
+monorepo_root = true
+[monorepo]
+config_roots = ["app"]
+lockfile = true
+TOML
+  printf '[monorepo.task_defaults.check]\npackages = { test-lib = "*" }\n' >mise.local.toml
+  printf '[tasks.check]\ndescription = "metadata"\n' >app/mise.toml
+  cat >app/.mise/tasks/check <<'SH'
+#!/usr/bin/env bash
+#MISE packages = { test-lib = ">=1" }
+echo shared-script
+SH
+  chmod +x app/.mise/tasks/check
+  assert_succeed "mise lock"
+  assert_contains "cat mise.lock" "app/task://app:check"
+  assert_succeed "mise install --monorepo --locked"
+  assert_contains "mise run //app:check" "shared-script"
+
+  # A broken include must not silently skip a default-only package group.
+  printf '[task_config]\nincludes = ["tasks.toml"]\n' >>mise.toml
+  echo '[invalid' >tasks.toml
+  assert_fail_contains "mise install --monorepo --locked" "Error parsing task file"
 )
 
 # A local rendering config must not redirect the inferred task's shared lock.
