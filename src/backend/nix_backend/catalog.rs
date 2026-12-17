@@ -1,14 +1,14 @@
-//! The preview is immutable for the lifetime of this mise binary. Its one-use
-//! public key authenticates only the embedded manifest. No network metadata,
-//! project configuration or local cache file can extend this catalog.
 use super::CACHE;
 use crate::lockfile::PlatformInfo;
 use eyre::{Result, WrapErr, ensure, eyre};
-use mise_pkg::nix::catalog::{self, Manifest, Shard};
+use mise_pkg::nix::catalog::{self, InstallRecord, Manifest, Shard};
 use once_cell::sync::OnceCell;
 use rust_embed::Embed;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+// The preview key authenticates only these embedded bytes. The hosted
+// channel has an independent key, checkpoint and expiry policy.
 const MANIFEST: &[u8] = include_bytes!("../../assets/nix/manifest");
 const SIGNATURE: &[u8; 64] = include_bytes!("../../assets/nix/manifest.sig");
 const PUBLIC_KEY: &[u8; 32] = include_bytes!("../../assets/nix/manifest.pub");
@@ -41,55 +41,169 @@ impl Catalog {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Embedded,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Hosted,
+}
+
+impl Source {
+    fn configured() -> Result<Self> {
+        match std::env::var("MISE_NIX_INDEX").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("embedded") => Ok(Self::Embedded),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Ok("hosted") => Ok(Self::Hosted),
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            Ok("hosted") => eyre::bail!("the hosted Nix index requires Linux or macOS"),
+            _ => eyre::bail!("MISE_NIX_INDEX must be embedded or hosted"),
+        }
+    }
+
+    fn read<T>(
+        self,
+        name: &str,
+        system: &str,
+        consume: impl FnOnce(&Shard) -> Result<T>,
+    ) -> Result<T> {
+        match self {
+            Self::Embedded => {
+                static CATALOG: OnceCell<Catalog> = OnceCell::new();
+                let catalog = CATALOG.get_or_try_init(Catalog::load)?;
+                let digest = catalog.manifest.digest(name, system).ok_or_else(|| {
+                    crate::errors::Error::UnsupportedTarget(format!(
+                        "no indexed Nix output for nix:{name} on {system}"
+                    ))
+                })?;
+                consume(
+                    catalog
+                        .shards
+                        .get(digest)
+                        .ok_or_else(|| eyre!("missing signed Nix shard for {name} on {system}"))?,
+                )
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Hosted => super::hosted::with_cached(name, system, consume),
+        }
+    }
+}
+
 pub(super) struct Output {
-    pub(super) pin: catalog::Output<'static>,
+    pub(super) record: InstallRecord,
+    source: Source,
     key: String,
     platform: &'static str,
+    pub(super) identity: String,
+}
+
+fn target(name: &str, platform: &str) -> Result<(&'static str, &'static str)> {
+    match platform {
+        "linux-x64" => Ok(("linux-x64", "x86_64-linux")),
+        "macos-arm64" => Ok(("macos-arm64", "aarch64-darwin")),
+        _ => Err(unsupported(name, platform)),
+    }
+}
+
+fn unsupported(name: &str, platform: &str) -> eyre::Report {
+    crate::errors::Error::UnsupportedTarget(format!(
+        "no indexed Nix output for nix:{name} on {platform}"
+    ))
+    .into()
+}
+
+fn identity(record: &InstallRecord) -> Result<String> {
+    // Hash the v2 catalog row, including the flake, output and prefix budget.
+    // Keep the narinfo checksum available for normal artifact verification.
+    Ok(format!(
+        "v1-sha256:{}",
+        hex::encode(Sha256::digest(serde_json::to_vec(record)?))
+    ))
 }
 
 impl Output {
+    #[cfg(test)]
     pub(super) fn lookup(name: &str, platform: &str) -> Result<Self> {
-        static CATALOG: OnceCell<Catalog> = OnceCell::new();
-        let catalog = CATALOG.get_or_try_init(Catalog::load)?;
-        let unsupported = || {
-            crate::errors::Error::UnsupportedTarget(format!(
-                "no indexed Nix output for nix:{name} on {platform}"
-            ))
-        };
-        let (platform, system) = match platform {
-            "linux-x64" => ("linux-x64", "x86_64-linux"),
-            "macos-arm64" => ("macos-arm64", "aarch64-darwin"),
-            _ => return Err(unsupported().into()),
-        };
-        let digest = catalog
-            .manifest
-            .digest(name, system)
-            .ok_or_else(unsupported)?;
-        let shard = catalog
-            .shards
-            .get(digest)
-            .ok_or_else(|| eyre!("missing signed Nix shard for {name} on {system}"))?;
-        // This snapshot has one release per attribute. Storage order is not
-        // version preference. A multi-release index will need explicit order.
-        let mut versions = shard.versions(name);
-        let version = versions.next().ok_or_else(unsupported)?;
-        ensure!(
-            versions.next().is_none(),
-            "ambiguous Nix version preference for {name}"
-        );
-        let output = if shard.lookup(name, version, "bin").is_some() {
-            "bin"
-        } else {
-            "out"
-        };
-        let pin = catalog::select(shard, name, system, name, [version], output)?;
-        let key = mise_pkg::narinfo_path(&pin.record().resolution.store_path)
-            .ok_or_else(|| eyre!("invalid Nix output path for {name}"))?;
-        Ok(Self { pin, key, platform })
+        Self::select(Source::Embedded, name, platform, None)
+    }
+    pub(super) async fn fetch(name: &str, platform: &str, version: Option<&str>) -> Result<Self> {
+        let source = Source::configured()?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if source == Source::Hosted {
+            let (platform, system) = target(name, platform)?;
+            let name = name.to_owned();
+            let version = version.map(str::to_owned);
+            return tokio::task::spawn_blocking(move || {
+                super::hosted::refresh(&name, system)?;
+                Self::select(source, &name, platform, version.as_deref())
+            })
+            .await?;
+        }
+        Self::select(source, name, platform, version)
+    }
+
+    pub(super) fn cached(name: &str, platform: &str, version: &str) -> Result<Self> {
+        Self::select(Source::configured()?, name, platform, Some(version))
+    }
+
+    fn select(source: Source, name: &str, platform: &str, version: Option<&str>) -> Result<Self> {
+        let (platform, system) = target(name, platform)?;
+        source.read(name, system, |shard| {
+            let version = if let Some(version) = version {
+                version
+            } else {
+                let mut versions = shard.versions(name);
+                let version = versions.next().ok_or_else(|| unsupported(name, platform))?;
+                ensure!(
+                    versions.next().is_none(),
+                    "ambiguous Nix version preference for {name}"
+                );
+                version
+            };
+            let output = if shard.lookup(name, version, "bin").is_some() {
+                "bin"
+            } else {
+                "out"
+            };
+            let pin = catalog::select(shard, name, system, name, [version], output).map_err(
+                |e| match e {
+                    catalog::SelectError::NoMatch => unsupported(name, platform),
+                    _ => e.into(),
+                },
+            )?;
+            let record = pin.record().clone();
+            let key = mise_pkg::narinfo_path(&record.resolution.store_path)
+                .ok_or_else(|| eyre!("invalid Nix output path for {name}"))?;
+            Ok(Self {
+                identity: identity(&record)?,
+                record,
+                key,
+                platform,
+                source,
+            })
+        })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn with_pin<T>(
+        &self,
+        consume: impl FnOnce(catalog::Output<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let r = &self.record.resolution;
+        self.source.read(&r.tool, &r.system, |shard| {
+            consume(catalog::select_locked(
+                shard,
+                &r.tool,
+                &r.system,
+                &r.attr,
+                &r.version,
+                &r.output,
+                &self.record,
+            )?)
+        })
     }
 
     pub(super) fn version(&self) -> &str {
-        &self.pin.record().resolution.version
+        &self.record.resolution.version
     }
 
     pub(super) fn ensure_native(&self) -> Result<()> {
@@ -107,7 +221,8 @@ impl Output {
     pub(super) fn lock(&self) -> PlatformInfo {
         PlatformInfo {
             url: Some(format!("{CACHE}/{}", self.key)),
-            checksum: Some(format!("sha256:{}", self.pin.record().narinfo_sha256)),
+            checksum: Some(format!("sha256:{}", self.record.narinfo_sha256)),
+            nix_record: Some(self.identity.clone()),
             ..Default::default()
         }
     }
@@ -115,15 +230,17 @@ impl Output {
     pub(super) fn check_lock(&self, info: Option<&PlatformInfo>) -> Result<()> {
         let expected = self.lock();
         ensure!(
-            // Untrusted lockfiles retain checksums but lose URLs. The installer
-            // always derives its cache key from the signed catalog.
-            info.is_some_and(|p| {
-                p.checksum == expected.checksum && (p.url.is_none() || p.url == expected.url)
-            }),
+            info.is_some_and(
+                |p| p.checksum == expected.checksum && (p.url.is_none() || p.url == expected.url)
+            ),
             "mise.lock must match the Nix catalog checksum and any supplied cache URL for nix:{}@{} on {}",
-            self.pin.record().resolution.tool,
+            self.record.resolution.tool,
             self.version(),
             self.platform
+        );
+        ensure!(
+            info.and_then(|p| p.nix_record.as_deref()) == Some(self.identity.as_str()),
+            "mise.lock Nix record is missing or differs from the signed catalog"
         );
         Ok(())
     }
@@ -144,7 +261,7 @@ mod tests {
             ("yq-go", "4.54.1", "linux-x64", "out", 54),
         ] {
             let selected = Output::lookup(tool, platform)?;
-            let record = selected.pin.record();
+            let record = &selected.record;
             assert_eq!(selected.version(), version);
             assert_eq!(record.resolution.output, output);
             assert_eq!(record.max_prefix_bytes, limit);
@@ -167,6 +284,26 @@ mod tests {
         assert!(linux.check_lock(Some(&darwin.lock())).is_err());
         assert!(darwin.check_lock(Some(&linux.lock())).is_err());
         assert!(linux.ensure_native().is_err() || darwin.ensure_native().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn record_digest_binds_the_source_and_prefix_budget() -> Result<()> {
+        let mut selected = Output::lookup("jq", "linux-x64")?;
+        let mut lock = selected.lock();
+        selected.check_lock(Some(&lock))?;
+        lock.url = None;
+        selected.check_lock(Some(&lock))?;
+        let original = lock.nix_record.take().unwrap();
+        assert!(selected.check_lock(Some(&lock)).is_err());
+        lock.nix_record = Some(original.clone());
+        let mut changed = serde_json::to_value(&selected.record)?;
+        changed["resolution"]["flake"]["rev"] = "0123456789012345678901234567890123456789".into();
+        assert_ne!(identity(&serde_json::from_value(changed)?)?, original);
+        selected.record.max_prefix_bytes -= 1;
+        selected.identity = identity(&selected.record)?;
+        assert_ne!(selected.identity, original);
+        assert!(selected.check_lock(Some(&lock)).is_err());
         Ok(())
     }
 

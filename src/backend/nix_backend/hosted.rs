@@ -1,0 +1,132 @@
+//! The signed hosted catalog has its own authority and rollback state.
+//! No lookup here can consult the embedded preview.
+use super::{install, roots};
+use crate::config::{Settings, SettingsExt};
+use crate::dirs;
+use eyre::{Result, WrapErr, ensure};
+use mise_pkg::nix::catalog::{Shard, feed::Client};
+use std::fs::{self, File};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(test)]
+#[path = "hosted_tests.rs"]
+mod tests;
+
+const ORIGIN: &str = "https://nix.jdx.dev";
+// jdx/mise-pkg catalog/signing-key.hex and confirmed journal entry at
+// c201e2091ed7d6e8b23efa550c66a100f7b9f90f. Neither comes from the feed.
+const KEY: &str = "fac0ddea394980840d0a00e0ea3cccdfcd18fbe20fc757172648d78bbedc1c53";
+const FLOOR: &str = "2:af005a45c426eaee48da643bb5a19c0ff30df4bfde7079dd3e174e46ddf6d540";
+const INDEX: &str = "nix-index";
+const MARKER: &str = "nix-index.initialized";
+
+fn now() -> io::Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_secs())
+}
+
+// STATE is mise's persistent trust directory. Serialize first use there,
+// before the feed's own namespace and publication lock exist. Release this
+// lock before any transport or caller callback.
+fn open(state: &Path, initialize: bool) -> Result<Client> {
+    ensure!(
+        state.is_absolute(),
+        "expected an absolute mise state directory"
+    );
+    if initialize {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(state)?;
+    }
+    let guard = File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(state)?;
+    guard.lock()?;
+    let held = guard.metadata()?;
+    let current = state.symlink_metadata()?;
+    let uid = nix::unistd::geteuid().as_raw();
+    ensure!(
+        (held.dev(), held.ino()) == (current.dev(), current.ino())
+            && crate::config::config_file::metadata_owned_by_user(&held),
+        "expected a trusted mise state directory at {}",
+        state.display()
+    );
+
+    let root = state.join(INDEX);
+    let marker = state.join(MARKER);
+    let mut key = [0; 32];
+    hex::decode_to_slice(KEY, &mut key)?;
+    let client = Client::new(&root, key, FLOOR.parse()?);
+    match marker.symlink_metadata() {
+        Ok(meta) => {
+            ensure!(
+                meta.is_file()
+                    && meta.nlink() == 1
+                    && meta.uid() == uid
+                    && meta.mode() & 0o077 == 0
+                    && meta.len() == 0,
+                "invalid Nix index initialization marker"
+            );
+            roots::private(&root)?;
+            // Confirm the accepted checkpoint after any interrupted sync.
+            // A missing or damaged namespace must never restart at FLOOR.
+            client.checkpoint()?;
+            guard.sync_all()?;
+        }
+        Err(e) if initialize && e.kind() == io::ErrorKind::NotFound => {
+            // Never adopt or repair an existing tree. The separate marker
+            // survives removal of the entire index directory.
+            ensure!(
+                matches!(root.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound),
+                "refusing to initialize an existing Nix index"
+            );
+            File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(marker)?
+                .sync_all()?;
+            guard.sync_all()?;
+            fs::DirBuilder::new().mode(0o700).create(&root)?;
+            guard.sync_all()?;
+            client.initialize()?;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(client)
+}
+
+/// Called on the blocking pool, before reserving installation paths.
+pub(super) fn refresh(tool: &str, system: &str) -> Result<()> {
+    if Settings::get().offline() {
+        return with_cached(tool, system, |_| Ok(()));
+    }
+    let client = open(&dirs::STATE, true).wrap_err("opening hosted Nix index state")?;
+    let http = install::client()?;
+    client
+        .refresh(tool, system, now()?, |key| {
+            install::download(&http, ORIGIN, key)
+        })
+        .wrap_err_with(|| format!("refreshing hosted Nix index for {tool} on {system}"))?;
+    Ok(())
+}
+
+/// Recheck freshness and the rollback floor at consumption. Never initialize
+/// state, consult the network or retain a previously authorized shard here.
+pub(super) fn with_cached<T>(
+    tool: &str,
+    system: &str,
+    consume: impl FnOnce(&Shard) -> Result<T>,
+) -> Result<T> {
+    let client = open(&dirs::STATE, false).wrap_err("opening existing hosted Nix index state")?;
+    client
+        .with_cached(tool, system, now, consume)
+        .wrap_err_with(|| format!("verifying cached Nix index for {tool} on {system}"))?
+}

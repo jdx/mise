@@ -47,12 +47,24 @@ assert_contains "cat mise.lock" "https://cache.nixos.org/wm7v59a2lhj1w2k8jz53spc
 assert_contains "cat mise.lock" "sha256:57722649279ae2214a30019ca5abd626fe682fe9445f411ecea380053233babb"
 assert_contains "cat mise.lock" "https://cache.nixos.org/m3y7hqmy20nd1ps6qy8410a326255bf0.narinfo"
 assert_contains "cat mise.lock" "sha256:a5eb58bdb04e11ea5282252fa870c658e968b069d8ba739f8f12af201499f292"
+assert_contains "cat mise.lock" "nix_record"
+assert_fail_contains "MISE_NIX_INDEX=invalid mise ls-remote nix:jq" "MISE_NIX_INDEX"
+# The hosted source must not use the embedded preview on a cold offline read.
+assert_fail_contains "MISE_STATE_DIR=$PWD/empty-state MISE_NIX_INDEX=hosted MISE_OFFLINE=1 mise ls-remote nix:jq" "hosted Nix index"
+assert_succeed "test ! -e empty-state/nix-index.initialized"
 # The default short store requires a trusted parent even under umask 002.
 chmod 700 "$HOME"
 assert_succeed "MISE_OFFLINE=1 mise install --locked --dry-run"
 
 # A strong but unrelated pin must not survive a normal or filtered generation.
 cp mise.lock expected.lock
+sed 's/v1-sha256:./v1-sha256:X/g' expected.lock >mise.lock
+assert_fail_contains "MISE_OFFLINE=1 mise install --locked --dry-run" "Nix record"
+sed '/nix_record/d' expected.lock >mise.lock
+assert_fail_contains "MISE_OFFLINE=1 mise install --locked --dry-run" "Nix record"
+assert_fail_contains "MISE_OFFLINE=1 mise lock --check" "Nix record"
+assert_succeed "MISE_OFFLINE=1 mise lock"
+assert_succeed "cmp expected.lock mise.lock"
 sed 's/cache.nixos.org/other.invalid/g' expected.lock >mise.lock
 assert_fail_contains "MISE_OFFLINE=1 mise lock --check" "must match the Nix catalog checksum"
 assert_succeed "MISE_OFFLINE=1 mise lock"
@@ -145,6 +157,10 @@ mv mise.lock bad.lock
 export MISE_NIX_ROOT="$managed" MISE_INSTALLS_DIR="$managed-slots" MISE_OFFLINE=1
 slot="$MISE_INSTALLS_DIR/nix-jq/1.8.2"
 mkdir -p "$slot/bin"
+# Reproduce the identity receipt of the installed output.
+awk -v section="platforms.$MISE_PLATFORM" '/^\[/ { selected = index($0,section) } selected && /^nix_record = / { gsub(/"/, "", $3); printf "%s", $3 }' expected.lock >"$slot/.mise-nix-record"
+assert_succeed "test -s '$slot/.mise-nix-record'"
+cp "$slot/.mise-nix-record" record
 mkdir -m 700 "$managed/ab"
 ln -s "$managed/ab" "$slot/.mise-nix"
 printf %s "$(cd "$slot" && pwd -P)" >"$managed/ab/.owner"
@@ -174,6 +190,7 @@ assert_directory_not_exists "$managed/ab"
 old="$MISE_INSTALLS_DIR/nix-jq/1.8.1"
 other=$(mktemp -d "$(dirname "$HOME")/o.XXXXXX")
 mkdir -p "$old/bin" "$slot/bin"
+cp record "$slot/.mise-nix-record"
 mkdir -m 700 "$other/cd" "$managed/ab"
 ln -s "$other/cd" "$old/.mise-nix"
 ln -s "$managed/ab" "$slot/.mise-nix"

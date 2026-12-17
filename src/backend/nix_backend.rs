@@ -15,6 +15,8 @@ use crate::lockfile::PlatformInfo;
 use crate::toolset::{ToolVersion, ToolVersionOptions};
 
 mod catalog;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod hosted;
 use catalog::Output;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -36,19 +38,14 @@ impl NixBackend {
         Self { ba: Arc::new(ba) }
     }
 
-    fn indexed(&self, platform: &str) -> Result<Output> {
+    async fn fetch(&self, platform: &str, version: Option<&str>) -> Result<Output> {
         Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
-        Output::lookup(&self.tool_name(), platform)
+        Output::fetch(&self.tool_name(), platform, version).await
     }
 
     fn output(&self, version: &str, platform: &str) -> Result<Output> {
-        let output = self.indexed(platform)?;
-        ensure!(
-            output.version() == version,
-            "no indexed Nix output for nix:{}@{version} on {platform}",
-            self.tool_name()
-        );
-        Ok(output)
+        Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
+        Output::cached(&self.tool_name(), platform, version)
     }
 }
 
@@ -72,8 +69,30 @@ impl Backend for NixBackend {
         slot.join(".mise-nix").is_dir() && slot.join("bin").is_dir()
     }
 
+    async fn is_install_satisfied(
+        &self,
+        config: &Arc<Config>,
+        tv: &ToolVersion,
+        check_symlink: bool,
+    ) -> Result<bool> {
+        if !self.is_version_installed(config, tv, check_symlink) {
+            return Ok(false);
+        }
+        let Some(info) = tv.lock_platforms.get(&self.get_platform_key()) else {
+            return Ok(true);
+        };
+        let Some(identity) = &info.nix_record else {
+            return Ok(false);
+        };
+        let receipt = tv.install_path().join(".mise-nix-record");
+        Ok(receipt
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() == identity.len() as u64)
+            && std::fs::read_to_string(receipt).is_ok_and(|actual| actual == *identity))
+    }
+
     fn versions_host_tool(&self) -> std::result::Result<String, String> {
-        Err("Nix versions come from the embedded catalog".to_owned())
+        Err("Nix versions come from the signed catalog".to_owned())
     }
 
     async fn list_remote_versions_with_info_and_options(
@@ -84,12 +103,12 @@ impl Backend for NixBackend {
         _refresh: bool,
         _has_local_version_listing_override: bool,
     ) -> Result<Vec<VersionInfo>> {
-        // The signed catalog is already local, even on the first offline run.
+        // Hosted requests recheck the channel on every online listing.
         self._list_remote_versions(config).await
     }
 
     async fn _list_remote_versions(&self, _: &Arc<Config>) -> Result<Vec<VersionInfo>> {
-        let output = self.indexed(&self.get_platform_key())?;
+        let output = self.fetch(&self.get_platform_key(), None).await?;
         Ok(vec![VersionInfo {
             version: output.version().to_string(),
             ..Default::default()
@@ -101,7 +120,10 @@ impl Backend for NixBackend {
         tv: &ToolVersion,
         target: &PlatformTarget,
     ) -> Result<PlatformInfo> {
-        Ok(self.output(&tv.version, &target.to_key())?.lock())
+        Ok(self
+            .fetch(&target.to_key(), Some(&tv.version))
+            .await?
+            .lock())
     }
 
     fn locked_entry_error(
@@ -121,14 +143,19 @@ impl Backend for NixBackend {
         tv: ToolVersion,
     ) -> Result<ToolVersion> {
         let platform = self.get_platform_key();
-        let output = self.output(&tv.version, &platform)?;
+        let output = self.fetch(&platform, Some(&tv.version)).await?;
         output.ensure_native()?;
         ensure!(
             !tv.install_path_is_explicit,
             "Nix outputs require a private user install and cannot use --system, --shared or an explicit destination"
         );
+        let mut tv = tv;
         if let Some(info) = tv.lock_platforms.get(&platform) {
             output.check_lock(Some(info))?;
+        } else if !_ctx.locked {
+            // Bind an unlocked selection across the wait for the slot lock.
+            // Never manufacture a missing --locked entry.
+            tv.lock_platforms.insert(platform, output.lock());
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if !_ctx.dry_run {
@@ -159,6 +186,7 @@ impl Backend for NixBackend {
             let mut tv = tv;
             let platform = self.get_platform_key();
             let output = self.output(&tv.version, &platform)?;
+            output.check_lock(tv.lock_platforms.get(&platform))?;
             let path = tv.install_path();
             let lock = output.lock();
             // A detached blocking task would outlive the slot and publication

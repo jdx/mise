@@ -5,7 +5,7 @@ use eyre::{Result, ensure, eyre};
 use futures_util::TryStreamExt;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, Cursor, Read};
+use std::io::{self, Cursor, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -13,7 +13,7 @@ use tokio_util::io::{StreamReader, SyncIoBridge};
 
 type Reader = Box<dyn Read>;
 
-fn download(client: &reqwest::Client, key: &str) -> io::Result<Reader> {
+pub(super) fn download(client: &reqwest::Client, origin: &str, key: &str) -> io::Result<Reader> {
     if Settings::get().offline() {
         return Err(io::Error::other("missing Nix cache object in offline mode"));
     }
@@ -28,7 +28,7 @@ fn download(client: &reqwest::Client, key: &str) -> io::Result<Reader> {
     let response = tokio::runtime::Handle::current()
         .block_on(
             client
-                .get(format!("{CACHE}/{key}"))
+                .get(format!("{origin}/{key}"))
                 .header("Accept-Encoding", "identity")
                 .send(),
         )
@@ -43,7 +43,25 @@ fn download(client: &reqwest::Client, key: &str) -> io::Result<Reader> {
     Ok(Box::new(SyncIoBridge::new(StreamReader::new(stream))))
 }
 
+pub(super) fn client() -> Result<reqwest::Client> {
+    Ok(mise_tls::build_client(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_gzip()
+            .no_zstd()
+            .timeout(Settings::get().http_download_timeout())
+    })?)
+}
+
 pub(super) fn install(output: &Output, slot: &Path) -> Result<()> {
+    output.with_pin(|pin| install_verified(output, slot, pin))
+}
+
+fn install_verified(
+    output: &Output,
+    slot: &Path,
+    pin: mise_pkg::nix::catalog::Output<'_>,
+) -> Result<()> {
     let (root, _store_guard) = roots::prepare(output)?;
     fs::create_dir_all(slot)?;
     let owner = tempfile::NamedTempFile::new_in(&root)?;
@@ -62,32 +80,26 @@ pub(super) fn install(output: &Output, slot: &Path) -> Result<()> {
     // TempDir cannot reliably remove those on failure.
     let payload = prefix.keep().join("r");
     fs::DirBuilder::new().mode(0o700).create(&payload)?;
-    let client = mise_tls::build_client(|| {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_gzip()
-            .no_zstd()
-            .timeout(Settings::get().http_download_timeout())
-    })?;
+    let client = client()?;
     // Only save metadata after verification. Recheck signatures and the
     // root digest even when all the inputs came from the local cache.
-    let metadata = root.join(format!("{}.json", output.pin.record().narinfo_sha256));
+    let metadata = root.join(format!("{}.json", output.record.narinfo_sha256));
     let mut infos: BTreeMap<String, String> = match File::open(&metadata) {
         Ok(file) => serde_json::from_reader(file.take(32 << 20))?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
         Err(e) => return Err(e.into()),
     };
-    let report = output.pin.install(
+    let report = pin.install(
         &Default::default(),
         &root.join("store"),
         &payload,
         |key| -> io::Result<Reader> {
             if !key.ends_with(".narinfo") {
-                return download(&client, key);
+                return download(&client, CACHE, key);
             }
             if !infos.contains_key(key) {
                 let mut text = String::new();
-                download(&client, key)?
+                download(&client, CACHE, key)?
                     .take(65537)
                     .read_to_string(&mut text)?;
                 infos.insert(key.to_owned(), text);
@@ -104,6 +116,7 @@ pub(super) fn install(output: &Output, slot: &Path) -> Result<()> {
         .ok_or_else(|| eyre!("empty Nix closure"))?;
     let bin = package.path.join("bin");
     ensure!(bin.is_dir(), "Nix output has no bin directory");
+    File::create_new(slot.join(".mise-nix-record"))?.write_all(output.identity.as_bytes())?;
     symlink(bin, slot.join("bin"))?;
     Ok(())
 }

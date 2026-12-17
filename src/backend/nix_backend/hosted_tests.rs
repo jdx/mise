@@ -1,0 +1,71 @@
+use super::*;
+use std::os::unix::fs::{PermissionsExt, symlink};
+
+fn state() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
+#[test]
+fn first_use_is_serialized_and_offline_reads_never_bootstrap() {
+    let tmp = state();
+    let state = tmp.path().join("state");
+    assert!(open(&state, false).is_err());
+    assert!(!state.exists());
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let client = open(&state, true).unwrap();
+                assert_eq!(client.checkpoint().unwrap().to_string(), FLOOR);
+            });
+        }
+    });
+    let client = open(&state, false).unwrap();
+    assert!(
+        client
+            .with_cached("jq", "x86_64-linux", now, |_| panic!("no shard"))
+            .is_err()
+    );
+    roots::private(&state.join(INDEX)).unwrap();
+}
+
+#[test]
+fn missing_or_corrupt_rollback_state_never_reinitializes() {
+    let tmp = state();
+    let state = tmp.path();
+    open(state, true).unwrap();
+    let root = state.join(INDEX);
+    let namespace = root.join("c03203fe018f50acc8ad27ee840707732bebb7a48acd6b248e6832aa6d63d6e6");
+    let checkpoint = namespace.join("checkpoint");
+    fs::write(&checkpoint, b"broken").unwrap();
+    assert!(open(state, true).is_err());
+    assert_eq!(fs::read(&checkpoint).unwrap(), b"broken");
+    fs::remove_dir_all(namespace).unwrap();
+    assert!(open(state, true).is_err());
+    fs::remove_dir(root).unwrap();
+    assert!(open(state, true).is_err());
+    assert!(!state.join(INDEX).exists());
+}
+
+#[test]
+fn index_must_be_private_and_must_not_be_a_link() {
+    let tmp = state();
+    let state = tmp.path();
+    fs::set_permissions(state, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(open(state, true).is_err());
+    fs::set_permissions(state, fs::Permissions::from_mode(0o700)).unwrap();
+    open(state, true).unwrap();
+    let root = state.join(INDEX);
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(open(state, true).is_err());
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let target = state.join("elsewhere");
+    fs::rename(&root, &target).unwrap();
+    symlink(target, &root).unwrap();
+    assert!(open(state, true).is_err());
+    fs::remove_file(state.join(MARKER)).unwrap();
+    assert!(open(state, true).is_err());
+    assert!(root.is_symlink());
+}

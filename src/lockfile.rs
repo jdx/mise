@@ -198,7 +198,7 @@ const LOCKFILE_ENTRIES_CACHE_MIN_LEN: usize = 4096;
 /// changes what it returns. Each cache entry is also keyed by the build time,
 /// but Cargo does not rerun `build.rs` for an edit to this file alone, so a
 /// rebuilt dev binary can keep the build time of the one before it.
-const LOCKFILE_ENTRIES_CACHE_REVISION: u32 = 3;
+const LOCKFILE_ENTRIES_CACHE_REVISION: u32 = 4;
 
 /// What a lockfile's text says on its own: its revision, each tool's entries,
 /// and the sections [`Lockfile::read`] reads after them. Nothing here depends
@@ -446,6 +446,7 @@ struct CachedPlatform {
     additional_artifacts: Vec<CachedArtifact>,
     tree: Option<String>,
     tree_source: Option<ChecksumSource>,
+    nix_record: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -626,6 +627,7 @@ impl From<&PlatformInfo> for CachedPlatform {
             additional_artifacts,
             tree,
             tree_source,
+            nix_record,
         } = info;
         Self {
             install: install.clone(),
@@ -645,6 +647,7 @@ impl From<&PlatformInfo> for CachedPlatform {
             additional_artifacts: additional_artifacts.iter().map(Into::into).collect(),
             tree: tree.clone(),
             tree_source: *tree_source,
+            nix_record: nix_record.clone(),
         }
     }
 }
@@ -669,6 +672,7 @@ impl From<CachedPlatform> for PlatformInfo {
             additional_artifacts,
             tree,
             tree_source,
+            nix_record,
         } = cached;
         Self {
             install,
@@ -692,6 +696,7 @@ impl From<CachedPlatform> for PlatformInfo {
             additional_artifacts: additional_artifacts.into_iter().map(Into::into).collect(),
             tree,
             tree_source,
+            nix_record,
         }
     }
 }
@@ -1711,6 +1716,11 @@ fn merge_platform_info(existing: &PlatformInfo, platform_info: PlatformInfo) -> 
         },
         tree,
         tree_source,
+        nix_record: platform_info.nix_record.or_else(|| {
+            (preserve_artifact_fields && same_bytes)
+                .then(|| existing.nix_record.clone())
+                .flatten()
+        }),
     }
 }
 
@@ -2107,6 +2117,10 @@ pub struct PlatformInfo {
     /// confirms it, which clears this, or reports that it differs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree_source: Option<ChecksumSource>,
+    /// SHA-256 of the full signed Nix installer record, including the
+    /// source revision and output. The artifact checksum pins only narinfo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nix_record: Option<String>,
 }
 
 // Re-export CondaPackageInfo from conda backend for lockfile serialization
@@ -2140,6 +2154,7 @@ impl PlatformInfo {
             && self.additional_artifacts.is_empty()
             && self.tree.is_none()
             && self.tree_source.is_none()
+            && self.nix_record.is_none()
     }
 
     /// Whether both describe the same persisted data. Ignores `size`, which is
@@ -2193,6 +2208,7 @@ impl PlatformInfo {
             additional_artifacts: Default::default(),
             tree: None,
             tree_source: None,
+            nix_record: None,
         }
     }
 
@@ -2362,6 +2378,12 @@ impl PlatformInfo {
             },
             tree,
             tree_source,
+            nix_record: self.nix_record.clone().or_else(|| {
+                (!artifact_changed
+                    && !checksum_changed(other.checksum.as_deref(), self.checksum.as_deref()))
+                .then(|| other.nix_record.clone())
+                .flatten()
+            }),
             additional_artifacts: if artifact_changed {
                 self.additional_artifacts.clone()
             } else {
@@ -2544,6 +2566,11 @@ impl TryFrom<toml::Value> for PlatformInfo {
                     Some(_) => bail!("additional_artifacts must be an array in lockfile"),
                     None => Vec::new(),
                 };
+                let nix_record = match t.remove("nix_record") {
+                    Some(toml::Value::String(s)) => Some(s),
+                    Some(_) => bail!("nix_record must be a string in lockfile"),
+                    None => None,
+                };
                 let tree = match t.remove("tree") {
                     Some(toml::Value::String(s)) => Some(s),
                     Some(_) => bail!("tree must be a string in lockfile"),
@@ -2578,6 +2605,7 @@ impl TryFrom<toml::Value> for PlatformInfo {
                     additional_artifacts,
                     tree_source: tree.as_ref().and(tree_source),
                     tree,
+                    nix_record,
                 })
             }
             _ => bail!("unsupported asset info format"),
@@ -2657,6 +2685,9 @@ impl From<PlatformInfo> for toml::Value {
             }
             table.insert("repository_ids".to_string(), ids.into());
         }
+        if let Some(record) = platform_info.nix_record {
+            table.insert("nix_record".to_string(), record.into());
+        }
         if let Some(tree) = platform_info.tree {
             table.insert("tree".to_string(), tree.into());
             if let Some(source) = platform_info.tree_source {
@@ -2679,6 +2710,32 @@ mod tree_digest {
             checksum: Some(checksum.into()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn nix_record_is_bound_to_the_artifact() {
+        let url = "https://cache.nixos.org/example.narinfo";
+        let info = PlatformInfo {
+            nix_record: Some(TREE.into()),
+            ..entry(url, "sha256:aa")
+        };
+        let parsed = PlatformInfo::try_from(toml::Value::from(info.clone())).unwrap();
+        assert_eq!(parsed, info);
+        assert_eq!(PlatformInfo::from(CachedPlatform::from(&parsed)), info);
+        assert_eq!(parsed.without_artifact_data().nix_record, None);
+        for new in [
+            entry(url, "sha256:bb"),
+            entry("https://example.invalid/", "sha256:aa"),
+        ] {
+            assert_eq!(new.merge_with(&info).nix_record, None);
+            assert_eq!(merge_platform_info(&info, new).nix_record, None);
+        }
+        assert_eq!(
+            merge_platform_info(&info, entry(url, "sha256:aa"))
+                .nix_record
+                .as_deref(),
+            Some(TREE)
+        );
     }
 
     #[test]
