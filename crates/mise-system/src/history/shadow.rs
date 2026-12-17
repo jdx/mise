@@ -549,7 +549,8 @@ impl HistoryRepo {
                         metadata.permissions().mode() & 0o100 != 0
                     };
                     #[cfg(not(unix))]
-                    let executable = false;
+                    let executable = self
+                        .recorded_executable(head.as_deref(), &history_path(&root.label, &rel)?)?;
                     let bytes = mise_util::agecrypt::read_bounded(
                         std::fs::File::open(&live)?,
                         mise_util::agecrypt::MAX_PLAINTEXT_BYTES,
@@ -699,6 +700,8 @@ impl HistoryRepo {
         omitted: &mut Vec<super::store::PathReason>,
     ) -> Result<String> {
         let mut overlays = vec![];
+        #[cfg(not(unix))]
+        let head = self.ref_oid(Self::HISTORY_REF)?;
         for rel in &root.files {
             let live = root.path.join(rel);
             let captured = (|| -> Result<Overlay> {
@@ -724,7 +727,14 @@ impl HistoryRepo {
                         meta.permissions().mode() & 0o100 != 0
                     };
                     #[cfg(not(unix))]
-                    let executable = false;
+                    let executable = self.recorded_executable(
+                        head.as_deref(),
+                        &format!(
+                            "{}/{}",
+                            root.label,
+                            rel.to_string_lossy().replace('\\', "/")
+                        ),
+                    )?;
                     let bytes = mise_util::agecrypt::read_bounded(
                         std::fs::File::open(&live)?,
                         mise_util::agecrypt::MAX_PLAINTEXT_BYTES,
@@ -753,6 +763,19 @@ impl HistoryRepo {
             }
         }
         self.compose(&self.empty_object("tree")?, &overlays)
+    }
+
+    /// Whether history already records `path` as executable. NTFS has no
+    /// executable bit, so a save from there keeps the recorded mode, like
+    /// Git's `core.fileMode = false`, instead of committing the bit's removal.
+    #[cfg(any(not(unix), test))]
+    fn recorded_executable(&self, head: Option<&str>, path: &str) -> Result<bool> {
+        let Some(head) = head else {
+            return Ok(false);
+        };
+        Ok(self
+            .object_at(head, path)?
+            .is_some_and(|(mode, _)| mode == "100755"))
     }
 
     /// One level of tree from an `ls-tree`-style listing.
@@ -3722,6 +3745,29 @@ mod tests {
             )
             .unwrap_err();
         assert!(missing.to_string().contains("not in either snapshot"));
+    }
+
+    #[test]
+    fn recorded_executable_follows_history() {
+        if mise_util::git::plumbing_binary().is_none() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = repo(tmp.path());
+        let blob = repo.hash_blob(b"#!/bin/sh").unwrap();
+        let tree = repo
+            .write_tree(&[
+                ("100755".into(), blob.clone(), "home/run.sh".into()),
+                ("100644".into(), blob, "home/plain".into()),
+            ])
+            .unwrap();
+        assert!(
+            repo.recorded_executable(Some(&tree), "home/run.sh")
+                .unwrap()
+        );
+        assert!(!repo.recorded_executable(Some(&tree), "home/plain").unwrap());
+        assert!(!repo.recorded_executable(Some(&tree), "home/new").unwrap());
+        assert!(!repo.recorded_executable(None, "home/run.sh").unwrap());
     }
 
     #[test]
