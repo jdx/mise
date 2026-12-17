@@ -312,7 +312,7 @@ fn fix_checksum(tar: &mut [u8]) {
     tar[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
 }
 
-fn compress_for_test(format: Format, bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn compress_for_test(format: Format, bytes: &[u8]) -> Vec<u8> {
     stand_in::compress_bytes(format, bytes.to_vec()).unwrap()
 }
 
@@ -1143,4 +1143,27 @@ fn a_later_xz_block_with_chained_filters_is_unstreamable() {
             "{chunk}"
         );
     }
+}
+
+/// A gzip whose deflate data is one stored block of `zeros` zero bytes, then
+/// a block of the reserved type, which no decoder reads.
+fn gzip_broken_after(zeros: u16) -> Vec<u8> {
+    let mut gz = hex::decode("1f8b08000000000000ff00").unwrap();
+    gz.extend(zeros.to_le_bytes());
+    gz.extend((!zeros).to_le_bytes());
+    gz.extend(std::iter::repeat_n(0u8, zeros.into()));
+    gz.push(0x07);
+    gz
+}
+
+/// The pull reader stops at the end of the tar, so a gzip broken after it
+/// still lists however it is cut, and one broken before it never does.
+#[test]
+fn a_gzip_broken_after_the_end_of_its_tar_lists_however_it_is_cut() {
+    let after = gzip_broken_after(1536);
+    assert!(list(Format::TarGz, &after).unwrap().entries.is_empty());
+    assert_push_matches(Format::TarGz, &after);
+    let before = gzip_broken_after(512);
+    assert_eq!(list(Format::TarGz, &before).unwrap_err().kind(), "invalid");
+    assert_push_matches(Format::TarGz, &before);
 }

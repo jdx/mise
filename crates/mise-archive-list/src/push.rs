@@ -344,13 +344,18 @@ impl Decoder {
             }
             DecoderKind::Gz(gz) => {
                 while !input.is_empty() {
-                    let n = io::Write::write(gz, input).map_err(invalid)?;
                     // The decoder keeps its last output until the next write
-                    // or a flush, and that may be the end of the tar.
-                    io::Write::flush(gz).map_err(invalid)?;
+                    // or a flush, and that may be the end of the tar. What a
+                    // failing write decoded still goes on first, as with xz:
+                    // the pull reader stops at the end of the tar before it
+                    // reads past it.
+                    let written = io::Write::write(gz, input);
+                    let flushed = io::Write::flush(gz);
                     if drain(gz.get_mut(), sink)? == Flow::Stop {
                         return Ok(Flow::Stop);
                     }
+                    let n = written.map_err(invalid)?;
+                    flushed.map_err(invalid)?;
                     if n == 0 {
                         // The member and its trailer are complete.
                         self.ended = true;
@@ -409,8 +414,15 @@ impl Decoder {
                 }
             },
             DecoderKind::Zst(zst) => {
-                zst.push(input);
-                zst.pump(out, sink, false)
+                // In pieces, so what is held is at most a piece and a block
+                // (128 KiB), not the whole chunk.
+                for piece in input.chunks(ZSTD_PIECE) {
+                    zst.push(piece);
+                    if zst.pump(out, sink, false)? == Flow::Stop {
+                        return Ok(Flow::Stop);
+                    }
+                }
+                Ok(Flow::More)
             }
         }
     }
@@ -489,6 +501,9 @@ const ZSTD_SKIPPABLE: u32 = 0x184D_2A50;
 /// Every frame of a zstd stream, as the pull reader's `ZstdFrames` decodes
 /// them, fed in chunks. ruzstd decodes a whole block at a time, so input is
 /// held until a frame header or a whole block (at most 128 KiB) is in.
+/// How much zstd input [`ZstdFrames`] is given at a time.
+const ZSTD_PIECE: usize = 128 * 1024;
+
 #[derive(Default)]
 struct ZstdFrames {
     decoder: ruzstd::decoding::FrameDecoder,
@@ -1001,6 +1016,26 @@ mod tests {
             .feed(&xz, &mut |_| Ok(Flow::More))
             .unwrap_err();
         assert!(needs_pull_xz(&err), "{err}");
+    }
+
+    /// However large a chunk, zstd holds about a piece and a block of it.
+    #[test]
+    fn zstd_holds_a_bounded_part_of_a_chunk() {
+        let noise: Vec<u8> = (0..300_000u32)
+            .flat_map(|n| n.wrapping_mul(2_654_435_761).to_le_bytes())
+            .collect();
+        let zst = crate::tests::compress_for_test(Format::Zst, &noise);
+        assert!(zst.len() > 1024 * 1024, "{}", zst.len());
+        let mut decoder = Decoder::new(Format::Zst);
+        decoder.feed(&zst, &mut |_| Ok(Flow::More)).unwrap();
+        let DecoderKind::Zst(frames) = &decoder.kind else {
+            unreachable!()
+        };
+        assert!(
+            frames.pending.capacity() <= 384 * 1024,
+            "{}",
+            frames.pending.capacity()
+        );
     }
 
     /// However compressible a chunk, each decoder hands its output on in
