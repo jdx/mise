@@ -9045,8 +9045,13 @@ mod tree_tests {
                 .unpack_artifacts(&tv, &target, &[stand_in], &listed_dest)
                 .unwrap();
             (
-                crate::install_tree::digest(&real_dest).unwrap(),
-                crate::install_tree::digest_listed(&listed_dest, &[list]).unwrap(),
+                crate::install_tree::digest(&real_dest, crate::install_tree::Rule::Unix).unwrap(),
+                crate::install_tree::digest_listed(
+                    &listed_dest,
+                    &[list],
+                    crate::install_tree::Rule::Unix,
+                )
+                .unwrap(),
             )
         }
 

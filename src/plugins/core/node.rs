@@ -1071,8 +1071,9 @@ impl Backend for NodePlugin {
         &self,
         dest: &Path,
         lists: &[mise_archive_list::ArchiveList],
+        rule: crate::install_tree::Rule,
     ) -> Result<String> {
-        crate::install_tree::digest_listed_with_local_files(dest, lists)
+        crate::install_tree::digest_listed_with_local_files(dest, lists, rule)
     }
 
     /// The lockfile options say which node is downloaded or built. Two settings also change

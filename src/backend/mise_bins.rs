@@ -15,8 +15,17 @@ use crate::file;
 /// Put `src` in a `.mise-bins` directory as `dst`, recording where it came from when the entry is
 /// a copy.
 pub(crate) fn link(src: &Path, dst: &Path) -> Result<()> {
-    file::make_symlink_or_copy(src, dst)?;
-    if cfg!(windows) {
+    if crate::backend::static_helpers::unpacks_for_windows() {
+        // A copy, as on Windows, also when `mise lock` lays out a Windows
+        // install elsewhere: an additional artifact that later overwrites
+        // `src` leaves the copy as it was, which a link would not.
+        file::copy(src, dst)?;
+    } else {
+        file::make_symlink_or_copy(src, dst)?;
+    }
+    // For `mise lock` on another OS too, so that the digest of a Windows
+    // install it takes holds the record ([`crate::install_tree`]).
+    if crate::backend::static_helpers::unpacks_for_windows() {
         record_source(src, dst)?;
     }
     Ok(())
@@ -83,6 +92,18 @@ fn record_source(src: &Path, dst: &Path) -> Result<()> {
     file::write(record, relative)
 }
 
+/// Whether `path` is the record [`link`] writes beside a `.mise-bins` entry: mise writes it, so
+/// it is not one of the artifact's files.
+pub(crate) fn is_source_record(path: &Path) -> bool {
+    path.parent()
+        .and_then(Path::file_name)
+        .is_some_and(|dir| dir == super::MISE_BINS_DIR)
+        && path
+            .file_name()
+            .and_then(|name| name.to_str()?.strip_prefix('.')?.strip_suffix(".source"))
+            .is_some_and(|entry| !entry.is_empty())
+}
+
 /// `.mise-bins/.<name>.source`: a dotfile, so shim generation and `PATH` lookups skip it.
 fn source_file(entry: &Path) -> Option<PathBuf> {
     let name = entry.file_name()?.to_str()?;
@@ -93,6 +114,28 @@ fn source_file(entry: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::backend::MISE_BINS_DIR;
+
+    #[test]
+    fn an_entry_for_windows_is_a_copy_wherever_it_is_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("bin").join("tool.exe");
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::write(&src, "first").unwrap();
+        let dst = tmp.path().join(MISE_BINS_DIR).join("tool.exe");
+        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        let windows = crate::backend::platform_target::PlatformTarget::new(
+            crate::platform::Platform::parse("windows-x64").unwrap(),
+        );
+        crate::backend::static_helpers::for_target(&windows, || link(&src, &dst)).unwrap();
+        // An additional artifact overwriting the original leaves the copy.
+        std::fs::write(&src, "second").unwrap();
+        assert!(!dst.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "first");
+        assert_eq!(
+            std::fs::read_to_string(source_file(&dst).unwrap()).unwrap(),
+            "bin/tool.exe"
+        );
+    }
 
     #[test]
     fn source_of_follows_the_record_to_the_original() {

@@ -492,6 +492,7 @@ impl Backend for GoPlugin {
                     crate::install_tree::is_mise_record(
                         entry.path().file_name().unwrap_or_default(),
                         &meta,
+                        crate::install_tree::Rule::for_target(&PlatformTarget::from_current()),
                     )
                 })
             {
