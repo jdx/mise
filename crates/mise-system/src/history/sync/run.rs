@@ -1359,7 +1359,6 @@ pub fn tracking_for_save(store: &Store, tracked: &TrackedSet) -> TrackedSet {
     };
     let incoming_recipients = incoming.manifest.recipients.clone();
     let mut save = tracked.clone();
-    let mut disabled_incoming = Vec::new();
     for entry in incoming.entries {
         // A parent added earlier in this loop must not hide a nested
         // incoming entry. Only this machine's current set decides coverage.
@@ -1373,9 +1372,6 @@ pub fn tracking_for_save(store: &Store, tracked: &TrackedSet) -> TrackedSet {
             .iter()
             .any(|disabled| target.starts_with(disabled))
         {
-            // an incoming parent's walk would still save it under the
-            // parent's policy: keep it out of the capture itself
-            disabled_incoming.push(target);
             continue;
         }
         save.save_incoming.push(entry.path.clone());
@@ -1385,7 +1381,9 @@ pub fn tracking_for_save(store: &Store, tracked: &TrackedSet) -> TrackedSet {
         return save;
     }
     save.keep_local_out();
-    save.exclude_paths(&disabled_incoming);
+    // An incoming parent's walk would save a disabled descendant under the
+    // parent's policy, with or without an incoming entry naming it.
+    save.exclude_paths(&tracked.disabled);
     save.save_incoming
         .retain(|path| save.entries.iter().any(|entry| entry.path == *path));
     if save.save_incoming.is_empty() {
