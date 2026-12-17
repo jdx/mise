@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
 
 # A dotenv file's own values win over variables already in the environment when resolving `${VAR}`,
 # e.g. ones exported by `mise activate` from another `.env`.

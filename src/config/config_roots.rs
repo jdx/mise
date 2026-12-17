@@ -1,0 +1,759 @@
+use super::settings::Settings;
+use crate::file;
+use crate::file::display_path;
+use eyre::{Context, Result, bail, eyre};
+use itertools::Itertools;
+use path_absolutize::Absolutize;
+use std::path::{Component, Path, PathBuf};
+use walkdir::WalkDir;
+
+use super::ConfigMap;
+use super::discovery::load_config_glob;
+use super::filenames::DEFAULT_CONFIG_FILENAMES;
+use super::monorepo::find_monorepo_config;
+use super::tasks::include_glob::{expand_task_include, is_glob_pattern};
+use super::tasks::includes::{
+    TASK_DIR_ENTRY_LIMIT, default_task_includes, is_remote_task_include,
+    task_include_patterns_for_dir, task_walk_skips_entry,
+};
+
+pub(super) fn monorepo_config_root_dirs_for(
+    config_files: &ConfigMap,
+    filenames: Option<&[String]>,
+) -> Result<Vec<PathBuf>> {
+    let monorepo_config = find_monorepo_config(config_files)
+        .ok_or_else(|| eyre!("no config file in scope sets monorepo_root = true"))?;
+    let monorepo_root = monorepo_config.root;
+    let patterns = monorepo_config
+        .monorepo
+        .config_roots
+        .ok_or_else(|| eyre!("[monorepo].config_roots is required for monorepo operations"))?;
+    if patterns.is_empty() {
+        bail!("[monorepo].config_roots is required for monorepo operations");
+    }
+    let roots = match filenames {
+        Some(filenames) => {
+            expand_config_roots_with_filenames(&monorepo_root, &patterns, None, filenames)?
+        }
+        None => expand_config_root_dirs(&monorepo_root, &patterns, None)?,
+    };
+    if roots.is_empty() {
+        bail!("[monorepo].config_roots did not match any config roots");
+    }
+    Ok(roots)
+}
+
+/// Fail on a directory of a `config_roots` pattern that is there and cannot be
+/// read. One that is not there holds no project, and what discovery refuses,
+/// a pattern or a match that leads out of the root, is none of its business.
+pub(super) fn check_config_root_readable(root: &Path, pattern: &str) -> Result<()> {
+    if escapes_config_root(pattern) || pattern.contains("**") {
+        return Ok(());
+    }
+    let canonical_root = root.canonicalize()?;
+    let readable = |dir: &Path| {
+        let outside = match dir.canonicalize() {
+            Ok(dir) => !dir.starts_with(&canonical_root),
+            Err(_) => !follow_links(dir).starts_with(follow_links(root)),
+        };
+        if outside {
+            return Ok(());
+        }
+        match std::fs::read_dir(dir) {
+            Err(err)
+                if !matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Err(err).wrap_err_with(|| {
+                    format!("[monorepo].config_roots: cannot read {}", dir.display())
+                })
+            }
+            _ => Ok(()),
+        }
+    };
+    let literal: PathBuf = Path::new(pattern)
+        .components()
+        .take_while(|part| !part.as_os_str().to_string_lossy().contains('*'))
+        .collect();
+    readable(&root.join(literal))?;
+    if pattern.contains('*')
+        && let Ok(entries) = glob::glob(&root.join(pattern).to_string_lossy())
+    {
+        for entry in entries {
+            match entry {
+                Ok(dir) => readable(&dir)?,
+                Err(err) => readable(err.path())?,
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Where `path` leads, following each link in turn for as long as they can be
+/// read, so that a path that cannot be resolved still says where it is.
+fn follow_links(path: &Path) -> PathBuf {
+    // as many as Linux follows, so that a loop ends
+    const MAX_LINKS: usize = 40;
+    let parts = |path: &Path| {
+        path.components()
+            .map(|part| part.as_os_str().to_owned())
+            .collect_vec()
+    };
+    let mut resolved = PathBuf::new();
+    // the parts still to walk, the next one last
+    let mut rest = parts(path);
+    rest.reverse();
+    let mut links = 0;
+    while let Some(part) = rest.pop() {
+        if part == "." {
+            continue;
+        }
+        // what is resolved holds no link, so this is its parent
+        if part == ".." {
+            resolved.pop();
+            continue;
+        }
+        let next = resolved.join(&part);
+        match std::fs::read_link(&next) {
+            Ok(target) if links < MAX_LINKS => {
+                links += 1;
+                // an absolute target starts over when its root is joined
+                rest.extend(parts(&target).into_iter().rev());
+            }
+            _ => resolved = next,
+        }
+    }
+    resolved
+}
+
+/// Expand [monorepo].config_roots patterns to actual directories.
+/// Supports explicit paths and single-level globs (*).
+/// Recursive globs (**) are not supported.
+fn expand_config_roots(
+    root: &Path,
+    patterns: &[String],
+    ctx: Option<&crate::task::TaskLoadContext>,
+) -> Result<Vec<PathBuf>> {
+    expand_config_roots_with_filenames(root, patterns, ctx, &DEFAULT_CONFIG_FILENAMES)
+}
+
+pub(super) fn expand_config_root_dirs(
+    root: &Path,
+    patterns: &[String],
+    ctx: Option<&crate::task::TaskLoadContext>,
+) -> Result<Vec<PathBuf>> {
+    expand_config_roots_inner(root, patterns, ctx, None)
+}
+
+fn expand_config_roots_with_filenames(
+    root: &Path,
+    patterns: &[String],
+    ctx: Option<&crate::task::TaskLoadContext>,
+    filenames: &[String],
+) -> Result<Vec<PathBuf>> {
+    expand_config_roots_inner(root, patterns, ctx, Some(filenames))
+}
+
+fn expand_config_roots_inner(
+    root: &Path,
+    patterns: &[String],
+    ctx: Option<&crate::task::TaskLoadContext>,
+    filenames: Option<&[String]>,
+) -> Result<Vec<PathBuf>> {
+    expand_config_roots_inner_for("monorepo", root, patterns, ctx, filenames, false)
+}
+
+/// The files under `dir` that Git's sparse checkout left out, relative to it.
+/// Empty outside a sparse checkout.
+pub(crate) fn sparse_checkout_skipped_files(dir: &Path) -> Vec<PathBuf> {
+    if !dir.ancestors().any(|dir| dir.join(".git").exists()) {
+        return vec![];
+    }
+    let git = |args: &[&str]| {
+        let mut command = std::process::Command::new("git");
+        command.arg("-C").arg(dir).args(args);
+        mise_util::git::sanitize_git_command(&mut command);
+        match command.output() {
+            Ok(output) if output.status.success() => {
+                Some(String::from_utf8_lossy(&output.stdout).into_owned())
+            }
+            Ok(_) => None,
+            Err(err) => {
+                debug!("failed to run git in {}: {err}", display_path(dir));
+                None
+            }
+        }
+    };
+    // Listing a large index costs more than asking whether there is any point.
+    if git(&["config", "--bool", "core.sparseCheckout"]).is_none_or(|v| v.trim() != "true") {
+        return vec![];
+    }
+    git(&["ls-files", "-t", "-z"])
+        .unwrap_or_default()
+        .split_terminator('\0')
+        .filter_map(|line| line.strip_prefix("S "))
+        .map(PathBuf::from)
+        // A file marked skip-worktree by hand can still be there to read.
+        .filter(|path| !dir.join(path).exists())
+        .collect()
+}
+
+/// The first directory, either the monorepo root (an empty path) or one matching
+/// a `config_roots` pattern in `patterns`, that holds a `skipped` file named like
+/// one of `filenames`. All paths are relative to the monorepo root.
+pub(super) fn config_root_of_skipped_file(
+    patterns: &[PathBuf],
+    filenames: &[String],
+    skipped: &[PathBuf],
+) -> Option<PathBuf> {
+    let options = glob::MatchOptions {
+        require_literal_separator: true,
+        ..Default::default()
+    };
+    let compile = |pattern: &str| glob::Pattern::new(pattern).ok();
+    let patterns = patterns
+        .iter()
+        .filter_map(|pattern| compile(&pattern.to_string_lossy()))
+        .collect_vec();
+    let filenames = filenames.iter().filter_map(|f| compile(f)).collect_vec();
+    skipped.iter().find_map(|path| {
+        path.ancestors()
+            .skip(1)
+            .find(|root| {
+                (root.as_os_str().is_empty()
+                    || patterns.iter().any(|p| p.matches_path_with(root, options)))
+                    && path.strip_prefix(root).is_ok_and(|file| {
+                        filenames.iter().any(|f| f.matches_path_with(file, options))
+                    })
+            })
+            .map(Path::to_path_buf)
+    })
+}
+
+/// The first task include that holds a `skipped` file, of those one of the
+/// `projects` loads or one of the `config_files` declares. The include and the
+/// skipped files are relative to `monorepo_root`.
+pub(super) fn skipped_task_include(
+    monorepo_root: &Path,
+    projects: &[PathBuf],
+    config_files: &ConfigMap,
+    skipped: &[PathBuf],
+) -> Option<PathBuf> {
+    let options = glob::MatchOptions {
+        require_literal_separator: true,
+        ..Default::default()
+    };
+    let loaded = projects.iter().filter_map(|project| {
+        let (includes, resolve_dir, ..) =
+            task_include_patterns_for_dir(project, config_files).ok()?;
+        Some((includes, resolve_dir))
+    });
+    // A `conf.d` folder or a directory above a project can declare its own,
+    // which a project's include list does not repeat.
+    let declared = config_files
+        .values()
+        .filter_map(|cf| Some((cf.task_config_includes().ok()??, cf.config_root())));
+    let real_root = follow_links(monorepo_root);
+    for (includes, resolve_dir) in loaded.chain(declared) {
+        for include in includes.iter().filter(|i| !is_remote_task_include(i)) {
+            let path = resolve_dir.join(file::replace_path(include));
+            let Ok(path) = path.absolutize() else {
+                continue;
+            };
+            let spelled = || path.strip_prefix(monorepo_root).unwrap_or(&path).into();
+            // A glob loads from whatever it matches, and as a pattern also
+            // matches what the checkout left out.
+            let is_glob = is_glob_pattern(include);
+            let matches = if is_glob {
+                expand_task_include(&resolve_dir, include)
+            } else {
+                vec![]
+            };
+            let bases = std::iter::once((path.as_ref(), is_glob))
+                .chain(matches.iter().map(|found| (found.as_path(), false)));
+            for (base, is_pattern) in bases {
+                // What was not looked through may link to a skipped file.
+                let Some(locations) = task_include_locations(base, TASK_DIR_ENTRY_LIMIT) else {
+                    return Some(spelled());
+                };
+                for location in locations {
+                    // Git lists the skipped files relative to the root.
+                    let Ok(location) = location
+                        .strip_prefix(monorepo_root)
+                        .or_else(|_| location.strip_prefix(&real_root))
+                    else {
+                        continue;
+                    };
+                    let glob = is_pattern
+                        .then(|| glob::Pattern::new(&location.to_string_lossy()).ok())
+                        .flatten();
+                    let holds = |file: &PathBuf| match &glob {
+                        Some(glob) => file
+                            .ancestors()
+                            .any(|part| glob.matches_path_with(part, options)),
+                        None => file.starts_with(location),
+                    };
+                    if skipped.iter().any(holds) {
+                        return Some(spelled());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The places the task include at `path` reads from: `path` itself, where the
+/// links in it lead, and where the links below it lead. `None` if there are
+/// more than `limit` entries below it, too many to know.
+fn task_include_locations(path: &Path, limit: usize) -> Option<Vec<PathBuf>> {
+    let mut locations = vec![path.to_path_buf(), follow_links(path)];
+    // Into linked directories too and past hidden entries, as task loading
+    // goes: a `.git` alone could use up the limit.
+    let walk = walkdir::WalkDir::new(path)
+        .follow_links(true)
+        .min_depth(1)
+        .into_iter()
+        .filter_entry(|entry| !task_walk_skips_entry(entry.path(), false, &[], None));
+    for (visited, entry) in walk.enumerate() {
+        if visited >= limit {
+            return None;
+        }
+        let link = match entry {
+            Ok(entry) => entry.path_is_symlink().then(|| entry.into_path()),
+            // A link whose target is not there cannot be followed.
+            Err(err) => err
+                .path()
+                .filter(|path| path.is_symlink())
+                .map(Path::to_path_buf),
+        };
+        locations.extend(link.map(|link| follow_links(&link)));
+    }
+    Some(locations.into_iter().unique().collect())
+}
+
+/// Expands bootstrap root patterns using the normal mise config filenames.
+pub(super) fn expand_bootstrap_config_roots(
+    root: &Path,
+    patterns: &[String],
+) -> Result<Vec<PathBuf>> {
+    expand_config_roots_inner_for(
+        "bootstrap",
+        root,
+        patterns,
+        None,
+        Some(&DEFAULT_CONFIG_FILENAMES),
+        true,
+    )
+}
+
+pub(super) fn escapes_config_root(pattern: &str) -> bool {
+    Path::new(pattern).components().any(|component| {
+        matches!(
+            component,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    })
+}
+
+/// Expands safe, single-level config-root patterns for a named config section.
+fn expand_config_roots_inner_for(
+    section: &str,
+    root: &Path,
+    patterns: &[String],
+    ctx: Option<&crate::task::TaskLoadContext>,
+    filenames: Option<&[String]>,
+    canonicalize_results: bool,
+) -> Result<Vec<PathBuf>> {
+    let mut subdirs = Vec::new();
+    let canonical_root = match root.canonicalize() {
+        Ok(root) => root,
+        Err(err) => {
+            warn!(
+                "[{section}].config_roots: failed to resolve config root {}: {err}",
+                root.display()
+            );
+            return Ok(subdirs);
+        }
+    };
+
+    for pattern in patterns {
+        // Reject absolute paths and parent directory escapes.
+        if escapes_config_root(pattern) {
+            warn!(
+                "[{section}].config_roots: '{}' must be a relative path within the config root",
+                pattern
+            );
+            continue;
+        }
+
+        // Reject recursive glob patterns (**)
+        if pattern.contains("**") {
+            warn!(
+                "[{section}].config_roots: recursive glob '**' not supported in '{}', use single-level '*' instead",
+                pattern
+            );
+            continue;
+        }
+
+        if pattern.contains('*') {
+            // Single-level glob expansion
+            let full_pattern = root.join(pattern);
+            match glob::glob(&full_pattern.to_string_lossy()) {
+                Ok(entries) => {
+                    for entry in entries {
+                        match entry {
+                            Ok(path) => {
+                                let canonical = match path.canonicalize() {
+                                    Ok(path) => path,
+                                    Err(err) => {
+                                        warn!(
+                                            "[{section}].config_roots: failed to resolve glob match {}: {err}",
+                                            path.display()
+                                        );
+                                        continue;
+                                    }
+                                };
+                                if !canonical.starts_with(&canonical_root) {
+                                    warn!(
+                                        "[{section}].config_roots: glob matched path outside config root: {}",
+                                        path.display()
+                                    );
+                                    continue;
+                                }
+                                if canonical.is_dir()
+                                    && filenames.is_none_or(|filenames| {
+                                        has_mise_config_with_filenames(&canonical, filenames)
+                                    })
+                                {
+                                    subdirs.push(if canonicalize_results {
+                                        canonical
+                                    } else {
+                                        path
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                warn!("[{section}].config_roots glob error: {e}");
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!("[{section}].config_roots invalid glob pattern '{pattern}': {e}");
+                }
+            }
+        } else {
+            // Explicit path
+            let path = root.join(pattern);
+            let canonical = match path.canonicalize() {
+                Ok(path) => path,
+                Err(_) => {
+                    warn!("[{section}].config_roots: '{}' does not exist", pattern);
+                    continue;
+                }
+            };
+            if !canonical.starts_with(&canonical_root) {
+                warn!(
+                    "[{section}].config_roots: '{}' resolves outside config root",
+                    pattern
+                );
+                continue;
+            }
+            if canonical.is_dir() {
+                if filenames
+                    .is_none_or(|filenames| has_mise_config_with_filenames(&canonical, filenames))
+                {
+                    subdirs.push(if canonicalize_results {
+                        canonical
+                    } else {
+                        path
+                    });
+                } else {
+                    warn!(
+                        "[{section}].config_roots: '{}' has no mise config file",
+                        pattern
+                    );
+                }
+            } else {
+                warn!("[{section}].config_roots: '{}' is not a directory", pattern);
+            }
+        }
+    }
+
+    // Apply TaskLoadContext filtering if provided
+    if let Some(ctx) = ctx {
+        subdirs.retain(|dir| {
+            let rel_path = dir
+                .strip_prefix(root)
+                .ok()
+                .and_then(|p| p.to_str())
+                .unwrap_or("");
+            ctx.should_load_subdir(rel_path, root.to_str().unwrap_or(""))
+        });
+    }
+
+    Ok(subdirs)
+}
+
+fn has_mise_config_with_filenames(dir: &Path, filenames: &[String]) -> bool {
+    has_config_file_with_filenames(dir, filenames)
+        || dir.join(".mise/tasks").is_dir()
+        || dir.join("mise-tasks").is_dir()
+}
+
+pub(super) fn has_config_file_with_filenames(dir: &Path, filenames: &[String]) -> bool {
+    filenames.iter().any(|f| {
+        if is_glob_pattern(f) {
+            !load_config_glob(dir, f).is_empty()
+        } else {
+            dir.join(f).is_file()
+        }
+    })
+}
+
+pub(super) fn discover_monorepo_subdirs(
+    root: &Path,
+    config_roots: Option<&Vec<String>>,
+    ctx: Option<&crate::task::TaskLoadContext>,
+) -> Result<Vec<PathBuf>> {
+    // If [monorepo].config_roots is defined, use explicit paths instead of walking
+    if let Some(patterns) = config_roots
+        && !patterns.is_empty()
+    {
+        return expand_config_roots(root, patterns, ctx);
+    }
+
+    // Fall back to filesystem walking (deprecated)
+    deprecated!(
+        "monorepo_auto_discovery",
+        "Automatic monorepo discovery is deprecated. \
+         Please define [monorepo].config_roots in your root mise.toml. \
+         See https://mise.jdx.dev/tasks/monorepo.html#explicit-config-roots"
+    );
+    const DEFAULT_IGNORED_DIRS: &[&str] = &["node_modules", "target", "dist", "build"];
+    let has_task_includes = |dir: &Path| {
+        default_task_includes()
+            .into_iter()
+            .any(|include| dir.join(include).exists())
+    };
+
+    let mut subdirs = Vec::new();
+    let settings = Settings::get();
+    let respect_gitignore = settings.task.monorepo_respect_gitignore;
+    let max_depth = settings.task.monorepo_depth as usize;
+
+    // Build the list of excluded directories
+    // If user defined custom exclude dirs, use only those, otherwise use defaults
+    let excluded_dirs: Vec<&str> = if settings.task.monorepo_exclude_dirs.is_empty() {
+        DEFAULT_IGNORED_DIRS.to_vec()
+    } else {
+        settings
+            .task
+            .monorepo_exclude_dirs
+            .iter()
+            .map(|s| s.as_str())
+            .collect()
+    };
+
+    if respect_gitignore {
+        // Use the `ignore` crate which respects .gitignore files
+        let walker = ignore::WalkBuilder::new(root)
+            .max_depth(Some(max_depth))
+            .hidden(true) // Skip hidden files/dirs
+            .git_ignore(true) // Respect .gitignore
+            .git_global(true) // Respect global .gitignore
+            .git_exclude(true) // Respect .git/info/exclude
+            .require_git(false) // Don't require a git repo
+            .build();
+
+        for entry in walker {
+            let entry = entry?;
+            if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                let dir = entry.path();
+
+                // Skip if depth is 0 (root itself)
+                if dir == root {
+                    continue;
+                }
+
+                // Check against excluded directories
+                let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if excluded_dirs.contains(&name) {
+                    continue;
+                }
+
+                // Check if this directory has a mise config file
+                let has_config = has_config_file_with_filenames(dir, &DEFAULT_CONFIG_FILENAMES);
+                let has_task_includes = has_task_includes(dir);
+                if has_config || has_task_includes {
+                    // Apply context filtering if provided
+                    if let Some(ctx) = ctx {
+                        let rel_path = dir
+                            .strip_prefix(root)
+                            .ok()
+                            .and_then(|p| p.to_str())
+                            .unwrap_or("");
+                        if ctx.should_load_subdir(rel_path, root.to_str().unwrap_or("")) {
+                            subdirs.push(dir.to_path_buf());
+                        }
+                    } else {
+                        subdirs.push(dir.to_path_buf());
+                    }
+                }
+            }
+        }
+    } else {
+        // Fall back to WalkDir for non-gitignore-aware walking
+        for entry in WalkDir::new(root)
+            .min_depth(1)
+            .max_depth(max_depth)
+            .into_iter()
+            .filter_entry(|e| {
+                // Skip hidden directories and excluded patterns
+                let name = e.file_name().to_string_lossy();
+                !name.starts_with('.') && !excluded_dirs.contains(&name.as_ref())
+            })
+        {
+            let entry = entry?;
+            if entry.file_type().is_dir() {
+                let dir = entry.path();
+                // Check if this directory has a mise config file
+                let has_config = has_config_file_with_filenames(dir, &DEFAULT_CONFIG_FILENAMES);
+                let has_task_includes = has_task_includes(dir);
+                if has_config || has_task_includes {
+                    // Apply context filtering if provided
+                    if let Some(ctx) = ctx {
+                        let rel_path = dir
+                            .strip_prefix(root)
+                            .ok()
+                            .and_then(|p| p.to_str())
+                            .unwrap_or("");
+                        if ctx.should_load_subdir(rel_path, root.to_str().unwrap_or("")) {
+                            subdirs.push(dir.to_path_buf());
+                        }
+                    } else {
+                        subdirs.push(dir.to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(subdirs)
+}
+
+/// Deliberately not inside the `#[cfg(unix)]` module above: `first_config_file` only inspects
+/// path components, so it behaves the same everywhere and is worth compiling on Windows too.
+#[cfg(all(test, unix))]
+mod follow_links_tests {
+    use std::os::unix::fs::symlink;
+
+    use super::follow_links;
+
+    #[test]
+    fn links_are_followed_from_where_they_really_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("repo/deep/er")).unwrap();
+        // a chain that only leaves the repository on its second link
+        symlink("../hop/inner", root.join("repo/deep/chain")).unwrap();
+        symlink("../outside", root.join("repo/hop")).unwrap();
+        assert_eq!(
+            follow_links(&root.join("repo/deep/chain")),
+            root.join("outside/inner")
+        );
+        // `..` is relative to where an earlier link lands, not to its name
+        symlink("deep/er", root.join("repo/short")).unwrap();
+        symlink("../../there", root.join("repo/deep/er/back")).unwrap();
+        assert_eq!(
+            follow_links(&root.join("repo/short/back")),
+            root.join("repo/there")
+        );
+        symlink("loop", root.join("repo/loop")).unwrap();
+        assert!(follow_links(&root.join("repo/loop/c")).starts_with(root.join("repo")));
+    }
+}
+
+#[cfg(test)]
+mod sparse_checkout_tests {
+    use super::*;
+
+    /// Git lists files with `/`, and the patterns are paths, which Windows
+    /// writes with `\`.
+    #[test]
+    fn config_roots_match_the_paths_git_lists() {
+        let patterns = [["apps", "web"], ["packages", "*"]].map(PathBuf::from_iter);
+        let filenames = ["mise.toml", ".config/mise/config.toml"].map(String::from);
+        for (skipped, root) in [
+            ("apps/web/mise.toml", Some("apps/web")),
+            ("packages/a/.config/mise/config.toml", Some("packages/a")),
+            ("mise.toml", Some("")),
+            ("apps/other/mise.toml", None),
+            ("packages/a/src/mise.toml", None),
+        ] {
+            let skipped = [PathBuf::from(skipped)];
+            assert_eq!(
+                config_root_of_skipped_file(&patterns, &filenames, &skipped),
+                root.map(PathBuf::from),
+                "{skipped:?}"
+            );
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod task_include_location_tests {
+    use super::*;
+
+    #[test]
+    fn a_walk_that_runs_out_is_not_a_complete_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let tasks = dir.path().join("tasks");
+        std::fs::create_dir_all(&tasks).unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(tasks.join(name), "").unwrap();
+        }
+        let target = dir.path().join("omitted");
+        std::os::unix::fs::symlink(&target, tasks.join("link")).unwrap();
+        // Task loading does not look here, so it does not count.
+        std::fs::create_dir_all(tasks.join(".git/objects")).unwrap();
+
+        assert_eq!(task_include_locations(&tasks, 3), None);
+        assert!(
+            task_include_locations(&tasks, 4)
+                .unwrap()
+                .contains(&follow_links(&target))
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_has_mise_config_with_glob_filenames() -> Result<()> {
+        let tmp = TempDir::new()?;
+        for pattern in [
+            ".config/mise/conf.d/*.toml",
+            ".mise/conf.d/*.toml",
+            "mise/conf.d/*.toml",
+        ] {
+            let confd = tmp.path().join(pattern.trim_end_matches("/*.toml"));
+            fs::create_dir_all(&confd)?;
+            fs::write(confd.join("tools.toml"), "[tools]\n")?;
+
+            assert!(has_mise_config_with_filenames(
+                tmp.path(),
+                &[pattern.to_string()]
+            ));
+        }
+
+        Ok(())
+    }
+}

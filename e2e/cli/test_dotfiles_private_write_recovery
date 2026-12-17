@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
 # Untracked preimages are temporary recovery material, never Git history.
 require_cmd git
 mkdir -p "$MISE_CONFIG_DIR"

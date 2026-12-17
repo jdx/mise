@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
 # Manual files use the ordinary parent commit, never a second saved history.
 require_cmd git
 

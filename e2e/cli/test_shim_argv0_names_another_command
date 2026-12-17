@@ -34,6 +34,11 @@ fi
 
 # bash's `exec -a` sets argv[0] for one command.
 assert "bash -c 'exec -a argv0-tool \"$mise_bin\" --version'" "$version"
+# A path to a link to this mise is a shim: OpenClaw resolves a shim's link, checks the file and
+# runs it with the shim's path as argv[0] (#16999).
+assert_contains "bash -c 'exec -a \"$shimdir/argv0-tool\" \"$mise_bin\" hello'" "fallback ran with: hello"
+# A path to another file names no shim of this mise.
+assert "bash -c 'exec -a \"$fallbackdir/argv0-tool\" \"$mise_bin\" --version'" "$version"
 if $has_zsh; then
   # Through `env`, as an AppImage hands it down: a zsh that sees `ARGV0=x zsh` uses it itself.
   assert "env ARGV0=argv0-tool zsh -fc 'mise --version'" "$version"

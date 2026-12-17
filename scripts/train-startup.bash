@@ -42,7 +42,6 @@ echo "node 22.17.0" >"$train_dir/proj/subdir/.tool-versions"
 
 # Fresh isolated state per pass puts cold paths and warmed-up paths in the
 # profile. LLVM_PROFILE_FILE may be empty for profilers other than rustc PGO.
-# shellcheck disable=SC2016 # the single-quoted script takes $bin/$proj as args
 train() {
 	local pass=$1
 	local root="$train_dir/state.$pass"

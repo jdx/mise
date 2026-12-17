@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Bootstrap records ordinary boundaries for explicitly tracked files only.
 # Temporary recovery data for untracked writes is never durable file history.
-# shellcheck disable=SC2016
 require_cmd git
 repository="$MISE_STATE_DIR/history/repo.git"
 mkdir -p "$MISE_CONFIG_DIR/dotfiles"

@@ -4,7 +4,6 @@
 # edit, is captured promptly once it settles, keeps its throttling across a
 # watcher restart, and is reported by `mise doctor` and `dotfiles status`
 # without either of them changing anything.
-# shellcheck disable=SC2016
 
 require_cmd git
 export MISE_EXPERIMENTAL=0

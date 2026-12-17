@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
 
-# shellcheck disable=SC2016
-
 cat <<'EOF' >mise.toml
 [bootstrap.mise_shell_activate]
 zsh = true

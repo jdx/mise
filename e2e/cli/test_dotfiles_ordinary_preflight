@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
 # Validate required template inputs even when configuration is not tracked.
 require_cmd git
 export MISE_HISTORY_NOTIFY=false

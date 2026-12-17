@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
 
 # The environment names a project .miserc.toml selects become the mise_env
 # template variable of every config, global config included. The file loads

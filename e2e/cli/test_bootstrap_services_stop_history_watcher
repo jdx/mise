@@ -10,7 +10,6 @@
 # A fake `systemctl` stands in for the user manager. `restart` runs the unit's
 # `ExecStart`, and `stop` signals that process and waits for it to exit, as
 # systemd does, killing it and recording the unit as failed after a timeout.
-# shellcheck disable=SC2016
 
 if [[ "$(uname)" != "Linux" ]]; then
   exit 0

@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
 # `mise dot files` lists a directory's files with whether each is tracked,
 # and why a covered file is left out.
 require_cmd git

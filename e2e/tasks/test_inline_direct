@@ -49,7 +49,6 @@ run = "missing-inline-command-12935"
 EOF
 
 # Deliberately pass dollar syntax literally, without shell expansion.
-# shellcheck disable=SC2016
 literal_arg='$literal'
 assert "mise run -q direct -- 'literal space' '$literal_arg' '*.rs'" "$(printf 'direct\n%s/child\nchild-env\nfirst\n--key=value\nliteral space\n%s\n*.rs' "$PWD" "$literal_arg")"
 # Native env really bypasses the PATH-provided sh (not just a shell exec-ing it).

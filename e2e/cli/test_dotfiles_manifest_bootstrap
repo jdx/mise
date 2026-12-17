@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
 # Fresh setup is driven by ordinary Git enrollment, not implicit config capture.
 require_cmd git
 require_cmd jq

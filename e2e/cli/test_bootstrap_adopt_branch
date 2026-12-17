@@ -4,7 +4,6 @@
 # keeps global config on `main`, a machine's variant on `laptop`, and a
 # setup repository's history on `history`; a tag or a missing branch is
 # refused, because an adopted repository is followed by pulling or syncing.
-# shellcheck disable=SC2016
 
 require_cmd git
 

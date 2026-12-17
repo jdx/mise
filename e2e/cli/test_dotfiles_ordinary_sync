@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
 # Manual synchronization publishes exactly the accumulated ordinary commits.
 require_cmd git
 origin="$PWD/ordinary-origin.git"

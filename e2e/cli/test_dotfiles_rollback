@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # `mise bootstrap dotfiles rollback` and `undo`: returning tracked files to the version a
 # checkpoint holds, selectively, with the previous state saved first.
-# shellcheck disable=SC2016
 
 require_cmd git
 

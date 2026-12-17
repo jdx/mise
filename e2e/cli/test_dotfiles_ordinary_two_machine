@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
 # A common Git ancestor is sufficient even without a per-machine sync baseline.
 require_cmd git
 export MISE_HISTORY_NOTIFY=false

@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+
+# A global config kept in a dotfiles repo is locked there as a project config
+# (sidecars in `.mise/locks/`) and copied to the global config dir, where mise
+# would choose `locks/`. Using it there must keep the recorded layout.
+export MISE_LOCKFILE=1
+
+src="$PWD/dotfiles/dot_config/mise"
+mkdir -p "$src" empty-global
+cat >"$src/config.toml" <<'EOF'
+[tools]
+"npm:cowsay" = "1.6.0"
+EOF
+MISE_CONFIG_DIR="$PWD/empty-global" mise -C "$src" lock
+assert_contains "cat '$src/mise.lock'" 'path = ".mise/locks/npm-cowsay/1.6.0"'
+
+cp -R "$src/." "$MISE_CONFIG_DIR/"
+cp "$src/mise.lock" before.lock
+mise -C empty-global install npm:cowsay
+mise lock --global npm:cowsay
+assert_succeed "cmp before.lock '$MISE_CONFIG_DIR/mise.lock'"
+assert_succeed "test ! -e '$MISE_CONFIG_DIR/locks'"
+assert_contains 'mise lock --global --sidecars' '.mise/locks)'
+
+# A new version locked from the global config dir joins the recorded layout.
+sed 's/1.6.0/1.5.0/' "$MISE_CONFIG_DIR/config.toml" >next.toml
+cp next.toml "$MISE_CONFIG_DIR/config.toml"
+mise lock --global npm:cowsay
+assert_contains "cat '$MISE_CONFIG_DIR/mise.lock'" 'path = ".mise/locks/npm-cowsay/1.5.0"'
+assert_succeed "test ! -e '$MISE_CONFIG_DIR/locks'"
+mise install --locked npm:cowsay
+
+# The other way: a lockfile written in the global layout keeps `locks/` when
+# locked as a project.
+rm -rf "$MISE_CONFIG_DIR/.mise" "$MISE_CONFIG_DIR/mise.lock"
+mise lock --global npm:cowsay
+assert_contains "cat '$MISE_CONFIG_DIR/mise.lock'" 'path = "locks/npm-cowsay/1.5.0"'
+rm -rf "$src"/{.mise,mise.lock}
+cp -R "$MISE_CONFIG_DIR/." "$src/"
+cp "$src/mise.lock" before.lock
+MISE_CONFIG_DIR="$PWD/empty-global" mise -C "$src" lock
+assert_succeed "cmp before.lock '$src/mise.lock'"
+assert_succeed "test ! -e '$src/.mise'"

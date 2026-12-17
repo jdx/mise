@@ -90,7 +90,6 @@ for cmd in 'mise hook-env -s bash' 'mise -q hook-env -s bash'; do
   # script -e exits with the status of the command it ran.
   output="$(on_pty "$cmd")" || fail "$cmd failed: $output"
   # The warning shows the hook reached the untrusted config and did not trust it.
-  # shellcheck disable=SC2016
   assert_contains_text "$output" 'mise.toml is not trusted, run `mise trust` to enable it'
   assert_not_contains_text "$output" "Trust them?"
   assert_not_contains_text "$output" "$notice"
