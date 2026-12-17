@@ -640,7 +640,7 @@ impl Doctor {
     }
 
     fn analyze_settings(&mut self) -> eyre::Result<()> {
-        match cmd!("mise", "settings").read() {
+        match cmd!(&*env::MISE_BIN, "settings").read() {
             Ok(settings) => {
                 info::section("settings", settings)?;
             }

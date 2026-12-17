@@ -907,10 +907,10 @@ reports that as a problem instead of skipping the check.
 
 `mise doctor` reports; it does not stop anything from running. Before it
 checks the files, it loads the configuration and its environment like any
-mise command, and in an activated shell it runs that shell to read its
-version. Run it in a job where restored tools are not yet on `PATH` or used
-by the configuration, and treat a failure as a reason to discard the cache,
-not just to repair it.
+mise command, and where mise is activated (`MISE_SHELL` is set) it runs
+`$SHELL --version`. Run it in a job where restored tools are not yet on
+`PATH`, used by the configuration, or named by `SHELL`, and treat a failure
+as a reason to discard the cache, not just to repair it.
 
 When a fresh install unpacks something other than a digest marked
 `tree_source = "mise-versions"`, the install is right: its artifacts passed
