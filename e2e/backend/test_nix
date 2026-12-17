@@ -58,6 +58,12 @@ assert_succeed "MISE_OFFLINE=1 mise install --locked --dry-run"
 
 # A strong but unrelated pin must not survive a normal or filtered generation.
 cp mise.lock expected.lock
+# An earlier catalog might not have shipped this build. Recheck negative
+# results as well as pins when regenerating from the selected catalog.
+sed '/^\[tools\./,$d' expected.lock >mise.lock
+echo 'unsupported_platforms = ["linux-x64", "macos-arm64"]' >>mise.lock
+assert_succeed "MISE_OFFLINE=1 mise lock --platform linux-x64,macos-arm64"
+assert_succeed "cmp expected.lock mise.lock"
 sed 's/v1-sha256:./v1-sha256:X/g' expected.lock >mise.lock
 assert_fail_contains "MISE_OFFLINE=1 mise install --locked --dry-run" "Nix record"
 sed '/nix_record/d' expected.lock >mise.lock
