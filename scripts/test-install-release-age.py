@@ -249,6 +249,86 @@ class ReleaseAgeTests(unittest.TestCase):
             self.assertIn("sleep 15", result.stderr)
 
 
+class LibcDetectionTests(unittest.TestCase):
+    """get_arch must detect musl without probing a missing /bin/ls."""
+
+    def get_arch(self, ldd_musl=False, **variables):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "ldd.log"
+            log.touch()
+            ldd = Path(tmp) / "ldd"
+            ldd.write_text(
+                "#!/bin/sh\n"
+                'echo "$1" >>"$LDD_LOG"\n'
+                'if [ "$1" = "/bin/ls" ]; then\n'
+                '  echo "ldd: /bin/ls: No such file or directory" >&2\n'
+                "  exit 1\n"
+                "fi\n"
+                'if [ "${LDD_MUSL-}" = 1 ]; then\n'
+                "  echo '	/lib/ld-musl-x86_64.so.1 (0x1)'\n"
+                "else\n"
+                "  echo '	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x1)'\n"
+                "fi\n"
+            )
+            ldd.chmod(0o755)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("MISE_")}
+            env.update(
+                PATH=f"{tmp}:{env.get('PATH', '')}",
+                LDD_LOG=str(log),
+                LDD_MUSL="1" if ldd_musl else "0",
+            )
+            env.update(variables)
+            result = subprocess.run(
+                [
+                    "sh",
+                    "-c",
+                    SCRIPT
+                    + """
+                    uname() {
+                      case "$1" in
+                        -m) echo x86_64 ;;
+                        -o) echo "${UNAME_O:-GNU/Linux}" ;;
+                        *) command uname "$@" ;;
+                      esac
+                    }
+                    get_arch
+                    """,
+                ],
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            return result, log.read_text().splitlines()
+
+    def test_glibc_probe_does_not_print_missing_bin_ls(self):
+        result, probed = self.get_arch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "x64")
+        self.assertNotIn("/bin/ls", probed)
+        self.assertNotIn("No such file or directory", result.stderr)
+        self.assertEqual(result.stderr, "")
+
+    def test_musl_probe_selects_musl_build(self):
+        result, probed = self.get_arch(ldd_musl=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "x64-musl")
+        self.assertNotIn("/bin/ls", probed)
+        self.assertNotIn("No such file or directory", result.stderr)
+
+    def test_install_musl_override_skips_probe(self):
+        result, probed = self.get_arch(MISE_INSTALL_MUSL="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "x64-musl")
+        self.assertEqual(probed, [])
+
+    def test_android_selects_musl_without_probe(self):
+        result, probed = self.get_arch(UNAME_O="Android")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "x64-musl")
+        self.assertEqual(probed, [])
+
+
 MIRROR = "https://mise.jdx.dev"
 GITHUB = "https://github.com/jdx/mise/releases/download"
 
