@@ -1575,13 +1575,9 @@ mod tests {
             .registry_deprecation()
             .unwrap();
         assert_eq!(short, "actionlint");
-        assert!(reason.contains("jactionlint"), "{reason}");
+        assert!(reason.contains("arbitre"), "{reason}");
 
-        assert!(
-            BackendArg::from("jactionlint")
-                .registry_deprecation()
-                .is_none()
-        );
+        assert!(BackendArg::from("arbitre").registry_deprecation().is_none());
         // a plugin that takes over the shorthand installs something else
         let overridden = BackendArg::new(
             "actionlint".to_string(),

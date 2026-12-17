@@ -314,6 +314,9 @@ it in CI to warm a tool cache for the whole repository:
 MISE_ENV=ci mise install --monorepo
 ```
 
+The monorepo root's own tools are included too, so `config_roots` does not need to
+list `"."`.
+
 Pass tool names to install only those tools, keeping every configured version:
 
 ```sh
@@ -321,8 +324,10 @@ mise install --monorepo node
 ```
 
 Add `--include-task-tools` to also install the tools that tasks declare in their
-own `tools`. `mise ls --monorepo` lists the same union, which helps when you
-build CI cache keys or check which config roots contribute a tool.
+own `tools`. `mise ls --monorepo` lists the tools of the config roots, which helps
+when you check which config roots contribute a tool. It leaves out a root version
+that every config root overrides, while `install` still installs it, so do not use
+it alone for CI cache keys.
 
 ## Lockfiles
 

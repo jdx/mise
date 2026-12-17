@@ -362,7 +362,12 @@ pub(crate) async fn resolve_vars_from_config_files(
         EnvResolveOptions {
             vars: true,
             tools: ToolsFilter::NonToolsOnly,
-            warn_on_missing_required: false,
+            // A view of another directory tolerates a required var that only
+            // the current one supplies, keeping the vars that do resolve.
+            warn_on_missing_required: config
+                .dir_view
+                .as_ref()
+                .is_some_and(|view| view.tolerate_missing_required),
         },
     )
     .await
