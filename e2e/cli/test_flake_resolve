@@ -10,6 +10,7 @@ case "$MISE_PLATFORM" in
 esac
 require_cmd git
 export MISE_EXPERIMENTAL=1 MISE_OFFLINE=1 MISE_LOCKFILE=1
+chmod 700 "$HOME"
 export MISE_CACHE_DIR="$PWD/cache"
 mkdir -p repo/src
 cd repo
@@ -51,9 +52,15 @@ unset CI GITHUB_ACTIONS GITHUB_ACTION
 assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise flake resolve" "not in the Git index"
 git add flake.nix
 assert_fail_contains "mise flake resolve" "untrusted flake project"
+assert_fail_contains "mise flake run .#demo -- --flag" "untrusted flake project"
 assert_succeed "mise trust ."
 assert_fail_contains "MISE_EXPERIMENTAL=0 mise flake resolve" "experimental"
 assert_fail_contains "MISE_SAFE=1 mise flake resolve" "safe mode"
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise flake run .#demo" "experimental"
+assert_fail_contains "MISE_SAFE=1 mise flake run .#demo" "safe mode"
+assert_fail "mise flake run .#bad"
+assert_fail_contains "cd src && mise flake run -- --flag" "missing signed flake app receipt"
+assert_fail_contains "mise flake run" "missing signed flake app receipt"
 assert_contains "mise flake resolve" "flake-tool"
 assert_contains "mise flake resolve .#other" "other-tool"
 assert_contains "mise flake resolve --app" "starter/bin/start"

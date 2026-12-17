@@ -756,6 +756,9 @@ export const commands: { [key: string]: Command } = {
       resolve: {
         hide: false,
       },
+      run: {
+        hide: false,
+      },
     },
   },
   fmt: {

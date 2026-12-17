@@ -678,10 +678,13 @@ Run a command with mise's tools and environment
 .RE
 .TP
 \fBflake\fR
-[experimental] Inspect a local Nix flake without installing Nix
+[experimental] Inspect or run a local flake without installing Nix
 .TP
 \fBflake resolve\fR
 [experimental] Resolve a package, app or development shell to its Nix store paths
+.TP
+\fBflake run\fR
+[experimental] Run a trusted local flake app from the signed Nix cache
 .TP
 \fBfmt\fR
 Format mise TOML configuration
@@ -7216,7 +7219,7 @@ mise x \-\-deny\-net \-\- npm run build
 mise x \-\-secrets GH_TOKEN \-\- gh release list
 .RE
 .SH "MISE FLAKE"
-[experimental] Inspect a local Nix flake without installing Nix
+[experimental] Inspect or run a local flake without installing Nix
 .PP
 \fBUsage:\fR mise flake [OPTIONS] <COMMAND>
 .PP
@@ -7273,6 +7276,42 @@ Inspect a named development shell
 .PP
 .RS 4
 mise flake resolve .#ci \-\-dev\-shell \-\-json
+.RE
+.SH "MISE FLAKE RUN"
+[experimental] Run a trusted local flake app from the signed Nix cache
+
+Selects an app for this host. The first run needs its output and runtime
+dependencies in cache.nixos.org. Subsequent runs verify the stored objects
+and signed receipt offline. No builders or shell hooks run. The app runs
+with your permissions in the current working directory.
+.PP
+\fBUsage:\fR mise flake run [OPTIONS] [<FLAKE>] [<ARGS>] ...
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBArguments:\fR
+.PP
+.TP
+\fB<FLAKE>\fR
+Local directory with an optional #name (defaults to the nearest flake)
+.TP
+\fB<ARGS>\fR
+Arguments passed directly to the selected executable
+\fBExamples:\fR
+.PP
+Run the default app
+.PP
+.RS 4
+mise flake run \-\- \-\-version
+.RE
+.PP
+Run a named app
+.PP
+.RS 4
+mise flake run .#demo \-\- \-\-version
 .RE
 .SH "MISE FMT"
 Format mise TOML configuration
