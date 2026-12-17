@@ -639,6 +639,7 @@ pub(super) struct CascadedTaskConfig {
     pub(super) task_config: TaskConfig,
     pub(super) inputs: ResolvedTaskInputs,
     pub(super) includes_root: PathBuf,
+    pub(super) includes_source: Option<PathBuf>,
     pub(super) excludes_root: PathBuf,
 }
 
@@ -677,13 +678,14 @@ fn merge_cascaded_task_config(
     }) {
         cascaded.task_config.global_pass_through_env = global_pass_through_env;
     }
-    if let Some((includes, root)) = first_task_config_list(configs, |cf| entries.includes(cf))? {
+    if let Some((includes, cf)) = first_task_config_list(configs, |cf| entries.includes(cf))? {
         cascaded.task_config.includes = Some(includes);
-        cascaded.includes_root = root;
+        cascaded.includes_root = cf.config_root();
+        cascaded.includes_source = Some(cf.get_path().to_owned());
     }
-    if let Some((excludes, root)) = first_task_config_list(configs, |cf| entries.excludes(cf))? {
+    if let Some((excludes, cf)) = first_task_config_list(configs, |cf| entries.excludes(cf))? {
         cascaded.task_config.excludes = Some(excludes);
-        cascaded.excludes_root = root;
+        cascaded.excludes_root = cf.config_root();
     }
     Ok(())
 }
@@ -734,16 +736,15 @@ impl TaskConfigEntries {
     }
 }
 
-/// The first list that `list` finds among `configs`, highest precedence first, with the root
-/// of the config that sets it.
-pub(super) fn first_task_config_list(
-    configs: &[&Arc<dyn ConfigFile>],
+/// The highest-precedence list and the exact config that declared it.
+pub(super) fn first_task_config_list<'a>(
+    configs: &'a [&Arc<dyn ConfigFile>],
     list: impl Fn(&Arc<dyn ConfigFile>) -> Result<Option<Vec<String>>>,
-) -> Result<Option<(Vec<String>, PathBuf)>> {
+) -> Result<Option<(Vec<String>, &'a dyn ConfigFile)>> {
     configs
         .iter()
         .find_map(|cf| match list(cf) {
-            Ok(Some(entries)) => Some(Ok((entries, cf.config_root()))),
+            Ok(Some(entries)) => Some(Ok((entries, cf.as_ref()))),
             Ok(None) => None,
             Err(err) => Some(Err(err)),
         })
@@ -811,6 +812,7 @@ pub(super) fn cascade_through_root(
                 task_config: TaskConfig::default(),
                 inputs: ResolvedTaskInputs::default(),
                 includes_root: root.to_path_buf(),
+                includes_source: None,
                 excludes_root: root.to_path_buf(),
             });
         }

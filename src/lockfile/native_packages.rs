@@ -293,7 +293,12 @@ pub(super) fn trusted_inherited_local(
                         .iter()
                         .all(|path| trusted(path))
                     && if task.remote_include.is_some() {
-                        config.pins_included_task_packages(task, &file, overlay)
+                        task.remote_include_config.as_deref().is_some_and(|source| {
+                            !crate::config::is_global_config(source)
+                                && project_by_name(&file).starts_with(project_by_name(source))
+                                && trusted(source)
+                                && config.pins_included_task_packages(task, source, overlay)
+                        })
                     } else {
                         trusted(&task.config_source)
                     }

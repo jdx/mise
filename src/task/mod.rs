@@ -233,6 +233,8 @@ pub struct Task {
     pub secrets: Option<crate::secrets::TaskSecrets>,
     /// The `git::` or `oci::` include this task was loaded through, if any.
     pub(crate) remote_include: Option<String>,
+    /// The config that supplied the effective remote include list.
+    pub(crate) remote_include_config: Option<PathBuf>,
     /// The task's own env values that use `{{ secrets.X }}`, recorded when the config is
     /// loaded. They are not rendered with the rest of the env: the executor renders them just
     /// before spawn. Env that arrives later (dependency and run-entry env) is never recorded,
@@ -759,6 +761,7 @@ impl Default for Task {
             daemons: None,
             secrets: None,
             remote_include: None,
+            remote_include_config: None,
             late_secret_env: vec![],
             depends_post: vec![],
             wait_for: vec![],

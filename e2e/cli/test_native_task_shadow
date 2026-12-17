@@ -73,6 +73,23 @@ assert_contains "cat mise.local.lock" "task:included"
 assert_succeed "mise install --locked"
 assert_contains "mise run a" "inherited-a"
 
+# The effective config must declare the literal pin. A shadowed base
+# declaration cannot vouch for the same URL rendered by an override.
+export FIXTURE_INCLUDE="$url"
+printf '[task_config]\nincludes=["{{ env.FIXTURE_INCLUDE }}"]\n' >mise.dev.toml
+assert_fail_contains "MISE_ENV=dev mise install --locked" "missing or stale"
+
+# An environment override or cascading ancestor can supply the include
+# while the base file still owns the local task lock.
+cp base.toml mise.toml
+printf '[task_config]\nincludes=["%s"]\n' "$url" >mise.dev.toml
+assert_succeed "MISE_ENV=dev mise install --locked"
+assert_contains "MISE_ENV=dev mise run a" "inherited-a"
+printf '[task_config]\ncascade=true\nincludes=["%s"]\n' "$url" >../mise.toml
+assert_succeed "mise install --locked"
+assert_contains "mise run a" "inherited-a"
+: >../mise.toml
+
 # A moving ref, even if currently resolving to the same revision, cannot vouch.
 git -C upstream.git tag moving
 cp base.toml mise.toml

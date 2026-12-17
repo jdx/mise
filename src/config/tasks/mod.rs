@@ -102,13 +102,13 @@ impl Config {
             .collect()
     }
 
-    /// A remote include cannot vouch for its cache file. The trusted owner
-    /// must name the immutable source literally, and its local template must
+    /// A remote include cannot vouch for its cache file. The trusted config
+    /// must name the immutable source literally, and the local template must
     /// supply the entire package declaration without remote overrides.
     pub(crate) fn pins_included_task_packages(
         &self,
         task: &Task,
-        owner: &Path,
+        declaring_config: &Path,
         overlay: &Path,
     ) -> bool {
         let (Some(source), Some(name)) = (&task.remote_include, &task.extends) else {
@@ -117,7 +117,7 @@ impl Config {
         super::remote_include::is_pinned(source)
             && self
                 .config_files
-                .get(owner)
+                .get(declaring_config)
                 .and_then(|cf| cf.task_config().includes.as_ref())
                 .is_some_and(|includes| includes.contains(source))
             && self.config_files.get(overlay).is_some_and(|cf| {
@@ -1357,6 +1357,7 @@ fn resolve_task_include_plan(
     let require_local_task_include_trust = require_task_include_trust
         || (!is_global && Settings::try_get().is_ok_and(|settings| settings.paranoid.config()));
     let (excludes, excludes_root) = first_task_config_list(configs, |cf| entries.excludes(cf))?
+        .map(|(excludes, cf)| (excludes, cf.config_root()))
         .or_else(|| {
             cascaded_task_config.and_then(|tc| {
                 tc.task_config
@@ -1525,6 +1526,14 @@ async fn load_task_sources_from_configs(
                 .collect()
         };
         let remote = is_remote_task_include(include).then(|| include.clone());
+        // For a cascaded list precedence is below every config at this root.
+        // Its original config, not the task's lock owner, supplied the pin.
+        let remote_config = remote.as_ref().and_then(|_| {
+            configs
+                .get(include_config_precedence)
+                .map(|cf| cf.get_path())
+                .or_else(|| cascaded_task_config?.includes_source.as_deref())
+        });
         let require_trust = if remote.is_some() {
             require_task_include_trust
         } else {
@@ -1550,6 +1559,7 @@ async fn load_task_sources_from_configs(
             .await?;
             for task in &mut loaded {
                 task.remote_include = remote.clone();
+                task.remote_include_config = remote_config.map(Path::to_owned);
                 // Both task kinds are reachable only because some config's
                 // `task_config.includes` named this path, so both answer to that
                 // config's precedence when an inline block claims their name.
