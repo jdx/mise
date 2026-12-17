@@ -73,5 +73,5 @@ cat >>"$MISE_CONFIG_DIR/config.toml" <<TOML
 "~/.later" = { mode = "track" }
 TOML
 assert_succeed 'mise dot save'
-sed -i 's|^"~/.later" = { mode = "track" }|"~/.later" = { mode = "track", encrypt = true }|' "$MISE_CONFIG_DIR/config.toml"
+sed -i.bak 's|^"~/.later" = { mode = "track" }|"~/.later" = { mode = "track", encrypt = true }|' "$MISE_CONFIG_DIR/config.toml"
 assert_succeed 'mise dot conflicts'
