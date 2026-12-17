@@ -23,6 +23,38 @@ const FLOOR: &str = "2:af005a45c426eaee48da643bb5a19c0ff30df4bfde7079dd3e174e46d
 const INDEX: &str = "nix-index";
 const MARKER: &str = "nix-index.initialized";
 
+pub(super) fn check_entry(info: Option<&super::PlatformInfo>) -> Result<()> {
+    fn digest(value: Option<&str>, prefix: &str) -> bool {
+        value.and_then(|s| s.strip_prefix(prefix)).is_some_and(|s| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+    }
+    let info = info.ok_or_else(|| eyre::eyre!("missing Nix lock entry"))?;
+    ensure!(
+        digest(info.nix_record.as_deref(), "v1-sha256:"),
+        "missing or invalid Nix record in mise.lock"
+    );
+    ensure!(
+        digest(info.checksum.as_deref(), "sha256:"),
+        "missing or invalid Nix catalog checksum in mise.lock"
+    );
+    if let Some(url) = &info.url {
+        let hash = url
+            .strip_prefix(super::CACHE)
+            .and_then(|s| s.strip_prefix('/'))
+            .and_then(|s| s.strip_suffix(".narinfo"));
+        ensure!(
+            hash.is_some_and(|h| h.len() == 32
+                && h.bytes()
+                    .all(|b| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&b))),
+            "invalid Nix cache URL in mise.lock"
+        );
+    }
+    Ok(())
+}
+
 fn now() -> io::Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)

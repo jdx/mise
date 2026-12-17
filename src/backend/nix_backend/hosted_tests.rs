@@ -9,6 +9,33 @@ fn state() -> tempfile::TempDir {
 }
 
 #[test]
+fn hosted_check_requires_complete_digests_and_a_canonical_cache_url() {
+    let mut pin = crate::backend::nix_backend::Output::lookup("jq", "linux-x64")
+        .unwrap()
+        .lock();
+    assert!(check_entry(None).is_err());
+    check_entry(Some(&pin)).unwrap();
+    let url = pin.url.take().unwrap();
+    check_entry(Some(&pin)).unwrap();
+    for bad in [
+        format!("{url}?other"),
+        url.replace(".org/", ".org//"),
+        url.replace("m3y", "e3y"),
+    ] {
+        pin.url = Some(bad);
+        assert!(check_entry(Some(&pin)).is_err());
+    }
+    pin.url = None;
+    let checksum = pin.checksum.take();
+    assert!(check_entry(Some(&pin)).is_err());
+    pin.checksum = Some("sha256:abcd".into());
+    assert!(check_entry(Some(&pin)).is_err());
+    pin.checksum = checksum;
+    pin.nix_record = Some(format!("v1-sha256:{}", "z".repeat(64)));
+    assert!(check_entry(Some(&pin)).is_err());
+}
+
+#[test]
 fn first_use_is_serialized_and_offline_reads_never_bootstrap() {
     let tmp = state();
     let state = tmp.path().join("state");

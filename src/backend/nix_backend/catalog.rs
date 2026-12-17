@@ -90,6 +90,7 @@ impl Source {
 
 pub(super) struct Output {
     pub(super) record: InstallRecord,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     source: Source,
     key: String,
     platform: &'static str,
@@ -118,6 +119,27 @@ fn identity(record: &InstallRecord) -> Result<String> {
         "v1-sha256:{}",
         hex::encode(Sha256::digest(serde_json::to_vec(record)?))
     ))
+}
+
+/// `mise lock --check` runs offline, including on a fresh checkout. The
+/// hosted catalog is authenticated during install preparation and the
+/// selected record is checked again under the publication lock.
+pub(super) fn check_entry(
+    name: &str,
+    platform: &str,
+    version: &str,
+    info: Option<&PlatformInfo>,
+) -> Result<()> {
+    match Source::configured()? {
+        Source::Embedded => {
+            Output::select(Source::Embedded, name, platform, Some(version))?.check_lock(info)
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Source::Hosted => {
+            target(name, platform)?;
+            super::hosted::check_entry(info)
+        }
+    }
 }
 
 impl Output {
@@ -178,6 +200,7 @@ impl Output {
                 record,
                 key,
                 platform,
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 source,
             })
         })

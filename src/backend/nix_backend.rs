@@ -132,8 +132,9 @@ impl Backend for NixBackend {
         platform: &str,
         locked: Option<&PlatformInfo>,
     ) -> Option<eyre::Report> {
-        self.output(&tv.version, platform)
-            .and_then(|o| o.check_lock(locked))
+        Settings::get()
+            .ensure_experimental(mise_config::experimental::NIX.what)
+            .and_then(|()| catalog::check_entry(&self.tool_name(), platform, &tv.version, locked))
             .err()
     }
 
