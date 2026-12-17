@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use eyre::{Result, bail};
 use indexmap::IndexMap;
@@ -6,7 +6,7 @@ use indexmap::IndexMap;
 use crate::config::config_file::{self, ConfigFile, mise_toml::MiseToml};
 use crate::config::settings::SettingsExt;
 use crate::config::{
-    Config, ConfigPathOptions, Settings, global_config_path, is_global_config, is_system_config,
+    Config, ConfigPathOptions, Settings, is_global_config_by_name, is_system_config,
     resolve_target_config_path,
 };
 use crate::file::{display_path, same_file};
@@ -113,7 +113,7 @@ impl SkillsRemove {
         if let Some(path) = plan
             .keys()
             .next()
-            .filter(|p| self.path.is_some() && !is_global_file(p))
+            .filter(|p| self.path.is_some() && !is_global_config_by_name(p))
         {
             config = enter_project_of(path, config).await?;
         }
@@ -138,7 +138,7 @@ impl SkillsRemove {
                 display_path(path),
                 names.join(", ")
             );
-            if is_global_file(path) {
+            if is_global_config_by_name(path) {
                 global = true;
             } else {
                 project = true;
@@ -184,14 +184,4 @@ impl SkillsRemove {
         }
         Ok(())
     }
-}
-
-/// A global config file, including one of another environment that is not
-/// loaded, such as `config.staging.toml`.
-fn is_global_file(path: &Path) -> bool {
-    is_global_config(path)
-        || path
-            .parent()
-            .zip(global_config_path().parent())
-            .is_some_and(|(a, b)| same_file(a, b))
 }
