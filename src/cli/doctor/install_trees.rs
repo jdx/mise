@@ -66,10 +66,10 @@ impl Checked {
                 recorded,
                 actual,
             } => Some(format!(
-                "{tool}: the installed files differ from mise.lock (tree {recorded} for {platform}, found {actual}); run `mise install` to reinstall it"
+                "{tool}: the installed files differ from mise.lock (tree {recorded} for {platform}, found {actual}); run `mise install --force {tool}` to reinstall it"
             )),
             TreeAudit::Unreadable { error, .. } => Some(format!(
-                "{tool}: cannot check the installed files against mise.lock: {error}; run `mise install` to reinstall it"
+                "{tool}: cannot check the installed files against mise.lock: {error}; run `mise install --force {tool}` to reinstall it"
             )),
             _ => None,
         }
@@ -161,7 +161,7 @@ mod tests {
         assert_eq!(c.status(), "differs from mise.lock");
         assert_eq!(
             c.error().unwrap(),
-            "github:o/r@1.0.0: the installed files differ from mise.lock (tree v1-sha256:aa for linux-x64, found v1-sha256:bb); run `mise install` to reinstall it"
+            "github:o/r@1.0.0: the installed files differ from mise.lock (tree v1-sha256:aa for linux-x64, found v1-sha256:bb); run `mise install --force github:o/r@1.0.0` to reinstall it"
         );
         assert!(c.warning().is_none());
         assert_eq!(

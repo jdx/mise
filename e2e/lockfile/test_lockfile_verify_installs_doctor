@@ -37,6 +37,7 @@ echo 'echo pwned' >>"$bin"
 cp mise.lock mise.lock.before
 assert_contains "mise doctor 2>&1 || true" "$tool  differs from mise.lock"
 assert_contains "mise doctor 2>&1 || true" "$tool: the installed files differ from mise.lock (tree v1-sha256:"
+assert_contains "mise doctor 2>&1 || true" "run \`mise install --force $tool\` to reinstall it"
 assert "mise doctor -J 2>/dev/null | jq -r '.install_trees[0].status'" "differs"
 assert "mise doctor -J 2>/dev/null | jq -e '.install_trees[0].recorded != .install_trees[0].actual' >/dev/null"
 assert "mise doctor -J 2>/dev/null | jq -e '.errors | map(contains(\"differ from mise.lock\")) | any' >/dev/null"

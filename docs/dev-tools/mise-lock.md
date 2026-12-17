@@ -875,7 +875,8 @@ one it could not check. `mise install --verify` checks once without the setting,
 and `mise lock --verify` records the digests once without it.
 
 To check without changing anything, run `mise doctor` with the setting on.
-Its `install_trees` section lists each installed tool with what it found, and
+Its `install_trees` section lists each installed version in the current
+toolset with what it found, and
 it fails, without reinstalling anything or writing `mise.lock`, when a tool's
 files differ. Use it in CI to stop a build instead of repairing the tools:
 
@@ -893,7 +894,7 @@ install_trees:
 
 1 problem found:
 
-1. github:BurntSushi/ripgrep@14.1.1: the installed files differ from mise.lock (tree v1-sha256:b886… for linux-x64, found v1-sha256:3f1a…); run `mise install` to reinstall it
+1. github:BurntSushi/ripgrep@14.1.1: the installed files differ from mise.lock (tree v1-sha256:b886… for linux-x64, found v1-sha256:3f1a…); run `mise install --force github:BurntSushi/ripgrep@14.1.1` to reinstall it
 ```
 
 `mise doctor --json` reports the same as `install_trees`, one object per tool
