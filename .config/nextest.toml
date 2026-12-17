@@ -179,6 +179,13 @@ inherits = "ci"
 # every core while the other jobs are compiling or launching test processes.
 test-threads = 3
 slow-timeout = { period = "500ms", terminate-after = 4 }
+# A stall here comes in bursts that can outlast the single retry `ci` allows: on
+# 2026-12-17 five tests stalled together, and the retries of two of them (one
+# started 1s after the first attempt ended) landed inside the same burst, so a
+# 40ms test timed out on both attempts. Wait longer between attempts and allow
+# a second one. A test whose own work is over budget still fails every attempt,
+# and a test that passes only on retry is still listed as FLAKY.
+retries = { backoff = "fixed", count = 2, delay = "3s" }
 
 # These two are pure CPU work (one reads every Rust source file, the other
 # parses lists a few megabytes long) and take 0.8-0.9s on the Namespace runner.
