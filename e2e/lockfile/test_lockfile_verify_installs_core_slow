@@ -81,6 +81,14 @@ assert_contains "mise x -- go version" "go1.23.4"
 printf '#!/bin/sh\n' >"$go_path/bin/gopls"
 chmod +x "$go_path/bin/gopls"
 assert_fail_contains "MISE_GO_SET_GOBIN=0 mise install" "a reinstall would delete bin/gopls"
+assert_fail_contains "MISE_GO_SET_GOBIN=0 mise install --dry-run" "would not be replaced"
 assert "test -x '$go_path/bin/gopls' && echo kept" "kept"
+# So is a GOPATH left in the install, once it no longer points there.
+rm "$go_path/bin/gopls"
+mkdir -p "$go_path/gopath/pkg/mod"
+assert_fail_contains "MISE_GO_SET_GOBIN=0 mise install" "a reinstall would delete gopath"
+# GOPATH set with `go env -w` counts like the environment's.
+assert_contains "MISE_GO_SET_GOBIN=0 mise x -- go env -w GOPATH='$go_path/gopath' && MISE_GO_SET_GOBIN=0 mise install 2>&1" "is not verified: GOPATH is inside it"
+MISE_GO_SET_GOBIN=0 mise x -- go env -u GOPATH
 MISE_GO_SET_GOBIN=0 mise install --force go
 assert_contains "MISE_GO_SET_GOBIN=0 mise install 2>&1" "1 installed tool matches mise.lock"

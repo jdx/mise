@@ -426,24 +426,41 @@ impl Backend for GoPlugin {
         None
     }
 
-    /// Commands in `bin` that the Go archive does not ship, and the
-    /// `packages` directory `go.set_gopath` fills: what `go install` put there
-    /// before verification was turned on, or through a `GOBIN` mise could not
-    /// see. A tree mismatch fails rather than deleting them.
+    /// What `go install` and module downloads may have put in the install,
+    /// before verification was turned on or through a `GOBIN` or `GOPATH`
+    /// mise could not see: commands in `bin` the Go archive does not ship,
+    /// the module cache a `GOPATH` here keeps in `pkg`, and anything at the
+    /// top that is not part of a Go archive, such as the `packages` directory
+    /// `go.set_gopath` fills or a `GOPATH` of the user's. A tree mismatch
+    /// fails rather than deleting them.
     fn install_tree_kept_files(&self, tv: &ToolVersion) -> Option<String> {
         let install = tv.install_path();
-        let mut kept: Vec<String> = std::fs::read_dir(install.join("bin"))
+        let names = |dir: &Path| -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let mut kept: Vec<String> = names(&install)
             .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| !ARCHIVE_COMMANDS.contains(&name.as_str()))
-            .map(|name| format!("bin/{name}"))
+            .filter(|name| !ARCHIVE_TOP.contains(&name.as_str()) && !name.starts_with(".mise"))
             .collect();
-        kept.sort();
-        if install.join("packages").exists() {
-            kept.push("packages".to_string());
-        }
+        kept.extend(
+            names(&install.join("bin"))
+                .into_iter()
+                .filter(|name| !ARCHIVE_COMMANDS.contains(&name.as_str()))
+                .map(|name| format!("bin/{name}")),
+        );
+        kept.extend(
+            ["pkg/mod", "pkg/sumdb"]
+                .into_iter()
+                .filter(|path| install.join(path).exists())
+                .map(str::to_string),
+        );
         if kept.is_empty() {
             return None;
         }
@@ -511,16 +528,75 @@ impl Backend for GoPlugin {
 /// The commands a Go archive has in `bin` (`godoc` until Go 1.13).
 const ARCHIVE_COMMANDS: &[&str] = &["go", "gofmt", "godoc"];
 
+/// What a Go archive has at its top, in any release since Go 1.
+const ARCHIVE_TOP: &[&str] = &[
+    "AUTHORS",
+    "CONTRIBUTING.md",
+    "CONTRIBUTORS",
+    "LICENSE",
+    "PATENTS",
+    "README",
+    "README.md",
+    "SECURITY.md",
+    "VERSION",
+    "api",
+    "bin",
+    "codereview.cfg",
+    "doc",
+    "favicon.ico",
+    "go.env",
+    "include",
+    "lib",
+    "misc",
+    "pkg",
+    "robots.txt",
+    "src",
+    "test",
+];
+
 /// `key` as `go` would get it: from the config's `[env]`, when it has been
-/// resolved, or else from the environment mise started in.
+/// resolved, from the environment mise started in, or from the file
+/// `go env -w` writes.
 fn go_env(key: &str) -> Option<String> {
-    crate::config::Config::maybe_get()
-        .and_then(|config| {
-            config
-                .env_results_cached()
-                .and_then(|results| results.env.get(key).map(|(value, _)| value.clone()))
-        })
-        .or_else(|| env::PRISTINE_ENV.get(key).cloned())
+    let from_env = |key: &str| {
+        crate::config::Config::maybe_get()
+            .and_then(|config| {
+                config
+                    .env_results_cached()
+                    .and_then(|results| results.env.get(key).map(|(value, _)| value.clone()))
+            })
+            .or_else(|| env::PRISTINE_ENV.get(key).cloned())
+            .filter(|value| !value.is_empty())
+    };
+    from_env(key).or_else(|| {
+        let file = match from_env("GOENV") {
+            Some(off) if off == "off" => return None,
+            Some(file) => PathBuf::from(file),
+            None => go_config_dir()?.join("go").join("env"),
+        };
+        persisted_go_env(&file::read_to_string(file).ok()?, key)
+    })
+}
+
+/// Go's `os.UserConfigDir()`, under which `go env -w` keeps its file.
+fn go_config_dir() -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        return Some(env::HOME.join("Library/Application Support"));
+    }
+    env::PRISTINE_ENV
+        .get("XDG_CONFIG_HOME")
+        .filter(|dir| Path::new(dir).is_absolute())
+        .map(PathBuf::from)
+        .or_else(|| Some(env::HOME.join(".config")))
+}
+
+/// `key` in a file `go env -w` wrote: one `KEY=value` a line.
+fn persisted_go_env(body: &str, key: &str) -> Option<String> {
+    body.lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(k, _)| k.trim() == key)
+        .map(|(_, value)| value.trim().to_string())
+        .next_back()
         .filter(|value| !value.is_empty())
 }
 
@@ -844,19 +920,41 @@ mod tests {
             std::fs::write(dir.path().join("bin").join(name), "").unwrap();
         }
         assert_eq!(backend.install_tree_kept_files(&tv), None);
+        // The archive's own files and mise's records are not kept.
+        for path in [
+            "src/fmt/print.go",
+            "pkg/tool/x",
+            "VERSION",
+            ".mise-install.toml",
+        ] {
+            std::fs::create_dir_all(dir.path().join(path).parent().unwrap()).unwrap();
+            std::fs::write(dir.path().join(path), "").unwrap();
+        }
+        assert_eq!(backend.install_tree_kept_files(&tv), None);
         std::fs::write(dir.path().join("bin/gopls"), "").unwrap();
-        std::fs::create_dir(dir.path().join("packages")).unwrap();
+        for path in ["packages", "gopath/bin", "pkg/mod/cache"] {
+            std::fs::create_dir_all(dir.path().join(path)).unwrap();
+        }
         assert_eq!(
             backend.install_tree_kept_files(&tv).as_deref(),
-            Some("bin/gopls, packages")
+            Some("gopath, packages, bin/gopls, pkg/mod")
         );
         for i in 0..6 {
             std::fs::write(dir.path().join(format!("bin/tool{i}")), "").unwrap();
         }
         assert_eq!(
             backend.install_tree_kept_files(&tv).as_deref(),
-            Some("bin/gopls, bin/tool0, bin/tool1, bin/tool2, bin/tool3 and 3 more")
+            Some("gopath, packages, bin/gopls, bin/tool0, bin/tool1 and 5 more")
         );
+    }
+
+    #[test]
+    fn go_env_w_values_are_read_from_its_file() {
+        let body = "GOPATH=/a\nGOBIN = /b \nGOPATH=/c\nGOPRIVATE=\n";
+        assert_eq!(persisted_go_env(body, "GOPATH").as_deref(), Some("/c"));
+        assert_eq!(persisted_go_env(body, "GOBIN").as_deref(), Some("/b"));
+        assert_eq!(persisted_go_env(body, "GOPRIVATE"), None);
+        assert_eq!(persisted_go_env(body, "GOROOT"), None);
     }
 
     #[test]

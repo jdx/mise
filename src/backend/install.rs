@@ -293,15 +293,24 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
     // Handle dry-run mode early to avoid plugin installation
     if ctx.dry_run {
         use crate::ui::progress_report::ProgressIcon;
-        let satisfied = !ctx.force
+        let installed = !ctx.force
             && backend
                 .is_install_satisfied_or_false(&ctx.config, &tv, true)
                 .await
-            && !rolling_reinstall
-            && !matches!(
-                backend.check_installed_tree(&ctx, &tv),
-                InstalledTree::Differs | InstalledTree::Refused
+            && !rolling_reinstall;
+        let tree_check = if installed {
+            backend.check_installed_tree(&ctx, &tv)
+        } else {
+            InstalledTree::NotChecked
+        };
+        // The install itself would fail, not reinstall: the preview says so.
+        if tree_check == InstalledTree::Refused {
+            bail!(
+                "{}: the installed files differ from mise.lock and would not be replaced",
+                tv.style()
             );
+        }
+        let satisfied = installed && tree_check != InstalledTree::Differs;
         tv.install_satisfied = Some(satisfied);
         if satisfied {
             ctx.pr
