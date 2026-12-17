@@ -110,8 +110,8 @@ assert_contains "cat layered/api/mise.local.lock" "example"
 assert_contains "cat layered/api/mise.local.lock" "test-lib"
 assert_contains "cat layered/web/mise.local.lock" "base-lib"
 assert_not_contains "cat layered/web/mise.local.lock" "example"
-assert_succeed "mise --cd layered/api install --locked"
-assert_succeed "mise --cd layered/web install --locked"
+assert_succeed "env MISE_DATA_DIR=$PWD/layered-data mise --cd layered/api install --locked"
+assert_succeed "env MISE_DATA_DIR=$PWD/layered-data mise --cd layered/web install --locked"
 
 cp layered/api/mise.toml mono/packages/api/mise.toml
 cp layered/web/mise.toml mono/packages/web/mise.toml
@@ -230,6 +230,21 @@ assert_not_contains "cat ../overlay/mise.lock" "test-lib"
 assert_contains "cat ../overlay/mise.local.lock" "test-lib"
 assert_succeed "cd ../overlay && mise lock --check"
 assert_succeed "cd ../overlay && mise lock --local --check"
+
+# A local overlay inherited from the parent also produces a child local lock.
+mkdir ../overlay/sub
+: >../overlay/sub/mise.toml
+cp ../overlay/mise.local.lock parent.local.lock
+assert_succeed "cd ../overlay/sub && mise pkg add example"
+assert_contains "cat ../overlay/sub/mise.local.lock" "example"
+assert_contains "cat ../overlay/sub/mise.lock" "example"
+assert_succeed "cd ../overlay/sub && mise pkg rm example"
+assert_succeed "cmp parent.local.lock ../overlay/mise.local.lock"
+for lock in ../overlay/sub/mise{,.local}.lock; do
+  if [[ -f $lock ]]; then
+    assert_not_contains "cat $lock" "example"
+  fi
+done
 
 cp mise.toml before.toml
 cp mise.lock before.lock

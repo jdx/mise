@@ -139,8 +139,23 @@ impl LockViews {
 }
 
 impl Scope {
-    pub fn empty_project(config: &Config, file: &Path) -> Self {
-        Self::new(config, file, "project".into(), Roots::new())
+    /// A shared declaration with an inherited local overlay can own two
+    /// locks. Retire only inactive groups belonging to the edited project.
+    pub fn retire_removed(config: &Config, file: &Path, groups: &mut Vec<Self>) -> Result<()> {
+        let removed = Self::new(config, file, "project".into(), Roots::new());
+        let overlay = Self::project(config)?.filter(|old| {
+            old.local && old.id == removed.id && old.path.parent() == removed.path.parent()
+        });
+        for mut retired in overlay.into_iter().chain([removed]) {
+            if !groups
+                .iter()
+                .any(|group| group.path == retired.path && group.id == retired.id)
+            {
+                retired.roots.clear();
+                groups.push(retired);
+            }
+        }
+        Ok(())
     }
 
     pub fn project(config: &Config) -> Result<Option<Self>> {
