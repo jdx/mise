@@ -1912,6 +1912,7 @@ mod tests {
             crate::versions_host::VersionsHostUnavailable {
                 status,
                 message: format!("HTTP {status:?}"),
+                html_body: false,
             }
             .into(),
         )
@@ -2028,6 +2029,7 @@ mod tests {
         let mirror_err: eyre::Report = crate::versions_host::VersionsHostUnavailable {
             status: Some(503),
             message: "HTTP status server error (503 Service Unavailable)".to_string(),
+            html_body: false,
         }
         .into();
         let err = after_mirror_failure(

@@ -654,6 +654,7 @@ where
             return Err(VersionsHostUnavailable {
                 status,
                 message: format!("{err:#}"),
+                html_body: false,
             }
             .into());
         }
@@ -679,6 +680,7 @@ where
         return Err(VersionsHostUnavailable {
             status: Some(status.as_u16()),
             message,
+            html_body: is_html(&body),
         }
         .into());
     }
@@ -696,6 +698,7 @@ where
             return Err(VersionsHostUnavailable {
                 status: None,
                 message: format!("reading {url}: {err:#}"),
+                html_body: false,
             }
             .into());
         }
@@ -729,12 +732,22 @@ fn transport_error_status(err: &eyre::Report) -> Option<u16> {
 pub struct VersionsHostUnavailable {
     pub status: Option<u16>,
     pub(crate) message: String,
+    /// The response body, before it was cut for `message`, is an HTML page.
+    pub(crate) html_body: bool,
 }
 
 impl VersionsHostUnavailable {
     /// Whether this failure is temporary, so a stale cached copy may be used.
     pub fn is_temporary(&self) -> bool {
         self.status != Some(403)
+    }
+
+    /// Whether this is a 403 from a firewall in front of mise-versions (a
+    /// Cloudflare block page) rather than from mise-versions itself. The
+    /// mirror's own 403 is a plain-text sentence; a block page is HTML, and
+    /// says nothing about whether the mirror serves the request.
+    fn is_cdn_block(&self) -> bool {
+        self.html_body
     }
 }
 
@@ -752,8 +765,9 @@ pub fn is_temporarily_unavailable(err: &eyre::Report) -> bool {
 
 /// Whether a failed lookup of GitHub metadata on mise-versions is asked of
 /// api.github.com instead: mise-versions timed out, lost the connection, or
-/// answered 429 or 5xx. Anything it answered is trusted, including a 404
-/// (a missing release, tag or repository), an empty list, and a 403 (the
+/// answered 429 or 5xx, or a firewall in front of it refused the request with
+/// an HTML 403. Anything else it answered is trusted, including a 404
+/// (a missing release, tag or repository), an empty list, and its own 403 (the
 /// mirror is disabled or restricted), so normal usage doesn't spend GitHub's
 /// rate limit of 60 requests an hour without a token. An answer that doesn't
 /// check out (a wrong tag, an asset URL off github.com) is an error too, and
@@ -764,6 +778,7 @@ pub fn retries_on_github(err: &eyre::Report) -> bool {
             .downcast_ref::<VersionsHostUnavailable>()
             .is_some_and(|e| match e.status {
                 None => true,
+                Some(403) => e.is_cdn_block(),
                 Some(status) => status == 429 || (500..=599).contains(&status),
             })
     })
@@ -837,6 +852,13 @@ pub fn is_not_found(err: &eyre::Report) -> bool {
                     false
                 })
     })
+}
+
+/// Whether `body` is an HTML page, judged on the whole bounded body so a long
+/// leading comment can't hide the marker from the truncated message.
+fn is_html(body: &str) -> bool {
+    let body = body.to_ascii_lowercase();
+    body.contains("<!doctype html") || body.contains("<html")
 }
 
 fn versions_host_error_message(status: u16, body: &str) -> String {
@@ -1617,6 +1639,7 @@ mod tests {
             VersionsHostUnavailable {
                 status,
                 message: "x".to_string(),
+                html_body: false,
             }
             .into()
         };
@@ -1630,6 +1653,29 @@ mod tests {
         assert!(!is_temporarily_unavailable(&eyre::eyre!(
             "invalid response"
         )));
+    }
+
+    #[test]
+    fn test_cdn_block_403_retries_on_github() {
+        let forbidden = |body: &str| -> eyre::Report {
+            VersionsHostUnavailable {
+                status: Some(403),
+                message: versions_host_error_message(403, body),
+                html_body: is_html(body),
+            }
+            .into()
+        };
+        // The mirror's own 403 is final.
+        assert!(!retries_on_github(&forbidden(
+            "GitHub repo is not in the mise registry\n"
+        )));
+        // A firewall's block page says nothing about the mirror.
+        assert!(retries_on_github(&forbidden(
+            "<!DOCTYPE html> <html>Attention Required"
+        )));
+        // A long leading comment doesn't hide the page from the check.
+        let long = format!("<!-- {} --><html>", "x".repeat(500));
+        assert!(retries_on_github(&forbidden(&long)));
     }
 
     #[test]
@@ -1961,6 +2007,7 @@ mod tests {
         let unavailable: eyre::Report = VersionsHostUnavailable {
             status: transport_error_status(&err),
             message: format!("{err:#}"),
+            html_body: false,
         }
         .into();
         assert!(retries_on_github(&unavailable));

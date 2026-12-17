@@ -4,6 +4,7 @@ fn unavailable(status: Option<u16>) -> eyre::Report {
     crate::versions_host::VersionsHostUnavailable {
         status,
         message: format!("mise-versions failed with {status:?}"),
+        html_body: false,
     }
     .into()
 }
