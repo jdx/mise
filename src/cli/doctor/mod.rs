@@ -374,12 +374,16 @@ impl Doctor {
             (f.ba().to_string(), versions)
         });
         data.insert("toolset".into(), tools.collect());
-        if let Some(checked) = install_trees::check(&config, ts) {
-            self.note_install_trees(&checked);
-            data.insert(
-                "install_trees".into(),
-                checked.iter().map(|c| c.json()).collect(),
-            );
+        match install_trees::check(&config, ts) {
+            Ok(Some(checked)) => {
+                self.note_install_trees(&checked);
+                data.insert(
+                    "install_trees".into(),
+                    checked.iter().map(|c| c.json()).collect(),
+                );
+            }
+            Ok(None) => {}
+            Err(err) => self.errors.push(format!("{err:#}")),
         }
 
         if let Some(system_packages) = self.system_packages_json(&config).await {
@@ -1404,8 +1408,13 @@ impl Doctor {
     /// With install verification on, list how each installed tool compares
     /// with the tree digest mise.lock records, failing for one that differs.
     fn analyze_install_trees(&mut self, config: &Arc<Config>, ts: &Toolset) -> eyre::Result<()> {
-        let Some(checked) = install_trees::check(config, ts) else {
-            return Ok(());
+        let checked = match install_trees::check(config, ts) {
+            Ok(Some(checked)) => checked,
+            Ok(None) => return Ok(()),
+            Err(err) => {
+                self.errors.push(format!("{err:#}"));
+                return Ok(());
+            }
         };
         self.note_install_trees(&checked);
         if checked.is_empty() {

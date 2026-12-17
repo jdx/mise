@@ -20,12 +20,15 @@ pub(super) struct Checked {
 }
 
 /// Check every installed version of `ts` against mise.lock, or `None` when
-/// install verification is off.
-pub(super) fn check(config: &Arc<Config>, ts: &Toolset) -> Option<Vec<Checked>> {
+/// install verification is off. Fails, as `mise install` does, when
+/// `verify_installs` is set without `experimental = true`: a check that was
+/// asked for must not pass by checking nothing.
+pub(super) fn check(config: &Arc<Config>, ts: &Toolset) -> eyre::Result<Option<Vec<Checked>>> {
+    install_tree::ensure_available(false)?;
     if !install_tree::enabled(false) {
-        return None;
+        return Ok(None);
     }
-    Some(
+    Ok(Some(
         ts.list_current_installed_versions(config)
             .into_iter()
             .map(|(backend, tv)| Checked {
@@ -34,7 +37,7 @@ pub(super) fn check(config: &Arc<Config>, ts: &Toolset) -> Option<Vec<Checked>> 
                 audit: backend.audit_installed_tree(&tv),
             })
             .collect(),
-    )
+    ))
 }
 
 impl Checked {
@@ -84,7 +87,7 @@ impl Checked {
             return None;
         };
         Some(format!(
-            "{}: the installed files differ from the tree digest mise-versions gave for {platform} ({recorded}, found {actual}), which no install has confirmed; run `mise install --force {}` to reinstall it from its checked artifacts and record its digest",
+            "{}: the installed files differ from the tree digest mise-versions gave for {platform} ({recorded}, found {actual}), which no install has confirmed; run `mise install --force {}` without `--locked` or the `locked` setting to reinstall it from its checked artifacts and record its digest",
             self.label(),
             self.label(),
         ))

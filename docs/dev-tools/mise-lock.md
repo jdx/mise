@@ -901,6 +901,8 @@ with `tool`, `version`, `status` (`verified`, `not_verified` or `differs`), and
 a `reason`, or the `platform` and the `recorded` and `actual` digests. A tool
 whose files differ from a digest from mise-versions that no install has
 confirmed is not verified, and a warning, not a problem, as for `mise install`.
+With `verify_installs` set but not `experimental = true`, `mise doctor`
+reports that as a problem instead of skipping the check.
 
 When a fresh install unpacks something other than a digest marked
 `tree_source = "mise-versions"`, the install is right: its artifacts passed
