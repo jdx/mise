@@ -4,7 +4,7 @@ use super::*;
 fn signed_shard(mark: Option<&str>) -> Result<Shard> {
     use ed25519_dalek::{Signer, SigningKey};
     let row = Output::lookup("jq", "linux-x64")?.record;
-    let rows = ["1.8", "2.0", "2.1", "edge"]
+    let rows = ["1.8", "2.0", "2.0.1", "2.1", "edge"]
         .into_iter()
         .map(|version| {
             let mut record = row.clone();
@@ -37,7 +37,7 @@ fn signed_preference_and_exact_versions_are_independent() -> Result<()> {
     let latest = select(&first, None)?;
     assert_eq!(latest.version(), "2.0");
     let versions = latest.listing(&first);
-    assert_eq!(versions.len(), 4);
+    assert_eq!(versions.len(), 5);
     assert_eq!(
         backend.catalog_matches(versions.clone(), "1.8", true)?,
         ["1.8"]
@@ -66,6 +66,10 @@ fn signed_preference_and_exact_versions_are_independent() -> Result<()> {
         backend
             .catalog_matches(other.listing(&changed), "2", true)
             .is_err()
+    );
+    assert_eq!(
+        backend.catalog_matches(other.listing(&changed), "2.0", true)?,
+        ["2.0"]
     );
     let unmarked = signed_shard(None)?;
     assert!(select(&unmarked, None).is_err());

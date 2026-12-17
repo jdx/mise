@@ -55,12 +55,15 @@ impl NixBackend {
         }
         let preferred = versions.last().cloned();
         let matches = self.fuzzy_match_filter(versions, query, filter_prereleases);
-        ensure!(
-            matches.len() <= 1
-                || matches.iter().any(|v| v == query)
-                || matches.last() == preferred.as_ref(),
-            "multiple Nix versions match {query} without a matching catalog preference. Specify an exact version"
-        );
+        if matches.len() > 1 && matches.last() != preferred.as_ref() {
+            // A prefix: request takes the last candidate. With no matching
+            // preference, retain only the exact match if it exists.
+            ensure!(
+                matches.iter().any(|v| v == query),
+                "multiple Nix versions match {query} without a matching catalog preference. Specify an exact version"
+            );
+            return Ok(vec![query.to_owned()]);
+        }
         Ok(matches)
     }
 
