@@ -1,5 +1,4 @@
-//! Explicit package realization. Cache metadata can only authorize a fresh
-//! relocation after replay against the current evaluation and trust keys.
+//! Explicit package realization against the current evaluation and trust keys.
 use super::super::roots::NixRoot;
 use super::{Config, Settings, SettingsExt, Target, evaluate};
 use super::{output, runtime};
@@ -89,20 +88,9 @@ pub(super) fn realize<R: Read>(
     mut fetch: impl FnMut(&str) -> io::Result<R>,
 ) -> Result<PathBuf> {
     let logical = &resolved.closure.outputs()[name];
-    let validate = |report: &mise_pkg::nix::Report| {
-        let selected = report
-            .objects
-            .first()
-            .ok_or_else(|| eyre!("empty package closure"))?;
-        ensure!(
-            selected.source.store_path == *logical,
-            "unexpected Nix package output"
-        );
-        Ok(selected.path.clone())
-    };
     let (dir, path) = output::stage(
         resolved,
-        name,
+        output::Purpose::Build(name),
         root,
         client,
         if offline && local.is_some() && cfg!(target_os = "linux") {
@@ -111,27 +99,25 @@ pub(super) fn realize<R: Read>(
             output::Lookup::signed(offline)
         },
         &mut fetch,
-        |report, _| validate(report),
     )?;
-    let path = match path {
-        Some(path) => path,
-        None => {
-            let policy = local.ok_or_else(|| eyre!("{logical} is missing from the signed Nix cache. On Linux, review the builder before opting in with --build-local"))?;
-            #[cfg(target_os = "linux")]
-            {
-                ensure!(name == "out", "local replay requires the out output");
-                let report = policy.realize(resolved, root, client, &dir, offline, fetch)?;
-                validate(&report)?
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = policy;
-                eyre::bail!("--build-local requires Linux");
-            }
-        }
-    };
-    dir.retain(logical)?;
-    Ok(path)
+    if let Some(path) = path {
+        return Ok(path);
+    }
+    let policy = local.ok_or_else(|| eyre!("{logical} is missing from the signed Nix cache. On Linux, review the builder before opting in with --build-local"))?;
+    #[cfg(target_os = "linux")]
+    {
+        ensure!(name == "out", "local replay requires the out output");
+        let report = policy.realize(resolved, root, client, &dir, offline, fetch)?;
+        let path = output::selected(&report, logical)?;
+        let mut dir = dir;
+        dir.retain(logical)?;
+        Ok(path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (policy, dir);
+        eyre::bail!("--build-local requires Linux")
+    }
 }
 
 #[cfg(test)]

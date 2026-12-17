@@ -11,8 +11,9 @@ description: "[experimental] Build a local flake package using the signed Nix ca
 [experimental] Build a local flake package using the signed Nix cache
 
 Prints the absolute path of a private copy that remains available after
-mise exits. Each invocation creates a fresh copy. Requires a trusted flake
-on Linux or macOS. No hooks or result links are used.
+mise exits. On supported Linux filesystems, repeated builds verify and
+reuse a signed copy. Changes to a retained copy stop the build. Requires
+a trusted flake on Linux or macOS. No hooks or result links are used.
 
 ## Arguments
 - **`[FLAKE]`** — Local directory with an optional #name (defaults to the nearest flake)

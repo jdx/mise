@@ -109,12 +109,11 @@ fn stage<R: Read>(
     let app = AppProgram::new(resolved)?;
     let (dir, program) = output::stage(
         resolved,
-        app.output(),
+        output::Purpose::Run(&app),
         root,
         client,
         output::Lookup::signed(offline),
         fetch,
-        |report, prefix| Ok(app.path(report, prefix)?),
     )?;
     let program = program.ok_or_else(|| {
         eyre!(
@@ -140,9 +139,9 @@ fn sandbox_program<R: Read>(
     let path = app.store_path();
     let executable = app.relative_executable();
     let cache = output::signed_output(root, path)?;
-    if let Some(receipt) = cache.read::<SubstitutionReceipt>()? {
+    if let Some(saved) = cache.read::<output::SignedOutput>()? {
         return Ok((
-            CachedProgramReceipt::from(receipt).replay(
+            CachedProgramReceipt::from(saved.receipt).replay(
                 path,
                 executable,
                 &cache.store,
@@ -160,7 +159,9 @@ fn sandbox_program<R: Read>(
             fetch(key).map_err(|err| output::cache_error(key, err))
         })?
         .ok_or_else(|| eyre::eyre!("{path} is missing from the signed Nix cache"))?;
-    cache.publish(&SubstitutionReceipt::try_from(receipt)?)?;
+    cache.publish(&output::SignedOutput::from(SubstitutionReceipt::try_from(
+        receipt,
+    )?))?;
     Ok((program, cache.lease))
 }
 

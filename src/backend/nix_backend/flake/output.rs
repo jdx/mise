@@ -4,12 +4,42 @@ use super::super::{gc, install::HttpStatus, roots};
 use super::runtime::{Lease, Runtime, private_dir};
 use eyre::{Result, ensure};
 use mise_pkg::nix::{Client, Report};
-use mise_pkg_nix_build::{ClosurePlan, ResolvedInstallable, SubstitutionReceipt};
+use mise_pkg_nix_build::{AppProgram, ClosurePlan, ResolvedInstallable, SubstitutionReceipt};
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+pub(super) mod retained;
+
+// App launches share the signed inputs. Only builds may reuse a relocation.
+#[derive(Serialize, Deserialize)]
+pub(super) struct SignedOutput {
+    #[serde(flatten)]
+    pub(super) receipt: SubstitutionReceipt,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "retained::read_id"
+    )]
+    build_id: Option<String>,
+}
+
+impl From<SubstitutionReceipt> for SignedOutput {
+    fn from(receipt: SubstitutionReceipt) -> Self {
+        Self {
+            receipt,
+            build_id: None,
+        }
+    }
+}
+
+pub(super) enum Purpose<'a> {
+    Build(&'a str),
+    Run(&'a AppProgram<'a>),
+}
 
 // TempDir alone may leave read-only trees behind on failure.
 pub(super) struct Prefix {
@@ -32,9 +62,9 @@ impl Prefix {
         })
     }
 
-    pub(super) fn retain(mut self, logical: &str) -> Result<()> {
+    pub(super) fn retain(&mut self, logical: &str) -> Result<()> {
         // GC discovery only. Never read this marker to authorize a replay.
-        let mut marker = fs::File::create_new(self.path.join(".mise-flake-build"))?;
+        let mut marker = fs::File::create_new(self.path.join(retained::MARKER))?;
         marker.write_all(logical.as_bytes())?;
         marker.sync_all()?;
         gc::sync_dir(&self.path)?;
@@ -98,35 +128,48 @@ impl Lookup {
 // its lease across the handoff to an explicitly authorized local build.
 pub(super) fn stage<R: Read>(
     resolved: &ResolvedInstallable,
-    name: &str,
+    purpose: Purpose<'_>,
     root: &Path,
     client: &Client,
     lookup: Lookup,
     mut fetch: impl FnMut(&str) -> io::Result<R>,
-    validate: impl FnOnce(&Report, &Path) -> Result<PathBuf>,
 ) -> Result<(Prefix, Option<PathBuf>)> {
     let closure = &resolved.closure;
-    let logical = &closure.outputs()[name];
-    // Apps and builds share a receipt for a logical output,
-    // never an app path, destination, or previously relocated tree.
-    let cache = signed_output(root, logical)?;
-    let receipt = cache.read::<SubstitutionReceipt>()?;
-    let kind = if resolved.program.is_some() {
-        "app"
-    } else {
-        "build"
+    let (name, kind) = match purpose {
+        Purpose::Build(name) => (name, "build"),
+        Purpose::Run(app) => (app.output(), "app"),
     };
+    let logical = &closure.outputs()[name];
+    let cache = signed_output(root, logical)?;
+    let saved = cache.read::<SignedOutput>()?;
     ensure!(
-        receipt.is_some() || lookup != Lookup::SignedOffline,
+        saved.is_some() || lookup != Lookup::SignedOffline,
         "missing signed flake {kind} receipt for {logical} in offline mode"
     );
-    let dir = Prefix::new(root, &cache.lease)?;
+
+    #[cfg(target_os = "linux")]
+    if let Purpose::Build(_) = purpose
+        && let Some(SignedOutput {
+            receipt,
+            build_id: Some(id),
+        }) = &saved
+    {
+        let dir = retained::candidate(root, id, logical, &cache)?;
+        let report =
+            receipt.verify_relocated(closure, name, client, &cache.store, &dir.path.join("r"))?;
+        return Ok((dir, Some(selected(&report, logical)?)));
+    }
+
+    let mut dir = Prefix::new(root, &cache.lease)?;
     let prefix = dir.path.join("r");
     private_dir(&prefix)?;
-    let (report, pending) = match receipt {
-        Some(receipt) => (
-            receipt.replay(closure, name, client, &cache.store, &prefix, &prefix)?,
-            None,
+    let mut publish = saved.is_none();
+    let (report, mut saved) = match saved {
+        Some(saved) => (
+            saved
+                .receipt
+                .replay(closure, name, client, &cache.store, &prefix, &prefix)?,
+            saved,
         ),
         None if lookup == Lookup::LocalOffline => return Ok((dir, None)),
         None => {
@@ -142,14 +185,36 @@ pub(super) fn stage<R: Read>(
             else {
                 return Ok((dir, None));
             };
-            (report, Some(receipt))
+            (report, SignedOutput::from(receipt))
         }
     };
-    let path = validate(&report, &prefix)?;
-    if let Some(receipt) = pending {
-        cache.publish(&receipt)?;
+    let path = match purpose {
+        Purpose::Run(app) => app.path(&report, &prefix)?,
+        Purpose::Build(_) => {
+            let path = selected(&report, logical)?;
+            // Sync the marker before its ID can become visible to readers.
+            // A publication error must never delete a possibly live prefix.
+            dir.retain(logical)?;
+            if retained::supported(&prefix) {
+                publish = true;
+                saved.build_id = Some(dir.path.file_name().unwrap().to_string_lossy().into_owned());
+            }
+            path
+        }
+    };
+    if publish {
+        cache.publish(&saved)?;
     }
     Ok((dir, Some(path)))
+}
+
+pub(super) fn selected(report: &Report, logical: &str) -> Result<PathBuf> {
+    let selected = report
+        .objects
+        .first()
+        .filter(|object| object.source.store_path == logical)
+        .ok_or_else(|| eyre::eyre!("unexpected Nix package output"))?;
+    Ok(selected.path.clone())
 }
 
 #[cfg(test)]

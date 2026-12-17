@@ -56,12 +56,11 @@ fn local_build_requires_a_definite_miss_and_explicit_permission() -> Result<()> 
     let stage = |fetch: fn(&str) -> io::Result<io::Empty>| {
         output::stage(
             &resolved,
-            "bin",
+            output::Purpose::Build("bin"),
             root.path(),
             &client,
             output::Lookup::Online,
             fetch,
-            |_, _| unreachable!(),
         )
     };
     let (prefix, path) = stage(miss)?;

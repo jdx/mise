@@ -7,6 +7,9 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
+#[cfg(target_os = "linux")]
+mod reuse;
+
 fn no_fetch(key: &str) -> io::Result<io::Empty> {
     panic!("unexpected download of {key}")
 }
@@ -225,11 +228,17 @@ fn build_then_run_rechecks_program_and_ignores_modified_destination() -> Result<
     let invalid = resolve_app(Some("missing"))?;
     assert!(stage(&invalid, &root, client, true, no_fetch).is_err());
     check_invocation(offline()?, 0)?;
-    let restored = build::realize(&package, "bin", &root, client, true, None, no_fetch)?;
-    assert_ne!(built, restored);
+    let restored = build::realize(&package, "bin", &root, client, true, None, no_fetch);
+    if output::retained::supported(built.parent().unwrap()) {
+        assert!(restored.is_err());
+        assert_eq!(root.read_dir()?.count(), 2);
+    } else {
+        let restored = restored?;
+        assert_ne!(built, restored);
+        assert!(fs::read_to_string(restored.join("bin/file"))?.starts_with("#!/bin/sh"));
+        assert_eq!(root.read_dir()?.count(), 3);
+    }
     assert_eq!(fs::read_to_string(file)?, "tampered");
-    assert!(fs::read_to_string(restored.join("bin/file"))?.starts_with("#!/bin/sh"));
-    assert_eq!(root.read_dir()?.count(), 3);
     crate::file::remove_all(root)?;
     Ok(())
 }
