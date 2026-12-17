@@ -1595,6 +1595,9 @@ pub struct DeclaredUpgrade {
     pub upgraded: usize,
     /// The skills that could not be moved, each already reported.
     pub failed: Vec<String>,
+    /// The same skills with the config file that declares each, as a name may
+    /// be declared in several.
+    pub failed_in: Vec<(PathBuf, String)>,
     /// Whether one of a project's moved, or would.
     pub project_moved: bool,
     /// Whether one of the global config's moved, or would.
@@ -1795,7 +1798,11 @@ pub async fn upgrade_bumped(
         *config = Config::reset().await?;
     }
     let skip = if dry_run {
-        bumped.bumps.iter().map(|b| b.name.clone()).collect_vec()
+        bumped
+            .bumps
+            .iter()
+            .map(|b| (b.config.clone(), b.name.clone()))
+            .collect_vec()
     } else {
         vec![]
     };
@@ -1813,11 +1820,11 @@ pub async fn upgrade_bumped(
     } else {
         // a skill that is not at its new release stays as it was
         let mut reverted = false;
-        for b in bumped
-            .bumps
-            .iter()
-            .filter(|b| upgrade.failed.contains(&b.name))
-        {
+        for b in bumped.bumps.iter().filter(|b| {
+            upgrade
+                .failed_in
+                .contains(&(b.config.clone(), b.name.clone()))
+        }) {
             let back = SkillBump {
                 old: b.new.clone(),
                 new: b.old.clone(),
@@ -1847,6 +1854,19 @@ async fn write_bump(bump: &SkillBump) -> Result<()> {
     // Read under the lock, as another run may be writing the file.
     let (_lock, _) = config_file::lock_and_parse_or_init(&bump.config).await?;
     let mut cf = crate::config::config_file::mise_toml::MiseToml::from_file(&bump.config)?;
+    // only the change this run decided on: the file may have been edited since
+    let current = cf
+        .skills_to_lock()
+        .get(&bump.name)
+        .and_then(|decl| decl.version.clone());
+    if current.as_deref() != Some(bump.old.as_str()) {
+        bail!(
+            "skill {} in {} no longer has version {}, so it is left as it is",
+            bump.name,
+            display_path(&bump.config),
+            bump.old
+        );
+    }
     if !cf.set_skill_version(&bump.name, &bump.new)? {
         bail!(
             "skill {} is not declared in {}",
@@ -1902,7 +1922,7 @@ async fn upgrade_declared_except(
     config: &Arc<Config>,
     scope: SkillsScope,
     names: &[String],
-    skip: &[String],
+    skip: &[(PathBuf, String)],
     cutoff: Option<Timestamp>,
     dry_run: bool,
 ) -> Result<DeclaredUpgrade> {
@@ -1937,7 +1957,8 @@ async fn upgrade_declared_except(
             names.contains(&d.name) || groups.contains(&(d.name.clone(), d.config.clone()))
         });
     }
-    declarations.retain(|d| d.member.is_none() && !skip.contains(&d.name));
+    declarations
+        .retain(|d| d.member.is_none() && !skip.contains(&(d.config.clone(), d.name.clone())));
     let mut outcome = DeclaredUpgrade {
         declared: declarations.len(),
         ..Default::default()
@@ -2068,6 +2089,9 @@ async fn upgrade_declared_except(
                     declaration.decl.source
                 );
                 outcome.failed.push(name.clone());
+                outcome
+                    .failed_in
+                    .push((declaration.config.clone(), name.clone()));
             }
         }
     }
