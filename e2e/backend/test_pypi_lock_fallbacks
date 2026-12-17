@@ -27,6 +27,9 @@ mise trust
 cp mise.toml original.toml
 mise lock
 mise install --locked pipx:mise-lock-cli
+# Safe mode trusts no project lockfile, so it ignores the graph, and says so
+# instead of asking for a `mise lock` that would write the same graph again.
+assert_fail 'MISE_SAFE=1 mise lock --check pipx:mise-lock-cli' 'safe mode ignores the uv dependency graph of a project lockfile'
 first_path=$(mise where pipx:mise-lock-cli)
 cp mise.lock first.lock
 cp -R .mise/locks first-sidecars
