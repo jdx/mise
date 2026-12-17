@@ -47,3 +47,14 @@ assert "mise where jq@1.8.2" "$MISE_INSTALLS_DIR/nix-jq/1.8.2"
 mv mise.lock nix.lock
 assert "mise where jq@1.8.2" "$MISE_INSTALLS_DIR/jq/1.8.2"
 assert "MISE_NIX_PREFER=1 mise where jq@1.8.2" "$MISE_INSTALLS_DIR/nix-jq/1.8.2"
+
+# A bare alias uses the same registry choice under its own config name.
+cat >mise.toml <<'TOML'
+[tool_alias]
+myjq = "jq"
+[tools]
+myjq = "1.8.2"
+TOML
+mkdir -p "$MISE_INSTALLS_DIR/myjq/1.8.2/bin"
+assert "MISE_NIX_PREFER=1 mise where myjq@1.8.2" "$MISE_INSTALLS_DIR/nix-jq/1.8.2"
+assert "MISE_NIX_PREFER=0 mise where myjq@1.8.2" "$MISE_INSTALLS_DIR/myjq/1.8.2"

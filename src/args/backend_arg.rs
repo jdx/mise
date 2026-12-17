@@ -450,11 +450,11 @@ impl BackendArg {
         if self.install_short.is_some() || self.short.contains(':') {
             return None;
         }
-        let candidate = REGISTRY
-            .get(&self.short)?
+        let registry = self.registry_tool()?;
+        let candidate = registry
             .backends
             .iter()
-            .find(|entry| entry.full.strip_prefix("nix:") == Some(self.short.as_str()))?;
+            .find(|entry| entry.full.strip_prefix("nix:") == Some(registry.short))?;
         if candidate.full != self.full_without_opts() {
             return None;
         }
