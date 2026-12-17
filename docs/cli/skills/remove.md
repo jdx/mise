@@ -13,7 +13,7 @@ description: "Remove skills from mise.toml"
 Remove skills from mise.toml
 
 Deletes each named entry from `[skills]`. With `skills.auto_sync` and
-`skills.prune`, the links mise made for it go too. In safe mode (`MISE_SAFE=1`) they are always left, since a sync there cannot see the project's skills; outside it, run `mise skills sync --prune --global` first if a global skill was removed, then `mise skills sync --prune`, the latter from the project of the config `--path` named. Without `--path`, `--global` or `--env`, mise edits
+`skills.prune`, the links mise made for it go too. In safe mode (`MISE_SAFE=1`) they are always left, since a sync there cannot see the project's skills; outside it, run `mise skills sync --prune --global` first if a global skill was removed, then `mise skills sync --prune`, the latter from the project of the config `--path` named. Run both with the same `MISE_ENV` as the removed skill's file, or links of skills declared only in another environment are pruned. A `--global` prune also removes the links of any project that shares a skill directory with the global ones; run `mise skills sync` in each such project to restore them. Without `--path`, `--global` or `--env`, mise edits
 the first loaded config that declares the skill. Skills that tools ship are
 not declared in `[skills]`; they go away with the tool.
 

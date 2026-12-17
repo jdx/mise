@@ -618,7 +618,7 @@ mise skills remove --global review
 ```
 
 The links mise made for the skill go with the next `mise skills sync --prune`,
-or at once with `skills.auto_sync` and `skills.prune` on. In safe mode (`MISE_SAFE=1`) links are always left, since a sync there cannot see the project's skills; outside it, run `mise skills sync --prune --global` first if a global skill was removed, then `mise skills sync --prune`, the latter from the project of the config `--path` named. Its `mise.lock` entry
+or at once with `skills.auto_sync` and `skills.prune` on. In safe mode (`MISE_SAFE=1`) links are always left, since a sync there cannot see the project's skills; outside it, run `mise skills sync --prune --global` first if a global skill was removed, then `mise skills sync --prune`, the latter from the project of the config `--path` named. Run both with the same `MISE_ENV` as the removed skill's file, or links of skills declared only in another environment are pruned. A `--global` prune also removes the links of any project that shares a skill directory with the global ones; run `mise skills sync` in each such project to restore them. Its `mise.lock` entry
 is dropped the next time `mise lock` runs, unless `lockfile_auto_prune` is off. A skill that a tool ships is not in
 `[skills]`; it goes away with the tool.
 
