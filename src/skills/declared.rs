@@ -1706,6 +1706,8 @@ pub struct DeclaredBump {
     pub bumps: Vec<SkillBump>,
     /// The skills that could not be checked, each already reported.
     pub unchecked: Vec<String>,
+    /// The skills edited since they were checked, which a bump leaves alone.
+    skipped: Vec<(PathBuf, String)>,
 }
 
 /// Move the `version` of the declared skills in `scope`, or the ones in
@@ -1778,7 +1780,7 @@ pub async fn bump_declared(
                 written.push(bump);
             }
             // edited since it was checked, so that edit stands
-            Ok(false) => {}
+            Ok(false) => found.skipped.push((bump.config, bump.name)),
             Err(err) => {
                 // what was written stays only if the whole run succeeds
                 put_back(written.iter()).await;
@@ -1809,7 +1811,7 @@ pub async fn upgrade_bumped(
     } else {
         DeclaredBump::default()
     };
-    if !bumped.bumps.is_empty() && !dry_run {
+    if (!bumped.bumps.is_empty() || !bumped.skipped.is_empty()) && !dry_run {
         match Config::reset().await {
             Ok(reset) => *config = reset,
             Err(err) => {
@@ -1818,15 +1820,16 @@ pub async fn upgrade_bumped(
             }
         }
     }
-    let skip = if dry_run {
-        bumped
-            .bumps
-            .iter()
-            .map(|b| (b.config.clone(), b.name.clone()))
-            .collect_vec()
-    } else {
-        vec![]
-    };
+    // a skill edited meanwhile is left out of this run; the next one sees the edit
+    let mut skip = bumped.skipped.clone();
+    if dry_run {
+        skip.extend(
+            bumped
+                .bumps
+                .iter()
+                .map(|b| (b.config.clone(), b.name.clone())),
+        );
+    }
     let mut upgrade =
         match upgrade_declared_except(config, scope, names, &skip, cutoff, dry_run).await {
             Ok(upgrade) => upgrade,
