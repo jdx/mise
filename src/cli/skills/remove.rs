@@ -2,7 +2,6 @@ use std::path::PathBuf;
 
 use eyre::{Result, bail};
 use indexmap::IndexMap;
-use itertools::Itertools;
 
 use crate::config::config_file::{self, ConfigFile, mise_toml::MiseToml};
 use crate::config::settings::SettingsExt;
@@ -144,33 +143,15 @@ impl SkillsRemove {
         // prune, even of a directory the global skills share, would take the
         // links of skills that are still declared.
         if Settings::safe_mode() {
-            // A global directory that a project's sync writes too needs the
-            // plain sync, which takes both; `--global` alone would prune the
-            // project's links there. The others need `--global`.
-            let root = config
-                .project_root
-                .clone()
-                .map(Ok)
-                .unwrap_or_else(std::env::current_dir)?;
-            let shared = crate::skills::project_syncs(&root)
-                .into_iter()
-                .filter(|sync| sync.scope == crate::skills::SkillsScope::Active)
-                .map(|sync| sync.target.dir)
-                .collect_vec();
-            let separate = crate::skills::global_targets().iter().any(|t| {
-                !shared
-                    .iter()
-                    .any(|dir| crate::skills::same_dir(dir, &t.dir))
-            });
-            // `--global` first: it visits shared directories too, and the
-            // plain sync after it restores what it left out there.
+            // Which directories the two syncs share depends on settings that
+            // safe mode hides, so the hint does not guess: `--global` first,
+            // as it also visits a shared directory and leaves out the
+            // project's links there, which the plain sync after it restores.
             let mut commands = vec![];
-            if global && separate {
+            if global {
                 commands.push("`mise skills sync --prune --global`");
             }
-            if project || global && !shared.is_empty() {
-                commands.push("`mise skills sync --prune`");
-            }
+            commands.push("`mise skills sync --prune`");
             let commands = commands.join(" and ");
             info!(
                 "safe mode is on, so their links are left; run {commands} outside it to remove them"
