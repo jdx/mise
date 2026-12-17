@@ -46,6 +46,29 @@ assert_fail_contains "MISE_NIX_ROOT=/very-long-private-installation-path-which-c
 mkdir -p managed
 assert_fail_contains "MISE_DATA_DIR=$PWD/managed MISE_NIX_ROOT=$PWD/managed/shared MISE_OFFLINE=1 mise install --locked" "outside the mise data directory"
 assert_fail_contains "MISE_DATA_DIR=$PWD/managed MISE_NIX_ROOT=$PWD/managed/shared mise implode --dry-run" "Move the custom Nix store"
+assert_fail_contains "MISE_CACHE_DIR=$PWD/managed MISE_NIX_ROOT=$PWD/managed/shared MISE_OFFLINE=1 mise install --locked" "outside the mise cache directory"
+# Pause an offline install after it has created its recovery link. Even with
+# an external store, implode must not be able to lock and delete the slot.
+if [[ $MISE_PLATFORM == linux-x64 ]]; then
+  root=$(mktemp -d "$(dirname "$HOME")/n.XXXXXXXX")
+  fifo="$root/a5eb58bdb04e11ea5282252fa870c658e968b069d8ba739f8f12af201499f292.json"
+  mkfifo "$fifo"
+  MISE_NIX_ROOT="$root" MISE_OFFLINE=1 mise install --locked >install.log 2>&1 &
+  installer=$!
+  # Opening the writer synchronizes with the reader. Closing it without
+  # writing makes the metadata invalid, so no package is ever installed.
+  timeout 20 bash -c '
+    exec 3>"$1"
+    flock -n -E 42 "$MISE_DATA_DIR" true
+    [[ $? == 42 ]]
+  ' _ "$fifo" || {
+    cat install.log; exit 1
+  }
+  if wait "$installer"; then
+    exit 1
+  fi
+  flock -n "$MISE_DATA_DIR" true
+fi
 sed 's/cache.nixos.org/other.invalid/g' mise.lock >bad.lock
 mv bad.lock mise.lock
-assert_fail_contains "MISE_OFFLINE=1 mise install --locked --dry-run" "must pin the Nix cache URL and checksum"
+assert_fail_contains "MISE_OFFLINE=1 mise install --locked --dry-run" "must match the Nix catalog checksum"

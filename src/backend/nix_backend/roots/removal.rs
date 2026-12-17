@@ -11,6 +11,22 @@ pub struct NixStoreRemoval {
     directory: File,
 }
 
+// A bind mount is an ordinary directory to remove_all, even if its contents
+// belong to another mise installation. Check the mount point itself as well
+// as descendants, before either store retirement or generic data removal.
+#[cfg(target_os = "linux")]
+fn check_mounts(store: &Path, table: &[u8]) -> Result<()> {
+    for mount in crate::linux_mounts::visible(table) {
+        ensure!(
+            !mount.mount_point.starts_with(store),
+            "Unmount {} before removing the Nix store at {}",
+            mount.mount_point.display(),
+            store.display()
+        );
+    }
+    Ok(())
+}
+
 impl NixStoreRemoval {
     /// Compare directory identities, including when a bind mount gives
     /// the same directory a second path. The store may not exist yet.
@@ -80,14 +96,26 @@ impl NixStoreRemoval {
         let directory = data.canonicalize()?;
         let path = directory.join("nix");
         // A link to the short store is never authority to delete it.
-        if owned_by_mise(&path, &directory) {
-            let store = Self {
-                directory: open_directory(&path)?,
-                path,
-            };
-            store.remove_owned(&directory, Some(parent))?;
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => (),
+            Ok(_) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
         }
-        Ok(())
+        #[cfg(target_os = "linux")]
+        check_mounts(&path, &fs::read("/proc/self/mountinfo")?)?;
+        // A different installation may use this location as its custom
+        // root without setting MISE_NIX_ROOT in the current process.
+        ensure!(
+            owned_by_mise(&path, &directory),
+            "Move the unowned Nix directory at {} before running mise implode",
+            path.display()
+        );
+        let store = Self {
+            directory: open_directory(&path)?,
+            path,
+        };
+        store.remove_owned(&directory, Some(parent))
     }
 
     fn remove_owned(self, data: &Path, data_lock: Option<&File>) -> Result<()> {
@@ -118,6 +146,8 @@ impl NixStoreRemoval {
             "the Nix store changed during confirmation, leaving {} untouched",
             self.path.display()
         );
+        #[cfg(target_os = "linux")]
+        check_mounts(&self.path, &fs::read("/proc/self/mountinfo")?)?;
         // Keep the proof of ownership until all payloads have been removed.
         for entry in self.path.read_dir()? {
             let entry = entry?;

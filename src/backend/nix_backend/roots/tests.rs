@@ -61,3 +61,21 @@ fn root_must_be_absolute_and_outside_nix() -> Result<()> {
     validate_root(Path::new("/mise"))?;
     Ok(())
 }
+
+#[test]
+fn publication_excludes_removal_but_allows_parallel_installs() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let data = tmp.path().canonicalize()?;
+    let first = lock_publication(&data)?;
+    let second = open_directory(&data)?;
+    second.try_lock_shared()?;
+    let removal = open_directory(&data)?;
+    drop(second);
+    assert!(matches!(
+        removal.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(first);
+    removal.try_lock()?;
+    Ok(())
+}

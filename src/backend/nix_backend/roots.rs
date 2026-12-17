@@ -144,6 +144,10 @@ pub(super) fn installation_root(output: &super::Output) -> Result<PathBuf> {
             !NixStoreRemoval::contains(&dirs::DATA, &root)?,
             "MISE_NIX_ROOT must be outside the mise data directory. Unset it to use the default store"
         );
+        ensure!(
+            !NixStoreRemoval::contains(&dirs::CACHE, &root)?,
+            "MISE_NIX_ROOT must be outside the mise cache directory"
+        );
         root
     } else {
         let data = dirs::DATA.canonicalize()?;
@@ -206,15 +210,19 @@ fn link_short_root(data: &Path, root: &Path) -> Result<()> {
     }
 }
 
+// Acquire in the same order as implode (data, then store). Only the data
+// lock protects slots when the store is outside the default locations.
+pub(super) fn lock_publication(data: &Path) -> Result<File> {
+    let publication = open_directory(data)?;
+    publication.lock_shared()?;
+    check_locked_directory(&publication, data)?;
+    Ok(publication)
+}
+
 pub(super) fn prepare(output: &super::Output) -> Result<(PathBuf, File)> {
     let root = installation_root(output)?;
     let custom = std::env::var_os("MISE_NIX_ROOT").is_some();
-    // Serialize publication with implode's inspection and removal of
-    // install records, including when the store lives outside the data dir.
     let data = dirs::DATA.canonicalize()?;
-    let publication = open_directory(&data)?;
-    publication.lock_shared()?;
-    check_locked_directory(&publication, &data)?;
     create_root(&root, &data, custom)?;
     let guard = open_directory(&root)?;
     guard.lock_shared()?;

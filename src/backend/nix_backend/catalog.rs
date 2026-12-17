@@ -115,8 +115,12 @@ impl Output {
     pub(super) fn check_lock(&self, info: Option<&PlatformInfo>) -> Result<()> {
         let expected = self.lock();
         ensure!(
-            info.is_some_and(|p| p.url == expected.url && p.checksum == expected.checksum),
-            "mise.lock must pin the Nix cache URL and checksum for nix:{}@{} on {}",
+            // Untrusted lockfiles retain checksums but lose URLs. The installer
+            // always derives its cache key from the signed catalog.
+            info.is_some_and(|p| {
+                p.checksum == expected.checksum && (p.url.is_none() || p.url == expected.url)
+            }),
+            "mise.lock must match the Nix catalog checksum and any supplied cache URL for nix:{}@{} on {}",
             self.pin.record().resolution.tool,
             self.version(),
             self.platform

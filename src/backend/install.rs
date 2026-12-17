@@ -583,6 +583,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         }
         restored.is_ok()
     };
+    let publication = block_on_lock(|| backend.lock_install_publication())?;
     if let Err(e) = backend.create_install_dirs(&tv) {
         if restore_kept_symlink(&tv) {
             backend.settle_restored_install(&ctx, &tv).await;
@@ -646,6 +647,8 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         return Err(err);
     }
 
+    // A postinstall command may itself need the exclusive data lock.
+    drop(publication);
     backend.cleanup_install_dirs(&tv);
     let mut postinstalled = false;
     let finished = match backend.finish_install_changes(&ctx, &tv).await {

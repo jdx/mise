@@ -39,6 +39,10 @@ fn data_removal_retires_owned_stores_and_preserves_link_targets() -> Result<()> 
     NixStoreRemoval::retire_in_data(&data, &held)?;
     assert!(!root.exists());
     assert!(open_directory(&data)?.try_lock().is_err());
+    create_root(&root, &data, true)?;
+    assert!(NixStoreRemoval::retire_in_data(&data, &held).is_err());
+    assert!(root.is_dir());
+    fs::remove_dir(&root)?;
     drop(held);
     let target = data.join("keep");
     create_root(&target, &data, false)?;
@@ -106,4 +110,15 @@ fn confirmation_does_not_authorize_a_replacement_store() -> Result<()> {
         .remove_owned(&missing, None)?;
     assert!(!root.exists());
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn removal_refuses_mounts_at_or_below_a_store() -> Result<()> {
+    let mounts = b"1 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+2 1 8:1 /other/store /data/nix rw - ext4 /dev/sda1 rw\n\
+3 1 8:1 /other/payload /home/.mpkg/store rw - ext4 /dev/sda1 rw\n";
+    assert!(check_mounts(Path::new("/data/nix"), mounts).is_err());
+    assert!(check_mounts(Path::new("/home/.mpkg"), mounts).is_err());
+    check_mounts(Path::new("/data/n"), mounts)
 }

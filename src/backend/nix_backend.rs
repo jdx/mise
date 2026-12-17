@@ -137,6 +137,11 @@ impl Backend for NixBackend {
         Ok(tv)
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn lock_install_publication(&self) -> Result<Option<std::fs::File>> {
+        roots::lock_publication(&crate::dirs::DATA.canonicalize()?).map(Some)
+    }
+
     async fn install_version_(
         &self,
         _ctx: &InstallContext,
@@ -155,6 +160,17 @@ impl Backend for NixBackend {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         eyre::bail!("cannot install {tv} on this host")
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn verify_install(&self, _ctx: &InstallContext, tv: &ToolVersion) -> Result<()> {
+        // Hooks run without the publication lock. In particular, an external
+        // installs directory may have survived removal of the managed store.
+        ensure!(
+            self.is_install_path_healthy(&tv.install_path()),
+            "the Nix installation for {tv} disappeared before completion"
+        );
+        Ok(())
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -180,6 +196,8 @@ mod tests {
         let output = Output::lookup("jq", "linux-x64").unwrap();
         assert!(output.check_lock(None).is_err());
         let mut lock = output.lock();
+        output.check_lock(Some(&lock)).unwrap();
+        lock.url = None;
         output.check_lock(Some(&lock)).unwrap();
         lock.checksum = Some(format!("sha256:{}", "0".repeat(64)));
         assert!(output.check_lock(Some(&lock)).is_err());

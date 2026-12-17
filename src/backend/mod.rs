@@ -3586,6 +3586,12 @@ pub trait Backend: Debug + Send + Sync {
         Ok(tv)
     }
 
+    /// Protect the install slot through publication of its receipt and metadata.
+    /// Released before running user hooks.
+    fn lock_install_publication(&self) -> Result<Option<std::fs::File>> {
+        Ok(None)
+    }
+
     async fn install_version_(&self, ctx: &InstallContext, tv: ToolVersion) -> Result<ToolVersion>;
 
     /// Record provenance for backends that also create links in their version slots.
