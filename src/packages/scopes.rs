@@ -96,7 +96,10 @@ async fn collect_scopes(
     let mut result = Vec::new();
     let mut projects = BTreeMap::new();
     if context.load_all && enabled() {
-        for view in config.monorepo_config_hierarchies().await? {
+        for view in config
+            .monorepo_hierarchies(matches!(discovery, Discovery::Install))
+            .await?
+        {
             let roots = match discovery {
                 Discovery::Lock { global, local } => Scope::project_for(&view, global, local)?,
                 Discovery::Install => Scope::project(&view)?,
