@@ -575,6 +575,11 @@ impl Manifest {
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
+        self.validate_declarations()?;
+        self.validate_permissions()
+    }
+
+    fn validate_declarations(&self) -> Result<()> {
         if self.format != 1 {
             bail!("unsupported dotfile repository format {}", self.format);
         }
@@ -630,6 +635,10 @@ impl Manifest {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn validate_permissions(&self) -> Result<()> {
         for (path, bits) in &self.permissions {
             if *bits > 0o777
                 || !super::sync::layout::is_safe_branch_path(path)
@@ -649,14 +658,14 @@ impl Manifest {
             bail!("dotfile enrollment metadata must be a regular file");
         }
         let bytes = repo.cat_object_bounded(&oid, 4 * 1024 * 1024)?;
-        Self::from_bytes(&bytes).map(Some)
+        Self::from_bytes(&bytes, true).map(Some)
     }
 
     pub(crate) fn read_gix(tree: &gix::Tree<'_>) -> Result<Option<Self>> {
         let Some(entry) = tree.lookup_entry_by_path(PATH)? else {
             return Ok(None);
         };
-        Self::read_gix_entry(&entry).map(Some)
+        Self::read_gix_entry(&entry, true).map(Some)
     }
 
     /// Visits the manifest of each of `commits` that has one, in order, but
@@ -683,14 +692,14 @@ impl Manifest {
             if !seen.insert((entry.mode().value(), entry.object_id())) {
                 continue;
             }
-            if visit(Self::read_gix_entry(&entry)?).is_break() {
+            if visit(Self::read_gix_entry(&entry, false)?).is_break() {
                 break;
             }
         }
         Ok(())
     }
 
-    fn read_gix_entry(entry: &gix::object::tree::Entry<'_>) -> Result<Self> {
+    fn read_gix_entry(entry: &gix::object::tree::Entry<'_>, permissions: bool) -> Result<Self> {
         if entry.mode().value() != 0o100644 {
             bail!("dotfile enrollment metadata must be a regular file");
         }
@@ -698,10 +707,14 @@ impl Manifest {
             bail!("dotfile enrollment metadata is too large");
         }
         let object = entry.object()?;
-        Self::from_bytes(&object.data)
+        Self::from_bytes(&object.data, permissions)
     }
 
-    fn from_bytes(bytes: &[u8]) -> Result<Self> {
+    /// `permissions` is false for an ancestor commit: a hand-edited manifest
+    /// that left a stale permission behind must not stop a fresh machine from
+    /// adopting a history whose tip is valid. Permissions say nothing about
+    /// enrollment or encryption, which are what history scans read.
+    fn from_bytes(bytes: &[u8], permissions: bool) -> Result<Self> {
         #[derive(Deserialize)]
         struct FormatHeader {
             format: u64,
@@ -711,7 +724,10 @@ impl Manifest {
             bail!("unsupported dotfile repository format {}", header.format);
         }
         let manifest: Self = serde_json::from_slice(bytes)?;
-        manifest.validate()?;
+        manifest.validate_declarations()?;
+        if permissions {
+            manifest.validate_permissions()?;
+        }
         Ok(manifest)
     }
 
@@ -992,6 +1008,35 @@ mod tests {
                 .to_string()
                 .contains("too large")
         );
+        Ok(())
+    }
+
+    /// A stale permission in an ancestor must not block a history whose tip
+    /// is valid; the tip itself is still refused.
+    #[test]
+    fn history_scans_ignore_a_stale_permission_in_an_ancestor() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = HistoryRepo::open_or_init_in(temp.path())?.unwrap();
+        let mut stale = Manifest::default();
+        stale.permissions.insert("home/tools/private".into(), 0o700);
+        let tree = repo.compose(
+            &repo.mktree("")?,
+            &[Overlay {
+                path: PATH.into(),
+                object: Some((
+                    "100644".into(),
+                    repo.hash_blob(&serde_json::to_vec(&stale)?)?,
+                )),
+            }],
+        )?;
+        let commit = repo.commit_tree(&tree, vec![], "stale")?;
+        assert!(Manifest::read(&repo, &tree).is_err());
+        let mut visited = 0;
+        Manifest::read_distinct(&repo, &[commit], |_| {
+            visited += 1;
+            ControlFlow::Continue(())
+        })?;
+        assert_eq!(visited, 1);
         Ok(())
     }
 
