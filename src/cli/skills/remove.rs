@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use eyre::{Result, bail};
 use indexmap::IndexMap;
+use itertools::Itertools;
 
 use crate::config::config_file::{self, ConfigFile, mise_toml::MiseToml};
 use crate::config::settings::SettingsExt;
@@ -143,8 +144,13 @@ impl SkillsRemove {
         // prune, even of a directory the global skills share, would take the
         // links of skills that are still declared.
         if Settings::safe_mode() {
+            let commands = [(project, ""), (global, " --global")]
+                .into_iter()
+                .filter(|(touched, _)| *touched)
+                .map(|(_, flag)| format!("`mise skills sync --prune{flag}`"))
+                .join(" and ");
             info!(
-                "safe mode is on, so their links are left; run `mise skills sync --prune` outside it to remove them"
+                "safe mode is on, so their links are left; run {commands} outside it to remove them"
             );
             return Ok(());
         }
