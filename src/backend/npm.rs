@@ -1136,11 +1136,11 @@ fn npm_view_program_in(env: &mut BTreeMap<String, String>, cwd: &Path) -> eyre::
         };
         let candidate = dir.join("npm");
         let has_npm = candidate.is_file() && crate::file::is_spawnable(&candidate);
-        let npm_is_mise = has_npm && super::is_mise_binary(&candidate);
+        let npm_is_mise = has_npm && super::which::is_mise_binary(&candidate);
         if npm_is_mise {
             skipped_mise_shim.get_or_insert(candidate.clone());
         }
-        if super::is_mise_binary(&dir.join("node")) {
+        if super::which::is_mise_binary(&dir.join("node")) {
             removed_any = true;
             continue;
         }
