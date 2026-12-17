@@ -222,6 +222,9 @@ impl Install {
     #[async_backtrace::framed]
     pub async fn run(self) -> Result<()> {
         crate::install_tree::ensure_available(self.verify)?;
+        if self.verify {
+            crate::install_tree::request();
+        }
         // Before anything lists versions, so cached lists are kept no longer
         // than this cutoff allows.
         if let Some(cutoff) = self.get_before_date()? {
