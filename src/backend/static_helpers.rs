@@ -2045,11 +2045,22 @@ pub(crate) fn ensure_safe_relative_bin_dir(option: &str, path: &str) -> eyre::Re
 }
 
 /// Renders the `bin_path` option, checking what it rendered to rather than the
-/// template. See [`ensure_safe_relative_bin_dir`].
+/// template. See [`ensure_safe_relative_bin_dir`]. Laying out a Windows
+/// install on another OS, a `\` separates directories as it does on Windows.
 pub(crate) fn render_bin_path(template: &str, tv: &ToolVersion) -> eyre::Result<String> {
     let bin_path = template_string(template, tv);
     ensure_safe_relative_bin_dir("bin_path", &bin_path)?;
-    Ok(bin_path)
+    Ok(windows_separators(bin_path))
+}
+
+/// `path` with each `\` written `/` when unpacking for Windows on another OS,
+/// where a `\` would be part of a name.
+fn windows_separators(path: String) -> String {
+    if !cfg!(windows) && unpacks_for_windows() {
+        path.replace('\\', "/")
+    } else {
+        path
+    }
 }
 
 /// Renames `path` (named `file_name`) to `target` within `dir`, preserving any
@@ -2722,6 +2733,23 @@ mod tests {
             assert!(unpack_read_contents(), "the bare file's shebang was read");
         });
         assert!(windows_extensions_are_default());
+    }
+
+    #[test]
+    fn a_windows_bin_path_separates_with_backslashes_too() {
+        let windows = PlatformTarget::new(crate::platform::Platform::parse("windows-x64").unwrap());
+        let linux = PlatformTarget::new(crate::platform::Platform::parse("linux-x64").unwrap());
+        let on_windows = for_target(&windows, || windows_separators(r"Bin\tools".into()));
+        let elsewhere = for_target(&linux, || windows_separators(r"Bin\tools".into()));
+        assert_eq!(
+            on_windows,
+            if cfg!(windows) {
+                r"Bin\tools"
+            } else {
+                "Bin/tools"
+            }
+        );
+        assert_eq!(elsewhere, r"Bin\tools");
     }
 
     /// A legacy `{version}` in a URL whose text the config-load render escaped still gets the

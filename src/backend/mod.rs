@@ -1885,6 +1885,16 @@ pub trait Backend: Debug + Send + Sync {
                 );
                 InstalledTree::Differs
             }
+            // Failing to check proves even less than a mismatch.
+            Err(err) if info.tree_source.is_some() => {
+                warn!(
+                    "{}: cannot check the installed files against the tree digest mise-versions gave for {key}, which no install has confirmed; keeping the install: {err:#}",
+                    tv.style()
+                );
+                InstalledTree::NotVerified(
+                    "its files cannot be checked against a tree digest from mise-versions that no install has confirmed yet",
+                )
+            }
             Err(err) => {
                 warn!(
                     "{}: cannot check the installed files against mise.lock, {next}: {err:#}",

@@ -837,8 +837,10 @@ executable bits and symlinks a Linux or macOS install has. `mise lock` picks
 a Windows install's programs (for `bin`, `rename_exe` and `filter_bins`) by
 the default
 [`windows_executable_extensions`](/configuration/settings.html#windows_executable_extensions),
-on every host; mise on a Windows machine that changes that setting neither
-records nor checks digests, and reports its tools as not verified. When unpacking for
+on every host, so a Windows machine's own setting does not change what
+`mise lock` records there. An install on a Windows machine that changes that
+setting neither records nor checks digests, and reports its tools as not
+verified. When unpacking for
 Windows gives files an install there would lay out differently, `mise lock`
 records no digest for that entry, and the tool is not verified on Windows:
 
