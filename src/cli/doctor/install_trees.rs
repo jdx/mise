@@ -87,8 +87,7 @@ impl Checked {
             return None;
         };
         Some(format!(
-            "{}: the installed files differ from the tree digest mise-versions gave for {platform} ({recorded}, found {actual}), which no install has confirmed; run `mise install --force {}` without `--locked` or the `locked` setting to reinstall it from its checked artifacts and record its digest",
-            self.label(),
+            "{}: the installed files differ from the tree digest mise-versions gave for {platform} ({recorded}, found {actual}), which no install has confirmed; run `mise install --force --verify` without `--locked` or the `locked` setting to reinstall it from its checked artifacts and record its digest",
             self.label(),
         ))
     }
@@ -206,7 +205,7 @@ mod tests {
         assert!(
             c.warning()
                 .unwrap()
-                .contains("mise install --force github:o/r@1.0.0")
+                .contains("run `mise install --force --verify` without `--locked`")
         );
         assert_eq!(c.status(), format!("not verified: {UNCONFIRMED}"));
         assert_eq!(c.json()["status"], "not_verified");
