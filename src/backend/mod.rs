@@ -1843,10 +1843,6 @@ pub trait Backend: Debug + Send + Sync {
             "reinstalling"
         };
         let recorded = info.tree.as_deref().unwrap_or_default();
-        let from = match info.tree_source {
-            Some(source) => format!(" (from {source}, not yet confirmed by an install)"),
-            None => String::new(),
-        };
         let options = install_tree::options_fingerprint(tv);
         match install_tree::compare(&tv.install_path(), recorded, options.as_deref()) {
             // A digest no install has confirmed only says what mise-versions
@@ -1863,9 +1859,21 @@ pub trait Backend: Debug + Send + Sync {
             Ok(install_tree::Comparison::OtherOptions) => InstalledTree::NotVerified(
                 "mise.lock records its tree digest for other tool options; run `mise lock`",
             ),
+            // Nor does a mismatch with one prove the files wrong: the list may
+            // be. A forced reinstall would remove a working install before
+            // fetching its replacement, so it is kept and reported instead.
+            Ok(install_tree::Comparison::Differs(actual)) if info.tree_source.is_some() => {
+                warn!(
+                    "{}: the installed files differ from the tree digest mise-versions gave for {key} ({recorded}, found {actual}), which no install has confirmed; keeping the install, run `mise install --force` to reinstall it from its checked artifacts",
+                    tv.style()
+                );
+                InstalledTree::NotVerified(
+                    "its files differ from a tree digest from mise-versions that no install has confirmed yet",
+                )
+            }
             Ok(install_tree::Comparison::Differs(actual)) => {
                 warn!(
-                    "{}: the installed files differ from mise.lock (tree {recorded}{from} for {key}, found {actual}); {next}",
+                    "{}: the installed files differ from mise.lock (tree {recorded} for {key}, found {actual}); {next}",
                     tv.style()
                 );
                 InstalledTree::Differs

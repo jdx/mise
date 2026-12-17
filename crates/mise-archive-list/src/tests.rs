@@ -254,6 +254,38 @@ fn a_list_from_elsewhere_is_held_to_the_same_limits() {
         entries,
     };
     assert!(with(vec![entry("a/".into())]).check_limits().is_ok());
+    // A file's sha256 is 64 hex digits, and only a file has one.
+    let file = |sha256: Option<String>| Entry {
+        kind: Kind::File,
+        sha256,
+        ..entry("f".into())
+    };
+    assert!(
+        with(vec![file(Some("ab".repeat(32)))])
+            .check_limits()
+            .is_ok()
+    );
+    assert!(
+        with(vec![file(Some("AB".repeat(32)))])
+            .check_limits()
+            .is_ok()
+    );
+    for bad in [
+        None,
+        Some("ab".repeat(33)),
+        Some("zz".repeat(32)),
+        Some("a".repeat(1 << 20)),
+    ] {
+        assert!(matches!(
+            with(vec![file(bad)]).check_limits(),
+            Err(Error::Invalid(_))
+        ));
+    }
+    let hashed_dir = Entry {
+        sha256: Some("ab".repeat(32)),
+        ..entry("d/".into())
+    };
+    assert!(with(vec![hashed_dir]).check_limits().is_err());
     let long = usize::try_from(MAX_LISTED_TEXT).unwrap() + 1;
     assert!(matches!(
         with(vec![entry("a".repeat(long))]).check_limits(),

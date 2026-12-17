@@ -880,9 +880,11 @@ itself also replaces a different one from mise-versions, taken with the same
 tool options, when two lockfiles are merged.
 
 A tool already installed whose files match a marked digest is kept, but
-reported as not verified: only mise-versions vouches for that digest.
-`mise install --force` (without `--locked`) reinstalls it from its checked
-artifacts and removes the mark.
+reported as not verified: only mise-versions vouches for that digest. One
+whose files differ from a marked digest is kept too, with a warning: the list
+may be what is wrong, and a reinstall removes the old files before it fetches
+the new ones. `mise install --force` (without `--locked`) reinstalls it from
+its checked artifacts and removes the mark.
 
 The digest covers the files as the install unpacked them. The files mise writes
 about the install at the top of its directory (`.mise-install.toml`,

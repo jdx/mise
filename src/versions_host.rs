@@ -240,10 +240,9 @@ pub(crate) async fn archive_list(
         return None;
     }
 
-    static CACHE: LazyLock<Mutex<HashMap<String, Option<mise_archive_list::ArchiveList>>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
+    static CACHE: LazyLock<Mutex<ListCache>> = LazyLock::new(Default::default);
     let key = format!("{sha256}:{}", format.name());
-    if let Some(found) = CACHE.lock().await.get(&key) {
+    if let Some(found) = CACHE.lock().await.lists.get(&key) {
         return found.clone();
     }
     let found = match HTTP_FETCH
@@ -274,8 +273,30 @@ pub(crate) async fn archive_list(
             None
         }
     };
-    CACHE.lock().await.insert(key, found.clone());
+    CACHE.lock().await.keep(key, &found);
     found
+}
+
+/// Answers [`archive_list`] already had in this process. Lists are kept up to
+/// [`ListCache::MAX_ENTRIES`] entries in all, as much as one list may hold; a
+/// list past that is not kept, and asked for again if it is needed again.
+#[derive(Default)]
+struct ListCache {
+    lists: HashMap<String, Option<mise_archive_list::ArchiveList>>,
+    entries: usize,
+}
+
+impl ListCache {
+    const MAX_ENTRIES: usize = 200_000;
+
+    fn keep(&mut self, key: String, found: &Option<mise_archive_list::ArchiveList>) {
+        let entries = found.as_ref().map_or(0, |list| list.entries.len());
+        if self.entries + entries > Self::MAX_ENTRIES {
+            return;
+        }
+        self.entries += entries;
+        self.lists.insert(key, found.clone());
+    }
 }
 
 /// The list in `body`, checked to be of the artifact asked for, read as asked,
@@ -349,6 +370,38 @@ mod tests {
         assert!(!may_list_artifact(
             "https://dl.k8s.io/release/v1.30.0/bin/linux/amd64/kubectl#frag"
         ));
+    }
+
+    #[test]
+    fn the_list_cache_keeps_one_lists_worth_of_entries() {
+        let list = |entries: usize| {
+            Some(mise_archive_list::ArchiveList {
+                v: mise_archive_list::VERSION,
+                format: "tar".into(),
+                sha256: String::new(),
+                entries: vec![
+                    mise_archive_list::Entry {
+                        path: "d/".into(),
+                        kind: mise_archive_list::Kind::Dir,
+                        mode: None,
+                        target: None,
+                        sha256: None,
+                        appledouble: false,
+                    };
+                    entries
+                ],
+            })
+        };
+        let mut cache = ListCache::default();
+        cache.keep("a".into(), &list(ListCache::MAX_ENTRIES - 1));
+        cache.keep("b".into(), &list(2));
+        cache.keep("c".into(), &None);
+        cache.keep("d".into(), &list(1));
+        assert!(cache.lists.contains_key("a"));
+        assert!(!cache.lists.contains_key("b"));
+        assert!(cache.lists.contains_key("c"));
+        assert!(cache.lists.contains_key("d"));
+        assert_eq!(cache.entries, ListCache::MAX_ENTRIES);
     }
 
     #[test]
