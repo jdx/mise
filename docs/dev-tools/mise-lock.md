@@ -906,6 +906,48 @@ At the end, `mise install` says how many installed tools match and names each
 one it could not check. `mise install --verify` checks once without the setting,
 and `mise lock --verify` records the digests once without it.
 
+To check without changing anything, run `mise doctor` with the setting on.
+Its `install_trees` section lists each installed version in the current
+toolset with what it found, and
+it fails, without reinstalling anything or writing `mise.lock`, when a tool's
+files differ. Use it in CI to stop a build instead of repairing the tools:
+
+```sh
+MISE_EXPERIMENTAL=1 MISE_VERIFY_INSTALLS=1 mise doctor
+```
+
+<!-- cli: skip -->
+
+```text
+install_trees:
+  github:BurntSushi/ripgrep@14.1.1  differs from mise.lock
+  github:sharkdp/fd@10.2.0          verified
+  npm:prettier@3.4.2                not verified: its backend is not covered
+
+1 problem found:
+
+1. github:BurntSushi/ripgrep@14.1.1: the installed files differ from mise.lock (tree v1-sha256:b886… for linux-x64, found v1-sha256:3f1a…); run `mise install --verify` with `MISE_EXPERIMENTAL` set to 1 to reinstall it
+```
+
+`mise doctor --json` reports the same as `install_trees`, one object per tool
+with `tool`, `version`, `status` (`verified`, `not_verified` or `differs`), and
+a `reason`, or the `platform` and the `recorded` and `actual` digests. When a
+reinstall would delete files you put in the install, such as commands
+`go install` wrote there, `kept` names them and the problem says to move them
+out or run `mise install --force` for that tool instead. A tool
+whose files differ from a digest from mise-versions that no install has
+confirmed, or cannot be read to check one, is not verified, and a warning, not
+a problem, as for `mise install`.
+With `verify_installs` set but not `experimental = true`, `mise doctor`
+reports that as a problem instead of skipping the check.
+
+`mise doctor` reports; it does not stop anything from running. Before it
+checks the files, it loads the configuration and its environment like any
+mise command, and where mise is activated (`MISE_SHELL` is set) it runs
+`$SHELL --version`. Run it in a job where restored tools are not yet on
+`PATH`, used by the configuration, or named by `SHELL`, and treat a failure
+as a reason to discard the cache, not just to repair it.
+
 When a fresh install unpacks something other than a digest marked
 `tree_source = "mise-versions"`, the install is right: its artifacts passed
 their checksums. mise warns that the digest from mise-versions was wrong and

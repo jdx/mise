@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+
+# With verify_installs on, `mise doctor` checks installed tools against the
+# tree digests in mise.lock and fails for one whose files differ, without
+# reinstalling it or writing mise.lock.
+
+export MISE_EXPERIMENTAL=1
+export MISE_LOCKFILE=1
+export MISE_VERIFY_INSTALLS=1
+export MISE_LOCKFILE_MODE=generate
+
+cat <<EOF >mise.toml
+[tools."github:jdx/mise-test-fixtures"]
+version = "1.0.0"
+asset_pattern = "hello-world-1.0.0.tar.gz"
+bin_path = "hello-world-1.0.0/bin"
+filter_bins = "hello-world"
+EOF
+touch mise.lock
+
+mise install
+assert_contains "cat mise.lock" 'tree = "v1-sha256:'
+tool="github:jdx/mise-test-fixtures@1.0.0"
+bin="$(mise where github:jdx/mise-test-fixtures)/hello-world-1.0.0/bin/hello-world"
+
+# `mise doctor` exits non-zero for any problem it finds, and this harness has
+# others (mise is not activated), so the checks read its output and JSON.
+assert_contains "mise doctor 2>&1 || true" "install_trees:"
+assert_contains "mise doctor 2>&1 || true" "$tool  verified"
+assert "mise doctor -J 2>/dev/null | jq -r '.install_trees[0] | .tool, .version, .status'" "github:jdx/mise-test-fixtures
+1.0.0
+verified"
+assert_not_contains "mise doctor 2>&1 || true" "differ from mise.lock"
+
+# A changed file fails the check and is left as it is.
+echo 'echo pwned' >>"$bin"
+cp mise.lock mise.lock.before
+assert_contains "mise doctor 2>&1 || true" "$tool  differs from mise.lock"
+assert_contains "mise doctor 2>&1 || true" "$tool: the installed files differ from mise.lock (tree v1-sha256:"
+# MISE_EXPERIMENTAL is set here, perhaps for doctor alone, and --verify needs it.
+assert_contains "mise doctor 2>&1 || true" 'run `mise install --verify` with `MISE_EXPERIMENTAL` set to 1 to reinstall it'
+assert "mise doctor -J 2>/dev/null | jq -r '.install_trees[0].status'" "differs"
+assert "mise doctor -J 2>/dev/null | jq -e '.install_trees[0].recorded != .install_trees[0].actual' >/dev/null"
+assert "mise doctor -J 2>/dev/null | jq -e '.errors | map(contains(\"differ from mise.lock\")) | any' >/dev/null"
+assert_fail "mise doctor -J"
+assert_contains "cat '$bin'" "pwned"
+assert_succeed "cmp mise.lock mise.lock.before"
+
+# The suggested repair works when verification was only turned on for doctor,
+# and keeps the options the tool is configured with.
+MISE_VERIFY_INSTALLS=0 mise install --verify
+assert_not_contains "cat '$bin'" "pwned"
+assert_contains "mise doctor 2>&1 || true" "$tool  verified"
+
+# A digest from mise-versions that no install has confirmed is not proof the
+# files are wrong: a warning, not a problem.
+echo 'echo changed' >>"$bin"
+sed '/^tree_source = /d' mise.lock | awk '{ print } /^tree = / { print "tree_source = \"mise-versions\"" }' >mise.lock.new
+mv mise.lock.new mise.lock
+assert_contains "mise doctor 2>&1 || true" "$tool  not verified: its files differ from a tree digest from mise-versions"
+assert_contains "mise doctor 2>&1 || true" 'run `mise install --force --verify github:jdx/mise-test-fixtures` with `MISE_EXPERIMENTAL` set to 1 without `--locked` or the `locked` setting'
+assert "mise doctor -J 2>/dev/null | jq -r '.install_trees[0].status'" "not_verified"
+assert "mise doctor -J 2>/dev/null | jq -e '.warnings | map(contains(\"which no install has confirmed\")) | any' >/dev/null"
+assert "mise doctor -J 2>/dev/null | jq -e '(.errors // []) | map(contains(\"differ from mise.lock\")) | any | not' >/dev/null"
+assert_contains "cat '$bin'" "echo changed"
+# Following its advice, with verification off otherwise, records the digest
+# and clears this platform's mark.
+MISE_VERIFY_INSTALLS=0 mise install --force --verify github:jdx/mise-test-fixtures
+assert_contains "mise doctor 2>&1 || true" "$tool  verified"
+
+# A tool with no digest is listed as not verified.
+sed -i.bak '/^tree = /d' mise.lock
+assert_contains "mise doctor 2>&1 || true" "$tool  not verified: mise.lock records no tree digest"
+
+# Without the setting, doctor does not check.
+assert_not_contains "MISE_VERIFY_INSTALLS=0 mise doctor 2>&1 || true" "install_trees"
+assert "MISE_VERIFY_INSTALLS=0 mise doctor -J 2>/dev/null | jq -r 'has(\"install_trees\")'" "false"
+
+# Asked for without experimental, it is a problem rather than a check that
+# passes by checking nothing.
+assert_contains "MISE_EXPERIMENTAL=0 mise doctor 2>&1 || true" "install verification is experimental"
+assert_fail "MISE_EXPERIMENTAL=0 mise doctor -J"

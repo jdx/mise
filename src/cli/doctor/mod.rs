@@ -1,3 +1,4 @@
+mod install_trees;
 mod path;
 mod project;
 
@@ -37,6 +38,13 @@ use strum::IntoEnumIterator;
 /// directories, the config files, tools, and environment in use, and its settings,
 /// then lists any problems and warnings with a suggested fix. Exits with status 1
 /// when it finds a problem. Include this output when you report a bug.
+///
+/// With the experimental `verify_installs` setting on, it also checks each
+/// installed version in the current toolset against the `tree` digest mise.lock
+/// records for it, without reinstalling anything. A tool whose files differ is
+/// a problem; one whose files differ from a digest from mise-versions that no
+/// install has confirmed is only a warning. See
+/// https://mise.jdx.dev/dev-tools/mise-lock.html#verifying-installed-tools.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     visible_alias = "dr",
@@ -368,6 +376,17 @@ impl Doctor {
             (f.ba().to_string(), versions)
         });
         data.insert("toolset".into(), tools.collect());
+        match install_trees::check(&config, ts) {
+            Ok(Some(checked)) => {
+                self.note_install_trees(&checked);
+                data.insert(
+                    "install_trees".into(),
+                    checked.iter().map(|c| c.json()).collect(),
+                );
+            }
+            Ok(None) => {}
+            Err(err) => self.errors.push(format!("{err:#}")),
+        }
 
         if let Some(system_packages) = self.system_packages_json(&config).await {
             data.insert("system_packages".into(), system_packages);
@@ -621,7 +640,7 @@ impl Doctor {
     }
 
     fn analyze_settings(&mut self) -> eyre::Result<()> {
-        match cmd!("mise", "settings").read() {
+        match cmd!(&*env::MISE_BIN, "settings").read() {
             Ok(settings) => {
                 info::section("settings", settings)?;
             }
@@ -683,6 +702,7 @@ impl Doctor {
                 #[cfg(windows)]
                 self.analyze_native_shim_template();
                 self.analyze_toolset(&ts).await?;
+                self.analyze_install_trees(config, &ts)?;
                 self.analyze_paths(&ts).await?;
                 self.check_path_ordering(&ts, config).await;
                 self.check_shim_shadowing(&desired_shims).await;
@@ -1385,6 +1405,49 @@ impl Doctor {
 
         info::section("toolset", tools)?;
         Ok(())
+    }
+
+    /// With install verification on, list how each installed tool compares
+    /// with the tree digest mise.lock records, failing for one that differs.
+    fn analyze_install_trees(&mut self, config: &Arc<Config>, ts: &Toolset) -> eyre::Result<()> {
+        let checked = match install_trees::check(config, ts) {
+            Ok(Some(checked)) => checked,
+            Ok(None) => return Ok(()),
+            Err(err) => {
+                self.errors.push(format!("{err:#}"));
+                return Ok(());
+            }
+        };
+        self.note_install_trees(&checked);
+        if checked.is_empty() {
+            info::inline_section("install_trees", "(none)")?;
+            return Ok(());
+        }
+        let width = checked
+            .iter()
+            .map(|c| c.label().len())
+            .max()
+            .unwrap_or(0)
+            .min(40);
+        let lines = checked
+            .iter()
+            .map(|c| {
+                format!(
+                    "{}  {}",
+                    pad_str(&c.label(), width, Alignment::Left, None),
+                    c.status()
+                )
+            })
+            .sorted()
+            .join("\n");
+        info::section("install_trees", lines)?;
+        Ok(())
+    }
+
+    fn note_install_trees(&mut self, checked: &[install_trees::Checked]) {
+        self.errors.extend(checked.iter().filter_map(|c| c.error()));
+        self.warnings
+            .extend(checked.iter().filter_map(|c| c.warning()));
     }
 
     async fn analyze_shims(&mut self, config: &Arc<Config>, toolset: &Toolset) -> HashSet<String> {
