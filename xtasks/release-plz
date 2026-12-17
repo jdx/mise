@@ -444,10 +444,12 @@ if [[ $cur_version != "$latest_version" ]]; then
 	cargo add -p mise "mise-lsp@$MISE_LSP_VERSION"
 
 	# mise-archive-list has no workspace dependencies. mise uses it at run time
-	# and from build.rs, so both requirements follow the published version.
+	# and from build.rs, so it sits in both [dependencies] and
+	# [build-dependencies]. cargo add would rewrite one section at a time and
+	# leave the two with different sources, which cargo refuses to load, so set
+	# the version of both path dependencies in place.
 	bump_and_publish_subcrate "mise-archive-list" "crates/mise-archive-list" "MISE_ARCHIVE_LIST_VERSION"
-	cargo add -p mise "mise-archive-list@$MISE_ARCHIVE_LIST_VERSION"
-	cargo add -p mise --build "mise-archive-list@$MISE_ARCHIVE_LIST_VERSION"
+	set_workspace_path_dependency_versions "mise-archive-list" "$MISE_ARCHIVE_LIST_VERSION"
 
 	# mise-settings re-exports TaskOutput from mise-config, so mise-config and its only
 	# workspace dependency, mise-bootstrap, publish first.
