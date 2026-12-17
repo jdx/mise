@@ -1959,6 +1959,18 @@ pub trait Backend: Debug + Send + Sync {
         bail!("{} cannot unpack its artifacts for mise lock", self.id())
     }
 
+    /// Whether [`Self::unpack_artifacts`] must be given the downloads rather than
+    /// stand-ins: the install reads the bytes of a file, such as the zip magic of
+    /// a jar it wraps in a launcher, so a placeholder would lay out another tree.
+    fn needs_real_artifacts(
+        &self,
+        _tv: &ToolVersion,
+        _target: &PlatformTarget,
+        _artifacts: &[PathBuf],
+    ) -> bool {
+        false
+    }
+
     /// The formats [`Self::unpack_artifacts`] reads `artifacts` as, on
     /// `target`: what each file's name says, unless the backend's options say
     /// otherwise.

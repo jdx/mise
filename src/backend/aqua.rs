@@ -705,35 +705,14 @@ impl Backend for AquaBackend {
         {
             let url = validated_url;
             let filename = get_filename_from_url(&url);
-            // Determine which version variant was used. A GitHub release URL names it as the
-            // tag, while the asset name can add a `v` of its own (Godot releases
-            // `Godot_v4.8-stable_linux.x86_64.zip` under `4.8-stable`). Otherwise guess from
-            // the URL or filename: version_prefix (e.g., "jq-" for jq), "v" prefix, or raw
-            // version
-            let tag = (pkg.package_type() == AquaPackageType::GithubRelease)
-                .then(|| github_release_tag_from_url(&url))
-                .flatten()
-                .filter(|tag| *tag == v || v_prefixed.as_ref() == Some(tag));
-            let v = if let Some(tag) = tag {
-                tag
-            } else if let Some(prefix) = &pkg.version_prefix {
-                let prefixed_version = format!("{prefix}{}", tv.version);
-                if url.contains(&prefixed_version) || filename.contains(&prefixed_version) {
-                    prefixed_version
-                } else if url.contains(&format!("v{}", tv.version))
-                    || filename.contains(&format!("v{}", tv.version))
-                {
-                    format!("v{}", tv.version)
-                } else {
-                    tv.version.clone()
-                }
-            } else if url.contains(&format!("v{}", tv.version))
-                || filename.contains(&format!("v{}", tv.version))
-            {
-                format!("v{}", tv.version)
-            } else {
-                tv.version.clone()
-            };
+            let v = locked_install_version(
+                &pkg,
+                &tv.version,
+                &v,
+                v_prefixed.as_deref(),
+                &url,
+                &filename,
+            );
             // mise.lock names the archive without the login of the package's `url`.
             let url = locked_download_url(&pkg, &v, url);
             (url, existing_url_api.clone(), v, filename, None)
@@ -1056,6 +1035,49 @@ impl Backend for AquaBackend {
                 },
             )?;
             eyre::Ok(())
+        })
+    }
+
+    fn needs_real_artifacts(
+        &self,
+        tv: &ToolVersion,
+        target: &PlatformTarget,
+        artifacts: &[PathBuf],
+    ) -> bool {
+        let is_jar = |name: &std::ffi::OsStr| {
+            name.to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with(".jar")
+        };
+        let filename = artifacts
+            .first()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if artifacts
+            .iter()
+            .any(|path| path.file_name().is_some_and(is_jar))
+        {
+            return true;
+        }
+        // An archive's jar is wrapped too, and the list holds no bytes to tell a jar from
+        // a program.
+        crate::backend::static_helpers::for_target(target, || {
+            let Ok((pkg, v, _)) = self.package_for_unpack(tv, target, &filename) else {
+                return false;
+            };
+            Self::srcs_for_platform(
+                &pkg,
+                &v,
+                Path::new("install"),
+                os().as_ref(),
+                arch().as_ref(),
+            )
+            .is_ok_and(|links| {
+                links
+                    .iter()
+                    .any(|link| link.src.file_name().is_some_and(is_jar))
+            })
         })
     }
 
@@ -1875,10 +1897,24 @@ impl AquaBackend {
             );
         }
         let mut v = tag.clone().unwrap_or_else(|| tv.version.clone());
+        let v_prefixed = (tag.is_none() && !tv.version.starts_with('v')).then(|| format!("v{v}"));
         if let Some(prefix) = &pkg.version_prefix
             && !v.starts_with(prefix)
         {
             v = format!("{prefix}{v}");
+        }
+        if let Some(url) = url {
+            // The install's own reconstruction from the locked URL, so the tree
+            // recorded is the one an install of that URL produces.
+            let url_filename = get_filename_from_url(url);
+            v = locked_install_version(
+                &pkg,
+                &tv.version,
+                &v,
+                v_prefixed.as_deref(),
+                url,
+                &url_filename,
+            );
         }
         let before = pkg.replacements.get("linux").cloned();
         pkg = Self::apply_selected_asset_libc_replacement(pkg, target_os, filename);
@@ -4652,8 +4688,11 @@ impl AquaBackend {
                 .ok_or_else(|| eyre!("jar launcher is not inside the install"))?
                 .to_string_lossy()
                 .replace('\\', "/");
+            // `java` resolves a relative jar from the caller's directory, so the
+            // launcher finds its own directory first, following the links the
+            // `.mise-bins` entries are. The working directory stays the caller's.
             let script = format!(
-                "#!/bin/sh\nexec java -jar '{}' \"$@\"\n",
+                "#!/bin/sh\nself=$0\nwhile [ -L \"$self\" ]; do\n  dir=$(dirname -- \"$self\")\n  target=$(readlink -- \"$self\")\n  case $target in\n    /*) self=$target ;;\n    *) self=$dir/$target ;;\n  esac\ndone\nhere=$(cd -- \"$(dirname -- \"$self\")\" && pwd -P)\nexec java -jar \"$here\"/'{}' \"$@\"\n",
                 jar_arg.replace('\'', "'\\''")
             );
             file::write(launcher, script)?;
@@ -5712,6 +5751,42 @@ fn archive_tag_from_url(url: &str) -> Option<String> {
         _ => return None,
     };
     urlencoding::decode(tag).ok().map(Cow::into_owned)
+}
+
+/// The version spelling an install from the locked `url` fills into the recipe's
+/// templates. `v` and `v_prefixed` are the candidates the install started from.
+///
+/// A GitHub release URL names it as the tag, while the asset name can add a `v` of
+/// its own (Godot releases `Godot_v4.8-stable_linux.x86_64.zip` under `4.8-stable`).
+/// Otherwise it is guessed from the URL or filename: version_prefix (e.g., "jq-" for
+/// jq), "v" prefix, or the raw version.
+fn locked_install_version(
+    pkg: &AquaPackage,
+    version: &str,
+    v: &str,
+    v_prefixed: Option<&str>,
+    url: &str,
+    filename: &str,
+) -> String {
+    let tag = (pkg.package_type() == AquaPackageType::GithubRelease)
+        .then(|| github_release_tag_from_url(url))
+        .flatten()
+        .filter(|tag| tag == v || v_prefixed == Some(tag.as_str()));
+    if let Some(tag) = tag {
+        return tag;
+    }
+    let has = |needle: &str| url.contains(needle) || filename.contains(needle);
+    if let Some(prefix) = &pkg.version_prefix {
+        let prefixed_version = format!("{prefix}{version}");
+        if has(&prefixed_version) {
+            return prefixed_version;
+        }
+    }
+    if has(&format!("v{version}")) {
+        format!("v{version}")
+    } else {
+        version.to_string()
+    }
 }
 
 fn github_release_tag_from_url(url: &str) -> Option<String> {
@@ -8548,12 +8623,65 @@ no_asset: true
         AquaBackend::wrap_jar_bins(&[link], "tool.jar").unwrap();
 
         let script = std::fs::read_to_string(&jar).unwrap();
-        assert!(script.starts_with("#!/bin/sh\nexec java -jar "));
+        assert!(script.starts_with("#!/bin/sh\n"));
+        assert!(script.contains("exec java -jar "));
         assert!(
             !script.contains(&dir.path().to_string_lossy().into_owned()),
             "{script}"
         );
         assert!(dir.path().join("tool.jar.jar").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_wrap_jar_bins_launcher_finds_its_jar_from_another_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let install = dir.path().join("install");
+        let bins = dir.path().join("bins");
+        let elsewhere = dir.path().join("project");
+        for d in [&install, &bins, &elsewhere] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let jar = install.join("tool.jar");
+        std::fs::write(&jar, b"PK\x03\x04").unwrap();
+        // A jar of the same name in the caller's directory must not be run.
+        std::fs::write(elsewhere.join("tool.jar.jar"), b"PK\x03\x04").unwrap();
+        let link = AquaFileLink {
+            src: jar.clone(),
+            dst: jar.clone(),
+            hard: false,
+            explicit_link: false,
+        };
+        AquaBackend::wrap_jar_bins(&[link], "tool.jar").unwrap();
+        // The command is a link elsewhere, as `.mise-bins` entries are.
+        let via_link = bins.join("tool");
+        std::os::unix::fs::symlink(&jar, &via_link).unwrap();
+        // `java` stand-in that reports where it was told to look.
+        let fake = dir.path().join("fakebin");
+        std::fs::create_dir_all(&fake).unwrap();
+        let java = fake.join("java");
+        std::fs::write(&java, "#!/bin/sh\necho \"$PWD|$2\"\n").unwrap();
+        std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", fake.display());
+        for launcher in [&jar, &via_link] {
+            let out = std::process::Command::new(launcher)
+                .current_dir(&elsewhere)
+                .env("PATH", &path)
+                .output()
+                .unwrap();
+            let out = String::from_utf8(out.stdout).unwrap();
+            let (cwd, arg) = out.trim().split_once('|').unwrap();
+            assert_eq!(
+                std::fs::canonicalize(cwd).unwrap(),
+                std::fs::canonicalize(&elsewhere).unwrap()
+            );
+            assert_eq!(
+                std::fs::canonicalize(arg).unwrap(),
+                std::fs::canonicalize(install.join("tool.jar.jar")).unwrap(),
+                "{launcher:?}: {arg}"
+            );
+        }
     }
 
     #[cfg(unix)]

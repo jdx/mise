@@ -576,6 +576,9 @@ async fn listed_install_tree(
                 .join(crate::backend::static_helpers::get_filename_from_url(url))
         })
         .collect();
+    if backend.needs_real_artifacts(tv, target, &paths) {
+        return None;
+    }
     let formats = backend.artifact_formats(tv, target, &paths);
     let mut lists = Vec::with_capacity(artifacts.len());
     for (index, (((url, checksum), path), format)) in
