@@ -228,9 +228,8 @@ fn check_cleanup_paths(path: &Path) -> Result<()> {
 }
 
 pub(super) fn installation_root(output: &super::Output, dry_run: bool) -> Result<PathBuf> {
-    let record = &output.record;
-    let limit = record
-        .max_prefix_bytes
+    let limit = output
+        .max_prefix_bytes()
         .checked_sub(1 + PREFIX_LEN)
         .ok_or_else(|| {
             eyre::eyre!("Nix catalog prefix limit is too short for a private installation")
@@ -273,7 +272,7 @@ pub(super) fn installation_root(output: &super::Output, dry_run: bool) -> Result
     ensure!(
         path.as_os_str().len() <= limit,
         "the Nix output for {} needs a shorter path. Set MISE_NIX_ROOT to a dedicated private directory you own (at most {limit} bytes), such as /mise on a single-user machine or /mise/alex if an administrator has already prepared /mise",
-        record.resolution.tool
+        output.name()
     );
     match path.symlink_metadata() {
         Ok(_) => check_existing(&path, &dirs::DATA, custom.is_some())?,

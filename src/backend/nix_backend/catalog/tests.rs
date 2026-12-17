@@ -1,5 +1,15 @@
 use super::*;
 
+impl Output {
+    fn indexed(&self) -> &InstallRecord {
+        match &self.record {
+            Record::Indexed(record) => record,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Record::Native(_) => panic!("expected embedded record"),
+        }
+    }
+}
+
 #[test]
 fn hosted_check_requires_complete_digests_and_a_canonical_cache_url() {
     let mut pin = Output::lookup("jq", "linux-x64").unwrap().lock();
@@ -28,7 +38,7 @@ fn hosted_check_requires_complete_digests_and_a_canonical_cache_url() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn signed_shard(mark: Option<&str>) -> Result<Shard> {
     use ed25519_dalek::{Signer, SigningKey};
-    let row = Output::lookup("jq", "linux-x64")?.record;
+    let row = Output::lookup("jq", "linux-x64")?.indexed().clone();
     let rows = ["1.8", "2.0", "2.0.1", "2.1", "edge"]
         .into_iter()
         .map(|version| {
@@ -137,7 +147,7 @@ fn signed_preference_and_exact_versions_are_independent() -> Result<()> {
 
 #[test]
 fn latest_requires_a_preferred_tool_output() -> Result<()> {
-    let mut row = Output::lookup("jq", "linux-x64")?.record;
+    let mut row = Output::lookup("jq", "linux-x64")?.indexed().clone();
     row.resolution.version = "2026-edition".into();
     assert_eq!(preferred("jq", Some(&row))?, ("2026-edition", "bin"));
     assert!(preferred("jq", None).is_err());
@@ -161,7 +171,7 @@ fn preview_matches_the_verified_platform_matrix() -> Result<()> {
         ("yq-go", "4.54.1", "linux-x64", "out", 54),
     ] {
         let selected = Output::lookup(tool, platform)?;
-        let record = &selected.record;
+        let record = selected.indexed();
         assert_eq!(selected.version(), version);
         assert_eq!(record.resolution.output, output);
         assert_eq!(record.max_prefix_bytes, limit);
@@ -197,11 +207,12 @@ fn record_digest_binds_the_source_and_prefix_budget() -> Result<()> {
     let original = lock.nix_record.take().unwrap();
     assert!(selected.check_lock(Some(&lock)).is_err());
     lock.nix_record = Some(original.clone());
-    let mut changed = serde_json::to_value(&selected.record)?;
+    let mut changed = serde_json::to_value(selected.indexed())?;
     changed["resolution"]["flake"]["rev"] = "0123456789012345678901234567890123456789".into();
     assert_ne!(identity(&serde_json::from_value(changed)?)?, original);
-    selected.record.max_prefix_bytes -= 1;
-    selected.identity = identity(&selected.record)?;
+    let mut record = selected.indexed().clone();
+    record.max_prefix_bytes -= 1;
+    selected.identity = identity(&record)?;
     assert_ne!(selected.identity, original);
     assert!(selected.check_lock(Some(&lock)).is_err());
     Ok(())

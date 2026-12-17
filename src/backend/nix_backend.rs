@@ -24,6 +24,8 @@ use catalog::{CatalogVersions, Output};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod install;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod nixpkgs;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod roots;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use roots::NixStoreRemoval;
@@ -40,9 +42,14 @@ impl NixBackend {
         Self { ba: Arc::new(ba) }
     }
 
-    async fn fetch(&self, platform: &str, version: Option<&str>) -> Result<Output> {
+    async fn fetch(
+        &self,
+        platform: &str,
+        version: &str,
+        locked: Option<&PlatformInfo>,
+    ) -> Result<Output> {
         Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
-        Output::fetch(&self.tool_name(), platform, version).await
+        Output::fetch(&self.tool_name(), platform, version, locked).await
     }
 
     fn catalog_matches(
@@ -75,9 +82,15 @@ impl NixBackend {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn output(&self, version: &str, platform: &str) -> Result<Output> {
+    async fn output(&self, tv: &ToolVersion, platform: &str) -> Result<Output> {
         Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
-        Output::cached(&self.tool_name(), platform, version)
+        Output::cached(
+            &self.tool_name(),
+            platform,
+            &tv.version,
+            tv.lock_platforms.get(platform),
+        )
+        .await
     }
 }
 
@@ -113,18 +126,24 @@ impl Backend for NixBackend {
         let Some(info) = tv.lock_platforms.get(&self.get_platform_key()) else {
             return Ok(true);
         };
-        let Some(identity) = &info.nix_record else {
-            return Ok(false);
-        };
+        // A matching installed version can skip prepare_install_version.
+        // Reject a changed origin or a conflicting local pin here too.
+        catalog::check_entry(
+            &self.tool_name(),
+            &self.get_platform_key(),
+            &tv.version,
+            Some(info),
+        )?;
+        let identity = catalog::receipt(info)?;
         let receipt = tv.install_path().join(".mise-nix-record");
         Ok(receipt
             .symlink_metadata()
             .is_ok_and(|m| m.is_file() && m.len() == identity.len() as u64)
-            && std::fs::read_to_string(receipt).is_ok_and(|actual| actual == *identity))
+            && std::fs::read_to_string(receipt).is_ok_and(|actual| actual == identity))
     }
 
     fn versions_host_tool(&self) -> std::result::Result<String, String> {
-        Err("Nix versions come from the signed catalog".to_owned())
+        Err("Nix versions come from the signed catalog or pinned nixpkgs".to_owned())
     }
 
     async fn list_remote_versions_with_info_and_options(
@@ -188,7 +207,7 @@ impl Backend for NixBackend {
         target: &PlatformTarget,
     ) -> Result<PlatformInfo> {
         Ok(self
-            .fetch(&target.to_key(), Some(&tv.version))
+            .fetch(&target.to_key(), &tv.version, None)
             .await?
             .lock())
     }
@@ -211,7 +230,9 @@ impl Backend for NixBackend {
         tv: ToolVersion,
     ) -> Result<ToolVersion> {
         let platform = self.get_platform_key();
-        let output = self.fetch(&platform, Some(&tv.version)).await?;
+        let locked = tv.lock_platforms.get(&platform);
+        ensure!(!_ctx.locked || locked.is_some(), "missing Nix lock entry");
+        let output = self.fetch(&platform, &tv.version, locked).await?;
         output.ensure_native()?;
         ensure!(
             !tv.install_path_is_explicit,
@@ -235,7 +256,7 @@ impl Backend for NixBackend {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn verify_install_feasible(&self, _ctx: &InstallContext, tv: &ToolVersion) -> Result<()> {
-        roots::installation_root(&self.output(&tv.version, &self.get_platform_key())?, true)?;
+        roots::installation_root(&self.output(tv, &self.get_platform_key()).await?, true)?;
         Ok(())
     }
 
@@ -253,8 +274,7 @@ impl Backend for NixBackend {
         {
             let mut tv = tv;
             let platform = self.get_platform_key();
-            let output = self.output(&tv.version, &platform)?;
-            output.check_lock(tv.lock_platforms.get(&platform))?;
+            let output = self.output(&tv, &platform).await?;
             let path = tv.install_path();
             let lock = output.lock();
             // A detached blocking task would outlive the slot and publication

@@ -155,3 +155,18 @@ fn index_lock_must_not_alias_another_file() {
     assert!(open(state, true).is_err());
     assert!(!state.join(MARKER).exists());
 }
+
+#[test]
+fn fallback_is_reserved_for_authenticated_absence() {
+    let absent = |e| {
+        lookup_error("other", "x86_64-linux", e)
+            .wrap_err("refresh")
+            .is::<Absent>()
+    };
+    assert!(absent(mise_pkg_index::Error::Missing.into()));
+    assert!(!absent(io::Error::from(io::ErrorKind::NotFound).into()));
+    assert!(!absent(
+        mise_pkg_index::Error::MissingInstallMetadata.into()
+    ));
+    assert!(!absent(mise_pkg_index::feed::Error::Rollback.into()));
+}

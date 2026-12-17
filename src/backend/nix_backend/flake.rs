@@ -5,6 +5,19 @@ mod inputs;
 mod project;
 mod revision;
 
+pub(super) fn fetch_pinned(lock: &str) -> Result<mise_pkg_nix_build::FetchedSources> {
+    use sha2::{Digest, Sha256};
+    let root = dirs::CACHE.join("nix-inputs");
+    ensure!(root.is_absolute(), "expected an absolute Nix input cache");
+    let cache = cache::Cache::new(root)?;
+    Ok(mise_pkg_nix_build::FetchedSources::fetch_cached(
+        lock,
+        Sha256::digest(lock).into(),
+        &cache,
+        inputs::transport(),
+    )?)
+}
+
 use crate::config::{Config, Settings, SettingsExt, config_file};
 use crate::dirs;
 use eyre::{Result, WrapErr, ensure, eyre};

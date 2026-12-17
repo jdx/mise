@@ -1,3 +1,4 @@
+use super::catalog::Pin;
 use super::roots::{self, ID_LEN, private, validate_root};
 use super::{CACHE, Output};
 use crate::config::{Settings, SettingsExt};
@@ -57,11 +58,7 @@ pub(super) fn install(output: &Output, slot: &Path) -> Result<()> {
     output.with_pin(|pin| install_verified(output, slot, pin))
 }
 
-fn install_verified(
-    output: &Output,
-    slot: &Path,
-    pin: mise_pkg::nix::catalog::Output<'_>,
-) -> Result<()> {
+fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
     let (root, _store_guard) = roots::prepare(output)?;
     fs::create_dir_all(slot)?;
     let owner = tempfile::NamedTempFile::new_in(&root)?;
@@ -83,30 +80,31 @@ fn install_verified(
     let client = client()?;
     // Only save metadata after verification. Recheck signatures and the
     // root digest even when all the inputs came from the local cache.
-    let metadata = root.join(format!("{}.json", output.record.narinfo_sha256));
+    let metadata = root.join(format!("{}.json", output.metadata_key()));
     let mut infos: BTreeMap<String, String> = match File::open(&metadata) {
         Ok(file) => serde_json::from_reader(file.take(32 << 20))?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
         Err(e) => return Err(e.into()),
     };
-    let report = pin.install(
-        &Default::default(),
-        &root.join("store"),
-        &payload,
-        |key| -> io::Result<Reader> {
-            if !key.ends_with(".narinfo") {
-                return download(&client, CACHE, key);
-            }
-            if !infos.contains_key(key) {
-                let mut text = String::new();
-                download(&client, CACHE, key)?
-                    .take(65537)
-                    .read_to_string(&mut text)?;
-                infos.insert(key.to_owned(), text);
-            }
-            Ok(Box::new(Cursor::new(infos[key].clone())))
-        },
-    )?;
+    let fetch = |key: &str| -> io::Result<Reader> {
+        if !key.ends_with(".narinfo") {
+            return download(&client, CACHE, key);
+        }
+        if !infos.contains_key(key) {
+            let mut text = String::new();
+            download(&client, CACHE, key)?
+                .take(65537)
+                .read_to_string(&mut text)?;
+            infos.insert(key.to_owned(), text);
+        }
+        Ok(Box::new(Cursor::new(infos[key].clone())))
+    };
+    let store = root.join("store");
+    let client = Default::default();
+    let report = match pin {
+        Pin::Indexed(pin) => pin.install(&client, &store, &payload, fetch)?,
+        Pin::Native(tool) => tool.install(&client, &store, &payload, fetch)?,
+    };
     let pending = tempfile::NamedTempFile::new_in(&root)?;
     serde_json::to_writer(&pending, &infos)?;
     pending.persist(metadata)?;
@@ -116,7 +114,8 @@ fn install_verified(
         .ok_or_else(|| eyre!("empty Nix closure"))?;
     let bin = package.path.join("bin");
     ensure!(bin.is_dir(), "Nix output has no bin directory");
-    File::create_new(slot.join(".mise-nix-record"))?.write_all(output.identity.as_bytes())?;
+    File::create_new(slot.join(".mise-nix-record"))?
+        .write_all(super::catalog::receipt(&output.lock())?.as_bytes())?;
     symlink(bin, slot.join("bin"))?;
     Ok(())
 }
