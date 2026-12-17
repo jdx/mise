@@ -31,6 +31,14 @@ repository's config can run code.
   [imply trust](#implicit-trust), and CI trusts project config by default.
   Use [safe mode](#safe-mode) when automation only needs to read project config
   you have not reviewed.
+- **Edits to a trusted project.** Default trust is bound to the config's path,
+  not its content, so a later edit to a trusted `mise.toml` stays trusted. That
+  includes an edit made by a sandboxed coding agent that can write to your
+  workspace: the next `cd` into the project runs its new `[hooks]` or `[env]`
+  commands through `mise activate`, outside the sandbox. If you run coding agents
+  in projects you have trusted, turn on
+  [`paranoid = ["config"]`](/paranoid.html#coding-agents) so an edit needs your
+  approval again.
 - **Tools and plugins.** Choose tools, packages, and asdf or vfox plugins from
   sources you trust. Plugins and install scripts can run with your permissions
   during installation, before you ever run the tool.

@@ -124,6 +124,28 @@ marked trusted. Env files that mise finds by searching do not load in safe mode
 even when approved, and one that you name by absolute path still needs approval
 with `env_files` on.
 
+### Coding agents {#coding-agents}
+
+Without the `config` category, trust is bound to the file's path. A sandbox
+around a coding agent usually leaves your workspace writable, so the agent can
+edit a `mise.toml` you already trusted, for example to add a `[hooks]` `enter`
+command. After the session, `cd` into the project makes
+[`mise activate`](/cli/activate.html) run that hook as you, outside the sandbox,
+even though you never ran a task.
+
+If you run coding agents in projects you have trusted, turn on the `config`
+category in global config:
+
+```sh
+mise settings paranoid=config
+```
+
+With it, the edit makes the file untrusted, and `mise hook-env` and `mise run`
+refuse to load it until you read it and run `mise trust`. Keep `[tools]`-only
+edits in mind: they need the same re-approval, because trust is bound to the
+whole file. Making the agent's sandbox read-only for `mise.toml` and
+`mise.local.toml` is a complementary control.
+
 ### Remote includes
 
 A remote [`include`](/configuration.html#include) must be pinned to a full
