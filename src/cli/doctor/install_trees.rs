@@ -22,8 +22,11 @@ pub(super) struct Checked {
     version: String,
     /// What `mise install --force` is given to reinstall this version alone:
     /// the tool's short name, which also clears a mise-versions mark from
-    /// mise.lock, or with `@version` when other versions of the tool are
-    /// current, which forcing the bare name would replace too.
+    /// mise.lock, or when other versions of the tool are current, which
+    /// forcing the bare name would replace too, with `@` and the version as
+    /// configured: `mise install` takes a tool's options from the configured
+    /// request whose selector is the one given, so a resolved version that
+    /// is no selector would lose them.
     target: String,
     /// Where it is installed, as mise shows paths.
     install_path: String,
@@ -57,7 +60,7 @@ pub(super) fn check(config: &Arc<Config>, ts: &Toolset) -> eyre::Result<Option<V
                 tool: backend.ba().to_string(),
                 version: tv.version.clone(),
                 target: if versions[&backend.ba().to_string()] > 1 {
-                    format!("{}@{}", tv.ba().short, tv.version)
+                    format!("{}@{}", tv.ba().short, tv.request.version())
                 } else {
                     tv.ba().short.clone()
                 },
@@ -426,10 +429,10 @@ mod tests {
                 kept: Some("bin/tool".into()),
             },
         );
-        c.target = "github:o/r@1.0.0".into();
+        c.target = "github:o/r@1".into();
         let error = c.error().unwrap();
         assert!(
-            error.contains("run `mise install --force github:o/r@1.0.0` to replace the install"),
+            error.contains("run `mise install --force github:o/r@1` to replace the install"),
             "{error}"
         );
     }
