@@ -55,6 +55,10 @@ impl Drop for Prefix {
     }
 }
 
+pub(super) fn signed_output(root: &Path, logical: &str) -> Result<Runtime> {
+    Runtime::open(root, &format!("output:{logical}"))
+}
+
 // Only a definite narinfo 404 is a miss. An archive failure, a local
 // NotFound or an unavailable server must never authorize fallback.
 pub(super) fn cache_error(key: &str, err: io::Error) -> io::Error {
@@ -87,7 +91,7 @@ pub(super) fn stage<R: Read>(
     let logical = &closure.outputs()[name];
     // Apps and builds share a receipt for a logical output,
     // never an app path, destination, or previously relocated tree.
-    let cache = Runtime::open(root, &format!("output:{logical}"))?;
+    let cache = signed_output(root, logical)?;
     let receipt = cache.read::<SubstitutionReceipt>()?;
     let kind = if resolved.program.is_some() {
         "app"

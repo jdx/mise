@@ -144,6 +144,8 @@ fn signed_app_replays_offline_and_rejects_tampering() -> Result<()> {
     let offline = || stage(&resolved, &root, client, true, no_fetch);
     assert!(offline().is_err());
     let first = stage(&resolved, &root, client, false, |key| signed.fetch(key))?;
+    #[cfg(target_os = "linux")]
+    sandbox_program(&resolved, &root, client, true, no_fetch)?;
     let second = offline()?;
     assert_ne!(first.program, second.program);
     check_invocation(first, 0)?;
@@ -317,7 +319,7 @@ fn sandbox_receipts_recheck_the_current_program_and_signatures_offline() -> Resu
         )
         .is_err()
     );
-    assert!(stage(&resolved, &root, client, true, no_fetch).is_err());
+    check_invocation(stage(&resolved, &root, client, true, no_fetch)?, 0)?;
     assert!(sandbox_program(&resolved, &root, &Client::default(), false, no_fetch).is_err());
     Ok(())
 }

@@ -125,8 +125,8 @@ fn stage<R: Read>(
     Ok(Staged { dir, program })
 }
 
-// Keep the authenticated store bytes in common with host runs, but require
-// a receipt for the verbatim closure. Never retry a sandbox failure on host.
+// Share only the signed output with host runs. Recheck the selected program
+// against the verbatim closure and never retry a sandbox failure on host.
 #[cfg(target_os = "linux")]
 fn sandbox_program<R: Read>(
     resolved: &ResolvedInstallable,
@@ -135,14 +135,19 @@ fn sandbox_program<R: Read>(
     offline: bool,
     mut fetch: impl FnMut(&str) -> io::Result<R>,
 ) -> Result<(mise_pkg_nix_build::CachedProgram, Arc<runtime::Lease>)> {
-    use mise_pkg_nix_build::{CachedProgram, CachedProgramReceipt};
+    use mise_pkg_nix_build::{CachedProgram, CachedProgramReceipt, SubstitutionReceipt};
     let app = AppProgram::new(resolved)?;
     let path = app.store_path();
     let executable = app.relative_executable();
-    let cache = runtime::Runtime::open(root, &format!("sandbox:{path}"))?;
-    if let Some(receipt) = cache.read::<CachedProgramReceipt>()? {
+    let cache = output::signed_output(root, path)?;
+    if let Some(receipt) = cache.read::<SubstitutionReceipt>()? {
         return Ok((
-            receipt.replay(path, executable, &cache.store, &[client])?,
+            CachedProgramReceipt::from(receipt).replay(
+                path,
+                executable,
+                &cache.store,
+                &[client],
+            )?,
             cache.lease,
         ));
     }
@@ -155,7 +160,7 @@ fn sandbox_program<R: Read>(
             fetch(key).map_err(|err| output::cache_error(key, err))
         })?
         .ok_or_else(|| eyre::eyre!("{path} is missing from the signed Nix cache"))?;
-    cache.publish(&receipt)?;
+    cache.publish(&SubstitutionReceipt::try_from(receipt)?)?;
     Ok((program, cache.lease))
 }
 
