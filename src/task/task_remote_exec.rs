@@ -851,20 +851,38 @@ fn value_with_credentials(value: &serde_json::Value, path: &str) -> Option<Strin
 }
 
 /// Whether `text` holds a URL with credentials, read as free text, where whitespace
-/// ends a URL, so prose that starts with one and names an email later is none (a
-/// lockfile writes a URL with its whitespace encoded). Userinfo as the installer reads
-/// it, so an ssh user name such as `git@` is none; a query credential also as redaction
-/// finds it, which reads past an apostrophe that goes on with the URL
-/// (`bob's.tgz?token=...`), with its userinfo redaction left out by redacting that
-/// alone on the other side.
+/// ends a URL, so prose that starts with one and names an email later is none. A value
+/// that is one URL whose password holds whitespace (`https://user:my pass@host/`) counts
+/// too: a `user:` before the first whitespace of what precedes the authority's `@`
+/// tells it from prose. Userinfo as the installer reads it, so an ssh user name such as
+/// `git@` is none; a query credential also as redaction finds it, which reads past an
+/// apostrophe that goes on with the URL (`bob's.tgz?token=...`), with its userinfo
+/// redaction left out by redacting that alone on the other side.
 fn holds_credentials(text: &str) -> bool {
     use mise_util::redactions::{
         redact_url_credentials, redact_url_userinfo, strip_credential_query_params,
-        strip_url_credentials,
+        strip_url_credentials, strip_url_credentials_in_value,
+    };
+    let password_with_whitespace = || {
+        let Some((_, rest)) = text.split_once("://") else {
+            return false;
+        };
+        let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+        let Some(at) = authority.rfind('@') else {
+            return false;
+        };
+        let userinfo = &authority[..at];
+        userinfo.contains(char::is_whitespace)
+            && userinfo
+                .split_whitespace()
+                .next()
+                .is_some_and(|first| first.contains(':'))
+            && strip_url_credentials_in_value(text) != text
     };
     strip_url_credentials(text) != text
         || strip_credential_query_params(text) != text
         || redact_url_credentials(text) != redact_url_userinfo(text)
+        || password_with_whitespace()
 }
 
 /// The files of the dependency sidecar directories that `lockfile` refers to: for each,
@@ -1732,6 +1750,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(lockfile_inputs(root, &lockfile).unwrap().len(), 2);
+        // but a URL whose password holds whitespace is one
+        fs::write(
+            sidecar.join("aube-lock.yaml"),
+            format!("tarball: \"https://user:my\\t{secret} x@host/c.tgz\"\n"),
+        )
+        .unwrap();
+        let err = format!("{:#}", lockfile_inputs(root, &lockfile).unwrap_err());
+        assert!(err.contains("the value of tarball has a URL"), "{err}");
+        assert!(!err.contains(secret), "{err}");
         fs::write(sidecar.join("aube-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
 
         // a file that does not parse is read line by line
