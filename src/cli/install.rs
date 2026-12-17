@@ -116,6 +116,8 @@ pub(crate) struct Install {
     ///
     /// Requires `monorepo_root = true` and an explicit `config_roots` list in the
     /// monorepo root's config. Uses the active MISE_ENV.
+    ///
+    /// The monorepo root itself is included only if `config_roots` lists `"."`.
     #[usage(long, env = "MISE_MONOREPO", verbatim_doc_comment)]
     monorepo: bool,
 

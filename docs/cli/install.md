@@ -59,6 +59,8 @@ default `~/.local/share/mise/installs/<TOOL>/<VERSION>`.
   Requires `monorepo_root = true` and an explicit `config_roots` list in the
   monorepo root's config. Uses the active MISE_ENV.
 
+  The monorepo root itself is included only if `config_roots` lists `"."`.
+
   **Environment Variable:** `MISE_MONOREPO`
 - **`--raw`** — Connect install commands directly to the terminal; implies --jobs=1
 - **`--verify`** — Check installed tools' files against the digests in mise.lock

@@ -314,6 +314,14 @@ it in CI to warm a tool cache for the whole repository:
 MISE_ENV=ci mise install --monorepo
 ```
 
+The monorepo root's own tools are not included automatically. To install them too,
+add `"."` to `config_roots`:
+
+```toml
+[monorepo]
+config_roots = [".", "packages/frontend", "packages/backend"]
+```
+
 Pass tool names to install only those tools, keeping every configured version:
 
 ```sh
