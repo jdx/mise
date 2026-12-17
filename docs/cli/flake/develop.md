@@ -10,11 +10,18 @@ description: "[experimental] Run a command inside a trusted local flake developm
 
 [experimental] Run a command inside a trusted local flake development shell
 
-Linux only. Requires Bubblewrap and signed cached build inputs. The first
-run fetches missing inputs. Later runs can verify them offline. The sandbox
-exposes the whole checkout read-only, including untracked files and Git
-metadata. The command gets a temporary home and no network. This runs
-stdenv setup and skips shellHook. Trust the project before running it.
+Trust the project before running it. The first run fetches signed cached
+inputs. Later runs can verify them offline. The sandbox runs stdenv setup
+and skips shellHook. The command gets a temporary home and no network.
+
+Linux uses Bubblewrap and exposes the whole checkout read-only, including
+untracked files and Git metadata. macOS uses Seatbelt with no live checkout
+or stdin. Use an executable name on the shell PATH. Output is buffered until
+exit. The shell and its inputs must support relocation.
+
+On macOS, an interrupted run can leave a private directory under the Nix root
+(normally ~/.mpkg). Remove only that run's directory after confirming
+that mise and all its children have stopped.
 
 ## Arguments
 - **`[FLAKE]`** — Local directory with an optional #name (defaults to the nearest flake)
@@ -34,7 +41,7 @@ mise flake develop -- cc --version
 Use the ci shell
 
 ```
-mise flake develop .#ci -- jq .version package.json
+mise flake develop .#ci -- jq --version
 ```
 
 <!-- generated reference navigation -->

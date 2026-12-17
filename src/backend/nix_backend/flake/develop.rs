@@ -1,4 +1,4 @@
-//! Explicit, trusted development commands on Linux. Discovery and resolution
+//! Explicit, trusted development commands on Linux and macOS. Discovery and resolution
 //! only evaluate the selected derivation and never invoke stdenv.
 use super::super::roots::NixRoot;
 use super::runtime::{self, Runtime};
@@ -9,7 +9,10 @@ use mise_pkg_nix_build::{DevShellReceipt, check_sandbox};
 use std::process::ExitStatus;
 use std::sync::Arc;
 
-/// Run argv in the selected pure shell, with a read-only view of this checkout.
+#[cfg(target_os = "macos")]
+mod darwin;
+
+/// Run argv in the selected pure shell. Only Linux mounts the checkout.
 pub async fn develop(
     config: Arc<Config>,
     reference: String,
@@ -20,13 +23,20 @@ pub async fn develop(
             .is_some_and(|cmd| !cmd.is_empty() && !cmd.starts_with('-')),
         "expected a development command after --"
     );
+    #[cfg(target_os = "macos")]
+    ensure!(
+        !args[0].contains('/'),
+        "use an executable name on the development shell PATH on macOS"
+    );
     evaluate(
         config,
         reference,
         Target::DevShell,
         move |resolved, _, project, snapshot| {
             let closure = &resolved.closure;
+            #[cfg(target_os = "linux")]
             let cwd = std::env::current_dir()?.canonicalize()?;
+            #[cfg(target_os = "linux")]
             let relative = cwd
                 .strip_prefix(&project.root)
                 .unwrap_or(&project.flake_dir);
@@ -52,8 +62,16 @@ pub async fn develop(
                     plan
                 }
             };
-            plan.status_trusted_in(&args, &project.root, relative)
-                .wrap_err("running the trusted development command")
+            #[cfg(target_os = "linux")]
+            {
+                plan.status_trusted_in(&args, &project.root, relative)
+                    .wrap_err("running the trusted development command")
+            }
+            #[cfg(target_os = "macos")]
+            {
+                darwin::run(&plan, root.path(), &args)
+                    .wrap_err("running the trusted development command")
+            }
         },
     )
     .await

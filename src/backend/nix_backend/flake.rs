@@ -2,7 +2,6 @@
 //! truth. Only verified external inputs go into the shared cache.
 mod build;
 mod cache;
-#[cfg(target_os = "linux")]
 mod develop;
 mod inputs;
 mod output;
@@ -12,7 +11,6 @@ mod run;
 mod runtime;
 
 pub use build::build;
-#[cfg(target_os = "linux")]
 pub use develop::develop;
 pub use run::run;
 
