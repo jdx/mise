@@ -97,7 +97,11 @@ impl Checked {
     /// tool would also replace installs that hold the user's files, such as
     /// node's global npm packages; a named tool is installed even when lazy.
     fn forced_repair(&self) -> String {
-        format!("{} --force --verify {}", self.mise_install(), self.target)
+        format!(
+            "{} --force --verify {}",
+            self.mise_install(),
+            shell_words::quote(&self.target)
+        )
     }
 
     /// `mise install`, with the `experimental` this run took from the
@@ -120,7 +124,7 @@ impl Checked {
                 "a reinstall would delete {kept}; move them out of {}, or run `{} --force {}` to replace the install",
                 self.install_path,
                 self.mise_install(),
-                self.target,
+                shell_words::quote(&self.target),
             ),
             None => format!("run `{}` to reinstall it", self.repair()),
         }
@@ -434,6 +438,25 @@ mod tests {
         assert!(
             error.contains("run `mise install --force github:o/r@1` to replace the install"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn a_forced_repair_quotes_the_selector_for_the_shell() {
+        let mut c = checked(
+            "github:o/r",
+            "1.0.0",
+            TreeAudit::Unconfirmed {
+                platform: "linux-x64".into(),
+                recorded: "v1-sha256:aa".into(),
+                actual: "v1-sha256:bb".into(),
+            },
+        );
+        c.target = "github:o/r@prefix:1 && x".into();
+        let warning = c.warning().unwrap();
+        assert!(
+            warning.contains("run `mise install --force --verify 'github:o/r@prefix:1 && x'`"),
+            "{warning}"
         );
     }
 }
