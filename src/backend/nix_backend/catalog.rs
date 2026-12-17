@@ -112,6 +112,23 @@ pub(super) fn unsupported(name: &str, platform: &str) -> eyre::Report {
     .into()
 }
 
+// Latest is a publisher decision. A concrete version must select the same
+// output on replay, including when a newer version has become preferred.
+fn preferred<'a>(name: &str, record: Option<&'a InstallRecord>) -> Result<(&'a str, &'a str)> {
+    let r = &record
+        .ok_or_else(|| eyre!("ambiguous Nix version preference for {name}"))?
+        .resolution;
+    ensure!(
+        r.tool == name && r.attr == name && matches!(r.output.as_str(), "bin" | "out"),
+        "invalid preferred Nix output for {name}"
+    );
+    ensure!(
+        r.version != "latest",
+        "expected a concrete Nix version for {name}"
+    );
+    Ok((&r.version, &r.output))
+}
+
 fn identity(record: &InstallRecord) -> Result<String> {
     // Hash the v2 catalog row, including the flake, output and prefix budget.
     // Keep the narinfo checksum available for normal artifact verification.
@@ -171,22 +188,21 @@ impl Output {
     fn select(source: Source, name: &str, platform: &str, version: Option<&str>) -> Result<Self> {
         let (platform, system) = target(name, platform)?;
         source.read(name, system, |shard| {
-            let version = if let Some(version) = version {
-                version
+            let (version, expected) = if let Some(version) = version {
+                (version, None)
             } else {
-                let mut versions = shard.versions(name);
-                let version = versions.next().ok_or_else(|| unsupported(name, platform))?;
-                ensure!(
-                    versions.next().is_none(),
-                    "ambiguous Nix version preference for {name}"
-                );
-                version
+                let (version, output) = preferred(name, shard.preferred_install()?)?;
+                (version, Some(output))
             };
             let output = if shard.lookup(name, version, "bin").is_some() {
                 "bin"
             } else {
                 "out"
             };
+            ensure!(
+                expected.is_none_or(|expected| expected == output),
+                "preferred Nix output for {name} disagrees with its concrete selection"
+            );
             let pin = catalog::select(shard, name, system, name, [version], output).map_err(
                 |e| match e {
                     catalog::SelectError::NoMatch => unsupported(name, platform),
@@ -273,6 +289,21 @@ impl Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latest_requires_a_preferred_tool_output() -> Result<()> {
+        let mut row = Output::lookup("jq", "linux-x64")?.record;
+        row.resolution.version = "2026-edition".into();
+        assert_eq!(preferred("jq", Some(&row))?, ("2026-edition", "bin"));
+        assert!(preferred("jq", None).is_err());
+        assert!(preferred("other", Some(&row)).is_err());
+        row.resolution.version = "latest".into();
+        assert!(preferred("jq", Some(&row)).is_err());
+        row.resolution.version = "1.2".into();
+        row.resolution.output = "dev".into();
+        assert!(preferred("jq", Some(&row)).is_err());
+        Ok(())
+    }
 
     #[test]
     fn preview_matches_the_verified_platform_matrix() -> Result<()> {
