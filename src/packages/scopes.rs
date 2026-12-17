@@ -222,9 +222,6 @@ async fn collect_scopes(
         } else {
             None
         };
-        for map in tasks.iter().chain(globals.iter()).chain(shared.iter()) {
-            snapshot(map)?;
-        }
         let mut inherited = BTreeSet::new();
         for task in tasks
             .iter()
@@ -273,8 +270,8 @@ async fn collect_scopes(
         }
         // A task can gain its first package while another group is resolving.
         // Skip the extra reads only for installs with no native groups.
-        if matches!(discovery, Discovery::Lock { .. }) || !result.is_empty() || project.is_some() {
-            for map in tasks.iter().chain(globals.iter()) {
+        if !matches!(discovery, Discovery::Install) || !result.is_empty() || project.is_some() {
+            for map in tasks.iter().chain(globals.iter()).chain(shared.iter()) {
                 snapshot(map)?;
             }
         }

@@ -132,6 +132,15 @@ impl Packages {
             "cannot change native packages in locked mode"
         );
         let mut inputs = std::collections::BTreeMap::new();
+        // A project edit can change the package groups of all children.
+        if options.task.is_none()
+            && action != edit::Action::Upgrade
+            && config.monorepo_lockfile_root().is_some()
+        {
+            for path in config.monorepo_union().await?.config_files.keys() {
+                inputs.insert(path.clone(), super::lock::read_optional_file(path)?);
+            }
+        }
         let edit = edit::Edit::prepare(&config, &options, action, &specs, &mut inputs).await?;
         let mode = if action == edit::Action::Upgrade {
             Mode::Upgrade
@@ -181,15 +190,10 @@ async fn resolve_task(config: &Config, name: Option<&str>) -> Result<Option<Box<
     Ok(Some(Box::new(task.clone())))
 }
 
-async fn selected(config: &Config, task: Option<&Task>) -> Result<Option<Scope>> {
-    if let Some(task) = task {
-        let view = crate::packages::task_config(config, task).await?;
-        let config = view.as_deref().unwrap_or(config);
-        let project = Scope::project(config)?;
-        if !task.packages.is_empty() {
-            return Scope::from_task(config, project.as_ref(), task).map(Some);
-        }
-        return Ok(project);
+fn selected(config: &Config, task: Option<&Task>) -> Result<Option<Scope>> {
+    let project = Scope::project(config)?;
+    if let Some(task) = task.filter(|t| !t.packages.is_empty()) {
+        return Scope::from_task(config, project.as_ref(), task).map(Some);
     }
-    Scope::project(config)
+    Ok(project)
 }

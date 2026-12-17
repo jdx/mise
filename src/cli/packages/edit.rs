@@ -61,10 +61,19 @@ impl Edit {
         inputs: &mut std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>,
     ) -> Result<Self> {
         let task = super::resolve_task(config, opts.task.as_deref()).await?;
+        let owner = match task.as_deref() {
+            Some(task) => packages::task_config(config, task).await?,
+            None => None,
+        };
+        let config = owner.as_deref().unwrap_or(config);
+        for path in config.config_files.keys() {
+            if !inputs.contains_key(path) {
+                inputs.insert(path.clone(), crate::cli::lock::read_optional_file(path)?);
+            }
+        }
         snapshot_task_declarations(task.as_deref().into_iter(), inputs)?;
         if action == Action::Upgrade {
-            let scope = selected(config, task.as_deref())
-                .await?
+            let scope = selected(config, task.as_deref())?
                 .ok_or_else(|| eyre!("no native packages configured"))?;
             for name in specs {
                 ensure!(
@@ -78,9 +87,8 @@ impl Edit {
                 document: None,
             });
         }
-        let (path, local_task, owner) = if let Some(task) = task.as_deref() {
+        let (path, local_task) = if let Some(task) = task.as_deref() {
             let name = task.name.as_str();
-            let owner = packages::task_config(config, task).await?;
             let local_name = if !task.global && config.monorepo_root().is_some() {
                 name.strip_prefix("//")
                     .and_then(|name| name.split_once(':'))
@@ -88,15 +96,14 @@ impl Edit {
             } else {
                 name
             };
-            let view = owner.as_deref().unwrap_or(config);
             if task.is_toml_include() {
-                return Self::included(view, task, local_name, action, specs);
+                return Self::included(config, task, local_name, action, specs);
             }
             ensure!(
-                !task.is_file_task() && view.config_files.contains_key(&task.config_source),
+                !task.is_file_task() && config.config_files.contains_key(&task.config_source),
                 "only local TOML tasks can be edited"
             );
-            (task.config_source.clone(), Some((name, local_name)), owner)
+            (task.config_source.clone(), Some((name, local_name)))
         } else {
             (
                 resolve_target_config_path(ConfigPathOptions {
@@ -105,10 +112,8 @@ impl Edit {
                     ..Default::default()
                 })?,
                 None,
-                None,
             )
         };
-        let config = owner.as_deref().unwrap_or(config);
         ensure!(
             path.extension().is_some_and(|ext| ext == "toml"),
             "native packages require a TOML config"
@@ -158,9 +163,7 @@ impl Edit {
             // checks its original bytes separately under the publication locks.
             let mut groups = packages::edit_scopes(&proposed, project, &path, |tasks| {
                 snapshot_task_declarations(
-                    tasks
-                        .values()
-                        .filter(|task| !task.packages.is_empty() && task.config_source != path),
+                    tasks.values().filter(|task| task.config_source != path),
                     inputs,
                 )
             })

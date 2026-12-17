@@ -7,7 +7,11 @@ use std::collections::BTreeMap;
 
 pub(super) async fn list(config: &Config, task: Option<&str>, why: Option<&str>) -> Result<()> {
     let task = super::resolve_task(config, task).await?;
-    let Some(scope) = selected(config, task.as_deref()).await? else {
+    let owner = match task.as_deref() {
+        Some(task) => crate::packages::task_config(config, task).await?,
+        None => None,
+    };
+    let Some(scope) = selected(owner.as_deref().unwrap_or(config), task.as_deref())? else {
         ensure!(why.is_none(), "no native packages configured");
         return Ok(());
     };
