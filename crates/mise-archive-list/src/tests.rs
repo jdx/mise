@@ -990,3 +990,26 @@ fn names_that_are_not_utf8_are_refused() {
         listed
     );
 }
+
+/// `bytes` as xz whose block chains BCJ and delta filters before LZMA2.
+fn xz_with_chained_filters(bytes: &[u8]) -> Vec<u8> {
+    use lzma_rust2::{FilterType, XzOptions, XzWriter};
+    let mut options = XzOptions::with_preset(0);
+    options.prepend_pre_filter(FilterType::Delta, 4);
+    options.prepend_pre_filter(FilterType::BcjX86, 0);
+    let mut writer = XzWriter::new(Vec::new(), options).unwrap();
+    writer.write_all(bytes).unwrap();
+    writer.finish().unwrap()
+}
+
+#[test]
+fn streaming_reads_an_xz_with_chained_filters_whole() {
+    let tar = streaming_tar();
+    for (format, artifact) in [
+        (Format::TarXz, xz_with_chained_filters(&tar)),
+        (Format::Xz, xz_with_chained_filters(&bulky())),
+    ] {
+        assert!(!list(format, &artifact).unwrap().entries.is_empty());
+        assert_push_matches(format, &artifact);
+    }
+}

@@ -292,30 +292,10 @@ pub fn list(format: Format, artifact: &[u8]) -> Result<ArchiveList, Error> {
 }
 
 fn list_within(format: Format, artifact: &[u8], mut budget: Budget) -> Result<ArchiveList, Error> {
-    let entries = if format.is_tar() {
-        // jdx-tar reads headers and pax records before it yields an entry, so
-        // the whole decoded stream counts, not only file contents.
-        let exceeded = Cell::new(false);
-        let stream = Limited {
-            inner: decoder(format, artifact)?,
-            left: budget.bytes,
-            exceeded: &exceeded,
-        };
-        list_tar(stream, &mut budget)
-            .map_err(|err| if exceeded.get() { past_ratio() } else { err })?
-    } else if format == Format::Zip {
+    let entries = if format == Format::Zip {
         list_zip(Cursor::new(artifact), &mut budget)?
     } else {
-        let mut file = decoder(format, artifact)?;
-        let (sha256, _) = hash(&mut file, &mut budget, false)?;
-        vec![Entry {
-            path: String::new(),
-            kind: Kind::File,
-            mode: None,
-            target: None,
-            sha256: Some(sha256),
-            appledouble: false,
-        }]
+        list_decoded(format, decoder(format, artifact)?, budget)?
     };
     Ok(ArchiveList {
         v: VERSION,
@@ -323,6 +303,37 @@ fn list_within(format: Format, artifact: &[u8], mut budget: Budget) -> Result<Ar
         sha256: sha256_hex(artifact),
         entries,
     })
+}
+
+/// The entries of `stream`, the decoded stream of a tar or single-file
+/// `format`.
+fn list_decoded(
+    format: Format,
+    stream: impl Read,
+    mut budget: Budget,
+) -> Result<Vec<Entry>, Error> {
+    if format.is_tar() {
+        // jdx-tar reads headers and pax records before it yields an entry, so
+        // the whole decoded stream counts, not only file contents.
+        let exceeded = Cell::new(false);
+        let stream = Limited {
+            inner: stream,
+            left: budget.bytes,
+            exceeded: &exceeded,
+        };
+        list_tar(stream, &mut budget).map_err(|err| if exceeded.get() { past_ratio() } else { err })
+    } else {
+        let mut file = stream;
+        let (sha256, _) = hash(&mut file, &mut budget, false)?;
+        Ok(vec![Entry {
+            path: String::new(),
+            kind: Kind::File,
+            mode: None,
+            target: None,
+            sha256: Some(sha256),
+            appledouble: false,
+        }])
+    }
 }
 
 impl ArchiveList {

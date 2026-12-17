@@ -14,9 +14,11 @@
 //! reads it, up to [`MAX_ZIP_BYTES`].
 //!
 //! The list is the one [`list_checked`](crate::list_checked) makes of the
-//! whole artifact, under the same limits, with one exception: lzma-rust2's
-//! push decoder refuses an xz block that chains more than one filter before
-//! LZMA2 (such as `--x86 --delta`), which its pull decoder reads.
+//! whole artifact, under the same limits. lzma-rust2's push decoder cannot
+//! read an xz block that chains more than one filter before LZMA2 (such as
+//! `xz --x86 --delta`), so when the first block is one, the xz is held and
+//! read with its pull decoder at the end instead, as a zip is, up to
+//! [`MAX_ZIP_BYTES`]. A later block of that kind is refused.
 
 use std::io::{self, Read, Seek, SeekFrom};
 
@@ -24,11 +26,16 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     APPLEDOUBLE_MAGIC, ArchiveList, Budget, Entry, Error, Format, Kind, VERSION, ZSTD_MAX_WINDOW,
-    invalid, is_appledouble_name, list_zip, os_bytes, past_ratio, utf8_path,
+    invalid, is_appledouble_name, list_decoded, list_zip, os_bytes, past_ratio, utf8_path,
 };
 
-/// The largest zip a [`Lister`] holds to read its central directory.
+/// The largest zip a [`Lister`] holds to read its central directory, and the
+/// largest xz it holds when it has to read one whole.
 pub const MAX_ZIP_BYTES: u64 = 64 * 1024 * 1024;
+
+/// How much of the start of an xz is kept, in case its first block needs the
+/// pull decoder. That block's header follows the 12-byte stream header.
+const XZ_HEAD: usize = 64 * 1024;
 
 /// How much decoded data a decoder hands on at a time.
 const OUT_CHUNK: usize = 64 * 1024;
@@ -49,19 +56,23 @@ pub struct Lister {
     fed: u64,
     failed: Option<Error>,
     body: Body,
+    /// The input so far, while it is the start of an xz.
+    xz_head: Option<Vec<u8>>,
 }
 
 enum Body {
     Tar(Box<Decoder>, Box<TarSink>),
     File(Box<Decoder>, FileHash),
     Zip(ZipBuffer),
+    /// An xz held to be read whole at the end.
+    HeldXz(ZipBuffer),
     /// After an error.
     Done,
 }
 
 /// Whether a decoder should go on: a tar ends at its end-of-archive marker,
 /// and what follows is not decoded, as the pull reader never reads it.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Flow {
     More,
     Stop,
@@ -85,6 +96,7 @@ impl Lister {
             hasher: Sha256::new(),
             fed: 0,
             failed: None,
+            xz_head: matches!(format, Format::TarXz | Format::Xz).then(Vec::new),
             body: match format {
                 Format::Zip => Body::Zip(ZipBuffer::default()),
                 format if format.is_tar() => Body::Tar(
@@ -123,6 +135,13 @@ impl Lister {
         {
             return self.fail(invalid(format!("it is longer than {declared} bytes")));
         }
+        if let Some(head) = &mut self.xz_head {
+            if head.len() + chunk.len() <= XZ_HEAD {
+                head.extend_from_slice(chunk);
+            } else {
+                self.xz_head = None;
+            }
+        }
         let limit = self.byte_limit();
         let result = match &mut self.body {
             Body::Tar(decoder, tar) => {
@@ -137,11 +156,24 @@ impl Lister {
             Body::File(decoder, file) => decoder
                 .feed(chunk, &mut |bytes| file.update(bytes, limit))
                 .map(drop),
-            Body::Zip(zip) => zip.push(chunk),
+            Body::Zip(zip) | Body::HeldXz(zip) => zip.push(chunk),
             Body::Done => Ok(()),
         };
-        if let Err(err) = result {
-            self.fail(err);
+        match result {
+            Ok(()) => {}
+            Err(err) if needs_pull_xz(&err) => match self.xz_head.take() {
+                // All of the input so far is in the head: hold it, and the
+                // rest as it comes.
+                Some(head) => {
+                    let mut held = ZipBuffer::default();
+                    match held.push(&head) {
+                        Ok(()) => self.body = Body::HeldXz(held),
+                        Err(err) => self.fail(err),
+                    }
+                }
+                None => self.fail(err),
+            },
+            Err(err) => self.fail(err),
         }
     }
 
@@ -190,6 +222,12 @@ impl Lister {
                 budget.bytes = self.fixed_bytes.unwrap_or(Budget::bytes_for(len));
                 list_zip(zip.reader(), &mut budget)?
             }
+            Body::HeldXz(held) => {
+                let mut budget = Budget::for_artifact(0);
+                budget.bytes = self.fixed_bytes.unwrap_or(Budget::bytes_for(held.len));
+                let stream = lzma_rust2::XzReader::new(held.reader(), false);
+                list_decoded(self.format, stream, budget)?
+            }
             // Only after an error, returned above.
             Body::Done => return Err(invalid("the listing stopped")),
         };
@@ -216,8 +254,14 @@ impl Lister {
 
 fn zip_too_large() -> Error {
     Error::TooLarge(format!(
-        "a zip is read whole, and this one is over {MAX_ZIP_BYTES} bytes"
+        "a zip, or an xz whose blocks chain filters, is read whole, and this one is over {MAX_ZIP_BYTES} bytes"
     ))
+}
+
+/// Whether `err` is lzma-rust2's push decoder refusing a block that chains
+/// more than one filter before LZMA2, which its pull decoder reads.
+fn needs_pull_xz(err: &Error) -> bool {
+    matches!(err, Error::Invalid(why) if why.contains("multiple non-LZMA2 filters"))
 }
 
 /// Where decoded bytes go: the tar reader, or a single file's hash.
@@ -920,6 +964,23 @@ mod tests {
         decoder.feed(artifact, &mut sink).unwrap();
         decoder.finish(&mut sink).unwrap();
         (largest, total)
+    }
+
+    /// The case `Lister` reads whole: lzma-rust2's push decoder still
+    /// refuses chained filters, with the message `needs_pull_xz` looks for.
+    #[test]
+    fn the_push_xz_decoder_refuses_chained_filters() {
+        use lzma_rust2::{FilterType, XzOptions, XzWriter};
+        let mut options = XzOptions::with_preset(0);
+        options.prepend_pre_filter(FilterType::Delta, 4);
+        options.prepend_pre_filter(FilterType::BcjX86, 0);
+        let mut writer = XzWriter::new(Vec::new(), options).unwrap();
+        io::Write::write_all(&mut writer, b"contents").unwrap();
+        let xz = writer.finish().unwrap();
+        let err = Decoder::new(Format::Xz)
+            .feed(&xz, &mut |_| Ok(Flow::More))
+            .unwrap_err();
+        assert!(needs_pull_xz(&err), "{err}");
     }
 
     /// However compressible a chunk, each decoder hands its output on in
