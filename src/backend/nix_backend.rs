@@ -43,6 +43,27 @@ impl NixBackend {
         Output::fetch(&self.tool_name(), platform, version).await
     }
 
+    fn catalog_matches(
+        &self,
+        mut versions: Vec<String>,
+        query: &str,
+        filter_prereleases: bool,
+    ) -> Result<Vec<String>> {
+        // The signed preference is last, even for a nonnumeric version.
+        if query == "latest" {
+            return Ok(versions.pop().into_iter().collect());
+        }
+        let preferred = versions.last().cloned();
+        let matches = self.fuzzy_match_filter(versions, query, filter_prereleases);
+        ensure!(
+            matches.len() <= 1
+                || matches.iter().any(|v| v == query)
+                || matches.last() == preferred.as_ref(),
+            "multiple Nix versions match {query} without a matching catalog preference. Specify an exact version"
+        );
+        Ok(matches)
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn output(&self, version: &str, platform: &str) -> Result<Output> {
         Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
@@ -109,11 +130,28 @@ impl Backend for NixBackend {
     }
 
     async fn _list_remote_versions(&self, _: &Arc<Config>) -> Result<Vec<VersionInfo>> {
-        let output = self.fetch(&self.get_platform_key(), None).await?;
-        Ok(vec![VersionInfo {
-            version: output.version().to_string(),
-            ..Default::default()
-        }])
+        Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
+        Ok(
+            Output::versions(&self.tool_name(), &self.get_platform_key())
+                .await?
+                .into_iter()
+                .map(|version| VersionInfo {
+                    version,
+                    ..Default::default()
+                })
+                .collect(),
+        )
+    }
+
+    async fn match_request(
+        &self,
+        _config: &Arc<Config>,
+        versions: Vec<String>,
+        query: &str,
+        _selection_opts: &ToolVersionOptions,
+        filter_prereleases: bool,
+    ) -> Result<Vec<String>> {
+        self.catalog_matches(versions, query, filter_prereleases)
     }
 
     async fn resolve_lock_info(

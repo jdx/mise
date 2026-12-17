@@ -373,6 +373,9 @@ pretty_assertions = "1"
 proptest = { version = "1", default-features = false, features = ["std"] }
 test-log = "0.2"
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+ed25519-dalek = { version = "3", default-features = false }
+
 [target.'cfg(windows)'.dev-dependencies]
 junction = "2"
 
