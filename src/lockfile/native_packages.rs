@@ -10,6 +10,13 @@ use eyre::{Result, bail, eyre};
 use std::path::{Path, PathBuf};
 
 impl Lockfile {
+    /// An inherited local lock can still describe older declarations on
+    /// other hosts. Never authorize those groups based on this host's tasks.
+    pub(super) fn retain_host_packages(&mut self) {
+        let platform = crate::platform::Platform::current().to_key();
+        self.native_packages.retain(|key, _| *key == platform);
+    }
+
     /// A full local relock can discard stale task names. Verify the remaining
     /// groups before using any of their pins. Never expose the removed pins
     /// to a solver, activation, or installation.
@@ -21,7 +28,9 @@ impl Lockfile {
         if path.is_symlink() || !path.is_file() || super::lockfile_is_trusted(config, path) {
             return Ok(None);
         }
-        let mut locks = Self::read(path)?.native_packages;
+        let mut file = Self::read(path)?;
+        file.retain_host_packages();
+        let mut locks = file.native_packages;
         let platform = crate::platform::Platform::current().to_key();
         let Some(groups) = locks.get_mut(&platform) else {
             return Ok(None);

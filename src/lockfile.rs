@@ -8884,6 +8884,11 @@ pub(crate) fn read_lockfile_with_task_view(
     let read = |source: &Path| -> Result<Lockfile> {
         let mut lockfile = Lockfile::read(source)?;
         if !lockfile_is_trusted(config, source) {
+            // Only the in-memory view of a non-shared local lock is
+            // host-specific. Publication reopens the complete file.
+            if is_local_config(source) && config.monorepo_lockfile_root().is_none() {
+                lockfile.retain_host_packages();
+            }
             // Project activation doesn't discover tasks. Check only its own
             // group, which is still unprefixed in legacy child locks. Full
             // reads and writes always validate every group together.

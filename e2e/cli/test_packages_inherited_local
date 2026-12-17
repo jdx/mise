@@ -47,8 +47,20 @@ assert_succeed "mise lock --local"
 assert_not_contains "cat mise.local.lock" "task:check"
 assert_contains "cat mise.local.lock" "task:renamed"
 assert_succeed "mise install --locked"
+# A second platform still carries the previous task. Relocking after a
+# project edit must preserve it without trusting it on this host.
+other=macos-arm64
+if grep -q 'native-packages.macos-arm64' mise.local.lock; then
+  other=linux-x64
+fi
+awk -v other="$other" '/^\[/ { copy = /task:renamed/ } copy { sub(/native-packages\.[^.]+\./, "native-packages." other "."); print }' mise.local.lock >other.lock
+assert_contains "cat other.lock" "task:renamed"
+cat other.lock >>mise.local.lock
 sed -i.bak '/^\[tasks.renamed\]/,$d' mise.toml
+echo 'test-lib = "*"' >>mise.toml
 assert_succeed "mise lock --local"
-assert_not_contains "cat mise.local.lock" "task:renamed"
+assert_not_contains "grep -v 'native-packages.$other' mise.local.lock" "task:renamed"
 assert_contains "cat mise.local.lock" ".project."
+assert_contains "cat mise.local.lock" "native-packages.$other."
 assert_succeed "mise install --locked"
+assert_succeed "mise lock --local --check"
