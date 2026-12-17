@@ -20,8 +20,11 @@ const UNCONFIRMED_UNREADABLE: &str = "its files cannot be checked against a tree
 pub(super) struct Checked {
     tool: String,
     version: String,
-    /// The tool's short name, which `mise install --force` takes.
-    short: String,
+    /// What `mise install --force` is given to reinstall this version alone:
+    /// the tool's short name, which also clears a mise-versions mark from
+    /// mise.lock, or with `@version` when other versions of the tool are
+    /// current, which forcing the bare name would replace too.
+    target: String,
     /// Where it is installed, as mise shows paths.
     install_path: String,
     /// `lazy = true`: a bare `mise install` leaves it out.
@@ -42,13 +45,22 @@ pub(super) fn check(config: &Arc<Config>, ts: &Toolset) -> eyre::Result<Option<V
         return Ok(None);
     }
     let experimental_from_env = crate::env::var_os("MISE_EXPERIMENTAL").is_some();
+    let installed = ts.list_current_installed_versions(config);
+    let mut versions = std::collections::HashMap::<String, usize>::new();
+    for (backend, _) in &installed {
+        *versions.entry(backend.ba().to_string()).or_default() += 1;
+    }
     Ok(Some(
-        ts.list_current_installed_versions(config)
+        installed
             .into_iter()
             .map(|(backend, tv)| Checked {
                 tool: backend.ba().to_string(),
                 version: tv.version.clone(),
-                short: tv.ba().short.clone(),
+                target: if versions[&backend.ba().to_string()] > 1 {
+                    format!("{}@{}", tv.ba().short, tv.version)
+                } else {
+                    tv.ba().short.clone()
+                },
                 install_path: crate::file::display_path(tv.install_path()),
                 lazy: tv.request.options().lazy == Some(true),
                 experimental_from_env,
@@ -82,7 +94,7 @@ impl Checked {
     /// tool would also replace installs that hold the user's files, such as
     /// node's global npm packages; a named tool is installed even when lazy.
     fn forced_repair(&self) -> String {
-        format!("{} --force --verify {}", self.mise_install(), self.short)
+        format!("{} --force --verify {}", self.mise_install(), self.target)
     }
 
     /// `mise install`, with the `experimental` this run took from the
@@ -105,7 +117,7 @@ impl Checked {
                 "a reinstall would delete {kept}; move them out of {}, or run `{} --force {}` to replace the install",
                 self.install_path,
                 self.mise_install(),
-                self.short,
+                self.target,
             ),
             None => format!("run `{}` to reinstall it", self.repair()),
         }
@@ -237,7 +249,7 @@ pub(super) fn checked(tool: &str, version: &str, audit: TreeAudit) -> Checked {
     Checked {
         tool: tool.to_string(),
         version: version.to_string(),
-        short: tool.to_string(),
+        target: tool.to_string(),
         install_path: format!("~/.local/share/mise/installs/{tool}/{version}"),
         lazy: false,
         experimental_from_env: false,
@@ -400,5 +412,25 @@ mod tests {
         );
         assert_eq!(c.json()["status"], "not_verified");
         assert_eq!(c.json()["error"], "permission denied");
+    }
+
+    #[test]
+    fn a_forced_repair_names_the_version_when_others_are_current() {
+        let mut c = checked(
+            "github:o/r",
+            "1.0.0",
+            TreeAudit::Differs {
+                platform: "linux-x64".into(),
+                recorded: "v1-sha256:aa".into(),
+                actual: "v1-sha256:bb".into(),
+                kept: Some("bin/tool".into()),
+            },
+        );
+        c.target = "github:o/r@1.0.0".into();
+        let error = c.error().unwrap();
+        assert!(
+            error.contains("run `mise install --force github:o/r@1.0.0` to replace the install"),
+            "{error}"
+        );
     }
 }
