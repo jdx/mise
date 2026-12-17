@@ -46716,6 +46716,24 @@ packages:
       - darwin
       - linux
       - amd64
+  - type: github_release
+    repo_owner: getkeystile
+    repo_name: keystile
+    description: Credential-brokering proxy for AI agents, written in OCaml
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: "true"
+        asset: keystile_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        github_artifact_attestations:
+          signer_workflow: getkeystile/keystile/.github/workflows/release.yml
+        supported_envs:
+          - linux
+          - darwin/arm64
   - name: getporter/porter/porter
     type: github_release
     repo_owner: getporter
@@ -47742,6 +47760,15 @@ packages:
           - darwin
         github_artifact_attestations:
           signer_workflow: github/gh-ost/.github/workflows/release.yml
+  - type: github_release
+    repo_owner: github
+    repo_name: gh-pr-artifact
+    description: gh cli extension for Pull Request Artifacts
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: "true"
+        asset: "{{.OS}}-{{.Arch}}"
+        format: raw
   - type: github_release
     repo_owner: github
     repo_name: gh-stack
