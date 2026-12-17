@@ -107,7 +107,9 @@ pub(super) struct DepsUpgrade {
     /// change to any other tracked file stops the pull request. The checkout
     /// is left as it was.
     ///
-    /// Each run force-pushes the branch, replacing whatever is on it.
+    /// A later run force-pushes the branch and updates the pull request, or
+    /// closes it once there is nothing left to update. A branch with commits
+    /// mise did not make is left alone.
     ///
     /// Needs a clean working tree and a GitHub token, as `mise upgrade --pr`
     /// does. Experimental.

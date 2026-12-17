@@ -45,7 +45,7 @@ make it unreadable by older clients such as npm 6.
 
   Works with every provider and with --bump and --package. Commits only the files the update is allowed to change (lockfiles, plus the manifests --bump edits, or the workflows and Dockerfiles docker and github-actions edit) to the `mise/deps/<provider>` branch, or `mise/deps` without a provider (`--pr-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`--pr-base`). A change to any other tracked file stops the pull request. The checkout is left as it was.
 
-  Each run force-pushes the branch, replacing whatever is on it.
+  A later run force-pushes the branch and updates the pull request, or closes it once there is nothing left to update. A branch with commits mise did not make is left alone.
 
   Needs a clean working tree and a GitHub token, as `mise upgrade --pr` does. Experimental.
 - **`--pr-branch <BRANCH>`** — Branch to push the update to [default: mise/deps/&lt;provider>, or mise/deps without a provider]

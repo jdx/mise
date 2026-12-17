@@ -528,10 +528,13 @@ The commit holds only the files that update owns: the lockfile, the manifests
 providers edit. A change to any other tracked file stops the pull request.
 For `--bump` and the `docker` and `github-actions` providers, the description
 lists each package or reference that moved; a plain lockfile refresh lists the
-files. Each run force-pushes the branch, replacing whatever is on it. As with
-`mise upgrade --pr`, the checkout is left as it was, a later run updates the
-open pull request, and `--pr-base`, `--pr-title` and `--pr-verify` work the
-same way. The command needs a clean working tree and a GitHub token.
+files.
+
+As with `mise upgrade --pr`, the checkout is left as it was, a later run
+force-pushes the branch and updates the open pull request or closes it once
+nothing is left to update, a branch with your own commits on it is left alone,
+and `--pr-base`, `--pr-title` and `--pr-verify` work the same way. The command
+needs a clean working tree and a GitHub token.
 
 ### Docker images
 

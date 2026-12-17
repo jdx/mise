@@ -23,11 +23,14 @@ import json
 import os
 import subprocess
 import sys
+import urllib.parse
 
 LOG = sys.argv[1]
 GIT_ROOT = sys.argv[2]
 PULLS = []
 API = "/api/v3/repos/acme/app/pulls"
+COMMITS = "/api/v3/repos/acme/app/commits/"
+ISSUES = "/api/v3/repos/acme/app/issues/"
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -93,18 +96,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def commit(self):
+        sha = self.path[len(COMMITS):]
+        message = subprocess.run(
+            ["git", "-C", os.path.join(GIT_ROOT, "acme/app.git"), "log", "-1", "--format=%B", sha],
+            capture_output=True,
+            text=True,
+        ).stdout
+        self.send(200, {"sha": sha, "commit": {"message": message}})
+
     def do_GET(self):
         if self.path.startswith("/acme/app.git/"):
             return self.git()
         self.record()
-        if self.path.startswith(API + "?") and "head=acme%3Amise%2Fupgrade" in self.path:
-            return self.send(200, [p for p in PULLS if p["state"] == "open"])
+        if self.path.startswith(API + "?"):
+            query = urllib.parse.parse_qs(self.path.partition("?")[2])
+            head = query["head"][0].partition(":")[2]
+            return self.send(200, [
+                p for p in PULLS
+                if p["state"] == "open" and p["head"] == head and p["base"] == query["base"][0]
+            ])
+        if self.path.startswith(COMMITS):
+            return self.commit()
         self.send(404, {"message": "Not Found"})
 
     def do_POST(self):
         if self.path.startswith("/acme/app.git/"):
             return self.git()
         body = self.record()
+        if self.path.startswith(ISSUES) and self.path.endswith("/comments"):
+            return self.send(201, {"body": body["body"]})
         if self.path != API:
             return self.send(404, {"message": "Not Found"})
         number = len(PULLS) + 1
@@ -248,9 +269,12 @@ sed -i.bak 's/1.0.0/2.0.0/' mise.toml
 rm mise.toml.bak
 mise lock
 git commit -qam "already upgraded"
-lines_before=$(wc -l <"$API_LOG")
+# Reads are fine (the branch tip and the open pull request are looked up);
+# nothing may be opened, updated or closed.
+writes() { grep -cE '"method": "(POST|PATCH)"' "$API_LOG"; }
+writes_before=$(writes)
 assert_contains "mise upgrade --bump --pr 2>&1" "no config or lockfile"
-assert "wc -l <$API_LOG" "$lines_before"
+assert "grep -cE '\"method\": \"(POST|PATCH)\"' $API_LOG" "$writes_before"
 
 # A dependency-only update is enough for a PR. Only the tracked lockfiles
 # belong in it, even when a manager also writes an unrelated file.
@@ -305,7 +329,7 @@ assert "cat Cargo.lock" "old"
 assert_fail_contains "EDIT_MANIFEST=1 mise upgrade --deps --pr" "Cargo.toml changed"
 assert_fail_contains "mise upgrade --deps --pr --pr-verify edits-cargo" "changed Cargo.lock"
 assert_empty "git status --porcelain"
-assert "wc -l <$API_LOG" "$lines_before"
+assert "grep -cE '\"method\": \"(POST|PATCH)\"' $API_LOG" "$writes_before"
 assert_fail_contains "MAKE_FRAGMENT=1 mise upgrade --deps --pr" "Cargo.lock"
 assert_fail "test -e .mise/conf.d/verify.toml"
 assert_fail_contains "RENAME_TEST=1 mise upgrade --deps --pr --pr-verify no-token" "verify.sh changed outside the upgrade commit"
@@ -315,7 +339,7 @@ assert_empty "git status --porcelain"
 mkdir -p ../project.git/hooks
 printf '#!/bin/sh\nexit 1\n' >../project.git/hooks/pre-push
 chmod +x ../project.git/hooks/pre-push
-assert_contains "__MISE_DIFF=x MISE_GITHUB_OAUTH_EXPORT_ENV=CUSTOM_OAUTH CUSTOM_OAUTH=test-token GH_TOKEN=test-token mise upgrade --deps --pr --pr-verify no-token" "https://github.example/acme/app/pull/1"
+assert_contains "__MISE_DIFF=x MISE_GITHUB_OAUTH_EXPORT_ENV=CUSTOM_OAUTH CUSTOM_OAUTH=test-token GH_TOKEN=test-token mise upgrade --deps --pr --pr-verify no-token" "https://github.example/acme/app/pull/2"
 assert "git -C $REMOTE show mise/upgrade:Cargo.lock" "updated"
 assert "git -C $REMOTE diff --name-only mise/upgrade^ mise/upgrade" "Cargo.lock
 mix.lock"
@@ -439,7 +463,7 @@ git commit -qm "track workspace member"
 assert_fail_contains "BUNDLE_APP_CONFIG=other mise upgrade --deps --pr" "unset BUNDLE_APP_CONFIG"
 assert_fail_contains "mise upgrade --deps --pr --pr-verify edits-member" "packages/local/pyproject.toml"
 assert_empty "git status --porcelain"
-assert_contains "mise upgrade --bump --deps --pr" "https://github.example/acme/app/pull/1"
+assert_contains "mise upgrade --bump --deps --pr" "https://github.example/acme/app/pull/2"
 assert_contains "git -C $REMOTE show mise/upgrade:mise.toml" 'dummy = "2.0.0"'
 assert_contains "git -C $REMOTE show mise/upgrade:mise.lock" 'version = "2.0.0"'
 assert "git -C $REMOTE show mise/upgrade:Cargo.lock" "updated"
@@ -532,7 +556,7 @@ printf '[dependencies]\nmember={path="../separate/member"}\n' >>override/Cargo.t
 printf '[package]\nname="member"\nversion="1.0.0"\n' >separate/member/Cargo.toml
 git add override separate/member
 git commit -qm "depend on a package excluded by an unrelated parent"
-assert_contains "mise --cd subproject upgrade --deps --pr" "https://github.example/acme/app/pull/1"
+assert_contains "mise --cd subproject upgrade --deps --pr" "https://github.example/acme/app/pull/2"
 printf '[dependencies]\nbase.workspace=true\n' >>separate/member/Cargo.toml
 printf '[workspace]\nmembers=["unrelated"]\n[workspace.dependencies]\nbase={path="base"}\n' >separate/Cargo.toml
 touch separate/base/Cargo.toml
@@ -542,7 +566,7 @@ assert_fail_contains "mise --cd subproject upgrade --deps --pr" "separate/Cargo.
 assert_fail_contains "mise --cd subproject upgrade --deps --pr" "separate/base/Cargo.toml"
 git add separate/Cargo.toml separate/base
 git commit -qm "track the implicit workspace"
-assert_contains "mise --cd subproject upgrade --deps --pr" "https://github.example/acme/app/pull/1"
+assert_contains "mise --cd subproject upgrade --deps --pr" "https://github.example/acme/app/pull/2"
 git add separate/unrelated
 git commit -qm "track the unrelated member"
 printf '[source.vendored]\ndirectory = "vendor"\n' >>config/extra.toml
@@ -564,7 +588,7 @@ git commit -qm "include a submodule in the workspace"
 rm ../project.git/hooks/pre-push
 git config diff.ignoreSubmodules all
 echo dirty >subproject/member/README
-assert_contains "mise upgrade --bump --pr" "https://github.example/acme/app/pull/1"
+assert_contains "mise upgrade --bump --pr" "https://github.example/acme/app/pull/2"
 assert_fail_contains "mise --cd subproject upgrade --deps --pr" "subproject/member"
 assert "cat subproject/member/README" "dirty"
 git -C subproject/member restore README
@@ -573,7 +597,7 @@ assert_fail_contains "EDIT_MODULE=1 mise --cd subproject upgrade --deps --pr" "C
 assert "cat subproject/member/README" "original"
 assert_fail "test -e subproject/member/generated"
 assert_empty "git status --porcelain"
-assert_contains "mise --cd subproject upgrade --deps --pr" "https://github.example/acme/app/pull/1"
+assert_contains "mise --cd subproject upgrade --deps --pr" "https://github.example/acme/app/pull/2"
 assert_contains "git -C $REMOTE show mise/upgrade:subproject/Cargo.lock" "updated"
 assert_contains "git -C $REMOTE show mise/upgrade:subproject/uv.lock" "updated"
 assert_empty "git status --porcelain"
@@ -596,7 +620,7 @@ touch shared/uv.lock
 git add shared
 git commit -qm "use pyproject as the mise config"
 shared_cmd="MISE_OVERRIDE_CONFIG_FILENAMES=pyproject.toml mise --cd shared upgrade --bump --deps --pr"
-assert_contains "$shared_cmd" "https://github.example/acme/app/pull/1"
+assert_contains "$shared_cmd" "https://github.example/acme/app/pull/2"
 assert_contains "git -C $REMOTE show mise/upgrade:shared/pyproject.toml" 'dummy = "2.0.0"'
 assert_fail_contains "EDIT_UV=1 $shared_cmd" "pyproject.toml changed"
 assert_empty "git status --porcelain"
@@ -615,7 +639,7 @@ echo '{"name":"demo","version":"1.0.0"}' >web/package.json
 echo '{"name":"demo","version":"0.9.0","lockfileVersion":3,"packages":{"":{"name":"demo","version":"0.9.0"}}}' >web/package-lock.json
 git add web
 git commit -qm "add npm project"
-assert_contains "mise --cd web upgrade --deps --pr" "https://github.example/acme/app/pull/1"
+assert_contains "mise --cd web upgrade --deps --pr" "https://github.example/acme/app/pull/2"
 assert_contains "git -C $REMOTE show mise/upgrade:web/package-lock.json" '"version": "1.0.0"'
 assert "git -C $REMOTE diff --name-only mise/upgrade^ mise/upgrade" "web/package-lock.json"
 assert "git status --porcelain" "?? uv.toml"
@@ -633,7 +657,7 @@ echo '{"name":"lib","version":"1.0.0"}' >split/lib/package.json
 assert_fail_contains "mise --cd split/app upgrade --deps --pr" "split/lib/package.json"
 git add split/lib/package.json
 git commit -qm "track the sibling dependency"
-assert_contains "mise --cd split/app upgrade --deps --pr" "https://github.example/acme/app/pull/1"
+assert_contains "mise --cd split/app upgrade --deps --pr" "https://github.example/acme/app/pull/2"
 assert_contains "git -C $REMOTE show mise/upgrade:split/app/pnpm-lock.yaml" "link:../lib"
 assert "git -C $REMOTE diff --name-only mise/upgrade^ mise/upgrade" "split/app/pnpm-lock.yaml"
 assert "git status --porcelain" "?? uv.toml"

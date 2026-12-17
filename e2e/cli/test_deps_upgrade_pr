@@ -28,6 +28,8 @@ LOG = sys.argv[1]
 GIT_ROOT = sys.argv[2]
 PULLS = []
 API = "/api/v3/repos/acme/app/pulls"
+COMMITS = "/api/v3/repos/acme/app/commits/"
+ISSUES = "/api/v3/repos/acme/app/issues/"
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -87,6 +89,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def commit(self):
+        sha = self.path[len(COMMITS):]
+        message = subprocess.run(
+            ["git", "-C", os.path.join(GIT_ROOT, "acme/app.git"), "log", "-1", "--format=%B", sha],
+            capture_output=True,
+            text=True,
+        ).stdout
+        self.send(200, {"sha": sha, "commit": {"message": message}})
+
     def do_GET(self):
         if self.path.startswith("/acme/app.git/"):
             return self.git()
@@ -94,15 +105,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path.startswith(API + "?"):
             query = urllib.parse.parse_qs(self.path.partition("?")[2])
             head = query["head"][0].partition(":")[2]
-            return self.send(
-                200, [p for p in PULLS if p["state"] == "open" and p["head"] == head]
-            )
+            return self.send(200, [
+                p for p in PULLS
+                if p["state"] == "open" and p["head"] == head and p["base"] == query["base"][0]
+            ])
+        if self.path.startswith(COMMITS):
+            return self.commit()
         self.send(404, {"message": "Not Found"})
 
     def do_POST(self):
         if self.path.startswith("/acme/app.git/"):
             return self.git()
         body = self.record()
+        if self.path.startswith(ISSUES) and self.path.endswith("/comments"):
+            return self.send(201, {"body": body["body"]})
         if self.path != API:
             return self.send(404, {"message": "Not Found"})
         number = len(PULLS) + 1
@@ -191,6 +207,7 @@ assert "git -C $REMOTE diff --name-only mise/deps/github-actions^ mise/deps/gith
 assert_contains "git -C $REMOTE show mise/deps/github-actions:.github/workflows/ci.yaml" "# v1.3"
 assert "git -C $REMOTE show mise/deps/github-actions:.github/workflows/actions.lock" "relocked"
 assert "git -C $REMOTE log -1 --format=%s mise/deps/github-actions" "Update GitHub Actions"
+assert_contains "git -C $REMOTE log -1 --format=%B mise/deps/github-actions" "Mise-Upgrade-Branch: mise/deps/github-actions"
 assert_contains "git -C $REMOTE log -1 --format=%b mise/deps/github-actions" "- owner/test: v1.2 -> bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 assert_contains "cat .github/workflows/ci.yaml" "owner/test@v1.2"
 assert "cat .github/workflows/actions.lock" "old"
@@ -212,12 +229,29 @@ assert "git -C $REMOTE log -1 --format=%s mise/deps/hex" "Update hex dependencie
 assert "cat mix.lock" "start"
 assert_empty "git status --porcelain"
 
-# Nothing to update: no pull request.
+# Commits someone else pushed to an update branch are theirs: mise leaves the
+# branch and its pull request alone instead of force-pushing over them.
+git clone -q "$REMOTE" ../human
+git -C ../human switch -q mise/deps/github-actions
+git -C ../human -c user.name=Human -c user.email=human@example.com commit -q --allow-empty -m "fix the build"
+git -C ../human push -q origin mise/deps/github-actions
+human=$(git -C "$REMOTE" rev-parse mise/deps/github-actions)
+patches_before=$(grep -c '"PATCH"' "$API_LOG")
+assert_contains "mise deps upgrade github-actions --pr 2>&1" "commits mise did not make"
+assert "git -C $REMOTE rev-parse mise/deps/github-actions" "$human"
+assert "grep -c '\"PATCH\"' $API_LOG" "$patches_before"
+assert_empty "git status --porcelain"
+
+# Once the base branch has everything a pull request updated, the next run
+# closes it, with a comment saying why.
 git -C "$REMOTE" show mise/deps/hex:mix.lock >mix.lock
 git commit -qam "already updated"
-lines_before=$(wc -l <"$API_LOG")
+assert_contains "mise deps upgrade hex --pr 2>&1" "closing pull request #2"
+assert_contains "grep '/issues/2/comments' $API_LOG" "mise closed it"
+assert_contains "tail -1 $API_LOG" '"state": "closed"'
+assert_contains "tail -1 $API_LOG" '/pulls/2'
 assert_contains "mise deps upgrade hex --pr 2>&1" "changed nothing"
-assert "wc -l <$API_LOG" "$lines_before"
+assert_not_contains "tail -1 $API_LOG" '"POST"'
 
 # A bump raises the manifest requirement and refreshes the lockfile together,
 # so both go into the pull request.
