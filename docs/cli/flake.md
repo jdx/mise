@@ -16,6 +16,7 @@ description: "[experimental] Inspect or run a local flake without installing Nix
 
 ## Subcommands
 
+- [`mise flake develop [FLAKE] <-- COMMAND>…`](/cli/flake/develop.html)
 - [`mise flake resolve [FLAGS] [FLAKE]`](/cli/flake/resolve.html)
 - [`mise flake run [FLAKE] [-- ARGS]…`](/cli/flake/run.html)
 

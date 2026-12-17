@@ -680,6 +680,9 @@ Run a command with mise's tools and environment
 \fBflake\fR
 [experimental] Inspect or run a local flake without installing Nix
 .TP
+\fBflake develop\fR
+[experimental] Run a command inside a trusted local flake development shell
+.TP
 \fBflake resolve\fR
 [experimental] Resolve a package, app or development shell to its Nix store paths
 .TP
@@ -7228,6 +7231,43 @@ mise x \-\-secrets GH_TOKEN \-\- gh release list
 .TP
 \fB\-h, \-\-help\fR
 Print help
+.SH "MISE FLAKE DEVELOP"
+[experimental] Run a command inside a trusted local flake development shell
+
+Linux only. Requires Bubblewrap and signed cached build inputs. The first
+run fetches missing inputs. Later runs can verify them offline. The sandbox
+exposes the whole checkout read\-only, including untracked files and Git
+metadata. The command gets a temporary home and no network. This runs
+stdenv setup and skips shellHook. Trust the project before running it.
+.PP
+\fBUsage:\fR mise flake develop [OPTIONS] [<FLAKE>] <COMMAND> ...
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBArguments:\fR
+.PP
+.TP
+\fB<FLAKE>\fR
+Local directory with an optional #name (defaults to the nearest flake)
+.TP
+\fB<COMMAND>\fR
+Executable and its arguments
+\fBExamples:\fR
+.PP
+Use the default shell
+.PP
+.RS 4
+mise flake develop \-\- cc \-\-version
+.RE
+.PP
+Use the ci shell
+.PP
+.RS 4
+mise flake develop .#ci \-\- jq .version package.json
+.RE
 .SH "MISE FLAKE RESOLVE"
 [experimental] Resolve a package, app or development shell to its Nix store paths
 

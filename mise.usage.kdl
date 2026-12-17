@@ -4681,6 +4681,24 @@ SystemRoot and TEMP.
 }
 cmd flake subcommand_required=#true help="[experimental] Inspect or run a local flake without installing Nix" effect=read {
     flag "-h --help" help="Print help" action=help builtin=#true
+    cmd develop help="[experimental] Run a command inside a trusted local flake development shell" {
+        long_help #"""
+[experimental] Run a command inside a trusted local flake development shell
+
+Linux only. Requires Bubblewrap and signed cached build inputs. The first
+run fetches missing inputs. Later runs can verify them offline. The sandbox
+exposes the whole checkout read-only, including untracked files and Git
+metadata. The command gets a temporary home and no network. This runs
+stdenv setup and skips shellHook. Trust the project before running it.
+"""#
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg "[FLAKE]" help="Local directory with an optional #name (defaults to the nearest flake)" required=#false
+        arg "<-- COMMAND>…" help="Executable and its arguments" var=#true {
+            complete type=command_args
+        }
+        example "mise flake develop -- cc --version" help="Use the default shell"
+        example "mise flake develop .#ci -- jq .version package.json" help="Use the ci shell"
+    }
     cmd resolve help="[experimental] Resolve a package, app or development shell to its Nix store paths" effect=read {
         long_help #"""
 [experimental] Resolve a package, app or development shell to its Nix store paths

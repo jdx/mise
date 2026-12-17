@@ -1,12 +1,16 @@
 //! Explicit resolution of a local flake. The project is its own source of
 //! truth. Only verified external inputs go into the shared cache.
 mod cache;
+#[cfg(target_os = "linux")]
+mod develop;
 mod inputs;
 mod project;
 mod revision;
 mod run;
 mod runtime;
 
+#[cfg(target_os = "linux")]
+pub use develop::develop;
 pub use run::run;
 
 pub(super) fn fetch_pinned(lock: &str) -> Result<mise_pkg_nix_build::FetchedSources> {
@@ -62,7 +66,7 @@ fn system() -> Result<&'static str> {
 /// Evaluate a trusted local flake on the blocking pool. This never writes
 /// either project lockfile, initializes a store, or invokes project code.
 pub async fn resolve(config: Arc<Config>, reference: String, target: Target) -> Result<Resolution> {
-    evaluate(config, reference, target, |resolved, system, _| {
+    evaluate(config, reference, target, |resolved, system, _, _| {
         let plan = resolved.closure;
         Ok(Resolution {
             program: resolved.program,
@@ -80,7 +84,9 @@ async fn evaluate<T: Send + 'static>(
     config: Arc<Config>,
     reference: String,
     target: Target,
-    finish: impl FnOnce(ResolvedInstallable, &str, &Path) -> Result<T> + Send + 'static,
+    finish: impl FnOnce(ResolvedInstallable, &str, &project::Project, &LocalFlake) -> Result<T>
+    + Send
+    + 'static,
 ) -> Result<T> {
     Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
     ensure!(
@@ -146,7 +152,8 @@ async fn evaluate<T: Send + 'static>(
                 resolved.ignored_nix_config.join(", ")
             );
         }
-        finish(resolved, system, &project.root)
+        drop(inputs);
+        finish(resolved, system, &project, &root)
     })
     .await?
 }

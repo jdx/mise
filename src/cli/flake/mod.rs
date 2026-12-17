@@ -1,3 +1,4 @@
+mod develop;
 mod resolve;
 mod run;
 
@@ -13,6 +14,7 @@ pub(crate) struct Flake {
 
 #[derive(Debug, usage_rs::Subcommands)]
 enum Command {
+    Develop(develop::Develop),
     Resolve(Resolve),
     Run(run::Run),
 }
@@ -20,6 +22,7 @@ enum Command {
 impl Flake {
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
+            Command::Develop(args) => args.run().await,
             Command::Resolve(args) => args.run().await,
             Command::Run(args) => args.run().await,
         }

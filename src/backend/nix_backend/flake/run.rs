@@ -17,8 +17,8 @@ pub async fn run(config: Arc<Config>, reference: String, args: Vec<String>) -> R
         config,
         reference,
         Target::App,
-        move |resolved, _, project| {
-            let root = roots::NixRoot::for_project(project)?;
+        move |resolved, _, project, _| {
+            let root = roots::NixRoot::for_project(&project.root)?;
             let app = stage(
                 &resolved,
                 root.path(),
