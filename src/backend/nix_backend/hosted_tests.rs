@@ -114,3 +114,41 @@ fn only_manifest_absence_is_an_unsupported_target() {
     ));
     assert!(!unsupported(mise_pkg_index::feed::Error::Rollback.into()));
 }
+
+#[test]
+fn index_reads_can_share_the_installation_data_directory() {
+    let tmp = state();
+    let state = tmp.path();
+    open(state, true).unwrap();
+    std::thread::scope(|scope| {
+        let publication = roots::lock_publication(state).unwrap();
+        let (send, recv) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let _ = send.send(open(state, false).is_ok());
+        });
+        let result = recv.recv_timeout(std::time::Duration::from_secs(5));
+        // Always release the publication lock before joining a blocked reader.
+        drop(publication);
+        assert_eq!(result, Ok(true));
+    });
+}
+
+#[test]
+fn index_lock_must_not_alias_another_file() {
+    let tmp = state();
+    let state = tmp.path();
+    let other = state.join("other");
+    File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&other)
+        .unwrap();
+    let lock = state.join(LOCK);
+    symlink(&other, &lock).unwrap();
+    assert!(open(state, true).is_err());
+    fs::remove_file(&lock).unwrap();
+    fs::hard_link(other, lock).unwrap();
+    assert!(open(state, true).is_err());
+    assert!(!state.join(MARKER).exists());
+}

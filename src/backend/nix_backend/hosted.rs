@@ -25,6 +25,7 @@ const KEY: &str = "fac0ddea394980840d0a00e0ea3cccdfcd18fbe20fc757172648d78bbedc1
 const FLOOR: &str = "2:af005a45c426eaee48da643bb5a19c0ff30df4bfde7079dd3e174e46ddf6d540";
 const INDEX: &str = "nix-index";
 const MARKER: &str = "nix-index.initialized";
+const LOCK: &str = "nix-index.lock";
 
 pub(super) fn check_entry(info: Option<&super::PlatformInfo>) -> Result<()> {
     fn digest(value: Option<&str>, prefix: &str) -> bool {
@@ -65,6 +66,35 @@ fn now() -> io::Result<u64> {
         .as_secs())
 }
 
+fn private_empty_file(meta: &fs::Metadata) -> bool {
+    meta.is_file()
+        && meta.nlink() == 1
+        && meta.uid() == nix::unistd::geteuid().as_raw()
+        && meta.mode() & 0o077 == 0
+        && meta.len() == 0
+}
+
+fn lock_index(path: &Path, create: bool) -> Result<File> {
+    // DATA may be STATE. An installer already holds a shared lock on DATA
+    // while rechecking its pin, so never take an exclusive lock on STATE.
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(create)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = lock.metadata()?;
+    ensure!(private_empty_file(&meta), "invalid Nix index lock file");
+    lock.lock()?;
+    let current = path.symlink_metadata()?;
+    ensure!(
+        (meta.dev(), meta.ino()) == (current.dev(), current.ino()),
+        "Nix index lock changed while waiting"
+    );
+    Ok(lock)
+}
+
 // STATE is mise's persistent trust directory. Serialize first use there,
 // before the feed's own namespace and publication lock exist. Release this
 // lock before any transport or caller callback.
@@ -83,10 +113,8 @@ fn open(state: &Path, initialize: bool) -> Result<Client> {
         .read(true)
         .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
         .open(state)?;
-    guard.lock()?;
     let held = guard.metadata()?;
     let current = state.symlink_metadata()?;
-    let uid = nix::unistd::geteuid().as_raw();
     ensure!(
         (held.dev(), held.ino()) == (current.dev(), current.ino())
             && crate::config::config_file::metadata_owned_by_user(&held),
@@ -96,17 +124,14 @@ fn open(state: &Path, initialize: bool) -> Result<Client> {
 
     let root = state.join(INDEX);
     let marker = state.join(MARKER);
+    let _lock = lock_index(&state.join(LOCK), initialize)?;
     let mut key = [0; 32];
     hex::decode_to_slice(KEY, &mut key)?;
     let client = Client::new(&root, key, FLOOR.parse()?);
     match marker.symlink_metadata() {
         Ok(meta) => {
             ensure!(
-                meta.is_file()
-                    && meta.nlink() == 1
-                    && meta.uid() == uid
-                    && meta.mode() & 0o077 == 0
-                    && meta.len() == 0,
+                private_empty_file(&meta),
                 "invalid Nix index initialization marker"
             );
             roots::private(&root)?;
