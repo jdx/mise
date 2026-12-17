@@ -884,9 +884,9 @@ reported as not verified: only mise-versions vouches for that digest.
 mark.
 
 The digest covers the files as the install unpacked them. The files mise writes
-about the install at the top of its directory afterwards (`.mise-install.toml`,
-`.mise.published-at` and `.mise.checksum`) are left out; any other file counts,
-whatever its name.
+about the install at the top of its directory (`.mise-install.toml`,
+`.mise.published-at`, `.mise.checksum` and `.mise-additional-assets.toml`) are
+left out; any other file counts, whatever its name.
 
 What an artifact unpacks to also depends on the tool's options, such as
 `bin_path`, `filter_bins` or `rename_exe`. For a tool that sets options, the
@@ -907,6 +907,12 @@ Some tools are not covered and are reported as not verified:
 
 A digest is only as trustworthy as the `mise.lock` it comes from: take the
 lockfile from the commit being built, not from the cache.
+
+Tools are checked when `mise install` reaches them, not when mise starts. A
+[`preinstall` hook](/hooks.html#preinstall-postinstall-hook) runs before the
+check, with the installed tools on its `PATH`, and other commands such as
+`mise exec` or a shim do not check at all. In CI, run `mise install` before
+anything uses the restored tools.
 
 A mise version without this feature drops the digests when it rewrites
 `mise.lock`, and a tool without a digest is reported as not verified rather

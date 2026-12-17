@@ -22,8 +22,8 @@
 //! Fields end with a NUL byte and records with a newline. Paths are relative to
 //! the install directory and joined with `/`. The files mise writes at the top
 //! of the install directory as its records of the install (`.mise-install.toml`,
-//! `.mise.published-at`, `.mise.checksum`), after the digest is taken, are left
-//! out when they are plain, non-executable files. Anything else is recorded,
+//! `.mise.published-at`, `.mise.checksum`, `.mise-additional-assets.toml`) are
+//! left out when they are plain, non-executable files. Anything else is recorded,
 //! whatever its name: `.mise-bins`, or a `.mise-env` an artifact brings.
 //! Every other file is recorded: unpacking removes the AppleDouble sidecars
 //! macOS folds into their files on every OS, so hosts agree without leaving any
@@ -312,14 +312,17 @@ fn collect(
     Ok(())
 }
 
-/// mise's own records of an install at the top of its directory, which it
-/// writes after the files are unpacked. Each is named, rather than every
-/// `.mise*` file, so that one an artifact brings still counts; `.mise-bins`
-/// holds links on PATH, so it counts too.
-const MISE_RECORDS: [&str; 3] = [
+/// mise's own records of an install at the top of its directory, which an
+/// install writes and `mise lock` does not unpack. Each is named, rather than
+/// every `.mise*` file, so that one an artifact brings still counts;
+/// `.mise-bins` holds links on PATH, so it counts too. A backend that comes to
+/// record digests ([`crate::backend::Backend::records_install_tree`]) adds the
+/// state files its install writes here.
+const MISE_RECORDS: [&str; 4] = [
     crate::install_layout::record::RECEIPT_FILE,
     crate::backend::release_dates::MARKER,
     crate::toolset::install_state::CHECKSUM_FILE,
+    crate::backend::github::ADDITIONAL_ASSETS_STATE_FILENAME,
 ];
 
 fn is_mise_record(name: &std::ffi::OsStr, meta: &std::fs::Metadata) -> bool {
