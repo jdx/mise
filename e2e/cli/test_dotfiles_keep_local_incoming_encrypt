@@ -55,3 +55,8 @@ assert "git --git-dir=$second/.local/state/mise/history/repo.git show HEAD:home/
 assert "git --git-dir=$second/.local/state/mise/history/repo.git show HEAD:.mise-history/manifest.json | jq -r '.enrollment[].path' | sort | paste -sd, -" "home/.native"
 assert "git --git-dir=$second/.local/state/mise/history/repo.git show HEAD:.mise-history/manifest.json | jq -r '.recipients | length'" "1"
 assert_fail "grep history.encryption $second/.config/mise/config.toml"
+
+# The saved encrypted file must still compare equal to the live one, so
+# keeping the local side publishes it instead of refusing as stale.
+assert_succeed "b dot pull --keep-local $second/.box/secret --yes"
+assert_succeed 'b dot sync'
