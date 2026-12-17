@@ -1196,6 +1196,11 @@ pub fn args_safe() -> Vec<String> {
 /// A shim is a file named after its command, so the file the kernel ran is trusted only when it is
 /// mise itself. `exec -a node mise` still runs mise, and a shim whose caller passes another
 /// `argv[0]` still runs as the shim its caller looked up.
+///
+/// An `argv[0]` that is a path to the file the kernel ran is kept: it names a link to mise, which
+/// is a shim. Callers that resolve a shim's link, check the file and run it with the shim's path
+/// as `argv[0]` (OpenClaw does) still run the tool (#16999). A bare name is never kept, since
+/// that is what an exported `ARGV0` passes.
 fn with_executed_name(mut args: Vec<String>, executed: Option<&Path>) -> Vec<String> {
     let Some(executed) = executed else {
         return args;
@@ -1207,10 +1212,17 @@ fn with_executed_name(mut args: Vec<String>, executed: Option<&Path>) -> Vec<Str
     if let Some(argv0) = args.first_mut()
         && executed_is_mise
         && !is_mise_binary(filename(argv0))
+        && !is_path_to(argv0, executed)
     {
         *argv0 = executed.to_string_lossy().into_owned();
     }
     args
+}
+
+/// Whether `argv0` is a path, not a bare name, and leads to the same file as `executed`.
+fn is_path_to(argv0: &str, executed: &Path) -> bool {
+    argv0.contains(std::path::MAIN_SEPARATOR)
+        && same_file::is_same_file(argv0, executed).unwrap_or(false)
 }
 
 /// The path this process was started from, as its caller passed it to `execve`: for a shim, the
@@ -1923,6 +1935,51 @@ mod tests {
         assert_eq!(
             with_executed_name(vec![], Some(Path::new("/usr/bin/mise"))),
             Vec::<String>::new()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mise_run_with_a_shim_path_as_argv0_runs_as_that_shim() {
+        use super::with_executed_name;
+        let dir = tempfile::tempdir().unwrap();
+        let mise = dir.path().join("mise");
+        let other = dir.path().join("open-pencil");
+        std::fs::write(&mise, "").unwrap();
+        std::fs::write(&other, "").unwrap();
+        let shims = dir.path().join("shims");
+        std::fs::create_dir(&shims).unwrap();
+        let shim = shims.join("claude");
+        std::os::unix::fs::symlink(&mise, &shim).unwrap();
+        let to_other = shims.join("pencil");
+        std::os::unix::fs::symlink(&other, &to_other).unwrap();
+        let args = |argv0: &str| vec![argv0.to_string(), "-p".to_string()];
+        let mise_str = mise.to_str().unwrap();
+
+        // OpenClaw resolves the shim's link and runs mise with the shim's path as argv[0] (#16999)
+        let shim_str = shim.to_str().unwrap();
+        assert_eq!(
+            with_executed_name(args(shim_str), Some(&mise)),
+            args(shim_str)
+        );
+        // a bare name is what an exported ARGV0 passes, so it never chooses a shim (#16927)
+        assert_eq!(
+            with_executed_name(args("claude"), Some(&mise)),
+            args(mise_str)
+        );
+        // a path to another file is not a shim of this mise
+        for argv0 in [other.to_str().unwrap(), to_other.to_str().unwrap()] {
+            assert_eq!(
+                with_executed_name(args(argv0), Some(&mise)),
+                args(mise_str),
+                "{argv0}"
+            );
+        }
+        // nor is a path to nothing
+        let missing = shims.join("missing");
+        assert_eq!(
+            with_executed_name(args(missing.to_str().unwrap()), Some(&mise)),
+            args(mise_str)
         );
     }
 
