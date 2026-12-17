@@ -650,9 +650,17 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
     // A postinstall command may itself need the exclusive data lock.
     drop(publication);
     backend.cleanup_install_dirs(&tv);
+    // Reacquire after the hook and hold through verification, hook recording
+    // and acknowledgment. An implode during the hook may have removed DATA.
+    let _completion;
     let mut postinstalled = false;
-    let finished = match backend.finish_install_changes(&ctx, &tv).await {
-        Ok(()) => {
+    let finished = match backend
+        .finish_install_changes(&ctx, &tv)
+        .await
+        .and_then(|()| block_on_lock(|| backend.lock_install_publication()))
+    {
+        Ok(guard) => {
+            _completion = guard;
             postinstalled = true;
             // Keep the incomplete marker through the postinstall hook, so a
             // failed hook leaves a version no later resolution selects. A
@@ -673,7 +681,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         // complete, and the next install repairs it.
         if allocated.is_some() {
             crate::install_layout::resolver::unpublish(&install_path);
-        } else if postinstalled {
+        } else if postinstalled && backend.is_install_path_healthy(&install_path) {
             // Only verification failed, and the version stays in use.
             crate::tool_uninstall_hooks::record_installed(&ctx.config, &tv).await;
         }

@@ -121,8 +121,13 @@ pub(super) fn check_uninstall(slot: &Path) -> Result<Option<PathBuf>> {
         roots::is_configured(root),
         "set MISE_NIX_ROOT to the original private directory to remove this Nix installation"
     );
+    // A detached slot can outlive DATA and its entire parent chain.
+    // No payload can be removed when the recorded root is absent.
+    if !root.try_exists()? {
+        return Ok(None);
+    }
     validate_root(root)?;
-    if !root.try_exists()? || !prefix.try_exists()? {
+    if !prefix.try_exists()? {
         return Ok(None);
     }
     private(root)?;

@@ -417,6 +417,11 @@ pub async fn uninstall_version(
         }
     };
     let preuninstall = prepared.as_ref().and_then(|p| p.preuninstall.clone());
+    if preuninstall.is_some() {
+        // A failed ownership check must not leave a working tool dismantled
+        // by its hook. Removal rechecks under the slot lock after the hook.
+        backend.check_install_resources(tv)?;
+    }
     run("preuninstall", &preuninstall);
     let result = backend.uninstall_version(config, tv, pr, false).await;
     let gone = is_gone(&install_path);

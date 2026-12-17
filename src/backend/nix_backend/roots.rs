@@ -166,6 +166,16 @@ fn check_existing(path: &Path, data: &Path, custom: bool) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn prepare_data() -> Result<()> {
+    // Prepare the same data directory mise uses for the install slot.
+    // A restrictive mode also keeps fresh parent directories usable under umask 002.
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(*dirs::DATA)?;
+    Ok(())
+}
+
 pub(super) fn installation_root(output: &super::Output) -> Result<PathBuf> {
     let record = output.pin.record();
     let limit = record
@@ -175,17 +185,12 @@ pub(super) fn installation_root(output: &super::Output) -> Result<PathBuf> {
             eyre::eyre!("Nix catalog prefix limit is too short for a private installation")
         })?;
     let custom = std::env::var_os("MISE_NIX_ROOT");
-    // Prepare the same data directory mise uses for the install slot.
-    // A restrictive mode also keeps fresh parent directories usable under umask 002.
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(*dirs::DATA)?;
     let path = if let Some(root) = &custom {
         let root = resolve_root(Path::new(root))?;
         for (name, directory) in [
             ("data", *dirs::DATA),
-            ("cache", *dirs::CACHE),
+            ("installs", *dirs::INSTALLS),
+            ("install store", *dirs::INSTALL_STORE),
             ("state", *dirs::STATE),
             ("config", *dirs::CONFIG),
             ("system data", crate::env::MISE_SYSTEM_DATA_DIR.as_path()),
@@ -204,6 +209,18 @@ pub(super) fn installation_root(output: &super::Output) -> Result<PathBuf> {
             short_root()?
         }
     };
+    // Even automatic placement must survive cache clear and download cleanup.
+    for directory in crate::cache::cache_dirs()? {
+        ensure!(
+            !NixStoreRemoval::contains(&directory, &path)?,
+            "Nix store must be outside the mise cache directory {}",
+            directory.display()
+        );
+    }
+    ensure!(
+        !NixStoreRemoval::contains(&dirs::DOWNLOADS, &path)?,
+        "Nix store must be outside the mise downloads directory"
+    );
     validate_root(&path).wrap_err_with(|| format!(
         "cannot use Nix root {}. Set MISE_NIX_ROOT to a short private directory with an existing trusted parent", path.display()
     ))?;
@@ -286,9 +303,7 @@ pub(super) fn prepare(output: &super::Output) -> Result<(PathBuf, File)> {
 pub(super) fn is_configured(root: &Path) -> bool {
     std::env::var_os("MISE_NIX_ROOT")
         .is_some_and(|value| resolve_root(Path::new(&value)).is_ok_and(|path| path == root))
-        || dirs::DATA
-            .canonicalize()
-            .is_ok_and(|data| data.join("nix") == root)
+        || crate::file::desymlink_path(&dirs::DATA).join("nix") == root
         || short_root().is_ok_and(|short| short == root)
 }
 

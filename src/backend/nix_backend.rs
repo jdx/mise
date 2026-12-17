@@ -132,9 +132,20 @@ impl Backend for NixBackend {
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if !_ctx.dry_run {
+            roots::prepare_data()?;
             roots::installation_root(&output)?;
         }
         Ok(tv)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn verify_install_feasible(&self, _ctx: &InstallContext, tv: &ToolVersion) -> Result<()> {
+        // Automatic placement depends on the real, trusted DATA path. Do
+        // not create that directory to predict its permissions in a dry run.
+        if std::env::var_os("MISE_NIX_ROOT").is_some() || crate::dirs::DATA.try_exists()? {
+            roots::installation_root(&self.output(&tv.version, &self.get_platform_key())?)?;
+        }
+        Ok(())
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -154,7 +165,10 @@ impl Backend for NixBackend {
             let output = self.output(&tv.version, &platform)?;
             let path = tv.install_path();
             let lock = output.lock();
-            tokio::task::spawn_blocking(move || install::install(&output, &path)).await??;
+            // A detached blocking task would outlive the slot and publication
+            // guards if the caller cancelled this future. Keep the write in
+            // this poll while allowing Tokio to schedule other tasks.
+            tokio::task::block_in_place(|| install::install(&output, &path))?;
             tv.lock_platforms.insert(platform, lock);
             Ok(tv)
         }
