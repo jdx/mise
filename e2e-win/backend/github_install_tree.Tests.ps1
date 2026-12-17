@@ -92,7 +92,7 @@ filter_bins = "hello-world"
         }
         $LASTEXITCODE | Should -Be 0
         $trees = @(Get-Trees)
-        $lines = ($output -split "`r?`n" | Where-Object { $_ -match 'tree|current|digest|WARN|ERROR|windows-x64' }) -join "`n"
+        $lines = ($output -split "`r?`n" | Where-Object { $_ -notmatch '^DEBUG (GET|HEAD) ' } | Select-Object -First 80) -join "`n"
         $trees.Count | Should -Be 1 -Because "mise lock printed:`n$lines`nand wrote:`n$(Get-Content -LiteralPath $lockfile -Raw)"
         $trees[0] | Should -Be $expected
     }
