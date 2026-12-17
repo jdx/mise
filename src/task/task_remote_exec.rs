@@ -747,10 +747,19 @@ fn lockfile_inputs(root: &Path, lockfile: &Path) -> Result<Vec<(String, PathBuf)
 /// mise stores graphs without them, but one written by an older mise may hold a token.
 /// The message names the file and the line, never the credential.
 fn refuse_credentials(file: &Path) -> Result<()> {
-    use mise_util::redactions::{strip_credential_query_params, strip_url_credentials};
+    use mise_util::redactions::{
+        redact_url_credentials, redact_url_userinfo, strip_credential_query_params,
+        strip_url_credentials,
+    };
     let text = String::from_utf8_lossy(&fs::read(file)?).into_owned();
     let line = text.lines().position(|line| {
-        strip_url_credentials(line) != line || strip_credential_query_params(line) != line
+        // Userinfo as the installer reads it: an ssh user name such as `git@` is none.
+        strip_url_credentials(line) != line
+            || strip_credential_query_params(line) != line
+            // A query credential as redaction finds it, which reads past an apostrophe
+            // that goes on with the URL (`bob's.tgz?token=...`); its userinfo
+            // redaction is left out by redacting that alone on the other side.
+            || redact_url_credentials(line) != redact_url_userinfo(line)
     });
     if let Some(line) = line {
         bail!(
@@ -1562,6 +1571,17 @@ mod tests {
             "{err}"
         );
         assert!(!err.contains(secret), "{err}");
+
+        // a query credential past an apostrophe in the URL
+        fs::write(
+            sidecar.join("aube-lock.yaml"),
+            format!(
+                "lockfileVersion: '9.0'\npackages:\n  cowsay:\n    resolution: {{ tarball: https://host/bob's.tgz?token={secret} }}\n"
+            ),
+        )
+        .unwrap();
+        let err = format!("{:#}", lockfile_inputs(root, &lockfile).unwrap_err());
+        assert!(err.contains("line 4 has a URL with credentials"), "{err}");
     }
 
     #[cfg(unix)]
