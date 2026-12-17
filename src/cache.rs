@@ -39,16 +39,48 @@ pub fn cache_dirs() -> Result<Vec<PathBuf>> {
 ///
 /// [`prune_task_cache`]: crate::task::task_cache::prune_task_cache
 pub fn prune_cache_root(root: &Path, opts: &PruneOptions) -> Result<PruneResults> {
-    prune_cache_root_with_task_cache(root, &crate::task::task_cache::task_cache_dir(), opts)
+    prune_cache_root_with(
+        root,
+        &crate::task::task_cache::task_cache_dir(),
+        &claimed_scratch_roots(),
+        opts,
+    )
 }
 
-fn prune_cache_root_with_task_cache(
+/// The cache folders whose subfolders processes claim through a lock and later claims
+/// sweep once their process is gone: HTTP download staging and `mise lock`'s scratch.
+fn claimed_scratch_roots() -> Vec<PathBuf> {
+    vec![
+        crate::http::invocation_downloads_root(),
+        crate::backend::lock_scratch::root(),
+    ]
+}
+
+fn prune_cache_root_with(
     root: &Path,
     task_cache_dir: &Path,
+    claimed_roots: &[PathBuf],
     opts: &PruneOptions,
 ) -> Result<PruneResults> {
     let walk_root = root.absolutize()?.to_path_buf();
-    let Some(task_cache_paths) = task_cache_within(&walk_root, task_cache_dir)? else {
+    // A claimed folder is in use for as long as the process that claimed it holds its
+    // lock, which no file time shows, and later claims delete what dead processes left
+    // (see `http::claimed_scratch`). So those roots are never pruned: not as part of a
+    // wider walk, and not when the walk starts in one (`mise cache prune lock-provenance`).
+    let mut opts = opts.clone();
+    for claimed_root in claimed_roots {
+        if walk_root.starts_with(claimed_root.absolutize()?) {
+            return Ok(PruneResults::default());
+        }
+        if let Some(paths) = paths_reaching(&walk_root, claimed_root)? {
+            if paths.contains(&walk_root) {
+                return Ok(PruneResults::default());
+            }
+            opts.exclude.extend(paths);
+        }
+    }
+    let opts = &opts;
+    let Some(task_cache_paths) = paths_reaching(&walk_root, task_cache_dir)? else {
         return prune(&walk_root, opts);
     };
     let mut results = PruneResults::default();
@@ -62,21 +94,21 @@ fn prune_cache_root_with_task_cache(
     Ok(results)
 }
 
-/// The paths a walk of `root` meets the task cache at, or `None` when the task
-/// cache is not stored under `root`.
+/// The paths a walk of `root` meets `dir` (the task cache, the lock scratch) at, or
+/// `None` when `dir` is not stored under `root`.
 ///
-/// A root or a task cache reached through a link is the same cache under either
+/// A root or a `dir` reached through a link is the same folder under either
 /// spelling, so both the written path and the resolved one count.
-fn task_cache_within(root: &Path, task_cache_dir: &Path) -> Result<Option<Vec<PathBuf>>> {
+fn paths_reaching(root: &Path, dir: &Path) -> Result<Option<Vec<PathBuf>>> {
     let resolve = |path: &Path| {
         path.canonicalize()
             .or_else(|_| path.absolutize().map(|p| p.to_path_buf()))
     };
     let mut found = vec![];
-    let written = task_cache_dir.absolutize()?.to_path_buf();
+    let written = dir.absolutize()?.to_path_buf();
     if written.starts_with(root) {
         // A link on the way would be aged by its own access time and removed,
-        // taking the task cache out of reach, so it is left alone too.
+        // taking `dir` out of reach, so it is left alone too.
         found.extend(
             written
                 .ancestors()
@@ -91,8 +123,8 @@ fn task_cache_within(root: &Path, task_cache_dir: &Path) -> Result<Option<Vec<Pa
         );
         found.push(written);
     }
-    let (resolved_root, resolved_task) = (resolve(root)?, resolve(task_cache_dir)?);
-    if let Ok(relative) = resolved_task.strip_prefix(&resolved_root) {
+    let (resolved_root, resolved_dir) = (resolve(root)?, resolve(dir)?);
+    if let Ok(relative) = resolved_dir.strip_prefix(&resolved_root) {
         let through_root = root.join(relative);
         if !found.contains(&through_root) {
             found.push(through_root);
@@ -126,7 +158,7 @@ fn prune_dirs_with_task_cache(
     mut dirs: Vec<PathBuf>,
     task_cache_dir: &Path,
 ) -> Result<Vec<PathBuf>> {
-    if dirs.len() > 1 && task_cache_within(&dirs[0], task_cache_dir)?.is_some() {
+    if dirs.len() > 1 && paths_reaching(&dirs[0], task_cache_dir)?.is_some() {
         dirs.truncate(1);
     }
     Ok(dirs)
@@ -279,13 +311,67 @@ mod tests {
             exclude: vec![],
         };
 
-        let results =
-            prune_cache_root_with_task_cache(root.path(), &task_cache_dir, &opts).unwrap();
+        let results = prune_cache_root_with(root.path(), &task_cache_dir, &[], &opts).unwrap();
 
         assert_eq!(results.count, 1);
         assert!(!other.exists());
         assert!(archive.exists(), "prune split a task cache entry in use");
         assert!(manifest.exists());
+    }
+
+    #[test]
+    fn prune_cache_root_leaves_claimed_scratch_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let claimed_roots = [
+            root.path().join("invocation-downloads"),
+            root.path().join(crate::backend::lock_scratch::ROOT_NAME),
+        ];
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(60 * 24 * 60 * 60);
+        let stalled: Vec<PathBuf> = claimed_roots
+            .iter()
+            .map(|claimed_root| {
+                let dir = claimed_root.join("p123/.tmpabc");
+                fs::create_dir_all(&dir).unwrap();
+                let artifact = dir.join("artifact.tar.gz");
+                fs::write(&artifact, "stalled").unwrap();
+                file::set_times(&artifact, Some(long_ago), Some(long_ago)).unwrap();
+                artifact
+            })
+            .collect();
+        let other = root.path().join("other");
+        fs::write(&other, "x").unwrap();
+        file::set_times(&other, Some(long_ago), Some(long_ago)).unwrap();
+        let opts = PruneOptions {
+            dry_run: false,
+            verbose: false,
+            age: Duration::from_secs(24 * 60 * 60),
+            exclude: vec![],
+        };
+        let no_task_cache = root.path().join("no-task-cache");
+
+        // From inside each root, as `mise cache prune lock-provenance` walks it.
+        for claimed_root in &claimed_roots {
+            for walk_root in [claimed_root.clone(), claimed_root.join("p123")] {
+                prune_cache_root_with(&walk_root, &no_task_cache, &claimed_roots, &opts).unwrap();
+            }
+        }
+        prune_cache_root_with(root.path(), &no_task_cache, &claimed_roots, &opts).unwrap();
+
+        assert!(!other.exists());
+        for artifact in &stalled {
+            assert!(artifact.exists(), "prune deleted {}", artifact.display());
+        }
+    }
+
+    #[test]
+    fn the_claimed_scratch_roots_are_the_ones_mise_claims_in() {
+        assert_eq!(
+            claimed_scratch_roots(),
+            [
+                dirs::CACHE.join("invocation-downloads"),
+                dirs::CACHE.join("lock-provenance"),
+            ]
+        );
     }
 
     #[cfg(unix)]
@@ -307,7 +393,7 @@ mod tests {
             exclude: vec![],
         };
 
-        prune_cache_root_with_task_cache(&alias, &task_cache_dir, &opts).unwrap();
+        prune_cache_root_with(&alias, &task_cache_dir, &[], &opts).unwrap();
 
         assert!(archive.exists());
     }
@@ -335,11 +421,11 @@ mod tests {
         };
 
         assert!(
-            task_cache_within(root.path(), &task_cache_dir)
+            paths_reaching(root.path(), &task_cache_dir)
                 .unwrap()
                 .is_some()
         );
-        prune_cache_root_with_task_cache(root.path(), &task_cache_dir, &opts).unwrap();
+        prune_cache_root_with(root.path(), &task_cache_dir, &[], &opts).unwrap();
 
         assert!(used.exists());
         assert!(!unused.exists());
@@ -398,7 +484,7 @@ mod tests {
             exclude: vec![],
         };
 
-        prune_cache_root_with_task_cache(root.path(), &task_cache_dir, &opts).unwrap();
+        prune_cache_root_with(root.path(), &task_cache_dir, &[], &opts).unwrap();
 
         assert!(link.symlink_metadata().is_ok(), "prune removed the link");
         assert!(manifest.exists());

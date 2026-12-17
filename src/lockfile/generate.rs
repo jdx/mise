@@ -272,7 +272,8 @@ async fn resolve(
                 )
                 .await
             {
-                resolution.4 = Err(error.to_string());
+                // With its causes, as a resolve error keeps them: a full disk is in a cause.
+                resolution.4 = Err(format!("{error:#}"));
             }
             resolution
         })
@@ -2329,7 +2330,7 @@ pub(super) async fn artifact_checksum(
             crate::hash::file_hash_sha256(&local, None)?
         ));
     }
-    let temp = tempfile::tempdir()?;
+    let temp = crate::backend::lock_scratch::download_dir()?;
     let path = temp.path().join("artifact");
     let url = if let Some(api_url) = api_url {
         crate::github::pick_reachable_asset_url(url, api_url).await
@@ -2402,7 +2403,7 @@ async fn download_with_headers_for_verification(
     headers: Option<&DownloadHeaders>,
     checksum: &mut Option<String>,
 ) -> Result<tempfile::TempDir> {
-    let directory = tempfile::tempdir()?;
+    let directory = crate::backend::lock_scratch::download_dir()?;
     let path = directory.path().join("artifact");
     match local_artifact(tr, url)? {
         Some(local) => crate::file::copy(&local, &path)?,

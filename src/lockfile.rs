@@ -1874,7 +1874,7 @@ async fn locked_download_checksum(
     // network.
     eyre::ensure!(!Settings::get().offline(), "offline mode is enabled");
     let (url, headers) = crate::backend::github::locked_download_request(download).await?;
-    let dir = tempfile::tempdir()?;
+    let dir = crate::backend::lock_scratch::download_dir()?;
     let path = dir.path().join("artifact");
     let fetched = async {
         crate::http::HTTP
@@ -7065,8 +7065,10 @@ pub async fn resolve_tool_lock_info(
                 (Err(e.to_string()), options, BTreeMap::new())
             }
             Err(e) => (
+                // `:#` keeps the causes: "lock-time provenance verification failed"
+                // alone hides that the download ran out of space (#16968).
                 Err(format!(
-                    "failed to resolve {} for {}: {}",
+                    "failed to resolve {} for {}: {:#}",
                     ba.short,
                     platform.to_key(),
                     e
