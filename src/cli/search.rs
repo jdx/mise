@@ -385,9 +385,9 @@ mod tests {
 
     #[test]
     fn description_does_not_repeat_the_packslip_host() {
-        let tool = crate::registry::REGISTRY.get("arbitre").unwrap();
+        let tool = crate::registry::REGISTRY.get("jactionlint").unwrap();
         assert!(
-            get_description(tool).ends_with(". https://github.com/jdx/arbitre"),
+            get_description(tool).ends_with(". https://github.com/jdx/jactionlint"),
             "{}",
             get_description(tool)
         );

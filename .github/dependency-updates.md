@@ -35,7 +35,7 @@ before merging. The task does not commit, push or merge.
 ## Actions and container images
 
 The weekly scope includes CI. Preview just these updates with
-`mise run deps:updates --scope ci`. Use the repository's arbitre,
+`mise run deps:updates --scope ci`. Use the repository's jactionlint,
 `gh-actions-lock@0.5.1` and an authenticated GitHub CLI. The perf runner's
 publication time requires package read access. An unknown date holds that
 image back. The separate `docker-perf-runner` group changes the image,
@@ -46,7 +46,7 @@ digest immediately, preserving the exemption in the shared
 [jdx preset](https://github.com/jdx/renovate-config/blob/main/default.json).
 This exemption does not extend to `ghcr.io/jdx/perf-runner`.
 
-arbitre resolves releases and checks existing SHA pins. Leave
+jactionlint resolves releases and checks existing SHA pins. Leave
 `taiki-e/install-action` and the untagged link-discussions commit alone.
 When upgrading a group, pass `--no-narrow` to gh-actions-lock to preserve
 SHA references in workflows. Docker updates cover the images named in

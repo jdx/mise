@@ -1,4 +1,4 @@
-//! arbitre owns release selection and editing. Keep its work in a
+//! jactionlint owns release selection and editing. Keep its work in a
 //! scratch repo until every workflow and the optional lockfile agree.
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -27,10 +27,10 @@ fn changed(path: &Path, old: &str, new: &str) -> Result<Change> {
     ).unwrap()
     });
     let (Some(before), Some(after)) = (USE.captures(old), USE.captures(new)) else {
-        bail!("unexpected arbitre edit in {}", path.display());
+        bail!("unexpected jactionlint edit in {}", path.display());
     };
     if before[1] != after[1] || before[2] != after[2] {
-        bail!("arbitre changed an action name in {}", path.display());
+        bail!("jactionlint changed an action name in {}", path.display());
     }
     let major = |m: &regex::Captures<'_>| {
         m.get(4).map(|c| c.as_str().to_owned()).or_else(|| {
@@ -94,7 +94,7 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         let path = path?;
         let config = matches!(
             path.to_str(),
-            Some(".github/arbitre.yaml" | ".github/arbitre.yml")
+            Some(".github/jactionlint.yaml" | ".github/jactionlint.yml")
         );
         if !workflow(&path)
             && !config
@@ -117,12 +117,12 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         return Ok(Plan::default());
     }
     inputs.sort();
-    // Exclude actions.lock until the final selection. Otherwise arbitre
+    // Exclude actions.lock until the final selection. Otherwise jactionlint
     // would relock every candidate through the gh extension before filtering.
     if !command("git").args(["init", "-q"]).status()?.success() {
         bail!("could not initialize a temporary Git repository");
     }
-    let mut update = command("arbitre");
+    let mut update = command("jactionlint");
     update.args(["update", "--apply", "--freeze", "--format=json"]);
     let now = crate::duration::process_now();
     if let Some(deadline) = cutoff(opts)? {
@@ -146,9 +146,9 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     }
     let output = update
         .output()
-        .wrap_err("running arbitre update (install arbitre with mise use arbitre)")?;
+        .wrap_err("running jactionlint update (install jactionlint with mise use jactionlint)")?;
     if !output.status.success() {
-        bail!("arbitre update failed with {}", output.status);
+        bail!("jactionlint update failed with {}", output.status);
     }
     for finding in
         serde_json::from_slice::<Option<Vec<Finding>>>(&output.stdout)?.unwrap_or_default()
@@ -169,7 +169,7 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         let mut lines = updated.split_inclusive('\n');
         for old in before.split_inclusive('\n') {
             let Some(new) = lines.next() else {
-                bail!("arbitre removed workflow lines")
+                bail!("jactionlint removed workflow lines")
             };
             if old != new {
                 let change = changed(&path, old, new)?;
@@ -185,7 +185,7 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             result.push_str(old);
         }
         if lines.next().is_some() {
-            bail!("arbitre added workflow lines")
+            bail!("jactionlint added workflow lines")
         }
         std::fs::write(copy, &result)?;
         plan.edit(root, &path, before, result);

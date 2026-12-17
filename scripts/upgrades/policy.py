@@ -170,7 +170,7 @@ def apply_actions(group, names):
         path, before, after = docs_pin()
         if before != after:
             path.write_bytes(after.encode())
-    subprocess.run(["arbitre"], cwd=ROOT, check=True, stdout=sys.stderr)
+    subprocess.run(["jactionlint"], cwd=ROOT, check=True, stdout=sys.stderr)
 
 
 PERF = "ghcr.io/jdx/perf-runner"

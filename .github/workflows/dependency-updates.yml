@@ -55,7 +55,7 @@ jobs:
           MISE_EXPERIMENTAL: "1"
           MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
         run: |
-          "$UPGRADE_MISE" x mr-boxington arbitre gh-actions-lock@0.5.1 -- python3 -B scripts/upgrades/prepare.py "$SCOPE" "$RUNNER_TEMP/updates"
+          "$UPGRADE_MISE" x mr-boxington jactionlint gh-actions-lock@0.5.1 -- python3 -B scripts/upgrades/prepare.py "$SCOPE" "$RUNNER_TEMP/updates"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && !cancelled()
         with:

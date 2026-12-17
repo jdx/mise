@@ -116,16 +116,16 @@ local linters = new Mapping<String, Step> {
           effect = "write"
         }
     }
-    // lints GitHub Actions workflows (jdx/arbitre, security and policy linter for workflows)
-    ["arbitre"] {
+    // lints GitHub Actions workflows (jdx/jactionlint, security and policy linter for workflows)
+    ["jactionlint"] {
         glob = List(".github/workflows/*.yml", ".github/workflows/*.yaml", ".github/actions/**/action.yml", ".github/actions/**/action.yaml", ".github/dependabot.yml", ".github/dependabot.yaml")
         batch = true
         check = new CommandSpec {
-          command = "arbitre {{ files }}"
+          command = "jactionlint {{ files }}"
           effect = "read"
         }
         fix = new CommandSpec {
-          command = "arbitre --fix {{ files }}"
+          command = "jactionlint --fix {{ files }}"
           effect = "write"
         }
     }

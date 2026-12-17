@@ -170,7 +170,7 @@ which is every E2E test except the `*_slow` ones. `mise run ci` runs
 
 [`hk.pkl`](https://github.com/jdx/mise/blob/main/hk.pkl) configures oxfmt,
 markdownlint, taplo, tombi, ShellCheck, shfmt, stylua, lua-language-server,
-arbitre, `cargo fmt`, `cargo check`, JSON schema validation, and a check
+jactionlint, `cargo fmt`, `cargo check`, JSON schema validation, and a check
 that `docs/public/llms.txt` and the Markdown `mise.toml` reference match the
 docs and the schema.
 

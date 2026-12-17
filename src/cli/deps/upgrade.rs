@@ -34,7 +34,7 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 /// Select docker explicitly to pin Docker Hub and GHCR images in
 /// Dockerfiles and GitHub workflows. Add --bump for numeric Hub tags.
 /// Select github-actions explicitly to update workflow references with
-/// arbitre. Existing actions.lock files also require gh-actions-lock.
+/// jactionlint. Existing actions.lock files also require gh-actions-lock.
 /// Configure additional providers with [deps.<name>.upgrade] in mise.toml.
 /// Looks for each manifest and lockfile together in the current directory.
 /// Go updates go.mod and go.sum together, with workspace mode disabled.
