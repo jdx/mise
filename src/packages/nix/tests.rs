@@ -326,7 +326,23 @@ fn signed_group_replay_and_private_discovery() -> Result<()> {
     assert!(super::environment(&group, &requests).is_err());
     install()?;
     let receipt: Receipt = serde_json::from_slice(&fs::read(&metadata)?)?;
-    crate::file::remove_all(&receipt.root)?;
+    // A missing marker allows a fresh installation, but never authorizes
+    // reusing or deleting the old directory. A dangling symlink is foreign.
+    let lost = receipt.root.join(".mise-package");
+    fs::remove_file(&lost)?;
+    std::os::unix::fs::symlink("missing", &lost)?;
+    assert!(install().is_err());
+    assert!(lost.is_symlink());
+    fs::remove_file(&lost)?;
+    assert!(!installed(&group)?);
+    assert!(super::environment(&group, &requests).is_err());
+    install()?;
+    let fresh: Receipt = serde_json::from_slice(&fs::read(&metadata)?)?;
+    assert_ne!(fresh.root, receipt.root);
+    assert!(receipt.root.is_dir());
+    assert!(!lost.exists());
+    assert!(super::environment(&group, &requests).is_ok());
+    crate::file::remove_all(&fresh.root)?;
     assert!(super::environment(&group, &requests).is_err());
     install()?;
     assert!(super::environment(&group, &requests).is_ok());

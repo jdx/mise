@@ -187,9 +187,14 @@ fn inspect(parent: &Path, group: &NixGroup) -> Result<Installation> {
     }
     private(&root)?;
     let marker = root.join(".mise-package");
+    let marker_meta = match marker.symlink_metadata() {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(Installation::Damaged(meta));
+        }
+        result => result?,
+    };
     ensure!(
-        marker.symlink_metadata()?.is_file()
-            && fs::read(&marker)? == path.as_os_str().as_encoded_bytes(),
+        marker_meta.is_file() && fs::read(&marker)? == path.as_os_str().as_encoded_bytes(),
         "Nix prefix belongs to another package group"
     );
     if !digest(&root, Verification::Contents).is_ok_and(|actual| actual == receipt.digest) {
