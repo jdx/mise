@@ -964,7 +964,7 @@ async fn load_config_tasks(
             t.cf = Some(monorepo_cf.clone());
         }
         // Resolve template if the task extends one
-        if templates.skip_local_task(&t) {
+        if templates.skip_filtered_task(&t) {
             continue;
         }
         resolve_task_template(&mut t, templates)?;
@@ -1670,7 +1670,7 @@ async fn load_task_file(
     let mut out = vec![];
     for (_, mut task) in tasks {
         let config_root = config_root.to_path_buf();
-        if templates.skip_local_task(&task) {
+        if templates.skip_filtered_task(&task) {
             continue;
         }
         resolve_task_template(&mut task, templates)?;

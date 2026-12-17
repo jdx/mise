@@ -44,11 +44,12 @@ impl TaskDefinitions {
         self.shared_packages.extend(other.shared_packages);
     }
 
-    // Shared package discovery deliberately omits local templates. Do not
-    // try to render dependent tasks without them. Normal loads still report
-    // a missing template, including when resolving the local lock.
-    pub(super) fn skip_local_task(&self, task: &Task) -> bool {
-        self.shared_only
+    // A shared lock excludes local templates. Refreshing the base lock also
+    // excludes environment templates, including in monorepo children. Skip
+    // dependent tasks only in these filtered views. Ordinary discovery still
+    // reports a missing template in the active configuration.
+    pub(super) fn skip_filtered_task(&self, task: &Task) -> bool {
+        (self.shared_only || self.base_edit)
             && task
                 .extends
                 .as_ref()

@@ -3,7 +3,7 @@
 use super::{inherited_local_paths, legacy_configs};
 use crate::config::{Config, SettingsExt, config_file::config_root::project_by_name};
 use crate::lockfile;
-use crate::packages::NativeLocks;
+use crate::packages::{NativeLocks, Scope};
 use std::path::Path;
 
 fn declares_packages(file: &Path) -> bool {
@@ -17,13 +17,31 @@ fn declares_packages(file: &Path) -> bool {
         })
 }
 
+fn project_id(dir: &str) -> String {
+    if dir.is_empty() {
+        "project".into()
+    } else {
+        format!("{dir}/project")
+    }
+}
+
+fn trusted_child_config(base: &Path, file: &Path) -> bool {
+    file.starts_with(base)
+        && file.extension().is_some_and(|ext| ext == "toml")
+        && lockfile::symlink_below(base, file).is_none()
+        && !crate::config::is_global_config(file)
+        && !crate::config::config_path_is_ignored(file, false)
+        && !crate::config::is_project_link_to_global_config(file)
+        && crate::config::config_file::vouches_for_project(file)
+}
+
 /// A shared environment lock may have no config of its own at the root.
 /// Build the permitted project IDs from registered children, never from
 /// paths supplied by the lockfile. An emptied declaration can still own
 /// a stale group that auto-prune needs to remove.
 fn trusted_child_groups(config: &Config, base: &Path, path: &Path, locks: &NativeLocks) -> bool {
-    use crate::config::config_file::{is_trusted, vouches_for_project};
-    use crate::config::{config_path_is_ignored, config_paths_in_dir, is_global_config};
+    use crate::config::config_file::is_trusted;
+    use crate::config::config_paths_in_dir;
 
     if base.is_symlink()
         || !is_trusted(base)
@@ -32,15 +50,7 @@ fn trusted_child_groups(config: &Config, base: &Path, path: &Path, locks: &Nativ
     {
         return false;
     }
-    let trusted_config = |file: &Path| {
-        file.starts_with(base)
-            && file.extension().is_some_and(|ext| ext == "toml")
-            && lockfile::symlink_below(base, file).is_none()
-            && !is_global_config(file)
-            && !config_path_is_ignored(file, false)
-            && !crate::config::is_project_link_to_global_config(file)
-            && vouches_for_project(file)
-    };
+    let trusted_config = |file: &Path| trusted_child_config(base, file);
     let mut allowed = std::collections::BTreeSet::new();
     let mut task_owners = std::collections::BTreeSet::new();
     let Ok(children) = config.monorepo_config_root_dirs_for_lockfiles() else {
@@ -107,11 +117,7 @@ fn trusted_child_groups(config: &Config, base: &Path, path: &Path, locks: &Nativ
                 })
         });
         if owns {
-            allowed.insert(if dir.is_empty() {
-                "project".into()
-            } else {
-                format!("{dir}/project")
-            });
+            allowed.insert(project_id(&dir));
         }
         // The same trusted ancestor can supply a local task template.
         if owns || local {
@@ -133,6 +139,48 @@ fn trusted_child_groups(config: &Config, base: &Path, path: &Path, locks: &Nativ
     })
 }
 
+/// Reconstruct the registered owner's shared packages without rendering
+/// templates or loading plugins from another project.
+fn child_project(config: &Config, root: &Path, owner: &Path) -> Option<Scope> {
+    use crate::config::config_file::is_trusted;
+    if !owner.starts_with(root)
+        || !is_trusted(owner)
+        || lockfile::symlink_below(root, owner).is_some()
+    {
+        return None;
+    }
+    let mut files = Vec::new();
+    for dir in owner.ancestors().take_while(|dir| dir.starts_with(root)) {
+        for file in crate::config::config_paths_in_dir(dir) {
+            if file.extension().is_none_or(|ext| ext != "toml")
+                || lockfile::is_local_config(&file)
+                || crate::config::config_path_is_ignored(&file, false)
+            {
+                continue;
+            }
+            if project_by_name(&file) != dir || !trusted_child_config(root, &file) {
+                return None;
+            }
+            let packages = if let Some(loaded) = config.config_files.get(&file) {
+                loaded.packages()
+            } else {
+                let body = crate::file::read_config_to_string(&file).ok()?;
+                toml::from_str::<mise_config::mise_toml::MiseTomlDecl>(&body)
+                    .ok()?
+                    .packages
+            };
+            if !packages.is_empty() {
+                files.push((file, packages));
+            }
+        }
+    }
+    let declarations = files
+        .iter_mut()
+        .rev()
+        .map(|(path, packages)| (path.as_path(), std::mem::take(packages)));
+    Scope::project_from_declarations(config, declarations).ok()?
+}
+
 /// A template or a child declaration can select an environment lock with
 /// no adjacent config. Only a complete discovery can identify its owners.
 fn trusted_environment_groups(
@@ -143,14 +191,18 @@ fn trusted_environment_groups(
     env: &str,
 ) -> bool {
     use crate::config::config_file::{is_path_trusted, is_trusted, vouches_for_project};
-    use crate::packages::Scope;
 
     let Ok(project) = Scope::project_for_lock(config, false, false) else {
         return false;
     };
     let base = config.monorepo_lockfile_root();
     let children = if let Some(root) = &base {
-        if root.is_symlink() || !is_trusted(root) || lockfile::symlink_below(root, path).is_some() {
+        if root.is_symlink()
+            || !is_trusted(root)
+            || lockfile::leads_out_of(path, root)
+            || lockfile::symlink_below(root, path).is_some()
+            || path.parent() != Some(crate::config::monorepo_lockfile_dir(root).as_path())
+        {
             return false;
         }
         let Ok(children) = config.monorepo_config_root_dirs_for_lockfiles() else {
@@ -168,19 +220,50 @@ fn trusted_environment_groups(
             && is_path_trusted(file)
     };
     let mut allowed = std::collections::BTreeSet::new();
-    if let Some(scope) = &project
+    let mut owners = std::collections::BTreeMap::new();
+    if let Some(root) = &base {
+        // Lock keys can narrow the search, never supply filesystem paths.
+        let referenced = locks
+            .values()
+            .flat_map(|groups| groups.keys())
+            .filter_map(|id| {
+                id.strip_suffix("/project")
+                    .or_else(|| id.split_once("/task:").map(|(dir, _)| dir))
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        for child in children.iter().chain([root]) {
+            let Some(dir) = child
+                .strip_prefix(root)
+                .ok()
+                .and_then(|d| crate::packages::scope_dir(d).ok())
+            else {
+                continue;
+            };
+            if !dir.is_empty() && !referenced.contains(dir.as_str()) {
+                continue;
+            }
+            if let Some(scope) = child_project(config, root, child)
+                && scope.path == path
+            {
+                if scope.id == project_id(&dir) {
+                    allowed.insert(scope.id.clone());
+                }
+                owners.insert(child, scope);
+            }
+        }
+    } else if let Some(scope) = &project
         && scope.path == path
         && config.config_files.iter().all(|(file, decl)| {
             decl.packages().is_empty() || lockfile::is_local_config(file) || trusted(file)
         })
     {
         allowed.insert(scope.id.clone());
-        if locks
-            .values()
-            .all(|groups| groups.keys().all(|id| id == &scope.id))
-        {
-            return true;
-        }
+    }
+    if locks
+        .values()
+        .all(|groups| groups.keys().all(|id| allowed.contains(id)))
+    {
+        return true;
     }
     task_view.loaded_task_maps(true).iter().any(|tasks| {
         let mut allowed = allowed.clone();
@@ -233,8 +316,13 @@ fn trusted_environment_groups(
                             && crate::config::config_paths_in_dir(&owner)
                                 .contains(&source.to_path_buf())))
             });
-            if (selected || project.as_ref().is_some_and(|p| p.path == path))
-                && let Ok(scope) = Scope::from_task(config, project.as_ref(), task)
+            let project = if base.is_some() {
+                owners.get(&owner)
+            } else {
+                project.as_ref()
+            };
+            if (selected || project.is_some_and(|p| p.path == path))
+                && let Ok(scope) = Scope::from_task(config, project, task)
                 && scope.path == path
             {
                 allowed.insert(scope.id);

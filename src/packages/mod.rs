@@ -196,25 +196,38 @@ impl Scope {
                     && (include_local || !crate::lockfile::is_local_config(path))
                     && !file.packages().is_empty()
             });
+        let files = config
+            .config_files
+            .iter()
+            .rev()
+            .filter(|(path, _)| {
+                (include_local || !crate::lockfile::is_local_config(path))
+                    && crate::config::is_global_config(path) == use_global
+            })
+            .map(|(path, file)| (path.as_path(), file.packages()));
+        Self::project_from_declarations(config, files)
+    }
+
+    /// Apply package declarations from lowest to highest precedence.
+    pub(crate) fn project_from_declarations<'a>(
+        config: &Config,
+        files: impl IntoIterator<Item = (&'a Path, IndexMap<String, String>)>,
+    ) -> Result<Option<Self>> {
         let mut source = None;
         let mut local_source = None;
         let mut environment = None;
         let mut roots = Roots::new();
-        for (path, file) in config.config_files.iter().rev() {
-            let is_local = crate::lockfile::is_local_config(path);
-            if is_local && !include_local {
+        for (path, local) in files {
+            if local.is_empty() {
                 continue;
             }
-            let local = file.packages();
-            if !local.is_empty() && crate::config::is_global_config(path) == use_global {
-                overlay(&mut roots, &local)?;
-                source = Some(path.as_path());
-                if crate::lockfile::extract_env_from_config_path(path).is_some() {
-                    environment = source;
-                }
-                if is_local {
-                    local_source = source;
-                }
+            overlay(&mut roots, &local)?;
+            source = Some(path);
+            if crate::lockfile::extract_env_from_config_path(path).is_some() {
+                environment = source;
+            }
+            if crate::lockfile::is_local_config(path) {
+                local_source = source;
             }
         }
         let Some(path) = source else { return Ok(None) };

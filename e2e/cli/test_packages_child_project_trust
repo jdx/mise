@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# shellcheck source=e2e/cli/package_channel
+source "${TEST_ROOT}/cli/package_channel"
+export MISE_ENV=dev
+mkdir app web other
+cat >mise.toml <<'TOML'
+monorepo_root = true
+[monorepo]
+config_roots = ["app", "web", "other"]
+lockfile = true
+TOML
+printf '[packages]\nexample = "*"\n' >app/mise.dev.toml
+printf '[packages]\nbase-lib = "*"\n' >web/mise.dev.toml
+# A project-only lock has no task discovery to vouch for its groups.
+assert_succeed "mise lock"
+assert_succeed "mise install --monorepo --locked"
+
+# A base task inherits its own project's active package environment.
+printf '[tasks.check]\nrun = "echo web-ok"\npackages = { test-lib = "*" }\n' >web/mise.toml
+printf '[packages]\nexample = "*"\n' >other/mise.toml
+echo '[env]' >other/mise.dev.toml
+assert_succeed "mise lock"
+assert_contains "cat mise.dev.lock" "app/project"
+assert_contains "cat mise.dev.lock" "web/task://web:check"
+assert_succeed "mise install --monorepo --locked"
+assert_succeed "mise lock --check"
+assert_contains "mise run //web:check" "web-ok"
+
+# Only web still needs the shared environment lock. Extra groups
+# cannot borrow its trust, even from a registered, active env file.
+mv app/mise.dev.toml app/mise.prod.toml
+cp mise.dev.lock original.lock
+for sibling in app other unknown; do
+  sed "s|app/project|$sibling/project|g" original.lock >mise.dev.lock
+  assert_fail_contains "mise install --monorepo --locked" "missing or stale native package lock for web/"
+done
