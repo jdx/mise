@@ -141,7 +141,7 @@ impl Edit {
             {
                 for key in project.roots.keys() {
                     if specs.iter().any(|spec| matches_name(key, spec))
-                        && !local.keys().any(|k| package_name(k) == package_name(key))
+                        && !local.keys().any(|k| matches_name(k, package_name(key)))
                     {
                         miseprintln!("{key} remains available from [packages]");
                     }
@@ -243,8 +243,14 @@ fn check_include(root: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn matches_name(key: &str, requested: &str) -> bool {
-    key == requested || package_name(key) == requested
+pub(super) fn matches_name(key: &str, requested: &str) -> bool {
+    // Only the Conda provider owns an unqualified native requirement.
+    let conda = |name: &str| !name.contains(':') || name.starts_with("conda:");
+    if conda(key) && conda(requested) {
+        package_name(key).eq_ignore_ascii_case(package_name(requested))
+    } else {
+        key == requested || package_name(key) == requested
+    }
 }
 
 fn task_table<'a>(tasks: &'a mut Item, name: &str) -> Result<&'a mut dyn TableLike> {
@@ -327,8 +333,13 @@ fn update_packages(
             let (name, version) = packages::parse_spec(spec)?;
             let previous = table
                 .iter()
-                .find(|(key, _)| package_name(key) == package_name(&name))
+                .find(|(key, _)| matches_name(key, package_name(&name)))
                 .map(|(key, _)| key.to_owned());
+            let name = previous
+                .as_ref()
+                .filter(|old| old.eq_ignore_ascii_case(&name) && matches_name(old, &name))
+                .cloned()
+                .unwrap_or(name);
             if let Some(old) = previous
                 && name != old
             {

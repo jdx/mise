@@ -209,6 +209,8 @@ assert_not_contains "cat mise.lock" "$PWD"
 assert_contains "mise pkg ls" "conda:example@1.0"
 assert_contains "mise pkg why base-lib" "transitive"
 assert_contains "mise pkg why conda:base-lib" "transitive"
+assert_contains "mise pkg why conda:BASE-lib" "transitive"
+assert_contains "mise pkg why EXAMPLE" "[packages]"
 assert_fail_contains "mise pkg why brew:base-lib" "not in the selected package group"
 assert_succeed "mise lock --check"
 assert_succeed "mise install --dry-run-code"
@@ -307,7 +309,7 @@ cp mise.lock parent.lock
 assert_succeed "cd child && mise pkg add test-lib"
 assert_succeed "cmp parent.lock mise.lock"
 assert_succeed "mise lock --check"
-assert_succeed "cd child && mise pkg rm test-lib"
+assert_succeed "cd child && mise pkg rm conda:TEST-lib"
 assert_succeed "cmp parent.lock mise.lock"
 
 # Shared edits update the base lock even when a local overlay is active.

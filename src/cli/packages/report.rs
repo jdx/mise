@@ -18,16 +18,12 @@ pub(super) async fn list(config: &Config, task: Option<&str>, why: Option<&str>)
     // Never strip an unrelated provider from a query.
     let mut found = false;
     for (key, version) in &scope.roots {
-        let name = package_name(key);
-        if why.is_some_and(|wanted| {
-            wanted != key
-                && wanted != name
-                && (key.contains(':') || wanted.strip_prefix("conda:") != Some(key))
-        }) {
+        if why.is_some_and(|wanted| !super::edit::matches_name(key, wanted)) {
             continue;
         }
         found = true;
-        let selected = resolved.get(name).map_or("unlocked", String::as_str);
+        let name = package_name(key).to_ascii_lowercase();
+        let selected = resolved.get(&name).map_or("unlocked", String::as_str);
         let source = if let Some(task) = task.as_deref()
             && task.packages.contains_key(key)
         {
@@ -46,7 +42,13 @@ pub(super) async fn list(config: &Config, task: Option<&str>, why: Option<&str>)
         miseprintln!("{key}@{version}  {selected}  {source}");
     }
     if let Some(name) = why {
-        if !found && let Some(selected) = resolved.get(name.strip_prefix("conda:").unwrap_or(name))
+        if !found
+            && let Some(selected) = resolved.get(
+                &name
+                    .strip_prefix("conda:")
+                    .unwrap_or(name)
+                    .to_ascii_lowercase(),
+            )
         {
             miseprintln!(
                 "{selected} is a transitive dependency of {} ({})",
@@ -63,12 +65,12 @@ pub(super) async fn list(config: &Config, task: Option<&str>, why: Option<&str>)
     Ok(())
 }
 
-fn versions(pin: Option<&NativeLock>) -> BTreeMap<&str, String> {
+fn versions(pin: Option<&NativeLock>) -> BTreeMap<String, String> {
     pin.into_iter()
         .flat_map(|p| &p.group.lock.packages)
         .map(|p| {
             (
-                p.name.as_str(),
+                p.name.to_ascii_lowercase(),
                 format!("conda:{}@{} ({})", p.name, p.version, p.build),
             )
         })
@@ -94,7 +96,7 @@ pub(in crate::cli) fn preview(plan: &Plan, dry_run: bool) -> Result<()> {
             }
         }
         for (key, new) in after {
-            match before.get(key) {
+            match before.get(&key) {
                 None => miseprintln!("  + {new}"),
                 Some(old) if old != &new => miseprintln!("  {old} -> {new}"),
                 _ => {}
