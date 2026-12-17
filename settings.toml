@@ -5489,7 +5489,8 @@ symlink the install unpacks, taken before any `postinstall` hook runs.
 `mise lock` records it for each platform, so a Linux CI job gets a digest even
 when nobody installs the tool on Linux: from the list of the artifact's entries
 that mise-versions has for a public artifact (marked
-`tree_source = "mise-versions"` until an install confirms it), or else by
+`tree_source = "mise-versions"` until an install without `--locked` confirms
+it), or else by
 downloading and unpacking the artifact. The deprecated
 `lockfile_mode = "merge"` records only the platform installed on.
 

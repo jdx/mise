@@ -874,14 +874,15 @@ When a fresh install unpacks something other than a digest marked
 their checksums. mise warns that the digest from mise-versions was wrong and
 records its own, or with `--locked` says to run `mise install` without
 `--locked` to record it (`mise lock` keeps a digest while the artifact is
-unchanged). When it matches, the mark is removed. A digest mise computed
+unchanged). When it matches, an install without `--locked` removes the mark;
+a locked install changes nothing in `mise.lock`. A digest mise computed
 itself also replaces a different one from mise-versions, taken with the same
 tool options, when two lockfiles are merged.
 
 A tool already installed whose files match a marked digest is kept, but
 reported as not verified: only mise-versions vouches for that digest.
-`mise install --force` reinstalls it from its checked artifacts and removes the
-mark.
+`mise install --force` (without `--locked`) reinstalls it from its checked
+artifacts and removes the mark.
 
 The digest covers the files as the install unpacked them. The files mise writes
 about the install at the top of its directory (`.mise-install.toml`,
