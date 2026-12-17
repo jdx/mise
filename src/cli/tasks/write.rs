@@ -342,19 +342,7 @@ fn last_wins<'a>(pairs: Vec<(&'a str, &'a str)>) -> Vec<(&'a str, &'a str)> {
 }
 
 pub(super) fn insert_package(table: &mut dyn TableLike, name: &str, version: Value) -> Result<()> {
-    use crate::packages::same_declaration;
-    let previous = table
-        .iter()
-        .find(|(key, _)| same_declaration(key, name))
-        .map(|(key, _)| key.to_owned());
-    if let Some(old) = previous
-        && old != name
-    {
-        if !name.contains(':') && old.contains(':') {
-            bail!("use {old} to change this provider-qualified package");
-        }
-        table.remove(&old);
-    }
+    crate::cli::packages::remove_replaced(table, name)?;
     table.insert(name, Item::Value(version));
     Ok(())
 }

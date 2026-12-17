@@ -4,6 +4,7 @@ use crate::task::{Task, TaskLoadContext, expand_colon_task_syntax};
 use eyre::{Result, ensure, eyre};
 
 mod edit;
+pub(super) use edit::remove_replaced;
 mod report;
 pub(super) use report::preview;
 

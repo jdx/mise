@@ -227,6 +227,12 @@ assert_contains "mise run test" "visible"
 mise pkg rm --task quick test-lib
 assert_not_contains "mise pkg ls --task test" "test-lib"
 assert_not_contains "cat mise.lock" "test-lib"
+# A Conda replacement supersedes both case-sensitive Nix attributes.
+mise tasks add replaced --packages nix:Example --packages nix:example --packages conda:example -- echo ok
+assert_not_contains "cat mise.toml" "nix:Example"
+assert_not_contains "cat mise.toml" "nix:example"
+assert_contains "mise pkg ls --task replaced" "conda:example"
+mise tasks rm --yes replaced
 mise tasks add another --packages test-lib -- echo ok
 assert_contains "cat mise.toml" "test-lib"
 assert_succeed "mise tasks set another --packages TEST-lib@1.0"
