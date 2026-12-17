@@ -10,6 +10,18 @@ use mise_util::env;
 
 static MUTEX: Mutex<()> = Mutex::new(());
 
+static PROMPTS_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns every confirmation into [`Confirmation::Unavailable`] without reading
+/// the terminal: the `prompt = false` setting, for a PTY nobody is watching.
+pub fn set_prompts_disabled(disabled: bool) {
+    PROMPTS_DISABLED.store(disabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn prompts_disabled() -> bool {
+    PROMPTS_DISABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static SKIP_PROMPT: Mutex<bool> = Mutex::new(false);
 
 /// The outcome of a confirmation prompt.
@@ -117,7 +129,7 @@ fn ask_confirm<S: Into<String>>(
     let _lock = MUTEX.lock().unwrap(); // Prevent multiple prompts at once
     ctrlc::show_cursor_after_ctrl_c();
 
-    if !console::user_attended_stderr() || env::__USAGE.is_some() {
+    if prompts_disabled() || !console::user_attended_stderr() || env::__USAGE.is_some() {
         return Ok(Confirmation::Unavailable);
     }
     let message = message.into();
@@ -227,7 +239,7 @@ pub fn confirm_with_all<S: Into<String>>(message: S) -> eyre::Result<Confirmatio
     let _lock = MUTEX.lock().unwrap(); // Prevent multiple prompts at once
     ctrlc::show_cursor_after_ctrl_c();
 
-    if !can_prompt_dialog() {
+    if prompts_disabled() || !can_prompt_dialog() {
         return Ok(Confirmation::Unavailable);
     }
 

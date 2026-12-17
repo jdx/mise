@@ -3226,6 +3226,22 @@ hide = true
 optional = true
 type = "String"
 
+[prompt]
+default = true
+description = "Allow mise to ask interactive questions. Set to `false` to make it fail instead."
+docs = """
+With `prompt = false`, mise never waits for an answer, even when stdin is a terminal.
+A question nobody can answer is treated as declined: untrusted config fails with the
+usual "not trusted" error, and commands that need confirmation fail and name `--yes`.
+Unlike `yes`, it never approves anything on its own.
+
+Use it where a terminal is attached but nobody is watching it, such as an AI coding agent
+that runs every command in a PTY.
+"""
+env = "MISE_PROMPT"
+global_only = true
+type = "Bool"
+
 [provenance_api_failures_fatal]
 default = true
 description = "Fail an install when a provenance API, such as GitHub's attestation API, cannot be reached or queried."
