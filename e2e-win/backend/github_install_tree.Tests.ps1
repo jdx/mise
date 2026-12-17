@@ -84,10 +84,16 @@ filter_bins = "hello-world"
         Set-Content -LiteralPath $lockfile -Value $kept
         @(Get-Trees).Count | Should -Be 0
 
-        mise lock
+        $env:MISE_DEBUG = '1'
+        try {
+            $output = mise lock 2>&1 | Out-String
+        } finally {
+            Remove-Item Env:\MISE_DEBUG -ErrorAction SilentlyContinue
+        }
         $LASTEXITCODE | Should -Be 0
         $trees = @(Get-Trees)
-        $trees.Count | Should -Be 1
+        $lines = ($output -split "`r?`n" | Where-Object { $_ -match 'tree|current|digest|WARN|ERROR|windows-x64' }) -join "`n"
+        $trees.Count | Should -Be 1 -Because "mise lock printed:`n$lines`nand wrote:`n$(Get-Content -LiteralPath $lockfile -Raw)"
         $trees[0] | Should -Be $expected
     }
 }
