@@ -13,10 +13,15 @@ pub(super) fn base_edit_view(config: &Config, path: &std::path::Path) -> Option<
     if crate::lockfile::extract_env_from_config_path(path).is_some() {
         return None;
     }
-    if !config
-        .config_files
-        .keys()
-        .any(|file| crate::lockfile::extract_env_from_config_path(file).is_some())
+    // A shared lock covers children whose environment files are loaded
+    // during task discovery, even when the root has no such file.
+    let child_overlays =
+        !crate::env::MISE_ENV_WITH_AUTO.is_empty() && config.monorepo_lockfile_root().is_some();
+    if !child_overlays
+        && !config
+            .config_files
+            .keys()
+            .any(|file| crate::lockfile::extract_env_from_config_path(file).is_some())
     {
         return None;
     }
@@ -100,6 +105,35 @@ async fn task_variants(
     Ok(())
 }
 
+// Inline tasks come from the proposed config map. An included file is
+// separate, so discover which file the base project selects before applying
+// the in-memory edit. An environment-only include must not invent a base task.
+async fn base_task_variant(view: &Arc<Config>, edited: &Task) -> Result<Option<Task>> {
+    let root = match edited.package_include_root(view) {
+        Some(root) => root.to_owned(),
+        None => {
+            let Some(owner) = view.config_files.get(&edited.config_source) else {
+                return Ok(None);
+            };
+            owner.config_root()
+        }
+    };
+    let tasks = crate::config::load_tasks_in_dir(view, &root, &view.config_files).await?;
+    let mut task = tasks
+        .into_iter()
+        .find(|t| t.name == edited.name && t.config_source == edited.config_source);
+    if edited.is_toml_include()
+        && let Some(included) = &mut task
+    {
+        eyre::ensure!(
+            included.package_include_root(view).is_some(),
+            "cannot edit packages of an included task with inherited base requirements"
+        );
+        included.packages.clone_from(&edited.packages);
+    }
+    Ok(task)
+}
+
 pub async fn task_edit_scopes(
     before: &Config,
     proposed: &Config,
@@ -110,18 +144,14 @@ pub async fn task_edit_scopes(
     let mut groups = Vec::new();
     // Resolve shared variants before restoring the canonical monorepo
     // name. Lookups inside a single config use the unqualified task name.
-    let base = base_edit_view(proposed, &edited.config_source);
-    let mut base_task = None;
-    if let Some(view) = &base
-        && let Some(owner) = view.config_files.get(&edited.config_source)
-    {
-        let tasks =
-            crate::config::load_tasks_in_dir(view, &owner.config_root(), &view.config_files)
-                .await?;
-        base_task = tasks
-            .into_iter()
-            .find(|t| t.name == edited.name && t.config_source == edited.config_source);
-    }
+    let path = edited
+        .package_include_root(proposed)
+        .unwrap_or(&edited.config_source);
+    let base = base_edit_view(proposed, path);
+    let base_task = match &base {
+        Some(view) => base_task_variant(view, &edited).await?,
+        None => None,
+    };
     task_variants(proposed, project, edited, &previous.name, &mut groups).await?;
     if let (Some(view), Some(task)) = (base, base_task) {
         task_variants(

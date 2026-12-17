@@ -96,3 +96,43 @@ mkdir redirected
   assert_succeed "cmp before.toml mise.toml"
   assert_succeed "test ! -s target.lock"
 )
+
+# A standalone task file is shared by the base and active environment,
+# but lives outside the map of mise configs.
+mkdir included
+(
+  cd included
+  cat >mise.toml <<'TOML'
+[task_config]
+includes = ["tasks.toml"]
+[packages]
+example = "*"
+TOML
+  printf '[packages]\ntest-lib = "*"\n' >mise.dev.toml
+  printf '[check]\nrun = "echo included-ok"\n' >tasks.toml
+  assert_succeed "MISE_ENV=dev mise pkg add --task check base-lib"
+  assert_contains "cat mise.lock" "task:check"
+  assert_not_contains "cat mise.lock" "test-lib"
+  assert_contains "cat mise.dev.lock" "task:check"
+  assert_contains "mise run check" "included-ok"
+  assert_contains "MISE_ENV=dev mise run check" "included-ok"
+  assert_succeed "MISE_ENV=dev mise pkg rm --task check base-lib"
+  assert_not_contains "cat mise.lock mise.dev.lock" "task:check"
+  assert_succeed "mise install --locked"
+  assert_succeed "MISE_ENV=dev mise install --locked"
+)
+
+# Only the dev environment includes this task. Do not create a task group
+# in the base lock when editing through the active view.
+mkdir only-dev
+(
+  cd only-dev
+  printf '[packages]\nbase-lib = "*"\n' >mise.toml
+  printf '[task_config]\nincludes = ["tasks.toml"]\n[packages]\ntest-lib = "*"\n' >mise.dev.toml
+  printf '[check]\nrun = "echo dev-only"\n' >tasks.toml
+  assert_succeed "mise lock"
+  cp mise.lock base.lock
+  assert_succeed "MISE_ENV=dev mise pkg add --task check example"
+  assert_succeed "cmp base.lock mise.lock"
+  assert_contains "MISE_ENV=dev mise run check" "dev-only"
+)

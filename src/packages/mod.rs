@@ -387,16 +387,23 @@ impl Scope {
 
 pub(crate) fn prefix(config: &Config, task: Option<(&Task, &Config)>) -> Result<Option<PathBuf>> {
     let project = Scope::project(config)?;
-    let scope = match task {
-        Some((t, _)) if !t.packages.is_empty() => Scope::from_task(config, project.as_ref(), t)?,
+    let (scope, project_only) = match task {
+        Some((t, _)) if !t.packages.is_empty() => {
+            (Scope::from_task(config, project.as_ref(), t)?, false)
+        }
         _ => match project {
-            Some(scope) => scope,
+            Some(scope) => (scope, true),
             None => return Ok(None),
         },
     };
     ensure_enabled()?;
     let task_view = task.map_or(config, |(_, view)| view);
-    let file = crate::lockfile::read_lockfile_with_task_view(config, task_view, &scope.path)?;
+    let file = crate::lockfile::read_lockfile_with_task_view(
+        config,
+        task_view,
+        &scope.path,
+        project_only.then_some(scope.id.as_str()),
+    )?;
     let pin = scope.matching(&file)?;
     #[cfg(unix)]
     return conda::installed_for(&pin.group, &requests(&scope.roots)?).map(Some);

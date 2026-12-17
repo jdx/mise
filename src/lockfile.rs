@@ -8812,7 +8812,7 @@ fn read_lockfile_for(config: &Config, path: &Path) -> Arc<Lockfile> {
 /// lockfiles that migrate into it. Each is reduced to what it may decide
 /// unless its own config is trusted ([`Lockfile::drop_what_needs_trust`]).
 pub fn read_lockfile_as_trusted(config: &Config, path: &Path) -> Result<Lockfile> {
-    read_lockfile_with_task_view(config, config, path)
+    read_lockfile_with_task_view(config, config, path, None)
 }
 
 /// An inherited task resolves packages against its owner's config hierarchy.
@@ -8822,21 +8822,31 @@ pub(crate) fn read_lockfile_with_task_view(
     config: &Config,
     task_view: &Config,
     path: &Path,
+    activation_project: Option<&str>,
 ) -> Result<Lockfile> {
-    let read = |path: &Path| -> Result<Lockfile> {
-        let mut lockfile = Lockfile::read(path)?;
-        if !lockfile_is_trusted(config, path) {
+    let read = |source: &Path| -> Result<Lockfile> {
+        let mut lockfile = Lockfile::read(source)?;
+        if !lockfile_is_trusted(config, source) {
+            // Project activation doesn't discover tasks. Check only its own
+            // group, which is still unprefixed in legacy child locks. Full
+            // reads and writes always validate every group together.
+            if let Some(id) = activation_project {
+                let wanted = if source == path { id } else { "project" };
+                for groups in lockfile.native_packages.values_mut() {
+                    groups.retain(|key, _| key == wanted);
+                }
+            }
             // A child inheriting local packages owns a local package lock
             // without a matching local config beside it. Only the native
             // entries can inherit trust from the contributing configs.
             let native = native_packages::trusted_inherited_local(
                 config,
                 task_view,
-                path,
+                source,
                 &lockfile.native_packages,
             )
             .then(|| std::mem::take(&mut lockfile.native_packages));
-            lockfile.drop_what_needs_trust(path);
+            lockfile.drop_what_needs_trust(source);
             if let Some(native) = native {
                 lockfile.native_packages = native;
             }

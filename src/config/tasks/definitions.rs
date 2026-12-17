@@ -27,11 +27,18 @@ pub(crate) struct TaskDefinitions {
     // from a local override of an existing shared template.
     pub(crate) shared_packages: IndexMap<String, IndexMap<String, String>>,
     pub(crate) shared_only: bool,
+    // Child discovery reads additional configs from disk during base package edits.
+    pub(crate) base_edit: bool,
     // Shared only within this load, including its concurrent project views.
     pub(crate) saw_task_packages: Arc<AtomicBool>,
 }
 
 impl TaskDefinitions {
+    pub(super) fn includes_config(&self, path: &Path) -> bool {
+        (!self.shared_only || !crate::lockfile::is_local_config(path))
+            && (!self.base_edit || crate::lockfile::extract_env_from_config_path(path).is_none())
+    }
+
     pub(super) fn extend_templates(&mut self, other: Self) {
         self.templates.extend(other.templates);
         self.shared_packages.extend(other.shared_packages);

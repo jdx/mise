@@ -206,6 +206,7 @@ impl Edit {
         let after = doc.to_string();
         let mut declarations = toml::from_str::<mise_config::task::TaskDecls>(&after)?.0;
         let mut proposed = task.clone();
+        name.clone_into(&mut proposed.name);
         proposed.packages = declarations
             .shift_remove(name)
             .ok_or_else(|| eyre!("task {name} is no longer defined"))?

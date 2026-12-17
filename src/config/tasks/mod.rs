@@ -85,7 +85,7 @@ impl Config {
 
         // Not cached, load tasks
         let tasks = measure!("config::load_all_tasks_with_context", {
-            self.load_all_tasks_with_context(Config::get().await?, expanded_ctx.as_ref())
+            self.load_all_tasks_with_context(Config::get().await?, expanded_ctx.as_ref(), false)
                 .await?
         });
         let visible = tasks.visible.clone();
@@ -94,10 +94,10 @@ impl Config {
     }
 
     /// Snapshot the completed task maps without holding a cache guard across trust checks.
-    pub(crate) fn loaded_task_maps(&self) -> Vec<Arc<CachedTasks>> {
+    pub(crate) fn loaded_task_maps(&self, include_shared: bool) -> Vec<Arc<CachedTasks>> {
         self.tasks_cache
             .iter()
-            .filter(|entry| !entry.key().shared_only)
+            .filter(|entry| include_shared || !entry.key().shared_only)
             .map(|entry| entry.value().clone())
             .collect()
     }
@@ -207,7 +207,7 @@ impl Config {
     ) -> Result<Arc<BTreeMap<String, Task>>> {
         let config = self.with_config_files(self.config_files.clone());
         Ok(self
-            .load_all_tasks_with_context(config, Some(ctx))
+            .load_all_tasks_with_context(config, Some(ctx), true)
             .await?
             .visible)
     }
@@ -216,6 +216,7 @@ impl Config {
         &self,
         mut config: Arc<Config>,
         ctx: Option<&crate::task::TaskLoadContext>,
+        base_edit: bool,
     ) -> Result<CachedTasks> {
         // Filtering tasks after the name map is built would lose any shared
         // definition shadowed by a local task or template of the same name.
@@ -238,6 +239,7 @@ impl Config {
         );
 
         task_definitions.shared_only = shared_only;
+        task_definitions.base_edit = base_edit;
 
         // Highest precedence first; the reversed collect lets the last insert win.
         let globals = ctx.map(|c| c.globals).unwrap_or_default();
@@ -466,12 +468,7 @@ async fn inferred_workspace_tasks(
         .map(|project| (project, monorepo_root.join(&project.root)))
         .collect::<Vec<_>>();
     let project_cfs = futures_util::future::join_all(projects.iter().map(|(_, project_root)| {
-        inferred_project_config(
-            config,
-            &monorepo_root,
-            project_root,
-            task_definitions.shared_only,
-        )
+        inferred_project_config(config, &monorepo_root, project_root, task_definitions)
     }))
     .await;
 
@@ -576,15 +573,14 @@ async fn inferred_project_config(
     config: &Config,
     monorepo_root: &Path,
     project_root: &Path,
-    shared_only: bool,
+    definitions: &TaskDefinitions,
 ) -> Option<Arc<dyn ConfigFile>> {
     let path = project_root
         .ancestors()
         .take_while(|dir| file::path_starts_with_resolved(dir, monorepo_root))
         .find_map(|dir| {
             config_paths_in_dir(dir).into_iter().find(|path| {
-                (!shared_only || !crate::lockfile::is_local_config(path))
-                    && !config_path_is_ignored(path, false)
+                definitions.includes_config(path) && !config_path_is_ignored(path, false)
             })
         })?;
     let cf = match config.config_files.get(&path) {
@@ -671,7 +667,6 @@ async fn load_local_tasks_with_context(
         let subdirs = discover_monorepo_subdirs(monorepo_root, config_roots, ctx)?;
 
         // Load tasks from subdirectories in parallel
-        let shared_only = ctx.is_some_and(|ctx| ctx.shared_only);
         let subdir_tasks_futures: Vec<_> = subdirs
             .into_iter()
             .filter(|subdir| !mise_util::testing::in_tests() || subdir.starts_with(*dirs::HOME))
@@ -680,10 +675,9 @@ async fn load_local_tasks_with_context(
                 let monorepo_root = monorepo_root.clone();
                 let templates = templates.clone();
                 async move {
-                    let include = |path: &Path| {
-                        !shared_only || !crate::lockfile::is_local_config(path)
-                    };
-                    let found_config = config_paths_in_dir(&subdir).iter().any(|path| include(path));
+                    let found_config = config_paths_in_dir(&subdir)
+                        .iter()
+                        .any(|path| templates.includes_config(path));
                     let mut seen_config_paths = std::collections::HashSet::new();
                     let mut hierarchy_configs = config
                         .config_files
@@ -711,7 +705,7 @@ async fn load_local_tasks_with_context(
                             // an ignored subproject is left out, as config discovery leaves it
                             // out. This runs first so an ignored link does not mark its target as
                             // seen and hide the config of the project it points into.
-                            if !include(&config_path) || config_path_is_ignored(&config_path, false) {
+                            if !templates.includes_config(&config_path) || config_path_is_ignored(&config_path, false) {
                                 continue;
                             }
                             if !seen_config_paths.insert(file::desymlink_path(&config_path)) {
