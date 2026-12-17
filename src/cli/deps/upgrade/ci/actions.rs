@@ -1,6 +1,6 @@
 //! arbitre owns release selection and editing. Keep its work in a
 //! scratch repo until every workflow and the optional lockfile agree.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use eyre::{Result, WrapErr, bail};
@@ -28,12 +28,65 @@ const CONFIGS: [&str; 6] = [
     "actionlint.yml",
 ];
 
-pub(super) fn is_config(path: &Path) -> bool {
-    path.parent() == Some(Path::new(".github"))
-        && path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|name| CONFIGS.contains(&name))
+/// arbitre stops following `extends` after this many levels.
+const MAX_EXTENDS: usize = 10;
+
+/// Picks the policy file the way arbitre does, from fixed paths so an
+/// ignore rule cannot hide one, and returns it with the contents of it and
+/// every local file it extends. The pins are only as current as those files.
+struct Policy {
+    path: PathBuf,
+    /// Each file the policy is made of, canonical, with its contents.
+    inputs: Vec<(PathBuf, String)>,
+}
+
+fn policy(root: &Path) -> Result<Option<Policy>> {
+    let mut chosen = None;
+    for name in CONFIGS {
+        let path = root.join(".github").join(name);
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            bail!("refusing to follow symlink .github/{name}");
+        }
+        if meta.is_file() && chosen.is_none() {
+            chosen = Some(path);
+        }
+    }
+    let Some(path) = chosen else {
+        return Ok(None);
+    };
+    let mut inputs = Vec::new();
+    inherited(&path, 0, &mut inputs)?;
+    Ok(Some(Policy { path, inputs }))
+}
+
+fn inherited(path: &Path, depth: usize, inputs: &mut Vec<(PathBuf, String)>) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Extends {
+        #[serde(default)]
+        extends: Vec<String>,
+    }
+    let key = dunce::canonicalize(path)?;
+    if depth > MAX_EXTENDS || inputs.iter().any(|(seen, _)| *seen == key) {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(&key)?;
+    // A policy the updater cannot parse fails the run there.
+    let extends = mise_util::yaml::from_str::<Extends>(&text)
+        .map(|p| p.extends)
+        .unwrap_or_default();
+    inputs.push((key, text));
+    // arbitre resolves a relative entry from the directory of the listing file.
+    let dir = path.parent().expect("policy file has a directory");
+    for entry in extends {
+        let next = dir.join(entry);
+        if next.is_file() {
+            inherited(&next, depth + 1, inputs)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -112,13 +165,9 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         cmd
     };
     let mut inputs = Vec::new();
-    let mut configs = Vec::new();
+    let policy = policy(root)?;
     for path in files(root, true) {
         let path = path?;
-        if is_config(&path) {
-            configs.push((path.clone(), std::fs::read_to_string(root.join(&path))?));
-            continue;
-        }
         if !workflow(&path)
             && !matches!(
                 path.file_name().and_then(|s| s.to_str()),
@@ -159,14 +208,9 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     };
     let mut update = command(tool);
     update.args(["update", "--apply", "--freeze", "--format=json"]);
-    let policy = configs.iter().min_by_key(|(path, _)| {
-        CONFIGS
-            .iter()
-            .position(|name| path.file_name().is_some_and(|f| f == *name))
-    });
-    if let Some((path, _)) = policy {
+    if let Some(policy) = &policy {
         let mut arg = std::ffi::OsString::from("--config-file=");
-        arg.push(root.join(path));
+        arg.push(&policy.path);
         update.arg(arg);
     }
     let now = crate::duration::process_now();
@@ -204,7 +248,7 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     }
     let mut plan = Plan::default();
     // The policy chose these pins: stop if it changes before they are written.
-    for (path, text) in configs {
+    for (path, text) in policy.into_iter().flat_map(|p| p.inputs) {
         plan.edit(root, &path, text.clone(), text);
     }
     for (path, before) in inputs {
@@ -270,24 +314,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_files_are_the_ones_arbitre_reads() {
-        for name in [
-            ".github/arbitre.yaml",
-            ".github/arbitre.yml",
-            ".github/jactionlint.yaml",
-            ".github/jactionlint.yml",
-            ".github/actionlint.yml",
-        ] {
-            assert!(is_config(Path::new(name)), "{name}");
-        }
-        for name in [
-            "arbitre.yaml",
-            ".github/workflows/arbitre.yaml",
-            ".github/arbitre-baseline.json",
-            "sub/.github/arbitre.yaml",
-        ] {
-            assert!(!is_config(Path::new(name)), "{name}");
-        }
+    fn policy_follows_arbitre_order_and_extends() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(root.join(".github")).unwrap();
+        assert!(policy(&root).unwrap().is_none());
+        std::fs::write(root.join(".github/jactionlint.yml"), "").unwrap();
+        let policy_path = policy(&root).unwrap().unwrap().path;
+        assert_eq!(policy_path, root.join(".github/jactionlint.yml"));
+        std::fs::write(
+            root.join(".github/arbitre.yaml"),
+            "extends:\n  - ../shared.yaml\n  - missing.yaml\n",
+        )
+        .unwrap();
+        // shared.yaml extends itself through more.yaml: a cycle is listed once.
+        std::fs::write(root.join("shared.yaml"), "extends: [more.yaml]\n").unwrap();
+        std::fs::write(root.join("more.yaml"), "extends: [shared.yaml]\n").unwrap();
+        let Policy { path, inputs } = policy(&root).unwrap().unwrap();
+        assert_eq!(path, root.join(".github/arbitre.yaml"));
+        let inputs: Vec<_> = inputs.into_iter().map(|(path, _)| path).collect();
+        assert_eq!(
+            inputs,
+            [
+                root.join(".github/arbitre.yaml"),
+                root.join("shared.yaml"),
+                root.join("more.yaml"),
+            ]
+        );
     }
 
     #[test]

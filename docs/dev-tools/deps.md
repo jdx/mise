@@ -541,10 +541,13 @@ Use `mise deps upgrade github-actions` to update GitHub Actions, reusable
 workflows and composite actions. This explicit provider uses
 [arbitre](https://github.com/jdx/arbitre) to verify existing
 pins, choose releases and write commit SHAs with version comments.
-It honors the `update` policy in the project's `.github/arbitre.yaml`
-(or `.github/arbitre.yml`), and reads the older `jactionlint.yaml` name
-when no arbitre file exists. The policy file must not be a symlink, and
-the upgrade stops if it changes before mise writes the new pins. If the repository
+It honors the `update` policy in the first of `.github/arbitre.yaml`,
+`.github/arbitre.yml`, and the older `.github/jactionlint.yaml`,
+`.github/jactionlint.yml`, `.github/actionlint.yaml` and
+`.github/actionlint.yml` names, including files it `extends`. These
+policy files must not be symlinks. Before writing the new pins, mise
+compares the policy files with the contents the updater read and stops
+if they differ. If the repository
 tracks `.github/workflows/actions.lock`, mise also runs GitHub's standalone
 `gh-actions-lock` to refresh and verify it while preserving SHA pins.
 

@@ -29,6 +29,7 @@ if [ -n "${WANT_CONFIG:-}" ]; then
   esac
 fi
 if [ -n "${EDIT_POLICY:-}" ]; then echo '# edited' >>"$config"; fi
+if [ -n "${EDIT_FILE:-}" ]; then echo '# edited' >>"$EDIT_FILE"; fi
 case "$*" in
   *--min-age=7*) ;;
   *) exit 2 ;;
@@ -83,11 +84,17 @@ assert "WANT_CONFIG=.github/jactionlint.yml $upgrade --dry-run --json" "[]"
 cp .github/jactionlint.yml .github/arbitre.yaml
 assert "WANT_CONFIG=.github/arbitre.yaml $upgrade --dry-run --json" "[]"
 assert_fail_contains "WANT_CONFIG=.github/jactionlint.yml $upgrade --dry-run" "arbitre.yaml'"
+echo .github/arbitre.yaml >.ignore
+assert "WANT_CONFIG=.github/arbitre.yaml $upgrade --dry-run --json" "[]"
+rm .ignore
 ln -s arbitre.yaml .github/arbitre.yml
 assert_fail_contains "$upgrade --dry-run" "refusing to follow symlink .github/arbitre.yml"
 rm .github/arbitre.yml
 assert_fail_contains "EDIT_POLICY=1 $upgrade" "arbitre.yaml changed while upgrading"
 assert_contains "cat .github/arbitre.yaml" "# edited"
+printf 'extends:\n  - ../policy.yaml\n' >>.github/arbitre.yaml
+echo 'update: {}' >policy.yaml
+assert_fail_contains "EDIT_FILE=$PWD/policy.yaml $upgrade" "policy.yaml changed while upgrading"
 
 # jactionlint still works until arbitre is installed, with a warning, and
 # reads the arbitre policy. Search only the commands the run needs, so a
