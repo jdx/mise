@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
 if [[ $(uname) != Darwin ]]; then
   exit 0
 fi

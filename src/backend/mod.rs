@@ -66,6 +66,7 @@ pub(crate) mod http;
 mod idiomatic;
 mod install;
 pub(crate) mod jq;
+pub(crate) mod lock_scratch;
 mod lookup;
 pub mod mise_bins;
 pub(crate) mod npm;
@@ -1843,10 +1844,6 @@ pub trait Backend: Debug + Send + Sync {
             "reinstalling"
         };
         let recorded = info.tree.as_deref().unwrap_or_default();
-        let from = match info.tree_source {
-            Some(source) => format!(" (from {source}, not yet confirmed by an install)"),
-            None => String::new(),
-        };
         let options = install_tree::options_fingerprint(tv);
         match install_tree::compare(&tv.install_path(), recorded, options.as_deref()) {
             // A digest no install has confirmed only says what mise-versions
@@ -1863,9 +1860,21 @@ pub trait Backend: Debug + Send + Sync {
             Ok(install_tree::Comparison::OtherOptions) => InstalledTree::NotVerified(
                 "mise.lock records its tree digest for other tool options; run `mise lock`",
             ),
+            // Nor does a mismatch with one prove the files wrong: the list may
+            // be. A forced reinstall would remove a working install before
+            // fetching its replacement, so it is kept and reported instead.
+            Ok(install_tree::Comparison::Differs(actual)) if info.tree_source.is_some() => {
+                warn!(
+                    "{}: the installed files differ from the tree digest mise-versions gave for {key} ({recorded}, found {actual}), which no install has confirmed; keeping the install, run `mise install --force` without `--locked` to reinstall it from its checked artifacts and record its digest",
+                    tv.style()
+                );
+                InstalledTree::NotVerified(
+                    "its files differ from a tree digest from mise-versions that no install has confirmed yet",
+                )
+            }
             Ok(install_tree::Comparison::Differs(actual)) => {
                 warn!(
-                    "{}: the installed files differ from mise.lock (tree {recorded}{from} for {key}, found {actual}); {next}",
+                    "{}: the installed files differ from mise.lock (tree {recorded} for {key}, found {actual}); {next}",
                     tv.style()
                 );
                 InstalledTree::Differs
@@ -1914,11 +1923,14 @@ pub trait Backend: Debug + Send + Sync {
             && recorded != digest
         {
             // `mise lock` keeps a digest while the artifact is unchanged, so
-            // the one to record is this install's, by an unlocked install.
-            let next = if ctx.locked {
-                "run `mise install` without `--locked` to record it"
-            } else {
-                "recording the new one"
+            // the one to record is this install's, by an unlocked install. A
+            // plain one reinstalls a tool that differs from a digest an install
+            // computed, but keeps one that differs from a digest mise-versions
+            // gave, so that takes `--force`.
+            let next = match (ctx.locked, info.tree_source) {
+                (false, _) => "recording the new one",
+                (true, None) => "run `mise install` without `--locked` to record it",
+                (true, Some(_)) => "run `mise install --force` without `--locked` to record it",
             };
             match info.tree_source {
                 // The artifacts passed their checksums, so what they unpack to
@@ -1970,6 +1982,18 @@ pub trait Backend: Debug + Send + Sync {
         _dest: &Path,
     ) -> Result<()> {
         bail!("{} cannot unpack its artifacts for mise lock", self.id())
+    }
+
+    /// Whether [`Self::unpack_artifacts`] must be given the downloads rather than
+    /// stand-ins: the install reads the bytes of a file, such as the zip magic of
+    /// a jar it wraps in a launcher, so a placeholder would lay out another tree.
+    fn needs_real_artifacts(
+        &self,
+        _tv: &ToolVersion,
+        _target: &PlatformTarget,
+        _artifacts: &[PathBuf],
+    ) -> bool {
+        false
     }
 
     /// The formats [`Self::unpack_artifacts`] reads `artifacts` as, on

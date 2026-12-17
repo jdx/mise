@@ -5,7 +5,6 @@
 # held with both versions kept, B's file untouched, and notified once; a
 # rollback travels like any other change; fetch-only never publishes or
 # writes by itself; manual does nothing by itself.
-# shellcheck disable=SC2016
 
 require_cmd git
 

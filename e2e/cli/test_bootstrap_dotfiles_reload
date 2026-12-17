@@ -2,7 +2,6 @@
 # The dotfiles phase of `mise bootstrap` runs the `[history.reload]` commands
 # whose glob matches a target it wrote, like `mise dot apply`. Each case
 # appends to its own marker file, so a case never sees another's.
-# shellcheck disable=SC2016
 
 config="$MISE_CONFIG_DIR/config.toml"
 mkdir -p "$MISE_CONFIG_DIR/dotfiles/app" ~/.zshrc.d

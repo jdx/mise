@@ -32,6 +32,14 @@ sed -i.bak '/^tree = /d' mise.lock
 mise lock
 assert "grep '^tree = ' mise.lock | sort -u" "$tree"
 
+# Without the setting, `mise lock` records none, and `mise lock --verify` does
+# for that run.
+sed -i.bak '/^tree = /d' mise.lock
+MISE_VERIFY_INSTALLS=0 mise lock
+assert_not_contains "cat mise.lock" "tree = "
+MISE_VERIFY_INSTALLS=0 mise lock --verify
+assert "grep '^tree = ' mise.lock | sort -u" "$tree"
+
 install_path=$(mise where github:jdx/mise-test-fixtures)
 bin="$install_path/hello-world-1.0.0/bin/hello-world"
 
@@ -97,6 +105,7 @@ assert_contains "cat '$bin'" "pwned"
 
 # It is experimental.
 assert_fail_contains "MISE_EXPERIMENTAL=0 mise install --verify" "install verification is experimental"
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise lock --verify" "install verification is experimental"
 
 # The digest belongs to the tool's options: after a change to one that changes
 # what is unpacked, it is not checked until `mise lock` records it again.
@@ -122,6 +131,14 @@ awk '{ print } /^tree = / { print "tree_source = \"mise-versions\"" }' mise.lock
 mv mise.lock.new mise.lock
 assert_contains "MISE_LOCKED=1 mise install 2>&1" "is not verified: it matches a tree digest from mise-versions that no install has confirmed yet"
 assert_not_contains "MISE_LOCKED=1 mise install 2>&1" "matches mise.lock"
+# Nor does a mismatch with one prove the files wrong: the install is kept.
+echo 'echo changed' >>"$bin"
+assert_contains "MISE_LOCKED=1 mise install 2>&1" "keeping the install"
+# A locked install records nothing, so the hint says to run one without it.
+# shellcheck disable=SC2016
+assert_contains "MISE_LOCKED=1 mise install 2>&1" 'run `mise install --force` without `--locked`'
+assert_contains "MISE_LOCKED=1 mise install 2>&1" "is not verified: its files differ from a tree digest from mise-versions"
+assert_contains "cat '$bin'" "echo changed"
 
 # A tool with a postinstall hook is not checked: the hook changes its files.
 cat <<EOF >mise.toml

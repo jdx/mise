@@ -51,7 +51,6 @@ PY
 
 export MIRROR_TEST_TOKEN=s3cret
 REPLACEMENTS="url_replacements = { \"https://releases.hashicorp.com\" = \"http://127.0.0.1:$HTTP_PORT/hc\", \"https://api.releases.hashicorp.com\" = \"http://127.0.0.1:$HTTP_PORT/hc-api\" }"
-# shellcheck disable=SC2016 # the backticks are part of the message
 WITHHELD='not sending `headers` to'
 
 # The config names the mirror and no HashiCorp host.

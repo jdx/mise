@@ -254,6 +254,35 @@ fn a_list_from_elsewhere_is_held_to_the_same_limits() {
         entries,
     };
     assert!(with(vec![entry("a/".into())]).check_limits().is_ok());
+    // A file's sha256 is 64 hex digits, and only a file has one.
+    let file = |sha256: Option<String>| Entry {
+        kind: Kind::File,
+        sha256,
+        ..entry("f".into())
+    };
+    assert!(
+        with(vec![file(Some("ab".repeat(32)))])
+            .check_limits()
+            .is_ok()
+    );
+    for bad in [
+        None,
+        Some("ab".repeat(33)),
+        Some("zz".repeat(32)),
+        // `list` writes lowercase, and the digest hashes the text.
+        Some("AB".repeat(32)),
+        Some("a".repeat(1 << 20)),
+    ] {
+        assert!(matches!(
+            with(vec![file(bad)]).check_limits(),
+            Err(Error::Invalid(_))
+        ));
+    }
+    let hashed_dir = Entry {
+        sha256: Some("ab".repeat(32)),
+        ..entry("d/".into())
+    };
+    assert!(with(vec![hashed_dir]).check_limits().is_err());
     let long = usize::try_from(MAX_LISTED_TEXT).unwrap() + 1;
     assert!(matches!(
         with(vec![entry("a".repeat(long))]).check_limits(),
@@ -286,7 +315,9 @@ fn compress_for_test(format: Format, bytes: &[u8]) -> Vec<u8> {
 fn a_zip_lists_modes_links_and_names() {
     use zip::write::SimpleFileOptions;
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    let exec = SimpleFileOptions::default().unix_permissions(0o755);
+    let exec = SimpleFileOptions::default()
+        .unix_permissions(0o755)
+        .system(zip::System::Unix);
     writer.add_directory("tool/", exec).unwrap();
     writer.start_file("tool/tool", exec).unwrap();
     writer.write_all(b"binary").unwrap();
@@ -314,6 +345,9 @@ fn a_zip_lists_modes_links_and_names() {
             ("tool/doc.txt", Kind::File, None),
         ]
     );
+    // zip stores a Unix mode only when the writer runs on Unix; elsewhere it
+    // marks entries as DOS and the reader reports a default mode.
+    #[cfg(unix)]
     assert_eq!(list.entries[1].mode.map(|m| m & 0o777), Some(0o755));
     assert_eq!(
         list.entries[3].sha256.as_deref(),
@@ -416,7 +450,12 @@ fn a_zip_stand_in_keeps_names_kinds_and_exec_bits() {
     use zip::write::SimpleFileOptions;
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     writer
-        .start_file("tool", SimpleFileOptions::default().unix_permissions(0o755))
+        .start_file(
+            "tool",
+            SimpleFileOptions::default()
+                .unix_permissions(0o755)
+                .system(zip::System::Unix),
+        )
         .unwrap();
     writer.write_all(b"binary").unwrap();
     writer

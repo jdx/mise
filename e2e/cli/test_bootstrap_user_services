@@ -2,7 +2,6 @@
 # `[bootstrap.services]` with `scope = "user"`: one declaration rendered for the
 # platform's user service manager, validated before anything is written, and
 # reported as unknown (never written) when that manager is unavailable.
-# shellcheck disable=SC2016
 
 cat <<'EOF' >mise.toml
 [bootstrap.services.agent]

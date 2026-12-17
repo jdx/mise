@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # Shared encrypted files use one recipient list; local files stay plaintext.
-# shellcheck disable=SC2016
 require_cmd git
 export MISE_EXPERIMENTAL=0
 KEY="AGE-SECRET-KEY-142E7VJ8GUWR94MXDCYQJ7ZTQZRXKQSP9PUJU8HUQJ206QN7QPV4SM5QRL8"

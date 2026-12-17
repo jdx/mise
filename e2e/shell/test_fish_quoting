@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
 # fish reads \' and \\ as escapes inside single quotes, which POSIX shells do not. Values
 # mise writes for fish -- env values, PATH entries, and the -C script "mise exec -- fish"
 # builds -- must come back as exactly the value, so a directory name holding \' cannot end

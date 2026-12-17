@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
 
 # Adjacent quoted and unquoted parts of a dotenv value are joined and their quotes removed,
 # as a shell does, so the usual way to put an apostrophe in a single-quoted value works.

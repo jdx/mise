@@ -3,7 +3,6 @@
 # second) keeps the pending publication and fetch deadlines instead of
 # rebuilding the plan, so a save is published within its sync interval even
 # though reconciliation runs more often than that.
-# shellcheck disable=SC2016
 
 require_cmd git
 

@@ -841,14 +841,16 @@ mise asks only about an artifact with a sha256 checksum, an `https` URL on
 `github.com`, on `gitlab.com`, on `codeberg.org` or `code.forgejo.org`, or on
 a host the [aqua registry](https://github.com/aquaproj/aqua-registry)
 downloads from, and no login or headers of its own (such as the http backend's
-`headers` option). An `http` artifact is listed only when its own URL is one
-of those. A packslip artifact is listed the same way, when the URL the
-statement signed is one of those hosts. An `s3://` URL is not. A GitLab or
-Forgejo release can link to another host; that URL is listed only when its
-own host is one of those. A self-hosted GitLab or Forgejo is not. The GitHub
-token a release download sends does not count, so the URL of a private
-repository's asset is sent too, as its name is for mise-versions' GitHub
-mirror; mise-versions cannot download it. It never asks about a repository in
+`headers` option). An `http` artifact is never listed, because an install
+names it after the URL it is redirected to, which a list cannot say; `mise lock`
+downloads it. A packslip artifact is listed when the URL the statement signed
+is one of those hosts, unless `versions_host_exclude` is set. An `s3://` URL
+is not. A GitLab or Forgejo release can link to another host; that
+URL is listed only when its own host is one of those. A self-hosted GitLab or
+Forgejo is not. The GitHub token a release download sends does not count, so
+the URL of a private repository's asset is sent too, as its name is for
+mise-versions' GitHub mirror; mise-versions cannot download it. It never asks
+about a repository in
 [`versions_host_exclude`](/configuration/settings.html#versions_host_exclude),
 or with [`use_versions_host`](/configuration/settings.html#use_versions_host)
 off.
@@ -872,22 +874,26 @@ mise WARN  github:BurntSushi/ripgrep@14.1.1: the installed files differ from mis
 ```
 
 At the end, `mise install` says how many installed tools match and names each
-one it could not check. `mise install --verify` checks once without the setting.
+one it could not check. `mise install --verify` checks once without the setting,
+and `mise lock --verify` records the digests once without it.
 
 When a fresh install unpacks something other than a digest marked
 `tree_source = "mise-versions"`, the install is right: its artifacts passed
 their checksums. mise warns that the digest from mise-versions was wrong and
-records its own, or with `--locked` says to run `mise install` without
-`--locked` to record it (`mise lock` keeps a digest while the artifact is
-unchanged). When it matches, an install without `--locked` removes the mark;
+records its own, or with `--locked` says to run `mise install --force`
+without `--locked` to record it: a plain `mise install` keeps the install
+that is already there, and `mise lock` keeps a digest while the artifact is
+unchanged. When it matches, an install without `--locked` removes the mark;
 a locked install changes nothing in `mise.lock`. A digest mise computed
 itself also replaces a different one from mise-versions, taken with the same
 tool options, when two lockfiles are merged.
 
 A tool already installed whose files match a marked digest is kept, but
-reported as not verified: only mise-versions vouches for that digest.
-`mise install --force` (without `--locked`) reinstalls it from its checked
-artifacts and removes the mark.
+reported as not verified: only mise-versions vouches for that digest. One
+whose files differ from a marked digest is kept too, with a warning: the list
+may be what is wrong, and a reinstall removes the old files before it fetches
+the new ones. `mise install --force` (without `--locked`) reinstalls it from
+its checked artifacts and removes the mark.
 
 The digest covers the files as the install unpacked them. The files mise writes
 about the install at the top of its directory (`.mise-install.toml`,

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016,SC1003
+# shellcheck disable=SC1003
 
 # Single-quoted dotenv values are literal: backslashes are kept, including a UNC path's
 # leading pair and a trailing one before the closing quote.

@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
 
 # an undefined {{ env.X }} must not print the names of every environment variable
 cat <<'EOF' >mise.toml

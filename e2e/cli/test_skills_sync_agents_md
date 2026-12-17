@@ -2,7 +2,6 @@
 
 # --agents-md adds one line about `mise status` for agents that load no
 # skills, and never a second one.
-# shellcheck disable=SC2016 # the backticks are part of the line
 line='This project uses mise for its tools, environment variables and tasks. Run `mise status` before adding a version manager, an `.envrc`, or a Makefile target.'
 
 # Neither file: a new AGENTS.md holding only the line.

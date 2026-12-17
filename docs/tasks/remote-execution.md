@@ -131,7 +131,10 @@ For each task that runs, mise sends:
   directory, or one that leads nowhere, is not sent for being named in them.
   Select the files the task reads beneath a linked directory instead;
 - the project's config files that mise loaded, and the
-  [`mise.lock`](/dev-tools/mise-lock.html) next to each;
+  [`mise.lock`](/dev-tools/mise-lock.html) next to each, with the dependency
+  graphs it pins npm and pipx tools with (`.mise/locks/`). A graph that holds a
+  URL with credentials in it, as an older mise could store, stops the run before
+  it is sent; `mise lock` stores it again without them;
 - the declared `outputs` of the tasks it depends on directly, as they are in
   your working tree, without what those tasks exclude with a `!` pattern.
 

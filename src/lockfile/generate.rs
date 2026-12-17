@@ -272,7 +272,8 @@ async fn resolve(
                 )
                 .await
             {
-                resolution.4 = Err(error.to_string());
+                // With its causes, as a resolve error keeps them: a full disk is in a cause.
+                resolution.4 = Err(format!("{error:#}"));
             }
             resolution
         })
@@ -431,16 +432,22 @@ fn needs_install_tree(
 /// `tv` on `platform`, the digest of what an install there unpacks: download
 /// its artifacts, unpack them as that install would and hash the result. Not
 /// when `previous`, the entry the lockfile has, holds one for the same
-/// artifacts and tool options: that digest is copied onto `info`. Generate
-/// writes a new lockfile, so a digest left only on `previous` would be
-/// dropped. A failure is reported and leaves the digest out: the entry is
-/// good without it, and the tool is then not verified on that platform.
+/// artifacts and tool options (a packslip's is recomputed, as the statement
+/// decides it too), which the merge keeps. A failure is reported and leaves
+/// the digest out: the entry is good without it, and the tool is then not
+/// verified on that platform.
+///
+/// `resolved` says `info` was resolved in this run, so it carries the logins
+/// and headers its downloads need ([`may_ask_for_lists`]). An entry an install
+/// in this run used may have come from `mise.lock`, which records none of
+/// them, so its URLs are never sent to mise-versions.
 async fn record_install_tree(
     tool: &crate::args::BackendArg,
     tv: &ToolVersion,
     platform: &Platform,
     previous: Option<&PlatformInfo>,
     info: &mut PlatformInfo,
+    resolved: bool,
 ) {
     let Ok(backend) = tv.backend() else {
         return;
@@ -473,21 +480,23 @@ async fn record_install_tree(
     let unpacked = async {
         let dir = crate::install_tree::scratch_dir()?;
         let dest = dir.path().join("install");
-        if let Some(digest) = listed_install_tree(
-            backend.as_ref(),
-            &tv,
-            &target,
-            info,
-            &dir.path().join("listed"),
-            &dest,
-        )
-        .await
+        if resolved
+            && let Some(digest) = listed_install_tree(
+                backend.as_ref(),
+                &tv,
+                &target,
+                info,
+                &dir.path().join("listed"),
+                &dest,
+            )
+            .await
         {
             return Ok((digest, Some(ChecksumSource::VersionsHost)));
         }
         crate::file::remove_all(&dest)?;
         let artifacts =
-            download_locked_artifacts(&tv.request, info, &dir.path().join("artifacts")).await?;
+            download_locked_artifacts(&tv.request, &target, info, &dir.path().join("artifacts"))
+                .await?;
         backend.unpack_artifacts(&tv, &target, &artifacts, &dest)?;
         eyre::Ok((crate::install_tree::digest(&dest)?, None))
     };
@@ -571,8 +580,11 @@ async fn listed_install_tree(
         && !crate::config::Settings::get()
             .versions_host_exclude
             .is_empty();
-    if !may_ask_for_lists(info)
+    // An http install may name its download after a redirect, which a list of
+    // the artifact's entries cannot say.
+    if backend.ba().backend_type() == crate::backend::backend_type::BackendType::Http
         || packslip_excluded
+        || !may_ask_for_lists(info)
         || mise_util::versions_host::backend_excluded(&backend.ba().full_without_opts())
     {
         return None;
@@ -591,6 +603,9 @@ async fn listed_install_tree(
                 .join(crate::backend::static_helpers::get_filename_from_url(url))
         })
         .collect();
+    if backend.needs_real_artifacts(tv, target, &paths) {
+        return None;
+    }
     let formats = backend.artifact_formats(tv, target, &paths);
     let mut lists = Vec::with_capacity(artifacts.len());
     for (index, (((url, checksum), path), format)) in
@@ -1389,6 +1404,7 @@ pub async fn generate(
         tasks.spawn(async move {
             let _permit = semaphore.acquire().await?;
             let tool = ba.clone();
+            let resolved = actual.is_none();
             let mut resolution = if let Some((info, conda)) = actual {
                 (
                     crate::toolset::install_state::state_short(&ba.short).into_owned(),
@@ -1424,7 +1440,15 @@ pub async fn generate(
                     eyre::Ok(())
                 };
                 crate::toolset::with_safe_mode_tool_scope(&tool, checksums).await?;
-                record_install_tree(&tool, &tv, &resolution.3, previous_info.as_ref(), info).await;
+                record_install_tree(
+                    &tool,
+                    &tv,
+                    &resolution.3,
+                    previous_info.as_ref(),
+                    info,
+                    resolved,
+                )
+                .await;
                 if let Some(old) = previous_info {
                     preserve_legacy_metadata(&old, info);
                 }
@@ -2556,7 +2580,7 @@ pub(super) async fn artifact_checksum(
             crate::hash::file_hash_sha256(&local, None)?
         ));
     }
-    let temp = tempfile::tempdir()?;
+    let temp = crate::backend::lock_scratch::download_dir()?;
     let path = temp.path().join("artifact");
     download_artifact(url, api_url, headers, &path).await?;
     check(&path)?;
@@ -2592,6 +2616,7 @@ async fn download_artifact(
 /// ([`crate::install_tree`]).
 pub(crate) async fn download_locked_artifacts(
     tr: &crate::toolset::ToolRequest,
+    target: &PlatformTarget,
     info: &PlatformInfo,
     dir: &std::path::Path,
 ) -> Result<Vec<std::path::PathBuf>> {
@@ -2626,12 +2651,18 @@ pub(crate) async fn download_locked_artifacts(
         };
         // Each in a directory of its own, so that two artifacts of the same
         // name do not overwrite each other.
-        let path = dir.join(index.to_string()).join(
+        let mut path = dir.join(index.to_string()).join(
             crate::backend::static_helpers::get_filename_from_url(&recorded),
         );
         crate::file::create_dir_all(path.parent().unwrap())?;
+        let mut effective = None;
         match local_artifact(Some(tr), &url)? {
             Some(local) => crate::file::copy(&local, &path)?,
+            // An http install names its download after the URL it was
+            // redirected to, so the unpack has to as well.
+            None if tr.ba().backend_type() == crate::backend::backend_type::BackendType::Http => {
+                effective = download_with_effective_filename(&url, &path, headers).await?;
+            }
             None => download_artifact(&url, url_api.as_deref(), headers, &path).await?,
         }
         crate::hash::ensure_checksum(&path, hash, None, algorithm).wrap_err_with(|| {
@@ -2640,9 +2671,40 @@ pub(crate) async fn download_locked_artifacts(
                 what: LOCKED_CHECKSUM.to_string(),
             }
         })?;
+        if let Some(name) = effective
+            .as_deref()
+            .and_then(|name| crate::backend::http::locked_artifact_name(tr, target, &path, name))
+        {
+            let renamed = path.with_file_name(name);
+            std::fs::rename(&path, &renamed)?;
+            path = renamed;
+        }
         paths.push(path);
     }
     Ok(paths)
+}
+
+/// Download `url` to `path` as an http install does, and return the file name
+/// of the URL it ended up at after redirects.
+async fn download_with_effective_filename(
+    url: &str,
+    path: &std::path::Path,
+    headers: Option<&DownloadHeaders>,
+) -> Result<Option<String>> {
+    let metadata = match headers {
+        Some(DownloadHeaders::Client(headers)) if !headers.is_empty() => {
+            let headers = crate::http::with_host_auth(&reqwest::Url::parse(url)?, headers)?;
+            crate::http::HTTP
+                .download_file_with_headers_metadata(url, path, &headers, None)
+                .await?
+        }
+        _ => {
+            crate::http::HTTP
+                .download_file_with_metadata(url, path, None)
+                .await?
+        }
+    };
+    Ok(metadata.effective_filename)
 }
 
 /// Download `url` to `path` with `headers`, through the downloader that sends
@@ -2700,7 +2762,7 @@ async fn download_with_headers_for_verification(
     headers: Option<&DownloadHeaders>,
     checksum: &mut Option<String>,
 ) -> Result<tempfile::TempDir> {
-    let directory = tempfile::tempdir()?;
+    let directory = crate::backend::lock_scratch::download_dir()?;
     let path = directory.path().join("artifact");
     match local_artifact(tr, url)? {
         Some(local) => crate::file::copy(&local, &path)?,
