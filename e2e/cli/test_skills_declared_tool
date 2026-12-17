@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+
+# A `[skills]` entry with `tool` takes the skill from the release of the
+# version that tool resolves to, and moves when the tool does.
+mkdir project
+cd project || exit 1
+git init -q .
+
+declare_skill() {
+  cat >mise.toml <<EOF
+[tools]
+"github:jdx/hk" = "$1"
+
+[skills.hk-configure]
+source = "github:jdx/hk"
+tool = "github:jdx/hk"
+EOF
+}
+
+# the lock records the release of the tool's version for both
+declare_skill 2.15.0
+assert_succeed "mise lock"
+assert_contains "cat mise.lock" 'tag = "v2.15.0"'
+assert_succeed "mise install"
+assert_contains "mise skills ls" "v2.15.0"
+assert_not_contains "mise outdated 2>&1" "skill:hk-configure"
+
+# a prefix follows the version the tool is locked to, and an upgrade of the
+# tool moves the skill after it
+declare_skill 2
+assert_succeed "mise install"
+assert_contains "mise skills ls" "v2.15.0"
+assert_contains "mise outdated" "github:jdx/hk"
+assert_not_contains "mise outdated 2>&1" "skill:hk-configure"
+assert_succeed "mise upgrade"
+assert_not_contains "cat mise.lock" 'tag = "v2.15.0"'
+assert_not_contains "mise skills ls" "v2.15.0"
+version=$(mise current github:jdx/hk)
+assert_contains "cat mise.lock" "tag = \"v$version\""
+assert_contains "mise skills ls" "v$version"
+
+# so does choosing another version with `mise use`
+assert_succeed "mise use github:jdx/hk@2.16.0"
+assert_contains "cat mise.lock" 'tag = "v2.16.0"'
+assert_contains "mise skills ls" "v2.16.0"
+
+# a tool that the same file does not list leaves the skill out, and fails a lock
+cat >mise.toml <<EOF
+[skills.hk-configure]
+source = "github:jdx/hk"
+tool = "github:jdx/hk"
+EOF
+assert_contains "mise skills ls 2>&1" "does not list it"
+assert_fail "mise lock" "does not list it"
+
+# `tool` replaces `ref` and `version`
+# schema: invalid
+cat >mise.toml <<EOF
+[tools]
+"github:jdx/hk" = "2"
+
+[skills.hk-configure]
+source = "github:jdx/hk"
+tool = "github:jdx/hk"
+version = "2"
+EOF
+assert_fail "mise skills ls" "sets both"

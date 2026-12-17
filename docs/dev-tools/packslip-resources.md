@@ -526,8 +526,8 @@ mise skills add "git::ssh://git@git.example.com/my-org/my-repo.git//skills/revie
 git does the fetching, so it authenticates as it does anywhere else: your SSH
 agent and configuration, or your credential helpers. mise never prompts for a
 password, and a URL cannot hold one. `patches`, `mise.lock` and
-`mise skills upgrade` work as they do for GitHub. `version` does not, since it
-follows GitHub releases; pin a tag with `ref` instead. Files stored with Git LFS
+`mise skills upgrade` work as they do for GitHub. `version` and `tool` do not,
+since they follow GitHub releases; pin a tag with `ref` instead. Files stored with Git LFS
 are fetched as their pointer files.
 
 #### Adding a skill from a URL {#adding-skills}
@@ -683,6 +683,37 @@ longer ones: where `v2` is the only release whose version is `2`, `version =
 listed newest wins. The release needs no assets, because mise reads the skill
 from the source at its tag. A skill takes `ref` or `version`, not both. Tags
 with no GitHub release, and other tag prefixes such as `cli-2.0.0`, need `ref`.
+
+#### Following a tool's version {#skill-follows-tool}
+
+A tool that keeps its skill in its own repository documents each release in the
+skill at that release's tag. `tool` takes the skill from the release of the
+version that tool is at, instead of a version written a second time:
+
+```toml
+[tools]
+"github:jdx/hk" = "2"
+
+[skills.hk-configure]
+source = "github:jdx/hk"
+tool = "github:jdx/hk"
+```
+
+`tool` names a tool of the same file's `[tools]`, written as it is there. The
+skill follows the version that entry resolves to, as the tool does: the version
+`mise.lock` pins, else an installed one, else the newest that matches. That
+version selects the release as a [`version`](#skill-releases) written in full
+would, so the release's tag has to be the version, with or without a leading
+`v`. `mise.lock` records the tool and the skill at the same release. Another file
+that sets the tool, such as `mise.local.toml`, does not move the skill: declare
+the skill in the file whose `[tools]` it should follow.
+
+The skill never moves on its own: `mise outdated` lists the tool, and when
+`mise upgrade` or `mise use` moves the tool, the skill follows it. A skill takes
+one of `ref`, `version` and `tool`. A tool with no release version here, such
+as `system` or a `ref:`, has no skill to follow, and neither does a tool that
+the file's `[tools]` does not list: mise warns and leaves the skill out, and
+`mise lock` fails.
 
 #### Leaving files out {#excluding-skill-files}
 

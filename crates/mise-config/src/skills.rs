@@ -15,12 +15,17 @@ use serde::{Deserialize, Deserializer};
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend(
-    "not" = {"required": ["ref", "version"]},
+    "not" = {"anyOf": [
+        {"required": ["ref", "version"]},
+        {"required": ["ref", "tool"]},
+        {"required": ["version", "tool"]}
+    ]},
     "if" = {"properties": {"source": {"type": "string", "pattern": "^path:"}}, "required": ["source"]},
     "then" = {"properties": {
         "path": false,
         "ref": false,
         "version": false,
+        "tool": false,
         "exclude": {"type": "array", "maxItems": 0},
         "patches": {"type": "array", "maxItems": 0},
         "frontmatter": {"type": "object", "maxProperties": 0},
@@ -32,7 +37,8 @@ use serde::{Deserialize, Deserializer};
             {"properties": {"path": {"type": "string", "pattern": r"^(?!(.*/)?\*$)"}}}
         ]},
         // releases are GitHub's, so a `git::` source takes no `version`
-        "version": {"properties": {"source": {"not": {"type": "string", "pattern": "^git::"}}}}
+        "version": {"properties": {"source": {"not": {"type": "string", "pattern": "^git::"}}}},
+        "tool": {"properties": {"source": {"not": {"type": "string", "pattern": "^git::"}}}}
     }
 ))]
 pub struct SkillDecl {
@@ -58,6 +64,10 @@ pub struct SkillDecl {
     #[serde(default, deserialize_with = "deserialize_version")]
     #[schemars(regex(pattern = r"^(?!-)(?!system$)[^\s:\x00-\x1f\x7f-\x9f]+$"))]
     pub version: Option<String>,
+    /// a tool of the same file's `[tools]`, written as it is there, such as `github:owner/repo`, whose version the skill follows instead of a `ref` or `version`: the skill comes from the release of that version, so it moves when the tool does
+    #[serde(default, deserialize_with = "deserialize_tool")]
+    #[schemars(length(min = 1), regex(pattern = r"^[^\s\x00-\x1f\x7f-\x9f]+$"))]
+    pub tool: Option<String>,
     /// globs, relative to the skill's directory, of files to leave out of the skill mise links, such as `scripts/**`; a glob that matches a directory leaves out everything in it. `SKILL.md` cannot be left out
     #[serde(default, deserialize_with = "deserialize_exclude")]
     #[schemars(inner(regex(
@@ -110,6 +120,12 @@ impl SkillDecl {
             decl.path = None;
         }
         Ok(decl)
+    }
+
+    /// Whether the entry follows GitHub releases, by its `version` or the
+    /// version of its `tool`.
+    pub fn follows_releases(&self) -> bool {
+        self.version.is_some() || self.tool.is_some()
     }
 
     /// Whether the entry links a changed copy of what it fetches.
@@ -379,6 +395,20 @@ fn deserialize_ref<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<
     Ok(git_ref)
 }
 
+fn deserialize_tool<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let tool = Option::<String>::deserialize(deserializer)?;
+    if let Some(tool) = &tool
+        && (tool.is_empty() || tool.contains(|c: char| c.is_whitespace() || c.is_control()))
+    {
+        return Err(D::Error::custom(format!(
+            "invalid skill tool {tool:?}: expected a tool of `[tools]`, written as it is there"
+        )));
+    }
+    Ok(tool)
+}
+
 fn deserialize_version<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
@@ -481,10 +511,14 @@ pub fn deserialize_skills<'de, D: Deserializer<'de>>(
     }
     if let Some((name, _)) = skills.iter().find(|(_, s)| {
         s.local_dir().is_some()
-            && (s.path.is_some() || s.git_ref.is_some() || s.version.is_some() || s.changes_files())
+            && (s.path.is_some()
+                || s.git_ref.is_some()
+                || s.version.is_some()
+                || s.tool.is_some()
+                || s.changes_files())
     }) {
         return Err(D::Error::custom(format!(
-            "invalid skill {name:?}: a `path:` source is the skill's directory, so it takes no `path`, `ref`, `version`, `exclude`, `patches` or `frontmatter`; edit the directory instead"
+            "invalid skill {name:?}: a `path:` source is the skill's directory, so it takes no `path`, `ref`, `version`, `tool`, `exclude`, `patches` or `frontmatter`; edit the directory instead"
         )));
     }
     if let Some((name, _)) = skills.iter().find(|(_, decl)| {
@@ -507,10 +541,10 @@ pub fn deserialize_skills<'de, D: Deserializer<'de>>(
     }
     if let Some((name, _)) = skills
         .iter()
-        .find(|(_, decl)| decl.git_url().is_some() && decl.version.is_some())
+        .find(|(_, decl)| decl.git_url().is_some() && decl.follows_releases())
     {
         return Err(D::Error::custom(format!(
-            "invalid skill {name:?}: `version` follows GitHub releases, so a `git::` source takes a `ref` instead"
+            "invalid skill {name:?}: `version` and `tool` follow GitHub releases, so a `git::` source takes a `ref` instead"
         )));
     }
     if let Some((name, _)) = skills
@@ -519,6 +553,19 @@ pub fn deserialize_skills<'de, D: Deserializer<'de>>(
     {
         return Err(D::Error::custom(format!(
             "skill {name:?} sets both `ref` and `version`: keep `ref` to pin it, or `version` to follow releases"
+        )));
+    }
+    if let Some((name, decl)) = skills
+        .iter()
+        .find(|(_, decl)| decl.tool.is_some() && (decl.git_ref.is_some() || decl.version.is_some()))
+    {
+        let other = if decl.git_ref.is_some() {
+            "ref"
+        } else {
+            "version"
+        };
+        return Err(D::Error::custom(format!(
+            "skill {name:?} sets both `tool` and `{other}`: keep `tool` to follow the tool's version, or `{other}` to choose one"
         )));
     }
     Ok(skills)
@@ -746,6 +793,14 @@ mod tests {
     }
 
     #[test]
+    fn a_skill_follows_a_tool() {
+        let skills =
+            parse("[skills.web]\nsource = \"github:o/r\"\ntool = \"github:o/r\"\n").unwrap();
+        assert_eq!(skills["web"].tool.as_deref(), Some("github:o/r"));
+        assert!(skills["web"].follows_releases());
+    }
+
+    #[test]
     fn values_that_would_escape_are_refused() {
         for body in [
             "[skills.web]\nsource = \"o/r\"\n",
@@ -794,6 +849,12 @@ mod tests {
             "[skills.web]\nsource = \"github:o/r\"\nref = \"main\"\nversion = \"2\"\n",
             "[skills.web]\nsource = \"github:o/r\"\nversion = \"\"\n",
             "[skills.web]\nsource = \"github:o/r\"\nversion = \"ref:main\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\ntool = \"\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\ntool = \"o r\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\ntool = \"r\"\nref = \"main\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\ntool = \"r\"\nversion = \"2\"\n",
+            "[skills.web]\nsource = \"git::git@host:o/r\"\ntool = \"r\"\n",
+            "[skills.web]\nsource = \"path:x\"\ntool = \"r\"\n",
         ] {
             assert!(parse(body).is_err(), "{body}");
         }

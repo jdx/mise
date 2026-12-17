@@ -453,6 +453,10 @@ impl Use {
                 crate::lockfile::LockfileUpdateMode::Normal,
             )
             .await?;
+            // a skill that follows a tool moves with it
+            if let Err(err) = Box::pin(crate::skills::fetch_following(&config, None, false)).await {
+                warn!("could not move the skills that follow a tool: {err:#}");
+            }
             if self.global {
                 crate::skills::auto_sync_global_skills(&config).await;
             } else {

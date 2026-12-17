@@ -1868,9 +1868,18 @@ impl Upgrade {
         .await?;
         // The sync inside install ran before the `latest` links moved, and this
         // config memoized its toolset from then, so both resolved `latest` to
-        // the version just replaced.
-        if Settings::get().skills.auto_sync {
+        // the version just replaced. A skill that follows a tool moves with it,
+        // after the skills were upgraded on their own.
+        let follows = crate::skills::follows_tools(config);
+        if Settings::get().skills.auto_sync || follows {
             *config = Config::reset().await?;
+        }
+        if follows
+            && let Err(err) = Box::pin(crate::skills::fetch_following(config, before_date, false)).await
+        {
+            warn!("could not move the skills that follow a tool: {err:#}");
+        }
+        if Settings::get().skills.auto_sync {
             crate::skills::auto_sync_skills(config).await;
         }
 

@@ -12560,6 +12560,12 @@
             "description": "a release to follow instead of a `ref`: `latest`, or a version or version prefix such as `2`, matched against the repository's GitHub releases as for a `github:` tool",
             "pattern": "^(?!-)(?!system$)[^\\s:\\x00-\\x1f\\x7f-\\x9f]+$"
           },
+          "tool": {
+            "type": "string",
+            "description": "a tool of the same file's `[tools]`, written as it is there, such as `github:owner/repo`, whose version the skill follows instead of a `ref` or `version`: the skill comes from the release of that version, so it moves when the tool does",
+            "minLength": 1,
+            "pattern": "^[^\\s\\x00-\\x1f\\x7f-\\x9f]+$"
+          },
           "exclude": {
             "type": "array",
             "description": "globs, relative to the skill's directory, of files to leave out of the skill mise links, such as `scripts/**`; a glob that matches a directory leaves out everything in it. `SKILL.md` cannot be left out",
@@ -12601,7 +12607,17 @@
         },
         "required": ["source"],
         "not": {
-          "required": ["ref", "version"]
+          "anyOf": [
+            {
+              "required": ["ref", "version"]
+            },
+            {
+              "required": ["ref", "tool"]
+            },
+            {
+              "required": ["version", "tool"]
+            }
+          ]
         },
         "if": {
           "properties": {
@@ -12617,6 +12633,7 @@
             "path": false,
             "ref": false,
             "version": false,
+            "tool": false,
             "exclude": {
               "type": "array",
               "maxItems": 0
@@ -12657,6 +12674,16 @@
             ]
           },
           "version": {
+            "properties": {
+              "source": {
+                "not": {
+                  "type": "string",
+                  "pattern": "^git::"
+                }
+              }
+            }
+          },
+          "tool": {
             "properties": {
               "source": {
                 "not": {

@@ -14,12 +14,14 @@ use jiff::Timestamp;
 use mise_config::skills::{self, Exclude, SkillDecl, group_dir};
 
 mod add;
+mod follow;
 mod frontmatter;
 mod git;
 mod group;
 mod patch;
 
 pub use add::{AddRequest, add_declared};
+use follow::ToolVersions;
 
 use super::{DeclaredSkills, MissingSkill, Obstacle, Skill, SkillsScope, source_obstacle};
 use crate::args::BackendArg;
@@ -1009,12 +1011,13 @@ enum Reading {
 /// The [`entries`] of `[skills]` this run may use.
 fn collect(
     config: &Config,
+    tools: &ToolVersions,
     config_files: &ConfigMap,
     reading: Reading,
     by_project: bool,
     keep: impl Fn(&Path) -> bool,
 ) -> Result<Vec<Declaration>> {
-    let declarations = entries(config, config_files, reading, by_project, true, keep)?;
+    let declarations = entries(config, tools, config_files, reading, by_project, true, keep)?;
     if Settings::get().paranoid.config() {
         let unpinned = declarations.iter().filter(|d| d.is_remote()).find(|d| {
             !d.decl
@@ -1036,14 +1039,15 @@ fn collect(
 /// the global config's root is a project's.
 fn writers_of(
     config: &Config,
+    tools: &ToolVersions,
     files: &ConfigMap,
     reading: Reading,
     path: &Path,
 ) -> Result<Vec<Declaration>> {
-    let mut writers = entries(config, files, reading, true, false, |p| {
+    let mut writers = entries(config, tools, files, reading, true, false, |p| {
         !is_global_config(p) && writes(config, p, path)
     })?;
-    writers.extend(entries(config, files, reading, true, false, |p| {
+    writers.extend(entries(config, tools, files, reading, true, false, |p| {
         is_global_config(p) && writes(config, p, path)
     })?);
     Ok(writers)
@@ -1065,6 +1069,7 @@ fn expand_writers(config: &Config, writers: Vec<Declaration>) -> Result<Vec<Decl
 /// share pins each.
 fn entries(
     config: &Config,
+    tools: &ToolVersions,
     config_files: &ConfigMap,
     reading: Reading,
     by_project: bool,
@@ -1082,6 +1087,16 @@ fn entries(
             Reading::Lock => cf.skills_to_lock(),
         };
         for (name, decl) in skills {
+            // one whose tool has no version here is left out of what is used,
+            // but a lock has to say why it cannot pin it
+            let decl = match tools.bind(&name, path, decl) {
+                Ok(decl) => decl,
+                Err(err) if reading == Reading::Use => {
+                    warn_once!("{err:#}");
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             entries
                 .entry((name, project.clone()))
                 .or_insert((path, decl));
@@ -1103,9 +1118,14 @@ fn entries(
     group::expand(config, declarations, by_project, strict)
 }
 
-fn declarations(config: &Config, scope: SkillsScope) -> Result<Vec<Declaration>> {
+fn declarations(
+    config: &Config,
+    tools: &ToolVersions,
+    scope: SkillsScope,
+) -> Result<Vec<Declaration>> {
     collect(
         config,
+        tools,
         &config.config_files,
         Reading::Use,
         false,
@@ -1122,30 +1142,33 @@ fn declarations(config: &Config, scope: SkillsScope) -> Result<Vec<Declaration>>
 /// monorepo, which `monorepo` asks for where `config` covers them all.
 fn every_declaration(
     config: &Config,
+    tools: &ToolVersions,
     scope: SkillsScope,
     monorepo: bool,
 ) -> Result<Vec<Declaration>> {
     if scope == SkillsScope::Global {
-        return declarations(config, scope);
+        return declarations(config, tools, scope);
     }
     let mut wanted = collect(
         config,
+        tools,
         &config.config_files,
         Reading::Use,
         monorepo,
         |path| !is_global_config(path),
     )?;
     if scope == SkillsScope::Active {
-        wanted.extend(declarations(config, SkillsScope::Global)?);
+        wanted.extend(declarations(config, tools, SkillsScope::Global)?);
     }
     Ok(wanted)
 }
 
 /// The declared skills in `scope`: the fetched ones, and the ones still to be
 /// fetched.
-pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkills> {
+pub(super) async fn skills(config: &Arc<Config>, scope: SkillsScope) -> Result<DeclaredSkills> {
+    let tools = ToolVersions::of(config, &config.config_files).await;
     let mut skills = DeclaredSkills::default();
-    for declaration in declarations(config, scope)? {
+    for declaration in declarations(config, &tools, scope)? {
         let dirs = declaration.link_dirs(config);
         if let Some(dir) = declaration.local_dir() {
             match local_problem(&dir) {
@@ -1221,7 +1244,42 @@ pub async fn fetch_declared(
     monorepo: bool,
     dry_run: bool,
 ) -> Result<DeclaredFetch> {
-    let mut declarations = every_declaration(config, SkillsScope::Active, monorepo)?;
+    fetch_where(config, cutoff, monorepo, dry_run, |_| true).await
+}
+
+/// Whether a `[skills]` entry of `config` follows a tool with `tool`.
+pub fn follows_tools(config: &Config) -> bool {
+    config
+        .config_files
+        .values()
+        .any(|cf| cf.skills_to_lock().values().any(|decl| decl.tool.is_some()))
+}
+
+/// [`fetch_declared`] for the skills that follow a tool, once the tool has
+/// moved: `mise upgrade` and `mise use` change its version after the skills
+/// were fetched for the one before. `config` has to be read after the move.
+pub async fn fetch_following(
+    config: &Arc<Config>,
+    cutoff: Option<Timestamp>,
+    dry_run: bool,
+) -> Result<DeclaredFetch> {
+    if !follows_tools(config) {
+        return Ok(DeclaredFetch::default());
+    }
+    fetch_where(config, cutoff, false, dry_run, |d| d.decl.tool.is_some()).await
+}
+
+/// [`fetch_declared`] for the declarations `keep` accepts.
+async fn fetch_where(
+    config: &Arc<Config>,
+    cutoff: Option<Timestamp>,
+    monorepo: bool,
+    dry_run: bool,
+    keep: impl Fn(&Declaration) -> bool,
+) -> Result<DeclaredFetch> {
+    let tools = ToolVersions::of(config, &config.config_files).await;
+    let mut declarations = every_declaration(config, &tools, SkillsScope::Active, monorepo)?;
+    declarations.retain(keep);
     let mut outcome = DeclaredFetch {
         declared: !declarations.is_empty(),
         ..Default::default()
@@ -1604,7 +1662,8 @@ pub async fn outdated_declared(
     if !settings.skills.fetch || settings.offline() {
         return Ok(found);
     }
-    for declaration in every_declaration(config, scope, false)? {
+    let tools = ToolVersions::of(config, &config.config_files).await;
+    for declaration in every_declaration(config, &tools, scope, false)? {
         // none of these moves, the last for want of a lockfile its root needs
         if !declaration.is_remote()
             // it moves with its group
@@ -1650,7 +1709,8 @@ pub async fn upgrade_declared(
     cutoff: Option<Timestamp>,
     dry_run: bool,
 ) -> Result<DeclaredUpgrade> {
-    let mut declarations = every_declaration(config, scope, false)?;
+    let tools = ToolVersions::of(config, &config.config_files).await;
+    let mut declarations = every_declaration(config, &tools, scope, false)?;
     // Naming only skills declared on their own concerns no group.
     let own_only = !names.is_empty()
         && names.iter().all(|name| {
@@ -1979,7 +2039,8 @@ async fn check_shared_changes(
         return Ok(());
     }
     let files = config.monorepo_lockfile_union().await?.config_files;
-    let mut writers = writers_of(config, &files, Reading::Use, path)?;
+    let tools = ToolVersions::of(config, &files).await;
+    let mut writers = writers_of(config, &tools, &files, Reading::Use, path)?;
     if settle_unlisted(config, &mut writers, declaration, pin, cutoff).await {
         writers = expand_writers(config, writers)?;
     }
@@ -2108,7 +2169,8 @@ async fn upgrade_group(
         // a project that discovery passes over would not get its copy
         config.readable_monorepo_config_roots()?;
         let files = config.monorepo_lockfile_union().await?.config_files;
-        writers = writers_of(config, &files, Reading::Use, path)?;
+        let tools = ToolVersions::of(config, &files).await;
+        writers = writers_of(config, &tools, &files, Reading::Use, path)?;
         // groups already moved in this run stand where `all` has them, which in
         // a dry run the lockfile does not
         for other in writers.iter_mut().filter(|d| d.is_group()) {
@@ -2490,6 +2552,7 @@ impl Target {
 
 fn targets(
     config: &Config,
+    tools: &ToolVersions,
     config_files: &ConfigMap,
     lockfiles: &LockTargets,
 ) -> Result<Vec<Target>> {
@@ -2503,13 +2566,13 @@ fn targets(
     let mut targets = vec![];
     for (lockfile, config_paths) in lockfiles {
         let shared = is_shared(config, lockfile);
-        let declarations = collect(config, config_files, Reading::Lock, shared, |path| {
+        let declarations = collect(config, tools, config_files, Reading::Lock, shared, |path| {
             config_paths.iter().any(|p| p == path)
         })?;
         // only read to tell which pins are still wanted, never fetched, so
         // what a run may not use does not fail it
         let writers = if shared {
-            writers_of(config, config_files, Reading::Lock, lockfile)?
+            writers_of(config, tools, config_files, Reading::Lock, lockfile)?
         } else {
             vec![]
         };
@@ -2631,7 +2694,8 @@ pub async fn lock_declared(
 ) -> Result<SkillLocks> {
     let prune = Settings::get().lockfile_auto_prune;
     let mut locks = SkillLocks::default();
-    for mut target in targets(config, config_files, lockfiles)? {
+    let tools = ToolVersions::of(config, config_files).await;
+    for mut target in targets(config, &tools, config_files, lockfiles)? {
         locks.declares |= target.distinct().next().is_some();
         target.withhold(config_files, "locking");
         if target.leaves_shared(config_files) {
@@ -2772,14 +2836,15 @@ pub async fn lock_declared(
 }
 
 /// What `mise lock --check` finds wrong with the locked skills.
-pub fn check_declared(
+pub async fn check_declared(
     config: &Arc<Config>,
     config_files: &ConfigMap,
     lockfiles: &LockTargets,
     partial_checkout: bool,
 ) -> Result<Vec<String>> {
     let mut problems = vec![];
-    for mut target in targets(config, config_files, lockfiles)? {
+    let tools = ToolVersions::of(config, config_files).await;
+    for mut target in targets(config, &tools, config_files, lockfiles)? {
         // as `mise lock` leaves them, which it cannot be asked to change
         target.withhold(config_files, "checking");
         if let Some((name, why)) = target.shares_withheld(config_files) {

@@ -20,8 +20,8 @@ use crate::toolset::{ConfigScope, ToolSource, ToolsetBuilder};
 
 pub use declared::{
     AddRequest, DeclaredFetch, DeclaredOutdated, DeclaredUpgrade, LockTargets, OutdatedSkill,
-    SkillLocks, add_declared, check_declared, fetch_declared, lock_declared, outdated_declared,
-    upgrade_declared,
+    SkillLocks, add_declared, check_declared, fetch_declared, fetch_following, follows_tools,
+    lock_declared, outdated_declared, upgrade_declared,
 };
 
 /// A skill to link: a directory holding `SKILL.md`. For a tool's, `tool` and
@@ -167,7 +167,7 @@ fn write_sync_state(dir: &Path, state: &SyncState) -> Result<()> {
 pub async fn active_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
     // Declared skills come first: where a tool ships one of the same name,
     // the config is what keeps it.
-    let mut skills = declared::skills(config, SkillsScope::Active)?;
+    let mut skills = declared::skills(config, SkillsScope::Active).await?;
     let ts = config.get_toolset().await?;
     skills.append(skills_of_toolset(config, ts, |_| true)?);
     skills.append_builtin(builtin::skills());
@@ -180,7 +180,7 @@ pub async fn active_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
 /// lists keeps whatever version is active, and so does one `MISE_*_VERSION`
 /// selects.
 pub async fn project_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
-    let mut skills = declared::skills(config, SkillsScope::Project)?;
+    let mut skills = declared::skills(config, SkillsScope::Project).await?;
     let local = ToolsetBuilder::new()
         .with_scope(ConfigScope::LocalOnly)
         .without_runtime_env()
@@ -198,7 +198,7 @@ pub async fn project_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
 /// and mise's own, which no project selects. It is what belongs in the home
 /// directory's skills.
 pub async fn global_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
-    let mut skills = declared::skills(config, SkillsScope::Global)?;
+    let mut skills = declared::skills(config, SkillsScope::Global).await?;
     let ts = ToolsetBuilder::new()
         .with_scope(ConfigScope::GlobalOnly)
         .without_runtime_env()
@@ -598,7 +598,7 @@ async fn auto_sync_into(config: &Arc<Config>, target: &SkillsTarget, scope: Skil
             // Declared skills depend on no tool, so they are linked even when
             // the tools' cannot be listed. Nothing is pruned then.
             Err(err) => {
-                let mut known = declared::skills(config, scope)?;
+                let mut known = declared::skills(config, scope).await?;
                 // mise's own skill depends on no tool either. A tool's skill
                 // of the same name comes before it, and which tools have one
                 // is what could not be listed: a link to another skill there

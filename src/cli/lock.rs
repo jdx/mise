@@ -1182,7 +1182,8 @@ impl Lock {
                     effective_config_files,
                     &inputs.lockfile_targets,
                     setup.not_checked_out.is_some(),
-                )?
+                )
+                .await?
             } else {
                 vec![]
             };
