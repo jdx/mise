@@ -1003,6 +1003,7 @@ echo "hello world"
 #MISE silent=true
 #MISE output="prefix"
 #MISE tools={node={prefix="20"}, python="3.11"}
+#MISE packages={"conda:zlib"=">=1.3"}
 #MISE matrix={node=["20", "22"]}
 #MISE enable_tools=["shellcheck"]
 #MISE confirm="Are you sure?"
@@ -1079,6 +1080,10 @@ echo "test"
         assert_eq!(task.output, Some(TaskOutput::Prefix));
         assert_eq!(task.matrix["node"], ["20", "22"]);
         assert_eq!(task.enable_tools, Some(vec!["shellcheck".to_string()]));
+        assert_eq!(
+            task.packages,
+            indexmap::IndexMap::from([("conda:zlib".to_string(), ">=1.3".to_string())])
+        );
         assert!(!task.tools.is_empty());
         assert_eq!(
             task.tools.get("node"),

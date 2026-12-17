@@ -20,6 +20,8 @@ task templates that can be extended by tasks via extends.
 - `task_templates.<name>.env` (`table`): environment variables. Same keys as `env`, in [`env`](https://mise.jdx.dev/configuration/reference/env.md).
 - `task_templates.<name>.vars` (`table`): variables to set. Same keys as `vars`, in [`vars`](https://mise.jdx.dev/configuration/reference/vars.md).
 - `task_templates.<name>.tools` (`table`): tools to install/activate before running this task. Same keys as `tasks.<name>.tools`, in [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md).
+- `task_templates.<name>.packages` (`table`, experimental): native packages needed by this task, keyed by name or `provider:name` with provider-specific version requirements.
+- `task_templates.<name>.packages.<key>` (`string`)
 - `task_templates.<name>.enable_tools` (`string[]`): run the task with only these of the project's tools, on its `PATH` and in its cache key; the task's own `tools` are always included.
 - `task_templates.<name>.matrix` (`table`, experimental): run the task once per combination of these tool versions, e.g. `{ node = ["20", "22"] }`.
 - `task_templates.<name>.matrix.<key>` (`string[]`)
@@ -242,6 +244,23 @@ run = "mdbook build"
 [task_templates.docs.tools]
 mdbook = "latest"
 node = "22"
+```
+
+### `task_templates.<name>.packages`
+
+```toml
+[task_templates.build]
+run = "make"
+
+[task_templates.build.packages]
+zlib = "*"
+```
+
+### `task_templates.<name>.packages.<key>`
+
+```toml
+[task_templates.ci.packages]
+"conda:openssl" = ">=3"
 ```
 
 ### `task_templates.<name>.matrix`

@@ -154,3 +154,16 @@ EOF
 (cd monorepo && mise lock --platform "$PLATFORM")
 assert_contains "cat monorepo/mise.lock" '[[tools."http:child-only"]]'
 assert "test ! -e monorepo/packages/app/mise.lock"
+
+# A monorepo script uses the overriding config for its tool requests.
+echo '[env]' >monorepo/packages/app/mise.local.toml
+mkdir -p monorepo/packages/app/.mise/tasks
+cat >monorepo/packages/app/.mise/tasks/child-script <<EOF_SCRIPT
+#!/usr/bin/env bash
+#MISE tools."http:script-only"={version="1.0.0",url="http://127.0.0.1:${HTTP_PORT}/task-only-1.0.0.tar.gz",checksum="sha256:${CHECKSUM}"}
+true
+EOF_SCRIPT
+chmod +x monorepo/packages/app/.mise/tasks/child-script
+(cd monorepo && mise lock --platform "$PLATFORM" && mise lock --local --platform "$PLATFORM")
+assert_not_contains "cat monorepo/mise.lock" 'http:script-only'
+assert_contains "cat monorepo/mise.local.lock" '[[tools."http:script-only"]]'

@@ -26,7 +26,7 @@ impl Task {
     ///
     /// Merge semantics:
     /// - run, run_windows: Local overrides completely (if non-empty)
-    /// - tools: Deep merge (local tools added/override template)
+    /// - tools, packages: Deep merge (local entries added/override template)
     /// - enable_tools: Local overrides completely (if set)
     /// - matrix: Local overrides completely (if non-empty)
     /// - env: Deep merge (template first, then local overrides)
@@ -78,6 +78,11 @@ impl Task {
             merged_tools.insert(tool.clone(), version.clone());
         }
         self.tools = merged_tools;
+
+        if !template.packages.is_empty() {
+            let local = std::mem::replace(&mut self.packages, template.packages.clone());
+            self.merge_packages(local);
+        }
 
         // enable_tools: local overrides completely if set
         if self.enable_tools.is_none() {
@@ -518,6 +523,30 @@ mod tests {
             task.tools.get("python"),
             Some(&TaskToolValue::String("3.12".to_string()))
         );
+    }
+
+    #[test]
+    fn task_packages_override_individual_template_requirements() {
+        let mut task = Task::from_decl(
+            toml::from_str(
+                r#"[packages]
+            "conda:openssl" = ">=3"
+            sqlite = "*""#,
+            )
+            .unwrap(),
+        );
+        let template: TaskTemplate = toml::from_str(
+            r#"[packages]
+            openssl = "*"
+            zlib = "1.3.*""#,
+        )
+        .unwrap();
+        task.merge_extended_template(&template);
+        assert_eq!(task.packages.len(), 3);
+        assert_eq!(task.packages["conda:openssl"], ">=3");
+        assert_eq!(task.packages["sqlite"], "*");
+        assert_eq!(task.packages["zlib"], "1.3.*");
+        assert!(task.tools.is_empty());
     }
 
     #[test]

@@ -306,7 +306,7 @@ impl Lock {
         }
         for task in setup.tasks.values() {
             let Some(config_path) =
-                self.task_config_path(task, config, config_paths, setup.effective_config_files)
+                task.tool_lock_config_path(config, setup.effective_config_files, config_paths)
             else {
                 continue;
             };

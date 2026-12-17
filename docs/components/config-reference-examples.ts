@@ -31,6 +31,13 @@ zlib = "*"
 [packages]
 "conda:zlib" = ">=1.2"
 `,
+  "tasks.<name>.packages": toml`
+[tasks.build]
+run = "make"
+
+[tasks.build.packages]
+zlib = "*"
+`,
   // ---------------------------------------------------------------- tools
   tools: toml`
 [tools]
@@ -2161,7 +2168,7 @@ run = [{ parallel = ["cargo fmt --check", "cargo clippy"] }, "cargo test"]
 // top-level section of that name.
 const taskSections = { tasks: "build", task_templates: "ci" } as const;
 
-// The example for `path`: its own, else, for a key below a task's `tools`, `env` or `vars`,
+// The example for `path`: its own, else, for a key below a task's `tools`, `packages`, `env` or `vars`,
 // the top-level key's example written under a task, so `tasks.<name>.tools.python` shows
 // `[tasks.build.tools]` where `tools.python` shows `[tools]`.
 export function exampleFor(path: string): string | undefined {
@@ -2175,12 +2182,15 @@ export function exampleFor(path: string): string | undefined {
     );
   }
   const task = path.match(
-    /^(tasks|task_templates)\.<name>\.((?:tools|env|vars)\..+)$/,
+    /^(tasks|task_templates)\.<name>\.((?:tools|packages|env|vars)\..+)$/,
   );
   const base = task && exampleFor(task[2]);
   if (task && base !== undefined) {
     const prefix = `${task[1]}.${taskSections[task[1] as keyof typeof taskSections]}`;
-    return base.replace(/^(\[\[?)(tools|env|vars)\b/gm, `$1${prefix}.$2`);
+    return base.replace(
+      /^(\[\[?)(tools|packages|env|vars)\b/gm,
+      `$1${prefix}.$2`,
+    );
   }
   // a deps provider takes the keys of npm's; the comment on npm's names what npm runs, so
   // the others get one that is true of every provider

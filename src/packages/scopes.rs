@@ -1,26 +1,141 @@
-//! Collect project groups without merging sibling configuration hierarchies.
+//! Select package groups for the command and each task's owning project.
 use super::Scope;
 use crate::config::{Config, Settings, SettingsExt};
+use crate::task::task_list::GlobalTasks;
+use crate::task::{Task, TaskLoadContext};
 use eyre::Result;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
+fn enabled() -> bool {
+    Settings::get().experimental_enabled(&mise_config::experimental::PACKAGES)
+}
+
+/// A global lock uses only global declarations, even inside a project with
+/// its own packages and tasks of the same name.
 pub async fn lock_scopes(config: &Config, global: bool, local: bool) -> Result<Vec<Scope>> {
-    let enabled = Settings::get().experimental_enabled(&mise_config::experimental::PACKAGES);
-    let views = if enabled && !global && config.monorepo_lockfile_root().is_some() {
-        config.monorepo_config_hierarchies().await?
+    let project = Scope::project_for(config, global, local)?;
+    let globals = if global {
+        GlobalTasks::Only
     } else {
-        Vec::new()
+        GlobalTasks::Exclude
     };
-    let mut groups = BTreeMap::new();
+    let all = !global && config.monorepo_lockfile_root().is_some();
+    let mut groups = collect_scopes(
+        config,
+        project,
+        TaskLoadContext {
+            globals,
+            load_all: all,
+            ..Default::default()
+        },
+        Discovery::Lock { global, local },
+    )
+    .await?;
+    groups.retain(|scope| scope.global == global && scope.local == local);
+    Ok(groups)
+}
+
+pub async fn install_scopes(config: &Config, monorepo: bool) -> Result<Vec<Scope>> {
+    collect_scopes(
+        config,
+        Scope::project(config)?,
+        TaskLoadContext {
+            load_all: monorepo,
+            ..Default::default()
+        },
+        Discovery::Install,
+    )
+    .await
+}
+
+enum Discovery {
+    Lock { global: bool, local: bool },
+    Install,
+}
+
+/// With packages enabled, discover script headers and included task files too.
+/// Otherwise only load explicit declarations so the feature gate can report them.
+async fn collect_scopes(
+    config: &Config,
+    project: Option<Scope>,
+    context: TaskLoadContext,
+    discovery: Discovery,
+) -> Result<Vec<Scope>> {
+    let mut result = Vec::new();
+    let mut projects = BTreeMap::new();
+    if context.load_all && enabled() {
+        for view in config.monorepo_config_hierarchies().await? {
+            let roots = match discovery {
+                Discovery::Lock { global, local } => Scope::project_for(&view, global, local)?,
+                Discovery::Install => Scope::project(&view)?,
+            };
+            result.extend(roots.clone());
+            if let Some(root) = &view.project_root {
+                projects.insert(root.clone(), (view, roots));
+            }
+        }
+    }
+    let declared = config.config_files.values().any(|file| {
+        file.tasks().iter().any(|t| !t.packages.is_empty())
+            || file
+                .task_templates()
+                .values()
+                .any(|t| !t.packages.is_empty())
+    });
+    if enabled() || declared {
+        let tasks = match config.tasks_with_context(Some(&context)).await {
+            Ok(tasks) => Some(tasks),
+            // An unreachable task include must not break a plain install.
+            // Leave existing task locks alone, as for tool lock updates.
+            Err(err) if matches!(discovery, Discovery::Install) && !declared => {
+                warn!("skipping task package discovery: failed to load tasks: {err:#}");
+                None
+            }
+            Err(err) => return Err(err),
+        };
+        for task in tasks
+            .iter()
+            .flat_map(|tasks| tasks.values())
+            .filter(|t| !t.packages.is_empty())
+        {
+            let (view, owner) = task
+                .config_root
+                .as_ref()
+                .and_then(|dir| projects.get(dir))
+                .map_or((config, &project), |(view, roots)| (view.as_ref(), roots));
+            result.push(Scope::from_task(view, owner.as_ref(), task)?);
+        }
+    }
+    result.extend(project);
+    // Several children can inherit the same project group.
+    let mut seen = BTreeSet::new();
+    result.retain(|scope| seen.insert((scope.path.clone(), scope.id.clone())));
+    if let Discovery::Lock { global, local } = discovery
+        && enabled()
+        && Settings::get().lockfile_auto_prune
+        && !Settings::safe_mode()
+    {
+        let views = projects
+            .values()
+            .map(|(view, _)| view.as_ref())
+            .chain([config]);
+        prune_projects(config, views, global, local, &seen, &mut result)?;
+    }
+    Ok(result)
+}
+
+fn prune_projects<'a>(
+    config: &Config,
+    views: impl Iterator<Item = &'a Config>,
+    global: bool,
+    local: bool,
+    active: &BTreeSet<(std::path::PathBuf, String)>,
+    groups: &mut Vec<Scope>,
+) -> Result<()> {
     let mut candidates = BTreeMap::new();
     let mut declared = BTreeSet::new();
-    for view in views.iter().map(AsRef::as_ref).chain([config]) {
-        if let Some(scope) = Scope::project_for_lock(view, global, local)? {
-            groups.insert((scope.path.clone(), scope.id.clone()), scope);
-        }
-        if !enabled || !Settings::get().lockfile_auto_prune || Settings::safe_mode() {
-            continue;
-        }
+    for view in views {
         // Only consider project scopes owned by loaded configs. Do not
         // remove task groups, other platforms or absent monorepo siblings.
         for (file, decl) in &view.config_files {
@@ -51,27 +166,31 @@ pub async fn lock_scopes(config: &Config, global: bool, local: bool) -> Result<V
     let mut views = super::LockViews::default();
     for (key, scope) in candidates {
         if !declared.contains(&key)
-            && !groups.contains_key(&key)
+            && !active.contains(&key)
             && scope.locked(views.read(config, &scope.path)?).is_some()
         {
-            groups.insert(key, scope);
+            groups.push(scope);
         }
     }
-    Ok(groups.into_values().collect())
+    Ok(())
 }
 
-pub async fn install_scopes(config: &Config, monorepo: bool) -> Result<Vec<Scope>> {
-    let mut result = Vec::new();
-    if monorepo && Settings::get().experimental_enabled(&mise_config::experimental::PACKAGES) {
-        for view in config.monorepo_hierarchies(true).await? {
-            result.extend(Scope::project(&view)?);
-        }
+/// A task invoked from another monorepo directory inherits packages from its
+/// own config hierarchy, regardless of where the caller happens to be.
+pub async fn task_config(config: &Config, task: &Task) -> Result<Option<Arc<Config>>> {
+    let Some(dir) = task.config_root.as_deref() else {
+        return Ok(None);
+    };
+    if !enabled()
+        || config.monorepo_root().is_none()
+        || Some(dir) == config.project_root.as_deref()
+        || task.global
+    {
+        return Ok(None);
     }
-    result.extend(Scope::project(config)?);
-    // Several children can inherit the same project group.
-    let mut seen = BTreeSet::new();
-    result.retain(|scope| seen.insert((scope.path.clone(), scope.id.clone())));
-    Ok(result)
+    let (paths, idiomatic) = crate::config::load_config_hierarchy_from_dir(dir).await?;
+    let files = crate::config::load_config_files_from_paths(&paths, &idiomatic).await?;
+    Ok(Some(config.with_config_files(files)))
 }
 
 /// The local overlay can still be loaded after either declaration is

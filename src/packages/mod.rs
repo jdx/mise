@@ -1,4 +1,4 @@
-//! Native packages belong to a project. Each effective set
+//! Native packages belong to a project or a single task. Each effective set
 //! is solved as one group and has its own lock, independent of tool versions.
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::config::Config;
 use crate::lockfile::{Lockfile, lockfile_path_for_config};
 use crate::platform::Platform;
+use crate::task::Task;
 use eyre::{Result, bail, ensure, eyre};
 use indexmap::IndexMap;
 use mise_pkg_core::PackageRequest;
@@ -16,7 +17,7 @@ pub mod activation;
 mod conda;
 mod plan;
 pub(crate) mod scopes;
-pub use scopes::{install_scopes, lock_scopes};
+pub use scopes::{install_scopes, lock_scopes, task_config};
 mod spec;
 pub use plan::{Change, Mode, Plan};
 
@@ -224,6 +225,43 @@ impl Scope {
         })
     }
 
+    pub fn from_task(config: &Config, project: Option<&Self>, task: &Task) -> Result<Self> {
+        let path = task
+            .package_lock_config_path(config)
+            .or_else(|| task.config_root.as_ref().map(|root| root.join("mise.toml")))
+            .ok_or_else(|| {
+                eyre!(
+                    "cannot determine the package lock location for {}",
+                    task.name
+                )
+            })?;
+        Self::for_task(config, project, &path, &task.name, &task.packages)
+    }
+
+    pub fn for_task(
+        config: &Config,
+        project: Option<&Self>,
+        file: &Path,
+        task: &str,
+        local: &IndexMap<String, String>,
+    ) -> Result<Self> {
+        // Global tasks must be independent of the calling project. Base
+        // task locks must be reproducible without any local config overlays.
+        let global = crate::config::is_global_config(file);
+        let include_local = crate::lockfile::is_local_config(file);
+        let mut roots = match project {
+            Some(scope) if (!scope.global && global) || (scope.local && !include_local) => {
+                Self::project_for(config, global, include_local)?
+                    .map(|s| s.roots)
+                    .unwrap_or_default()
+            }
+            Some(scope) => scope.roots.clone(),
+            None => Roots::new(),
+        };
+        overlay(&mut roots, local)?;
+        Ok(Self::new(config, file, format!("task:{task}"), roots))
+    }
+
     pub fn locked<'a>(&self, lockfile: &'a Lockfile) -> Option<&'a NativeLock> {
         lockfile
             .native_packages()
@@ -278,9 +316,14 @@ impl Scope {
     }
 }
 
-pub(crate) fn prefix(config: &Config) -> Result<Option<PathBuf>> {
-    let Some(scope) = Scope::project(config)? else {
-        return Ok(None);
+pub(crate) fn prefix(config: &Config, task: Option<&Task>) -> Result<Option<PathBuf>> {
+    let project = Scope::project(config)?;
+    let scope = match task {
+        Some(t) if !t.packages.is_empty() => Scope::from_task(config, project.as_ref(), t)?,
+        _ => match project {
+            Some(scope) => scope,
+            None => return Ok(None),
+        },
     };
     ensure_enabled()?;
     let file = crate::lockfile::read_lockfile_as_trusted(config, &scope.path)?;

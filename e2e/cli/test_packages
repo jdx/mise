@@ -183,7 +183,8 @@ assert_contains "cat mono/mise.local.lock" "packages/api/project"
 assert_contains "cat mono/mise.local.lock" "packages/web/project"
 assert_succeed "mise --cd mono lock --local --check"
 
-mkdir project
+fixtures=$PWD
+mkdir -p project scripts-only/.mise/tasks workspace/app workspace/other
 cd project
 cat >mise.toml <<'TOML'
 [packages]
@@ -275,3 +276,62 @@ TOML
 assert_succeed "mise --cd ../legacy install --monorepo"
 assert_contains "cat ../legacy/mise.lock" "packages/api/project"
 assert_succeed "mise --cd ../legacy lock --check"
+
+# A script header can be the only package declaration in a project.
+cd "$fixtures/scripts-only"
+: >mise.toml
+cat >.mise/tasks/check-lib <<'SH'
+#!/usr/bin/env bash
+#MISE packages={"conda:test-lib"="*"}
+test -f "$PKG_CONFIG_PATH/test-lib.pc" && echo file-task-visible
+SH
+chmod +x .mise/tasks/check-lib
+assert_fail_contains "mise install --locked" "missing or stale"
+assert_succeed "mise lock"
+assert_contains "cat mise.lock" "task:check-lib"
+assert_succeed "test ! -f .mise/tasks/mise.lock"
+assert_succeed "mise lock --check"
+assert_succeed "mise install --locked"
+assert_contains "mise run check-lib" "file-task-visible"
+# A local project overlay cannot leak into a base task lock.
+printf '[packages]\nexample = "*"\n' >mise.local.toml
+assert_succeed "mise lock"
+assert_succeed "mise lock --local"
+assert_not_contains "cat mise.lock" "example"
+assert_contains "cat mise.local.lock" "example"
+assert_succeed "mise install --locked"
+assert_contains "mise run check-lib" "file-task-visible"
+
+# Lock each child with its own inherited roots, independently of the caller.
+cd "$fixtures/workspace"
+cat >mise.toml <<'TOML'
+monorepo_root = true
+[monorepo]
+config_roots = ["app", "other"]
+lockfile = true
+TOML
+cat >app/mise.toml <<'TOML'
+[packages]
+example = "*"
+[tasks.check]
+packages = { test-lib = "*" }
+run = 'test -f "$PKG_CONFIG_PATH/test-lib.pc" && test -f "$PKG_CONFIG_PATH/example.pc" && echo child-visible'
+TOML
+# Loading this file task from the workspace root must use the same base
+# lockfile as loading it within app, even with a higher-priority local config.
+echo '[env]' >app/mise.local.toml
+mkdir -p app/.mise/tasks
+cp ../scripts-only/.mise/tasks/check-lib app/.mise/tasks/check-lib
+cat >other/mise.toml <<'TOML'
+[packages]
+test-lib = "*"
+TOML
+assert_succeed "mise lock"
+assert_contains "cat mise.lock" "app/project"
+assert_contains "cat mise.lock" "app/task://app:check-lib"
+assert_contains "cat mise.lock" "other/project"
+assert_succeed "mise lock --check"
+assert_succeed "mise install --monorepo --locked"
+assert_contains "mise run //app:check" "child-visible"
+assert_contains "cd app && mise run check-lib" "file-task-visible"
+assert_contains "mise run //app:check-lib" "file-task-visible"
