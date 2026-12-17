@@ -1,4 +1,5 @@
 use super::{Options, selected};
+use crate::cli::lock::snapshot_task_declarations;
 use crate::config::config_file::mise_toml::MiseToml;
 use crate::config::{Config, ConfigPathOptions, resolve_target_config_path};
 use crate::packages::{self, Scope, package_name};
@@ -57,8 +58,10 @@ impl Edit {
         opts: &Options,
         action: Action,
         specs: &[String],
+        inputs: &mut std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>,
     ) -> Result<Self> {
         let task = super::resolve_task(config, opts.task.as_deref()).await?;
+        snapshot_task_declarations(task.as_deref().into_iter(), inputs)?;
         if action == Action::Upgrade {
             let scope = selected(config, task.as_deref())
                 .await?
@@ -151,7 +154,17 @@ impl Edit {
                 })
                 .collect::<Result<Vec<_>>>()?
         } else {
-            let mut groups = packages::edit_scopes(&proposed, project, &path).await?;
+            // The proposed document exists only in memory. Document::save
+            // checks its original bytes separately under the publication locks.
+            let mut groups = packages::edit_scopes(&proposed, project, &path, |tasks| {
+                snapshot_task_declarations(
+                    tasks
+                        .values()
+                        .filter(|task| !task.packages.is_empty() && task.config_source != path),
+                    inputs,
+                )
+            })
+            .await?;
             // Adding a child's first declaration shadows its inherited group.
             // Only removal can retire a lock, and only the edited file's own.
             if action == Action::Remove {

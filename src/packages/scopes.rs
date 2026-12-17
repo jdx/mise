@@ -19,7 +19,7 @@ pub async fn lock_scopes(
     config: &Config,
     global: bool,
     local: bool,
-    snapshot: impl FnOnce(&BTreeMap<String, Task>) -> Result<()>,
+    snapshot: impl FnMut(&BTreeMap<String, Task>) -> Result<()>,
 ) -> Result<Vec<Scope>> {
     let project = Scope::project_for(config, global, local)?;
     let globals = if global {
@@ -34,12 +34,14 @@ pub async fn lock_scopes(
         shared_only: !local,
         ..Default::default()
     };
-    // A shared lock can load files hidden by the local task map. The
-    // context cache gives discovery the same map we snapshot here.
-    let tasks = config.tasks_with_context(Some(&context)).await?;
-    snapshot(&tasks)?;
-    let mut groups =
-        collect_scopes(config, project, context, Discovery::Lock { global, local }).await?;
+    let mut groups = collect_scopes(
+        config,
+        project,
+        context,
+        Discovery::Lock { global, local },
+        snapshot,
+    )
+    .await?;
     groups.retain(|scope| scope.global == global && scope.local == local);
     Ok(groups)
 }
@@ -48,6 +50,7 @@ pub async fn edit_scopes(
     config: &Config,
     project: Option<Scope>,
     path: &std::path::Path,
+    snapshot: impl FnMut(&BTreeMap<String, Task>) -> Result<()>,
 ) -> Result<Vec<Scope>> {
     collect_scopes(
         config,
@@ -57,11 +60,16 @@ pub async fn edit_scopes(
             ..Default::default()
         },
         Discovery::Edit(path),
+        snapshot,
     )
     .await
 }
 
-pub async fn install_scopes(config: &Config, monorepo: bool) -> Result<Vec<Scope>> {
+pub async fn install_scopes(
+    config: &Config,
+    monorepo: bool,
+    snapshot: impl FnMut(&BTreeMap<String, Task>) -> Result<()>,
+) -> Result<Vec<Scope>> {
     collect_scopes(
         config,
         Scope::project(config)?,
@@ -70,6 +78,7 @@ pub async fn install_scopes(config: &Config, monorepo: bool) -> Result<Vec<Scope
             ..Default::default()
         },
         Discovery::Install,
+        snapshot,
     )
     .await
 }
@@ -103,6 +112,7 @@ async fn collect_scopes(
     project: Option<Scope>,
     context: TaskLoadContext,
     discovery: Discovery<'_>,
+    mut snapshot: impl FnMut(&BTreeMap<String, Task>) -> Result<()>,
 ) -> Result<Vec<Scope>> {
     let mut result = Vec::new();
     let mut projects = BTreeMap::new();
@@ -212,6 +222,9 @@ async fn collect_scopes(
         } else {
             None
         };
+        for map in tasks.iter().chain(globals.iter()).chain(shared.iter()) {
+            snapshot(map)?;
+        }
         let mut inherited = BTreeSet::new();
         for task in tasks
             .iter()

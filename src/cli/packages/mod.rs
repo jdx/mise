@@ -131,7 +131,8 @@ impl Packages {
             !Settings::get().locked,
             "cannot change native packages in locked mode"
         );
-        let edit = edit::Edit::prepare(&config, &options, action, &specs).await?;
+        let mut inputs = std::collections::BTreeMap::new();
+        let edit = edit::Edit::prepare(&config, &options, action, &specs, &mut inputs).await?;
         let mode = if action == edit::Action::Upgrade {
             Mode::Upgrade
         } else {
@@ -142,6 +143,7 @@ impl Packages {
         if !options.dry_run {
             plan.install().await?;
             plan.publish(&config, || {
+                super::lock::verify_generation_snapshots(inputs.iter())?;
                 edit.document.map_or(Ok(()), edit::Document::save)
             })?;
         }
