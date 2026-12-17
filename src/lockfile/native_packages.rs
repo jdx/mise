@@ -259,7 +259,40 @@ pub(super) fn trusted_inherited_local(config: &Config, path: &Path, locks: &Nati
         .values()
         .any(|groups| groups.keys().any(|key| key != "project"))
     {
-        return false;
+        if !local || config.monorepo_lockfile_root().is_some() {
+            return false;
+        }
+        // Outside a shared lock, an inherited local template can name a
+        // child lock without a child local config. Derive exact task IDs
+        // from the loaded declarations, never from paths in the lock.
+        let definitions = crate::config::collect_task_definitions(&config.config_files, None);
+        let mut allowed = std::collections::BTreeSet::new();
+        for (file, decl) in &config.config_files {
+            if super::is_local_config(file)
+                || crate::config::is_global_config(file)
+                || file.parent() != path.parent()
+                || !trusted(file)
+            {
+                continue;
+            }
+            for task in decl.tasks().into_iter().filter(|t| t.extends.is_some()) {
+                let mut task = task.clone();
+                if crate::config::apply_named_template(&mut task, &definitions).is_ok()
+                    && !task.packages.is_empty()
+                    && let Some(overlay) = task.package_overlay_path.as_deref()
+                    && !crate::config::is_global_config(overlay)
+                    && project_by_name(file).starts_with(project_by_name(overlay))
+                    && file.with_file_name(crate::packages::inherited_local_name(file, overlay))
+                        == path
+                    && trusted(overlay)
+                {
+                    allowed.insert(format!("task:{}", task.name));
+                }
+            }
+        }
+        return locks
+            .values()
+            .all(|groups| groups.keys().all(|id| allowed.contains(id)));
     }
     // Outside a shared monorepo only the loaded config pair can vouch for
     // a stale project group. Never extend this to tools or task groups.

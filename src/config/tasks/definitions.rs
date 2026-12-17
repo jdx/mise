@@ -61,7 +61,7 @@ pub(crate) struct WorkspaceTaskDefaults {
 /// Collect all task templates from the config file hierarchy and task-name defaults from the
 /// selected monorepo root.
 /// Templates from child configs (closer to cwd) override templates from parent configs.
-pub(super) fn collect_task_definitions(
+pub(crate) fn collect_task_definitions(
     config_files: &ConfigMap,
     workspace_graph: Option<&crate::task::workspace::WorkspaceProjectGraph>,
 ) -> TaskDefinitions {

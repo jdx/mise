@@ -419,6 +419,26 @@ fn list_task_include_files(
     )
 }
 
+/// Inspect only local files selected by discovery, without rendering any tasks.
+pub(crate) fn local_task_packages_for_dir(dir: &Path, files: &ConfigMap) -> Result<bool> {
+    let (roots, bounds) = task_includes_and_bounds_for_dir(dir, files)?;
+    let excludes = task_excludes_for_dir(dir, files)?;
+    for root in roots {
+        for path in list_task_include_files(
+            &root,
+            &excludes,
+            bounds.as_deref(),
+            TASK_DIR_ENTRY_LIMIT,
+            |_| true,
+        )? {
+            if crate::task::file_may_declare_packages(&path, &file::read_config_to_string(&path)?) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub(super) async fn load_tasks_includes(
     config: &Arc<Config>,
     root: &Path,

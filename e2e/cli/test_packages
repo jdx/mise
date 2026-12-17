@@ -614,10 +614,33 @@ mkdir -p "$fixtures/broken/.mise/tasks"
   cd "$fixtures/broken"
   echo '[invalid' >broken.toml
   printf '[task_config]\nincludes = [".mise/tasks", "broken.toml"]\n' >mise.toml
-  printf '#!/usr/bin/env bash\n#MISE packages = { test-lib = "*" }\necho check\n' >.mise/tasks/check
+  printf '#!/usr/bin/env bash\necho packages\n' >.mise/tasks/check
   chmod +x .mise/tasks/check
+  assert_succeed "MISE_EXPERIMENTAL=0 mise install --locked"
+  assert_succeed "mise install --locked"
+  printf '#!/usr/bin/env bash\n#MISE packages = { test-lib = "*" }\necho check\n' >.mise/tasks/check
   assert_fail_contains "mise install --locked" "Error parsing task file"
   printf '[task_config]\nincludes = ["tasks.toml", "broken.toml"]\n' >mise.toml
   printf '[check]\npackages = { test-lib = "*" }\nrun = "echo check"\n' >tasks.toml
   assert_fail_contains "mise install --locked" "Error parsing task file"
+  printf '[check]\npackages = {\n' >tasks.toml
+  assert_fail_contains "MISE_EXPERIMENTAL=0 mise install --locked" "Error parsing task file"
+)
+
+# A local template selects a lock beside the child declaring the task.
+mkdir -p "$fixtures/inherited-template/child"
+(
+  cd "$fixtures/inherited-template"
+  printf '[task_templates.lib]\npackages = { test-lib = "*" }\n' >mise.local.toml
+  printf '[tasks.check]\nextends="lib"\nrun="echo inherited"\n' >child/mise.toml
+  cd child
+  assert_succeed "mise lock --local"
+  assert_contains "cat mise.local.lock" "task:check"
+  assert_succeed "mise install --locked"
+  assert_contains "mise run check" "inherited"
+  assert_fail "test -e ../mise.local.lock"
+  # An unrelated task group cannot inherit trust from this template.
+  sed -n '/^\[tools\]/q; /^\[native-packages/,$ { s/task:check/task:other/g; p; }' mise.local.lock >extra
+  cat extra >>mise.local.lock
+  assert_fail_contains "mise install --locked" "missing or stale"
 )

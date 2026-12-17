@@ -4,6 +4,7 @@ use crate::config::{Config, Settings, SettingsExt};
 use crate::task::task_list::GlobalTasks;
 use crate::task::{Task, TaskLoadContext};
 use eyre::Result;
+use itertools::Itertools;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -84,7 +85,7 @@ pub(crate) fn declares_task_packages(config: &Config) -> bool {
 }
 
 /// Check local task directories for package declarations even when disabled.
-/// Avoid loading tasks for an ordinary install with no local task sources.
+/// Avoid loading unrelated tasks for an ordinary install.
 async fn collect_scopes(
     config: &Config,
     project: Option<Scope>,
@@ -111,8 +112,9 @@ async fn collect_scopes(
             .values()
             .any(|(view, _)| declares_task_packages(view));
     // A script header or included TOML can be the only package declaration.
-    // Only fall back after failed discovery if we can rule out local sources.
-    let has_sources = || {
+    // Preflight when disabled, or after failed discovery when enabled.
+    // A failed scan cannot rule out requirements, so keep the load error.
+    let may_declare_packages = || {
         std::iter::once(config)
             .chain(projects.values().map(|(view, _)| view.as_ref()))
             .any(|view| {
@@ -120,18 +122,28 @@ async fn collect_scopes(
                     .clone()
                     .into_iter()
                     .chain(view.config_files.values().map(|cf| cf.config_root()))
+                    .unique()
                     .any(|root| {
-                        crate::config::task_includes_for_dir(&root, &view.config_files)
-                            .map_or(true, |paths| paths.iter().any(|path| path.exists()))
+                        crate::config::local_task_packages_for_dir(&root, &view.config_files)
+                            .unwrap_or(true)
                     })
             })
     };
-    if enabled() || declared || matches!(discovery, Discovery::Lock { .. }) || has_sources() {
+    if enabled()
+        || declared
+        || matches!(discovery, Discovery::Lock { .. })
+        || may_declare_packages()
+    {
         let tasks = match config.tasks_with_context(Some(&context)).await {
             Ok(tasks) => Some(tasks),
             // An unreachable task include must not break a plain install.
             // Leave existing task locks alone, as for tool lock updates.
-            Err(err) if matches!(discovery, Discovery::Install) && !declared && !has_sources() => {
+            Err(err)
+                if matches!(discovery, Discovery::Install)
+                    && enabled()
+                    && !declared
+                    && !may_declare_packages() =>
+            {
                 warn!("skipping task package discovery: failed to load tasks: {err:#}");
                 None
             }

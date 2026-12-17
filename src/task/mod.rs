@@ -78,8 +78,8 @@ pub mod workspace;
 pub(crate) use decl::TaskTomlBoolPresence;
 use file_task::name_from_path;
 pub(crate) use file_task::{
-    file_declares_secrets, file_has_decoded_template, header_declares_secrets,
-    header_has_decoded_template,
+    file_declares_secrets, file_has_decoded_template, file_may_declare_packages,
+    header_declares_secrets, header_has_decoded_template,
 };
 pub use matching::{
     GetMatchingExt, TaskMapEntry, build_task_ref_map, extract_monorepo_path, resolve_task_pattern,
