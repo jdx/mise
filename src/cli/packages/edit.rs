@@ -2,7 +2,7 @@ use super::{Options, selected};
 use crate::cli::lock::snapshot_task_declarations;
 use crate::config::config_file::mise_toml::MiseToml;
 use crate::config::{Config, ConfigPathOptions, resolve_target_config_path};
-use crate::packages::{self, Scope, package_name};
+use crate::packages::{self, Scope, matches_name, package_name};
 use eyre::{Result, ensure, eyre};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -247,16 +247,6 @@ fn check_include(root: &Path, path: &Path) -> Result<()> {
         "cannot edit a hard-linked task include"
     );
     Ok(())
-}
-
-pub(super) fn matches_name(key: &str, requested: &str) -> bool {
-    // Only the Conda provider owns an unqualified native requirement.
-    let conda = |name: &str| !name.contains(':') || name.starts_with("conda:");
-    if conda(key) && conda(requested) {
-        package_name(key).eq_ignore_ascii_case(package_name(requested))
-    } else {
-        key == requested
-    }
 }
 
 fn task_table<'a>(tasks: &'a mut Item, name: &str) -> Result<&'a mut dyn TableLike> {
