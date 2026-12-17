@@ -47,6 +47,10 @@ pub(super) struct Checked {
     /// this run only, and `mise install --verify` needs it too. It is said
     /// in words: no one assignment works in sh, PowerShell and cmd.exe.
     experimental_from_env: bool,
+    /// The environment variable that selected this version, such as
+    /// `MISE_NODE_VERSION`, and its value: `mise install` reinstalls the
+    /// version only where it is set the same way.
+    selected_by: Option<(String, String)>,
     audit: TreeAudit,
 }
 
@@ -79,6 +83,12 @@ pub(super) fn check(config: &Arc<Config>, ts: &Toolset) -> eyre::Result<Option<V
                 install_path: crate::file::display_path(tv.install_path()),
                 lazy: tv.request.options().lazy == Some(true),
                 experimental_from_env,
+                selected_by: match tv.request.source() {
+                    crate::toolset::ToolSource::Environment(var, value) => {
+                        Some((var.clone(), value.clone()))
+                    }
+                    _ => None,
+                },
                 audit: backend.audit_installed_tree(&tv),
             })
             .collect(),
@@ -129,10 +139,17 @@ impl Checked {
     /// `cmd`, a command in backticks, with the `experimental` this run took
     /// from the environment.
     fn run(&self, cmd: &str) -> String {
+        let mut env = Vec::new();
         if self.experimental_from_env {
-            format!("{cmd} with `MISE_EXPERIMENTAL` set to 1")
-        } else {
+            env.push("`MISE_EXPERIMENTAL` set to 1".to_string());
+        }
+        if let Some((var, value)) = &self.selected_by {
+            env.push(format!("`{var}` set to `{value}`"));
+        }
+        if env.is_empty() {
             cmd.to_string()
+        } else {
+            format!("{cmd} with {}", env.join(" and "))
         }
     }
 
@@ -283,6 +300,7 @@ pub(super) fn checked(tool: &str, version: &str, audit: TreeAudit) -> Checked {
         install_path: format!("~/.local/share/mise/installs/{tool}/{version}"),
         lazy: false,
         experimental_from_env: false,
+        selected_by: None,
         audit,
     }
 }
@@ -499,5 +517,19 @@ mod tests {
         ] {
             assert!(!is_plain(value), "{value}");
         }
+    }
+
+    #[test]
+    fn the_repair_keeps_a_version_selected_by_the_environment() {
+        let mut c = checked("node", "20.1.0", differs());
+        c.experimental_from_env = true;
+        c.selected_by = Some(("MISE_NODE_VERSION".into(), "20".into()));
+        assert!(
+            c.error().unwrap().ends_with(
+                "run `mise install --verify` with `MISE_EXPERIMENTAL` set to 1 and `MISE_NODE_VERSION` set to `20` to reinstall it"
+            ),
+            "{}",
+            c.error().unwrap()
+        );
     }
 }
