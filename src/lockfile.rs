@@ -1242,6 +1242,16 @@ pub struct SidecarRef {
 }
 
 impl Lockfile {
+    /// The directories the entries' dependency graphs are recorded in,
+    /// including those of graphs resolved again in place of a recorded one.
+    fn sidecar_dirs(&self) -> impl Iterator<Item = &Path> {
+        self.tools.values().flatten().flat_map(|entry| {
+            let uv = entry.uv.as_ref().and_then(|graph| graph.dir());
+            let aube = entry.aube.as_ref().and_then(|graph| graph.dir());
+            uv.into_iter().chain(aube)
+        })
+    }
+
     /// Sidecar directories the entries reference, in lockfile order. Legacy
     /// inline graphs have no directory yet and are not listed.
     pub fn sidecar_refs(&self) -> Vec<SidecarRef> {
@@ -1279,19 +1289,54 @@ impl Lockfile {
     }
 }
 
+/// Where mise keeps the sidecars of the lockfile at `target`, which is not
+/// followed if it is a symlink: the directory its entries record, or
+/// [`sidecar_root`] for a lockfile that records none.
+pub fn recorded_sidecar_dir(target: &Path) -> PathBuf {
+    match Lockfile::read(target) {
+        Ok(lockfile) => graph::recorded_sidecar_root(target, lockfile.sidecar_dirs()),
+        Err(_) => sidecar_root(target),
+    }
+}
+
+/// The directory holding the graphs of the lockfile at `source`, which a
+/// monorepo migration empties once they are merged into the root lockfile, or
+/// `None` when they are in a directory another lockfile uses by default.
+fn migrated_sidecar_dir(source: &Path) -> Option<PathBuf> {
+    match Lockfile::read(source) {
+        Ok(lockfile) => graph::owned_sidecar_root(source, lockfile.sidecar_dirs()),
+        Err(_) => Some(sidecar_root(source)),
+    }
+}
+
 /// Where mise keeps the sidecars of a lockfile. A symlinked lockfile keeps
 /// them beside its target, as [`Lockfile::read`] does.
 pub fn sidecar_dir_for(lockfile: &Path) -> Result<PathBuf> {
+    Ok(sidecar_dir_and_link(lockfile)?.0)
+}
+
+/// [`sidecar_dir_for`], or `None` when the directory is reached through a
+/// symlink below the lockfile's directory. mise neither reads nor writes
+/// graphs through such a link, so nothing there belongs to the lockfile.
+pub fn contained_sidecar_dir_for(lockfile: &Path) -> Result<Option<PathBuf>> {
+    let (root, linked) = sidecar_dir_and_link(lockfile)?;
+    Ok((!linked).then_some(root))
+}
+
+fn sidecar_dir_and_link(lockfile: &Path) -> Result<(PathBuf, bool)> {
     let target = if lockfile.is_symlink() {
         fs::canonicalize(lockfile)?
     } else {
         lockfile.to_path_buf()
     };
-    Ok(if target.is_absolute() {
-        sidecar_root(&target)
+    let root = recorded_sidecar_dir(&target);
+    let linked = symlink_below(target.parent().unwrap_or(Path::new(".")), &root).is_some();
+    let root = if root.is_absolute() {
+        root
     } else {
-        env::current_dir()?.join(sidecar_root(&target))
-    })
+        env::current_dir()?.join(root)
+    };
+    Ok((root, linked))
 }
 
 impl Default for Lockfile {
@@ -3344,7 +3389,12 @@ impl Lockfile {
 
         // Write tools section
         let mut tools = toml::Table::new();
-        let mut sidecars = graph::SidecarWrites::new(path);
+        // The lockfile on disk also says where its graphs are kept: a version
+        // bump drops the only entry that recorded the layout.
+        let on_disk = Lockfile::read(path).unwrap_or_default();
+        let mut sidecars =
+            graph::SidecarWrites::keeping(path, self.sidecar_dirs().chain(on_disk.sidecar_dirs()));
+        sidecars.reserve_neighbours(path);
         for entry in self.tools.values().flatten() {
             if let Some(graph) = &entry.uv {
                 sidecars.reserve(graph);
@@ -4832,9 +4882,11 @@ fn migrate_monorepo_lockfiles_inner(
         if !source.exists() {
             continue;
         }
+        // Read before the source lockfile is removed.
+        let source_sidecars = migrated_sidecar_dir(source);
         if generated_targets.is_some_and(|targets| targets.contains(target)) {
             fs::remove_file(source)?;
-            remove_migrated_sidecars(source, target)?;
+            remove_migrated_sidecars(source, source_sidecars.clone(), target)?;
             migrated += 1;
             continue;
         }
@@ -4888,7 +4940,7 @@ fn migrate_monorepo_lockfiles_inner(
         {
             return Err(err.into());
         }
-        remove_migrated_sidecars(source, target)?;
+        remove_migrated_sidecars(source, source_sidecars.clone(), target)?;
         migrated += 1;
     }
 
@@ -4903,17 +4955,23 @@ fn migrate_monorepo_lockfiles_inner(
 }
 
 /// Remove legacy graphs only after publication, retaining any dangling pointers.
-fn remove_migrated_sidecars(source: &Path, target: &Path) -> Result<()> {
-    let root = graph::sidecar_root(source);
-    if root == graph::sidecar_root(target) {
+/// `root` is the directory holding the source lockfile's graphs, from
+/// [`migrated_sidecar_dir`]; `None` leaves them in place.
+fn remove_migrated_sidecars(source: &Path, root: Option<PathBuf>, target: &Path) -> Result<()> {
+    let Some(root) = root else {
+        return Ok(());
+    };
+    let root = root.as_path();
+    if graph::absolute(root) == graph::absolute(&recorded_sidecar_dir(target)) {
         return Ok(());
     }
     let published = Lockfile::read(target)?;
-    let mut cleanup = graph::SidecarWrites::new(source);
+    let mut cleanup = graph::SidecarWrites::with_root(source, root.to_path_buf());
     // A legacy root reached through a symlink is not part of this project.
     if cleanup.root_is_linked() {
         return Ok(());
     }
+    cleanup.reserve_neighbours(source);
     for entry in published.tools.values().flatten() {
         if let Some(graph) = &entry.uv {
             cleanup.reserve(graph);
@@ -4927,7 +4985,7 @@ fn remove_migrated_sidecars(source: &Path, target: &Path) -> Result<()> {
     cleanup.collect_garbage();
     cleanup.prune()?;
     // Remove an empty legacy root, but retain roots containing sibling lockfiles.
-    match fs::remove_dir(&root) {
+    match fs::remove_dir(root) {
         Ok(()) => {}
         Err(error)
             if matches!(
