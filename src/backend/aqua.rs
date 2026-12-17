@@ -4495,7 +4495,9 @@ impl AquaBackend {
                 &extract_opts,
             )?;
             #[cfg(unix)]
-            Self::rebase_embedded_guest_rootfs_links(&install_path, pkg)?;
+            if !crate::backend::static_helpers::unpacks_for_windows() {
+                Self::rebase_embedded_guest_rootfs_links(&install_path, pkg)?;
+            }
             file::ensure_symlinks_stay_within(&install_path)?;
             make_executable = true;
         } else if let AquaPackageType::GithubContent = pkg.package_type() {
@@ -4525,7 +4527,9 @@ impl AquaBackend {
                 &extract_opts,
             )?;
             #[cfg(unix)]
-            Self::rebase_embedded_guest_rootfs_links(&install_path, pkg)?;
+            if !crate::backend::static_helpers::unpacks_for_windows() {
+                Self::rebase_embedded_guest_rootfs_links(&install_path, pkg)?;
+            }
             // The bins are chmodded and linked by name below, which would
             // follow a link the archive shipped out of the install directory.
             file::ensure_symlinks_stay_within(&install_path)?;
@@ -4554,13 +4558,20 @@ impl AquaBackend {
             srcs = Self::rename_installed_links(srcs, rename, &install_path)?;
         }
         for link in &srcs {
-            if link.src != link.dst && link.src.exists() {
+            // The case-aware `exists`: a source Windows finds only by folding
+            // case stops `mise lock` from recording a Windows digest without
+            // the link.
+            if link.src != link.dst && crate::backend::static_helpers::exists(&link.src) {
                 Self::create_file_link(link)?;
             }
         }
 
+        // A Windows install runs a jar through its association and writes no shell
+        // launcher; nor does `mise lock` laying one out on a Unix host.
         #[cfg(unix)]
-        Self::wrap_jar_bins(&srcs, filename)?;
+        if !crate::backend::static_helpers::unpacks_for_windows() {
+            Self::wrap_jar_bins(&srcs, filename)?;
+        }
 
         // Bionic provides no glibc or musl loader, so an asset that names no
         // libc can still be linked against one and die at exec. The interpreter
@@ -4940,7 +4951,8 @@ impl AquaBackend {
                         let name = name.to_lowercase();
                         let new_name = new_name.to_lowercase();
                         name == new_name
-                            || (cfg!(windows) && without_windows_exe_suffix(&name) == new_name)
+                            || (crate::backend::static_helpers::unpacks_for_windows()
+                                && without_windows_exe_suffix(&name) == new_name)
                     }) =>
                     {
                         bail!(
@@ -5220,7 +5232,10 @@ impl AquaBackend {
             return Ok(());
         }
 
-        if link.hard || (cfg!(windows) && link.explicit_link) {
+        // A Windows install copies or hard links; so does `mise lock` laying
+        // one out on another host.
+        let for_windows = crate::backend::static_helpers::unpacks_for_windows();
+        if link.hard || (for_windows && link.explicit_link) {
             if link.dst.is_dir() {
                 return Err(eyre!(
                     "destination is a directory, cannot create hard link: {}",
@@ -5242,7 +5257,7 @@ impl AquaBackend {
             return Ok(());
         }
 
-        if cfg!(windows) {
+        if for_windows {
             file::copy(&link.src, &link.dst)?;
         } else {
             let target = link

@@ -219,16 +219,17 @@ pub(crate) fn recordable(
         && backend.install_tree_skipped(tv).is_none()
 }
 
-/// Whether `backend` records a tree for `tv` on `target`: a Windows target
-/// only for a backend whose Windows layout is checked
-/// ([`crate::backend::Backend::records_windows_install_tree`]).
+/// Whether `backend` records a tree for `tv` on `target`. A Windows target
+/// counts like any other: each backend's [`unpack_artifacts`] lays out a
+/// Windows install as an install on Windows does, on every host.
+///
+/// [`unpack_artifacts`]: crate::backend::Backend::unpack_artifacts
 pub(crate) fn covers(
     backend: &(impl crate::backend::Backend + ?Sized),
     tv: &crate::toolset::ToolVersion,
     target: &PlatformTarget,
 ) -> bool {
     backend.records_install_tree_on(tv, target)
-        && (Rule::for_target(target) == Rule::Unix || backend.records_windows_install_tree())
 }
 
 /// Whether `info` is an entry for a tool built from its source (`install =

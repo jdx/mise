@@ -832,8 +832,9 @@ an install on Windows and `mise lock` on Linux or macOS compute the same way.
 Windows has no executable bits, and an install there copies the files other
 platforms link (the `.mise-bins` entries `filter_bins` makes), so the Windows
 digest leaves executable bits out and counts a symlink as the file it points
-to. mise on Windows records only Windows entries: it can't make the
-executable bits and symlinks a Linux or macOS install has. `mise lock` picks
+to. A Windows machine that may not make symlinks writes that copy in
+place of a symlink a tar archive holds, so its install matches too. mise on
+Windows records only Windows entries: it can't make the executable bits and symlinks a Linux or macOS install has. `mise lock` picks
 a Windows install's programs (for `bin`, `rename_exe` and `filter_bins`) by
 the default
 [`windows_executable_extensions`](/configuration/settings.html#windows_executable_extensions),
@@ -952,8 +953,6 @@ Some tools are not covered and are reported as not verified:
 - A `node` built from source (`install = "source"` in `mise.lock`), since a
   build leaves different files on each machine.
 - Tools with a `postinstall` hook, since the hook changes the files.
-- Windows entries of backends other than `github`, `gitlab` and `forgejo`,
-  whose Windows layout is not checked yet.
 - Linux and macOS entries, when you run `mise lock` on Windows.
 - Entries locked with the deprecated
   [`lockfile_mode = "merge"`](/configuration/settings.html#lockfile_mode), which
@@ -963,7 +962,8 @@ Some tools are not covered and are reported as not verified:
 
 `node` and `go` record a digest for each platform whose prebuilt archive
 mise installs: the archive's top directory, plus the `bin/npm` wrapper of
-[`node.npm_shim`](/configuration/settings.html#node.npm_shim) for node.
+[`node.npm_shim`](/configuration/settings.html#node.npm_shim) for node on
+platforms other than Windows, where mise adds no wrapper.
 `node.npm_shim = false` is part of the options fingerprint. `mise lock` asks
 mise-versions for lists of archives from the default download hosts only;
 with [`node.mirror_url`](/configuration/settings.html#node.mirror_url) or

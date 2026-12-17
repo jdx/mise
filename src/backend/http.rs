@@ -1088,10 +1088,7 @@ impl HttpBackend {
         file::copy(file_path, &dest_file)?;
 
         file::make_executable(&dest_file)?;
-        #[cfg(windows)]
-        if let Some(interpreter) = opts.windows_script_interpreter() {
-            write_windows_script_launcher(&dest_file, &interpreter)?;
-        }
+        write_windows_script_launcher(&dest_file, opts.windows_script_interpreter())?;
         Ok(ExtractionType::RawFile { filename })
     }
 
@@ -1124,8 +1121,10 @@ impl HttpBackend {
                 let bin_path = render_bin_path(&bin_path_template, tv)?;
                 dest.join(&bin_path)
             } else {
+                // Case-aware, as in discover_bin_paths: a `Bin` only Windows
+                // finds stops `mise lock` from recording a Windows digest.
                 let bin_dir = dest.join("bin");
-                if bin_dir.is_dir() {
+                if crate::backend::static_helpers::exists(&bin_dir) && bin_dir.is_dir() {
                     bin_dir
                 } else {
                     dest.to_path_buf()
@@ -1623,7 +1622,6 @@ impl HttpBackend {
     }
 }
 
-#[cfg(any(windows, test))]
 fn windows_script_launcher(script: &Path, interpreter: &str) -> Result<(PathBuf, String)> {
     ensure_plain_bin_name("windows_script_interpreter", interpreter)?;
     if interpreter.is_empty()
@@ -1650,10 +1648,41 @@ fn windows_script_launcher(script: &Path, interpreter: &str) -> Result<(PathBuf,
     Ok((launcher, body))
 }
 
-#[cfg(windows)]
-fn write_windows_script_launcher(script: &Path, interpreter: &str) -> Result<()> {
-    let (launcher, body) = windows_script_launcher(script, interpreter)?;
+/// Write the `.cmd` launcher a Windows install runs `script` through, when
+/// it has an interpreter and the install is laid out for Windows: on Windows,
+/// and when `mise lock` lays out a Windows install on another host.
+fn write_windows_script_launcher(script: &Path, interpreter: Option<String>) -> Result<()> {
+    let Some(interpreter) =
+        interpreter.filter(|_| crate::backend::static_helpers::unpacks_for_windows())
+    else {
+        return Ok(());
+    };
+    let (launcher, body) = windows_script_launcher(script, &interpreter)?;
     file::write(launcher, body)
+}
+
+/// The first of `dirs` that holds `name`, by the case-aware `exists`: a
+/// `filter_bins` name that matches a file only by case, which Windows finds
+/// and this host does not, stops `mise lock` from recording a Windows digest.
+fn find_bin_source(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    dirs.iter()
+        .map(|dir| dir.join(name))
+        .find(|src| crate::backend::static_helpers::exists(src))
+}
+
+/// The file a `.mise-bins` entry for `src` is made from. A Windows entry is a
+/// copy, which cannot dangle, and its source record has to be spelled through
+/// the install path, so only an install laid out for elsewhere resolves the
+/// link; `mise lock` lays out a Windows install as Windows does on any host.
+/// `bin_path = "."` leaves `.` components, which a source record rejects.
+fn mise_bins_source(src: PathBuf) -> PathBuf {
+    if crate::backend::static_helpers::unpacks_for_windows() {
+        src.components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+            .collect::<PathBuf>()
+    } else {
+        dunce::canonicalize(&src).unwrap_or(src)
+    }
 }
 
 /// Returns install-time-only option keys for HTTP backend.
@@ -2221,8 +2250,11 @@ impl HttpBackend {
             return Ok(vec![install_path.join(bin_path)]);
         }
 
+        // These lookups go through the case-aware `exists`, so that a name
+        // only Windows finds (`Bin` for `bin`) stops `mise lock` from recording
+        // a Windows digest laid out as this host finds it.
         let bin_dir = install_path.join("bin");
-        if bin_dir.exists() {
+        if crate::backend::static_helpers::exists(&bin_dir) {
             return Ok(vec![bin_dir]);
         }
 
@@ -2231,7 +2263,7 @@ impl HttpBackend {
         if let Ok(entries) = std::fs::read_dir(&install_path) {
             for entry in entries.flatten() {
                 let sub_bin = entry.path().join("bin");
-                if entry.path().is_dir() && sub_bin.exists() {
+                if entry.path().is_dir() && crate::backend::static_helpers::exists(&sub_bin) {
                     paths.push(sub_bin);
                 }
             }
@@ -2240,6 +2272,9 @@ impl HttpBackend {
         if paths.is_empty() {
             Ok(vec![install_path])
         } else {
+            // By name, not in the order the filesystem lists them, so every host
+            // takes a `filter_bins` name found in two of them from the same one.
+            paths.sort();
             Ok(paths)
         }
     }
@@ -2258,7 +2293,10 @@ impl HttpBackend {
         let mut src_dirs = Self::discover_bin_paths(opts, tv)?;
         // The documented lookup: `bin_path`, then `bin/`, then the install root.
         let bin_dir = install_path.join("bin");
-        if bin_dir.is_dir() && !src_dirs.contains(&bin_dir) {
+        if crate::backend::static_helpers::exists(&bin_dir)
+            && bin_dir.is_dir()
+            && !src_dirs.contains(&bin_dir)
+        {
             src_dirs.push(bin_dir);
         }
         if !src_dirs.contains(&install_path) {
@@ -2273,11 +2311,7 @@ impl HttpBackend {
                 warn!("filter_bins: '{bin_name}' must be a plain file name, skipping");
                 continue;
             }
-            let Some(src) = src_dirs
-                .iter()
-                .map(|dir| dir.join(&bin_name))
-                .find(|src| src.exists())
-            else {
+            let Some(src) = find_bin_source(&src_dirs, &bin_name) else {
                 warn!(
                     "Could not find binary '{bin_name}' in install directories. Available paths: {src_dirs:?}"
                 );
@@ -2285,17 +2319,7 @@ impl HttpBackend {
             };
             // Link the real file: a link through this install's path would dangle for
             // another tool sharing the extraction once this one is uninstalled.
-            // A Windows entry is a copy, which cannot dangle, and its source record has
-            // to be spelled through the install path, so only Unix resolves the link.
-            // `bin_path = "."` leaves `.` components, which a source record rejects.
-            let src = if cfg!(windows) {
-                src.components()
-                    .filter(|c| !matches!(c, std::path::Component::CurDir))
-                    .collect::<PathBuf>()
-            } else {
-                dunce::canonicalize(&src).unwrap_or(src)
-            };
-            wanted.push((bin_name, src));
+            wanted.push((bin_name, mise_bins_source(src)));
         }
 
         // The sources must outlive the rebuild below.
@@ -2546,6 +2570,115 @@ mod tests {
             assert_ne!(launcher, script);
         }
         assert!(windows_script_launcher(Path::new("tool.js"), "node & echo injected").is_err());
+    }
+
+    fn platform_target(platform: &str) -> crate::backend::platform_target::PlatformTarget {
+        crate::backend::platform_target::PlatformTarget::new(
+            crate::platform::Platform::parse(platform).unwrap(),
+        )
+    }
+
+    /// `mise lock` on any host writes the launcher a Windows install has, and
+    /// none for another platform.
+    #[test]
+    fn script_launcher_follows_the_unpack_target() {
+        use crate::backend::static_helpers::for_target;
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("tool.js");
+        std::fs::write(&script, "console.log(1)").unwrap();
+        let launcher = tmp.path().join("tool.js.cmd");
+        for_target(&platform_target("linux-x64"), || {
+            write_windows_script_launcher(&script, Some("node".into()))
+        })
+        .unwrap();
+        assert!(!launcher.exists());
+        for_target(&platform_target("windows-x64"), || {
+            write_windows_script_launcher(&script, None)
+        })
+        .unwrap();
+        assert!(!launcher.exists());
+        for_target(&platform_target("windows-x64"), || {
+            write_windows_script_launcher(&script, Some("node".into()))
+        })
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&launcher).unwrap(),
+            "@echo off\r\nnode \"%~dp0tool.js\" %*\r\n"
+        );
+    }
+
+    /// Nested `bin` directories come in name order, whatever order the
+    /// filesystem lists them in, so a `filter_bins` name two of them hold
+    /// resolves to the same file on every host.
+    #[test]
+    fn nested_bin_dirs_come_in_name_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let install = tmp.path().join("1.0.0");
+        for dir in ["zeta", "alpha", "mid"] {
+            std::fs::create_dir_all(install.join(dir).join("bin")).unwrap();
+        }
+        let mut tv = http_test_tv_with_installs("1.0.0", None);
+        tv.install_path = Some(install.clone());
+        tv.install_path_is_exact = true;
+        let raw_opts = ToolVersionOptions::default();
+        let opts = HttpOptions::new(&raw_opts);
+        assert_eq!(
+            HttpBackend::discover_bin_paths(&opts, &tv).unwrap(),
+            ["alpha", "mid", "zeta"].map(|dir| install.join(dir).join("bin"))
+        );
+    }
+
+    /// A `filter_bins` name that matches only by case is found where the
+    /// filesystem folds case and is flagged for a Windows target where it does
+    /// not, so `mise lock` records no Windows digest a Windows install misses.
+    #[test]
+    fn filter_bins_lookup_flags_a_case_only_match_for_windows() {
+        use crate::backend::static_helpers::{for_target, unpack_depends_on_case};
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("Foo.exe"), "x").unwrap();
+        let dirs = [tmp.path().to_path_buf()];
+        let exact = for_target(&platform_target("windows-x64"), || {
+            (find_bin_source(&dirs, "Foo.exe"), unpack_depends_on_case())
+        });
+        assert_eq!(exact, (Some(tmp.path().join("Foo.exe")), false));
+        if tmp.path().join("foo.exe").exists() {
+            return; // this filesystem folds case, as Windows does
+        }
+        let folded = for_target(&platform_target("windows-x64"), || {
+            (find_bin_source(&dirs, "foo.exe"), unpack_depends_on_case())
+        });
+        assert_eq!(folded, (None, true));
+        let linux = for_target(&platform_target("linux-x64"), || {
+            (find_bin_source(&dirs, "foo.exe"), unpack_depends_on_case())
+        });
+        assert_eq!(linux, (None, false));
+    }
+
+    /// A Windows install copies a `.mise-bins` entry from the path `bin_path`
+    /// names, link or not, and records that path; `mise lock` on any host does
+    /// the same. Elsewhere the entry links the real file.
+    #[cfg(unix)]
+    #[test]
+    fn mise_bins_source_follows_the_unpack_target() {
+        use crate::backend::static_helpers::for_target;
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("real.exe"), "x").unwrap();
+        std::os::unix::fs::symlink("real.exe", bin.join("foo.exe")).unwrap();
+        let named = tmp.path().join(".").join("bin").join("foo.exe");
+        assert_eq!(
+            for_target(&platform_target("windows-x64"), || mise_bins_source(
+                named.clone()
+            )),
+            bin.join("foo.exe")
+        );
+        assert_eq!(
+            for_target(&platform_target("linux-x64"), || mise_bins_source(
+                named.clone()
+            )),
+            dunce::canonicalize(bin.join("real.exe")).unwrap()
+        );
     }
 
     #[test]

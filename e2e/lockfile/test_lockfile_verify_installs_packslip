@@ -22,11 +22,11 @@ touch mise.lock
 
 mise install
 assert_contains "cat mise.lock" 'tree = "v1-sha256:'
-assert_not_contains "grep -A6 'platforms.windows-x64\"\]' mise.lock" "tree ="
+assert_contains "grep -A6 'platforms.windows-x64\"\]' mise.lock" 'tree = "windows-v1-sha256:'
 
 missing=$(awk '
   /^\[tools\."packslip:github.com\/jdx\/packslip"\."platforms\./ {
-    if (platform != "" && platform !~ /^windows/ && !has_tree) print platform
+    if (platform != "" && !has_tree) print platform
     platform = $0
     sub(/^.*platforms\./, "", platform)
     sub(/".*$/, "", platform)
@@ -34,14 +34,14 @@ missing=$(awk '
     next
   }
   /^\[/ {
-    if (platform != "" && platform !~ /^windows/ && !has_tree) print platform
+    if (platform != "" && !has_tree) print platform
     platform = ""
     has_tree = 0
     next
   }
   /^tree = / { has_tree = 1 }
   END {
-    if (platform != "" && platform !~ /^windows/ && !has_tree) print platform
+    if (platform != "" && !has_tree) print platform
   }
 ' mise.lock)
 assert_empty "printf '%s' \"$missing\""
@@ -50,7 +50,7 @@ trees=$(grep '^tree = ' mise.lock | sort)
 sed -i.bak '/^tree = /d' mise.lock
 mise lock
 assert "grep '^tree = ' mise.lock | sort" "$trees"
-assert_not_contains "grep -A6 'platforms.windows-x64\"\]' mise.lock" "tree ="
+assert_contains "grep -A6 'platforms.windows-x64\"\]' mise.lock" 'tree = "windows-v1-sha256:'
 
 assert_contains "mise install 2>&1" "1 installed tool matches mise.lock"
 

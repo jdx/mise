@@ -14,7 +14,7 @@ export MISE_LOCKFILE_MODE=generate
 
 cat <<EOF >mise.toml
 [settings]
-lockfile_platforms = ["linux-x64", "linux-arm64", "macos-arm64"]
+lockfile_platforms = ["linux-x64", "linux-arm64", "macos-arm64", "windows-x64"]
 
 [tools]
 node = "22.12.0"
@@ -23,9 +23,10 @@ EOF
 touch mise.lock
 
 mise install
-# Each tool has its own tree on each platform.
-assert "grep -c '^tree = ' mise.lock" "6"
-assert "grep '^tree = ' mise.lock | sort -u | wc -l | tr -d ' '" "6"
+# Each tool has its own tree on each platform, Windows included.
+assert "grep -c '^tree = ' mise.lock" "8"
+assert "grep '^tree = ' mise.lock | sort -u | wc -l | tr -d ' '" "8"
+assert "grep -c '^tree = \"windows-v1-sha256:' mise.lock" "2"
 trees=$(grep '^tree = ' mise.lock | sort)
 
 # `mise lock` on its own records the same trees, from the archives or from
@@ -40,7 +41,7 @@ awk '/^tree_source = / { next } { print } /^tree = / { print "tree_source = \"mi
 mv mise.lock.new mise.lock
 mise install --force
 assert "grep '^tree = ' mise.lock | sort" "$trees"
-assert "grep -c '^tree_source = ' mise.lock" "4"
+assert "grep -c '^tree_source = ' mise.lock" "6"
 
 # node is not checked, and a changed file stays.
 node_path=$(mise where node)

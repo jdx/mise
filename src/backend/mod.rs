@@ -2027,15 +2027,6 @@ pub trait Backend: Debug + Send + Sync {
         true
     }
 
-    /// Whether [`Self::unpack_artifacts`] lays out a Windows install as an
-    /// install on Windows does, on every host, so that its tree digest can be
-    /// recorded for a Windows target. Each backend opts in once that is
-    /// checked: Windows copies what other platforms link and finds files
-    /// whatever their case ([`crate::install_tree`]).
-    fn records_windows_install_tree(&self) -> bool {
-        false
-    }
-
     /// [`Self::records_install_tree`] for an install on `target`, for a backend
     /// whose answer depends on the platform.
     fn records_install_tree_on(&self, tv: &ToolVersion, _target: &PlatformTarget) -> bool {

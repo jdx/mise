@@ -1566,3 +1566,156 @@ fn test_untar_error_names_the_hard_link_that_failed() {
         "{err}"
     );
 }
+
+fn unavailable(links: &[(&str, &str)]) -> UnavailableSymlinks {
+    links
+        .iter()
+        .map(|(path, target)| {
+            let key = windows_name_key(Path::new(path)).unwrap();
+            (key, (PathBuf::from(path), PathBuf::from(target)))
+        })
+        .collect()
+}
+
+/// A symlink Windows refuses to make becomes a copy of the file it names when that is a file
+/// in the archive, and is left out otherwise.
+#[test]
+fn test_unavailable_symlinks_are_copied_from_files_in_the_archive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    fs::create_dir_all(root.join("bin")).unwrap();
+    fs::write(root.join("bin/real.exe"), "program").unwrap();
+    fs::write(tmp.path().join("outside"), "secret").unwrap();
+    let links = unavailable(&[
+        ("bin/foo.exe", "real.exe"),
+        ("bin/sub/bar.exe", "../real.exe"),
+        ("alias.exe", "bin/./real.exe"),
+        ("bin/dir", "."),
+        ("bin/missing", "nothing.exe"),
+        ("bin/up", "../../outside"),
+        ("bin/abs", "/etc/passwd"),
+        ("loop-a", "loop-b"),
+        ("loop-b", "loop-a"),
+    ]);
+    copy_unavailable_symlinks(&root, &links, u64::MAX).unwrap();
+    for copy in ["bin/foo.exe", "bin/sub/bar.exe", "alias.exe"] {
+        assert_eq!(
+            fs::read_to_string(root.join(copy)).unwrap(),
+            "program",
+            "{copy}"
+        );
+    }
+    for missing in [
+        "bin/dir",
+        "bin/missing",
+        "bin/up",
+        "bin/abs",
+        "loop-a",
+        "loop-b",
+    ] {
+        assert!(
+            fs::symlink_metadata(root.join(missing)).is_err(),
+            "{missing}"
+        );
+    }
+}
+
+/// A link to another unavailable link is copied from the file that one names, in either
+/// order, and not from a file the other link replaces.
+#[test]
+fn test_unavailable_symlink_chains_are_copied_from_their_last_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("real.exe"), "new").unwrap();
+    // An earlier entry left a file at `b.exe`, which the link at `b.exe` replaces.
+    fs::write(root.join("b.exe"), "old").unwrap();
+    let links = unavailable(&[
+        ("a.exe", "b.exe"),
+        ("b.exe", "c.exe"),
+        ("c.exe", "real.exe"),
+    ]);
+    copy_unavailable_symlinks(root, &links, u64::MAX).unwrap();
+    for copy in ["a.exe", "b.exe", "c.exe"] {
+        assert_eq!(
+            fs::read_to_string(root.join(copy)).unwrap(),
+            "new",
+            "{copy}"
+        );
+    }
+}
+
+/// A long chain is followed once, not once per link.
+#[test]
+fn test_a_long_unavailable_symlink_chain_is_followed_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("end"), "").unwrap();
+    let names: Vec<(String, String)> = (0..2000)
+        .map(|i| {
+            (
+                format!("l{i}"),
+                if i == 1999 {
+                    "end".into()
+                } else {
+                    format!("l{}", i + 1)
+                },
+            )
+        })
+        .collect();
+    let pairs: Vec<(&str, &str)> = names
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let links = unavailable(&pairs);
+    let mut sources = HashMap::new();
+    for key in links.keys() {
+        assert_eq!(
+            link_source(&links, key, &mut sources),
+            Some(PathBuf::from("end"))
+        );
+    }
+    assert_eq!(sources.len(), 2000);
+}
+
+/// Copies past the limit fail the extraction rather than leave a program out.
+#[test]
+fn test_unavailable_symlink_copies_past_the_limit_fail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("real.exe"), "0123456789").unwrap();
+    let links = unavailable(&[("a.exe", "real.exe"), ("b.exe", "real.exe")]);
+    assert!(copy_unavailable_symlinks(root, &links, 15).is_err());
+}
+
+/// A later entry drops a queued link at its path, in any case, or at a directory above it.
+#[test]
+fn test_later_entries_replace_unavailable_symlinks() {
+    let mut links = unavailable(&[
+        ("bin/tool.exe", "old.exe"),
+        ("lib", "other"),
+        ("bin/other.exe", "old.exe"),
+    ]);
+    forget_replaced_symlinks(&mut links, Path::new("./bin/Tool.exe"));
+    forget_replaced_symlinks(&mut links, Path::new("lib/x.dll"));
+    let left: Vec<&PathBuf> = links.values().map(|(path, _)| path).collect();
+    assert_eq!(left, vec![&PathBuf::from("bin/other.exe")]);
+}
+
+/// Names are compared as NTFS compares them.
+#[test]
+fn test_windows_name_key() {
+    let key = |path: &str| windows_name_key(Path::new(path));
+    assert_eq!(key("./bin/Tool.exe"), key("bin/tool.exe"));
+    assert_eq!(key("bin/ς.exe"), key("bin/σ.exe"));
+    assert_ne!(key("ß"), key("SS"));
+    assert_eq!(key("../x"), None);
+}
+
+#[test]
+fn test_resolve_in_archive() {
+    let resolve = |dir: &str, target: &str| resolve_in_archive(Path::new(dir), Path::new(target));
+    assert_eq!(resolve("a/b", "../c"), Some(PathBuf::from("a/c")));
+    assert_eq!(resolve("", "./c"), Some(PathBuf::from("c")));
+    assert_eq!(resolve("a", "../../c"), None);
+    assert_eq!(resolve("a", "/c"), None);
+}
