@@ -25,6 +25,9 @@ See <https://mise.jdx.dev/dev-tools/packslip-resources.html#declared-skills>
 
 ## Flags
 - **`-g --global`** — Only upgrade the skills of the global config
+- **`-b --bump`** — Move each `version` to the newest release first, keeping its precision
+
+  Like `mise upgrade --bump` for tools: `"2.12"` becomes `"2.17"` and the new release is fetched. Writes the config file that declares the skill.
 - **`-n --dry-run`** — Show what would change without changing anything
 - **`--minimum-release-age <MINIMUM_RELEASE_AGE>`** — Only move to commits made before this date or older than this duration
 

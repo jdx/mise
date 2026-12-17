@@ -225,7 +225,7 @@ impl Outdated {
                 ConfigScope::LocalOnly => SkillsScope::Project,
                 ConfigScope::All => SkillsScope::Active,
             };
-            crate::skills::outdated_declared(&config, scope).await?
+            crate::skills::outdated_declared(&config, scope, self.bump).await?
         } else {
             Default::default()
         };
@@ -330,7 +330,7 @@ impl From<OutdatedSkill> for SkillRow {
             name: format!("skill:{}", skill.name),
             requested: skill.requested,
             current: skill.current,
-            bump: None,
+            bump: skill.bump,
             latest: skill.latest,
             source: ToolSource::MiseToml(skill.config),
         }
