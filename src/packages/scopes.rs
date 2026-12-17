@@ -122,8 +122,10 @@ async fn collect_scopes(
                 Discovery::Install | Discovery::Edit { .. } => Scope::project(&view)?,
             };
             result.extend(roots.clone());
-            if let Some(root) = &view.project_root {
-                projects.insert(root.clone(), (view, roots));
+            // Children can inherit the same project root while each has
+            // its own task directory.
+            if let Some(dir) = view.cwd() {
+                projects.insert(dir.to_path_buf(), (view, roots));
             }
         }
     }
@@ -135,12 +137,16 @@ async fn collect_scopes(
     // Preflight when disabled, or after failed discovery when enabled.
     // A failed scan cannot rule out requirements, so keep the load error.
     let may_declare_packages = || {
-        std::iter::once(config)
-            .chain(projects.values().map(|(view, _)| view.as_ref()))
-            .any(|view| {
-                view.project_root
-                    .clone()
-                    .into_iter()
+        std::iter::once((None, config))
+            .chain(
+                projects
+                    .iter()
+                    .map(|(dir, (view, _))| (Some(dir), view.as_ref())),
+            )
+            .any(|(dir, view)| {
+                dir.into_iter()
+                    .chain(view.project_root.iter())
+                    .cloned()
                     .chain(view.config_files.values().map(|cf| cf.config_root()))
                     .unique()
                     .any(|root| {
@@ -373,6 +379,11 @@ fn prune_projects<'a>(
     active: &BTreeSet<(std::path::PathBuf, String)>,
     groups: &mut Vec<Scope>,
 ) -> Result<()> {
+    // A first monorepo lock can inherit pins before its destination exists.
+    let migration_targets = crate::lockfile::monorepo_lockfile_migration_paths(config)
+        .into_iter()
+        .filter_map(|(source, target)| source.is_file().then_some(target))
+        .collect::<BTreeSet<_>>();
     let mut candidates = BTreeMap::new();
     let mut declared = BTreeSet::new();
     for view in views {
@@ -393,7 +404,10 @@ fn prune_projects<'a>(
                     }
                 }
             }
-            if scope.global == global && scope.local == local && scope.path.is_file() {
+            if scope.global == global
+                && scope.local == local
+                && (scope.path.is_file() || migration_targets.contains(&scope.path))
+            {
                 let key = (scope.path.clone(), scope.id.clone());
                 if decl.packages().is_empty() {
                     candidates.insert(key, scope);

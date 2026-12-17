@@ -351,6 +351,12 @@ impl Scope {
             .get(&self.id)
     }
 
+    /// Inspect the lock in the declaring project, with the inherited task
+    /// definitions resolved by the invocation that selected this scope.
+    pub fn read_lock(&self, owner: &Config, task_view: &Config) -> Result<Lockfile> {
+        crate::lockfile::read_lockfile_with_task_view(owner, task_view, &self.path, None)
+    }
+
     pub fn check_lock(&self, config: &Config) -> Result<()> {
         ensure_enabled()?;
         let file = crate::lockfile::read_lockfile_as_trusted(config, &self.path)?;

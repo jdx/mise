@@ -1,6 +1,5 @@
 use super::selected;
 use crate::config::Config;
-use crate::lockfile::read_lockfile_as_trusted;
 use crate::packages::{NativeLock, Plan, package_name};
 use eyre::{Result, ensure};
 use std::collections::BTreeMap;
@@ -11,11 +10,12 @@ pub(super) async fn list(config: &Config, task: Option<&str>, why: Option<&str>)
         Some(task) => crate::packages::task_config(config, task).await?,
         None => None,
     };
-    let Some(scope) = selected(owner.as_deref().unwrap_or(config), task.as_deref())? else {
+    let owner = owner.as_deref().unwrap_or(config);
+    let Some(scope) = selected(owner, task.as_deref())? else {
         ensure!(why.is_none(), "no native packages configured");
         return Ok(());
     };
-    let file = read_lockfile_as_trusted(config, &scope.path)?;
+    let file = scope.read_lock(owner, config)?;
     let pin = scope.locked(&file).filter(|pin| pin.roots == scope.roots);
     let resolved = versions(pin);
     // Unqualified requirements and the current lock both use Conda.
