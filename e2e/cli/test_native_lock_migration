@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# A synthetic channel with metadata only. No package download is needed.
+export MISE_EXPERIMENTAL=1 MISE_OFFLINE=1 MISE_LOCKFILE=1 MISE_LOCKFILE_AUTO_PRUNE=1
+export MISE_CONDA_CHANNEL="file://$PWD/channel"
+for subdir in linux-64 linux-aarch64 osx-64 osx-arm64; do
+  mkdir -p "channel/$subdir"
+  echo '{"packages":{}}' >"channel/$subdir/repodata.json"
+done
+mkdir -p channel/noarch
+cat >channel/noarch/repodata.json <<'JSON'
+{"info":{"subdir":"noarch"},"packages":{"example-1.0-0.tar.bz2":{"name":"example","version":"1.0","build":"0","build_number":0,"subdir":"noarch","depends":[],"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":10}}}
+JSON
+mkdir -p repo/app/.config repo/web
+printf '[packages]\nexample = "*"\n' >repo/app/.config/mise.toml
+cp repo/app/.config/mise.toml repo/web/mise.toml
+cp repo/web/mise.toml repo/mise.local.toml
+assert_succeed "mise --cd repo/app lock"
+assert_contains "cat repo/app/.config/mise.lock" "native-packages"
+assert_succeed "mise --cd repo/app lock --local"
+assert_contains "cat repo/app/.config/mise.local.lock" "native-packages"
+assert_succeed "mise --cd repo/web lock"
+assert_succeed "mise --cd repo/web lock --local"
+assert_contains "cat repo/web/mise.local.lock" "native-packages"
+
+cat >repo/mise.toml <<'TOML'
+monorepo_root = true
+[monorepo]
+lockfile = true
+config_roots = ["app", "web"]
+TOML
+assert_succeed "mise --cd repo/app lock --check"
+# An inherited overlay cannot vouch for a link or unrelated tool entries.
+mv repo/web/mise.local.lock repo/web/held.lock
+ln -s held.lock repo/web/mise.local.lock
+assert_fail_contains "mise --cd repo lock" "cannot migrate native packages from untrusted lockfile"
+assert_succeed "test -L repo/web/mise.local.lock"
+unlink repo/web/mise.local.lock
+cp repo/web/held.lock repo/web/mise.local.lock
+printf '\n[[tools.node]]\nversion = "22.0.0"\n' >>repo/web/mise.local.lock
+assert_fail_contains "mise --cd repo lock" "cannot migrate native packages from untrusted lockfile"
+mv repo/web/held.lock repo/web/mise.local.lock
+assert_succeed "mise --cd repo lock"
+assert_contains "cat repo/mise.lock" "app/project"
+assert_not_contains "cat repo/mise.lock" "app/.config/project"
+assert_contains "cat repo/mise.local.lock" "web/project"
+assert_contains "cat repo/mise.local.lock" "app/project"
+assert_not_contains "cat repo/mise.local.lock" "app/.config/project"
+assert_fail "test -f repo/app/.config/mise.local.lock"
+assert_fail "test -f repo/web/mise.local.lock"
+assert_fail "test -f repo/app/.config/mise.lock"
+assert_succeed "mise --cd repo lock --check"

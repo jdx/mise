@@ -5370,6 +5370,7 @@ fn discover_monorepo_legacy_lockfile_paths(config: &Config) -> IndexSet<PathBuf>
         }
     };
 
+    let mut inherited = IndexSet::new();
     for config_root in config_roots {
         if config_root == monorepo_root {
             continue;
@@ -5381,11 +5382,26 @@ fn discover_monorepo_legacy_lockfile_paths(config: &Config) -> IndexSet<PathBuf>
         }
         for config_path in crate::config::config_paths_in_dir(&config_root) {
             if let Some(source) = legacy_lockfile_path_for_config(&config_path, &monorepo_root) {
+                if source.parent() != Some(config_root.as_path()) {
+                    inherited.extend(native_packages::inherited_local_paths(
+                        config,
+                        &config_path,
+                        &monorepo_root,
+                    ));
+                }
                 source_lockfiles.insert(source);
             }
         }
     }
 
+    // Config subdirectories are not scanned for arbitrary lockfile variants.
+    // Include only package locks actually created from an inherited overlay.
+    retain_sources_inside_monorepo(&mut inherited, &monorepo_root);
+    source_lockfiles.extend(inherited.into_iter().filter(|path| {
+        path.is_file()
+            && !path.is_symlink()
+            && Lockfile::read(path).is_ok_and(|lock| !lock.native_packages.is_empty())
+    }));
     retain_sources_inside_monorepo(&mut source_lockfiles, &monorepo_root);
     source_lockfiles
 }
@@ -5513,7 +5529,16 @@ fn merge_legacy_lockfile(
 ) -> Result<()> {
     // A trusted shared lock must not lend trust to a legacy project's
     // package sources. Leave both files intact until the owner is trusted.
-    if !legacy.native_packages.is_empty() && !lockfile_is_trusted(config, source) {
+    if !legacy.native_packages.is_empty()
+        && !lockfile_is_trusted(config, source)
+        && !(legacy.tools.is_empty()
+            && legacy.conda_packages.is_empty()
+            && legacy.package_pins.is_empty()
+            && legacy.package_pin_conflicts.is_empty()
+            && legacy.tool_stubs.is_empty()
+            && legacy.skills.is_empty()
+            && native_packages::trusted_inherited_local(config, source, &legacy.native_packages))
+    {
         bail!(
             "cannot migrate native packages from untrusted lockfile {}",
             display_path(source)
@@ -8634,17 +8659,9 @@ pub fn read_lockfile_as_trusted(config: &Config, path: &Path) -> Result<Lockfile
             // A child inheriting local packages owns a local package lock
             // without a matching local config beside it. Only the native
             // entries can inherit trust from the contributing configs.
-            let native = (!lockfile.native_packages.is_empty()
-                && !Settings::safe_mode()
-                && is_local_config(path)
-                && crate::packages::Scope::project(config)
-                    .is_ok_and(|scope| scope.is_some_and(|s| s.path == path))
-                && config.config_files.iter().all(|(file, decl)| {
-                    decl.packages().is_empty()
-                        || (!crate::config::is_project_link_to_global_config(file)
-                            && crate::config::config_file::is_path_trusted(file))
-                }))
-            .then(|| std::mem::take(&mut lockfile.native_packages));
+            let native =
+                native_packages::trusted_inherited_local(config, path, &lockfile.native_packages)
+                    .then(|| std::mem::take(&mut lockfile.native_packages));
             lockfile.drop_what_needs_trust(path);
             if let Some(native) = native {
                 lockfile.native_packages = native;

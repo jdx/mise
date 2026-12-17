@@ -1,9 +1,10 @@
 //! Native package groups are independent of tools and their shared Conda artifacts.
 
 use super::Lockfile;
+use crate::config::{Config, SettingsExt, config_file::config_root::project_by_name};
 use crate::packages::NativeLocks;
 use eyre::{Result, bail, eyre};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 impl Lockfile {
     /// Solved groups keyed by platform and then by project or task scope.
@@ -39,6 +40,99 @@ pub(super) fn validate(locks: &NativeLocks) -> Result<()> {
     Ok(())
 }
 
+/// A config may keep its lock below the project (e.g. app/.config/mise.toml).
+/// Match the actual config, not a directory name that might itself be a project.
+fn legacy_configs<'a>(source: &'a Path, base: &'a Path) -> impl Iterator<Item = PathBuf> + 'a {
+    source
+        .parent()
+        .into_iter()
+        .flat_map(Path::ancestors)
+        .take_while(move |dir| dir.starts_with(base))
+        .flat_map(crate::config::config_paths_in_dir)
+        .filter(move |file| {
+            file.extension().is_some_and(|ext| ext == "toml")
+                && super::lockfile_path_for_config(file, None).0.parent() == source.parent()
+        })
+}
+
+/// A child declaring packages under a shared config can also have a local
+/// lock beside it, named by a local overlay higher in the project tree.
+pub(super) fn inherited_local_paths(config: &Config, file: &Path, base: &Path) -> Vec<PathBuf> {
+    if super::is_local_config(file) || !file.extension().is_some_and(|ext| ext == "toml") {
+        return Vec::new();
+    }
+    let project = project_by_name(file);
+    let lock = super::lockfile_path_for_config(file, None).0;
+    config
+        .config_files
+        .iter()
+        .filter_map(|(overlay, decl)| {
+            if !super::is_local_config(overlay) || decl.packages().is_empty() {
+                return None;
+            }
+            let parent = project_by_name(overlay);
+            if !parent.starts_with(base) || !project.starts_with(&parent) || project == parent {
+                return None;
+            }
+            let local = super::lockfile_path_for_config(overlay, None).0;
+            Some(lock.with_file_name(local.file_name()?))
+        })
+        .collect()
+}
+
+fn declares_packages(file: &Path) -> bool {
+    std::fs::read_to_string(file)
+        .ok()
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .is_some_and(|doc| {
+            doc.get("packages")
+                .and_then(toml::Value::as_table)
+                .is_some_and(|p| !p.is_empty())
+        })
+}
+
+/// A local overlay can vouch only for its own filename beside a trusted
+/// child config, and only for the project entries the child wrote there.
+pub(super) fn trusted_inherited_local(config: &Config, path: &Path, locks: &NativeLocks) -> bool {
+    let trusted = |file: &Path| {
+        !crate::config::is_project_link_to_global_config(file)
+            && crate::config::config_file::is_path_trusted(file)
+    };
+    if locks.is_empty()
+        || crate::config::Settings::safe_mode()
+        || !super::is_local_config(path)
+        || path.is_symlink()
+        || config
+            .config_files
+            .iter()
+            .any(|(file, decl)| !decl.packages().is_empty() && !trusted(file))
+    {
+        return false;
+    }
+    if crate::packages::Scope::project(config)
+        .is_ok_and(|scope| scope.is_some_and(|s| s.path == path))
+    {
+        return true;
+    }
+    // At the monorepo root the child config need not be loaded.
+    let Some(base) = config.monorepo_lockfile_root() else {
+        return false;
+    };
+    if locks
+        .values()
+        .any(|groups| groups.keys().any(|key| key != "project"))
+    {
+        return false;
+    }
+    legacy_configs(path, &base).any(|file| {
+        inherited_local_paths(config, &file, &base)
+            .iter()
+            .any(|p| p == path)
+            && trusted(&file)
+            && declares_packages(&file)
+    })
+}
+
 /// The shared lockfile uses the config directory relative to the monorepo
 /// root. Keep a subproject's `project` distinct from the root's `project`.
 pub(super) fn merge_legacy(
@@ -50,8 +144,26 @@ pub(super) fn merge_legacy(
     if other.is_empty() {
         return Ok(());
     }
+    let owner = monorepo.and_then(|base| {
+        legacy_configs(source, base)
+            .find(|file| super::lockfile_path_for_config(file, None).0 == source)
+            .or_else(|| {
+                // No local config beside this lock: its name came from an ancestor.
+                if !super::is_local_config(source) {
+                    return None;
+                }
+                legacy_configs(source, base).find(|file| !super::is_local_config(file))
+            })
+            .map(|file| project_by_name(&file))
+    });
     let dir = monorepo
-        .and_then(|base| source.parent()?.strip_prefix(base).ok())
+        .and_then(|base| {
+            owner
+                .as_deref()
+                .or_else(|| source.parent())?
+                .strip_prefix(base)
+                .ok()
+        })
         .filter(|dir| dir.to_str().is_some())
         .ok_or_else(|| eyre!("cannot determine native package scope for legacy lockfile"))?;
     let dir = crate::packages::scope_dir(dir);
