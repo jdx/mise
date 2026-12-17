@@ -549,8 +549,15 @@ impl HistoryRepo {
                         metadata.permissions().mode() & 0o100 != 0
                     };
                     #[cfg(not(unix))]
-                    let executable = self
-                        .recorded_executable(head.as_deref(), &history_path(&root.label, &rel)?)?;
+                    let executable = match in_history.get(&history_path(&root.label, &rel)?) {
+                        // the tree entry of an encrypted file is always
+                        // 100644; its envelope records the real mode
+                        Some(previous) => {
+                            super::sync::files::envelope_mode(self, previous)?.as_deref()
+                                == Some("100755")
+                        }
+                        None => false,
+                    };
                     let bytes = mise_util::agecrypt::read_bounded(
                         std::fs::File::open(&live)?,
                         mise_util::agecrypt::MAX_PLAINTEXT_BYTES,

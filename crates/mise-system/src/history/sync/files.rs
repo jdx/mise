@@ -211,6 +211,13 @@ pub(super) fn is_envelope(repo: &HistoryRepo, object: &Object) -> Result<bool> {
     Ok(envelope(repo, object, agecrypt::MAX_ENCRYPTED_BYTES)?.is_some())
 }
 
+/// The mode an encrypted object records for its plaintext, or `None` when
+/// `object` is not an envelope. The tree entry itself is always `100644`.
+#[cfg(any(not(unix), test))]
+pub(crate) fn envelope_mode(repo: &HistoryRepo, object: &Object) -> Result<Option<String>> {
+    Ok(envelope(repo, object, agecrypt::MAX_ENCRYPTED_BYTES)?.map(|envelope| envelope.mode))
+}
+
 fn envelope(repo: &HistoryRepo, object: &Object, limit: u64) -> Result<Option<Envelope>> {
     // A gitlink names a commit in another repository, not a readable blob.
     if object.0 == "160000" {
@@ -668,6 +675,10 @@ mod tests {
             let encrypted =
                 encrypt(&repo, "tracked/home/secret", &object, "scheme", &recipients).unwrap();
             assert_eq!(encrypted.0, "100644");
+            assert_eq!(
+                envelope_mode(&repo, &encrypted).unwrap().as_deref(),
+                Some(mode)
+            );
             let wire = repo.cat_object(&encrypted.1).unwrap();
             assert!(!wire.windows(16).any(|w| w == b"private contents"));
             assert_eq!(
