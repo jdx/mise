@@ -1,0 +1,1028 @@
+//! Commands for the parts the resource plan covers: `accounts`, `files`,
+//! `ssh`, `services`, `firewall`, `compose`, and `secrets`.
+
+use std::collections::BTreeSet;
+
+use eyre::{Result, bail};
+
+use super::BootstrapFollowUp;
+
+use crate::config::Config;
+use crate::path::PathExt;
+use crate::system;
+use crate::system::history::OperationScope;
+use crate::system::resources::ResourceAction;
+use crate::ui::table::MiseTable;
+
+/// Manage Linux and macOS users and groups
+///
+/// Creates, updates, or removes the local accounts declared in
+/// `[bootstrap.users]` and `[bootstrap.groups]` on Linux and macOS. Run `status` or
+/// `apply --dry-run` before changing user IDs, group memberships, or account
+/// state.
+#[derive(Debug, usage_rs::Args)]
+#[usage(verbatim_doc_comment)]
+pub(super) struct BootstrapAccounts {
+    #[usage(subcommand)]
+    pub(super) command: BootstrapAccountsCommands,
+}
+
+#[derive(Debug, usage_rs::Subcommands)]
+pub(super) enum BootstrapAccountsCommands {
+    Apply(BootstrapAccountsApply),
+    Status(BootstrapAccountsStatus),
+}
+
+/// Create, update, or remove the configured Linux and macOS users and groups
+#[derive(Debug, usage_rs::Args)]
+pub(super) struct BootstrapAccountsApply {
+    /// Show what would change without changing anything
+    #[usage(long, short = 'n')]
+    pub(super) dry_run: bool,
+
+    /// Skip the confirmation prompt
+    #[usage(long, short)]
+    yes: bool,
+}
+
+/// Show the state of the configured Linux and macOS users and groups
+#[derive(Debug, usage_rs::Args)]
+pub(super) struct BootstrapAccountsStatus {
+    /// Output in JSON format
+    #[usage(long, short = 'J')]
+    json: bool,
+
+    /// Exit with status 1 if any account differs from the config (all are still listed)
+    #[usage(long)]
+    missing: bool,
+}
+
+/// Manage system files and directories declared in `[bootstrap]`
+///
+/// Applies `[bootstrap.files]` and `[bootstrap.directories]`: paths that need a
+/// specific owner, group, or mode, or that must exist or be absent system-wide,
+/// such as configuration under /etc. For files in your home directory that you
+/// edit, use `[dotfiles]` and `mise dotfiles`.
+#[derive(Debug, usage_rs::Args)]
+#[usage(
+    verbatim_doc_comment,
+    example(
+        "mise bootstrap files status --missing",
+        help = "Exit with status 1 if any file or directory differs from the config"
+    ),
+    example(
+        "mise bootstrap files apply --dry-run",
+        help = "Show what would change"
+    ),
+    example("mise bootstrap files apply --yes", help = "Apply without a prompt")
+)]
+pub(super) struct BootstrapFiles {
+    #[usage(subcommand)]
+    command: BootstrapFilesCommands,
+}
+
+#[derive(Debug, usage_rs::Subcommands)]
+enum BootstrapFilesCommands {
+    Apply(BootstrapFilesApply),
+    Status(BootstrapFilesStatus),
+}
+
+/// Create, update, or remove the configured system files and directories
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapFilesApply {
+    /// Show what would change without changing anything
+    #[usage(long, short = 'n')]
+    dry_run: bool,
+
+    /// Skip the confirmation prompt
+    #[usage(long, short)]
+    yes: bool,
+
+    /// Prompt securely for missing bootstrap secret inputs
+    #[usage(long)]
+    prompt_secrets: bool,
+}
+
+/// Show the state of the configured system files and directories
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapFilesStatus {
+    /// Output in JSON format
+    #[usage(long, short = 'J')]
+    json: bool,
+
+    /// Exit with status 1 if any file or directory differs from the config (all are still listed)
+    #[usage(long)]
+    missing: bool,
+
+    /// Prompt securely for missing bootstrap secret inputs
+    #[usage(long)]
+    prompt_secrets: bool,
+}
+
+/// Manage SSH trust from `[bootstrap.ssh]`
+///
+/// `[bootstrap.ssh.authorized_keys.<user>]` sets the public keys that may log
+/// in as a user, in `~<user>/.ssh/authorized_keys`. `mode = "ensure"` adds the
+/// declared keys and keeps the others; `mode = "exact"` removes every key the
+/// config does not declare, after saving the old file next to it.
+/// `[bootstrap.ssh.config]` keeps `Host` entries in a marked region of your
+/// `~/.ssh/config` and leaves the rest of the file alone.
+///
+/// Over SSH, or under sudo, an exact entry for the user you log in as is
+/// refused when none of its keys is authorized now (or, when sshd exposes it,
+/// when the key this session used is not declared), since applying it could
+/// lock you out. `--force` applies it anyway.
+#[derive(Debug, usage_rs::Args)]
+#[usage(
+    verbatim_doc_comment,
+    example(
+        "mise bootstrap ssh status --missing",
+        help = "Exit with status 1 if any SSH entry differs from the config"
+    ),
+    example(
+        "mise bootstrap ssh apply --dry-run",
+        help = "Show the changes, including every key an exact entry removes"
+    ),
+    example("mise bootstrap ssh apply --yes", help = "Apply without a prompt")
+)]
+pub(super) struct BootstrapSsh {
+    #[usage(subcommand)]
+    pub(super) command: BootstrapSshCommands,
+}
+
+#[derive(Debug, usage_rs::Subcommands)]
+pub(super) enum BootstrapSshCommands {
+    Apply(BootstrapSshApply),
+    Status(BootstrapSshStatus),
+}
+
+/// Write the configured authorized keys and ~/.ssh/config Host entries
+#[derive(Debug, usage_rs::Args)]
+pub(super) struct BootstrapSshApply {
+    /// Show what would change without changing anything
+    #[usage(long, short = 'n')]
+    pub(super) dry_run: bool,
+
+    /// Skip the confirmation prompt
+    #[usage(long, short)]
+    yes: bool,
+
+    /// Apply an exact authorized_keys entry even when it could lock you out
+    #[usage(long)]
+    force: bool,
+}
+
+/// Show the state of the configured authorized keys and ~/.ssh/config Host entries
+#[derive(Debug, usage_rs::Args)]
+pub(super) struct BootstrapSshStatus {
+    /// Output in JSON format
+    #[usage(long, short = 'J')]
+    json: bool,
+
+    /// Exit with status 1 if any entry differs from the config (all are still listed)
+    #[usage(long)]
+    missing: bool,
+}
+
+/// Manage services from `[bootstrap.services]`
+///
+/// System-scope entries, the default for entries without `builtin`, start,
+/// stop, enable, disable, or mask systemd units that already exist on Linux.
+/// User-scope entries (`scope = "user"`, or any `builtin` service) define a
+/// service for the current user on every platform: a systemd user unit on
+/// Linux, a LaunchAgent on macOS, or a Scheduled Task on Windows. For options
+/// that only one platform has, see `mise bootstrap linux systemd-units` and
+/// `mise bootstrap macos launchd-agents`.
+#[derive(Debug, usage_rs::Args)]
+#[usage(
+    verbatim_doc_comment,
+    example(
+        "mise bootstrap services status",
+        help = "Show the state of every declared service"
+    ),
+    example(
+        "mise bootstrap services apply --dry-run",
+        help = "Show what would change"
+    ),
+    example(
+        "mise bootstrap services remove mise-history",
+        help = "Uninstall a user service"
+    )
+)]
+pub(super) struct BootstrapServices {
+    #[usage(subcommand)]
+    command: BootstrapServicesCommands,
+}
+
+#[derive(Debug, usage_rs::Subcommands)]
+enum BootstrapServicesCommands {
+    Apply(BootstrapServicesApply),
+    Remove(BootstrapServicesRemove),
+    Status(BootstrapServicesStatus),
+}
+
+/// Apply the service state declared in `[bootstrap.services]`
+///
+/// With no name, applies every declared service. With names, applies only
+/// those and leaves every other declared service as it is.
+#[derive(Debug, usage_rs::Args)]
+#[usage(
+    verbatim_doc_comment,
+    example(
+        "mise bootstrap services apply --dry-run",
+        help = "Show what would change"
+    ),
+    example(
+        "mise bootstrap services apply mise-history --yes",
+        help = "Apply one service and leave the others as they are"
+    )
+)]
+struct BootstrapServicesApply {
+    /// Names of the services to apply, as declared in `[bootstrap.services]` (default: all)
+    #[usage(value_name = "NAME")]
+    names: Vec<String>,
+
+    /// Show what would change without changing anything
+    #[usage(long, short = 'n')]
+    dry_run: bool,
+
+    /// Skip the confirmation prompt
+    #[usage(long, short)]
+    yes: bool,
+
+    /// Skip `restart_when` checks: restart services that need it without waiting
+    #[usage(long)]
+    force_restart: bool,
+}
+
+/// Uninstall a user-scope service
+///
+/// Removing a user-scope entry from config does not uninstall its systemd
+/// unit, LaunchAgent, or Scheduled Task. Use this command to uninstall it,
+/// whether or not it is still declared. If the entry is still declared, the
+/// next `mise bootstrap` installs it again.
+///
+/// It removes the dev.mise.NAME.service unit or dev.mise.NAME.plist agent, so it
+/// also removes one that [bootstrap.linux.systemd.units] or
+/// [bootstrap.macos.launchd.agents] wrote under that name. It does not remove
+/// .timer units.
+#[derive(Debug, usage_rs::Args)]
+#[usage(
+    verbatim_doc_comment,
+    example(
+        "mise bootstrap services remove mise-history --dry-run",
+        help = "Preview uninstalling the user service named mise-history"
+    )
+)]
+struct BootstrapServicesRemove {
+    /// Name of the installed user service
+    name: String,
+
+    /// Show what would be removed without removing it
+    #[usage(long, short = 'n')]
+    dry_run: bool,
+}
+
+/// Show the state of services from `[bootstrap.services]`
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapServicesStatus {
+    /// Output in JSON format
+    #[usage(long, short = 'J')]
+    json: bool,
+
+    /// Exit with status 1 if any service differs from the config (all are still listed)
+    #[usage(long)]
+    missing: bool,
+}
+
+/// Manage the host firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
+///
+/// On Linux it works with nftables, firewalld, or UFW, and keeps mise's rules
+/// separate from other host rules. On macOS it drives the Application Firewall
+/// with `socketfilterfw`. Over SSH, mise refuses a policy that would block the
+/// current connection unless the config sets `allow_lockout = true`. Check
+/// `apply --dry-run` before applying a policy to a remote machine.
+#[derive(Debug, usage_rs::Args)]
+#[usage(
+    verbatim_doc_comment,
+    example("mise bootstrap firewall status", help = "Show the firewall's state"),
+    example(
+        "mise bootstrap firewall apply --dry-run",
+        help = "Show the policy and rules that would change"
+    )
+)]
+pub(super) struct BootstrapFirewall {
+    #[usage(subcommand)]
+    command: BootstrapFirewallCommands,
+}
+
+#[derive(Debug, usage_rs::Subcommands)]
+enum BootstrapFirewallCommands {
+    Apply(BootstrapFirewallApply),
+    Status(BootstrapFirewallStatus),
+}
+
+/// Apply the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapFirewallApply {
+    /// Show what would change without changing anything
+    #[usage(long, short = 'n')]
+    dry_run: bool,
+
+    /// Skip the confirmation prompt
+    #[usage(long, short)]
+    yes: bool,
+}
+
+/// Show the state of the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapFirewallStatus {
+    /// Output in JSON format
+    #[usage(long, short = 'J')]
+    json: bool,
+
+    /// Exit with status 1 if the firewall differs from the config
+    #[usage(long)]
+    missing: bool,
+}
+
+/// Manage Docker Compose projects from `[bootstrap.compose]`
+///
+/// Needs a running Docker engine and the Docker Compose command on this
+/// machine.
+#[derive(Debug, usage_rs::Args)]
+#[usage(
+    verbatim_doc_comment,
+    example(
+        "mise bootstrap compose status",
+        help = "Show the state of every declared project"
+    ),
+    example(
+        "mise bootstrap compose apply --dry-run",
+        help = "Show what would change"
+    )
+)]
+pub(super) struct BootstrapCompose {
+    #[usage(subcommand)]
+    command: BootstrapComposeCommands,
+}
+
+#[derive(Debug, usage_rs::Subcommands)]
+enum BootstrapComposeCommands {
+    Apply(BootstrapComposeApply),
+    Status(BootstrapComposeStatus),
+}
+
+/// Apply Docker Compose projects from `[bootstrap.compose]`
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapComposeApply {
+    /// Show what would change without changing anything
+    #[usage(long, short = 'n')]
+    dry_run: bool,
+
+    /// Skip the confirmation prompt
+    #[usage(long, short)]
+    yes: bool,
+}
+
+/// Show the state of Docker Compose projects from `[bootstrap.compose]`
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapComposeStatus {
+    /// Output in JSON format
+    #[usage(long, short = 'J')]
+    json: bool,
+
+    /// Exit with status 1 if any Compose project differs from the config (all are still listed)
+    #[usage(long)]
+    missing: bool,
+}
+
+/// Inspect bootstrap secret inputs without revealing their values
+///
+/// Secret inputs are values declared in `[bootstrap.secrets]` that file and
+/// dotfile templates read with `secret()`. mise reads them from environment
+/// variables, or prompts for missing ones with `--prompt-secrets`.
+#[derive(Debug, usage_rs::Args)]
+#[usage(verbatim_doc_comment)]
+pub(super) struct BootstrapSecrets {
+    #[usage(subcommand)]
+    command: BootstrapSecretsCommands,
+}
+
+#[derive(Debug, usage_rs::Subcommands)]
+enum BootstrapSecretsCommands {
+    Status(BootstrapSecretsStatus),
+}
+
+/// Show whether declared bootstrap secret inputs are available
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapSecretsStatus {
+    /// Output in JSON format
+    #[usage(long, short = 'J')]
+    json: bool,
+
+    /// Exit with status 1 if a declared secret input is unset, empty, or not valid Unicode
+    #[usage(long)]
+    missing: bool,
+}
+
+impl BootstrapSsh {
+    pub(super) async fn run(self) -> Result<()> {
+        match self.command {
+            BootstrapSshCommands::Apply(command) => command.run().await,
+            BootstrapSshCommands::Status(command) => command.run().await,
+        }
+    }
+}
+
+impl BootstrapSshApply {
+    async fn run(self) -> Result<()> {
+        OperationScope::wrap("bootstrap ssh apply", self.dry_run, self.run_inner()).await
+    }
+
+    async fn run_inner(self) -> Result<()> {
+        let config = Config::get().await?;
+        let requests = system::ssh::requests_from_config(&config)?;
+        if requests.is_empty() {
+            info!("no [bootstrap.ssh] entries configured");
+            return Ok(());
+        }
+        system::ssh::apply(&requests, self.dry_run, self.yes, self.force)
+    }
+}
+
+impl BootstrapSshStatus {
+    async fn run(self) -> Result<()> {
+        let config = Config::get().await?;
+        let requests = system::ssh::requests_from_config(&config)?;
+        system::ssh::warn_about_current(&requests);
+        let resources = system::ssh::plans(&requests)?;
+        let missing = resources
+            .iter()
+            .any(|resource| resource.action != ResourceAction::Noop);
+        if self.json {
+            miseprintln!("{}", serde_json::to_string_pretty(&resources)?);
+        } else if resources.is_empty() {
+            info!("no [bootstrap.ssh] entries configured");
+        } else {
+            let mut table = MiseTable::new(
+                false,
+                &["Action", "Resource", "Current", "Desired", "Config"],
+            );
+            for resource in resources {
+                table.add_row(vec![
+                    resource.action.to_string(),
+                    resource.id.to_string(),
+                    resource.current,
+                    resource.desired,
+                    resource
+                        .origin
+                        .map(|origin| origin.config.display_user())
+                        .unwrap_or_default(),
+                ]);
+            }
+            table.print()?;
+        }
+        if self.missing && missing {
+            return Err(crate::request_exit(1));
+        }
+        Ok(())
+    }
+}
+
+impl BootstrapAccounts {
+    pub(super) async fn run(self) -> Result<()> {
+        match self.command {
+            BootstrapAccountsCommands::Apply(command) => command.run().await,
+            BootstrapAccountsCommands::Status(command) => command.run().await,
+        }
+    }
+}
+
+impl BootstrapAccountsApply {
+    async fn run(self) -> Result<()> {
+        OperationScope::wrap("bootstrap accounts apply", self.dry_run, self.run_inner()).await
+    }
+
+    async fn run_inner(self) -> Result<()> {
+        let config = Config::get().await?;
+        let requests = system::accounts::requests_from_config(&config)?;
+        system::accounts::apply(&requests, self.dry_run, self.yes)?;
+        Ok(())
+    }
+}
+
+impl BootstrapAccountsStatus {
+    async fn run(self) -> Result<()> {
+        let config = Config::get().await?;
+        let requests = system::accounts::requests_from_config(&config)?;
+        let resources = system::accounts::plans(&requests);
+        let missing = resources
+            .iter()
+            .any(|resource| resource.action != system::resources::ResourceAction::Noop);
+        if self.json {
+            miseprintln!("{}", serde_json::to_string_pretty(&resources)?);
+        } else if resources.is_empty() {
+            info!("no bootstrap users or groups configured");
+        } else {
+            let mut table = MiseTable::new(false, &["Action", "Resource", "Current", "Desired"]);
+            for resource in resources {
+                table.add_row(vec![
+                    resource.action.to_string(),
+                    resource.id.to_string(),
+                    resource.current,
+                    resource.desired,
+                ]);
+            }
+            table.print()?;
+        }
+        if self.missing && missing {
+            return Err(crate::request_exit(1));
+        }
+        Ok(())
+    }
+}
+
+impl BootstrapFiles {
+    pub(super) async fn run(self) -> Result<()> {
+        match self.command {
+            BootstrapFilesCommands::Apply(command) => command.run().await,
+            BootstrapFilesCommands::Status(command) => command.run().await,
+        }
+    }
+}
+
+impl BootstrapFilesApply {
+    async fn run(self) -> Result<()> {
+        OperationScope::wrap("bootstrap files apply", self.dry_run, self.run_inner()).await
+    }
+
+    async fn run_inner(self) -> Result<()> {
+        let config = Config::get().await?;
+        let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
+        let (files, directories, not_inspected) = if self.dry_run {
+            system::managed_files::status_requests_from_config(&config, &secrets)?
+        } else {
+            let (files, directories) =
+                system::managed_files::requests_from_config(&config, &secrets)?;
+            (files, directories, vec![])
+        };
+        let mut services = if files.iter().any(|file| !file.notify.is_empty())
+            || directories
+                .iter()
+                .any(|directory| !directory.notify.is_empty())
+        {
+            let services = system::services::prepare_requests_from_config(&config)?;
+            let user_services = system::services_common::user_service_names(&config)?;
+            system::services::validate_notifications(
+                &files,
+                &directories,
+                &services,
+                &user_services,
+            )?;
+            Some(services)
+        } else {
+            None
+        };
+        let accounts = if system::accounts::SUPPORTED {
+            Some(system::accounts::requests_from_config(&config)?)
+        } else {
+            None
+        };
+        let report = system::managed_files::apply_with_accounts(
+            &files,
+            &directories,
+            accounts.as_ref(),
+            false,
+            system::managed_files::MissingPrincipals::Fail,
+            system::managed_files::ApplyMode::new(self.dry_run, &not_inspected),
+            self.yes,
+        )?;
+        if let Some(services) = &mut services {
+            system::services::inspect_requests(services);
+            system::services::apply_with_notifications(
+                services,
+                &report.notified_services,
+                self.dry_run,
+                self.yes,
+            )?
+            .wait()?;
+        }
+        Ok(())
+    }
+}
+
+impl BootstrapFilesStatus {
+    async fn run(self) -> Result<()> {
+        let config = Config::get().await?;
+        let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
+        let (files, directories, mut unavailable) =
+            system::managed_files::status_requests_from_config(&config, &secrets)?;
+        let accounts = system::accounts::prepare_requests_from_config(&config)?;
+        system::managed_files::validate_principals(
+            &files,
+            &directories,
+            system::accounts::SUPPORTED.then_some(&accounts),
+            // Report a file owned by an account bootstrap declares but has
+            // not created yet as pending, as a dry run does.
+            true,
+        )?;
+        let mut resources = directories
+            .into_iter()
+            .map(|request| request.plan())
+            .collect::<Result<Vec<_>>>()?;
+        resources.extend(
+            files
+                .into_iter()
+                .map(|request| request.plan())
+                .collect::<Result<Vec<_>>>()?,
+        );
+        resources.append(&mut unavailable);
+        let missing = resources
+            .iter()
+            .any(|resource| resource.action != system::resources::ResourceAction::Noop);
+        if self.json {
+            miseprintln!("{}", serde_json::to_string_pretty(&resources)?);
+        } else if resources.is_empty() {
+            info!("no system files or directories configured");
+        } else {
+            let mut table = MiseTable::new(
+                false,
+                &["Action", "Resource", "Current", "Desired", "Config"],
+            );
+            for resource in resources {
+                table.add_row(vec![
+                    resource.action.to_string(),
+                    resource.id.to_string(),
+                    resource.current,
+                    resource.desired,
+                    resource
+                        .origin
+                        .map(|origin| origin.config.display_user())
+                        .unwrap_or_default(),
+                ]);
+            }
+            table.print()?;
+        }
+        if self.missing && missing {
+            return Err(crate::request_exit(1));
+        }
+        Ok(())
+    }
+}
+
+impl BootstrapServices {
+    pub(super) async fn run(self) -> Result<()> {
+        match self.command {
+            BootstrapServicesCommands::Apply(command) => command.run().await,
+            BootstrapServicesCommands::Remove(command) => command.run().await,
+            BootstrapServicesCommands::Status(command) => command.run().await,
+        }
+    }
+}
+
+impl BootstrapServicesRemove {
+    async fn run(self) -> Result<()> {
+        OperationScope::wrap("bootstrap services remove", self.dry_run, self.run_inner()).await
+    }
+
+    async fn run_inner(self) -> Result<()> {
+        let config = Config::get().await?;
+        // best effort: a broken declaration must not block removal, which is
+        // the recovery path for exactly that state
+        let declared = system::user_services::requests_from_config(&config)
+            .map(|requests| requests.iter().any(|request| request.name == self.name))
+            .unwrap_or(false);
+        let removed = system::user_services::remove_named(&self.name, self.dry_run).await?;
+        let manager = system::user_services::manager_name();
+        if !removed {
+            info!("user service {}: no {manager} installed", self.name);
+        } else if self.dry_run {
+            info!("user service {}: would remove its {manager}", self.name);
+        } else {
+            info!("user service {}: removed its {manager}", self.name);
+        }
+        if declared {
+            info!(
+                "user service {} is still declared in [bootstrap.services]; the next `mise bootstrap` recreates it",
+                self.name
+            );
+        }
+        Ok(())
+    }
+}
+
+impl BootstrapServicesApply {
+    async fn run(self) -> Result<()> {
+        system::restart_gate::set_force(self.force_restart);
+        OperationScope::wrap("bootstrap services apply", self.dry_run, self.run_inner()).await
+    }
+
+    async fn run_inner(self) -> Result<()> {
+        let config = Config::get().await?;
+        let (requests, user_requests) = if self.names.is_empty() {
+            (
+                system::services::requests_from_config(&config)?,
+                system::user_services::requests_from_config(&config)?,
+            )
+        } else {
+            self.named_requests(&config)?
+        };
+        let gated = if requests.is_empty() && !self.names.is_empty() {
+            // nothing named is a system service: "already converged" would
+            // speak for the ones left out
+            system::services::GatedServices::default()
+        } else {
+            system::services::apply(&requests, self.dry_run, self.yes)?
+        };
+        // System services that wait for `restart_when` are applied after the
+        // user services, so that a busy one holds none of them up.
+        let user = apply_user_services(&user_requests, self.dry_run, self.yes, None).await;
+        gated.wait_after(user)
+    }
+
+    /// The declared services `self.names` selects. Only those are inspected,
+    /// and where systemd units are unsupported only a named one is rejected:
+    /// the ones left out are not applied.
+    fn named_requests(
+        &self,
+        config: &Config,
+    ) -> Result<(
+        Vec<system::services::ServiceRequest>,
+        Vec<system::user_services::UserServiceRequest>,
+    )> {
+        let requests = system::services::declared_requests_from_config(config)?;
+        let mut user_requests = system::user_services::requests_from_config(config)?;
+        let declared = requests
+            .iter()
+            .map(|request| request.name.as_str())
+            .chain(user_requests.iter().map(|request| request.name.as_str()));
+        check_declared_services(&self.names, declared)?;
+        let requests = system::services::select_requests(requests, &self.names, &user_requests)?;
+        user_requests.retain(|request| self.names.contains(&request.name));
+        Ok((requests, user_requests))
+    }
+}
+
+/// Fails when `names` holds one that `[bootstrap.services]` does not declare:
+/// a typo must not read as "nothing to apply".
+fn check_declared_services<'a>(
+    names: &[String],
+    declared: impl Iterator<Item = &'a str>,
+) -> Result<()> {
+    let declared = declared.collect::<BTreeSet<_>>();
+    let unknown = names
+        .iter()
+        .filter(|name| !declared.contains(name.as_str()))
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let available = if declared.is_empty() {
+        "no service is declared".to_string()
+    } else {
+        format!(
+            "declared: {}",
+            declared.into_iter().collect::<Vec<_>>().join(", ")
+        )
+    };
+    bail!(
+        "{} {} not declared in [bootstrap.services]; {available}",
+        unknown.join(", "),
+        if unknown.len() == 1 { "is" } else { "are" },
+    )
+}
+
+/// Converge user-scope services, reporting an unavailable service manager as
+/// a skipped follow-up instead of a failure.
+pub(super) async fn apply_user_services(
+    requests: &[system::user_services::UserServiceRequest],
+    dry_run: bool,
+    yes: bool,
+    follow_up: Option<&mut BootstrapFollowUp>,
+) -> Result<()> {
+    if requests.is_empty() {
+        return Ok(());
+    }
+    info!("bootstrap: user services");
+    if let Some(reason) = system::user_services::apply(requests, dry_run, yes).await? {
+        let message = format!(
+            "user services: {} service(s) skipped ({reason})",
+            requests.len()
+        );
+        match follow_up {
+            Some(follow_up) => follow_up.add_skipped(message),
+            None => warn!("{message}"),
+        }
+    }
+    Ok(())
+}
+
+impl BootstrapServicesStatus {
+    async fn run(self) -> Result<()> {
+        let config = Config::get().await?;
+        let requests = system::services::requests_from_config(&config)?;
+        let mut resources = system::services::plans_with_notifications(
+            &requests,
+            &system::services::ServiceNotifications::default(),
+        );
+        let user_requests = system::user_services::requests_from_config(&config)?;
+        resources.extend(
+            system::user_services::status(&user_requests)
+                .await?
+                .iter()
+                .map(|status| status.plan()),
+        );
+        let missing = resources
+            .iter()
+            .any(|resource| resource.action != system::resources::ResourceAction::Noop);
+        if self.json {
+            miseprintln!("{}", serde_json::to_string_pretty(&resources)?);
+        } else if resources.is_empty() {
+            info!("no bootstrap services configured");
+        } else {
+            let mut table = MiseTable::new(false, &["Action", "Resource", "Current", "Desired"]);
+            for resource in resources {
+                table.add_row(vec![
+                    resource.action.to_string(),
+                    resource.id.to_string(),
+                    resource.current,
+                    resource.desired,
+                ]);
+            }
+            table.print()?;
+        }
+        if self.missing && missing {
+            return Err(crate::request_exit(1));
+        }
+        Ok(())
+    }
+}
+
+impl BootstrapFirewall {
+    pub(super) async fn run(self) -> Result<()> {
+        match self.command {
+            BootstrapFirewallCommands::Apply(command) => command.run().await,
+            BootstrapFirewallCommands::Status(command) => command.run().await,
+        }
+    }
+}
+
+impl BootstrapFirewallApply {
+    async fn run(self) -> Result<()> {
+        OperationScope::wrap("bootstrap firewall apply", self.dry_run, self.run_inner()).await
+    }
+
+    async fn run_inner(self) -> Result<()> {
+        let config = Config::get().await?;
+        let Some(request) = system::firewall::request_from_config(&config)? else {
+            info!("no bootstrap firewall configured");
+            return Ok(());
+        };
+        system::firewall::apply(&request, self.dry_run, self.yes)
+    }
+}
+
+impl BootstrapFirewallStatus {
+    async fn run(self) -> Result<()> {
+        let config = Config::get().await?;
+        let Some(request) = system::firewall::status_request_from_config(&config)? else {
+            info!("no bootstrap firewall configured");
+            return Ok(());
+        };
+        let resources = request.plans();
+        let missing = resources
+            .iter()
+            .any(|resource| resource.action != system::resources::ResourceAction::Noop);
+        if self.json {
+            miseprintln!("{}", serde_json::to_string_pretty(&resources)?);
+        } else {
+            let mut table = MiseTable::new(false, &["Action", "Resource", "Current", "Desired"]);
+            for resource in resources {
+                table.add_row(vec![
+                    resource.action.to_string(),
+                    resource.id.to_string(),
+                    resource.current,
+                    resource.desired,
+                ]);
+            }
+            table.print()?;
+        }
+        if self.missing && missing {
+            return Err(crate::request_exit(1));
+        }
+        Ok(())
+    }
+}
+
+impl BootstrapCompose {
+    pub(super) async fn run(self) -> Result<()> {
+        match self.command {
+            BootstrapComposeCommands::Apply(command) => command.run().await,
+            BootstrapComposeCommands::Status(command) => command.run().await,
+        }
+    }
+}
+
+impl BootstrapComposeApply {
+    async fn run(self) -> Result<()> {
+        OperationScope::wrap("bootstrap compose apply", self.dry_run, self.run_inner()).await
+    }
+
+    async fn run_inner(self) -> Result<()> {
+        let config = Config::get().await?;
+        let requests = system::compose::requests_from_config(&config)?;
+        system::compose::apply(&requests, self.dry_run, self.yes)
+    }
+}
+
+impl BootstrapComposeStatus {
+    async fn run(self) -> Result<()> {
+        let config = Config::get().await?;
+        let requests = system::compose::requests_from_config(&config)?;
+        let resources = system::compose::plans(&requests, false);
+        let missing = resources
+            .iter()
+            .any(|resource| resource.action != system::resources::ResourceAction::Noop);
+        if self.json {
+            miseprintln!("{}", serde_json::to_string_pretty(&resources)?);
+        } else if resources.is_empty() {
+            info!("no bootstrap compose projects configured");
+        } else {
+            let mut table = MiseTable::new(false, &["Action", "Resource", "Current", "Desired"]);
+            for resource in resources {
+                table.add_row(vec![
+                    resource.action.to_string(),
+                    resource.id.to_string(),
+                    resource.current,
+                    resource.desired,
+                ]);
+            }
+            table.print()?;
+        }
+        if self.missing && missing {
+            return Err(crate::request_exit(1));
+        }
+        Ok(())
+    }
+}
+
+impl BootstrapSecrets {
+    pub(super) async fn run(self) -> Result<()> {
+        match self.command {
+            BootstrapSecretsCommands::Status(command) => command.run().await,
+        }
+    }
+}
+
+impl BootstrapSecretsStatus {
+    async fn run(self) -> Result<()> {
+        let config = Config::get().await?;
+        let statuses = system::secrets::statuses(&config)?;
+        let unavailable = statuses.iter().any(|status| !status.state.is_usable());
+        if self.json {
+            miseprintln!("{}", serde_json::to_string_pretty(&statuses)?);
+        } else if statuses.is_empty() {
+            info!("no bootstrap secret inputs configured");
+        } else {
+            let mut table = MiseTable::new(false, &["Secret", "Environment", "State"]);
+            for status in statuses {
+                table.add_row(vec![status.name, status.env, status.state.to_string()]);
+            }
+            table.print()?;
+        }
+        if self.missing && unavailable {
+            return Err(crate::request_exit(1));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn named_services_must_be_declared() {
+        use super::check_declared_services;
+        let names = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        let declared = ["mise-history", "agent"];
+        assert!(check_declared_services(&names(&["agent"]), declared.into_iter()).is_ok());
+        assert_eq!(
+            check_declared_services(&names(&["agent", "nope"]), declared.into_iter())
+                .unwrap_err()
+                .to_string(),
+            "'nope' is not declared in [bootstrap.services]; declared: agent, mise-history"
+        );
+        assert_eq!(
+            check_declared_services(&names(&["a", "b"]), std::iter::empty())
+                .unwrap_err()
+                .to_string(),
+            "'a', 'b' are not declared in [bootstrap.services]; no service is declared"
+        );
+    }
+}

@@ -1,0 +1,268 @@
+//! `mise bootstrap repos`: Git repositories from `[bootstrap.repos]`.
+
+use eyre::Result;
+use serde_json::json;
+
+use crate::cli::system::install;
+use crate::config::Config;
+use crate::system;
+use crate::system::history::OperationScope;
+use crate::system::repos::RepoState;
+use crate::ui::table::MiseTable;
+
+/// Manage Git repositories from `[bootstrap.repos]`
+///
+/// A repository with uncommitted changes, a different origin, or something
+/// other than a Git checkout at its path stops `apply` and `update` before
+/// anything changes. Pass `--skip-dirty` to skip repositories with uncommitted
+/// changes and continue with the rest.
+#[derive(Debug, usage_rs::Args)]
+#[usage(verbatim_doc_comment)]
+pub(super) struct BootstrapRepos {
+    #[usage(subcommand)]
+    command: BootstrapReposCommands,
+}
+
+#[derive(Debug, usage_rs::Subcommands)]
+enum BootstrapReposCommands {
+    Apply(BootstrapReposApply),
+    Exec(BootstrapReposExec),
+    Status(BootstrapReposStatus),
+    Update(BootstrapReposUpdate),
+}
+
+/// Clone missing Git repositories and check out configured refs
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapReposApply {
+    /// Show what would change without changing anything
+    #[usage(long, short = 'n')]
+    dry_run: bool,
+
+    /// Skip the confirmation prompt
+    #[usage(long, short)]
+    yes: bool,
+
+    /// Skip repositories with local changes instead of failing
+    #[usage(long)]
+    skip_dirty: bool,
+}
+
+/// Clone missing Git repositories and fast-forward the rest
+///
+/// For a repository without a `ref`, fetches and fast-forwards the current
+/// branch; one with a detached HEAD is skipped with a warning. A repository
+/// with a `ref` is checked out at that ref.
+#[derive(Debug, usage_rs::Args)]
+#[usage(
+    verbatim_doc_comment,
+    example(
+        "mise bootstrap repos update --dry-run",
+        help = "Show the Git commands that would run"
+    ),
+    example(
+        "mise bootstrap repos update ~/src/mise",
+        help = "Update one repository"
+    )
+)]
+struct BootstrapReposUpdate {
+    /// Only update repositories at these paths, as written in config or expanded (for example ~/src/mise)
+    #[usage(value_name = "PATH")]
+    paths: Vec<String>,
+
+    /// Show what would change without changing anything
+    #[usage(long, short = 'n')]
+    dry_run: bool,
+
+    /// Skip the confirmation prompt
+    #[usage(long, short)]
+    yes: bool,
+
+    /// Skip repositories with local changes instead of failing
+    #[usage(long)]
+    skip_dirty: bool,
+}
+
+/// Run a command in each configured Git repository
+///
+/// Put the command and its arguments after `--`. Paths before `--` select
+/// repositories. The command runs directly, without a shell, so pipes and `&&`
+/// do not work. Missing or conflicting repositories are skipped with a
+/// warning. Use `--continue-on-error` to visit the rest after a failure.
+#[derive(Debug, usage_rs::Args)]
+#[usage(
+    verbatim_doc_comment,
+    example(
+        "mise bootstrap repos exec -- git status --short",
+        help = "Show uncommitted changes in every repository"
+    ),
+    example(
+        "mise bootstrap repos exec ~/src/mise -- git log -1",
+        help = "Run a command in one repository"
+    ),
+    example(
+        "mise bootstrap repos exec --continue-on-error -- git fetch",
+        help = "Fetch every repository, even after one fails"
+    )
+)]
+struct BootstrapReposExec {
+    /// Run only in repositories at these paths, as written in config or expanded
+    #[usage(value_name = "PATH")]
+    paths: Vec<String>,
+
+    /// Continue running in other repositories after a command fails
+    #[usage(long, short = 'c')]
+    continue_on_error: bool,
+
+    /// Print the commands that would run without running them
+    #[usage(long, short = 'n')]
+    dry_run: bool,
+
+    /// Command and arguments to run in each repository
+    #[usage(double_dash = "required", required = true)]
+    command: Vec<String>,
+}
+
+/// Show the state of Git repositories from `[bootstrap.repos]`
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapReposStatus {
+    /// Output in JSON format
+    #[usage(long, short = 'J')]
+    json: bool,
+
+    /// Exit with status 1 if any repository differs from the config (all are still listed)
+    #[usage(long, verbatim_doc_comment)]
+    missing: bool,
+}
+
+impl BootstrapRepos {
+    pub(super) async fn run(self) -> Result<()> {
+        match self.command {
+            BootstrapReposCommands::Apply(cmd) => cmd.run().await,
+            BootstrapReposCommands::Exec(cmd) => cmd.run().await,
+            BootstrapReposCommands::Status(cmd) => cmd.run().await,
+            BootstrapReposCommands::Update(cmd) => cmd.run().await,
+        }
+    }
+}
+
+impl BootstrapReposApply {
+    async fn run(self) -> Result<()> {
+        OperationScope::wrap("bootstrap repos apply", self.dry_run, self.run_inner()).await
+    }
+
+    async fn run_inner(self) -> Result<()> {
+        let config = Config::get().await?;
+        install::apply_repos(
+            system::repos_from_config(&config),
+            self.dry_run,
+            self.yes,
+            self.skip_dirty,
+        )
+        .await
+    }
+}
+
+impl BootstrapReposUpdate {
+    async fn run(self) -> Result<()> {
+        OperationScope::wrap("bootstrap repos update", self.dry_run, self.run_inner()).await
+    }
+
+    async fn run_inner(self) -> Result<()> {
+        let config = Config::get().await?;
+        let repos = filter_repos(system::repos_from_config(&config), &self.paths)?;
+        install::update_repos(repos, self.dry_run, self.yes, self.skip_dirty).await
+    }
+}
+
+impl BootstrapReposExec {
+    async fn run(self) -> Result<()> {
+        let config = Config::get().await?;
+        let repos = filter_repos(system::repos_from_config(&config), &self.paths)?;
+        system::repos::exec(&repos, &self.command, self.dry_run, self.continue_on_error).await
+    }
+}
+
+fn filter_repos(
+    repos: Vec<system::repos::RepoRequest>,
+    filters: &[String],
+) -> Result<Vec<system::repos::RepoRequest>> {
+    if filters.is_empty() {
+        return Ok(repos);
+    }
+    for filter in filters {
+        let expanded = crate::file::replace_path(filter);
+        if !repos
+            .iter()
+            .any(|repo| repo.path_raw == *filter || repo.path == expanded)
+        {
+            eyre::bail!("no configured repo matched path: {filter}");
+        }
+    }
+    Ok(repos
+        .into_iter()
+        .filter(|repo| {
+            filters.iter().any(|filter| {
+                repo.path_raw == *filter || repo.path == crate::file::replace_path(filter)
+            })
+        })
+        .collect())
+}
+
+impl BootstrapReposStatus {
+    async fn run(self) -> Result<()> {
+        let config = Config::get().await?;
+        let repos = system::repos_from_config(&config);
+        let mut any_missing = false;
+        let mut rows: Vec<Vec<String>> = vec![];
+        let mut json_entries = vec![];
+        for s in system::repos::status(&repos).await? {
+            if !s.state.is_current() {
+                any_missing = true;
+            }
+            let state = s.state.as_str();
+            let reason = match &s.state {
+                RepoState::Conflict(reason) => reason.clone(),
+                RepoState::Dirty => "local changes".to_string(),
+                RepoState::Current | RepoState::Missing | RepoState::Differs => "".to_string(),
+            };
+            if self.json {
+                json_entries.push(json!({
+                    "path": s.request.path,
+                    "path_raw": s.request.path_raw,
+                    "url": s.request.url,
+                    "ref": s.request.git_ref,
+                    "origin": s.origin,
+                    "current_ref": s.current_ref,
+                    "current_sha": s.current_sha,
+                    "state": state,
+                    "reason": reason,
+                }));
+            } else {
+                rows.push(vec![
+                    s.request.path_raw,
+                    s.request.url,
+                    s.request.git_ref.unwrap_or_default(),
+                    state.to_string(),
+                    reason,
+                ]);
+            }
+        }
+        if self.json {
+            let mut json_out = serde_json::Map::new();
+            json_out.insert("repos".to_string(), json!(json_entries));
+            miseprintln!("{}", serde_json::to_string_pretty(&json_out)?);
+        } else if rows.is_empty() {
+            info!("nothing configured in [bootstrap.repos]");
+        } else {
+            let mut table = MiseTable::new(false, &["Path", "URL", "Ref", "State", "Reason"]);
+            for row in rows {
+                table.add_row(row);
+            }
+            table.print()?;
+        }
+        if self.missing && any_missing {
+            return Err(crate::request_exit(1));
+        }
+        Ok(())
+    }
+}
