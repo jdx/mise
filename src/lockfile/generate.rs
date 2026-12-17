@@ -2868,7 +2868,8 @@ mod tests {
 
     /// A source build leaves other files on each machine, so `mise lock`
     /// takes no tree for it, while the prebuilt archive of the same tool gets
-    /// one.
+    /// one. Not on Windows, where no tree is recorded.
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn a_source_build_needs_no_install_tree() {
         crate::backend::load_tools().await.unwrap();

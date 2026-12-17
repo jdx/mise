@@ -1898,6 +1898,16 @@ pub trait Backend: Debug + Send + Sync {
                 InstalledTree::Differs
             }
             Err(err) => {
+                // Replaced as a mismatch is, so it keeps the user's files too.
+                if let Some(kept) = self.install_tree_kept_files(tv) {
+                    warn!(
+                        "{}: cannot check the installed files against mise.lock ({err:#}), but a reinstall would delete {kept}; move them out of {}, or run `mise install --force {}` to replace the install",
+                        tv.style(),
+                        display_path(tv.install_path()),
+                        tv.ba().short,
+                    );
+                    return InstalledTree::Refused;
+                }
                 warn!(
                     "{}: cannot check the installed files against mise.lock, {next}: {err:#}",
                     tv.style()

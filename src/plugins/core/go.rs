@@ -433,28 +433,44 @@ impl Backend for GoPlugin {
     /// top that is not part of a Go archive, such as the `packages` directory
     /// `go.set_gopath` fills or a `GOPATH` of the user's. A tree mismatch
     /// fails rather than deleting them.
+    /// A directory it cannot read counts as kept: what is in it is unknown.
     fn install_tree_kept_files(&self, tv: &ToolVersion) -> Option<String> {
         let install = tv.install_path();
-        let names = |dir: &Path| -> Vec<String> {
-            let mut names: Vec<String> = std::fs::read_dir(dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .collect();
+        let mut unreadable = Vec::new();
+        let mut names = |dir: &Path, label: &str| -> Vec<String> {
+            let entries = match std::fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return vec![],
+                Err(_) => {
+                    unreadable.push(format!("whatever is in {label}"));
+                    return vec![];
+                }
+            };
+            let mut names = Vec::new();
+            for entry in entries {
+                match entry {
+                    Ok(entry) => names.push(entry.file_name().to_string_lossy().into_owned()),
+                    Err(_) => unreadable.push(format!("whatever is in {label}")),
+                }
+            }
             names.sort();
+            names.dedup();
             names
         };
-        let mut kept: Vec<String> = names(&install)
+        let top = names(&install, "the install");
+        let bin = names(&install.join("bin"), "bin");
+        let commands = archive_commands(&tv.version);
+        let mut kept: Vec<String> = top
             .into_iter()
             .filter(|name| !ARCHIVE_TOP.contains(&name.as_str()) && !name.starts_with(".mise"))
             .collect();
         kept.extend(
-            names(&install.join("bin"))
-                .into_iter()
-                .filter(|name| !ARCHIVE_COMMANDS.contains(&name.as_str()))
+            bin.into_iter()
+                .filter(|name| !commands.contains(&name.as_str()))
                 .map(|name| format!("bin/{name}")),
         );
+        unreadable.dedup();
+        kept.extend(unreadable);
         kept.extend(
             ["pkg/mod", "pkg/sumdb"]
                 .into_iter()
@@ -525,8 +541,20 @@ impl Backend for GoPlugin {
     }
 }
 
-/// The commands a Go archive has in `bin` (`godoc` until Go 1.13).
-const ARCHIVE_COMMANDS: &[&str] = &["go", "gofmt", "godoc"];
+/// The commands the Go archive of `version` has in `bin`: `godoc` too
+/// before Go 1.13.
+fn archive_commands(version: &str) -> &'static [&'static str] {
+    let mut parts = version.split('.').map(|part| {
+        part.chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse::<u64>()
+    });
+    match (parts.next(), parts.next()) {
+        (Some(Ok(1)), Some(Ok(minor))) if minor < 13 => &["go", "gofmt", "godoc"],
+        _ => &["go", "gofmt"],
+    }
+}
 
 /// What a Go archive has at its top, in any release since Go 1.
 const ARCHIVE_TOP: &[&str] = &[
@@ -931,6 +959,13 @@ mod tests {
             std::fs::write(dir.path().join(path), "").unwrap();
         }
         assert_eq!(backend.install_tree_kept_files(&tv), None);
+        // Go 1.23 ships no godoc, so one in its bin is the user's.
+        std::fs::write(dir.path().join("bin/godoc"), "").unwrap();
+        assert_eq!(
+            backend.install_tree_kept_files(&tv).as_deref(),
+            Some("bin/godoc")
+        );
+        std::fs::remove_file(dir.path().join("bin/godoc")).unwrap();
         std::fs::write(dir.path().join("bin/gopls"), "").unwrap();
         for path in ["packages", "gopath/bin", "pkg/mod/cache"] {
             std::fs::create_dir_all(dir.path().join(path)).unwrap();
@@ -946,6 +981,16 @@ mod tests {
             backend.install_tree_kept_files(&tv).as_deref(),
             Some("gopath, packages, bin/gopls, bin/tool0, bin/tool1 and 5 more")
         );
+    }
+
+    #[test]
+    fn godoc_is_an_archive_command_only_before_go_1_13() {
+        for version in ["1.12.17", "1.4", "1.12rc1"] {
+            assert!(archive_commands(version).contains(&"godoc"), "{version}");
+        }
+        for version in ["1.13", "1.23.4", "1.30.0", "2.0.0", "tip"] {
+            assert!(!archive_commands(version).contains(&"godoc"), "{version}");
+        }
     }
 
     #[test]
