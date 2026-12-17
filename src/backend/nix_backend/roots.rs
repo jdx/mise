@@ -360,7 +360,14 @@ pub(super) fn lock_publication(data: &Path) -> Result<File> {
 
 pub(super) fn prepare(output: &super::Output) -> Result<(PathBuf, File)> {
     let root = installation_root(output, false)?;
-    let guard = open_root(&root, &dirs::DATA.canonicalize()?, true)?;
+    let data = dirs::DATA.canonicalize()?;
+    let guard = open_root(&root, &data, true)?;
+    // Only publish the short-store link for a catalog install. Evaluated
+    // outputs always use the short root, but a later catalog output may
+    // fit only under DATA/nix and must be free to create that directory.
+    if std::env::var_os("MISE_NIX_ROOT").is_none() && root != data.join("nix") {
+        link_short_root(&data, &root)?;
+    }
     Ok((root, guard))
 }
 
@@ -373,9 +380,6 @@ fn open_root(root: &Path, data: &Path, create: bool) -> Result<File> {
     guard.lock_shared()?;
     check_locked_directory(&guard, root)?;
     check_existing(root, data, custom)?;
-    if create && !custom && root != data.join("nix") {
-        link_short_root(data, root)?;
-    }
     Ok(guard)
 }
 

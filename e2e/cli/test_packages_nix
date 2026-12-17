@@ -139,11 +139,11 @@ assert_fail_contains "MISE_NIX_ROOT=/nix mise install --locked" "outside /nix"
 assert_fail_contains "mise install --locked" "offline"
 assert_succeed "test -d '$MISE_NIX_ROOT'"
 assert_succeed "test ! -e '$MISE_NIX_ROOT/.mise-data'"
-# With no override, share the backend's managed store and ownership marker.
+# Evaluated packages own the short root without reserving the catalog path.
 managed=$(mktemp -d "$(dirname "$HOME")/managed.XXXXXX")
 default="env -u MISE_NIX_ROOT HOME=$managed MISE_DATA_DIR=$managed/data"
 assert_fail_contains "$default mise install --locked" "offline"
-assert_succeed "test -L '$managed/data/nix'"
+assert_succeed "test ! -e '$managed/data/nix' && test ! -L '$managed/data/nix'"
 assert "cat '$managed/.mpkg/.mise-data'" "$(cd "$managed" && pwd -P)/data"
 assert_fail_contains "env -u MISE_NIX_ROOT HOME=$managed MISE_DATA_DIR=$managed/other mise install --locked" "not owned by this mise installation"
 assert_fail_contains "mise exec -- true" "native Nix packages are not installed"
