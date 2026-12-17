@@ -32,9 +32,9 @@ TOML
   assert_contains "cat mise.local.lock" "test-lib"
   assert_succeed "mise lock --local --check"
   assert_fail_contains "env MISE_CONDA_CHANNEL=file:///different-channel mise lock --check" "locked Conda channel differs"
-  assert_fail_contains "env MISE_CONDA_CHANNEL=file://$PWD/../alternate mise install --locked" "locked Conda channel differs"
-  assert_succeed "env MISE_CONDA_CHANNEL=file://$PWD/../alternate mise lock"
-  assert_succeed "env MISE_CONDA_CHANNEL=file://$PWD/../alternate mise lock --check"
+  assert_fail_contains "env 'MISE_CONDA_CHANNEL=file://$PWD/../alternate' mise install --locked" "locked Conda channel differs"
+  assert_succeed "env 'MISE_CONDA_CHANNEL=file://$PWD/../alternate' mise lock"
+  assert_succeed "env 'MISE_CONDA_CHANNEL=file://$PWD/../alternate' mise lock --check"
   : >mise.toml
   assert_fail_contains "mise lock --check" "stale native package"
   assert_succeed "mise lock"

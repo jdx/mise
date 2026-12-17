@@ -93,14 +93,14 @@ echo damaged >"$prefix/include/example.h"
 assert_fail "mise install --dry-run-code"
 assert_fail_contains "mise x -- true" "does not match its receipt"
 assert_succeed "mise install --locked"
-assert_contains "cat $prefix/include/example.h" "damaged"
+assert_contains "cat '$prefix/include/example.h'" "damaged"
 if command -v pkg-config >/dev/null && command -v cc >/dev/null; then
   cat >check.c <<'EOF'
 #include <example.h>
 _Static_assert(FIXTURE_VALUE == 42, "fixture header");
 EOF
   cat >compile.sh <<'SH'
-cc -fsyntax-only $(pkg-config --cflags example) check.c
+pkg-config --cflags example | xargs cc -fsyntax-only check.c
 SH
   assert_succeed "mise x -- sh compile.sh"
 fi
@@ -131,7 +131,7 @@ sh check-paths.sh
 unset __MISE_SHIM_PATH
 mise --cd ../empty x -- sh -c 'test -z "$PKG_CONFIG_PATH" && test -z "$CMAKE_PREFIX_PATH"'
 SH
-assert_succeed "mise x -- env __MISE_SHIM_PATH=$PWD/fake/sh mise x -- sh forward.sh"
+assert_succeed "mise x -- env '__MISE_SHIM_PATH=$PWD/fake/sh' mise x -- sh forward.sh"
 
 # A newly shared lock sees the same legacy child group when planning
 # and publishing an unlocked installation.
