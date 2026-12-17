@@ -18,6 +18,9 @@ pub(super) struct Checked {
     version: String,
     /// `lazy = true`: a bare `mise install` leaves it out.
     lazy: bool,
+    /// `experimental` came from `MISE_EXPERIMENTAL`, which may be set for
+    /// this run only, and `mise install --verify` needs it too.
+    experimental_from_env: bool,
     audit: TreeAudit,
 }
 
@@ -30,6 +33,7 @@ pub(super) fn check(config: &Arc<Config>, ts: &Toolset) -> eyre::Result<Option<V
     if !install_tree::enabled(false) {
         return Ok(None);
     }
+    let experimental_from_env = crate::env::var_os("MISE_EXPERIMENTAL").is_some();
     Ok(Some(
         ts.list_current_installed_versions(config)
             .into_iter()
@@ -37,6 +41,7 @@ pub(super) fn check(config: &Arc<Config>, ts: &Toolset) -> eyre::Result<Option<V
                 tool: backend.ba().to_string(),
                 version: tv.version.clone(),
                 lazy: tv.request.options().lazy == Some(true),
+                experimental_from_env,
                 audit: backend.audit_installed_tree(&tv),
             })
             .collect(),
@@ -54,7 +59,11 @@ impl Checked {
     /// reinstalls what differs from mise.lock and records what it confirms,
     /// whether or not `verify_installs` is on for that run.
     fn repair(&self, force: bool) -> String {
-        let mut cmd = "mise install".to_string();
+        let mut cmd = String::new();
+        if self.experimental_from_env {
+            cmd.push_str("MISE_EXPERIMENTAL=1 ");
+        }
+        cmd.push_str("mise install");
         if force {
             cmd.push_str(" --force");
         }
@@ -160,6 +169,7 @@ pub(super) fn checked(tool: &str, version: &str, audit: TreeAudit) -> Checked {
         tool: tool.to_string(),
         version: version.to_string(),
         lazy: false,
+        experimental_from_env: false,
         audit,
     }
 }
@@ -261,6 +271,17 @@ mod tests {
             c.error()
                 .unwrap()
                 .ends_with("run `mise install --verify --include-lazy` to reinstall it")
+        );
+    }
+
+    #[test]
+    fn the_repair_keeps_experimental_from_the_environment() {
+        let mut c = checked("github:o/r", "1.0.0", differs());
+        c.experimental_from_env = true;
+        assert!(
+            c.error()
+                .unwrap()
+                .ends_with("run `MISE_EXPERIMENTAL=1 mise install --verify` to reinstall it")
         );
     }
 }

@@ -37,7 +37,8 @@ echo 'echo pwned' >>"$bin"
 cp mise.lock mise.lock.before
 assert_contains "mise doctor 2>&1 || true" "$tool  differs from mise.lock"
 assert_contains "mise doctor 2>&1 || true" "$tool: the installed files differ from mise.lock (tree v1-sha256:"
-assert_contains "mise doctor 2>&1 || true" 'run `mise install --verify` to reinstall it'
+# MISE_EXPERIMENTAL is set here, perhaps for doctor alone, and --verify needs it.
+assert_contains "mise doctor 2>&1 || true" 'run `MISE_EXPERIMENTAL=1 mise install --verify` to reinstall it'
 assert "mise doctor -J 2>/dev/null | jq -r '.install_trees[0].status'" "differs"
 assert "mise doctor -J 2>/dev/null | jq -e '.install_trees[0].recorded != .install_trees[0].actual' >/dev/null"
 assert "mise doctor -J 2>/dev/null | jq -e '.errors | map(contains(\"differ from mise.lock\")) | any' >/dev/null"
@@ -57,7 +58,7 @@ echo 'echo changed' >>"$bin"
 sed '/^tree_source = /d' mise.lock | awk '{ print } /^tree = / { print "tree_source = \"mise-versions\"" }' >mise.lock.new
 mv mise.lock.new mise.lock
 assert_contains "mise doctor 2>&1 || true" "$tool  not verified: its files differ from a tree digest from mise-versions"
-assert_contains "mise doctor 2>&1 || true" 'run `mise install --force --verify` without `--locked` or the `locked` setting'
+assert_contains "mise doctor 2>&1 || true" 'run `MISE_EXPERIMENTAL=1 mise install --force --verify` without `--locked` or the `locked` setting'
 assert "mise doctor -J 2>/dev/null | jq -r '.install_trees[0].status'" "not_verified"
 assert "mise doctor -J 2>/dev/null | jq -e '.warnings | map(contains(\"which no install has confirmed\")) | any' >/dev/null"
 assert "mise doctor -J 2>/dev/null | jq -e '(.errors // []) | map(contains(\"differ from mise.lock\")) | any | not' >/dev/null"
