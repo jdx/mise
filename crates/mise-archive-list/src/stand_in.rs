@@ -142,8 +142,11 @@ fn zip(artifact: usize, list: &ArchiveList) -> Result<Vec<u8>, Error> {
 
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for (index, entry) in list.entries.iter().enumerate() {
-        let mut options =
-            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        // Unix, as the zip crate otherwise picks DOS on Windows, which
+        // stores no modes: the stand-in must not depend on the host.
+        let mut options = SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored)
+            .system(zip::System::Unix);
         if let Some(mode) = entry.mode {
             options = options.unix_permissions(mode & 0o7777);
         }

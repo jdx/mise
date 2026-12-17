@@ -315,7 +315,9 @@ fn compress_for_test(format: Format, bytes: &[u8]) -> Vec<u8> {
 fn a_zip_lists_modes_links_and_names() {
     use zip::write::SimpleFileOptions;
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    let exec = SimpleFileOptions::default().unix_permissions(0o755);
+    let exec = SimpleFileOptions::default()
+        .unix_permissions(0o755)
+        .system(zip::System::Unix);
     writer.add_directory("tool/", exec).unwrap();
     writer.start_file("tool/tool", exec).unwrap();
     writer.write_all(b"binary").unwrap();
@@ -445,7 +447,12 @@ fn a_zip_stand_in_keeps_names_kinds_and_exec_bits() {
     use zip::write::SimpleFileOptions;
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     writer
-        .start_file("tool", SimpleFileOptions::default().unix_permissions(0o755))
+        .start_file(
+            "tool",
+            SimpleFileOptions::default()
+                .unix_permissions(0o755)
+                .system(zip::System::Unix),
+        )
         .unwrap();
     writer.write_all(b"binary").unwrap();
     writer
