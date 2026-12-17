@@ -1136,11 +1136,11 @@ fn npm_view_program_in(env: &mut BTreeMap<String, String>, cwd: &Path) -> eyre::
         };
         let candidate = dir.join("npm");
         let has_npm = candidate.is_file() && crate::file::is_spawnable(&candidate);
-        let npm_is_mise = has_npm && super::is_mise_binary(&candidate);
+        let npm_is_mise = has_npm && super::which::is_mise_binary(&candidate);
         if npm_is_mise {
             skipped_mise_shim.get_or_insert(candidate.clone());
         }
-        if super::is_mise_binary(&dir.join("node")) {
+        if super::which::is_mise_binary(&dir.join("node")) {
             removed_any = true;
             continue;
         }
@@ -1389,6 +1389,7 @@ impl Backend for NPMBackend {
     fn validate_locked_graph(&self, config: &Config, tv: &ToolVersion) -> Result<()> {
         let source_lockfile_version = self.aube_lockfile_version(config, tv)?;
         self.check_aube_graph_requirement(
+            config,
             tv,
             Self::resolved_package_manager(),
             source_lockfile_version,
@@ -1737,6 +1738,7 @@ impl Backend for NPMBackend {
         // still satisfy the graph requirements of the entry it will replace.
         let source_lockfile_version = self.aube_lockfile_version(&ctx.config, &tv)?;
         self.check_aube_graph_requirement(
+            &ctx.config,
             &tv,
             package_manager,
             source_lockfile_version,
@@ -2160,6 +2162,7 @@ impl NPMBackend {
     /// revision 2 lockfile needs the graph that revision records.
     fn check_aube_graph_requirement(
         &self,
+        config: &Config,
         tv: &ToolVersion,
         package_manager: NpmPackageManager,
         source_lockfile_version: Option<u32>,
@@ -2180,6 +2183,24 @@ impl NPMBackend {
             && tv.aube_lock.is_none()
             && source_lockfile_version.is_some_and(|v| v >= 2)
         {
+            if let Some(reason) = self
+                .lockfile_options(&tv.request, &PlatformTarget::from_current())
+                .ok()
+                .and_then(|options| {
+                    crate::lockfile::ignored_graph_reason(
+                        config,
+                        &tv.request,
+                        &tv.version,
+                        &options,
+                        "aube",
+                    )
+                })
+            {
+                eyre::bail!(
+                    "npm:{} has no embedded-aube dependency graph mise can use: {reason}",
+                    self.display_tool_name()
+                );
+            }
             eyre::bail!(
                 "npm:{} has no embedded-aube dependency graph in the revision 2 lockfile; run `mise lock` to repair it or disable locked mode",
                 self.display_tool_name()

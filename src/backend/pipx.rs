@@ -596,7 +596,7 @@ impl Backend for PIPXBackend {
             return self.validate_uv_lock(tv, lock.load()?);
         }
         if self.uv_lock_allowed(tv) && self.uv_graph_required(config, tv)? {
-            return Err(self.missing_uv_graph_error(tv));
+            return Err(self.missing_uv_graph_error(config, tv));
         }
         Ok(())
     }
@@ -852,7 +852,7 @@ impl Backend for PIPXBackend {
             tv.uv_lock = Some(lock);
         } else if self.uv_lock_allowed(&tv) && self.uv_graph_required(&ctx.config, &tv)? {
             if ctx.locked {
-                return Err(self.missing_uv_graph_error(&tv));
+                return Err(self.missing_uv_graph_error(&ctx.config, &tv));
             }
             // Index sources reach uv only through a graph.
             if ctx.dry_run

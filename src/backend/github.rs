@@ -8094,7 +8094,7 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
             // Cache-keying: a stale cached filter must never silently override
             // mise.toml, so both keys must be install-time keys for every type
             // (gitlab/forgejo inherit github's list via the routing in mod.rs).
-            let itk = crate::backend::install_time_option_keys_for_type(&backend_type);
+            let itk = crate::backend::option_spec::install_time_option_keys_for_type(&backend_type);
             assert!(
                 itk.contains(&"matching".to_string())
                     && itk.contains(&"matching_regex".to_string()),

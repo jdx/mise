@@ -85,6 +85,10 @@ fn read_sidecar_file(base: &Path, path: &Path) -> Result<String> {
     if let Some(link) = symlink_below(base, path) {
         bail!("refusing to read through symlink {}", link.display());
     }
+    // A FIFO or device would block the read or never end.
+    if !std::fs::metadata(path)?.is_file() {
+        bail!("refusing to read non-regular file {}", path.display());
+    }
     Ok(std::fs::read_to_string(path)?)
 }
 
