@@ -1,4 +1,4 @@
-//! jactionlint owns release selection and editing. Keep its work in a
+//! arbitre owns release selection and editing. Keep its work in a
 //! scratch repo until every workflow and the optional lockfile agree.
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -14,23 +14,43 @@ use crate::toolset::ToolsetBuilder;
 
 const LOCK: &str = ".github/workflows/actions.lock";
 
+/// The repository config files arbitre reads its update policy from, in
+/// its order. It reads the jactionlint and actionlint names when no arbitre
+/// file exists, so copy them all and let arbitre pick.
+const CONFIGS: [&str; 6] = [
+    "arbitre.yaml",
+    "arbitre.yml",
+    "jactionlint.yaml",
+    "jactionlint.yml",
+    "actionlint.yaml",
+    "actionlint.yml",
+];
+
+fn is_config(path: &Path) -> bool {
+    path.parent() == Some(Path::new(".github"))
+        && path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| CONFIGS.contains(&name))
+}
+
 #[derive(Deserialize)]
 struct Finding {
     kind: String,
     message: String,
 }
 
-fn changed(path: &Path, old: &str, new: &str) -> Result<Change> {
+fn changed(tool: &str, path: &Path, old: &str, new: &str) -> Result<Change> {
     static USE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
         r##"^([ \t]*(?:- )?uses:[ \t]*['"]?)([\w./-]+)@([^\s'"#]+)['"]?[ \t]*(?:#[ \t]*v?([0-9]+)\b)?"##
     ).unwrap()
     });
     let (Some(before), Some(after)) = (USE.captures(old), USE.captures(new)) else {
-        bail!("unexpected jactionlint edit in {}", path.display());
+        bail!("unexpected {tool} edit in {}", path.display());
     };
     if before[1] != after[1] || before[2] != after[2] {
-        bail!("jactionlint changed an action name in {}", path.display());
+        bail!("{tool} changed an action name in {}", path.display());
     }
     let major = |m: &regex::Captures<'_>| {
         m.get(4).map(|c| c.as_str().to_owned()).or_else(|| {
@@ -92,10 +112,7 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     let mut inputs = Vec::new();
     for path in files(root, true) {
         let path = path?;
-        let config = matches!(
-            path.to_str(),
-            Some(".github/jactionlint.yaml" | ".github/jactionlint.yml")
-        );
+        let config = is_config(&path);
         if !workflow(&path)
             && !config
             && !matches!(
@@ -117,12 +134,27 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         return Ok(Plan::default());
     }
     inputs.sort();
-    // Exclude actions.lock until the final selection. Otherwise jactionlint
+    // Exclude actions.lock until the final selection. Otherwise arbitre
     // would relock every candidate through the gh extension before filtering.
     if !command("git").args(["init", "-q"]).status()?.success() {
         bail!("could not initialize a temporary Git repository");
     }
-    let mut update = command("jactionlint");
+    // jactionlint v2 takes the same update options and prints the same
+    // findings, so a project that has not switched yet keeps working.
+    let tool = if crate::file::which_spawnable_in("arbitre", &paths).is_none()
+        && crate::file::which_spawnable_in("jactionlint", &paths).is_some()
+    {
+        deprecated_at!(
+            "2026.12.11",
+            "2027.12.11",
+            "deps-upgrade-jactionlint",
+            "jactionlint was renamed to arbitre. Run `mise use arbitre` so `mise deps upgrade github-actions` uses it."
+        );
+        "jactionlint"
+    } else {
+        "arbitre"
+    };
+    let mut update = command(tool);
     update.args(["update", "--apply", "--freeze", "--format=json"]);
     let now = crate::duration::process_now();
     if let Some(deadline) = cutoff(opts)? {
@@ -144,11 +176,11 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             regex::escape(name)
         ));
     }
-    let output = update
-        .output()
-        .wrap_err("running jactionlint update (install jactionlint with mise use jactionlint)")?;
+    let output = update.output().wrap_err_with(|| {
+        format!("running {tool} update (install arbitre with mise use arbitre)")
+    })?;
     if !output.status.success() {
-        bail!("jactionlint update failed with {}", output.status);
+        bail!("{tool} update failed with {}", output.status);
     }
     for finding in
         serde_json::from_slice::<Option<Vec<Finding>>>(&output.stdout)?.unwrap_or_default()
@@ -169,10 +201,10 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         let mut lines = updated.split_inclusive('\n');
         for old in before.split_inclusive('\n') {
             let Some(new) = lines.next() else {
-                bail!("jactionlint removed workflow lines")
+                bail!("{tool} removed workflow lines")
             };
             if old != new {
-                let change = changed(&path, old, new)?;
+                let change = changed(tool, &path, old, new)?;
                 if (opts.package.is_empty() || opts.package.contains(&change.name))
                     && !opts.exclude_package.contains(&change.name)
                     && (opts.bump || !change.breaking)
@@ -185,7 +217,7 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             result.push_str(old);
         }
         if lines.next().is_some() {
-            bail!("jactionlint added workflow lines")
+            bail!("{tool} added workflow lines")
         }
         std::fs::write(copy, &result)?;
         plan.edit(root, &path, before, result);
@@ -214,4 +246,53 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         );
     }
     Ok(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_files_are_the_ones_arbitre_reads() {
+        for name in [
+            ".github/arbitre.yaml",
+            ".github/arbitre.yml",
+            ".github/jactionlint.yaml",
+            ".github/jactionlint.yml",
+            ".github/actionlint.yml",
+        ] {
+            assert!(is_config(Path::new(name)), "{name}");
+        }
+        for name in [
+            "arbitre.yaml",
+            ".github/workflows/arbitre.yaml",
+            ".github/arbitre-baseline.json",
+            "sub/.github/arbitre.yaml",
+        ] {
+            assert!(!is_config(Path::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn changed_names_the_tool_in_errors() {
+        let path = Path::new(".github/workflows/ci.yaml");
+        let Err(err) = changed(
+            "arbitre",
+            path,
+            "      - uses: a/b@v1\n",
+            "      - uses: a/c@v1\n",
+        ) else {
+            panic!("a renamed action must be refused");
+        };
+        assert!(err.to_string().starts_with("arbitre changed"), "{err}");
+        let change = changed(
+            "arbitre",
+            path,
+            "      - uses: a/b@v1.2\n",
+            "      - uses: a/b@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb # v2.0.0\n",
+        )
+        .unwrap();
+        assert_eq!(change.name, "a/b");
+        assert!(change.breaking);
+    }
 }

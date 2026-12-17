@@ -13,11 +13,15 @@ jobs:
       - uses: owner/test@v1.2
 YAML
 echo old >.github/workflows/actions.lock
-cat >bin/jactionlint <<'SH'
+cat >bin/arbitre <<'SH'
 #!/bin/sh
 set -eu
 test "$1" = update
 test ! -e .github/workflows/actions.lock
+if [ -n "${WANT_CONFIG:-}" ] && ! grep -q cooldown-days "$WANT_CONFIG"; then
+  echo "missing $WANT_CONFIG" >&2
+  exit 4
+fi
 case "$*" in
   *--min-age=7*) ;;
   *) exit 2 ;;
@@ -63,6 +67,20 @@ assert_contains "cat .github/workflows/ci.yaml" "# v1.3"
 assert "cat .github/workflows/actions.lock" "relocked"
 $upgrade --bump
 assert_contains "cat .github/workflows/ci.yaml" "# v6"
+
+# arbitre reads its update policy from .github/arbitre.yaml, or the older
+# jactionlint name when no arbitre file exists.
+printf 'update:\n  cooldown-days: 3\n' >.github/jactionlint.yml
+assert "WANT_CONFIG=.github/jactionlint.yml $upgrade --dry-run --json" "[]"
+mv .github/jactionlint.yml .github/arbitre.yaml
+assert "WANT_CONFIG=.github/arbitre.yaml $upgrade --dry-run --json" "[]"
+assert_fail_contains "WANT_CONFIG=.github/arbitre.yml $upgrade --dry-run" "missing .github/arbitre.yml"
+
+# jactionlint still works until arbitre is installed, with a warning.
+mv bin/arbitre bin/jactionlint
+assert_contains "$upgrade --dry-run --json 2>&1" "jactionlint was renamed to arbitre"
+rm bin/jactionlint
+assert_fail_contains "$upgrade --dry-run" "mise use arbitre"
 
 ln -s .github/workflows/ci.yaml action.yml
 mkdir ignored
