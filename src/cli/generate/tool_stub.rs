@@ -1072,7 +1072,8 @@ fn with_unchanged_stub<T>(
     checked: &str,
     write: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    let _lock = crate::lock_file::LockFile::new(lockfile)
+    let target = crate::lockfile::transaction::write_target(lockfile)?;
+    let _lock = crate::lock_file::LockFile::new(&target)
         .with_callback(|l| debug!("waiting for lock on {}", display_path(l)))
         .lock()?;
     ensure_unchanged(stub, checked)?;
@@ -1222,7 +1223,8 @@ mod tests {
         let stub = dir.path().join("t");
         std::fs::write(&stub, "version = \"1\"\n").unwrap();
 
-        let held = crate::lock_file::LockFile::new(&lockfile).lock().unwrap();
+        let target = crate::lockfile::transaction::write_target(&lockfile).unwrap();
+        let held = crate::lock_file::LockFile::new(&target).lock().unwrap();
         let (started, waiting) = std::sync::mpsc::channel();
         let run = {
             let (lockfile, stub) = (lockfile.clone(), stub.clone());

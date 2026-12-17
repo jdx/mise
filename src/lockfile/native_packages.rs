@@ -90,6 +90,74 @@ fn declares_packages(file: &Path) -> bool {
         })
 }
 
+/// A shared environment lock may have no config of its own at the root.
+/// Build the permitted project IDs from registered children, never from
+/// paths supplied by the lockfile. An emptied declaration can still own
+/// a stale group that auto-prune needs to remove.
+fn trusted_child_groups(config: &Config, base: &Path, path: &Path, locks: &NativeLocks) -> bool {
+    use crate::config::config_file::{is_trusted, vouches_for_project};
+    use crate::config::{config_path_is_ignored, config_paths_in_dir, is_global_config};
+
+    if base.is_symlink()
+        || !is_trusted(base)
+        || super::leads_out_of(path, base)
+        || super::symlink_below(base, path).is_some()
+    {
+        return false;
+    }
+    let trusted_config = |file: &Path| {
+        file.starts_with(base)
+            && file.extension().is_some_and(|ext| ext == "toml")
+            && super::symlink_below(base, file).is_none()
+            && !is_global_config(file)
+            && !config_path_is_ignored(file, false)
+            && !crate::config::is_project_link_to_global_config(file)
+            && vouches_for_project(file)
+    };
+    let mut allowed = std::collections::BTreeSet::new();
+    let Ok(children) = config.monorepo_config_root_dirs_for_lockfiles() else {
+        return false;
+    };
+    for child in children {
+        let Ok(relative) = child.strip_prefix(base) else {
+            continue;
+        };
+        if relative.as_os_str().is_empty()
+            || super::symlink_below(base, &child).is_some()
+            || !is_trusted(&child)
+        {
+            continue;
+        }
+        let owns = config_paths_in_dir(&child).into_iter().any(|file| {
+            if super::is_local_config(&file)
+                || !trusted_config(&file)
+                || project_by_name(&file) != child
+            {
+                return false;
+            }
+            child
+                .ancestors()
+                .skip(1)
+                .take_while(|dir| dir.starts_with(base))
+                .filter(|dir| is_trusted(dir))
+                .flat_map(config_paths_in_dir)
+                .any(|overlay| {
+                    super::is_local_config(&overlay)
+                        && trusted_config(&overlay)
+                        && path.file_name().is_some_and(|name| {
+                            name == crate::packages::inherited_local_name(&file, &overlay).as_str()
+                        })
+                })
+        });
+        if owns {
+            allowed.insert(format!("{}/project", crate::packages::scope_dir(relative)));
+        }
+    }
+    locks
+        .values()
+        .all(|groups| groups.keys().all(|id| allowed.contains(id)))
+}
+
 /// A local overlay can vouch only for its own filename beside a trusted
 /// child config, and only for the project entries the child wrote there.
 pub(super) fn trusted_inherited_local(config: &Config, path: &Path, locks: &NativeLocks) -> bool {
@@ -107,6 +175,14 @@ pub(super) fn trusted_inherited_local(config: &Config, path: &Path, locks: &Nati
             .any(|(file, decl)| !decl.packages().is_empty() && !trusted(file))
     {
         return false;
+    }
+    if let Some(base) = config.monorepo_lockfile_root()
+        && path.parent() == Some(crate::config::monorepo_lockfile_dir(&base).as_path())
+        && locks
+            .values()
+            .any(|groups| groups.keys().any(|id| id != "project"))
+    {
+        return trusted_child_groups(config, &base, path, locks);
     }
     if crate::packages::Scope::project(config)
         .is_ok_and(|scope| scope.is_some_and(|s| s.path == path))

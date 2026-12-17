@@ -5148,7 +5148,7 @@ impl LockfileUpdateMode {
 }
 
 pub fn migrate_monorepo_lockfiles(config: &Config, allow_format_upgrade: bool) -> Result<()> {
-    migrate_monorepo_lockfiles_inner(config, allow_format_upgrade, true, None, None)?.finish()
+    migrate_monorepo_lockfiles_inner(config, allow_format_upgrade, None, None, None)?.finish()
 }
 
 pub fn monorepo_lockfile_migration_paths(config: &Config) -> Vec<(PathBuf, PathBuf)> {
@@ -5244,11 +5244,12 @@ pub fn migrate_monorepo_lockfiles_already_locked(
     allow_format_upgrade: bool,
     migration_paths: &[(PathBuf, PathBuf)],
     generated_targets: Option<&BTreeSet<PathBuf>>,
+    targets: &transaction::PublicationTargets,
 ) -> Result<MigrationCleanup> {
     migrate_monorepo_lockfiles_inner(
         config,
         allow_format_upgrade,
-        false,
+        Some(targets),
         Some(migration_paths),
         generated_targets,
     )
@@ -5257,7 +5258,7 @@ pub fn migrate_monorepo_lockfiles_already_locked(
 fn migrate_monorepo_lockfiles_inner(
     config: &Config,
     allow_format_upgrade: bool,
-    acquire_target_locks: bool,
+    prelocked: Option<&transaction::PublicationTargets>,
     migration_paths: Option<&[(PathBuf, PathBuf)]>,
     generated_targets: Option<&BTreeSet<PathBuf>>,
 ) -> Result<MigrationCleanup> {
@@ -5290,15 +5291,21 @@ fn migrate_monorepo_lockfiles_inner(
             continue;
         }
         let mut migration_locks = Vec::new();
-        if acquire_target_locks {
-            for path in BTreeSet::from([source, target]) {
+        let local_targets;
+        let targets = if let Some(targets) = prelocked {
+            targets
+        } else {
+            local_targets = transaction::PublicationTargets::capture([source, target])?;
+            for path in local_targets.lock_paths() {
                 migration_locks.push(
-                    crate::lock_file::LockFile::new(path)
+                    crate::lock_file::LockFile::new(&path)
                         .with_callback(|l| debug!("waiting for lock on {}", display_path(l)))
                         .lock()?,
                 );
             }
-        }
+            local_targets.verify()?;
+            &local_targets
+        };
         let target_existed = target.exists();
         let mut root_lockfile =
             Lockfile::read(target).unwrap_or_else(|err| handle_lockfile_read_error(err, target));
@@ -5333,13 +5340,13 @@ fn migrate_monorepo_lockfiles_inner(
         for stub in stubs {
             root_lockfile.add_tool_stub(target, &stub)?;
         }
-        if let Some(write) = root_lockfile.prepare_write(target)? {
+        if let Some(write) = targets.prepare_write(&root_lockfile, target)? {
             cleanup.graphs.push(write.publish_deferred()?);
         }
         cleanup
             .sources
             .push((source.clone(), source_sidecars, target.clone()));
-        if acquire_target_locks {
+        if prelocked.is_none() {
             // Nontransactional callers release these two locks each iteration.
             let count = cleanup.migrated + 1;
             cleanup.retire_sources(|| Ok(()))?;
@@ -5906,7 +5913,8 @@ pub(crate) async fn update_lockfiles(
         let is_monorepo_root_lockfile = config.monorepo_lockfile_root().is_some_and(|root| {
             lockfile_path.parent() == Some(crate::config::monorepo_lockfile_dir(&root).as_path())
         });
-        let _lock = crate::lock_file::LockFile::new(&lockfile_path)
+        let target = transaction::write_target(&lockfile_path)?;
+        let _lock = crate::lock_file::LockFile::new(&target)
             .with_callback(|l| debug!("waiting for lock on {}", display_path(l)))
             .lock()?;
 
@@ -7045,7 +7053,8 @@ pub(crate) async fn auto_lock_new_versions(
             continue;
         }
 
-        let _lock = crate::lock_file::LockFile::new(&lockfile_path)
+        let target = transaction::write_target(&lockfile_path)?;
+        let _lock = crate::lock_file::LockFile::new(&target)
             .with_callback(|l| debug!("waiting for lock on {}", display_path(l)))
             .lock()?;
         let mut lockfile = Lockfile::read(&lockfile_path)

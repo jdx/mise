@@ -260,6 +260,22 @@ impl Install {
                 } else {
                     crate::packages::Mode::Sync
                 };
+                // The install may spend minutes resolving and materializing
+                // packages. Recheck all contributing inputs before committing.
+                let mut inputs = std::collections::BTreeMap::new();
+                if !locked && !self.is_dry_run() {
+                    let union = if self.monorepo {
+                        Some(config.monorepo_union().await?)
+                    } else {
+                        None
+                    };
+                    let files = union
+                        .as_ref()
+                        .map_or(&config.config_files, |u| &u.config_files);
+                    for path in files.keys() {
+                        inputs.insert(path.clone(), super::lock::read_optional_file(path)?);
+                    }
+                }
                 let plan = crate::packages::Plan::prepare_before(
                     &config,
                     scopes,
@@ -273,7 +289,9 @@ impl Install {
                 } else {
                     plan.install().await?;
                     if !locked {
-                        plan.publish(&config, || Ok(()))?;
+                        plan.publish(&config, || {
+                            super::lock::verify_generation_snapshots(inputs.iter())
+                        })?;
                     }
                 }
             }

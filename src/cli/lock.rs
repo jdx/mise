@@ -30,11 +30,9 @@ use tokio::task::JoinSet;
 /// A tool to lock for a specific lockfile target.
 type LockTool = (crate::args::BackendArg, crate::toolset::ToolVersion);
 
+use crate::lockfile::transaction::{LockfileSnapshot, PublicationTargets, publish_or_restore};
 #[cfg(test)]
-use crate::lockfile::transaction::restore_lockfile_snapshots;
-use crate::lockfile::transaction::{
-    LockfileSnapshot, prepare_lockfile_rollback, publish_or_restore,
-};
+use crate::lockfile::transaction::{prepare_lockfile_rollback, restore_lockfile_snapshots};
 mod check;
 mod dry_run;
 
@@ -704,7 +702,7 @@ fn distinct_lockfile_targets(mut targets: impl ExactSizeIterator<Item = impl AsR
     })
 }
 
-fn verify_generation_snapshots<'a>(
+pub(super) fn verify_generation_snapshots<'a>(
     snapshots: impl Iterator<Item = (&'a PathBuf, &'a Option<Vec<u8>>)>,
 ) -> Result<()> {
     for (path, content) in snapshots {
@@ -729,7 +727,7 @@ fn local_task_files(tasks: &BTreeMap<String, Task>) -> impl Iterator<Item = &Pat
         .filter_map(|task| task.file.as_ref())
 }
 
-fn read_optional_file(path: &Path) -> Result<Option<Vec<u8>>> {
+pub(super) fn read_optional_file(path: &Path) -> Result<Option<Vec<u8>>> {
     match fs::read(path) {
         Ok(content) => Ok(Some(content)),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
@@ -747,6 +745,7 @@ struct LockSetup<'a> {
     generate: bool,
     auto_prune: bool,
     atomic: bool,
+    merge_before_pruning: bool,
     effective_config_files: &'a ConfigMap,
     tasks: &'a BTreeMap<String, Task>,
     /// A part of the monorepo the checkout leaves out, whose tools and skills
@@ -827,7 +826,7 @@ struct LockInputs {
     scoped_config_paths: BTreeSet<PathBuf>,
     lockfile_targets: indexmap::IndexMap<PathBuf, Vec<PathBuf>>,
     can_skip_generation: bool,
-    generation_lock_paths: BTreeSet<PathBuf>,
+    generation_targets: PublicationTargets,
     initial_lockfiles: BTreeMap<PathBuf, Option<Vec<u8>>>,
 }
 
@@ -1146,6 +1145,7 @@ impl Lock {
             generate,
             auto_prune,
             atomic,
+            merge_before_pruning: !packages.changes.is_empty() && self.lockfiles.is_none(),
             effective_config_files,
             tasks: &tasks,
         };
@@ -1335,10 +1335,12 @@ impl Lock {
             } else {
                 BTreeSet::new()
             };
+        let generation_targets = PublicationTargets::capture(generation_lock_paths)?;
         let mut generation_locks = Vec::new();
-        for path in &generation_lock_paths {
-            generation_locks.push(crate::lock_file::LockFile::new(path).lock()?);
+        for path in generation_targets.lock_paths() {
+            generation_locks.push(crate::lock_file::LockFile::new(&path).lock()?);
         }
+        generation_targets.verify()?;
         let package_paths: Vec<_> = packages.paths().map(Path::to_path_buf).collect();
         let initial_lockfiles = lockfile_targets
             .keys()
@@ -1356,7 +1358,7 @@ impl Lock {
                 scoped_config_paths,
                 lockfile_targets,
                 can_skip_generation,
-                generation_lock_paths,
+                generation_targets,
                 initial_lockfiles,
             },
             generation_locks,
@@ -1483,7 +1485,7 @@ impl Lock {
 
     /// Read the lockfile as this run sees it before changing it.
     fn read_lockfile(&self, run: &LockRun<'_>, lockfile_path: &Path) -> Result<Lockfile> {
-        if run.setup.generate {
+        if run.setup.generate || run.setup.merge_before_pruning {
             lockfile::generate::read_previous(run.setup.config, lockfile_path, self.upgrade)
         } else {
             Lockfile::read(lockfile_path)
@@ -1495,12 +1497,13 @@ impl Lock {
         run: &LockRun<'_>,
         lockfile_path: &Path,
     ) -> Result<Option<fslock::LockFile>> {
+        let target = lockfile::transaction::write_target(lockfile_path)?;
         Ok(
-            if run.inputs.generation_lock_paths.contains(lockfile_path) {
+            if run.inputs.generation_targets.lock_paths().contains(&target) {
                 None
             } else {
                 Some(
-                    crate::lock_file::LockFile::new(lockfile_path)
+                    crate::lock_file::LockFile::new(&target)
                         .with_callback(|l| debug!("waiting for lock on {}", display_path(l)))
                         .lock()?,
                 )
@@ -2393,8 +2396,11 @@ impl Lock {
             .collect::<Result<Vec<_>>>()?;
         let transaction_paths =
             publication_lock_paths(&mutation_paths, config_snapshots, initial_lockfiles);
+        let targets = PublicationTargets::capture(transaction_paths)?;
+        run.inputs.generation_targets.verify()?;
+        let transaction_paths = targets.lock_paths();
         let mut transaction_locks = Vec::with_capacity(transaction_paths.len());
-        for path in transaction_paths.difference(&run.inputs.generation_lock_paths) {
+        for path in transaction_paths.difference(&run.inputs.generation_targets.lock_paths()) {
             transaction_locks.push(
                 crate::lock_file::LockFile::new(path)
                     .with_callback(|l| debug!("waiting for lock on {}", display_path(l)))
@@ -2402,6 +2408,7 @@ impl Lock {
             );
         }
 
+        targets.verify()?;
         // Lock acquisition may wait behind another writer. Recheck every input,
         // including bumped configs and migration sources, under the transaction locks.
         verify_generation_snapshots(config_snapshots.iter().chain(initial_lockfiles.iter()))?;
@@ -2423,7 +2430,7 @@ impl Lock {
         // mutation. Recovery then only needs same-directory renames, so a
         // later disk-full failure cannot prevent restoration by requiring
         // more file data to be written.
-        let rollbacks = prepare_lockfile_rollback(&snapshots)?;
+        let rollbacks = targets.prepare_rollback(&snapshots)?;
         let mut graph_cleanups = Vec::new();
         let mut migration = lockfile::MigrationCleanup::default();
         verify_generation_snapshots(config_snapshots.iter().chain(initial_lockfiles.iter()))?;
@@ -2436,7 +2443,9 @@ impl Lock {
                 config,
                 self.upgrade,
                 &migration_paths,
-                generate
+                // Each staged target already incorporated its legacy files.
+                // Re-merging them now would bring back the pins just pruned.
+                (generate || run.setup.merge_before_pruning)
                     .then(|| {
                         staged_upgrade_writes
                             .iter()
@@ -2444,13 +2453,15 @@ impl Lock {
                             .collect::<BTreeSet<_>>()
                     })
                     .as_ref(),
+                &targets,
             )?;
             // The plan was resolved against the merged lock. Apply it after
             // migration, under the same locks and rollback snapshots as tools.
             for path in packages.paths().collect::<BTreeSet<_>>() {
                 let mut file = Lockfile::read(path)?;
-                if packages.apply_to(path, &mut file)?
-                    && let Some(write) = file.prepare_write(path)?
+                let upgraded = self.prepare_lockfile_format(path, &mut file);
+                if (packages.apply_to(path, &mut file)? || upgraded)
+                    && let Some(write) = targets.prepare_write(&file, path)?
                 {
                     graph_cleanups.push(write.publish_deferred()?);
                 }

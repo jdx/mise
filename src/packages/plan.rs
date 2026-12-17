@@ -171,13 +171,14 @@ impl Plan {
             .collect();
         let mut guarded = paths.clone();
         guarded.extend(migrations.iter().map(|(source, _)| source.as_path()));
-        let _guards = guarded
+        let targets = crate::lockfile::transaction::PublicationTargets::capture(guarded)?;
+        let _guards = targets
+            .lock_paths()
             .into_iter()
-            .map(|path| LockFile::new(path).lock())
+            .map(|path| LockFile::new(&path).lock())
             .collect::<Result<Vec<_>>>()?;
-        use crate::lockfile::transaction::{
-            LockfileSnapshot, prepare_lockfile_rollback, publish_or_restore,
-        };
+        use crate::lockfile::transaction::{LockfileSnapshot, publish_or_restore};
+        targets.verify()?;
         let snapshots = paths
             .iter()
             .map(|path| {
@@ -192,7 +193,7 @@ impl Plan {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let rollbacks = prepare_lockfile_rollback(&snapshots)?;
+        let rollbacks = targets.prepare_rollback(&snapshots)?;
         let mut migration = crate::lockfile::MigrationCleanup::default();
         let mut graphs = Vec::new();
         publish_or_restore(rollbacks, || {
@@ -201,6 +202,7 @@ impl Plan {
                 false,
                 &migrations,
                 None,
+                &targets,
             )?;
             let mut writes = Vec::new();
             for path in paths {
@@ -211,7 +213,7 @@ impl Plan {
                         "run `mise lock --upgrade` before adding native packages to {}",
                         path.display()
                     );
-                    if let Some(write) = file.prepare_write(path)? {
+                    if let Some(write) = targets.prepare_write(&file, path)? {
                         writes.push(write);
                     }
                 }

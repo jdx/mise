@@ -19,6 +19,9 @@ lockfile = true
 
 # Use a mise version that supports lockfile revision 7 on every machine.
 # Older writers can replace the lockfile and discard pins.
+# On Unix, run mise lock (mise lock --upgrade for a revision-4 lockfile),
+# then mise install --locked. With pkg-config installed, check the version
+# with mise exec -- pkg-config --modversion zlib.
 # Resolution uses Conda metadata. Installation rejects archives requiring
 # binary prefix relocation, package hooks or a Python environment.
 [packages]

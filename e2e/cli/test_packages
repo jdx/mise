@@ -117,6 +117,7 @@ lockfile = true
 config_roots = ["app"]
 TOML
 assert_succeed "env MISE_ENV=dev mise --cd envs lock --local"
+assert_succeed "env MISE_ENV=dev mise --cd envs lock --local --check"
 assert_contains "cat envs/mise.dev.local.lock" "app/project"
 assert_succeed "test -f envs/app/mise.prod.local.lock"
 assert_succeed "env MISE_ENV=prod mise --cd envs lock --local"
@@ -187,11 +188,13 @@ prefix=$(mise x -- printenv CMAKE_PREFIX_PATH)
 records="$(dirname "$(dirname "$prefix")")/records.json"
 assert_succeed "test -f '$records'"
 unlink "$records"
+assert_contains "mise lock --check 2>&1" "checked only native package roots"
 assert_fail "mise install --dry-run-code"
 assert_fail "test -e '$records'"
 assert_succeed "mise install --locked"
 assert_succeed "mise install --dry-run-code"
 echo '[]' >"$records"
+assert_fail "mise lock --check"
 assert_fail "mise install --dry-run-code"
 assert_succeed "mise install --locked"
 assert_succeed "mise x -- true"

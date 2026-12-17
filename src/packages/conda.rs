@@ -218,18 +218,21 @@ pub(super) fn check_lock(group: &Group, requests: &[PackageRequest]) -> Result<(
             request.version
         );
     }
-    // The lock contains dependency digests, not the rules themselves. A
-    // different host needs the selected records to prove compatibility offline.
-    if target.virtual_packages != group.lock.virtual_packages {
-        let records = receipt::records(&group_dir(group)?)?.ok_or_else(|| {
-            eyre!("cannot verify changed Conda host offline, run mise install --locked")
-        })?;
+    // A fresh checkout only has root versions and dependency digests.
+    // Always check the full graph when local records provide the rules.
+    if let Some(records) = receipt::records(&group_dir(group)?)? {
         target.host_lock(group)?.verify(
             requests,
             target.platform,
             &target.virtual_packages,
             &records,
         )?;
+    } else if target.virtual_packages != group.lock.virtual_packages {
+        bail!("cannot verify changed Conda host offline, run mise install --locked");
+    } else {
+        warn_once!(
+            "checked only native package roots because dependency records are missing. Run mise install --locked to verify the dependency graph"
+        );
     }
     Ok(())
 }

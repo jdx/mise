@@ -77,10 +77,10 @@ fn overlay(roots: &mut Roots, local: &IndexMap<String, String>) -> Result<()> {
     for (key, version) in local {
         let name = package_name(key);
         ensure!(
-            seen.insert(name),
+            seen.insert(name.to_ascii_lowercase()),
             "multiple package declarations for {name} in one scope"
         );
-        roots.retain(|k, _| package_name(k) != name);
+        roots.retain(|k, _| !package_name(k).eq_ignore_ascii_case(name));
         roots.insert(key.clone(), version.clone());
     }
     Ok(())
@@ -270,5 +270,20 @@ pub(crate) fn prefix(config: &Config) -> Result<Option<PathBuf>> {
     {
         let _ = pin;
         bail!("native package installation requires Unix")
+    }
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+
+    #[test]
+    fn conda_identity_is_case_insensitive_across_layers() {
+        let mut roots = Roots::from([("zlib".into(), ">=2".into())]);
+        let mut local = IndexMap::from([("conda:ZLIB".into(), "*".into())]);
+        overlay(&mut roots, &local).unwrap();
+        assert_eq!(roots, Roots::from([("conda:ZLIB".into(), "*".into())]));
+        local.insert("zlib".into(), "*".into());
+        assert!(overlay(&mut roots, &local).is_err());
     }
 }

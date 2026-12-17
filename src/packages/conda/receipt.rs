@@ -201,7 +201,12 @@ fn verified_prefix(
     }
     match verification {
         Verification::Contents => {
-            let actual = digest(&prefix, Verification::Contents)?;
+            // The receipt and both private directories have been validated.
+            // Writers can replace an unreadable tree in a new attempt.
+            let actual = match digest(&prefix, Verification::Contents) {
+                Err(_) if repair => return Ok(None),
+                result => result?,
+            };
             if repair && actual != receipt.digest {
                 return Ok(None);
             }
@@ -336,6 +341,9 @@ mod tests {
             prefix(&dir, Verification::Metadata)?,
             Some(replacement.clone())
         );
+        nix::unistd::mkfifo(&replacement.join("broken"), nix::sys::stat::Mode::S_IRUSR)?;
+        assert!(prefix(&dir, Verification::Contents).is_err());
+        assert!(reusable(&dir)?.is_none());
         fs::remove_dir_all(&replacement)?;
         assert!(prefix(&dir, Verification::Metadata).is_err());
         assert_ne!(publish(&dir, install)?, replacement);
