@@ -1,5 +1,4 @@
 //! The signed hosted catalog has its own authority and rollback state.
-//! No lookup here can consult the embedded preview.
 use super::{install, roots};
 use crate::config::{Settings, SettingsExt};
 use crate::dirs;

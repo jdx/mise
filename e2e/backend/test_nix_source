@@ -1,39 +1,15 @@
 #!/usr/bin/env bash
-require_cmd python3
 detect_platform
 if [[ $MISE_PLATFORM != linux-x64 && $MISE_PLATFORM != macos-arm64 ]]; then
   exit 0
 fi
 
 export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1 MISE_OFFLINE=1
-export MISE_NIXPKGS_NAR="$PWD/source.nar"
-chmod 700 "$HOME"
-
-# No downloaded packages or Nix installation. The evaluator derives the
-# output and main program from this local, independently pinned fixture.
-python3 - <<'PY'
-import base64
-import hashlib
-from pathlib import Path
-
-module = """{ system, ... }: {
-  sample = derivation {
-    inherit system;
-    name = "sample";
-    builder = "/unused";
-    outputs = [ "out" "bin" ];
-  } // { version = "2.3"; meta.mainProgram = "sample"; };
-}"""
-nar = bytearray()
-for token in ["nix-archive-1", "(", "type", "directory", "entry", "(", "name",
-              "default.nix", "node", "(", "type", "regular", "contents", module, ")", ")", ")"]:
-    data = token.encode()
-    nar += len(data).to_bytes(8, "little") + data + bytes(-len(data) % 8)
-Path("source.nar").write_bytes(nar)
-Path("pin").write_text("sha256-" + base64.b64encode(hashlib.sha256(nar).digest()).decode())
-PY
-MISE_NIXPKGS_NAR_HASH=$(cat pin)
-export MISE_NIXPKGS_NAR_HASH
+# shellcheck source=e2e/fixtures/nixpkgs.sh
+source "$ROOT/e2e/fixtures/nixpkgs.sh"
+# The sandbox name plus /home/.mpkg exceeds the native budget on macOS.
+MISE_NIX_ROOT=$(dirname "$HOME")/n
+export MISE_NIX_ROOT
 cat >mise.toml <<'TOML'
 [tools]
 "nix:sample" = "latest"
@@ -67,7 +43,7 @@ unset MISE_NIX_INDEX
 assert_succeed "mise lock --check"
 assert_succeed "mise install --locked --dry-run"
 assert_succeed "test ! -e '$MISE_STATE_DIR/nix-index.initialized'"
-assert_fail_contains "MISE_NIX_INDEX=embedded mise install --locked --dry-run" "nixpkgs lock"
+assert_fail_contains "MISE_NIX_INDEX=embedded mise install --locked --dry-run" "MISE_NIX_INDEX"
 sed 's/nixpkgs-v1-sha256:[a-f0-9]*/nixpkgs-v1-sha256:0000000000000000000000000000000000000000000000000000000000000000/g' saved.lock >mise.lock
 assert_fail_contains "mise install --locked --dry-run" "Nix record"
 cp saved.lock mise.lock
@@ -79,12 +55,7 @@ assert_fail_contains "mise install --locked --dry-run" "invalid pinned nixpkgs s
 export MISE_INSTALLS_DIR="$HOME/slots"
 slot="$MISE_INSTALLS_DIR/nix-sample/2.3"
 mkdir -p "$slot/bin" "$slot/.mise-nix"
-awk -v section="platforms.$MISE_PLATFORM" '
-  /^\[/ { selected = index($0,section) }
-  selected && /^checksum = / { gsub(/"/, "", $3); checksum = $3 }
-  selected && /^nix_record = / { gsub(/"/, "", $3); record = $3 }
-  END { printf "%s\n%s", record, checksum }
-' saved.lock >"$slot/.mise-nix-record"
+nix_fixture_receipt saved.lock >"$slot/.mise-nix-record"
 assert_succeed "mise install --locked --dry-run"
 sed 's|^nix_record = |url = "https://other.invalid/nixpkgs"\
 nix_record = |' saved.lock >mise.lock

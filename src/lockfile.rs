@@ -1591,8 +1591,7 @@ fn checksum_changed(old: Option<&str>, new: Option<&str>) -> bool {
 /// changes, the existing checksum, size and API URL are dropped: those fields
 /// describe a specific artifact and are stale once the URL points elsewhere.
 fn merge_platform_info(existing: &PlatformInfo, platform_info: PlatformInfo) -> PlatformInfo {
-    let url_changed =
-        platform_info.url.is_some() && existing.url.is_some() && platform_info.url != existing.url;
+    let url_changed = platform_info.replaces_url(existing);
     let install_changed =
         platform_info.install.is_some() && platform_info.install != existing.install;
     let source_to_url = platform_info.url.is_some()
@@ -2117,8 +2116,8 @@ pub struct PlatformInfo {
     /// confirms it, which clears this, or reports that it differs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree_source: Option<ChecksumSource>,
-    /// SHA-256 of the full signed Nix installer record, including the
-    /// source revision and output. The artifact checksum pins only narinfo.
+    /// Digest of the signed catalog row or evaluated Nix selection.
+    /// The checksum pins the narinfo or nixpkgs source, respectively.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nix_record: Option<String>,
 }
@@ -2244,9 +2243,17 @@ impl PlatformInfo {
             .filter(|_| self.checksum_source.is_none())
     }
 
+    // A freshly resolved local Nix selection intentionally has no URL.
+    // Carrying a previous origin over would invalidate the new lock.
+    fn replaces_url(&self, previous: &Self) -> bool {
+        previous.url.is_some()
+            && self.url != previous.url
+            && (self.url.is_some() || self.nix_record.is_some())
+    }
+
     /// Merge this PlatformInfo with another, preserving important data.
     /// - Prefers sha256 checksums over blake3 (more portable/verifiable)
-    /// - Preserves URL if missing in self
+    /// - Preserves a missing URL unless the new Nix record omits it deliberately
     /// - Preserves url_api if missing in self
     /// - Drops the other side's checksum/size/url_api when URLs disagree, since
     ///   those fields describe a specific artifact and become stale if the URL
@@ -2254,7 +2261,7 @@ impl PlatformInfo {
     /// - Drops the other side's provenance when the checksums disagree, since
     ///   provenance describes the bytes the checksum names.
     pub(crate) fn merge_with(&self, other: &PlatformInfo) -> PlatformInfo {
-        let url_changed = self.url.is_some() && other.url.is_some() && self.url != other.url;
+        let url_changed = self.replaces_url(other);
         let install_changed = self.install.is_some() && self.install != other.install;
         let artifact_changed = url_changed
             || install_changed
@@ -2736,6 +2743,24 @@ mod tree_digest {
                 .as_deref(),
             Some(TREE)
         );
+    }
+
+    #[test]
+    fn local_nix_selection_clears_the_previous_origin() {
+        let previous = entry("https://example.invalid/old", "sha256:aa");
+        let local = PlatformInfo {
+            checksum: previous.checksum.clone(),
+            nix_record: Some(TREE.into()),
+            ..Default::default()
+        };
+        assert_eq!(local.merge_with(&previous), local);
+        assert_eq!(merge_platform_info(&previous, local.clone()), local);
+        let partial = PlatformInfo {
+            nix_record: None,
+            ..local
+        };
+        assert_eq!(partial.merge_with(&previous).url, previous.url);
+        assert_eq!(merge_platform_info(&previous, partial).url, previous.url);
     }
 
     #[test]

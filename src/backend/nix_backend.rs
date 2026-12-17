@@ -128,12 +128,7 @@ impl Backend for NixBackend {
         };
         // A matching installed version can skip prepare_install_version.
         // Reject a changed origin or a conflicting local pin here too.
-        catalog::check_entry(
-            &self.tool_name(),
-            &self.get_platform_key(),
-            &tv.version,
-            Some(info),
-        )?;
+        catalog::check_entry(&self.tool_name(), &self.get_platform_key(), Some(info))?;
         let identity = catalog::receipt(info)?;
         let receipt = tv.install_path().join(".mise-nix-record");
         Ok(receipt
@@ -214,13 +209,13 @@ impl Backend for NixBackend {
 
     fn locked_entry_error(
         &self,
-        tv: &ToolVersion,
+        _tv: &ToolVersion,
         platform: &str,
         locked: Option<&PlatformInfo>,
     ) -> Option<eyre::Report> {
         Settings::get()
             .ensure_experimental(mise_config::experimental::NIX.what)
-            .and_then(|()| catalog::check_entry(&self.tool_name(), platform, &tv.version, locked))
+            .and_then(|()| catalog::check_entry(&self.tool_name(), platform, locked))
             .err()
     }
 

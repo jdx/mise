@@ -45,10 +45,6 @@ pub(super) fn replay(source: Source, info: Option<&PlatformInfo>) -> Result<bool
         .as_deref()
         .is_some_and(|s| s.starts_with(PREFIX))
     {
-        ensure!(
-            source != Source::Embedded,
-            "cannot replay a nixpkgs lock from the embedded catalog"
-        );
         check_pin(Some(info), PREFIX)?;
         locked_source(info)?;
         Ok(true)
@@ -122,7 +118,6 @@ fn from_tool(
         identity: format!("{PREFIX}{}", hex::encode(hash)),
         url,
         platform,
-        source: Source::Nixpkgs,
     })
 }
 
@@ -192,7 +187,6 @@ mod tests {
             None,
         )?;
         assert!(other.check_lock(Some(&lock)).is_err());
-        assert!(replay(Source::Embedded, Some(&lock)).is_err());
         lock.nix_record = Some(format!("{PREFIX}{}", "0".repeat(64)));
         assert!(output.check_lock(Some(&lock)).is_err());
         lock.checksum = Some(format!("sha256:{}", "0".repeat(64)));
