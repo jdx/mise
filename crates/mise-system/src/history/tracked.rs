@@ -544,14 +544,20 @@ impl TrackedSet {
     /// enters the manifest, so the name of a local path is not published
     /// either.
     pub(crate) fn keep_local_out(&mut self) {
-        if self.local.is_empty() {
+        let local = self.local.clone();
+        self.exclude_paths(&local);
+    }
+
+    /// Drop entries at or under `paths` and exclude them from the entries
+    /// above them, so no walk captures them.
+    pub(crate) fn exclude_paths(&mut self, local: &[PathBuf]) {
+        if local.is_empty() {
             return;
         }
-        let local = self.local.clone();
         self.entries
             .retain(|entry| !local.iter().any(|path| entry.path.starts_with(path)));
         for entry in &mut self.entries {
-            for path in &local {
+            for path in local {
                 let Ok(relative) = path.strip_prefix(&entry.path) else {
                     continue;
                 };

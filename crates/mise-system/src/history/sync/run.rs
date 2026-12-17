@@ -1384,8 +1384,8 @@ pub fn tracking_for_save(store: &Store, tracked: &TrackedSet) -> TrackedSet {
     if save.save_incoming.is_empty() {
         return save;
     }
-    save.local.extend(disabled_incoming);
     save.keep_local_out();
+    save.exclude_paths(&disabled_incoming);
     save.save_incoming
         .retain(|path| save.entries.iter().any(|entry| entry.path == *path));
     if save.save_incoming.is_empty() {
