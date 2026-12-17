@@ -3380,6 +3380,8 @@ fn unpack_tar<R: Read>(
         if is_appledouble_name(&path) {
             saw_appledouble = true;
         }
+        // A later entry at the same path replaces the link, as it would a link made.
+        forget_unavailable_symlink(&mut unavailable_symlinks, &path);
         if entry.entry_type() != EntryType::Hardlink {
             let summary = unpacker
                 .unpack(&mut entry)
@@ -3449,29 +3451,76 @@ fn unpack_tar<R: Read>(
 /// files `mise lock` counts for it on any host, where such a link counts as a copy of its
 /// target (`crate::install_tree` in mise). A link to a directory, to nothing or out of the
 /// archive stays missing, as before; mise records no Windows digest for one. Copies stop at
-/// `limit` bytes in all.
+/// `limit` bytes in all. A link to another such link is copied once that one is, whatever
+/// their order in the archive.
 fn copy_unavailable_symlinks(root: &Path, links: &[(PathBuf, PathBuf)], limit: u64) {
     let mut copied = 0u64;
-    for (path, target) in links {
-        let source = path
-            .parent()
-            .and_then(|parent| resolve_in_archive(parent, target));
-        let result = match &source {
-            Some(source) => copy_hard_link_target(root, path, source, limit.saturating_sub(copied)),
-            None => Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "the link points out of the archive",
-            )),
-        };
-        match result {
-            Ok(n) => copied = copied.saturating_add(n),
-            Err(err) => debug!(
+    let mut pending: Vec<&(PathBuf, PathBuf)> = links.iter().collect();
+    loop {
+        let before = pending.len();
+        let mut failures = Vec::new();
+        for link in pending {
+            let (path, target) = link;
+            match copy_unavailable_symlink(root, path, target, limit.saturating_sub(copied)) {
+                Ok(n) => copied = copied.saturating_add(n),
+                Err(err) => failures.push((link, err)),
+            }
+        }
+        if failures.is_empty() {
+            return;
+        }
+        // Repeat while a pass copies something, which may be what a link left names.
+        if failures.len() < before {
+            pending = failures.into_iter().map(|(link, _)| link).collect();
+            continue;
+        }
+        for ((path, target), err) in failures {
+            debug!(
                 "symlink {} -> {} is unavailable and was not copied: {err}",
                 path.display(),
                 target.display()
-            ),
+            );
         }
+        return;
     }
+}
+
+/// Writes a copy of the file the archive's symlink at `path` names by `target`, when that is a
+/// regular file inside the archive. Returns the number of bytes copied.
+fn copy_unavailable_symlink(
+    root: &Path,
+    path: &Path,
+    target: &Path,
+    limit: u64,
+) -> std::io::Result<u64> {
+    let source = path
+        .parent()
+        .and_then(|parent| resolve_in_archive(parent, target))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the link points out of the archive",
+            )
+        })?;
+    copy_hard_link_target(root, path, &source, limit)
+}
+
+/// Drops the queued unavailable symlink at the archive path `path`, which a later entry
+/// replaces. Paths are compared as Windows does, ignoring case, since only Windows refuses
+/// symlinks this way.
+fn forget_unavailable_symlink(links: &mut Vec<(PathBuf, PathBuf)>, path: &Path) {
+    let key = |path: &Path| {
+        archive_relative_path(path)
+            .ok()
+            .map(|path| path.to_string_lossy().to_lowercase())
+    };
+    if links.is_empty() {
+        return;
+    }
+    let Some(replaced) = key(path) else {
+        return;
+    };
+    links.retain(|(link, _)| key(link).as_ref() != Some(&replaced));
 }
 
 /// The archive path a symlink in the archive directory `dir` names by `target`, resolving `.`

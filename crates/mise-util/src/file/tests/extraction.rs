@@ -1612,3 +1612,41 @@ fn test_resolve_in_archive() {
     assert_eq!(resolve("a", "../../c"), None);
     assert_eq!(resolve("a", "/c"), None);
 }
+
+/// A link to another unavailable link is copied once that one is, in either order.
+#[test]
+fn test_unavailable_symlink_chains_are_copied() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("real.exe"), "program").unwrap();
+    let links: Vec<(PathBuf, PathBuf)> = [
+        ("a.exe", "b.exe"),
+        ("b.exe", "c.exe"),
+        ("c.exe", "real.exe"),
+    ]
+    .iter()
+    .map(|(path, target)| (PathBuf::from(path), PathBuf::from(target)))
+    .collect();
+    copy_unavailable_symlinks(root, &links, u64::MAX);
+    for copy in ["a.exe", "b.exe", "c.exe"] {
+        assert_eq!(
+            fs::read_to_string(root.join(copy)).unwrap(),
+            "program",
+            "{copy}"
+        );
+    }
+}
+
+/// A later archive entry at a queued link's path, in any case, replaces the link.
+#[test]
+fn test_a_later_entry_replaces_an_unavailable_symlink() {
+    let mut links = vec![
+        (PathBuf::from("bin/tool.exe"), PathBuf::from("old.exe")),
+        (PathBuf::from("bin/other.exe"), PathBuf::from("old.exe")),
+    ];
+    forget_unavailable_symlink(&mut links, Path::new("./bin/Tool.exe"));
+    assert_eq!(
+        links,
+        vec![(PathBuf::from("bin/other.exe"), PathBuf::from("old.exe"))]
+    );
+}
