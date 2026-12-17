@@ -65,3 +65,13 @@ assert "git --git-dir=$second/.local/state/mise/history/repo.git show HEAD:home/
 # keeping the local side publishes it instead of refusing as stale.
 assert_succeed "b dot pull --keep-local $second/.box/secret --yes"
 assert_succeed 'b dot sync'
+
+# Declaring encryption on a file whose last save is plaintext must not break
+# conflict inspection before the next save rewrites it.
+printf 'plain\n' >~/.later
+cat >>"$MISE_CONFIG_DIR/config.toml" <<TOML
+"~/.later" = { mode = "track" }
+TOML
+assert_succeed 'mise dot save'
+sed -i 's|^"~/.later" = { mode = "track" }|"~/.later" = { mode = "track", encrypt = true }|' "$MISE_CONFIG_DIR/config.toml"
+assert_succeed 'mise dot conflicts'

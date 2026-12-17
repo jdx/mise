@@ -116,7 +116,12 @@ fn saved_object(
     let Some(object) = repo.object_at(head, path)? else {
         return Ok(None);
     };
-    if entry_encrypts && !matches!(object.0.as_str(), "040000" | "160000") {
+    // Encryption declared on a file whose last save is still plaintext has
+    // no envelope to open: only a stored envelope is decrypted.
+    if entry_encrypts
+        && !matches!(object.0.as_str(), "040000" | "160000")
+        && super::files::is_envelope(repo, &object)?
+    {
         return super::files::decrypt(repo, path, &object, console::user_attended_stderr())
             .map(Some);
     }
