@@ -9,7 +9,7 @@ use crate::config::{
     Config, ConfigPathOptions, Settings, is_global_config, is_system_config,
     resolve_target_config_path,
 };
-use crate::file::display_path;
+use crate::file::{display_path, same_file};
 
 use super::add::enter_project_of;
 
@@ -108,6 +108,21 @@ impl SkillsRemove {
                 missing.join(", ")
             );
         }
+        // `--path` may name another project, whose settings then apply
+        let mut config = config;
+        if let Some(path) = plan
+            .keys()
+            .next()
+            .filter(|p| self.path.is_some() && !is_global_config(p))
+        {
+            config = enter_project_of(path, config).await?;
+        }
+        // A file outside the loaded config, such as `mise.staging.toml` without
+        // that environment, hides its other skills from a sync, which would
+        // prune their links, so no automatic prune then.
+        let loaded = plan
+            .keys()
+            .all(|p| config.config_files.keys().any(|k| same_file(k, p)));
         let (mut global, mut project) = (false, false);
         for (path, names) in &plan {
             config_file::ensure_writable_as_toml(path).await?;
@@ -129,15 +144,7 @@ impl SkillsRemove {
                 project = true;
             }
         }
-        let mut config = Config::reset().await?;
-        // `--path` may name another project, whose settings then apply
-        if let Some(path) = plan
-            .keys()
-            .next()
-            .filter(|p| self.path.is_some() && !is_global_config(p))
-        {
-            config = enter_project_of(path, config).await?;
-        }
+        let config = Config::reset().await?;
         let settings = Settings::get();
         // a sync acts on the project it runs in
         let where_ = match &self.path {
@@ -164,7 +171,7 @@ impl SkillsRemove {
             );
             return Ok(());
         }
-        let sync = settings.skills.auto_sync && settings.skills.prune;
+        let sync = settings.skills.auto_sync && settings.skills.prune && loaded;
         for (is_global, touched) in [(false, project), (true, global)] {
             if !touched {
                 continue;
