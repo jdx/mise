@@ -785,6 +785,11 @@ impl HistoryRepo {
     /// while a file saved before encryption was enabled is a plain entry.
     #[cfg(any(not(unix), test))]
     fn previous_executable(&self, previous: &(String, String)) -> Result<bool> {
+        // a directory or symlink there holds no file mode, and its object is
+        // not a blob an envelope could be read from
+        if !matches!(previous.0.as_str(), "100644" | "100755") {
+            return Ok(false);
+        }
         Ok(match super::sync::files::envelope_mode(self, previous)? {
             Some(mode) => mode == "100755",
             None => previous.0 == "100755",
@@ -3770,6 +3775,8 @@ mod tests {
                 .unwrap()
         );
         assert!(!repo.previous_executable(&("100644".into(), blob)).unwrap());
+        let tree = repo.empty_object("tree").unwrap();
+        assert!(!repo.previous_executable(&("040000".into(), tree)).unwrap());
     }
 
     #[test]
