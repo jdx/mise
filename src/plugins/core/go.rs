@@ -17,10 +17,14 @@ use crate::toolset::{ToolRequest, ToolVersion, Toolset};
 use crate::ui::progress_report::SingleReport;
 use crate::{env, file, github, plugins};
 use async_trait::async_trait;
+use eyre::bail;
 use itertools::Itertools;
 use tempfile::tempdir_in;
 use versions::Versioning;
 use xx::regex;
+
+/// The default of `go.download_mirror`.
+const DEFAULT_DOWNLOAD_MIRROR: &str = "https://dl.google.com/go";
 
 #[derive(Debug)]
 pub(super) struct GoPlugin {
@@ -166,23 +170,7 @@ impl GoPlugin {
             .unwrap_or_default()
             .to_string_lossy();
         pr.set_message(format!("extract {tarball}"));
-        let tmp_extract_path = tempdir_in(tv.install_path().parent().unwrap())?;
-        if cfg!(windows) {
-            file::unzip(tarball_path, tmp_extract_path.path(), &Default::default())?;
-        } else {
-            file::untar(
-                tarball_path,
-                tmp_extract_path.path(),
-                ExtractionFormat::TarGz,
-                &ExtractOptions {
-                    pr: Some(pr),
-                    ..Default::default()
-                },
-            )?;
-        }
-        file::remove_all(tv.install_path())?;
-        file::rename(tmp_extract_path.path().join("go"), tv.install_path())?;
-        Ok(())
+        unpack(tarball_path, &tv.install_path(), cfg!(windows), Some(pr))
     }
 
     fn verify(&self, tv: &ToolVersion, pr: &dyn SingleReport) -> eyre::Result<()> {
@@ -203,9 +191,7 @@ impl GoPlugin {
             map.insert(k.to_string(), v.to_string_lossy().to_string());
         };
         let settings = Settings::get();
-        let gobin = settings.go.set_gobin;
-        let gobin_env_is_set = env::PRISTINE_ENV.contains_key("GOBIN");
-        if gobin == Some(true) || (gobin.is_none() && !gobin_env_is_set) {
+        if sets_gobin(&settings) {
             set("GOBIN", self.gobin(tv));
         }
         if settings.go.set_goroot {
@@ -401,6 +387,53 @@ impl Backend for GoPlugin {
         )))
     }
 
+    /// A Go install is its archive's `go/` directory.
+    fn records_install_tree(&self, _tv: &ToolVersion) -> bool {
+        true
+    }
+
+    /// Default packages are built with the installed Go into its `bin`.
+    fn install_tree_skipped(&self, _tv: &ToolVersion) -> Option<&'static str> {
+        plugins::core::lists_default_packages(&Settings::get().go.default_packages_file)
+            .then_some("go.default_packages_file adds packages to it")
+    }
+
+    /// Not while `go install` writes into the install: mise points `GOBIN`
+    /// at its `bin` unless `go.set_gobin` is `false` or `GOBIN` is set
+    /// elsewhere, and `go.set_gopath` points `GOPATH` into it. A reinstall
+    /// would delete what was installed there.
+    fn install_tree_unchecked(&self, tv: &ToolVersion) -> Option<&'static str> {
+        let settings = Settings::get();
+        if settings.go.set_gopath {
+            return Some("go.set_gopath puts GOPATH, and what `go install` writes, in it");
+        }
+        let install_path = tv.install_path();
+        let gobin_inside = env::PRISTINE_ENV
+            .get("GOBIN")
+            .is_some_and(|gobin| Path::new(gobin).starts_with(&install_path));
+        (sets_gobin(&settings) || gobin_inside).then_some(
+            "`go install` writes into its bin; set go.set_gobin = false, or GOBIN elsewhere, to verify it",
+        )
+    }
+
+    /// Only from the default mirror: one the user configured is not sent.
+    fn lists_artifacts(&self, _tv: &ToolVersion) -> bool {
+        Settings::get().go.download_mirror == DEFAULT_DOWNLOAD_MIRROR
+    }
+
+    fn unpack_artifacts(
+        &self,
+        _tv: &ToolVersion,
+        target: &PlatformTarget,
+        artifacts: &[PathBuf],
+        dest: &Path,
+    ) -> Result<()> {
+        let [archive] = artifacts else {
+            bail!("mise.lock records {} artifacts for go", artifacts.len());
+        };
+        unpack(archive, dest, target.os_name() == "windows", None)
+    }
+
     async fn resolve_lock_info(
         &self,
         tv: &ToolVersion,
@@ -434,6 +467,42 @@ impl Backend for GoPlugin {
             ..Default::default()
         })
     }
+}
+
+/// Whether mise sets `GOBIN` to the active Go install's `bin`: with
+/// `go.set_gobin = true`, or when it is unset and `GOBIN` is not already set.
+fn sets_gobin(settings: &Settings) -> bool {
+    match settings.go.set_gobin {
+        Some(set) => set,
+        None => !env::PRISTINE_ENV.contains_key("GOBIN"),
+    }
+}
+
+/// Unpack a Go archive, a zip when `zip`, into `install_path`: its files are
+/// all under `go/`, which becomes the install.
+fn unpack(
+    archive: &Path,
+    install_path: &Path,
+    zip: bool,
+    pr: Option<&dyn SingleReport>,
+) -> eyre::Result<()> {
+    let tmp_extract_path = tempdir_in(install_path.parent().unwrap())?;
+    if zip {
+        file::unzip(archive, tmp_extract_path.path(), &Default::default())?;
+    } else {
+        file::untar(
+            archive,
+            tmp_extract_path.path(),
+            ExtractionFormat::TarGz,
+            &ExtractOptions {
+                pr,
+                ..Default::default()
+            },
+        )?;
+    }
+    file::remove_all(install_path)?;
+    file::rename(tmp_extract_path.path().join("go"), install_path)?;
+    Ok(())
 }
 
 /// A `toolchain` version: a fully-qualified Go release `major.minor.patch` (e.g.
@@ -613,6 +682,48 @@ mod tests {
     use confique::Layer;
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn artifacts_are_listed_only_from_the_default_mirror() {
+        let _guard = crate::test::SettingsGuard::lock();
+        Settings::reset(Some(SettingsPartial::empty()));
+        let backend = GoPlugin::new();
+        let request = ToolRequest::new(backend.ba().clone(), "1.26.8", ToolSource::Unknown)
+            .expect("valid go request");
+        let tv = ToolVersion::new(request, "1.26.8".to_string());
+        assert!(backend.lists_artifacts(&tv));
+        let mut settings = SettingsPartial::empty();
+        settings.go.download_mirror = Some("https://corp.example/go".to_string());
+        Settings::reset(Some(settings));
+        assert!(!backend.lists_artifacts(&tv));
+    }
+
+    /// Checked only while `go install` cannot write into the install.
+    #[test]
+    fn install_trees_are_checked_only_with_gobin_outside_the_install() {
+        let _guard = crate::test::SettingsGuard::lock();
+        let backend = GoPlugin::new();
+        let request = ToolRequest::new(backend.ba().clone(), "1.26.8", ToolSource::Unknown)
+            .expect("valid go request");
+        let tv = ToolVersion::new(request, "1.26.8".to_string());
+        for (set_gobin, set_gopath, checked) in [
+            (Some(true), None, false),
+            (Some(false), None, true),
+            (Some(false), Some(true), false),
+        ] {
+            let mut settings = SettingsPartial::empty();
+            settings.go.set_gobin = set_gobin;
+            settings.go.set_gopath = set_gopath;
+            Settings::reset(Some(settings));
+            assert_eq!(
+                backend.install_tree_unchecked(&tv).is_none(),
+                checked,
+                "set_gobin = {set_gobin:?}, set_gopath = {set_gopath:?}"
+            );
+            // The tree is recorded either way.
+            assert!(backend.install_tree_skipped(&tv).is_none());
+        }
+    }
 
     #[test]
     fn test_lock_info_url_has_no_mirror_credentials() {

@@ -3334,6 +3334,16 @@ impl Backend for PackslipBackend {
         true
     }
 
+    /// A packslip install fetches skills and runs the tool for others by
+    /// these settings.
+    fn install_tree_settings(&self) -> BTreeMap<String, String> {
+        let settings = Settings::get();
+        BTreeMap::from([
+            ("skills.fetch".into(), settings.skills.fetch.to_string()),
+            ("packslip.exec".into(), settings.packslip.exec.to_string()),
+        ])
+    }
+
     /// An install whose external resources are not all there, a completion
     /// that could not be fetched, say, or with a skill the tool generated, is
     /// not a baseline: the tree `mise

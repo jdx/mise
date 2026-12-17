@@ -909,8 +909,9 @@ digest again.
 
 Some tools are not covered and are reported as not verified:
 
-- Backends other than `github`, `gitlab`, `forgejo`, `aqua`, `http`, `s3`
-  and `packslip`. An `aqua` platform that installs from a
+- Backends other than `github`, `gitlab`, `forgejo`, `aqua`, `http`, `s3`,
+  `packslip`, and the core tools `node` and `go`, which have
+  [rules of their own](#verifying-node-and-go). An `aqua` platform that installs from a
   `platforms.<target>.url` fallback is not covered yet. An `http` tool with
   `shared_extraction = true`, or whose URL file name does not say the
   archive format and has no `format` option, is not covered. An `s3://`
@@ -919,11 +920,47 @@ Some tools are not covered and are reported as not verified:
   resources the packslip sources from outside the artifact; those files
   are part of the digest. package-manager backends such as `npm` and
   `pipx` and source builds can't be checked this way.
+- A `node` built from source (`install = "source"` in `mise.lock`), since a
+  build leaves different files on each machine.
 - Tools with a `postinstall` hook, since the hook changes the files.
 - Windows, and Windows entries in `mise.lock`.
 - Entries locked with the deprecated
   [`lockfile_mode = "merge"`](/configuration/settings.html#lockfile_mode), which
   records a digest only for the platform you install on.
+
+#### node and go {#verifying-node-and-go}
+
+`node` and `go` record a digest for each platform whose prebuilt archive
+mise installs: the archive's top directory, plus the `bin/npm` wrapper of
+[`node.npm_shim`](/configuration/settings.html#node.npm_shim) for node.
+`node.npm_shim = false` is part of the options fingerprint. `mise lock` asks
+mise-versions for lists of archives from the default download hosts only;
+with [`node.mirror_url`](/configuration/settings.html#node.mirror_url) or
+[`go.download_mirror`](/configuration/settings.html#go.download_mirror) set to
+another URL, it downloads and unpacks the archives itself, and their URLs are
+not sent. No digest is recorded while
+[`node.corepack`](/configuration/settings.html#node.corepack) or a default
+packages file adds files to the install.
+
+Both are package managers whose packages live in the install, so they are
+checked only when nothing else writes there:
+
+- `node` is never checked, only recorded: the install is npm's global prefix,
+  so `npm install --global` writes packages into it, and the reinstall that
+  follows a mismatch would delete them. It is reported as not verified.
+- `go` is checked only while `go install` writes elsewhere. By default mise
+  sets `GOBIN` to the install's `bin`, unless `GOBIN` is already set to
+  another directory. Set
+  [`go.set_gobin = false`](/configuration/settings.html#go.set_gobin), or
+  `GOBIN` outside the install, to check it. With the deprecated
+  `go.set_gopath`, `GOPATH` is inside the install too, and go is not checked.
+
+```toml
+[settings]
+experimental = true
+verify_installs = true
+go.set_gobin = false
+```
 
 A digest is only as trustworthy as the `mise.lock` it comes from: take the
 lockfile from the commit being built, not from the cache.

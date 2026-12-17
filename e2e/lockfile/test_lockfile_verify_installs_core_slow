@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+
+# node and go record install trees as the github backend does: an install
+# records its own platform's, and `mise lock` unpacks the archives of the
+# others. node's are not checked, since `npm install --global` writes into the
+# install and a reinstall would delete those packages. go's are checked only
+# while `go install` writes elsewhere: mise points GOBIN at the install's `bin`
+# unless `go.set_gobin` is false or GOBIN is set already.
+
+export MISE_EXPERIMENTAL=1
+export MISE_LOCKFILE=1
+export MISE_VERIFY_INSTALLS=1
+export MISE_LOCKFILE_MODE=generate
+
+cat <<EOF >mise.toml
+[settings]
+lockfile_platforms = ["linux-x64", "linux-arm64", "macos-arm64"]
+
+[tools]
+node = "22.12.0"
+go = "1.23.4"
+EOF
+touch mise.lock
+
+mise install
+# Each tool has its own tree on each platform.
+assert "grep -c '^tree = ' mise.lock" "6"
+assert "grep '^tree = ' mise.lock | sort -u | wc -l | tr -d ' '" "6"
+trees=$(grep '^tree = ' mise.lock | sort)
+
+# `mise lock` on its own records the same trees, from the archives or from
+# mise-versions' lists of them.
+sed -i.bak '/^tree = /d; /^tree_source = /d' mise.lock
+mise lock
+assert "grep '^tree = ' mise.lock | sort" "$trees"
+
+# An install confirms the tree a lock recorded for its platform: one taken
+# from mise-versions loses its mark, and the others keep theirs.
+awk '/^tree_source = / { next } { print } /^tree = / { print "tree_source = \"mise-versions\"" }' mise.lock >mise.lock.new
+mv mise.lock.new mise.lock
+mise install --force
+assert "grep '^tree = ' mise.lock | sort" "$trees"
+assert "grep -c '^tree_source = ' mise.lock" "4"
+
+# node is not checked, and a changed file stays.
+node_path=$(mise where node)
+echo changed >>"$node_path/README.md"
+# shellcheck disable=SC2016
+assert_contains "mise install 2>&1" 'is not verified: `npm install --global` writes packages into it'
+assert_contains "cat '$node_path/README.md'" "changed"
+
+# Nor is go while GOBIN is its `bin`, as mise sets it by default.
+# shellcheck disable=SC2016
+assert_contains "mise install 2>&1" 'is not verified: `go install` writes into its bin'
+# Nor when GOBIN is set to it by hand.
+go_path=$(mise where go)
+# shellcheck disable=SC2016
+assert_contains "GOBIN='$go_path/bin' MISE_GO_SET_GOBIN=0 mise install 2>&1" 'is not verified: `go install` writes into its bin'
+
+# With GOBIN elsewhere, go matches, and `--verify` repairs a changed file.
+assert_contains "MISE_GO_SET_GOBIN=0 mise install 2>&1" "1 installed tool matches mise.lock"
+assert_contains "GOBIN='$HOME/gobin' mise install 2>&1" "1 installed tool matches mise.lock"
+echo changed >>"$go_path/VERSION"
+assert_contains "MISE_VERIFY_INSTALLS=0 MISE_GO_SET_GOBIN=0 mise install --verify 2>&1" "the installed files differ from mise.lock"
+assert_not_contains "cat '$go_path/VERSION'" "changed"
+assert_contains "mise x -- go version" "go1.23.4"

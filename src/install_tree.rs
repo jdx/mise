@@ -58,6 +58,8 @@ const OPTIONS: &str = ";options=";
 /// versions or order installs are left out, and credentials in values are
 /// redacted before hashing, as for an install's identity. Every platform's
 /// options take part, so an install and `mise lock` for another target agree.
+/// So do the settings the backend names
+/// ([`crate::backend::Backend::install_tree_settings`]).
 pub(crate) fn options_fingerprint(tv: &crate::toolset::ToolVersion) -> Option<String> {
     let options: BTreeMap<String, String> = tv
         .request
@@ -74,15 +76,10 @@ pub(crate) fn options_fingerprint(tv: &crate::toolset::ToolVersion) -> Option<St
         })
         .collect();
     let mut options = options;
-    // A packslip install fetches skills and runs the tool for others by
-    // these settings, so a tree taken with one setting is not another's.
-    if tv
-        .backend()
-        .is_ok_and(|b| b.get_type() == crate::backend::backend_type::BackendType::Packslip)
-    {
-        let settings = crate::config::Settings::get();
-        options.insert("skills.fetch".into(), settings.skills.fetch.to_string());
-        options.insert("packslip.exec".into(), settings.packslip.exec.to_string());
+    // Settings that change what the backend's install leaves on disk, so that
+    // a tree taken with one value is not another's.
+    if let Ok(backend) = tv.backend() {
+        options.extend(backend.install_tree_settings());
     }
     if options.is_empty() {
         return None;
@@ -163,6 +160,14 @@ pub(crate) fn recordable(
     supported_for(target)
         && tv.request.options().postinstall().is_none()
         && backend.records_install_tree_on(tv, target)
+        && backend.install_tree_skipped(tv).is_none()
+}
+
+/// Whether `info` is an entry for a tool built from its source (`install =
+/// "source"`), not unpacked from a prebuilt artifact. A build leaves other
+/// files on each machine, so its tree is never recorded.
+pub(crate) fn built(info: &crate::lockfile::PlatformInfo) -> bool {
+    info.install.is_some()
 }
 
 /// What install verification found for a version that is already installed.

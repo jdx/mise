@@ -424,6 +424,7 @@ fn needs_install_tree(
         .as_deref()
         .is_some_and(|tree| crate::install_tree::same_options(tree, options.as_deref()))
         && info.url.is_some()
+        && !crate::install_tree::built(info)
         && crate::install_tree::enabled(false)
         && crate::install_tree::recordable(backend, tv, &PlatformTarget::new(platform.clone()))
 }
@@ -584,6 +585,7 @@ async fn listed_install_tree(
     // the artifact's entries cannot say.
     if backend.ba().backend_type() == crate::backend::backend_type::BackendType::Http
         || packslip_excluded
+        || !backend.lists_artifacts(tv)
         || !may_ask_for_lists(info)
         || mise_util::versions_host::backend_excluded(&backend.ba().full_without_opts())
     {
@@ -2862,6 +2864,47 @@ mod tests {
         let tv = ToolVersion::new(request, "1.0".into());
         let result = resolve_tool_lock_info(ba.clone(), tv, Platform::current(), None).await;
         assert_eq!(result.2, ba.stored_full());
+    }
+
+    /// A source build leaves other files on each machine, so `mise lock`
+    /// takes no tree for it, while the prebuilt archive of the same tool gets
+    /// one.
+    #[tokio::test]
+    async fn a_source_build_needs_no_install_tree() {
+        crate::backend::load_tools().await.unwrap();
+        let _guard = crate::test::SettingsGuard::lock();
+        use confique::Layer;
+        let mut settings = crate::config::settings::SettingsPartial::empty();
+        settings.experimental = Some(true);
+        settings.verify_installs = Some(true);
+        crate::config::Settings::reset(Some(settings));
+        let ba = BackendArg::from("node");
+        let request = ToolRequest::new(Arc::new(ba), "22.12.0", ToolSource::Argument).unwrap();
+        let tv = ToolVersion::new(request, "22.12.0".into());
+        let backend = tv.backend().unwrap();
+        let platform = Platform::parse("linux-x64").unwrap();
+        let prebuilt = PlatformInfo {
+            url: Some("https://nodejs.org/dist/v22.12.0/node-v22.12.0-linux-x64.tar.gz".into()),
+            checksum: Some("sha256:00".into()),
+            ..Default::default()
+        };
+        assert!(needs_install_tree(
+            backend.as_ref(),
+            &tv,
+            &platform,
+            &prebuilt
+        ));
+        let source = PlatformInfo {
+            install: Some("source".into()),
+            url: Some("https://nodejs.org/dist/v22.12.0/node-v22.12.0.tar.gz".into()),
+            ..prebuilt
+        };
+        assert!(!needs_install_tree(
+            backend.as_ref(),
+            &tv,
+            &platform,
+            &source
+        ));
     }
 
     #[test]
