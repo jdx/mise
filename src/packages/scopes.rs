@@ -63,7 +63,7 @@ pub async fn lock_scopes(config: &Config, global: bool, local: bool) -> Result<V
 pub async fn install_scopes(config: &Config, monorepo: bool) -> Result<Vec<Scope>> {
     let mut result = Vec::new();
     if monorepo && Settings::get().experimental_enabled(&mise_config::experimental::PACKAGES) {
-        for view in config.monorepo_config_hierarchies().await? {
+        for view in config.monorepo_hierarchies(true).await? {
             result.extend(Scope::project(&view)?);
         }
     }
