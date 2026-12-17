@@ -250,8 +250,9 @@ impl Scope {
         let global = crate::config::is_global_config(file);
         let include_local = crate::lockfile::is_local_config(file);
         let mut roots = match project {
-            Some(scope) if (!scope.global && global) || (scope.local && !include_local) => {
+            Some(scope) if scope.global != global || (scope.local && !include_local) => {
                 Self::project_for(config, global, include_local)?
+                    .filter(|scope| scope.global == global)
                     .map(|s| s.roots)
                     .unwrap_or_default()
             }

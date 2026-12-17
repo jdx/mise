@@ -576,7 +576,7 @@ zlib = "*"
 
 ```toml
 [tasks.build.packages]
-"conda:openssl" = ">=3"
+"conda:zlib" = ">=1.2"
 ```
 
 ### `tasks.<name>.matrix`

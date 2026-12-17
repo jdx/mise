@@ -437,3 +437,9 @@ assert_contains "mise run '$PWD/.mise/tasks/check-lib'" "file-task-visible"
 mv mise.local.toml disabled.toml
 assert_succeed "mise lock --check"
 assert_succeed "mise install --locked"
+
+# A teammate's global package cannot enter the shared task lock.
+mkdir -p "$fixtures/global-only"
+printf '[packages]\nexample = "*"\n' >"$fixtures/global-only/config.toml"
+assert_succeed "env MISE_CONFIG_DIR='$fixtures/global-only' mise lock"
+assert_not_contains "cat mise.lock" "example"

@@ -260,7 +260,7 @@ zlib = "*"
 
 ```toml
 [task_templates.ci.packages]
-"conda:openssl" = ">=3"
+"conda:zlib" = ">=1.2"
 ```
 
 ### `task_templates.<name>.matrix`
