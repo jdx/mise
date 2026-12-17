@@ -170,3 +170,26 @@ fn fallback_is_reserved_for_authenticated_absence() {
     ));
     assert!(!absent(mise_pkg_index::feed::Error::Rollback.into()));
 }
+
+#[test]
+fn failed_index_validation_and_later_fetches_never_authorize_a_switch() {
+    use mise_pkg_index::feed::Error;
+    for error in [
+        Error::Manifest,
+        Error::Signature,
+        Error::Expired,
+        Error::Rollback,
+        Error::Checkpoint,
+        Error::Snapshot,
+    ] {
+        let error = lookup_error("hello", "x86_64-linux", error.into());
+        assert!(!error.is::<Absent>() && !error.is::<Unavailable>());
+    }
+    // A shard named by a manifest is mandatory even if its transport
+    // returns the very same status as a channel outage.
+    let error = io::Error::other(install::HttpStatus(
+        reqwest::StatusCode::SERVICE_UNAVAILABLE,
+    ));
+    let error = lookup_error("hello", "x86_64-linux", error.into());
+    assert!(!error.is::<Absent>() && !error.is::<Unavailable>());
+}

@@ -14,6 +14,10 @@ use tokio_util::io::{StreamReader, SyncIoBridge};
 
 type Reader = Box<dyn Read>;
 
+#[derive(Debug, thiserror::Error)]
+#[error("Nix cache returned {0}")]
+pub(super) struct HttpStatus(pub(super) reqwest::StatusCode);
+
 pub(super) fn download(client: &reqwest::Client, origin: &str, key: &str) -> io::Result<Reader> {
     if Settings::get().offline() {
         return Err(io::Error::other("missing Nix cache object in offline mode"));
@@ -35,10 +39,7 @@ pub(super) fn download(client: &reqwest::Client, origin: &str, key: &str) -> io:
         )
         .map_err(io::Error::other)?;
     if response.status() != reqwest::StatusCode::OK {
-        return Err(io::Error::other(format!(
-            "Nix cache returned {}",
-            response.status()
-        )));
+        return Err(io::Error::other(HttpStatus(response.status())));
     }
     let stream = response.bytes_stream().map_err(io::Error::other);
     Ok(Box::new(SyncIoBridge::new(StreamReader::new(stream))))

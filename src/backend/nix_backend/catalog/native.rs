@@ -13,8 +13,10 @@ pub(super) fn checksum(hash: &str) -> Result<String> {
     Ok(format!("sha256:{}", hex::encode(nixpkgs::digest(hash)?)))
 }
 
-pub(super) fn absent<T>(lookup: &Result<T>) -> bool {
-    lookup.as_ref().is_err_and(|e| e.is::<hosted::Absent>())
+pub(super) fn fallback<T>(lookup: &Result<T>) -> bool {
+    lookup
+        .as_ref()
+        .is_err_and(|e| e.is::<hosted::Absent>() || e.is::<hosted::Unavailable>())
 }
 
 fn locked_source(info: &PlatformInfo) -> Result<nixpkgs::Source> {
@@ -205,7 +207,7 @@ mod tests {
         assert!(!replay(Source::Hosted, None)?);
         assert!(!replay(Source::Hosted, Some(&lock))?);
         assert!(replay(Source::Nixpkgs, Some(&lock)).is_err());
-        assert!(!absent::<()>(&Err(super::super::unsupported(
+        assert!(!fallback::<()>(&Err(super::super::unsupported(
             "jq",
             "linux-x64"
         ))));

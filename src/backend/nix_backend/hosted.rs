@@ -18,6 +18,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[path = "hosted_tests.rs"]
 mod tests;
 
+mod outage;
+pub(super) use outage::Unavailable;
+
 const ORIGIN: &str = "https://nix.jdx.dev";
 // jdx/mise-pkg catalog/signing-key.hex and confirmed journal entry at
 // c201e2091ed7d6e8b23efa550c66a100f7b9f90f. Neither comes from the feed.
@@ -163,20 +166,41 @@ fn lookup_error(tool: &str, system: &str, error: ClientError) -> eyre::Report {
 }
 
 /// Called on the blocking pool, before reserving installation paths.
-pub(super) fn refresh(tool: &str, system: &str) -> Result<()> {
+pub(super) fn refresh(tool: &str, system: &str, unlocked: bool) -> Result<()> {
     let settings = Settings::get();
-    // The caller reads and verifies the selected shard after refresh. In
-    // offline mode let that read report a missing or expired entry. A
-    // preference permits fetching only when the cache cannot answer.
-    if settings.offline()
-        || (settings.prefer_offline() && with_cached(tool, system, |_| Ok(())).is_ok())
-    {
+    let automatic = unlocked && std::env::var_os("MISE_NIX_INDEX").is_none();
+    if settings.offline() {
+        if automatic && outage::first_use(&dirs::STATE)? {
+            return Err(Unavailable.into());
+        }
         return Ok(());
     }
-    let client = open(&dirs::STATE, true).wrap_err("opening hosted Nix index state")?;
+    if settings.prefer_offline() && with_cached(tool, system, |_| Ok(())).is_ok() {
+        return Ok(());
+    }
     let http = install::client()?;
+    let mut pointer = if automatic {
+        match outage::pointer(|key| install::download(&http, ORIGIN, key)) {
+            Ok(pointer) => Some(pointer),
+            Err(error) if error.is::<Unavailable>() && !outage::first_use(&dirs::STATE)? => {
+                // The caller must re-open and authenticate the current shard.
+                // An expired snapshot or missing object still fails the read.
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
+    let client = open(&dirs::STATE, true).wrap_err("opening hosted Nix index state")?;
     client
         .refresh(tool, system, now()?, |key| {
+            if let Some((expected, bytes)) = pointer.take() {
+                if key != expected {
+                    return Err(io::Error::other("unexpected Nix channel pointer"));
+                }
+                return Ok(Box::new(io::Cursor::new(bytes)) as Box<dyn io::Read>);
+            }
             install::download(&http, ORIGIN, key)
         })
         .map_err(|error| lookup_error(tool, system, error))

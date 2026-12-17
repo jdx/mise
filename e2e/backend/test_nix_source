@@ -39,7 +39,19 @@ cat >mise.toml <<'TOML'
 "nix:sample" = "latest"
 TOML
 
-# A missing index cache is an error even with a working source.
+# Automatic mode may evaluate the verified local source on first use,
+# without creating index state. An orphaned lock is a different case.
+mkdir -m 700 clean
+cold="env -u MISE_NIX_INDEX MISE_STATE_DIR=$PWD/clean"
+assert "$cold mise ls-remote nix:sample" "2.3"
+assert_succeed "test ! -e clean/nix-index.initialized"
+assert_succeed "test ! -e clean/nix-index.lock"
+assert_fail_contains "$cold MISE_NIXPKGS_NAR_HASH=bogus mise ls-remote nix:sample" "invalid pinned nixpkgs source"
+touch clean/nix-index.lock
+chmod 600 clean/nix-index.lock
+assert_fail_contains "$cold mise ls-remote nix:sample" "hosted Nix index"
+
+# An explicit hosted request still requires a trusted index.
 export MISE_NIX_INDEX=hosted
 assert_fail_contains "mise ls-remote nix:sample" "hosted Nix index"
 export MISE_NIX_INDEX=nixpkgs

@@ -260,8 +260,6 @@ impl Output {
         locked: Option<&PlatformInfo>,
     ) -> Result<Self> {
         let source = Source::configured()?;
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let _ = locked;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if native::replay(source, locked)? {
             return native::evaluate(name, platform, Some(version), locked).await;
@@ -271,14 +269,19 @@ impl Output {
             source,
             name,
             platform,
+            locked.is_none(),
             move |source, name, platform, shard| {
                 Self::select(source, name, platform, Some(&exact), shard)
             },
         )
         .await;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if locked.is_none() && native::absent(&result) {
-            return native::evaluate(name, platform, Some(version), locked).await;
+        if locked.is_none() && native::fallback(&result) {
+            return native::evaluate(name, platform, Some(version), None)
+                .await
+                .wrap_err(
+                    "no hosted Nix index entry available and pinned nixpkgs selection failed",
+                );
         }
         result
     }
@@ -289,10 +292,12 @@ impl Output {
         if source == Source::Nixpkgs {
             return native::versions(name, platform).await;
         }
-        let result = Self::fetch_with(source, name, platform, Self::listing).await;
+        let result = Self::fetch_with(source, name, platform, true, Self::listing).await;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if native::absent(&result) {
-            return native::versions(name, platform).await;
+        if native::fallback(&result) {
+            return native::versions(name, platform).await.wrap_err(
+                "no hosted Nix index entry available and pinned nixpkgs selection failed",
+            );
         }
         result
     }
@@ -303,6 +308,7 @@ impl Output {
         source: Source,
         name: &str,
         platform: &str,
+        _unlocked: bool,
         read: impl FnOnce(Source, &str, &'static str, &Shard) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let (platform, system) = target(name, platform)?;
@@ -310,7 +316,7 @@ impl Output {
         if source == Source::Hosted {
             let name = name.to_owned();
             return tokio::task::spawn_blocking(move || {
-                super::hosted::refresh(&name, system)?;
+                super::hosted::refresh(&name, system, _unlocked)?;
                 source.read(&name, system, |shard| read(source, &name, platform, shard))
             })
             .await?;
