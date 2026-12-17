@@ -307,6 +307,8 @@ pub struct Task {
     pub(crate) default_package_count: usize,
     /// The local TOML overlay that contributes packages to a file task.
     pub(crate) package_overlay_path: Option<PathBuf>,
+    /// The package lock owner before fetching replaced a TOML task with a script.
+    pub(crate) remote_package_owner: Option<PathBuf>,
     /// The project tools the task runs with, besides its own `tools`; `None` for all of them.
     /// See `task_tool_scope`.
     pub enable_tools: Option<Vec<String>>,
@@ -350,6 +352,8 @@ pub struct Task {
     /// run `exec()` from a task directory that loaded without trust on the strength of its
     /// template-free contents.
     pub(crate) file_from_discovery: bool,
+    /// Digest of the script or included TOML bytes used for task discovery.
+    pub(crate) declaration_hash: Option<blake3::Hash>,
     /// The package directory of a script inferred from a workspace manifest such as
     /// `package.json`. Its tools come from that directory's config hierarchy, which holds the
     /// package's idiomatic version files (`.nvmrc`, ...), wherever the script runs from.
@@ -452,6 +456,13 @@ impl Task {
     /// inferred from a manifest such as `package.json`.
     pub fn is_file_task(&self) -> bool {
         self.file_from_discovery
+    }
+
+    /// The local declaration read by discovery, independent of any remote
+    /// command a TOML task may reference.
+    pub fn declaration_snapshot(&self) -> Option<(&PathBuf, blake3::Hash)> {
+        self.declaration_hash
+            .map(|hash| (&self.config_source, hash))
     }
 
     pub fn config_sources(&self) -> Vec<&Path> {
@@ -785,6 +796,7 @@ impl Default for Task {
             args: vec![],
             file: None,
             file_from_discovery: false,
+            declaration_hash: None,
             package_root: None,
             is_toml_include: false,
             name_from_file: false,
@@ -794,6 +806,7 @@ impl Default for Task {
             packages: Default::default(),
             default_package_count: 0,
             package_overlay_path: None,
+            remote_package_owner: None,
             enable_tools: None,
             matrix: Default::default(),
             matrix_cell: None,

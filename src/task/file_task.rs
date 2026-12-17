@@ -449,6 +449,7 @@ impl Task {
         // byte-order mark would hide a `#MISE` written on line 1 -- which is where a task with
         // an executable extension rather than a shebang puts it.
         let body = file::read_config_to_string(path)?;
+        task.declaration_hash = Some(blake3::hash(body.as_bytes()));
         let info = parse_mise_header_toml(file::strip_utf8_bom(&body))?
             .into_iter()
             .filter_map(|toml| toml.as_table().cloned())

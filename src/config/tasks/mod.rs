@@ -1542,6 +1542,7 @@ async fn load_task_file(
     {
         crate::secrets::check_toml_locations(crate::secrets::TomlShape::TaskInclude, &table, path)?;
     }
+    let declaration_hash = blake3::hash(raw.as_bytes());
     let mut tasks = toml::from_str::<Tasks>(&raw)
         .map_err(|err| {
             config_file::diagnostic::hide_linked_source_below(err, &raw, path, config_root)
@@ -1554,6 +1555,7 @@ async fn load_task_file(
         task.config_source = path.to_path_buf();
         task.config_root = Some(config_root.to_path_buf());
         task.is_toml_include = true;
+        task.declaration_hash = Some(declaration_hash);
         task.global = global;
         if let Some(monorepo_cf) = monorepo_cf {
             task.cf = Some(monorepo_cf.clone());

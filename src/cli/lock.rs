@@ -731,6 +731,41 @@ fn local_task_files(tasks: &BTreeMap<String, Task>) -> impl Iterator<Item = &Pat
         .filter_map(|task| task.file.as_ref())
 }
 
+/// Bind both the ordinary and shared task maps to the bytes discovered.
+fn snapshot_task_files(
+    tasks: &BTreeMap<String, Task>,
+    snapshots: &mut BTreeMap<PathBuf, Option<Vec<u8>>>,
+) -> Result<()> {
+    // Many tasks can come from one include. Read and hash each file once,
+    // checking every declaration even when another map already saw the path.
+    use std::collections::btree_map::Entry;
+    let mut hashes = BTreeMap::new();
+    for (path, expected) in tasks.values().filter_map(Task::declaration_snapshot) {
+        let actual = match hashes.entry(path) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                if !snapshots.contains_key(path) {
+                    let text = crate::file::read_config_to_string_if_exists(path)?;
+                    snapshots.insert(path.clone(), text.map(String::into_bytes));
+                }
+                *entry.insert(snapshots[path].as_deref().map(blake3::hash))
+            }
+        };
+        if actual != Some(expected) {
+            bail!(
+                "file {} changed during lockfile generation; retry the command",
+                display_path(path)
+            );
+        }
+    }
+    for path in local_task_files(tasks) {
+        if !snapshots.contains_key(path) {
+            snapshots.insert(path.clone(), read_optional_file(path)?);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn read_optional_file(path: &Path) -> Result<Option<Vec<u8>>> {
     match fs::read(path) {
         Ok(content) => Ok(Some(content)),
@@ -1018,12 +1053,7 @@ impl Lock {
             return Ok(Plan::default());
         }
         let groups = lock_scopes(config, self.global, self.local, |tasks| {
-            for path in local_task_files(tasks) {
-                if !snapshots.contains_key(path) {
-                    snapshots.insert(path.clone(), read_optional_file(path)?);
-                }
-            }
-            Ok(())
+            snapshot_task_files(tasks, snapshots)
         })
         .await?;
         if groups.is_empty() {
@@ -1148,9 +1178,9 @@ impl Lock {
         // packages, then recheck these same bytes under the publication locks.
         let mut config_snapshots = effective_config_files
             .keys()
-            .chain(local_task_files(&tasks))
             .map(|path| Ok((path.clone(), read_optional_file(path)?)))
             .collect::<Result<BTreeMap<_, _>>>()?;
+        snapshot_task_files(&tasks, &mut config_snapshots)?;
         let (packages, native_problem) = if installed.is_none() {
             match self.native_packages(&config, &mut config_snapshots).await {
                 Ok(plan) => (plan, None),
@@ -4423,6 +4453,23 @@ mod tests {
         assert!(!is_downgrade("a1b2c3d", "e4f5a6b"));
         assert!(!is_downgrade("2024.01.15", "2024.02.01"));
         assert!(!is_downgrade("nightly", "0.166.0"));
+    }
+
+    #[test]
+    fn task_snapshot_rejects_changes_before_and_after_snapshot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("build");
+        fs::write(&path, "#MISE packages = { zlib = '1' }\n")?;
+        let load = || Task::from_path_unrendered_with_cf(&path, dir.path(), dir.path(), None);
+        let tasks = BTreeMap::from([("build".to_owned(), load()?)]);
+        let mut snapshots = BTreeMap::new();
+        snapshot_task_files(&tasks, &mut snapshots)?;
+        fs::write(&path, "#MISE packages = { zlib = '2' }\n")?;
+        assert!(verify_generation_snapshots(snapshots.iter()).is_err());
+        assert!(snapshot_task_files(&tasks, &mut BTreeMap::new()).is_err());
+        let newer = BTreeMap::from([("build".to_owned(), load()?)]);
+        assert!(snapshot_task_files(&newer, &mut snapshots).is_err());
+        Ok(())
     }
 
     #[test]

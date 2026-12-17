@@ -150,15 +150,16 @@ fn trusted_child_groups(config: &Config, base: &Path, path: &Path, locks: &Nativ
                 && trusted_config(file))
             .then_some(file.as_path())
         });
+        let Ok(dir) = crate::packages::scope_dir(relative) else {
+            continue;
+        };
         let files = config_paths_in_dir(&child);
-        if files.iter().any(|file| {
+        let local = files.iter().any(|file| {
             super::is_local_config(file)
                 && trusted_config(file)
                 && project_by_name(file) == child
                 && super::lockfile_path_for_config(file, Some(base)).0 == path
-        }) {
-            task_owners.insert(crate::packages::scope_dir(relative));
-        }
+        });
         let owns = files.into_iter().any(|file| {
             if super::is_local_config(&file)
                 || !trusted_config(&file)
@@ -188,18 +189,25 @@ fn trusted_child_groups(config: &Config, base: &Path, path: &Path, locks: &Nativ
                         })
                 })
         });
-        if owns && let Ok(dir) = crate::packages::scope_dir(relative) {
+        if owns {
             allowed.insert(if dir.is_empty() {
                 "project".into()
             } else {
                 format!("{dir}/project")
             });
         }
+        // The same trusted ancestor can supply a local task template.
+        if owns || local {
+            task_owners.insert(dir);
+        }
     }
     locks.values().all(|groups| {
         groups.keys().all(|id| {
             // A directory component or a task name can itself contain
             // "/task:". Never guess an owner for an ambiguous group.
+            if let Some(name) = id.strip_prefix("task:") {
+                return !name.contains("/task:") && task_owners.contains("");
+            }
             allowed.contains(id)
                 || id.split_once("/task:").is_some_and(|(dir, name)| {
                     !name.contains("/task:") && task_owners.contains(dir)

@@ -67,6 +67,12 @@ pub(crate) fn declares_task_packages(config: &Config) -> bool {
                 .task_templates()
                 .values()
                 .any(|t| !t.packages.is_empty())
+            || file.monorepo().is_some_and(|workspace| {
+                workspace
+                    .task_defaults
+                    .values()
+                    .any(|t| !t.packages.is_empty())
+            })
     })
 }
 
@@ -92,7 +98,10 @@ async fn collect_scopes(
             }
         }
     }
-    let declared = declares_task_packages(config);
+    let declared = declares_task_packages(config)
+        || projects
+            .values()
+            .any(|(view, _)| declares_task_packages(view));
     if enabled()
         || declared
         || matches!(discovery, Discovery::Lock { .. })

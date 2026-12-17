@@ -261,7 +261,7 @@ impl Scope {
             None => Roots::new(),
         };
         overlay(&mut roots, local)?;
-        Ok(Self::new(config, file, format!("task:{task}"), roots))
+        Self::new(config, file, format!("task:{task}"), roots)
     }
 
     pub fn locked<'a>(&self, lockfile: &'a Lockfile) -> Option<&'a NativeLock> {

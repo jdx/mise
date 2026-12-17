@@ -396,6 +396,9 @@ impl TaskFetcher {
                 // intentionally not handled by merge_toml_overlay().
                 remote.global = original.global;
                 remote.matrix_cell = original.matrix_cell.clone();
+                if !original.packages.is_empty() {
+                    remote.remote_package_owner = original.package_lock_config_path(config);
+                }
                 remote.remote_file_source = Some(source);
                 *t = remote;
             }
@@ -475,7 +478,13 @@ echo ok
             name: "lint".into(),
             display_name: "lint".into(),
             description: "toml description".into(),
-            config_source: config_root.path().join("mise.toml"),
+            config_source: config_root.path().join("mise.dev.toml"),
+            cf: Some(Arc::new(
+                crate::config::config_file::mise_toml::MiseToml::init(
+                    &config_root.path().join("mise.dev.toml"),
+                ),
+            )),
+            packages: [("sqlite".into(), "*".into())].into_iter().collect(),
             config_root: Some(config_root.path().to_path_buf()),
             file: Some(PathBuf::from(&source)),
             args: vec!["--fix".into()],
@@ -486,6 +495,8 @@ echo ok
             ..Default::default()
         };
 
+        let owner = task.package_lock_config_path(&config).unwrap();
+        assert_eq!(owner, config_root.path().join("mise.dev.toml"));
         let mut tasks = vec![task];
         TaskFetcher::new(true)
             .fetch_tasks(&config, &mut tasks)
@@ -505,6 +516,7 @@ echo ok
         assert_eq!(task.config_root.as_deref(), Some(config_root.path()));
         assert_eq!(task.remote_file_source.as_deref(), Some(source.as_str()));
         assert!(task.is_remote());
+        assert_eq!(task.package_lock_config_path(&config), Some(owner));
         assert_eq!(
             task.tools.get("node"),
             Some(&TaskToolValue::String("24".into()))

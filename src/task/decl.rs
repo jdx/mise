@@ -45,6 +45,9 @@ impl Task {
     /// Scripts, includes and inferred tasks use the declaring project's base
     /// config, even when a local config was used to render them.
     pub(crate) fn package_lock_config_path(&self, config: &Config) -> Option<PathBuf> {
+        if let Some(owner) = &self.remote_package_owner {
+            return Some(owner.clone());
+        }
         let owner = if !self.is_file_task()
             && !self.is_toml_include
             && self.package_root.is_none()
@@ -310,12 +313,12 @@ impl Task {
         for (k, v) in other.tools {
             self.tools.insert(k, v);
         }
-        if other.packages.len() > other.default_package_count
-            && lockfile::is_local_config(&other.config_source)
-        {
-            self.package_overlay_path = Some(other.config_source.clone());
-        } else if other.package_overlay_path.is_some() {
-            self.package_overlay_path = other.package_overlay_path;
+        if other.packages.len() > other.default_package_count {
+            if lockfile::is_local_config(&other.config_source) {
+                self.package_overlay_path = Some(other.config_source.clone());
+            } else if other.package_overlay_path.is_some() {
+                self.package_overlay_path = other.package_overlay_path;
+            }
         }
         // Both sides already inherited workspace defaults. A metadata-only
         // overlay must not reapply them on top of explicit script requirements.
