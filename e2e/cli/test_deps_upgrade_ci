@@ -90,12 +90,16 @@ assert_fail_contains "EDIT_POLICY=1 $upgrade" "arbitre.yaml changed while upgrad
 assert_contains "cat .github/arbitre.yaml" "# edited"
 
 # jactionlint still works until arbitre is installed, with a warning, and
-# reads the arbitre policy. Keep tools installed on the host out of the way.
-host_path="$(dirname "$(command -v mise)"):/usr/bin:/bin"
+# reads the arbitre policy. Search only the commands the run needs, so a
+# copy of either tool installed on the host cannot stand in for the stub.
+mkdir "$TMPDIR/only"
+for cmd in mise git sed mv grep; do
+  ln -s "$(command -v "$cmd")" "$TMPDIR/only/$cmd"
+done
 mv bin/arbitre bin/jactionlint
-assert_contains "PATH=$host_path WANT_CONFIG=.github/arbitre.yaml $upgrade --dry-run --json 2>&1" "jactionlint was renamed to arbitre"
+assert_contains "PATH=$TMPDIR/only WANT_CONFIG=.github/arbitre.yaml $upgrade --dry-run --json 2>&1" "jactionlint was renamed to arbitre"
 rm bin/jactionlint
-assert_fail_contains "PATH=$host_path $upgrade --dry-run" "mise use arbitre"
+assert_fail_contains "PATH=$TMPDIR/only $upgrade --dry-run" "mise use arbitre"
 
 ln -s .github/workflows/ci.yaml action.yml
 mkdir ignored
