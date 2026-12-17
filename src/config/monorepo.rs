@@ -505,16 +505,25 @@ impl Config {
             // maintenance needs the root directory as an additional effective
             // hierarchy so its requests stay live. Load it from the root
             // itself so the result does not depend on where mise runs.
-            let root_config_files = match (root_toolset, self.monorepo_root()) {
+            let (root_cfg, root_config_files) = match (root_toolset, self.monorepo_root()) {
                 (RootToolset::FromRoot, Some(root)) => {
-                    load_config_hierarchy(&root, &idiomatic_filenames).await?
+                    let files = load_config_hierarchy(&root, &idiomatic_filenames).await?;
+                    // Rendered with the root's own vars and env, not the
+                    // current project's.
+                    let cfg = self.seen_from(&root, files.clone(), false).await?;
+                    (cfg, files)
                 }
-                _ => base_config_files,
+                _ => (self.clone(), base_config_files),
             };
+            for (path, cf) in &root_config_files {
+                config_files
+                    .entry(path.clone())
+                    .or_insert_with(|| cf.clone());
+            }
             let root_trs = ToolRequestSetBuilder::new()
                 .with_config_files(root_config_files)
                 .without_runtime_args()
-                .build(self)
+                .build(&root_cfg)
                 .await?;
             extend_monorepo_tool_request_set(&mut union, &root_trs);
         }
