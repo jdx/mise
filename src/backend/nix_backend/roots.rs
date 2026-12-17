@@ -176,7 +176,56 @@ pub(super) fn prepare_data() -> Result<()> {
     Ok(())
 }
 
-pub(super) fn installation_root(output: &super::Output) -> Result<PathBuf> {
+// prepare_data creates missing directories with mode 0700. In a dry run,
+// check the existing parents and budget the entire resolved store path.
+// A dangling link must fail canonicalization, not count as a new directory.
+fn planned_data_root(data: &Path, limit: usize) -> Result<Option<PathBuf>> {
+    let mut existing = data;
+    loop {
+        match existing.symlink_metadata() {
+            Ok(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                existing = existing.parent().ok_or(e)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let resolved = existing.canonicalize()?;
+    ensure!(
+        resolved.is_dir(),
+        "expected a directory at {}",
+        resolved.display()
+    );
+    let suffix = data.strip_prefix(existing)?.join("nix");
+    let path = resolved.join(&suffix);
+    let first = resolved.join(suffix.components().next().expect("suffix ends in nix"));
+    Ok((path.as_os_str().len() <= limit
+        && validate_spelling(&path).is_ok()
+        && validate_root(&first).is_ok())
+    .then_some(path))
+}
+
+fn check_cleanup_paths(path: &Path) -> Result<()> {
+    // Even automatic placement must survive cache clear and download cleanup.
+    // Whole-cache clear also removes these two state subdirectories.
+    let mut caches = crate::cache::cache_dirs()?;
+    caches.push(crate::toolset::env_cache::CachedEnv::cache_dir());
+    caches.push(dirs::STATE.join("task-artifacts"));
+    for directory in caches {
+        ensure!(
+            !NixStoreRemoval::contains(&directory, path)?,
+            "Nix store must be outside the mise cache directory {}",
+            directory.display()
+        );
+    }
+    ensure!(
+        !NixStoreRemoval::contains(&dirs::DOWNLOADS, path)?,
+        "Nix store must be outside the mise downloads directory"
+    );
+    Ok(())
+}
+
+pub(super) fn installation_root(output: &super::Output, dry_run: bool) -> Result<PathBuf> {
     let record = output.pin.record();
     let limit = record
         .max_prefix_bytes
@@ -201,6 +250,12 @@ pub(super) fn installation_root(output: &super::Output) -> Result<PathBuf> {
             );
         }
         root
+    } else if dry_run && !dirs::DATA.try_exists()? {
+        if let Some(path) = planned_data_root(&dirs::DATA, limit)? {
+            check_cleanup_paths(&path)?;
+            return Ok(path);
+        }
+        short_root()?
     } else {
         let data = dirs::DATA.canonicalize()?;
         if prefer_data_path(&data, limit) {
@@ -209,18 +264,7 @@ pub(super) fn installation_root(output: &super::Output) -> Result<PathBuf> {
             short_root()?
         }
     };
-    // Even automatic placement must survive cache clear and download cleanup.
-    for directory in crate::cache::cache_dirs()? {
-        ensure!(
-            !NixStoreRemoval::contains(&directory, &path)?,
-            "Nix store must be outside the mise cache directory {}",
-            directory.display()
-        );
-    }
-    ensure!(
-        !NixStoreRemoval::contains(&dirs::DOWNLOADS, &path)?,
-        "Nix store must be outside the mise downloads directory"
-    );
+    check_cleanup_paths(&path)?;
     validate_root(&path).wrap_err_with(|| format!(
         "cannot use Nix root {}. Set MISE_NIX_ROOT to a short private directory with an existing trusted parent", path.display()
     ))?;
@@ -284,7 +328,7 @@ pub(super) fn lock_publication(data: &Path) -> Result<File> {
 }
 
 pub(super) fn prepare(output: &super::Output) -> Result<(PathBuf, File)> {
-    let root = installation_root(output)?;
+    let root = installation_root(output, false)?;
     let custom = std::env::var_os("MISE_NIX_ROOT").is_some();
     let data = dirs::DATA.canonicalize()?;
     create_root(&root, &data, custom)?;

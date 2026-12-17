@@ -117,15 +117,15 @@ pub(super) fn check_uninstall(slot: &Path) -> Result<Option<PathBuf>> {
     let root = prefix
         .parent()
         .ok_or_else(|| eyre!("missing Nix prefix parent"))?;
-    ensure!(
-        roots::is_configured(root),
-        "set MISE_NIX_ROOT to the original private directory to remove this Nix installation"
-    );
-    // A detached slot can outlive DATA and its entire parent chain.
+    // A detached slot can outlive the store and its entire parent chain.
     // No payload can be removed when the recorded root is absent.
     if !root.try_exists()? {
         return Ok(None);
     }
+    ensure!(
+        roots::is_configured(root),
+        "set MISE_NIX_ROOT to the original private directory to remove this Nix installation"
+    );
     validate_root(root)?;
     if !prefix.try_exists()? {
         return Ok(None);
@@ -185,6 +185,18 @@ fn check_prefix(root: &Path, prefix: &Path, slot: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_store_parent_leaves_only_the_slot_to_remove() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let slot = tmp.path().canonicalize()?;
+        let root = slot.join("gone/store");
+        symlink(root.join("ab"), slot.join(".mise-nix"))?;
+        assert_eq!(check_uninstall(&slot)?, None);
+        fs::create_dir_all(&root)?;
+        assert!(check_uninstall(&slot).is_err());
+        Ok(())
+    }
 
     #[test]
     fn removal_requires_a_private_prefix_owned_by_this_slot() -> Result<()> {

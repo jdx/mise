@@ -490,21 +490,25 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         if install_tree::enabled(ctx.verify) {
             tv.install_satisfied = Some(true);
         }
-        if let Some((script, true)) = tv.request.options().postinstall() {
+        let message = if let Some((script, true)) = tv.request.options().postinstall() {
             tv.install_satisfied = Some(true);
             ctx.pr
                 .set_message("running custom postinstall hook".to_string());
             backend.run_postinstall_hook(&ctx, &tv, script).await?;
-            ctx.pr.finish_with_icon(
-                "postinstall complete".to_string(),
-                crate::ui::progress_report::ProgressIcon::Skipped,
-            );
+            "postinstall complete"
         } else {
-            ctx.pr.finish_with_icon(
-                "already installed".into(),
-                crate::ui::progress_report::ProgressIcon::Skipped,
-            );
+            "already installed"
+        };
+        // The store can disappear after the initial health check, including
+        // during an always-run hook. Recheck under the same lock as a fresh install.
+        let completion = block_on_lock(|| backend.lock_install_publication())?;
+        if completion.is_some() {
+            backend.verify_install(&ctx, &tv).await?;
         }
+        ctx.pr.finish_with_icon(
+            message.into(),
+            crate::ui::progress_report::ProgressIcon::Skipped,
+        );
         return Ok(tv);
     }
     // The scheduler has released this tool only after its in-batch dependencies
@@ -544,6 +548,17 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         weights.insert(0, UNINSTALL_OPERATION_WEIGHT);
     }
     ctx.pr.start_operations_weighted(&weights);
+
+    // A Nix uninstall authorizes a specific private copy before its hook.
+    // Do not replace it while that claim is held. Never wait for a hook
+    // while holding the slot lock, as the hook may itself invoke mise.
+    let replacement = if backend.get_type() == super::backend_type::BackendType::Nix {
+        let record = crate::tool_uninstall_hooks::record_of(&tv.install_path());
+        crate::tool_uninstall_hooks::claim(&record)
+            .map_err(|()| eyre!("{tv} is already being uninstalled"))?
+    } else {
+        None
+    };
 
     if will_uninstall {
         // A reinstall runs no uninstall commands, and the old record goes with
@@ -649,6 +664,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
 
     // A postinstall command may itself need the exclusive data lock.
     drop(publication);
+    drop(replacement);
     backend.cleanup_install_dirs(&tv);
     // Reacquire after the hook and hold through verification, hook recording
     // and acknowledgment. An implode during the hook may have removed DATA.

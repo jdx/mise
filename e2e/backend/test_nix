@@ -46,6 +46,15 @@ assert_fail_contains "MISE_NIX_ROOT=/nix MISE_OFFLINE=1 mise install --locked" "
 assert_fail_contains "MISE_NIX_ROOT=/very-long-private-installation-path-which-cannot-fit MISE_OFFLINE=1 mise install --locked" "such as /mise"
 # A custom store can serve more than one data directory.
 managed=$(mktemp -d "$(dirname "$HOME")/m.XXXXXX")
+# First-install dry runs must check the prospective store without creating DATA.
+assert_succeed "MISE_DATA_DIR=$managed/d MISE_OFFLINE=1 mise install --locked --dry-run"
+assert_directory_not_exists "$managed/d"
+assert_fail_contains "MISE_DATA_DIR=$managed/d MISE_DOWNLOADS_DIR=$managed/d/nix MISE_OFFLINE=1 mise install --locked --dry-run" "outside the mise downloads directory"
+assert_directory_not_exists "$managed/d"
+long_data="$managed/a-long-data-directory-that-needs-the-short-store"
+assert_fail_contains "MISE_DATA_DIR=$long_data MISE_DOWNLOADS_DIR=$HOME/.mpkg MISE_OFFLINE=1 mise install --locked --dry-run" "outside the mise downloads directory"
+assert_directory_not_exists "$long_data"
+assert_directory_not_exists "$HOME/.mpkg"
 assert_fail_contains "MISE_DATA_DIR=$managed MISE_NIX_ROOT=$managed/shared MISE_OFFLINE=1 mise install --locked" "outside the mise data directory"
 assert_fail_contains "MISE_DATA_DIR=$managed MISE_NIX_ROOT=$managed/shared mise implode --dry-run" "Move the custom Nix store"
 assert_fail_contains "MISE_CACHE_DIR=$managed MISE_NIX_ROOT=$managed/shared MISE_OFFLINE=1 mise install --locked" "outside the mise cache directory"
@@ -61,6 +70,11 @@ assert_directory_not_exists "$managed/v2"
 # Pause an offline install after it has created its recovery link. Even with
 # an external store, implode must not be able to lock and delete the slot.
 if [[ $MISE_PLATFORM == linux-x64 ]]; then
+  # Whole-cache clear also removes task state and the environment cache.
+  state=$(dirname "$HOME")
+  for cache in task-artifacts env-cache; do
+    assert_fail_contains "MISE_STATE_DIR=$state MISE_DATA_DIR=$state/$cache MISE_OFFLINE=1 mise install --locked --dry-run" "outside the mise cache directory"
+  done
   root=$(mktemp -d "$(dirname "$HOME")/n.XXXXXXXX")
   fifo="$root/a5eb58bdb04e11ea5282252fa870c658e968b069d8ba739f8f12af201499f292.json"
   mkfifo "$fifo"
@@ -83,3 +97,27 @@ fi
 sed 's/cache.nixos.org/other.invalid/g' mise.lock >bad.lock
 mv bad.lock mise.lock
 assert_fail_contains "MISE_OFFLINE=1 mise install --locked --dry-run" "must match the Nix catalog checksum"
+
+# A detached slot is enough to exercise hook races without fetching a payload.
+mv mise.lock bad.lock
+export MISE_NIX_ROOT="$managed" MISE_INSTALLS_DIR="$managed-slots" MISE_OFFLINE=1
+slot="$MISE_INSTALLS_DIR/nix-jq/1.8.2"
+mkdir -p "$slot/bin"
+mkdir -m 700 "$managed/ab"
+ln -s "$managed/ab" "$slot/.mise-nix"
+printf %s "$(cd "$slot" && pwd -P)" >"$managed/ab/.owner"
+cat >mise.toml <<'TOML'
+[tools]
+"nix:jq" = { version = "1.8.2", postinstall = { run = 'mv "$MISE_TOOL_INSTALL_PATH/bin" "$MISE_TOOL_INSTALL_PATH/old-bin"', when = "always" } }
+TOML
+assert_fail_contains "mise install" "disappeared before completion"
+mv "$slot/old-bin" "$slot/bin"
+
+# A reinstall from the preuninstall hook must not replace the checked copy.
+cat >mise.toml <<'TOML'
+[tools]
+"nix:jq" = { version = "1.8.2", preuninstall = 'mise install --force >replacement.log 2>&1 || true' }
+TOML
+assert_succeed "mise uninstall nix:jq@1.8.2"
+assert_contains "cat replacement.log" "already being uninstalled"
+assert_directory_not_exists "$managed/ab"

@@ -104,3 +104,27 @@ fn custom_parent_aliases_must_be_trusted_throughout() -> Result<()> {
     assert!(resolve_root(&alias.join("back/root")).is_err());
     Ok(())
 }
+
+#[test]
+fn preview_checks_the_resolved_parent_without_creating_data() -> Result<()> {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let base = tmp.path().canonicalize()?;
+    let real = base.join("real");
+    fs::create_dir(&real)?;
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o700))?;
+    symlink("real", base.join("alias"))?;
+    let data = base.join("alias/a/b");
+    let path = real.join("a/b/nix");
+    let limit = path.as_os_str().len();
+    assert_eq!(planned_data_root(&data, limit)?, Some(path));
+    assert_eq!(planned_data_root(&data, limit - 1)?, None);
+    assert_eq!(planned_data_root(&real.join("bad name"), usize::MAX)?, None);
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o777))?;
+    assert_eq!(planned_data_root(&data, limit)?, None);
+    assert!(!real.join("a").try_exists()?);
+    symlink("missing", base.join("dangling"))?;
+    assert!(planned_data_root(&base.join("dangling/d"), limit).is_err());
+    Ok(())
+}

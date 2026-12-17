@@ -358,7 +358,7 @@ fn claim_path(record: &Path) -> PathBuf {
 /// Held by the one removal of an installation that is under way: not waited for, so that
 /// a command which removes the same version again cannot deadlock or rerun them.
 /// A claim that cannot be taken at all does not keep the version from being removed.
-fn claim(record: &Path) -> Result<Option<fslock::LockFile>, ()> {
+pub(crate) fn claim(record: &Path) -> Result<Option<fslock::LockFile>, ()> {
     match LockFile::at(&claim_path(record)).try_lock() {
         Ok(Some(claim)) => Ok(Some(claim)),
         Ok(None) => Err(()),

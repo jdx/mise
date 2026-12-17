@@ -133,18 +133,14 @@ impl Backend for NixBackend {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if !_ctx.dry_run {
             roots::prepare_data()?;
-            roots::installation_root(&output)?;
+            roots::installation_root(&output, false)?;
         }
         Ok(tv)
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn verify_install_feasible(&self, _ctx: &InstallContext, tv: &ToolVersion) -> Result<()> {
-        // Automatic placement depends on the real, trusted DATA path. Do
-        // not create that directory to predict its permissions in a dry run.
-        if std::env::var_os("MISE_NIX_ROOT").is_some() || crate::dirs::DATA.try_exists()? {
-            roots::installation_root(&self.output(&tv.version, &self.get_platform_key())?)?;
-        }
+        roots::installation_root(&self.output(&tv.version, &self.get_platform_key())?, true)?;
         Ok(())
     }
 
