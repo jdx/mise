@@ -841,7 +841,8 @@ mise asks only about an artifact with a sha256 checksum, an `https` URL on
 `github.com`, on `gitlab.com`, on `codeberg.org` or `code.forgejo.org`, or on
 a host the [aqua registry](https://github.com/aquaproj/aqua-registry)
 downloads from, and no login or headers of its own (such as the http backend's
-`headers` option). A GitLab or Forgejo release can link to another host; that
+`headers` option). An `http` artifact is listed only when its own URL is one
+of those. An `s3://` URL is not. A GitLab or Forgejo release can link to another host; that
 URL is listed only when its own host is one of those. A self-hosted GitLab or
 Forgejo is not. The GitHub token a release download sends does not count, so
 the URL of a private repository's asset is sent too, as its name is for
@@ -900,11 +901,14 @@ digest again.
 
 Some tools are not covered and are reported as not verified:
 
-- Backends other than `github`, `gitlab`, `forgejo` and `aqua`. An `aqua`
-  platform that installs from a `platforms.<target>.url` fallback is not
-  covered yet. Release-archive backends such as `http` and `packslip` are
-  planned; package-manager backends such as `npm` and `pipx` and source
-  builds can't be checked this way.
+- Backends other than `github`, `gitlab`, `forgejo`, `aqua`, `http` and `s3`.
+  An `aqua` platform that installs from a `platforms.<target>.url` fallback
+  is not covered yet. An `http` tool with `shared_extraction = true`, or
+  whose URL file name does not say the archive format and has no `format`
+  option, is not covered. An `s3://` URL is recorded by downloading the
+  artifact; mise-versions does not list it. `packslip` is planned;
+  package-manager backends such as `npm` and `pipx` and source builds can't
+  be checked this way.
 - Tools with a `postinstall` hook, since the hook changes the files.
 - Windows, and Windows entries in `mise.lock`.
 - Entries locked with the deprecated

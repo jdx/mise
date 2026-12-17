@@ -39,8 +39,8 @@ use crate::backend::backend_type::BackendType;
 use crate::backend::options::BackendOptions;
 use crate::backend::platform_target::PlatformTarget;
 use crate::backend::static_helpers::{
-    ArchiveLayout, get_filename_from_url, install_artifact, render_bin_path, template_string,
-    template_string_for_target, verify_artifact,
+    ArchiveLayout, artifact_format, for_target, get_filename_from_url, install_artifact,
+    render_bin_path, template_string, template_string_for_target, verify_artifact,
 };
 use crate::backend::version_list;
 use crate::backend::{Backend, VersionInfo, runtime_path_for_install_path};
@@ -732,6 +732,51 @@ impl Backend for S3Backend {
         })
     }
 
+    /// An s3 install unpacks the one artifact `mise.lock` records, the same
+    /// way for every platform. `s3://` URLs are not listed by mise-versions;
+    /// `mise lock` downloads them and hashes what that unpack leaves.
+    fn records_install_tree(&self, _tv: &ToolVersion) -> bool {
+        true
+    }
+
+    fn unpack_artifacts(
+        &self,
+        tv: &ToolVersion,
+        target: &PlatformTarget,
+        artifacts: &[PathBuf],
+        dest: &Path,
+    ) -> Result<()> {
+        let Some(artifact) = artifacts.first() else {
+            bail!("mise.lock records no artifact");
+        };
+        if artifacts.len() > 1 {
+            bail!("{} records more than one artifact", self.id());
+        }
+        let raw_opts = tv.request.options();
+        let opts = S3Options::new(&raw_opts);
+        let mut tv = tv.clone();
+        tv.install_path = Some(dest.to_path_buf());
+        for_target(target, || {
+            install_artifact(&tv, artifact, opts.raw(), ArchiveLayout::Guessed, None)
+        })
+    }
+
+    fn artifact_formats(
+        &self,
+        tv: &ToolVersion,
+        target: &PlatformTarget,
+        artifacts: &[PathBuf],
+    ) -> Vec<file::ExtractionFormat> {
+        let raw_opts = tv.request.options();
+        let opts = raw_opts.literal();
+        for_target(target, || {
+            artifacts
+                .iter()
+                .map(|path| artifact_format(&opts, path))
+                .collect()
+        })
+    }
+
     async fn _list_remote_versions(&self, config: &Arc<Config>) -> Result<Vec<VersionInfo>> {
         // These requests go through the AWS SDK, not mise's HTTP client, so the lookup budget
         // that client enforces has to be applied here. It also ends a listing or a manifest
@@ -1402,5 +1447,99 @@ checksum = "sha256:abc123"
         let reference = dir.path().join("reference");
         std::fs::write(&reference, "").unwrap();
         assert_eq!(mode(&dest), mode(&reference));
+    }
+}
+
+#[cfg(test)]
+mod tree_tests {
+    use super::*;
+    use crate::backend::platform_target::PlatformTarget;
+    use crate::lockfile::PlatformInfo;
+    use crate::platform::Platform;
+    use std::io::Write;
+
+    fn backend() -> S3Backend {
+        S3Backend::from_arg(BackendArg::new_raw(
+            "s3-xtool".to_string(),
+            Some("s3:xtool".to_string()),
+            "xtool".to_string(),
+            None,
+            crate::args::BackendResolution::new(true),
+        ))
+    }
+
+    #[test]
+    fn s3_records_install_trees() {
+        let backend = backend();
+        let tv = crate::backend::static_helpers::test_tool_version(
+            &backend,
+            "1.0.0",
+            &[("url", "s3://bucket/xtool-1.0.0.tar.gz")],
+        );
+        assert!(backend.records_install_tree(&tv));
+    }
+
+    #[test]
+    fn listed_s3_archive_matches_the_unpacked_archive() {
+        let mut builder = jdx_tar::Builder::new(Vec::new());
+        for (path, data, mode) in [
+            (
+                "xtool-1.0.0/bin/xtool",
+                b"#!/bin/sh\necho xtool\n".as_slice(),
+                0o755,
+            ),
+            ("xtool-1.0.0/README.md", b"read me".as_slice(), 0o644),
+        ] {
+            let mut header = jdx_tar::Header::new_gnu(jdx_tar::EntryType::File);
+            header.set_mode(mode);
+            header.set_size(data.len() as u64);
+            builder.append_data(&mut header, path, data).unwrap();
+        }
+        let tar = builder.into_inner().unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&tar).unwrap();
+        let bytes = encoder.finish().unwrap();
+
+        let backend = backend();
+        let mut tv = crate::backend::static_helpers::test_tool_version(
+            &backend,
+            "1.0.0",
+            &[
+                ("url", "s3://bucket/xtool-1.0.0.tar.gz"),
+                ("bin_path", "xtool-1.0.0/bin"),
+            ],
+        );
+        let target = PlatformTarget::new(Platform::parse("linux-x64").unwrap());
+        tv.lock_platforms.insert(
+            target.to_key(),
+            PlatformInfo {
+                url: Some("s3://bucket/xtool-1.0.0.tar.gz".to_string()),
+                ..Default::default()
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let write = |root: &str, bytes: &[u8]| {
+            let path = dir.path().join(root).join("0").join("xtool-1.0.0.tar.gz");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let real = write("real", &bytes);
+        let formats = backend.artifact_formats(&tv, &target, std::slice::from_ref(&real));
+        let format = mise_archive_list::Format::from_name(&formats[0].to_string()).unwrap();
+        let list = mise_archive_list::list(format, &bytes).unwrap();
+        let stand_in = write("stand-in", &mise_archive_list::stand_in(0, &list).unwrap());
+        let real_dest = dir.path().join("real-install");
+        backend
+            .unpack_artifacts(&tv, &target, &[real], &real_dest)
+            .unwrap();
+        let listed_dest = dir.path().join("listed-install");
+        backend
+            .unpack_artifacts(&tv, &target, &[stand_in], &listed_dest)
+            .unwrap();
+        assert_eq!(
+            crate::install_tree::digest(&real_dest).unwrap(),
+            crate::install_tree::digest_listed(&listed_dest, &[list]).unwrap()
+        );
     }
 }
