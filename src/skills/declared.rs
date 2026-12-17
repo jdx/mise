@@ -1730,41 +1730,39 @@ pub async fn upgrade_declared(
         }
         pending.push(declaration);
     }
-    // A dry run prints as it goes, so it keeps its order.
-    //
-    // Fetches hold blocking store locks across awaits, so each upgrade gets a
-    // task of its own: polled together on one task, a waiter for a lock would
-    // stop its holder from ever finishing. Leaving a worker thread free keeps
-    // all of them from waiting at once.
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let jobs = if dry_run {
-        1
+    if dry_run {
+        // A dry run prints as it goes, so it keeps its order.
+        for declaration in pending {
+            let upgraded = upgrade(config, declaration, &moved, cutoff, dry_run).await;
+            results.push((declaration, upgraded));
+        }
     } else {
-        settings.jobs.min(workers.saturating_sub(1)).max(1)
-    };
-    let gate = Arc::new(tokio::sync::Semaphore::new(jobs));
-    let moved_owned: Vec<String> = moved.iter().map(|m| m.to_string()).collect();
-    let handles = pending
-        .into_iter()
-        .map(|declaration| {
-            let (gate, config, moved) = (gate.clone(), config.clone(), moved_owned.clone());
-            let owned = declaration.clone();
-            tokio::spawn(async move {
-                let _permit = gate.acquire_owned().await;
-                let moved = moved.iter().map(String::as_str).collect_vec();
-                upgrade(&config, &owned, &moved, cutoff, dry_run).await
+        // Fetches hold blocking store locks across awaits, so each upgrade gets
+        // a task of its own: polled together on one task, a waiter for a lock
+        // would stop its holder from ever finishing. Leaving a runtime worker
+        // free keeps all of them from waiting at once.
+        let workers = tokio::runtime::Handle::current().metrics().num_workers();
+        let jobs = settings.jobs.min(workers.saturating_sub(1)).max(1);
+        let gate = Arc::new(tokio::sync::Semaphore::new(jobs));
+        let moved_owned: Vec<String> = moved.iter().map(|m| m.to_string()).collect();
+        let handles = pending
+            .iter()
+            .map(|declaration| {
+                let (gate, config, moved) = (gate.clone(), config.clone(), moved_owned.clone());
+                let owned = (*declaration).clone();
+                tokio::spawn(async move {
+                    let _permit = gate.acquire_owned().await;
+                    let moved = moved.iter().map(String::as_str).collect_vec();
+                    upgrade(&config, &owned, &moved, cutoff, dry_run).await
+                })
             })
-        })
-        .collect_vec();
-    for (declaration, handle) in declarations
-        .iter()
-        .filter(|d| !d.is_group() && d.pins_a_name() && !d.held_by_locked_mode())
-        .zip(handles)
-    {
-        let upgraded = handle
-            .await
-            .unwrap_or_else(|err| Err(eyre!("upgrade task failed: {err}")));
-        results.push((declaration, upgraded));
+            .collect_vec();
+        for (declaration, handle) in pending.into_iter().zip(handles) {
+            let upgraded = handle
+                .await
+                .unwrap_or_else(|err| Err(eyre!("upgrade task failed: {err}")));
+            results.push((declaration, upgraded));
+        }
     }
     for (declaration, upgraded) in results {
         let name = &declaration.name;
