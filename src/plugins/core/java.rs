@@ -771,10 +771,11 @@ impl Backend for JavaPlugin {
         // Same semantics as Backend::fuzzy_match_filter:
         // - "1.2" should match "1.2.3" but not "1.20"
         // - vendor prefixes like "temurin-" should match "temurin-25..."
+        // - "liberica-8" should match Java 8's "liberica-8u514+5" but not "liberica-80"
         let query_regex = if is_vendor_prefix {
             Regex::new(&format!("^{query}.*$"))
         } else {
-            Regex::new(&format!("^{query}([+\\-.].+)?$"))
+            Regex::new(&format!("^{query}([+\\-.].+|u[0-9].*)?$"))
         };
         // The escaped query always parses; one too long to compile names no
         // version, so it matches nothing.
@@ -1858,6 +1859,16 @@ mod tests {
         assert_eq!(
             match_versions(&versions, "corretto-"),
             ["corretto-25.0.1.9.1".to_string()]
+        );
+    }
+
+    /// Java 8 releases are named `8u514+5`, so a major-version query reaches them.
+    #[test]
+    fn major_query_matches_java_8_update_releases() {
+        let versions = ["liberica-8u514+5", "liberica-80.1", "liberica-11.0.1"];
+        assert_eq!(
+            match_versions(&versions, "liberica-8"),
+            ["liberica-8u514+5".to_string()]
         );
     }
 
