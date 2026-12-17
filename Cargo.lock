@@ -7187,6 +7187,7 @@ dependencies = [
  "mise-pkg-conda",
  "mise-pkg-core",
  "mise-pkg-env",
+ "mise-pkg-index",
  "mise-settings",
  "mise-system",
  "mise-tls",

@@ -10,6 +10,37 @@ use eyre::{Result, bail, eyre};
 use std::path::{Path, PathBuf};
 
 impl Lockfile {
+    /// A full local relock can discard stale task names. Verify the remaining
+    /// groups before using any of their pins. Never expose the removed pins
+    /// to a solver, activation, or installation.
+    pub(crate) fn inherited_local_relock(
+        config: &Config,
+        path: &Path,
+        active: &std::collections::BTreeSet<&str>,
+    ) -> Result<Option<(Self, NativeLocks)>> {
+        if path.is_symlink() || !path.is_file() || super::lockfile_is_trusted(config, path) {
+            return Ok(None);
+        }
+        let mut locks = Self::read(path)?.native_packages;
+        let platform = crate::platform::Platform::current().to_key();
+        let Some(groups) = locks.get_mut(&platform) else {
+            return Ok(None);
+        };
+        let retired = groups
+            .extract_if(.., |id, _| {
+                id.starts_with("task:") && !active.contains(id.as_str())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        if retired.is_empty() || !trusted_inherited_local(config, config, path, &locks) {
+            return Ok(None);
+        }
+        let view = Self {
+            native_packages: locks,
+            ..Default::default()
+        };
+        Ok(Some((view, NativeLocks::from([(platform, retired)]))))
+    }
+
     /// Solved groups keyed by platform and then by project or task scope.
     pub fn native_packages(&self) -> &NativeLocks {
         &self.native_packages

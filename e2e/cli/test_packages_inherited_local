@@ -32,3 +32,23 @@ cp mise.local.lock valid.lock
 awk '/^\[/ { copy = /task:check/ } copy { sub(/task:check/, "task:foreign"); print }' valid.lock >>mise.local.lock
 assert_contains "cat mise.local.lock" "task:foreign"
 assert_fail_contains "mise install --locked" "missing or stale"
+
+# Rebuilding this local lock can retire stale task groups.
+cp mise.local.lock stale.lock
+assert_succeed "mise lock --local --dry-run"
+assert_succeed "cmp stale.lock mise.local.lock"
+assert_succeed "MISE_LOCKFILE_AUTO_PRUNE=0 mise lock --local"
+assert_succeed "cmp stale.lock mise.local.lock"
+assert_succeed "mise lock --local"
+assert_not_contains "cat mise.local.lock" "task:foreign"
+assert_succeed "mise install --locked"
+sed -i.bak 's/tasks.check/tasks.renamed/' mise.toml
+assert_succeed "mise lock --local"
+assert_not_contains "cat mise.local.lock" "task:check"
+assert_contains "cat mise.local.lock" "task:renamed"
+assert_succeed "mise install --locked"
+sed -i.bak '/^\[tasks.renamed\]/,$d' mise.toml
+assert_succeed "mise lock --local"
+assert_not_contains "cat mise.local.lock" "task:renamed"
+assert_contains "cat mise.local.lock" ".project."
+assert_succeed "mise install --locked"

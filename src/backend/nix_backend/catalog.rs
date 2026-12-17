@@ -105,7 +105,7 @@ fn target(name: &str, platform: &str) -> Result<(&'static str, &'static str)> {
     }
 }
 
-fn unsupported(name: &str, platform: &str) -> eyre::Report {
+pub(super) fn unsupported(name: &str, platform: &str) -> eyre::Report {
     crate::errors::Error::UnsupportedTarget(format!(
         "no indexed Nix output for nix:{name} on {platform}"
     ))

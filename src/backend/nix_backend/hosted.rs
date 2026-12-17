@@ -4,7 +4,10 @@ use super::{install, roots};
 use crate::config::{Settings, SettingsExt};
 use crate::dirs;
 use eyre::{Result, WrapErr, ensure};
-use mise_pkg::nix::catalog::{Shard, feed::Client};
+use mise_pkg_index::{
+    Shard,
+    feed::{Client, ClientError},
+};
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -135,6 +138,17 @@ fn open(state: &Path, initialize: bool) -> Result<Client> {
     Ok(client)
 }
 
+// Only a verified manifest can establish the absence of a target. A
+// missing object on disk or a network failure must remain a lookup error.
+fn lookup_error(tool: &str, system: &str, error: ClientError) -> eyre::Report {
+    match error {
+        ClientError::Index(mise_pkg_index::Error::Missing) => {
+            super::catalog::unsupported(tool, system)
+        }
+        other => other.into(),
+    }
+}
+
 /// Called on the blocking pool, before reserving installation paths.
 pub(super) fn refresh(tool: &str, system: &str) -> Result<()> {
     if Settings::get().offline() {
@@ -146,6 +160,7 @@ pub(super) fn refresh(tool: &str, system: &str) -> Result<()> {
         .refresh(tool, system, now()?, |key| {
             install::download(&http, ORIGIN, key)
         })
+        .map_err(|error| lookup_error(tool, system, error))
         .wrap_err_with(|| format!("refreshing hosted Nix index for {tool} on {system}"))?;
     Ok(())
 }
@@ -160,5 +175,6 @@ pub(super) fn with_cached<T>(
     let client = open(&dirs::STATE, false).wrap_err("opening existing hosted Nix index state")?;
     client
         .with_cached(tool, system, now, consume)
+        .map_err(|error| lookup_error(tool, system, error))
         .wrap_err_with(|| format!("verifying cached Nix index for {tool} on {system}"))?
 }
