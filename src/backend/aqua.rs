@@ -4548,6 +4548,14 @@ impl AquaBackend {
         if let Some(rename) = opts.rename_exe() {
             srcs = Self::rename_installed_links(srcs, rename, &install_path)?;
         }
+        // A disk image or package keeps the links it ships, and the links, moves and
+        // launchers below would follow a directory link out of the install.
+        if matches!(format, "dmg" | "pkg") {
+            for link in &srcs {
+                ensure_parent_within(&install_path, &link.src)?;
+                ensure_parent_within(&install_path, &link.dst)?;
+            }
+        }
         for link in &srcs {
             if link.src != link.dst && link.src.exists() {
                 Self::create_file_link(link)?;
@@ -4657,7 +4665,7 @@ impl AquaBackend {
             // launcher finds its own directory first, following the links the
             // `.mise-bins` entries are. The working directory stays the caller's.
             let script = format!(
-                "#!/bin/sh\nself=$0\ncase $self in /*) ;; *) self=./$self ;; esac\nwhile [ -L \"$self\" ]; do\n  target=$(readlink \"$self\") || target=\n  if [ -z \"$target\" ]; then\n    echo \"mise: cannot resolve $self (readlink failed)\" >&2\n    exit 1\n  fi\n  case $target in\n    /*) self=$target ;;\n    *) self=${{self%/*}}/$target ;;\n  esac\ndone\nhere=$(cd \"${{self%/*}}/\" && pwd -P)\nexec java -jar \"$here\"/'{}' \"$@\"\n",
+                "#!/bin/sh\nself=$0\ncase $self in /*) ;; *) self=./$self ;; esac\nwhile [ -L \"$self\" ]; do\n  target=$(readlink \"$self\") || target=\n  if [ -z \"$target\" ]; then\n    echo \"mise: cannot resolve $self (readlink failed)\" >&2\n    exit 1\n  fi\n  case $target in\n    /*) self=$target ;;\n    *) self=${{self%/*}}/$target ;;\n  esac\ndone\nhere=$(cd -P \"${{self%/*}}/\" && pwd -P)\nexec java -jar \"$here\"/'{}' \"$@\"\n",
                 jar_arg.replace('\'', "'\\''")
             );
             file::write(launcher, script)?;
@@ -5700,6 +5708,28 @@ enum ListedTagCheck {
 /// and dropping the response avoids downloading the artifact.
 async fn artifact_url_exists(url: &str) -> bool {
     HTTP.head(url).await.is_ok() || HTTP.get_async(url).await.is_ok()
+}
+
+/// Fail unless the directory holding `path` is, once links are followed, inside
+/// `root`. The directory may not exist yet: its nearest existing ancestor counts.
+fn ensure_parent_within(root: &Path, path: &Path) -> Result<()> {
+    let real_root = fs::canonicalize(root)?;
+    let mut dir = path.parent();
+    while let Some(candidate) = dir {
+        if fs::symlink_metadata(candidate).is_ok() {
+            let real = fs::canonicalize(candidate)?;
+            if !real.starts_with(&real_root) {
+                bail!(
+                    "{} is outside of {} through a link the image ships",
+                    path.display(),
+                    root.display()
+                );
+            }
+            return Ok(());
+        }
+        dir = candidate.parent();
+    }
+    Ok(())
 }
 
 /// Whether a `rename_exe` value (a name, or a table of names) names a jar.
@@ -8752,6 +8782,60 @@ no_asset: true
         assert!(!out.status.success());
         assert!(out.stdout.is_empty());
         assert!(String::from_utf8_lossy(&out.stderr).contains("cannot resolve"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_ensure_parent_within_refuses_a_link_out_of_the_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = dir.path().join("install");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, install.join("bin")).unwrap();
+        std::fs::create_dir_all(install.join("real")).unwrap();
+        assert!(ensure_parent_within(&install, &install.join("bin/tool")).is_err());
+        assert!(ensure_parent_within(&install, &install.join("bin/new/tool")).is_err());
+        assert!(ensure_parent_within(&install, &install.join("real/tool")).is_ok());
+        assert!(ensure_parent_within(&install, &install.join("later/tool")).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_wrap_jar_bins_launcher_resolves_nested_links_physically() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let install = dir.path().join("install");
+        std::fs::create_dir_all(install.join("real/bin")).unwrap();
+        std::fs::create_dir_all(install.join("real/x")).unwrap();
+        std::os::unix::fs::symlink("real/bin", install.join("bin")).unwrap();
+        let jar = install.join("real/x/tool.jar");
+        std::fs::write(&jar, b"PK\x03\x04").unwrap();
+        let link = AquaFileLink {
+            src: jar.clone(),
+            dst: install.join("real/x/tool"),
+            hard: false,
+            explicit_link: false,
+        };
+        AquaBackend::wrap_jar_bins(&[link], "tool.jar").unwrap();
+        // bin/alias -> ../x/tool, reached as bin/alias: `bin/..` is not `real`.
+        std::os::unix::fs::symlink("../x/tool", install.join("real/bin/alias")).unwrap();
+        let fake = dir.path().join("fakebin");
+        std::fs::create_dir_all(&fake).unwrap();
+        std::fs::write(fake.join("java"), "#!/bin/sh\necho \"$2\"\n").unwrap();
+        std::fs::set_permissions(fake.join("java"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let out = std::process::Command::new(install.join("bin/alias"))
+            .current_dir(dir.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", fake.display()))
+            .output()
+            .unwrap();
+        let arg = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(arg.trim()).unwrap(),
+            std::fs::canonicalize(&jar).unwrap(),
+            "{arg}"
+        );
     }
 
     #[cfg(unix)]
