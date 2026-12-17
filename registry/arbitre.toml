@@ -1,0 +1,8 @@
+backends = [
+  { full = "packslip:github.com/jdx/arbitre", options = { workflow = "release.yaml" } },
+  "github:jdx/arbitre",
+]
+bins = ["arbitre"]
+description = "Static checker for GitHub Actions workflow files, an actively maintained fork of actionlint"
+test = { cmd = "arbitre --version", expected = "{{version}}" }
+version_order = "semver"

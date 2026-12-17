@@ -1077,7 +1077,7 @@ auto = true
   "deps.github-actions": toml`
 # Optional installation hook, independent of the built-in upgrade command
 [deps.github-actions]
-run = "jactionlint"
+run = "arbitre"
 sources = [".github/workflows/*.yml"]
 `,
   "deps.docker": toml`

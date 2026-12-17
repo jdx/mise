@@ -13,7 +13,7 @@ jobs:
       - uses: owner/test@v1.2
 YAML
 echo old >.github/workflows/actions.lock
-cat >bin/jactionlint <<'SH'
+cat >bin/arbitre <<'SH'
 #!/bin/sh
 set -eu
 test "$1" = update
