@@ -873,9 +873,10 @@ and `mise lock --verify` records the digests once without it.
 When a fresh install unpacks something other than a digest marked
 `tree_source = "mise-versions"`, the install is right: its artifacts passed
 their checksums. mise warns that the digest from mise-versions was wrong and
-records its own, or with `--locked` says to run `mise install` without
-`--locked` to record it (`mise lock` keeps a digest while the artifact is
-unchanged). When it matches, an install without `--locked` removes the mark;
+records its own, or with `--locked` says to run `mise install --force`
+without `--locked` to record it: a plain `mise install` keeps the install
+that is already there, and `mise lock` keeps a digest while the artifact is
+unchanged. When it matches, an install without `--locked` removes the mark;
 a locked install changes nothing in `mise.lock`. A digest mise computed
 itself also replaces a different one from mise-versions, taken with the same
 tool options, when two lockfiles are merged.

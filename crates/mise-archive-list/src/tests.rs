@@ -265,15 +265,12 @@ fn a_list_from_elsewhere_is_held_to_the_same_limits() {
             .check_limits()
             .is_ok()
     );
-    assert!(
-        with(vec![file(Some("AB".repeat(32)))])
-            .check_limits()
-            .is_ok()
-    );
     for bad in [
         None,
         Some("ab".repeat(33)),
         Some("zz".repeat(32)),
+        // `list` writes lowercase, and the digest hashes the text.
+        Some("AB".repeat(32)),
         Some("a".repeat(1 << 20)),
     ] {
         assert!(matches!(

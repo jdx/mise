@@ -291,7 +291,8 @@ impl ListCache {
 
     fn keep(&mut self, key: String, found: &Option<mise_archive_list::ArchiveList>) {
         let entries = found.as_ref().map_or(0, |list| list.entries.len());
-        if self.entries + entries > Self::MAX_ENTRIES {
+        // Two lookups of one artifact may both have missed: count it once.
+        if self.lists.contains_key(&key) || self.entries + entries > Self::MAX_ENTRIES {
             return;
         }
         self.entries += entries;
@@ -397,6 +398,14 @@ mod tests {
         cache.keep("b".into(), &list(2));
         cache.keep("c".into(), &None);
         cache.keep("d".into(), &list(1));
+        // The same answer again is not counted again, with room to spare too.
+        let mut roomy = ListCache::default();
+        roomy.keep("x".into(), &list(1));
+        roomy.keep("x".into(), &list(1));
+        assert_eq!(roomy.entries, 1);
+        cache.keep("c".into(), &list(1));
+        cache.keep("d".into(), &list(1));
+        assert!(cache.lists["c"].is_none());
         assert!(cache.lists.contains_key("a"));
         assert!(!cache.lists.contains_key("b"));
         assert!(cache.lists.contains_key("c"));

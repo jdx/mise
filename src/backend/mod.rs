@@ -1915,11 +1915,14 @@ pub trait Backend: Debug + Send + Sync {
             && recorded != digest
         {
             // `mise lock` keeps a digest while the artifact is unchanged, so
-            // the one to record is this install's, by an unlocked install.
-            let next = if ctx.locked {
-                "run `mise install` without `--locked` to record it"
-            } else {
-                "recording the new one"
+            // the one to record is this install's, by an unlocked install. A
+            // plain one reinstalls a tool that differs from a digest an install
+            // computed, but keeps one that differs from a digest mise-versions
+            // gave, so that takes `--force`.
+            let next = match (ctx.locked, info.tree_source) {
+                (false, _) => "recording the new one",
+                (true, None) => "run `mise install` without `--locked` to record it",
+                (true, Some(_)) => "run `mise install --force` without `--locked` to record it",
             };
             match info.tree_source {
                 // The artifacts passed their checksums, so what they unpack to

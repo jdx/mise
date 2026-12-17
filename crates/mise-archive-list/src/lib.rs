@@ -317,9 +317,11 @@ fn list_within(format: Format, artifact: &[u8], mut budget: Budget) -> Result<Ar
 
 impl ArchiveList {
     /// Checks that the list is no larger than one [`list`] makes, and that
-    /// every file has a sha256 as [`list`] gives it (64 hex digits) and
-    /// nothing else has one, so a list read from elsewhere costs no more to
-    /// use than one made here: a file's sha256 is copied into every link to it.
+    /// every file has a sha256 as [`list`] gives it (64 lowercase hex digits)
+    /// and nothing else has one, so a list read from elsewhere costs no more
+    /// to use than one made here (a file's sha256 is copied into every link to
+    /// it) and gives the digest one made here would: the sha256 is hashed as
+    /// text.
     pub fn check_limits(&self) -> Result<(), Error> {
         if self.entries.len() > MAX_ENTRIES {
             return Err(Error::TooLarge(format!("more than {MAX_ENTRIES} entries")));
@@ -327,8 +329,9 @@ impl ArchiveList {
         let mut budget = Budget::for_artifact(0);
         for entry in &self.entries {
             budget.charge_text(entry)?;
-            let is_sha256 =
-                |hash: &str| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+            let is_sha256 = |hash: &str| {
+                hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            };
             let well_formed = match (entry.kind, entry.sha256.as_deref()) {
                 (Kind::File, Some(hash)) => is_sha256(hash),
                 (Kind::File, None) => false,
