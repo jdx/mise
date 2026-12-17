@@ -100,3 +100,29 @@ assert_succeed "cmp ../before ../with-tool"
 assert_succeed "cmp ../pins flake.lock"
 assert_succeed "cmp ../mise-pins mise.lock"
 assert_fail "test -e hook-ran"
+
+# A nested Git flake uses the lock beside it and the whole indexed source.
+mkdir -p nested/deeper
+echo '"from-parent"' >name.nix
+cat >nested/flake.nix <<'NIX'
+{
+  outputs = { self }: {
+    packages.HOST_SYSTEM.default = derivation {
+      name = import ../name.nix;
+      system = "HOST_SYSTEM";
+      builder = "/never-built";
+    };
+  };
+}
+NIX
+sed "s/HOST_SYSTEM/$system/g" nested/flake.nix >../nested-fixture
+cp ../nested-fixture nested/flake.nix
+cp ../pins nested/flake.lock
+git add name.nix nested/flake.nix nested/flake.lock
+echo 'invalid root lock' >flake.lock
+assert_contains "cd nested/deeper && mise flake resolve" "from-parent"
+assert_contains "mise flake resolve ./nested" "from-parent"
+assert_fail "mise flake resolve path:./nested"
+assert_succeed "cmp ../pins nested/flake.lock"
+assert_succeed "cmp ../mise-pins mise.lock"
+assert_fail "test -e nested/mise.lock"

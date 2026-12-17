@@ -71,11 +71,11 @@ pub async fn resolve(config: Arc<Config>, reference: String, target: Target) -> 
             Ok(())
         })?;
         let system = system()?;
-        ensure!(
-            project.flake_dir.as_os_str().is_empty(),
-            "nested flakes are unsupported"
-        );
-        let root = LocalFlake::snapshot(&project.root, |path| project.includes(path))
+        let flake_dir = project
+            .flake_dir
+            .to_str()
+            .ok_or_else(|| eyre!("the flake directory must be valid UTF-8"))?;
+        let root = LocalFlake::snapshot_at(&project.root, flake_dir, |path| project.includes(path))
             .wrap_err("snapshotting the local flake")?;
         let cache_dir = dirs::CACHE.join("nix-inputs");
         ensure!(
@@ -91,8 +91,7 @@ pub async fn resolve(config: Arc<Config>, reference: String, target: Target) -> 
             Target::App => Installable::App((!output.is_empty()).then_some(output)),
             Target::DevShell => Installable::DevShell((!output.is_empty()).then_some(output)),
         };
-        let resolved =
-            inputs.resolve_installable(root.nar(), root.nar_hash(), system, selection)?;
+        let resolved = root.resolve_installable(&inputs, system, selection)?;
         let plan = resolved.closure;
         Ok(Resolution {
             program: resolved.program,
