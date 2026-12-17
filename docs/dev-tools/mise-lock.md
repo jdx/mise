@@ -845,7 +845,8 @@ downloads from, and no login or headers of its own (such as the http backend's
 names it after the URL it is redirected to, which a list cannot say; `mise lock`
 downloads it. A GitLab or Forgejo release can link to another host; that
 URL is listed only when its own host is one of those. A self-hosted GitLab or
-Forgejo is not. The GitHub token a release download sends does not count, so
+Forgejo is not. Neither is a Forgejo asset that has only an `/attachments/`
+API URL, such as a default Codeberg release's, which `mise lock` downloads. The GitHub token a release download sends does not count, so
 the URL of a private repository's asset is sent too, as its name is for
 mise-versions' GitHub mirror; mise-versions cannot download it. It never asks
 about a repository in
