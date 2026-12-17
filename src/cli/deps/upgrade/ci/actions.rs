@@ -71,6 +71,13 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     });
     let temp = super::super::private_tempdir()?;
     let work = temp.path();
+    // A pull request run keeps the token that publishes it away from the
+    // tools the project picks, as the lockfile providers do.
+    let tokens = if opts.pr {
+        super::super::github_token_vars()
+    } else {
+        Default::default()
+    };
     let command = |name: &str| {
         let program = crate::file::which_spawnable_in(name, &paths).unwrap_or_else(|| name.into());
         let mut cmd = Command::new(program);
@@ -78,6 +85,9 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             cmd.env_remove(key);
         }
         cmd.envs(&env).current_dir(work).stderr(Stdio::inherit());
+        for key in &tokens {
+            cmd.env_remove(key);
+        }
         for key in [
             "GIT_DIR",
             "GIT_WORK_TREE",

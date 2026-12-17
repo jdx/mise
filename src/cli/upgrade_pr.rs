@@ -428,6 +428,14 @@ where
                 .join("\n")
         );
     }
+    // The cleanup puts back every file that differs from HEAD, so one only
+    // the index hides would be lost.
+    if let Some(file) = git.hidden_changes()?.first() {
+        bail!(
+            "{} differs from HEAD, but the index hides it (assume-unchanged or skip-worktree); clear that flag and commit or undo the change before {command}",
+            file.display()
+        );
+    }
 
     let config = Config::get().await?;
     let before = Snapshot::take(&config, &opts, &git.root).await?;
@@ -832,27 +840,39 @@ where
             .changed_paths()?
             .into_keys()
             .filter(|path| candidates.contains(&git.root.join(path)))
+            // Without a tool upgrade, a new config or lockfile the update
+            // created is not one of its files and stays out.
+            .filter(|path| opts.tools || start.project.locks.contains(path))
             .collect())
+    };
+    // Without a tool upgrade, nothing but the update's own files belongs in
+    // it. Look at every tracked file, not only the ones a commit would take,
+    // and at the ones the checkout's index hides too.
+    let check_owned = |when: &str| -> Result<()> {
+        if opts.tools {
+            return Ok(());
+        }
+        let changed = git
+            .changed_paths()?
+            .into_iter()
+            .filter(|(_, untracked)| !untracked)
+            .map(|(path, _)| path)
+            .chain(git.hidden_changes()?);
+        for file in changed {
+            if !start.project.locks.contains(&file) {
+                bail!(
+                    "{} changed {when}, so no pull request was opened",
+                    file.display()
+                );
+            }
+        }
+        Ok(())
     };
     let files = changed_files()?;
     if opts.project_files(git)? != start.project {
         bail!("workspace membership changed during the upgrade, so no pull request was opened");
     }
-    // Without a tool upgrade, nothing but the update's own files belongs in
-    // it. Look at every tracked file, not only the ones a commit would take.
-    if !opts.tools
-        && let Some(file) = git
-            .changed_paths()?
-            .into_iter()
-            .filter(|(_, untracked)| !untracked)
-            .map(|(path, _)| path)
-            .find(|path| !start.project.locks.contains(path))
-    {
-        bail!(
-            "{} changed during the dependency update, so no pull request was opened",
-            file.display()
-        );
-    }
+    check_owned("during the dependency update")?;
     if files.is_empty() {
         repo.close_stale(&target.branch, &target.base).await?;
         if !opts.tools {
@@ -989,6 +1009,7 @@ where
                 "workspace membership changed during verification, so no pull request was opened"
             );
         }
+        check_owned("during verification")?;
         let now = changed_files()?;
         let rewritten = now
             .iter()
@@ -2129,6 +2150,38 @@ impl GitRepo {
         Ok(())
     }
 
+    /// Tracked files that differ from HEAD while the checkout's index hides
+    /// it, as assume-unchanged does, found by comparing with a fresh index.
+    /// Missing files are left out: a sparse checkout leaves some out.
+    fn hidden_changes(&self) -> Result<Vec<PathBuf>> {
+        let tmp = tempfile::tempdir()?;
+        let index = tmp.path().join("index");
+        let with_index = |args: &[&str]| {
+            let mut cmd = self.cmd();
+            cmd.env("GIT_INDEX_FILE", &index).args(args);
+            cmd
+        };
+        self.read(with_index(&["read-tree", "HEAD"]), None)?;
+        let changes = self.read(
+            with_index(&[
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "--diff-filter=d",
+                "--ignore-submodules=all",
+                "-z",
+                "--",
+            ]),
+            None,
+        )?;
+        let shown = self.changed_paths()?;
+        Ok(changes
+            .split_terminator('\0')
+            .map(PathBuf::from)
+            .filter(|path| !shown.contains_key(path))
+            .collect())
+    }
+
     /// Puts the index and every tracked file back as HEAD has them, and
     /// removes the untracked files that were not there in `before`. The
     /// checkout had no tracked changes to begin with, so its index was HEAD's.
@@ -2140,6 +2193,7 @@ impl GitRepo {
             .into_iter()
             .filter(|(_, untracked)| !untracked)
             .map(|(path, _)| path)
+            .chain(self.hidden_changes()?)
             .collect_vec();
         if !tracked.is_empty() {
             let mut cmd = self.cmd();
@@ -2521,14 +2575,14 @@ mod tests {
 
     #[test]
     fn the_trailer_names_the_branch() {
-        let message = with_trailer("Update GitHub Actions\n\n- a: 1 -> 2\n", "mise/deps/x");
+        let message = with_trailer("Update GitHub Actions\n\n- a: 1 -> 2\n", "mise/deps-x");
         assert_eq!(
             message,
-            "Update GitHub Actions\n\n- a: 1 -> 2\n\nMise-Upgrade-Branch: mise/deps/x\n"
+            "Update GitHub Actions\n\n- a: 1 -> 2\n\nMise-Upgrade-Branch: mise/deps-x\n"
         );
-        assert!(has_trailer(&message, "mise/deps/x"));
+        assert!(has_trailer(&message, "mise/deps-x"));
         assert!(!has_trailer(&message, "mise/deps"));
-        assert!(!has_trailer("fix the build\n", "mise/deps/x"));
+        assert!(!has_trailer("fix the build\n", "mise/deps-x"));
     }
 
     fn planned(name: &str, from: &str, to: &str) -> deps_upgrade::PlannedChange {

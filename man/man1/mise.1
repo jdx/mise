@@ -9922,14 +9922,14 @@ Preview changes from planners and print other commands without running them
 \fB\-\-pr\fR
 Commit the update to a branch and open a GitHub pull request for it
 
-Works with every provider and with \-\-bump and \-\-package. Commits only the files the update is allowed to change (lockfiles, plus the manifests \-\-bump edits, or the workflows and Dockerfiles docker and github\-actions edit) to the `mise/deps/<provider>` branch, or `mise/deps` without a provider (`\-\-pr\-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`\-\-pr\-base`). A change to any other tracked file stops the pull request. The checkout is left as it was.
+Works with every provider, and with \-\-bump and \-\-package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests \-\-bump edits, or the workflows and Dockerfiles docker and github\-actions edit) to the `mise/deps\-<provider>` branch, or `mise/deps` without a provider (`\-\-pr\-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`\-\-pr\-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The tools it runs do not see GitHub token variables. The checkout is left as it was.
 
 A later run force\-pushes the branch and updates the pull request, or closes it once there is nothing left to update. A branch with commits mise did not make is left alone.
 
 Needs a clean working tree and a GitHub token, as `mise upgrade \-\-pr` does. Experimental.
 .TP
 \fB\-\-pr\-branch\fR \fI<BRANCH>\fR
-Branch to push the update to [default: mise/deps/<provider>, or mise/deps without a provider]
+Branch to push the update to [default: mise/deps\-<provider>, or mise/deps without a provider]
 .TP
 \fB\-\-pr\-base\fR \fI<BRANCH>\fR
 Branch the pull request targets [default: the current branch]
