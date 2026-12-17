@@ -550,12 +550,7 @@ impl HistoryRepo {
                     };
                     #[cfg(not(unix))]
                     let executable = match in_history.get(&history_path(&root.label, &rel)?) {
-                        // the tree entry of an encrypted file is always
-                        // 100644; its envelope records the real mode
-                        Some(previous) => {
-                            super::sync::files::envelope_mode(self, previous)?.as_deref()
-                                == Some("100755")
-                        }
+                        Some(previous) => self.previous_executable(previous)?,
                         None => false,
                     };
                     let bytes = mise_util::agecrypt::read_bounded(
@@ -783,6 +778,17 @@ impl HistoryRepo {
         Ok(self
             .object_at(head, path)?
             .is_some_and(|(mode, _)| mode == "100755"))
+    }
+
+    /// Whether a previously saved object of an encrypted path was executable:
+    /// an envelope records the real mode (its tree entry is always `100644`),
+    /// while a file saved before encryption was enabled is a plain entry.
+    #[cfg(any(not(unix), test))]
+    fn previous_executable(&self, previous: &(String, String)) -> Result<bool> {
+        Ok(match super::sync::files::envelope_mode(self, previous)? {
+            Some(mode) => mode == "100755",
+            None => previous.0 == "100755",
+        })
     }
 
     /// One level of tree from an `ls-tree`-style listing.
@@ -3752,6 +3758,18 @@ mod tests {
             )
             .unwrap_err();
         assert!(missing.to_string().contains("not in either snapshot"));
+    }
+
+    #[test]
+    fn previous_executable_falls_back_to_a_plain_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = repo(tmp.path());
+        let blob = repo.hash_blob(b"#!/bin/sh").unwrap();
+        assert!(
+            repo.previous_executable(&("100755".into(), blob.clone()))
+                .unwrap()
+        );
+        assert!(!repo.previous_executable(&("100644".into(), blob)).unwrap());
     }
 
     #[test]
