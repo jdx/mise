@@ -52,3 +52,20 @@ assert_fail "test -f repo/app/.config/mise.local.lock"
 assert_fail "test -f repo/web/mise.local.lock"
 assert_fail "test -f repo/app/.config/mise.lock"
 assert_succeed "mise --cd repo lock --check"
+
+# Removing either half of an inherited local group leaves a stale child lock.
+mkdir -p layered/app
+cp repo/web/mise.toml layered/app/mise.toml
+cp repo/web/mise.toml layered/mise.local.toml
+assert_succeed "mise --cd layered/app lock --local"
+echo '# removed' >layered/mise.local.toml
+assert_fail_contains "mise --cd layered/app lock --local --check" "stale native package"
+assert_succeed "mise --cd layered/app lock --local"
+assert_not_contains "cat layered/app/mise.local.lock" "native-packages"
+cp repo/web/mise.toml layered/mise.local.toml
+assert_succeed "mise --cd layered/app lock --local"
+echo '# removed' >layered/app/mise.toml
+assert_fail_contains "mise --cd layered/app lock --local --check" "stale native package"
+assert_succeed "mise --cd layered/app lock --local"
+assert_not_contains "cat layered/app/mise.local.lock" "native-packages"
+assert_contains "cat layered/mise.local.lock" "native-packages"

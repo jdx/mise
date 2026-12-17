@@ -25,6 +25,16 @@ pub async fn lock_scopes(config: &Config, global: bool, local: bool) -> Result<V
         // remove task groups, other platforms or absent monorepo siblings.
         for (file, decl) in &view.config_files {
             let scope = Scope::new(view, file, "project".into(), Default::default());
+            if local && !global && !scope.global && !scope.local {
+                for (inherited, overlay_active) in inherited_candidates(view, file) {
+                    let key = (inherited.path.clone(), inherited.id.clone());
+                    if overlay_active && !decl.packages().is_empty() {
+                        declared.insert(key);
+                    } else {
+                        candidates.insert(key, inherited);
+                    }
+                }
+            }
             if scope.global == global && scope.local == local && scope.path.is_file() {
                 let key = (scope.path.clone(), scope.id.clone());
                 if decl.packages().is_empty() {
@@ -59,4 +69,42 @@ pub async fn install_scopes(config: &Config, monorepo: bool) -> Result<Vec<Scope
     let mut seen = BTreeSet::new();
     result.retain(|scope| seen.insert((scope.path.clone(), scope.id.clone())));
     Ok(result)
+}
+
+/// The local overlay can still be loaded after either declaration is
+/// emptied. Reconstruct the child's original lock even in that case.
+pub(crate) fn inherited_candidates(config: &Config, file: &std::path::Path) -> Vec<(Scope, bool)> {
+    use crate::config::config_file::{config_root::project_by_name, is_path_trusted};
+    let trusted = |path: &std::path::Path| {
+        !crate::config::is_project_link_to_global_config(path) && is_path_trusted(path)
+    };
+    if !file.extension().is_some_and(|ext| ext == "toml")
+        || crate::lockfile::is_local_config(file)
+        || crate::config::is_global_config(file)
+    {
+        return Vec::new();
+    }
+    let child = project_by_name(file);
+    config
+        .config_files
+        .iter()
+        .filter_map(|(overlay, decl)| {
+            if !crate::lockfile::is_local_config(overlay)
+                || crate::config::is_global_config(overlay)
+            {
+                return None;
+            }
+            let parent = project_by_name(overlay);
+            if parent == child || !child.starts_with(parent) {
+                return None;
+            }
+            let mut scope = Scope::new(config, file, "project".into(), Default::default());
+            scope.local = true;
+            scope
+                .path
+                .set_file_name(super::inherited_local_name(file, overlay));
+            (scope.path.is_file() && !scope.path.is_symlink() && trusted(file) && trusted(overlay))
+                .then(|| (scope, !decl.packages().is_empty()))
+        })
+        .collect()
 }

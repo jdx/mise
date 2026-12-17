@@ -2455,7 +2455,7 @@ impl Lock {
                     graph_cleanups.push(write.publish_deferred()?);
                 }
             }
-            Ok(())
+            migration.retire_sources(|| Ok(()))
         })?;
         migration.finish()?;
         for cleanup in graph_cleanups {

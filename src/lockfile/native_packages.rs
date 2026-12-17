@@ -113,16 +113,21 @@ pub(super) fn trusted_inherited_local(config: &Config, path: &Path, locks: &Nati
     {
         return true;
     }
-    // At the monorepo root the child config need not be loaded.
-    let Some(base) = config.monorepo_lockfile_root() else {
-        return false;
-    };
     if locks
         .values()
         .any(|groups| groups.keys().any(|key| key != "project"))
     {
         return false;
     }
+    // Outside a shared monorepo only the loaded config pair can vouch for
+    // a stale project group. Never extend this to tools or task groups.
+    let Some(base) = config.monorepo_lockfile_root() else {
+        return config.config_files.keys().any(|file| {
+            crate::packages::scopes::inherited_candidates(config, file)
+                .iter()
+                .any(|(scope, _)| scope.path == path)
+        });
+    };
     legacy_configs(path, &base).any(|file| {
         inherited_local_paths(config, &file, &base)
             .iter()

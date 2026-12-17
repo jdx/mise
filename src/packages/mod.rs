@@ -15,7 +15,7 @@ pub mod activation;
 #[cfg(unix)]
 mod conda;
 mod plan;
-mod scopes;
+pub(crate) mod scopes;
 pub use scopes::{install_scopes, lock_scopes};
 mod spec;
 pub use plan::{Change, Mode, Plan};

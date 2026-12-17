@@ -221,7 +221,7 @@ impl Plan {
             }
             // The document verifies its original bytes before committing.
             // Keep it last so a failed lock write cannot leave an edited config.
-            edit()
+            migration.retire_sources(edit)
         })?;
         migration.finish()?;
         for graph in graphs {

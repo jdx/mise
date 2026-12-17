@@ -5197,13 +5197,39 @@ impl MigrationCleanup {
         Ok(())
     }
 
+    /// Move sources out of discovery while target rollback is still possible.
+    /// Renaming within the same directory preserves links and permissions.
+    /// Leave sidecar pruning until after the final config edit succeeds.
+    pub fn retire_sources(&self, edit: impl FnOnce() -> Result<()>) -> Result<()> {
+        let mut moved = Vec::new();
+        let result = (|| {
+            for (source, _, _) in &self.sources {
+                if !source.is_file() {
+                    bail!("expected migration source file at {}", display_path(source));
+                }
+                let backup = tempfile::tempdir_in(source.parent().unwrap_or(Path::new(".")))?;
+                fs::rename(source, backup.path().join("lock"))?;
+                moved.push((source, backup));
+            }
+            edit()
+        })();
+        if let Err(mut err) = result {
+            for (source, backup) in moved.into_iter().rev() {
+                if let Err(restore) = fs::rename(backup.path().join("lock"), source) {
+                    err = err.wrap_err(format!(
+                        "failed to restore {}: {restore}, original saved in {}",
+                        display_path(source),
+                        display_path(backup.keep())
+                    ));
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
     fn clean(self) -> Result<()> {
         for (source, sidecars, target) in self.sources {
-            if let Err(err) = fs::remove_file(&source)
-                && err.kind() != ErrorKind::NotFound
-            {
-                return Err(err.into());
-            }
             remove_migrated_sidecars(&source, sidecars, &target)?;
         }
         for graph in self.graphs {
@@ -5316,6 +5342,7 @@ fn migrate_monorepo_lockfiles_inner(
         if acquire_target_locks {
             // Nontransactional callers release these two locks each iteration.
             let count = cleanup.migrated + 1;
+            cleanup.retire_sources(|| Ok(()))?;
             std::mem::take(&mut cleanup).clean()?;
             cleanup.migrated = count;
         }
@@ -10348,3 +10375,38 @@ fn format(mut doc: DocumentMut) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod migration_cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn failed_retirement_or_edit_restores_legacy_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("one.lock");
+        let second = dir.path().join("two.lock");
+        let target = dir.path().join("mise.lock");
+        fs::write(&first, "original").unwrap();
+        let cleanup = MigrationCleanup {
+            sources: vec![
+                (first.clone(), None, target.clone()),
+                (second.clone(), None, target),
+            ],
+            ..Default::default()
+        };
+        assert!(
+            cleanup
+                .retire_sources(|| panic!("edit must not run"))
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&first).unwrap(), "original");
+        fs::write(&second, "other").unwrap();
+        let result = cleanup.retire_sources(|| {
+            assert!(!first.exists() && !second.exists());
+            bail!("failed edit")
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&first).unwrap(), "original");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "other");
+    }
+}
