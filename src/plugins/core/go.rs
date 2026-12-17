@@ -586,18 +586,8 @@ const ARCHIVE_TOP: &[&str] = &[
 /// resolved, from the environment mise started in, or from the file
 /// `go env -w` writes.
 fn go_env(key: &str) -> Option<String> {
-    let from_env = |key: &str| {
-        crate::config::Config::maybe_get()
-            .and_then(|config| {
-                config
-                    .env_results_cached()
-                    .and_then(|results| results.env.get(key).map(|(value, _)| value.clone()))
-            })
-            .or_else(|| env::PRISTINE_ENV.get(key).cloned())
-            .filter(|value| !value.is_empty())
-    };
-    from_env(key).or_else(|| {
-        let file = match from_env("GOENV") {
+    configured_env(key).or_else(|| {
+        let file = match configured_env("GOENV") {
             Some(off) if off == "off" => return None,
             Some(file) => PathBuf::from(file),
             None => go_config_dir()?.join("go").join("env"),
@@ -606,16 +596,30 @@ fn go_env(key: &str) -> Option<String> {
     })
 }
 
-/// Go's `os.UserConfigDir()`, under which `go env -w` keeps its file.
+/// `key` in the environment a `go` mise runs gets: the config's `[env]`,
+/// when it has been resolved, over the environment mise started in.
+fn configured_env(key: &str) -> Option<String> {
+    crate::config::Config::maybe_get()
+        .and_then(|config| {
+            config
+                .env_results_cached()
+                .and_then(|results| results.env.get(key).map(|(value, _)| value.clone()))
+        })
+        .or_else(|| env::PRISTINE_ENV.get(key).cloned())
+        .filter(|value| !value.is_empty())
+}
+
+/// Go's `os.UserConfigDir()`, under which `go env -w` keeps its file, in
+/// the environment a `go` mise runs gets.
 fn go_config_dir() -> Option<PathBuf> {
+    let home = || configured_env("HOME").map(PathBuf::from);
     if cfg!(target_os = "macos") {
-        return Some(env::HOME.join("Library/Application Support"));
+        return Some(home()?.join("Library/Application Support"));
     }
-    env::PRISTINE_ENV
-        .get("XDG_CONFIG_HOME")
+    configured_env("XDG_CONFIG_HOME")
         .filter(|dir| Path::new(dir).is_absolute())
         .map(PathBuf::from)
-        .or_else(|| Some(env::HOME.join(".config")))
+        .or_else(|| Some(home()?.join(".config")))
 }
 
 /// `key` in a file `go env -w` wrote: one `KEY=value` a line.
