@@ -156,10 +156,10 @@ mise-tls = { path = "crates/mise-tls", version = "0.1", default-features = false
 mise-settings = { path = "crates/mise-settings", version = "2026" }
 mise-daemons = { path = "crates/mise-daemons", version = "0.1" }
 mise-lsp = { path = "crates/mise-lsp", version = "0.1" }
-mise-pkg = { version = "0.0.2", git = "https://github.com/jdx/mise-pkg", rev = "d87476dc5df89abf4390ff18141e75f04ef728b2" }
-mise-pkg-conda = { version = "0.0.2", git = "https://github.com/jdx/mise-pkg", rev = "d87476dc5df89abf4390ff18141e75f04ef728b2" }
-mise-pkg-core = { version = "0.0.2", git = "https://github.com/jdx/mise-pkg", rev = "d87476dc5df89abf4390ff18141e75f04ef728b2" }
-mise-pkg-env = { version = "0.0.2", git = "https://github.com/jdx/mise-pkg", rev = "d87476dc5df89abf4390ff18141e75f04ef728b2" }
+mise-pkg = { version = "0.0.2", git = "https://github.com/jdx/mise-pkg", rev = "48f21e4475f961d357ceca286c1b137b4baef785" }
+mise-pkg-conda = { version = "0.0.2", git = "https://github.com/jdx/mise-pkg", rev = "48f21e4475f961d357ceca286c1b137b4baef785" }
+mise-pkg-core = { version = "0.0.2", git = "https://github.com/jdx/mise-pkg", rev = "48f21e4475f961d357ceca286c1b137b4baef785" }
+mise-pkg-env = { version = "0.0.2", git = "https://github.com/jdx/mise-pkg", rev = "48f21e4475f961d357ceca286c1b137b4baef785" }
 mise-oci = { path = "crates/mise-oci", version = "0.1" }
 mise-system = { path = "crates/mise-system", version = "0.1" }
 mise-config = { path = "crates/mise-config", version = "0.1" }
@@ -310,7 +310,8 @@ tar = { version = "0.4", optional = true }
 zipsign-api = { version = "0.3", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-mise-pkg-index = { version = "0.0.2", git = "https://github.com/jdx/mise-pkg", rev = "d87476dc5df89abf4390ff18141e75f04ef728b2" }
+mise-pkg-index = { version = "0.0.2", git = "https://github.com/jdx/mise-pkg", rev = "48f21e4475f961d357ceca286c1b137b4baef785" }
+mise-pkg-nix-build = { version = "0.0.2", git = "https://github.com/jdx/mise-pkg", rev = "48f21e4475f961d357ceca286c1b137b4baef785" }
 rustix = { version = "1", features = ["fs"] }
 tokio-util = { version = "0.7", features = ["io-util"] }
 

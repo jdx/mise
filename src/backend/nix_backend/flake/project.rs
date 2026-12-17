@@ -1,0 +1,359 @@
+//! Select the local source tree before taking a flake snapshot.
+
+use eyre::{Result, WrapErr, ensure, eyre};
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::fs::{self, FileType};
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+pub(super) struct Project {
+    /// Absolute source root. For Git this is the worktree's root directory.
+    pub(super) root: PathBuf,
+    /// Directory containing flake.nix, relative to the source root.
+    pub(super) flake_dir: PathBuf,
+    tracked: Option<BTreeSet<PathBuf>>,
+}
+
+impl Project {
+    pub(super) fn discover(
+        path: &Path,
+        explicit_path: bool,
+        authorize: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<Self> {
+        let start = path
+            .canonicalize()
+            .wrap_err_with(|| format!("resolving local flake path {}", path.display()))?;
+        let metadata = fs::metadata(&start)?;
+        ensure!(
+            metadata.is_dir(),
+            "expected a flake directory at {}",
+            start.display()
+        );
+
+        if explicit_path {
+            ensure!(
+                has_flake(&start)?,
+                "no flake.nix in path source {}",
+                start.display()
+            );
+            authorize(&start)?;
+            return Ok(Self::path(start));
+        }
+
+        // Find the closest flake, but keep looking for its worktree root.
+        // A nested repository bounds the search even when it has no flake.
+        let mut flake = None;
+        for dir in start.ancestors() {
+            if fs::metadata(dir)?.dev() != metadata.dev() {
+                break;
+            }
+            if flake.is_none() && has_flake(dir)? {
+                flake = Some(dir);
+            }
+            if entry_type(&dir.join(".git"))?.is_some() {
+                let flake =
+                    flake.ok_or_else(|| eyre!("no flake.nix in Git worktree {}", dir.display()))?;
+                authorize(dir)?;
+                return Self::git(dir, flake);
+            }
+        }
+        let root = flake.ok_or_else(|| eyre!("no flake.nix found from {}", start.display()))?;
+        authorize(root)?;
+        Ok(Self::path(root.to_owned()))
+    }
+
+    fn path(root: PathBuf) -> Self {
+        Self {
+            root,
+            flake_dir: PathBuf::new(),
+            tracked: None,
+        }
+    }
+
+    fn git(root: &Path, flake: &Path) -> Result<Self> {
+        // Read the index directly. Do not consult Git environment overrides,
+        // external config, worktree filters or the Git executable.
+        let repo = gix::open_opts(root, gix::open::Options::isolated())
+            .map_err(|error| eyre!("opening Git worktree {}: {error}", root.display()))?;
+        ensure!(
+            repo.workdir()
+                .and_then(|dir| dir.canonicalize().ok())
+                .as_deref()
+                == Some(root),
+            "Git worktree root does not match {}",
+            root.display()
+        );
+        let index = repo
+            .index_or_empty()
+            .map_err(|error| eyre!("reading Git index at {}: {error}", root.display()))?;
+        ensure!(
+            !index.is_sparse(),
+            "sparse Git indexes are unsupported for local flakes"
+        );
+
+        let mut tracked = BTreeSet::new();
+        for entry in index.entries() {
+            let bytes: &[u8] = entry.path(&index).as_ref();
+            ensure!(
+                bytes.split(|byte| *byte == b'/').all(|part| {
+                    !part.is_empty()
+                        && !matches!(part, b"." | b"..")
+                        && !part.eq_ignore_ascii_case(b".git")
+                        && !part.contains(&0)
+                }),
+                "invalid Git index path in {}",
+                root.display()
+            );
+            let relative = Path::new(OsStr::from_bytes(bytes));
+            let gitlink = entry.mode == gix::index::entry::Mode::COMMIT;
+            if present(root, relative, gitlink)? {
+                tracked.extend(relative.ancestors().map(Path::to_owned));
+            }
+        }
+        let flake_dir = flake.strip_prefix(root)?.to_owned();
+        ensure!(
+            tracked.contains(&flake_dir.join("flake.nix")),
+            "flake.nix is not in the Git index at {}. Add it to Git or use an explicit path: reference",
+            flake.display()
+        );
+        Ok(Self {
+            root: root.to_owned(),
+            flake_dir,
+            tracked: Some(tracked),
+        })
+    }
+
+    /// Query a source-relative entry during a walk that does not follow symlinks.
+    pub(super) fn includes(&self, relative: &Path) -> bool {
+        self.tracked
+            .as_ref()
+            .is_none_or(|paths| paths.contains(relative))
+    }
+}
+
+fn has_flake(dir: &Path) -> Result<bool> {
+    Ok(entry_type(&dir.join("flake.nix"))?.is_some_and(|kind| kind.is_file() || kind.is_symlink()))
+}
+
+fn entry_type(path: &Path) -> Result<Option<FileType>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata.file_type())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).wrap_err_with(|| format!("inspecting {}", path.display())),
+    }
+}
+
+// The index specifies membership, while worktree bytes determine the source.
+// A deleted file or a symlink replacing a tracked parent directory has no
+// tracked contents to copy. A checked-out submodule is an empty directory.
+fn present(root: &Path, path: &Path, gitlink: bool) -> Result<bool> {
+    let mut full = root.to_owned();
+    let mut parts = path.components().peekable();
+    while let Some(part) = parts.next() {
+        full.push(part);
+        let Some(kind) = entry_type(&full)? else {
+            return Ok(false);
+        };
+        if parts.peek().is_none() {
+            return Ok(if gitlink {
+                kind.is_dir()
+            } else {
+                kind.is_file() || kind.is_symlink()
+            });
+        }
+        if !kind.is_dir() {
+            return Ok(false);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+
+    fn discover(path: &Path, explicit_path: bool) -> Result<Project> {
+        Project::discover(path, explicit_path, |_| Ok(()))
+    }
+
+    #[test]
+    fn checks_trust_at_the_source_root_before_opening_git() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let nested = root.join("nested");
+        fs::create_dir(&nested)?;
+        fs::write(root.join(".git"), "invalid gitfile")?;
+        fs::write(nested.join("flake.nix"), "{}")?;
+        let result = Project::discover(&nested, false, |source| {
+            assert_eq!(source, root);
+            Err(eyre!("trust denied"))
+        });
+        assert_eq!(result.err().unwrap().to_string(), "trust denied");
+        Ok(())
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> Result<()> {
+        let output = Command::new("git")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "-c",
+                "init.templateDir=",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn selects_indexed_worktree_files_from_a_nested_flake() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        git(&root, &["init", "-q"])?;
+        fs::create_dir_all(root.join("nested/from/here"))?;
+        fs::create_dir(root.join("removed-parent"))?;
+        fs::create_dir(root.join("replaced-parent"))?;
+        for (name, contents) in [
+            ("nested/flake.nix", "{}"),
+            ("tracked", "committed"),
+            ("deleted", "delete from worktree"),
+            ("staged-removal", "remove from index"),
+            ("removed-parent/file", "delete from subdirectory"),
+            ("replaced-parent/file", "replace parent with symlink"),
+            (".gitignore", "ignored*\n"),
+        ] {
+            fs::write(root.join(name), contents)?;
+        }
+        fs::write(root.join("ignored-but-tracked"), "tracked")?;
+        git(&root, &["add", "."])?;
+        git(&root, &["add", "-f", "ignored-but-tracked"])?;
+        git(&root, &["commit", "-qm", "fixture"])?;
+
+        fs::write(root.join("tracked"), "dirty")?;
+        fs::remove_file(root.join("deleted"))?;
+        git(&root, &["rm", "--cached", "staged-removal"])?;
+        fs::remove_file(root.join("removed-parent/file"))?;
+        fs::remove_file(root.join("replaced-parent/file"))?;
+        fs::remove_dir(root.join("replaced-parent"))?;
+        symlink("nested", root.join("replaced-parent"))?;
+        for name in ["ignored", "untracked", "staged"] {
+            fs::write(root.join(name), "new")?;
+        }
+        git(&root, &["add", "staged"])?;
+
+        let project = discover(&root.join("nested/from/here"), false)?;
+        assert_eq!(project.root, root);
+        assert_eq!(project.flake_dir, Path::new("nested"));
+        for path in [
+            "",
+            "nested",
+            "nested/flake.nix",
+            "tracked",
+            "staged",
+            "ignored-but-tracked",
+        ] {
+            assert!(project.includes(Path::new(path)), "missing {path}");
+        }
+        for path in [
+            ".git",
+            "deleted",
+            "staged-removal",
+            "removed-parent",
+            "replaced-parent",
+            "ignored",
+            "untracked",
+            "nested/from",
+        ] {
+            assert!(!project.includes(Path::new(path)), "unexpected {path}");
+        }
+        assert_eq!(fs::read_to_string(project.root.join("tracked"))?, "dirty");
+        Ok(())
+    }
+
+    #[test]
+    fn linked_worktree_uses_its_own_index_and_source_root() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("main");
+        let linked = temp.path().join("linked");
+        fs::create_dir(&root)?;
+        git(&root, &["init", "-q"])?;
+        fs::write(root.join("flake.nix"), "{}")?;
+        git(&root, &["add", "flake.nix"])?;
+        git(&root, &["commit", "-qm", "fixture"])?;
+        git(&root, &["worktree", "add", "-q", "--detach", "../linked"])?;
+
+        fs::write(linked.join("linked-only"), "staged in linked worktree")?;
+        git(&linked, &["add", "linked-only"])?;
+        let project = discover(&linked, false)?;
+        assert_eq!(project.root, linked.canonicalize()?);
+        assert!(project.flake_dir.as_os_str().is_empty());
+        assert!(project.includes(Path::new("linked-only")));
+        assert!(!project.includes(Path::new(".git")));
+        assert!(!discover(&root, false)?.includes(Path::new("linked-only")));
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_path_uses_exact_directory_and_includes_untracked_files() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        fs::create_dir_all(root.join("nested/from"))?;
+        fs::write(root.join("nested/flake.nix"), "{}")?;
+        let plain = discover(&root.join("nested/from"), false)?;
+        assert_eq!(plain.root, root.join("nested"));
+        assert!(plain.flake_dir.as_os_str().is_empty());
+
+        git(&root, &["init", "-q"])?;
+        assert!(
+            discover(&root.join("nested/from"), false)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("Git index")
+        );
+        assert!(discover(&root.join("nested/from"), true).is_err());
+        fs::write(root.join("nested/untracked"), "part of the explicit source")?;
+        let path = discover(&root.join("nested"), true)?;
+        assert_eq!(path.root, root.join("nested"));
+        assert!(path.flake_dir.as_os_str().is_empty());
+        assert!(path.includes(Path::new("untracked")));
+        Ok(())
+    }
+
+    #[test]
+    fn does_not_search_past_an_inner_worktree() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        fs::write(root.join("flake.nix"), "{}")?;
+        let nested = root.join("inner");
+        fs::create_dir_all(nested.join("from"))?;
+        git(&nested, &["init", "-q"])?;
+        assert!(
+            discover(&nested.join("from"), false)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("no flake.nix in Git worktree")
+        );
+        Ok(())
+    }
+}

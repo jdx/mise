@@ -16,6 +16,8 @@ use crate::toolset::{ToolVersion, ToolVersionOptions};
 
 mod catalog;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod flake;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod hosted;
 use catalog::{CatalogVersions, Output};
 

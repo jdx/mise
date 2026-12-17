@@ -1,0 +1,100 @@
+//! Explicit resolution of a local flake. The project is its own source of
+//! truth. Only verified external inputs go into the shared cache.
+mod cache;
+mod inputs;
+mod project;
+
+use crate::config::{Config, Settings, SettingsExt, config_file};
+use crate::dirs;
+use eyre::{Result, WrapErr, ensure, eyre};
+use mise_pkg_nix_build::{Installable, LocalFlake};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
+/// Upstream identities from evaluation. No output has been built or installed.
+#[derive(Debug, serde::Serialize)]
+pub struct Resolution {
+    pub attribute: String,
+    pub system: String,
+    pub drv_path: String,
+    pub outputs: BTreeMap<String, String>,
+    pub derivations: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Target {
+    Package,
+    DevShell,
+}
+
+fn system() -> Result<&'static str> {
+    match (std::env::consts::ARCH, std::env::consts::OS) {
+        ("x86_64", "linux") => Ok("x86_64-linux"),
+        ("aarch64", "linux") => Ok("aarch64-linux"),
+        ("x86_64", "macos") => Ok("x86_64-darwin"),
+        ("aarch64", "macos") => Ok("aarch64-darwin"),
+        (arch, os) => Err(eyre!("unsupported flake host {arch}-{os}")),
+    }
+}
+
+/// Evaluate a trusted local flake on the blocking pool. This never writes
+/// either project lockfile, initializes a store, or invokes project code.
+pub async fn resolve(config: Arc<Config>, reference: String, target: Target) -> Result<Resolution> {
+    Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
+    ensure!(
+        !Settings::safe_mode(),
+        "flake resolution is disabled in safe mode"
+    );
+    tokio::task::spawn_blocking(move || {
+        let (path, output) = reference.split_once('#').unwrap_or((&reference, ""));
+        let explicit = path.strip_prefix("path:");
+        let path = explicit.unwrap_or(path);
+        ensure!(
+            !path.contains('?')
+                && !output.contains('#')
+                && !output.chars().any(char::is_control)
+                && (explicit.is_none() || !path.is_empty()),
+            "expected a local flake directory with an optional #name"
+        );
+        let dir = Path::new(if path.is_empty() { "." } else { path });
+        let project = project::Project::discover(dir, explicit.is_some(), |root| {
+            ensure!(
+                config_file::is_project_dir_trusted(&config, root),
+                "untrusted flake project at {}. Review the project, then {}",
+                root.display(),
+                config_file::project_dir_trust_hint(root)
+            );
+            Ok(())
+        })?;
+        let system = system()?;
+        ensure!(
+            project.flake_dir.as_os_str().is_empty(),
+            "nested flakes are unsupported"
+        );
+        let root = LocalFlake::snapshot(&project.root, |path| project.includes(path))
+            .wrap_err("snapshotting the local flake")?;
+        let cache_dir = dirs::CACHE.join("nix-inputs");
+        ensure!(
+            !crate::file::desymlink_path(&cache_dir).starts_with(&project.root),
+            "the flake input cache must be outside the project"
+        );
+        let cache = cache::Cache::new(cache_dir)?;
+        let inputs = inputs::fetch(&root, &cache).wrap_err("verifying locked flake inputs")?;
+        let selection = match target {
+            Target::Package => {
+                Installable::Package(if output.is_empty() { "default" } else { output })
+            }
+            Target::DevShell => Installable::DevShell((!output.is_empty()).then_some(output)),
+        };
+        let plan = inputs.installable_closure(root.nar(), root.nar_hash(), system, selection)?;
+        Ok(Resolution {
+            outputs: plan.outputs().clone(),
+            attribute: plan.attribute,
+            system: system.to_string(),
+            drv_path: plan.drv_path,
+            derivations: plan.derivations.len(),
+        })
+    })
+    .await?
+}

@@ -65,6 +65,7 @@ mod en;
 mod env;
 pub(crate) mod exec;
 mod external;
+mod flake;
 mod fmt;
 mod generate;
 mod github;
@@ -362,6 +363,7 @@ pub(crate) enum Commands {
     En(en::En),
     Env(env::Env),
     Exec(exec::Exec),
+    Flake(flake::Flake),
     Fmt(fmt::Fmt),
     Generate(generate::Generate),
     Github(github::Github),
@@ -578,6 +580,7 @@ impl Commands {
             Self::En(cmd) => Box::pin(cmd.run()),
             Self::Env(cmd) => Box::pin(cmd.run()),
             Self::Exec(cmd) => Box::pin(cmd.run()),
+            Self::Flake(cmd) => Box::pin(cmd.run()),
             Self::Fmt(cmd) => Box::pin(async move { cmd.run() }),
             Self::Generate(cmd) => Box::pin(cmd.run()),
             Self::Github(cmd) => Box::pin(cmd.run()),

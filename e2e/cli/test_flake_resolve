@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+
+detect_platform
+case "$MISE_PLATFORM" in
+  linux-x64) system=x86_64-linux ;;
+  linux-arm64) system=aarch64-linux ;;
+  macos-x64) system=x86_64-darwin ;;
+  macos-arm64) system=aarch64-darwin ;;
+  *) exit 0 ;;
+esac
+require_cmd git
+export MISE_EXPERIMENTAL=1 MISE_OFFLINE=1 MISE_LOCKFILE=1
+export MISE_CACHE_DIR="$PWD/cache"
+mkdir -p repo/src
+cd repo
+git init -q
+cat >flake.nix <<'NIX'
+{
+  outputs = { self }:
+    let
+      pkg = name: derivation {
+        inherit name;
+        system = "HOST_SYSTEM";
+        builder = "/never-built";
+        shellHook = "touch hook-ran";
+      };
+    in {
+      packages.HOST_SYSTEM.default = pkg "flake-tool";
+      packages.HOST_SYSTEM.other = pkg "other-tool";
+      devShells.HOST_SYSTEM.default = pkg "default-shell";
+      devShells.HOST_SYSTEM.ci = pkg "ci-shell";
+    };
+}
+NIX
+sed "s/HOST_SYSTEM/$system/g" flake.nix >../fixture
+cp ../fixture flake.nix
+export MISE_TRUSTED_CONFIG_PATHS="" MISE_YES=0
+unset CI GITHUB_ACTIONS GITHUB_ACTION
+assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise flake resolve" "not in the Git index"
+git add flake.nix
+assert_fail_contains "mise flake resolve" "untrusted flake project"
+assert_succeed "mise trust ."
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise flake resolve" "experimental"
+assert_fail_contains "MISE_SAFE=1 mise flake resolve" "safe mode"
+assert_contains "mise flake resolve" "flake-tool"
+assert_contains "mise flake resolve .#other" "other-tool"
+assert_contains "mise flake resolve --dev-shell" "default-shell"
+assert_contains "cd src && mise flake resolve .#ci --dev-shell --json" "devShells.$system.ci"
+assert_fail "mise flake resolve .#missing --dev-shell"
+assert_fail "test -e flake.lock"
+assert_fail "test -e mise.toml"
+assert_fail "test -e mise.lock"
+
+# A Git flake ignores an untracked lock. An explicit path source includes it.
+echo 'broken' >flake.lock
+assert_contains "mise flake resolve" "flake-tool"
+assert_fail "mise flake resolve path:."
+git add flake.lock
+assert_fail "mise flake resolve"
+echo '{"version":7,"root":"root","nodes":{"root":{"inputs":{}}}}' >flake.lock
+cp flake.lock ../pins
+assert_succeed "mise flake resolve .#ci --dev-shell >../before"
+printf '[tasks.test]\nrun = "echo ok"\n' >mise.toml
+assert_succeed "mise flake resolve .#ci --dev-shell >../after"
+assert_succeed "cmp ../before ../after"
+assert_succeed "cmp ../pins flake.lock"
+assert_succeed "cmp ../fixture flake.nix"
+assert_fail "test -e mise.lock"
+assert_fail "test -e hook-ran"
+
+# Locking a mise tool must not replace the flake pins or consult the network.
+printf '[tools]\nage = "latest"\n' >>mise.toml
+cat >mise.lock <<'TOML'
+lockfile_version = 2
+[[tools.age]]
+version = "1.4.0"
+backend = "aqua:FiloSottile/age"
+specifiers = ["latest"]
+TOML
+cp mise.lock ../mise-pins
+assert_succeed "mise flake resolve .#ci --dev-shell >../with-tool"
+assert_succeed "cmp ../before ../with-tool"
+assert_succeed "cmp ../pins flake.lock"
+assert_succeed "cmp ../mise-pins mise.lock"
+assert_fail "test -e hook-ran"
