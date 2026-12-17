@@ -297,13 +297,16 @@ impl Decoder {
                 Ok(Flow::More)
             }
             DecoderKind::Xz(xz) => loop {
-                let step = xz
-                    .process(input, out, lzma_rust2::Action::Run)
-                    .map_err(invalid)?;
-                input = &input[step.bytes_consumed..];
-                if step.bytes_produced > 0 && sink(&out[..step.bytes_produced])? == Flow::Stop {
+                // What a failing call decoded still goes on first: it may
+                // hold the end of the tar, after which the error is moot.
+                let before = xz.total_out();
+                let result = xz.process(input, out, lzma_rust2::Action::Run);
+                let produced = usize::try_from(xz.total_out() - before).map_err(invalid)?;
+                if produced > 0 && sink(&out[..produced])? == Flow::Stop {
                     return Ok(Flow::Stop);
                 }
+                let step = result.map_err(invalid)?;
+                input = &input[step.bytes_consumed..];
                 if step.status == lzma_rust2::Status::StreamEnd {
                     self.ended = true;
                     return Ok(Flow::More);
@@ -319,13 +322,15 @@ impl Decoder {
             },
             DecoderKind::Bz2(bz2) => loop {
                 let (before_in, before_out) = (bz2.total_in(), bz2.total_out());
-                let status = bz2.decompress(input, out).map_err(invalid)?;
+                let result = bz2.decompress(input, out);
                 let consumed = usize::try_from(bz2.total_in() - before_in).map_err(invalid)?;
                 let produced = usize::try_from(bz2.total_out() - before_out).map_err(invalid)?;
-                input = &input[consumed..];
+                // As for xz: what a failing call decoded goes on first.
                 if produced > 0 && sink(&out[..produced])? == Flow::Stop {
                     return Ok(Flow::Stop);
                 }
+                let status = result.map_err(invalid)?;
+                input = &input[consumed..];
                 if status == bzip2::Status::StreamEnd {
                     self.ended = true;
                     return Ok(Flow::More);
@@ -488,6 +493,10 @@ impl ZstdFrames {
                     return Ok(Flow::More);
                 }
                 let mut source = available;
+                // A fresh decoder for each frame, as the pull reader makes:
+                // resetting a used one reserves the new frame's whole window
+                // up front, before any of it is decoded.
+                self.decoder = ruzstd::decoding::FrameDecoder::new();
                 self.decoder.set_max_window_size(ZSTD_MAX_WINDOW);
                 match self.decoder.reset(&mut source) {
                     Ok(()) => {
@@ -644,10 +653,13 @@ impl TarSink {
         if self.ended {
             return Ok(Flow::Stop);
         }
-        self.stream = self.stream.saturating_add(bytes.len() as u64);
-        if self.stream > limit {
-            return Err(past_ratio());
-        }
+        // Only what fits the budget goes to the parser. Bytes after the
+        // end-of-archive marker are never read by the pull reader, so they
+        // are not charged: past the budget is refused only if the tar has
+        // not ended by then.
+        let room = usize::try_from(limit.saturating_sub(self.stream)).unwrap_or(usize::MAX);
+        let (bytes, over) = bytes.split_at(bytes.len().min(room));
+        self.stream += bytes.len() as u64;
         let Self {
             archive,
             listing,
@@ -662,7 +674,13 @@ impl TarSink {
                 .map_err(|err| stop(&mut failure, err))
         });
         result.map_err(|err| failure.unwrap_or_else(|| invalid(err)))?;
-        Ok(if self.ended { Flow::Stop } else { Flow::More })
+        if self.ended {
+            Ok(Flow::Stop)
+        } else if !over.is_empty() {
+            Err(past_ratio())
+        } else {
+            Ok(Flow::More)
+        }
     }
 
     fn finish(mut self, limit: u64) -> Result<Vec<Entry>, Error> {
@@ -883,5 +901,40 @@ impl Seek for ZipReader<'_> {
         self.pos = pos
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek before the start"))?;
         Ok(self.pos)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The largest piece `format`'s decoder hands on, fed `artifact` whole.
+    fn largest_piece(format: Format, artifact: &[u8]) -> (usize, u64) {
+        let mut decoder = Decoder::new(format);
+        let (mut largest, mut total) = (0, 0u64);
+        let mut sink = |bytes: &[u8]| {
+            largest = largest.max(bytes.len());
+            total += bytes.len() as u64;
+            Ok(Flow::More)
+        };
+        decoder.feed(artifact, &mut sink).unwrap();
+        decoder.finish(&mut sink).unwrap();
+        (largest, total)
+    }
+
+    /// However compressible a chunk, each decoder hands its output on in
+    /// bounded pieces, so the budget is checked before more is decoded.
+    #[test]
+    fn decoders_hand_output_on_in_bounded_pieces() {
+        let zeros = vec![0; 4 * 1024 * 1024];
+        for format in [Format::Gz, Format::Xz, Format::Bz2, Format::Zst] {
+            let compressed = crate::stand_in::compress_bytes(format, zeros.clone()).unwrap();
+            let (largest, total) = largest_piece(format, &compressed);
+            assert_eq!(total, zeros.len() as u64, "{format:?}");
+            assert!(
+                largest <= 128 * 1024,
+                "{format:?} handed on {largest} bytes at once"
+            );
+        }
     }
 }

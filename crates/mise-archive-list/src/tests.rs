@@ -301,10 +301,15 @@ fn ustar_entry(flag: u8, path: &str, contents: &[u8]) -> Vec<u8> {
     entry.truncate(entry.len() - 1024);
     entry[156] = flag;
     entry[257..265].copy_from_slice(b"ustar\x0000");
-    entry[148..156].fill(b' ');
-    let sum: u32 = entry[..512].iter().map(|&byte| u32::from(byte)).sum();
-    entry[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    fix_checksum(&mut entry);
     entry
+}
+
+/// Recomputes the checksum of the header at the start of `tar`.
+fn fix_checksum(tar: &mut [u8]) {
+    tar[148..156].fill(b' ');
+    let sum: u32 = tar[..512].iter().map(|&byte| u32::from(byte)).sum();
+    tar[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
 }
 
 fn compress_for_test(format: Format, bytes: &[u8]) -> Vec<u8> {
@@ -890,5 +895,98 @@ fn a_large_tar_streams_through_in_small_chunks() {
     assert_eq!(
         big.sha256.as_deref(),
         Some(hex::encode(contents.finalize()).as_str())
+    );
+}
+
+#[test]
+fn streaming_does_not_charge_padding_after_the_end_of_a_tar() {
+    // An empty file and the end-of-archive marker fill the budget exactly;
+    // one more block of padding follows, however the input is cut.
+    let mut tar = tar_with(|b| file(b, "empty", 0o644, b""));
+    assert_eq!(tar.len(), 1536);
+    tar.extend([0; 512]);
+    let budget = || Budget {
+        bytes: 1536,
+        entries: MAX_ENTRIES,
+        text: MAX_LISTED_TEXT,
+    };
+    for chunk in [512, 1536, tar.len()] {
+        let mut lister = Lister::within(Format::Tar, &sha256_hex(&tar), budget());
+        for piece in tar.chunks(chunk) {
+            lister.feed(piece);
+        }
+        assert_eq!(
+            lister.finish().unwrap().entries.len(),
+            1,
+            "chunks of {chunk}"
+        );
+    }
+}
+
+/// A GNU sparse file of `logical` bytes whose stored data is 512 bytes of 1s.
+fn sparse_tar(logical: u64) -> Vec<u8> {
+    let mut tar = tar_with(|b| file(b, "sparse", 0o644, &[1; 512]));
+    let octal = |value: u64| format!("{value:011o}\0");
+    tar[156] = b'S';
+    // The first sparse segment: offset 0, 512 bytes; then the real size.
+    tar[386..398].copy_from_slice(octal(0).as_bytes());
+    tar[398..410].copy_from_slice(octal(512).as_bytes());
+    tar[483..495].copy_from_slice(octal(logical).as_bytes());
+    fix_checksum(&mut tar);
+    tar
+}
+
+#[test]
+fn file_contents_count_apart_from_the_tar_stream() {
+    // About 2 KB of tar that holds 300,000 bytes of contents.
+    let tar = sparse_tar(300_000);
+    let budget = |bytes| Budget {
+        bytes,
+        entries: MAX_ENTRIES,
+        text: MAX_LISTED_TEXT,
+    };
+    let streamed = |bytes| {
+        let mut lister = Lister::within(Format::Tar, &sha256_hex(&tar), budget(bytes));
+        lister.feed(&tar);
+        lister.finish()
+    };
+    assert!(matches!(
+        list_within(Format::Tar, &tar, budget(200_000)),
+        Err(Error::TooLarge(_))
+    ));
+    assert!(matches!(streamed(200_000), Err(Error::TooLarge(_))));
+
+    let mut contents = vec![1; 512];
+    contents.resize(300_000, 0);
+    let listed = list_within(Format::Tar, &tar, budget(400_000)).unwrap();
+    assert_eq!(listed.entries[0].sha256, Some(sha256_hex(&contents)));
+    assert_eq!(streamed(400_000).unwrap(), listed);
+}
+
+#[test]
+fn names_that_are_not_utf8_are_refused() {
+    let mut bad_path = tar_with(|b| file(b, "bad-name", 0o644, b"x"));
+    bad_path[3] = 0xff;
+    fix_checksum(&mut bad_path);
+    let mut bad_target = tar_with(|b| link(b, jdx_tar::EntryType::Symlink, "link", "to-x"));
+    bad_target[157 + 3] = 0xff;
+    fix_checksum(&mut bad_target);
+    for tar in [&bad_path, &bad_target] {
+        assert_eq!(list(Format::Tar, tar).unwrap_err().kind(), "unsupported");
+        assert_eq!(
+            push_list(Format::Tar, tar, 512, None).unwrap_err().kind(),
+            "unsupported"
+        );
+    }
+
+    // U+FFFD written as UTF-8 is a name like any other. (Off Unix a link
+    // target holding it is refused, since jdx-tar decodes targets lossily
+    // there; these tests run on Unix.)
+    let replacement = tar_with(|b| file(b, "a\u{FFFD}b", 0o644, b"x"));
+    let listed = list(Format::Tar, &replacement).unwrap();
+    assert_eq!(listed.entries[0].path, "a\u{FFFD}b");
+    assert_eq!(
+        push_list(Format::Tar, &replacement, 512, None).unwrap(),
+        listed
     );
 }
