@@ -27,7 +27,7 @@ fn system() -> Result<&'static str> {
     }
 }
 
-fn locked_source(group: &NixGroup) -> Result<inputs::Source> {
+fn locked_hash(group: &NixGroup) -> Result<&str> {
     let first = group
         .outputs
         .first()
@@ -39,12 +39,11 @@ fn locked_source(group: &NixGroup) -> Result<inputs::Source> {
             .all(|o| o.source_nar_hash == first.source_nar_hash),
         "multiple nixpkgs sources in one locked group"
     );
-    inputs::locked_source(&first.source_nar_hash)
+    Ok(&first.source_nar_hash)
 }
 
 pub(super) fn same_source(group: &NixGroup) -> Result<bool> {
-    locked_source(group)?;
-    Ok(true)
+    inputs::can_replay(locked_hash(group)?)
 }
 
 pub(super) fn resolve(
@@ -59,7 +58,7 @@ pub(super) fn resolve(
     file::run_blocking(|| {
         let select_group = |source: &LargeSource<'_>| select(source, requests, locked);
         match locked {
-            Some(group) => locked_source(group)?.with_source(select_group),
+            Some(group) => inputs::locked_source(locked_hash(group)?)?.with_source(select_group),
             None => inputs::with_source(select_group),
         }
     })
@@ -206,7 +205,7 @@ pub(super) fn installed(group: &NixGroup) -> Result<bool> {
 // authenticate the selected identities, including whether dev was present.
 fn check_requests(group: &NixGroup, requests: &[PackageRequest]) -> Result<()> {
     ensure!(!requests.is_empty(), "empty Nix package group");
-    ensure!(same_source(group)?, "Nix package source pin changed");
+    inputs::locked_source(locked_hash(group)?)?;
     let system = system()?;
     let mut records = group.outputs.iter().peekable();
     let mut paths = BTreeSet::new();

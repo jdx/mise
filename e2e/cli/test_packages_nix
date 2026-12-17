@@ -23,6 +23,9 @@ for value in ["nix-archive-1", "(", "type", "directory", "entry", "(", "name",
               "default.nix", "node", "(", "type", "regular", "contents", module, ")", ")", ")"]:
     data = value.encode()
     nar += len(data).to_bytes(8, "little") + data + bytes(-len(data) % 8)
+changed = nar.replace(b'"second"', b'"newlib"')
+Path("updated.nar").write_bytes(changed)
+Path("updated-pin").write_text("sha256-" + base64.b64encode(hashlib.sha256(changed).digest()).decode())
 Path("source.nar").write_bytes(nar)
 Path("pin").write_text("sha256-" + base64.b64encode(hashlib.sha256(nar).digest()).decode())
 PY
@@ -71,6 +74,19 @@ assert_not_contains "cat mise.lock" "[tools."
 assert_not_contains "mise ls --current" "nix:demo"
 cp mise.lock saved.lock
 cp mise.toml saved.toml
+# A newly configured source is eligible only when writing a fresh lock.
+updated="MISE_NIXPKGS_NAR=$PWD/updated.nar MISE_NIXPKGS_NAR_HASH=$(cat updated-pin)"
+assert_fail_contains "$updated mise lock --check" "differs from the configured"
+assert_fail_contains "$updated mise install --locked --dry-run" "differs from the configured"
+assert_fail_contains "$updated mise exec -- true" "differs from the configured"
+assert_fail_contains "MISE_NIXPKGS_NAR_HASH=bogus mise lock" "invalid pinned"
+assert_succeed "cmp saved.lock mise.lock"
+assert_succeed "$updated mise lock"
+assert_succeed "$updated mise lock --check"
+assert_contains "cat mise.lock" "$(cat updated-pin)"
+assert_not_contains "cat mise.lock" "$MISE_NIXPKGS_NAR_HASH"
+assert_succeed "mise lock"
+assert_succeed "cmp saved.lock mise.lock"
 assert_succeed "cmp saved-flake.lock flake.lock"
 echo '{"nodes":{"updated":{}},"root":"updated","version":7}' >flake.lock
 cp flake.lock saved-flake.lock
