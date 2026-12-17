@@ -76,6 +76,15 @@ echo 'echo pwned' >>"$bin"
 assert_contains "MISE_LOCKED=1 mise install 2>&1" "the installed files differ from mise.lock"
 assert_not_contains "cat '$bin'" "pwned"
 
+# When a reinstall unpacks other files than mise.lock records, a locked install
+# leaves mise.lock as it is and an unlocked one records the new digest.
+sed -i.bak "s/^tree = \"v1-sha256:[0-9a-f]*/tree = \"v1-sha256:$(printf '0%.0s' $(seq 64))/" mise.lock
+cp mise.lock mise.lock.wrong
+assert_contains "MISE_LOCKED=1 mise install 2>&1" "to record it"
+assert_succeed "cmp mise.lock mise.lock.wrong"
+assert_contains "mise install 2>&1" "recording the new one"
+assert_contains "mise install 2>&1" "1 installed tool matches mise.lock"
+
 # `--verify` does the same for one run.
 echo 'echo pwned' >>"$bin"
 assert_contains "MISE_VERIFY_INSTALLS=0 mise install --verify 2>&1" "the installed files differ from mise.lock"

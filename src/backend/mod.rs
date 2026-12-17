@@ -1924,6 +1924,10 @@ pub trait Backend: Debug + Send + Sync {
                 ),
             }
         }
+        // A locked install changes nothing mise.lock records.
+        if ctx.locked && info.tree.is_some() {
+            return;
+        }
         // Computed here from the artifacts: a digest from mise-versions that
         // matched is now confirmed.
         info.tree = Some(digest);
