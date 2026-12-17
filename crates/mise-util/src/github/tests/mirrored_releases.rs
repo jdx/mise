@@ -318,6 +318,7 @@ async fn test_stale_copy_stands_in_while_mise_versions_is_unavailable() {
         Err(crate::versions_host::VersionsHostUnavailable {
             status,
             message: "mise-versions answered".to_string(),
+            html_body: false,
         }
         .into())
     };

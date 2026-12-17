@@ -654,6 +654,7 @@ where
             return Err(VersionsHostUnavailable {
                 status,
                 message: format!("{err:#}"),
+                html_body: false,
             }
             .into());
         }
@@ -679,6 +680,7 @@ where
         return Err(VersionsHostUnavailable {
             status: Some(status.as_u16()),
             message,
+            html_body: is_html(&body),
         }
         .into());
     }
@@ -696,6 +698,7 @@ where
             return Err(VersionsHostUnavailable {
                 status: None,
                 message: format!("reading {url}: {err:#}"),
+                html_body: false,
             }
             .into());
         }
@@ -729,6 +732,8 @@ fn transport_error_status(err: &eyre::Report) -> Option<u16> {
 pub struct VersionsHostUnavailable {
     pub status: Option<u16>,
     pub(crate) message: String,
+    /// The response body, before it was cut for `message`, is an HTML page.
+    pub(crate) html_body: bool,
 }
 
 impl VersionsHostUnavailable {
@@ -742,8 +747,7 @@ impl VersionsHostUnavailable {
     /// mirror's own 403 is a plain-text sentence; a block page is HTML, and
     /// says nothing about whether the mirror serves the request.
     fn is_cdn_block(&self) -> bool {
-        let message = self.message.to_ascii_lowercase();
-        message.contains("<!doctype html") || message.contains("<html")
+        self.html_body
     }
 }
 
@@ -848,6 +852,13 @@ pub fn is_not_found(err: &eyre::Report) -> bool {
                     false
                 })
     })
+}
+
+/// Whether `body` is an HTML page, judged on the whole bounded body so a long
+/// leading comment can't hide the marker from the truncated message.
+fn is_html(body: &str) -> bool {
+    let body = body.to_ascii_lowercase();
+    body.contains("<!doctype html") || body.contains("<html")
 }
 
 fn versions_host_error_message(status: u16, body: &str) -> String {
@@ -1628,6 +1639,7 @@ mod tests {
             VersionsHostUnavailable {
                 status,
                 message: "x".to_string(),
+                html_body: false,
             }
             .into()
         };
@@ -1645,21 +1657,25 @@ mod tests {
 
     #[test]
     fn test_cdn_block_403_retries_on_github() {
-        let forbidden = |message: &str| -> eyre::Report {
+        let forbidden = |body: &str| -> eyre::Report {
             VersionsHostUnavailable {
                 status: Some(403),
-                message: message.to_string(),
+                message: versions_host_error_message(403, body),
+                html_body: is_html(body),
             }
             .into()
         };
         // The mirror's own 403 is final.
         assert!(!retries_on_github(&forbidden(
-            "HTTP status client error (403 Forbidden): GitHub repo is not in the mise registry"
+            "GitHub repo is not in the mise registry\n"
         )));
         // A firewall's block page says nothing about the mirror.
         assert!(retries_on_github(&forbidden(
-            "HTTP status client error (403 Forbidden): <!DOCTYPE html> <html>Attention Required"
+            "<!DOCTYPE html> <html>Attention Required"
         )));
+        // A long leading comment doesn't hide the page from the check.
+        let long = format!("<!-- {} --><html>", "x".repeat(500));
+        assert!(retries_on_github(&forbidden(&long)));
     }
 
     #[test]
@@ -1991,6 +2007,7 @@ mod tests {
         let unavailable: eyre::Report = VersionsHostUnavailable {
             status: transport_error_status(&err),
             message: format!("{err:#}"),
+            html_body: false,
         }
         .into();
         assert!(retries_on_github(&unavailable));
