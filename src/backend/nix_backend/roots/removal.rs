@@ -60,6 +60,31 @@ impl NixStoreRemoval {
         Ok(())
     }
 
+    /// A second installation may keep its data or short store below a tree
+    /// selected for recursive deletion. Only the dedicated retirement path
+    /// can authorize removal of a marked store. Never follow directory links.
+    pub fn protect_managed(directory: &Path) -> Result<()> {
+        Self::check_managed(directory, None)
+    }
+
+    fn check_managed(directory: &Path, authorized: Option<&Path>) -> Result<()> {
+        for entry in walkdir::WalkDir::new(directory).follow_root_links(false) {
+            let entry = entry?;
+            if entry.file_name() == ".mise-data"
+                && entry.file_type().is_file()
+                && let Some(store) = entry.path().parent()
+                && (store.ends_with("nix") || store.ends_with(".mpkg"))
+                && Some(store) != authorized
+            {
+                eyre::bail!(
+                    "Move the managed Nix store at {} outside the directory being removed before running mise implode",
+                    store.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn discover() -> Option<Self> {
         let path = short_root().ok()?;
         if std::env::var_os("MISE_NIX_ROOT")
@@ -150,6 +175,7 @@ impl NixStoreRemoval {
         );
         #[cfg(target_os = "linux")]
         check_mounts(&self.path, &fs::read("/proc/self/mountinfo")?)?;
+        Self::check_managed(&self.path, Some(&self.path))?;
         // Keep the proof of ownership until all payloads have been removed.
         for entry in self.path.read_dir()? {
             let entry = entry?;

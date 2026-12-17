@@ -260,8 +260,11 @@ pub async fn auto_prune() -> Result<()> {
         .iter()
         .filter(|(_, entry)| !needs_sudo_to_prune(&entry.install_path))
         .filter_map(|(_, entry)| prunable_by_path.get(&entry.install_path))
-        .map(|(_, tv)| UninstalledToolInfo::from(tv))
-        .collect::<Vec<_>>();
+        .map(|(backend, tv)| {
+            backend.check_install_resources(tv)?;
+            Ok(UninstalledToolInfo::from(tv))
+        })
+        .collect::<Result<Vec<_>>>()?;
     hooks::run_uninstall_hooks(&config, Hooks::Preuninstall, &uninstalling, false).await;
     let mut uninstalled = Vec::with_capacity(uninstalling.len());
 

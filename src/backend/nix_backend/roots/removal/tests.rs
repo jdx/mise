@@ -55,6 +55,30 @@ fn data_removal_retires_owned_stores_and_preserves_link_targets() -> Result<()> 
 }
 
 #[test]
+fn recursive_removal_never_authorizes_another_installations_store() -> Result<()> {
+    let tmp = private_home()?;
+    let parent = tmp.path().canonicalize()?;
+    let outer = parent.join("data");
+    let child = outer.join("child");
+    fs::create_dir_all(&child)?;
+    let held = NixStoreRemoval::lock_data(&outer)?;
+    for name in ["nix", ".mpkg"] {
+        let store = child.join(name);
+        create_root(&store, &child, false)?;
+        NixStoreRemoval::retire_in_data(&outer, &held)?;
+        assert!(NixStoreRemoval::protect_managed(&outer).is_err());
+        assert!(NixStoreRemoval::protect_managed(&store).is_err());
+        assert!(owned_by_mise(&store, &child));
+        let outside = parent.join(name);
+        fs::rename(&store, &outside)?;
+        symlink(&outside, &store)?;
+        NixStoreRemoval::protect_managed(&outer)?;
+        NixStoreRemoval::protect_managed(&store)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn short_store_removal_keeps_the_data_lock_until_the_slot_is_gone() -> Result<()> {
     let tmp = private_home()?;
     let home = tmp.path().canonicalize()?;

@@ -103,6 +103,8 @@ impl Implode {
                         })?;
                         NixStoreRemoval::retire_in_data(f, lock)?;
                     }
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    NixStoreRemoval::protect_managed(f)?;
                     remove_all(f)?;
                 } else {
                     file::remove_file(f)?;

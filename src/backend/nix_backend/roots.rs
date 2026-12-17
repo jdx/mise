@@ -180,7 +180,9 @@ pub(super) fn prepare_data() -> Result<()> {
 // check the existing parents and budget the entire resolved store path.
 // A dangling link must fail canonicalization, not count as a new directory.
 fn planned_data_root(data: &Path, limit: usize) -> Result<Option<PathBuf>> {
-    let mut existing = data;
+    // A missing first component of a relative DATA otherwise has an empty parent.
+    let data = std::path::absolute(data)?;
+    let mut existing = data.as_path();
     loop {
         match existing.symlink_metadata() {
             Ok(_) => break,

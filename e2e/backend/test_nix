@@ -47,6 +47,8 @@ assert_fail_contains "MISE_NIX_ROOT=/very-long-private-installation-path-which-c
 # A custom store can serve more than one data directory.
 managed=$(mktemp -d "$(dirname "$HOME")/m.XXXXXX")
 # First-install dry runs must check the prospective store without creating DATA.
+assert_succeed "MISE_DATA_DIR=d MISE_OFFLINE=1 mise install --locked --dry-run"
+assert_directory_not_exists "$PWD/d"
 assert_succeed "MISE_DATA_DIR=$managed/d MISE_OFFLINE=1 mise install --locked --dry-run"
 assert_directory_not_exists "$managed/d"
 assert_fail_contains "MISE_DATA_DIR=$managed/d MISE_DOWNLOADS_DIR=$managed/d/nix MISE_OFFLINE=1 mise install --locked --dry-run" "outside the mise downloads directory"
@@ -117,7 +119,12 @@ mv "$slot/old-bin" "$slot/bin"
 cat >mise.toml <<'TOML'
 [tools]
 "nix:jq" = { version = "1.8.2", preuninstall = 'mise install --force >replacement.log 2>&1 || true' }
+[hooks]
+preuninstall = "touch batch-ran"
 TOML
+assert_fail_contains "MISE_NIX_ROOT=/wrong mise uninstall nix:jq@1.8.2" "original private directory"
+assert_fail "test -e batch-ran"
 assert_succeed "mise uninstall nix:jq@1.8.2"
+assert_succeed "test -f batch-ran"
 assert_contains "cat replacement.log" "already being uninstalled"
 assert_directory_not_exists "$managed/ab"

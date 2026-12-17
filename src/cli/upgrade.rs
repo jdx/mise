@@ -1791,6 +1791,9 @@ impl Upgrade {
             }
 
             if !immediate.is_empty() {
+                for tv in &immediate {
+                    tv.backend()?.check_install_resources(tv)?;
+                }
                 let mut progress = removal_progress(
                     &mpr,
                     immediate
