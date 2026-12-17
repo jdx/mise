@@ -52,6 +52,10 @@ pub(super) mod includes;
 mod merge;
 pub(super) mod trust;
 
+#[derive(Debug, thiserror::Error)]
+#[error("failed to load tasks after discovering task package requirements")]
+pub(crate) struct TaskPackagesDiscovered;
+
 impl Config {
     pub async fn tasks(&self) -> Result<Arc<BTreeMap<String, Task>>> {
         self.tasks_with_context(None).await
@@ -89,6 +93,15 @@ impl Config {
         self.tasks_cache.insert(cache_key, tasks_arc.clone());
 
         Ok(tasks_arc)
+    }
+
+    /// Snapshot the completed task maps without holding a cache guard across trust checks.
+    pub(crate) fn loaded_task_maps(&self) -> Vec<Arc<BTreeMap<String, Task>>> {
+        self.tasks_cache
+            .iter()
+            .filter(|entry| !entry.key().shared_only)
+            .map(|entry| entry.value().clone())
+            .collect()
     }
 
     pub(crate) async fn reload_tasks_with_context(
@@ -174,7 +187,14 @@ impl Config {
         // that runs no command of its own (`mise tasks plan`).
         let loading = load_scoped_tasks(&config, ctx, &task_definitions);
         let mut tasks: BTreeMap<String, Task> = Box::pin(crate::tera::with_exec(loading))
-            .await?
+            .await
+            .map_err(|err| {
+                if task_definitions.saw_task_packages.load(Ordering::Relaxed) {
+                    err.wrap_err(TaskPackagesDiscovered)
+                } else {
+                    err
+                }
+            })?
             .into_iter()
             .filter(|t| globals.allows(t.global))
             .rev()

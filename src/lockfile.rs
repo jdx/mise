@@ -5697,7 +5697,12 @@ fn merge_legacy_lockfile(
             && legacy.package_pin_conflicts.is_empty()
             && legacy.tool_stubs.is_empty()
             && legacy.skills.is_empty()
-            && native_packages::trusted_inherited_local(config, source, &legacy.native_packages))
+            && native_packages::trusted_inherited_local(
+                config,
+                config,
+                source,
+                &legacy.native_packages,
+            ))
     {
         bail!(
             "cannot migrate native packages from untrusted lockfile {}",
@@ -8807,15 +8812,30 @@ fn read_lockfile_for(config: &Config, path: &Path) -> Arc<Lockfile> {
 /// lockfiles that migrate into it. Each is reduced to what it may decide
 /// unless its own config is trusted ([`Lockfile::drop_what_needs_trust`]).
 pub fn read_lockfile_as_trusted(config: &Config, path: &Path) -> Result<Lockfile> {
+    read_lockfile_with_task_view(config, config, path)
+}
+
+/// An inherited task resolves packages against its owner's config hierarchy.
+/// Only the calling view holds the resolved task map. Keep all trust and
+/// lock location checks in the owner's view.
+pub(crate) fn read_lockfile_with_task_view(
+    config: &Config,
+    task_view: &Config,
+    path: &Path,
+) -> Result<Lockfile> {
     let read = |path: &Path| -> Result<Lockfile> {
         let mut lockfile = Lockfile::read(path)?;
         if !lockfile_is_trusted(config, path) {
             // A child inheriting local packages owns a local package lock
             // without a matching local config beside it. Only the native
             // entries can inherit trust from the contributing configs.
-            let native =
-                native_packages::trusted_inherited_local(config, path, &lockfile.native_packages)
-                    .then(|| std::mem::take(&mut lockfile.native_packages));
+            let native = native_packages::trusted_inherited_local(
+                config,
+                task_view,
+                path,
+                &lockfile.native_packages,
+            )
+            .then(|| std::mem::take(&mut lockfile.native_packages));
             lockfile.drop_what_needs_trust(path);
             if let Some(native) = native {
                 lockfile.native_packages = native;

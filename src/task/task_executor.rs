@@ -1488,7 +1488,7 @@ impl TaskExecutor {
 
 async fn task_package_prefix(config: &Config, task: &Task) -> Result<Option<PathBuf>> {
     let view = crate::packages::task_config(config, task).await?;
-    let config = view.as_deref().unwrap_or(config);
+    let owner_config = view.as_deref().unwrap_or(config);
     // parallel_script_task gives each script a scheduler identity. Its package
     // declaration and lock still belong to the task that contains the script.
     if task.run_phase == TaskRunPhase::Script
@@ -1497,9 +1497,9 @@ async fn task_package_prefix(config: &Config, task: &Task) -> Result<Option<Path
     {
         let mut owner = task.clone();
         owner.name.truncate(name.len());
-        return crate::packages::prefix(config, Some(&owner));
+        return crate::packages::prefix(owner_config, Some((&owner, config)));
     }
-    crate::packages::prefix(config, Some(task))
+    crate::packages::prefix(owner_config, Some((task, config)))
 }
 
 #[cfg(test)]

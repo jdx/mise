@@ -218,7 +218,12 @@ fn trusted_child_groups(config: &Config, base: &Path, path: &Path, locks: &Nativ
 
 /// A local overlay can vouch only for its own filename beside a trusted
 /// child config, and only for groups whose owning configs are trusted.
-pub(super) fn trusted_inherited_local(config: &Config, path: &Path, locks: &NativeLocks) -> bool {
+pub(super) fn trusted_inherited_local(
+    config: &Config,
+    task_view: &Config,
+    path: &Path,
+    locks: &NativeLocks,
+) -> bool {
     let trusted = |file: &Path| {
         !crate::config::is_project_link_to_global_config(file)
             && crate::config::config_file::is_path_trusted(file)
@@ -262,37 +267,36 @@ pub(super) fn trusted_inherited_local(config: &Config, path: &Path, locks: &Nati
         if !local || config.monorepo_lockfile_root().is_some() {
             return false;
         }
-        // Outside a shared lock, an inherited local template can name a
-        // child lock without a child local config. Derive exact task IDs
-        // from the loaded declarations, never from paths in the lock.
-        let definitions = crate::config::collect_task_definitions(&config.config_files, None);
-        let mut allowed = std::collections::BTreeSet::new();
-        for (file, decl) in &config.config_files {
-            if super::is_local_config(file)
-                || crate::config::is_global_config(file)
-                || file.parent() != path.parent()
-                || !trusted(file)
-            {
-                continue;
-            }
-            for task in decl.tasks().into_iter().filter(|t| t.extends.is_some()) {
-                let mut task = task.clone();
-                if crate::config::apply_named_template(&mut task, &definitions).is_ok()
+        // Require one completed discovery to vouch for every group. This
+        // includes scripts and TOML includes after template resolution.
+        return task_view.loaded_task_maps().iter().any(|tasks| {
+            let mut allowed = std::collections::BTreeSet::new();
+            for task in tasks.values() {
+                if !task.global
                     && !task.packages.is_empty()
+                    && task.secrets_remote_source().is_none()
                     && let Some(overlay) = task.package_overlay_path.as_deref()
+                    && let Some(file) = task.package_lock_owner(config)
+                    && file.parent() == path.parent()
+                    && !super::is_local_config(&file)
+                    && !crate::config::is_global_config(&file)
                     && !crate::config::is_global_config(overlay)
-                    && project_by_name(file).starts_with(project_by_name(overlay))
-                    && file.with_file_name(crate::packages::inherited_local_name(file, overlay))
+                    && config.config_files.contains_key(&file)
+                    && config.config_files.contains_key(overlay)
+                    && project_by_name(&file).starts_with(project_by_name(overlay))
+                    && file.with_file_name(crate::packages::inherited_local_name(&file, overlay))
                         == path
+                    && trusted(&file)
                     && trusted(overlay)
+                    && task.config_sources().into_iter().all(trusted)
                 {
                     allowed.insert(format!("task:{}", task.name));
                 }
             }
-        }
-        return locks
-            .values()
-            .all(|groups| groups.keys().all(|id| allowed.contains(id)));
+            locks
+                .values()
+                .all(|groups| groups.keys().all(|id| allowed.contains(id)))
+        });
     }
     // Outside a shared monorepo only the loaded config pair can vouch for
     // a stale project group. Never extend this to tools or task groups.

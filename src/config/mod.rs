@@ -100,11 +100,10 @@ pub use rebuild::{
     rebuild_shims_and_runtime_symlinks_after_removal, rebuild_shims_and_runtime_symlinks_for_scope,
     rebuild_shims_and_runtime_symlinks_targeting,
 };
+pub(crate) use tasks::TaskPackagesDiscovered;
 pub use tasks::declared::is_declared_task_script;
 pub use tasks::definitions::TASK_INPUT_GROUP_PREFIX;
-pub(crate) use tasks::definitions::{
-    apply_named_template, collect_task_definitions, resolve_template_for_late_task,
-};
+pub(crate) use tasks::definitions::resolve_template_for_late_task;
 pub use tasks::include_glob::is_glob_pattern;
 pub(crate) use tasks::includes::{
     default_task_includes, local_task_packages_for_dir, take_remote_task_include_artifacts,

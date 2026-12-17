@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::config::config_roots::expand_config_root_dirs;
 use crate::config::global_config::is_global_config;
@@ -26,6 +27,8 @@ pub(crate) struct TaskDefinitions {
     // from a local override of an existing shared template.
     pub(crate) shared_packages: IndexMap<String, IndexMap<String, String>>,
     pub(crate) shared_only: bool,
+    // Shared only within this load, including its concurrent project views.
+    pub(crate) saw_task_packages: Arc<AtomicBool>,
 }
 
 impl TaskDefinitions {
@@ -61,7 +64,7 @@ pub(crate) struct WorkspaceTaskDefaults {
 /// Collect all task templates from the config file hierarchy and task-name defaults from the
 /// selected monorepo root.
 /// Templates from child configs (closer to cwd) override templates from parent configs.
-pub(crate) fn collect_task_definitions(
+pub(super) fn collect_task_definitions(
     config_files: &ConfigMap,
     workspace_graph: Option<&crate::task::workspace::WorkspaceProjectGraph>,
 ) -> TaskDefinitions {
@@ -136,6 +139,11 @@ pub(crate) fn workspace_task_defaults(
 /// assembled.
 /// Returns an error if the named template is not found.
 pub(super) fn resolve_task_template(task: &mut Task, definitions: &TaskDefinitions) -> Result<()> {
+    // A later include may fail and discard the entire map. Remember
+    // requirements we already saw, including those in pinned remote tasks.
+    if !task.packages.is_empty() {
+        definitions.saw_task_packages.store(true, Ordering::Relaxed);
+    }
     apply_named_template(task, definitions)?;
     apply_workspace_task_default(task, definitions);
     Ok(())

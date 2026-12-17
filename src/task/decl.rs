@@ -48,18 +48,7 @@ impl Task {
         if let Some(owner) = &self.remote_package_owner {
             return Some(owner.clone());
         }
-        let owner = if !self.is_file_task()
-            && !self.is_toml_include
-            && self.package_root.is_none()
-            && let Some(cf) = self.cf(config)
-        {
-            cf.get_path().to_path_buf()
-        } else {
-            self.lock_config_at_root(config, &config.config_files, |path| {
-                !lockfile::is_local_config(path)
-            })
-            .or_else(|| self.config_root.as_ref().map(|root| root.join("mise.toml")))?
-        };
+        let owner = self.package_lock_owner(config)?;
         // An ancestor's template can select a local lock, but the task
         // still belongs to its own project in a shared monorepo lockfile.
         if let Some(local) = &self.package_overlay_path
@@ -69,6 +58,21 @@ impl Task {
             return Some(owner.with_file_name(name).with_extension("toml"));
         }
         Some(owner)
+    }
+
+    pub(crate) fn package_lock_owner(&self, config: &Config) -> Option<PathBuf> {
+        if !self.is_file_task()
+            && !self.is_toml_include
+            && self.package_root.is_none()
+            && let Some(cf) = self.cf(config)
+        {
+            Some(cf.get_path().to_path_buf())
+        } else {
+            self.lock_config_at_root(config, &config.config_files, |path| {
+                !lockfile::is_local_config(path)
+            })
+            .or_else(|| self.config_root.as_ref().map(|root| root.join("mise.toml")))
+        }
     }
 
     fn lock_config_at_root(

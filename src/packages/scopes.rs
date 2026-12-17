@@ -142,6 +142,7 @@ async fn collect_scopes(
                 if matches!(discovery, Discovery::Install)
                     && enabled()
                     && !declared
+                    && !err.is::<crate::config::TaskPackagesDiscovered>()
                     && !may_declare_packages() =>
             {
                 warn!("skipping task package discovery: failed to load tasks: {err:#}");

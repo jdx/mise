@@ -318,17 +318,18 @@ impl Scope {
     }
 }
 
-pub(crate) fn prefix(config: &Config, task: Option<&Task>) -> Result<Option<PathBuf>> {
+pub(crate) fn prefix(config: &Config, task: Option<(&Task, &Config)>) -> Result<Option<PathBuf>> {
     let project = Scope::project(config)?;
     let scope = match task {
-        Some(t) if !t.packages.is_empty() => Scope::from_task(config, project.as_ref(), t)?,
+        Some((t, _)) if !t.packages.is_empty() => Scope::from_task(config, project.as_ref(), t)?,
         _ => match project {
             Some(scope) => scope,
             None => return Ok(None),
         },
     };
     ensure_enabled()?;
-    let file = crate::lockfile::read_lockfile_as_trusted(config, &scope.path)?;
+    let task_view = task.map_or(config, |(_, view)| view);
+    let file = crate::lockfile::read_lockfile_with_task_view(config, task_view, &scope.path)?;
     let pin = scope.matching(&file)?;
     #[cfg(unix)]
     return conda::installed_for(&pin.group, &requests(&scope.roots)?).map(Some);
