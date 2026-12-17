@@ -1,5 +1,5 @@
 backends = [
-  { full = "packslip:github.com/jdx/arbitre", options = { workflow = "release.yaml" } },
+  { full = "packslip:github.com/jdx/arbitre", options = { identity_prefix = "https://github.com/jdx/arbitre/.github/workflows/release-v3.yaml@", issuer = "https://token.actions.githubusercontent.com" } },
   "github:jdx/arbitre",
 ]
 bins = ["arbitre"]
