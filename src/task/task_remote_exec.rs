@@ -724,7 +724,7 @@ fn lockfile_inputs(root: &Path, lockfile: &Path) -> Result<Vec<(String, PathBuf)
     // Nothing of `.git` is sent, also when a linked lockfile leads into it, and when
     // `.git` is itself a link to another directory of the project.
     let real_git = fs::canonicalize(root.join(".git")).ok();
-    Ok(lockfile_sidecars(lockfile)?
+    let inputs = lockfile_sidecars(lockfile)?
         .into_iter()
         .filter_map(|file| {
             // A linked lockfile names its sidecars by its target's real path.
@@ -735,7 +735,32 @@ fn lockfile_inputs(root: &Path, lockfile: &Path) -> Result<Vec<(String, PathBuf)
                 });
             (!in_git).then_some((path, file))
         })
-        .collect())
+        .collect::<Vec<_>>();
+    for (_, file) in &inputs {
+        refuse_credentials(file)?;
+    }
+    Ok(inputs)
+}
+
+/// Stops the run before a sidecar file that holds a URL with credentials in it, as
+/// userinfo or in a query parameter whose name says it carries one, goes to the host.
+/// mise stores graphs without them, but one written by an older mise may hold a token.
+/// The message names the file and the line, never the credential.
+fn refuse_credentials(file: &Path) -> Result<()> {
+    use mise_util::redactions::{strip_credential_query_params, strip_url_credentials};
+    let text = String::from_utf8_lossy(&fs::read(file)?).into_owned();
+    let line = text.lines().position(|line| {
+        strip_url_credentials(line) != line || strip_credential_query_params(line) != line
+    });
+    if let Some(line) = line {
+        bail!(
+            "mise run --on will not send {}: line {} has a URL with credentials in it; \
+             remove them, for example with `mise lock`, which stores the dependency graph without them",
+            display_path(file),
+            line + 1
+        );
+    }
+    Ok(())
 }
 
 /// The files of the dependency sidecar directories that `lockfile` refers to: for each,
@@ -1504,6 +1529,39 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_sidecar_with_url_credentials_stops_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sidecar = root.join(".mise/locks/npm-cowsay/1.6.0");
+        fs::create_dir_all(&sidecar).unwrap();
+        fs::write(sidecar.join("aube-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+        // an ssh user name is no credential
+        fs::write(
+            sidecar.join("package.json"),
+            r#"{"dependencies":{"cowsay":"git+ssh://git@github.com/piuccio/cowsay.git"}}"#,
+        )
+        .unwrap();
+        let lockfile = root.join("mise.lock");
+        write_lockfile(&lockfile, &[("cowsay", ".mise/locks/npm-cowsay/1.6.0")]);
+        assert_eq!(lockfile_inputs(root, &lockfile).unwrap().len(), 2);
+
+        let secret = "ghp_s3cr3t";
+        fs::write(
+            sidecar.join("aube-lock.yaml"),
+            format!(
+                "lockfileVersion: '9.0'\npackages:\n  cowsay:\n    resolution: {{ tarball: git+https://user:{secret}@github.com/piuccio/cowsay.git }}\n"
+            ),
+        )
+        .unwrap();
+        let err = format!("{:#}", lockfile_inputs(root, &lockfile).unwrap_err());
+        assert!(
+            err.contains("aube-lock.yaml: line 4 has a URL with credentials"),
+            "{err}"
+        );
+        assert!(!err.contains(secret), "{err}");
     }
 
     #[cfg(unix)]
