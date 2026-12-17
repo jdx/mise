@@ -2,7 +2,7 @@
 
 # A registry entry marked `deprecated` warns when it is installed. An abandoned tool has no new
 # release to install, so the commands that report on tools already in use say it too.
-notice="actionlint is deprecated: jactionlint is an actively maintained fork"
+notice="actionlint is deprecated: arbitre is an actively maintained fork"
 
 assert_contains "mise use actionlint@1.7.12 2>&1" "$notice"
 # already installed: nothing installs, so nothing warned here before
@@ -20,11 +20,13 @@ assert "mise outdated --json 2>/dev/null" "{}"
 assert_contains "mise outdated --json 2>&1 >/dev/null" "$notice"
 
 assert_contains "mise tool actionlint" "Deprecated:"
-assert_contains "mise tool actionlint --json | jq -r '.deprecated'" "mise use jactionlint"
+assert_contains "mise tool actionlint --json | jq -r '.deprecated'" "mise use arbitre"
 
 # the replacement, and a tool nobody deprecated, carry no notice
-assert_not_contains "mise tool jactionlint" "Deprecated:"
-assert "mise tool jactionlint --json | jq -r '.deprecated'" "null"
+assert_not_contains "mise tool arbitre" "Deprecated:"
+assert "mise tool arbitre --json | jq -r '.deprecated'" "null"
+# jactionlint was renamed to arbitre
+assert_contains "mise tool jactionlint --json | jq -r '.deprecated'" "mise use arbitre"
 
 cat >mise.toml <<'TOML'
 [tools]

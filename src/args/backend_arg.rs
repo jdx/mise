@@ -1575,10 +1575,10 @@ mod tests {
             .registry_deprecation()
             .unwrap();
         assert_eq!(short, "actionlint");
-        assert!(reason.contains("jactionlint"), "{reason}");
+        assert!(reason.contains("arbitre"), "{reason}");
 
         assert!(
-            BackendArg::from("jactionlint")
+            BackendArg::from("arbitre")
                 .registry_deprecation()
                 .is_none()
         );
