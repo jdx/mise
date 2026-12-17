@@ -84,9 +84,9 @@ impl Session<'_> {
             .cwd
             .strip_prefix(&self.project.root)
             .unwrap_or(&self.project.flake_dir);
-        let plan = {
+        let (plan, lease) = {
             let cache = Runtime::open(self.root, &format!("shell:{}", closure.drv_path))?;
-            if let Some(receipt) = cache.read::<DevShellReceipt>()? {
+            let plan = if let Some(receipt) = cache.read::<DevShellReceipt>()? {
                 receipt.replay(self.snapshot, closure, client, &cache.store)?
             } else {
                 ensure!(
@@ -99,13 +99,17 @@ impl Session<'_> {
                         .dev_shell_recorded(closure, client, &cache.store, fetch)?;
                 cache.publish(&receipt)?;
                 plan
-            }
+            };
+            (plan, cache.lease)
         };
+        let running = lease.before_launch()?;
         #[cfg(target_os = "linux")]
         let result = plan.status_trusted_in(args, &self.project.root, relative);
         #[cfg(target_os = "macos")]
         let result = darwin::run(&plan, self.root, args);
-        result.wrap_err("running the trusted development command")
+        let status = result.wrap_err("running the trusted development command")?;
+        running.finish()?;
+        Ok(status)
     }
 }
 

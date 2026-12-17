@@ -79,7 +79,7 @@ pub(super) fn realize<R: Read>(
         );
         Ok(selected.path.clone())
     };
-    let (dir, path) = match output::stage(
+    let (dir, path) = output::stage(
         resolved,
         name,
         root,
@@ -87,14 +87,13 @@ pub(super) fn realize<R: Read>(
         offline,
         &mut fetch,
         |report, _| validate(report),
-    )? {
-        Some(hit) => hit,
+    )?;
+    let path = match path {
+        Some(path) => path,
         None => {
             let flake = local.ok_or_else(|| eyre!("{logical} is missing from the signed Nix cache. On Linux, review the builder before opting in with --build-local"))?;
-            let dir = output::Prefix::new(root)?;
             let report = build_missing(flake, resolved, name, client, &dir, fetch)?;
-            let path = validate(&report)?;
-            (dir, path)
+            validate(&report)?
         }
     };
     dir.retain(logical)?;
@@ -131,7 +130,7 @@ fn build_missing<R: Read>(
     );
     let prefix = dir.path.join("r");
     runtime::private_dir(&prefix)?;
-    let work = output::Prefix::new(&dir.path)?;
+    let work = output::Prefix::new(&dir.path, &dir.lease)?;
     let store = work.path.join("store");
     let builds = work.path.join("builds");
     runtime::private_dir(&store)?;

@@ -1,6 +1,6 @@
 //! Verified apps and development environments share immutable store objects.
 //! Execution stays separate from cache publication and holds no writer lock.
-use super::super::{install::NixCache, roots};
+use super::super::{gc, install::NixCache, roots};
 use eyre::{Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -8,6 +8,10 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+mod lease;
+pub(super) use lease::Lease;
 
 pub(super) fn transport() -> impl FnMut(&str) -> io::Result<Box<dyn Read>> {
     let mut cache = None;
@@ -33,6 +37,7 @@ const MAX_RECEIPT_BYTES: u64 = 32 << 20;
 
 pub(super) struct Runtime {
     _guard: File,
+    pub(super) lease: Arc<Lease>,
     pub(super) store: PathBuf,
     metadata: PathBuf,
 }
@@ -51,6 +56,7 @@ impl Runtime {
         let key = hex::encode(Sha256::digest(identity));
         Ok(Self {
             _guard: guard,
+            lease: Arc::new(Lease::acquire(&store)?),
             store,
             metadata: cache.join(format!("{key}.json")),
         })
@@ -81,7 +87,8 @@ impl Runtime {
             temp.as_file().metadata()?.len() <= MAX_RECEIPT_BYTES,
             "Nix runtime receipt is too large"
         );
+        temp.as_file().sync_all()?;
         temp.persist(&self.metadata)?;
-        Ok(())
+        gc::sync_dir(self.metadata.parent().unwrap())
     }
 }

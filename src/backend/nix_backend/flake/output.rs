@@ -1,7 +1,7 @@
 //! An authenticated output is portable between callers. A private relocation
 //! and the right to execute a particular program are not.
-use super::super::{install::HttpStatus, roots};
-use super::runtime::{Runtime, private_dir};
+use super::super::{gc, install::HttpStatus, roots};
+use super::runtime::{Lease, Runtime, private_dir};
 use eyre::{Result, ensure};
 use mise_pkg::nix::{Client, Report};
 use mise_pkg_nix_build::{ClosurePlan, ResolvedInstallable, SubstitutionReceipt};
@@ -9,15 +9,17 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 // TempDir alone may leave read-only trees behind on failure.
 pub(super) struct Prefix {
     pub(super) path: PathBuf,
-    retained: bool,
+    pub(super) retained: bool,
+    pub(super) lease: Arc<Lease>,
 }
 
 impl Prefix {
-    pub(super) fn new(root: &Path) -> Result<Self> {
+    pub(super) fn new(root: &Path, lease: &Arc<Lease>) -> Result<Self> {
         let dir = tempfile::Builder::new()
             .prefix("")
             .rand_bytes(roots::ID_LEN)
@@ -26,12 +28,17 @@ impl Prefix {
         Ok(Self {
             path: dir.keep(),
             retained: false,
+            lease: Arc::clone(lease),
         })
     }
 
     pub(super) fn retain(mut self, logical: &str) -> Result<()> {
         // GC discovery only. Never read this marker to authorize a replay.
-        fs::File::create_new(self.path.join(".mise-flake-build"))?.write_all(logical.as_bytes())?;
+        let mut marker = fs::File::create_new(self.path.join(".mise-flake-build"))?;
+        marker.write_all(logical.as_bytes())?;
+        marker.sync_all()?;
+        gc::sync_dir(&self.path)?;
+        gc::sync_dir(self.path.parent().unwrap())?;
         self.retained = true;
         Ok(())
     }
@@ -65,7 +72,8 @@ pub(super) fn cache_error(key: &str, err: io::Error) -> io::Error {
     err
 }
 
-/// Only a confirmed cache miss for the selected root returns None.
+/// Only a confirmed root miss returns an absent path. Keep the prefix and
+/// its lease across the handoff to an explicitly authorized local build.
 pub(super) fn stage<R: Read>(
     resolved: &ResolvedInstallable,
     name: &str,
@@ -74,7 +82,7 @@ pub(super) fn stage<R: Read>(
     offline: bool,
     mut fetch: impl FnMut(&str) -> io::Result<R>,
     validate: impl FnOnce(&Report, &Path) -> Result<PathBuf>,
-) -> Result<Option<(Prefix, PathBuf)>> {
+) -> Result<(Prefix, Option<PathBuf>)> {
     let closure = &resolved.closure;
     let logical = &closure.outputs()[name];
     // Apps and builds share a receipt for a logical output,
@@ -90,7 +98,7 @@ pub(super) fn stage<R: Read>(
         receipt.is_some() || !offline,
         "missing signed flake {kind} receipt for {logical} in offline mode"
     );
-    let dir = Prefix::new(root)?;
+    let dir = Prefix::new(root, &cache.lease)?;
     let prefix = dir.path.join("r");
     private_dir(&prefix)?;
     let (report, pending) = match receipt {
@@ -109,7 +117,7 @@ pub(super) fn stage<R: Read>(
                 |key| fetch(key).map_err(|err| cache_error(key, err)),
             )?
             else {
-                return Ok(None);
+                return Ok((dir, None));
             };
             (report, Some(receipt))
         }
@@ -118,7 +126,7 @@ pub(super) fn stage<R: Read>(
     if let Some(receipt) = pending {
         cache.publish(&receipt)?;
     }
-    Ok(Some((dir, path)))
+    Ok((dir, Some(path)))
 }
 
 #[cfg(test)]

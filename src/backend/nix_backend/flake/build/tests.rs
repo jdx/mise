@@ -64,7 +64,17 @@ fn local_build_requires_a_definite_miss_and_explicit_permission() -> Result<()> 
             |_, _| unreachable!(),
         )
     };
-    assert!(stage(miss)?.is_none());
+    let (prefix, path) = stage(miss)?;
+    assert!(path.is_none());
+    let store = fs::File::open(root.path().join("runtime/store"))?;
+    assert!(matches!(
+        store.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    fs::File::open(root.path().join("runtime"))?.try_lock()?;
+    drop(prefix);
+    store.try_lock()?;
+    drop(store);
     assert!(stage(|_| Err(io::ErrorKind::NotFound.into())).is_err());
     assert!(stage(|_| Err(io::ErrorKind::TimedOut.into())).is_err());
     assert!(stage(|_| Ok(io::empty())).is_err());

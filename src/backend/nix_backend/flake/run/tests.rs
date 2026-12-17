@@ -233,7 +233,7 @@ fn build_then_run_rechecks_program_and_ignores_modified_destination() -> Result<
 }
 
 fn check_invocation(app: Staged, code: i32) -> Result<()> {
-    let prefix = app._dir.path.clone();
+    let prefix = app.dir.path.clone();
     fs::set_permissions(
         app.program.parent().unwrap(),
         fs::Permissions::from_mode(0o555),
@@ -273,7 +273,11 @@ fn tracked_app_preserves_exit_status_and_arguments() -> Result<()> {
         "sh",
         "two words",
     ]);
-    assert_eq!(run_app(command)?.code(), Some(42));
+    let root = tempfile::tempdir()?;
+    let cache = runtime::Runtime::open(root.path(), "test")?;
+    let mut dir = Prefix::new(root.path(), &cache.lease)?;
+    drop(cache);
+    assert_eq!(run_app(command, &mut dir)?.code(), Some(42));
     Ok(())
 }
 
@@ -289,8 +293,20 @@ fn sandbox_receipts_recheck_the_current_program_and_signatures_offline() -> Resu
     let signed = Cache::signed(path)?;
     let client = &signed.client;
     assert!(sandbox_program(&resolved, &root, client, true, no_fetch).is_err());
-    sandbox_program(&resolved, &root, client, false, |key| signed.fetch(key))?;
-    sandbox_program(&resolve_app(Some("tool"))?, &root, client, true, no_fetch)?;
+    let store = root.join("runtime/store");
+    let (_, lease) = sandbox_program(&resolved, &root, client, false, |key| signed.fetch(key))?;
+    let active = lease.before_launch()?;
+    let (_, replay) = sandbox_program(&resolve_app(Some("tool"))?, &root, client, true, no_fetch)?;
+    let reader = fs::File::open(&store)?;
+    active.finish()?;
+    drop(lease);
+    assert!(matches!(
+        reader.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    drop(replay);
+    reader.try_lock()?;
+    drop(reader);
     assert!(
         sandbox_program(
             &resolve_app(Some("missing"))?,
@@ -303,5 +319,51 @@ fn sandbox_receipts_recheck_the_current_program_and_signatures_offline() -> Resu
     );
     assert!(stage(&resolved, &root, client, true, no_fetch).is_err());
     assert!(sandbox_program(&resolved, &root, &Client::default(), false, no_fetch).is_err());
+    Ok(())
+}
+
+#[test]
+fn replay_keeps_store_leased_until_command_or_build_finishes() -> Result<()> {
+    use std::fs::{File, TryLockError};
+    let temp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let resolved = resolve_app(Some("demo"))?;
+    let signed = Cache::signed(&resolved.closure.outputs()["bin"])?;
+    let package = resolve(Installable::Package("tool"))?;
+    let path = root.join("runtime/store");
+    let check_busy = || -> Result<()> {
+        assert!(matches!(
+            File::open(&path)?.try_lock(),
+            Err(TryLockError::WouldBlock)
+        ));
+        Ok(())
+    };
+    let mut first = stage(&resolved, &root, &signed.client, false, |key| {
+        check_busy().map_err(|e| io::Error::other(e.to_string()))?;
+        signed.fetch(key)
+    })?;
+    check_busy()?;
+    let active = first.dir.lease.before_launch()?;
+    let mut second = stage(&resolved, &root, &signed.client, true, no_fetch)?;
+    active.finish()?;
+    // Synthetic program rejects the missing arguments. A nonzero exit
+    // still confirms completion and releases only this invocation.
+    assert_eq!(
+        run_app(first.command(vec![]), &mut first.dir)?.code(),
+        Some(41)
+    );
+    drop(first);
+    check_busy()?;
+    second.program = root.join("missing");
+    assert!(run_app(second.command(vec![]), &mut second.dir).is_err());
+    drop(second);
+    File::open(&path)?.try_lock()?;
+    assert_eq!(fs::read_dir(&path)?.count(), 1);
+    let built = build::realize(&package, "bin", &root, &signed.client, true, None, no_fetch)?;
+    assert!(built.join("bin/file").exists());
+    File::open(&path)?.try_lock()?;
+    crate::file::remove_all(root)?;
     Ok(())
 }
