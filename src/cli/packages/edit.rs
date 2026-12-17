@@ -2,7 +2,7 @@ use super::{Options, selected};
 use crate::cli::lock::snapshot_task_declarations;
 use crate::config::config_file::mise_toml::MiseToml;
 use crate::config::{Config, ConfigPathOptions, resolve_target_config_path};
-use crate::packages::{self, Scope, matches_name, package_name};
+use crate::packages::{self, Scope, matches_name};
 use eyre::{Result, ensure, eyre};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -329,7 +329,7 @@ fn update_packages(
             let (name, version) = packages::parse_spec(spec)?;
             let previous = table
                 .iter()
-                .find(|(key, _)| package_name(key).eq_ignore_ascii_case(package_name(&name)))
+                .find(|(key, _)| crate::packages::same_declaration(key, &name))
                 .map(|(key, _)| key.to_owned());
             let name = previous
                 .as_ref()

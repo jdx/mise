@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 pub mod activation;
 #[cfg(unix)]
 mod conda;
+#[cfg(unix)]
+mod fingerprint;
 mod plan;
 mod provider;
 pub use provider::{Group, matches_name, package_key};
@@ -38,19 +40,30 @@ pub fn ensure_enabled() -> Result<()> {
     crate::config::Settings::get().ensure_experimental(mise_config::experimental::PACKAGES.what)
 }
 
-pub fn package_name(key: &str) -> &str {
+fn package_name(key: &str) -> &str {
     key.split_once(':').map_or(key, |(_, name)| name)
 }
 
+/// Nix attributes are case-sensitive. Preserve provider overrides across
+/// layers while keeping different attributes in a Nix group distinct.
+pub fn same_declaration(a: &str, b: &str) -> bool {
+    if a.starts_with("nix:") && b.starts_with("nix:") {
+        a == b
+    } else {
+        package_name(a).eq_ignore_ascii_case(package_name(b))
+    }
+}
+
 fn overlay(roots: &mut Roots, local: &IndexMap<String, String>) -> Result<()> {
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = Vec::new();
     for (key, version) in local {
         let name = package_name(key);
         ensure!(
-            seen.insert(name.to_ascii_lowercase()),
+            !seen.iter().any(|&prev| same_declaration(prev, key)),
             "multiple package declarations for {name} in one scope"
         );
-        roots.retain(|k, _| !package_name(k).eq_ignore_ascii_case(name));
+        seen.push(key.as_str());
+        roots.retain(|k, _| !same_declaration(k, key));
         roots.insert(key.clone(), version.clone());
     }
     Ok(())
@@ -352,7 +365,10 @@ impl Scope {
     }
 }
 
-pub(crate) fn prefix(config: &Config, task: Option<(&Task, &Config)>) -> Result<Option<PathBuf>> {
+pub(crate) fn environment(
+    config: &Config,
+    task: Option<(&Task, &Config)>,
+) -> Result<Option<mise_pkg_core::PackageEnvironment>> {
     let project = Scope::project(config)?;
     let (scope, project_only) = match task {
         Some((t, _)) if !t.packages.is_empty() => {
@@ -371,7 +387,7 @@ pub(crate) fn prefix(config: &Config, task: Option<(&Task, &Config)>) -> Result<
         &scope.path,
         project_only.then_some(scope.id.as_str()),
     )?;
-    scope.matching(&file)?.installed_prefix().map(Some)
+    scope.matching(&file)?.environment().map(Some)
 }
 
 #[cfg(test)]

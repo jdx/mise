@@ -342,10 +342,10 @@ fn last_wins<'a>(pairs: Vec<(&'a str, &'a str)>) -> Vec<(&'a str, &'a str)> {
 }
 
 pub(super) fn insert_package(table: &mut dyn TableLike, name: &str, version: Value) -> Result<()> {
-    use crate::packages::package_name;
+    use crate::packages::same_declaration;
     let previous = table
         .iter()
-        .find(|(key, _)| package_name(key).eq_ignore_ascii_case(package_name(name)))
+        .find(|(key, _)| same_declaration(key, name))
         .map(|(key, _)| key.to_owned());
     if let Some(old) = previous
         && old != name

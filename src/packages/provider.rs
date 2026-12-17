@@ -5,7 +5,6 @@ use eyre::{Result, bail, ensure};
 use mise_pkg_core::{PackageRequest, Provider};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "provider", rename_all = "lowercase")]
@@ -143,10 +142,12 @@ impl NativeLock {
         }
     }
 
-    pub(super) fn installed_prefix(&self) -> Result<PathBuf> {
+    pub(super) fn environment(&self) -> Result<mise_pkg_core::PackageEnvironment> {
         #[cfg(unix)]
         match &self.group {
-            Group::Conda(group) => super::conda::installed_for(group, &self.requests()?),
+            Group::Conda(group) => Ok(mise_pkg_env::from_output_roots([
+                super::conda::installed_for(group, &self.requests()?)?,
+            ])?),
         }
         #[cfg(not(unix))]
         bail!("native package installation requires Unix")
@@ -166,10 +167,12 @@ enum Inputs {
 
 #[cfg(unix)]
 impl Resolution {
-    pub(super) async fn install(&self) -> Result<PathBuf> {
+    pub(super) async fn install(&self) -> Result<()> {
         match (&self.pin.group, &self.inputs) {
             (Group::Conda(group), Inputs::Conda(records)) => {
-                super::conda::install(group, &self.pin.requests()?, records).await
+                super::conda::install(group, &self.pin.requests()?, records)
+                    .await
+                    .map(|_| ())
             }
         }
     }

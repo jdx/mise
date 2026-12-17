@@ -3,8 +3,8 @@ use crate::config::Config;
 use crate::env;
 use crate::env_diff::{EnvDiff, EnvMap};
 use eyre::{Result, eyre};
+use mise_pkg_core::PackageEnvironment;
 use std::collections::BTreeSet;
-use std::path::Path;
 
 const DISCOVERY_PATHS: [&str; 2] = ["PKG_CONFIG_PATH", "CMAKE_PREFIX_PATH"];
 
@@ -24,29 +24,29 @@ pub fn forward(env: &mut EnvMap, remove: &BTreeSet<String>) {
 
 /// Apply the installed project group to the environment of an explicit `mise exec`.
 pub fn exec(config: &Config, env: &mut EnvMap, remove: &mut BTreeSet<String>) -> Result<()> {
-    let prefix = super::prefix(config, None)?;
-    let paths = paths_for_child(prefix.as_deref(), env, remove)?;
+    let package = super::environment(config, None)?;
+    let paths = paths_for_child(package.as_ref(), env, remove)?;
     env.extend(paths);
     Ok(())
 }
 
 pub(crate) fn paths_for_child(
-    prefix: Option<&Path>,
+    package: Option<&PackageEnvironment>,
     env: &mut EnvMap,
     remove: &mut BTreeSet<String>,
 ) -> Result<EnvMap> {
-    discovery_paths(prefix, env, remove, &env::PRISTINE_ENV, &env::__MISE_DIFF)
+    discovery_paths(package, env, remove, &env::PRISTINE_ENV, &env::__MISE_DIFF)
 }
 
 fn discovery_paths(
-    prefix: Option<&Path>,
+    package: Option<&PackageEnvironment>,
     env: &mut EnvMap,
     remove: &mut BTreeSet<String>,
     pristine: &EnvMap,
     parent: &EnvDiff,
 ) -> Result<EnvMap> {
-    let paths = match prefix {
-        Some(prefix) => installed_paths(prefix, env, remove, pristine)?,
+    let paths = match package {
+        Some(package) => installed_paths(package, env, remove, pristine)?,
         None => EnvMap::new(),
     };
     // Both launchers inherit the live process env. Reversing __MISE_DIFF
@@ -69,7 +69,7 @@ fn discovery_paths(
 }
 
 fn installed_paths(
-    prefix: &Path,
+    package: &PackageEnvironment,
     env: &EnvMap,
     remove: &BTreeSet<String>,
     pristine: &EnvMap,
@@ -84,9 +84,8 @@ fn installed_paths(
                 .map(|value| (key.into(), value.into()))
         })
         .collect();
-    let package = mise_pkg_env::from_output_roots([prefix])?;
     let mut paths = EnvMap::new();
-    for (key, value) in mise_pkg_env::activation(&[package], &inherited)? {
+    for (key, value) in mise_pkg_env::activation(std::slice::from_ref(package), &inherited)? {
         let key = key
             .into_string()
             .map_err(|_| eyre!("invalid package environment key"))?;
@@ -120,7 +119,7 @@ mod tests {
         let mut env = EnvMap::from([("CMAKE_PREFIX_PATH".into(), "/task/cmake".into())]);
         let mut remove = BTreeSet::new();
         let paths = discovery_paths(
-            Some(&root),
+            Some(&mise_pkg_env::from_output_roots([&root])?),
             &mut env,
             &mut remove,
             &pristine,
@@ -141,7 +140,15 @@ mod tests {
         );
         assert!(remove.is_empty());
         env.extend(paths.clone());
-        assert_eq!(installed_paths(&root, &env, &remove, &pristine)?, paths);
+        assert_eq!(
+            installed_paths(
+                &mise_pkg_env::from_output_roots([&root])?,
+                &env,
+                &remove,
+                &pristine
+            )?,
+            paths
+        );
         Ok(())
     }
 
@@ -158,7 +165,7 @@ mod tests {
             fs::create_dir_all(&pc)?;
             fs::create_dir_all(root.join("lib/cmake"))?;
             let paths = discovery_paths(
-                Some(&root),
+                Some(&mise_pkg_env::from_output_roots([&root])?),
                 &mut shared,
                 &mut remove,
                 &pristine,
@@ -180,7 +187,7 @@ mod tests {
         let root = dir.path().join("prefix");
         fs::create_dir_all(root.join("lib"))?;
         std::os::unix::fs::symlink(dir.path(), root.join("lib/pkgconfig"))?;
-        assert!(installed_paths(&root, &EnvMap::new(), &BTreeSet::new(), &EnvMap::new()).is_err());
+        assert!(mise_pkg_env::from_output_roots([&root]).is_err());
         Ok(())
     }
 
@@ -202,7 +209,13 @@ mod tests {
         let root = dir.path().canonicalize()?;
         fs::create_dir_all(root.join("lib/cmake"))?;
         let mut remove = BTreeSet::new();
-        let paths = discovery_paths(Some(&root), &mut env, &mut remove, &pristine, &parent)?;
+        let paths = discovery_paths(
+            Some(&mise_pkg_env::from_output_roots([&root])?),
+            &mut env,
+            &mut remove,
+            &pristine,
+            &parent,
+        )?;
         assert_eq!(paths["CMAKE_PREFIX_PATH"], root.display().to_string());
         assert!(remove.is_empty());
         Ok(())
