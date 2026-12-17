@@ -88,6 +88,27 @@ struct CacheTarget<'a> {
     plan: &'a CachePlan,
 }
 
+/// The name an install gives a download of `tr` that was redirected to a file
+/// called `effective`, when it differs from `path`'s: `mise lock` names the
+/// file so, so that its unpack reads the same format and binary name.
+pub(crate) fn locked_artifact_name(
+    tr: &crate::toolset::ToolRequest,
+    path: &Path,
+    effective: &str,
+) -> Option<String> {
+    let raw_opts = tr.options();
+    let opts = HttpOptions::new(&raw_opts);
+    if opts.format().is_some()
+        || effective.contains(['/', '\\'])
+        || effective == ".."
+        || path.file_name().is_some_and(|name| name == effective)
+        || file::ExtractionFormat::from_file_name(effective) == file::ExtractionFormat::Raw
+    {
+        return None;
+    }
+    Some(effective.to_string())
+}
+
 impl FileInfo {
     /// Analyze a file path and options to determine format information
     fn new(file_path: &Path, effective_filename: Option<&str>, opts: &HttpOptions<'_>) -> Self {
@@ -3623,6 +3644,31 @@ mod tree_tests {
             &[("url", "https://example.com/hello-world-1.0.0.tar.gz")],
         );
         assert!(backend.records_install_tree(&tv));
+    }
+
+    #[test]
+    fn a_redirected_download_is_named_as_an_install_names_it() {
+        let backend = backend();
+        let name = |options: &[(&str, &str)], recorded: &str, effective: &str| {
+            let tv = crate::backend::static_helpers::test_tool_version(&backend, "1.0.0", options);
+            locked_artifact_name(&tv.request, Path::new(recorded), effective)
+        };
+        let url = ("url", "https://example.com/download.gz");
+        assert_eq!(
+            name(&[url], "download.gz", "hello.gz").as_deref(),
+            Some("hello.gz")
+        );
+        assert_eq!(
+            name(&[url], "tool.gz", "tool.tar.gz").as_deref(),
+            Some("tool.tar.gz")
+        );
+        assert_eq!(name(&[url], "download.gz", "download.gz"), None);
+        assert_eq!(name(&[url], "download.gz", "hello"), None);
+        assert_eq!(name(&[url], "download.gz", "../hello.gz"), None);
+        assert_eq!(
+            name(&[url, ("format", "tar.gz")], "download", "hello.gz"),
+            None
+        );
     }
 
     #[test]
