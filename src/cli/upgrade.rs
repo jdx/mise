@@ -60,7 +60,8 @@ struct ExplicitConfigBump {
 /// are enabled; see https://mise.jdx.dev/dev-tools/mise-lock.html
 ///
 /// A run that names no tools also moves the skills `[skills]` declares to what
-/// their `ref` names now, unless it is `--interactive` or `--vulnerable`.
+/// their `ref` or `version` names now, unless it is `--interactive` or
+/// `--vulnerable`. With `--bump`, a `version` moves to the newest release first.
 ///
 /// The version you upgraded from is removed after the `upgrade.prune_after`
 /// setting's grace period unless a tracked config or tool stub still uses it.
@@ -188,8 +189,8 @@ pub(crate) struct Upgrade {
     /// Implies --no-global. Runs `mise deps upgrade` after upgrading the tools.
     /// With --pr, include project updates (including go.mod) in the same PR. With
     /// --dry-run, list the package manager commands without running them.
-    /// --bump also moves the `version` of each `[skills]` entry. It does not
-    /// apply to project packages. An explicit --minimum-release-age also
+    /// --bump also moves the `version` of each `[skills]` entry, but only when
+    /// no tool is named. It does not apply to project packages. An explicit --minimum-release-age also
     /// applies to them within their manifest ranges.
     ///
     /// The npm provider updates the first existing lockfile. It checks
