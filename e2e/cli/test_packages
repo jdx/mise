@@ -420,6 +420,12 @@ assert_contains "cat mise.local.lock" "app/task://app:shared"
 assert_succeed "cd app && mise lock --check"
 assert_succeed "mise install --monorepo --locked"
 assert_contains "mise run //app:shared" "local-shared"
+# The local child config cannot authorize a link at the root.
+mv mise.local.lock held.local.lock
+ln -s held.local.lock mise.local.lock
+assert_fail_contains "mise install --monorepo --locked" "missing or stale"
+unlink mise.local.lock
+mv held.local.lock mise.local.lock
 mv app/mise.local.toml app/disabled.toml
 assert_succeed "mise lock --check"
 assert_succeed "mise install --monorepo --locked"
@@ -443,3 +449,23 @@ mkdir -p "$fixtures/global-only"
 printf '[packages]\nexample = "*"\n' >"$fixtures/global-only/config.toml"
 assert_succeed "env MISE_CONFIG_DIR='$fixtures/global-only' mise lock"
 assert_not_contains "cat mise.lock" "example"
+
+# A plain task declared in a parent uses the parent's package group.
+# Exercise a fresh install so other tests cannot supply its prefix.
+cd "$fixtures"
+mkdir -p inherited/child
+cat >inherited/mise.toml <<'TOML'
+[packages]
+test-lib = "*"
+[tasks.parent]
+run = 'test -f "$PKG_CONFIG_PATH/test-lib.pc" && test ! -f "$PKG_CONFIG_PATH/example.pc" && echo parent-only'
+TOML
+printf '[packages]\nexample = "*"\n' >inherited/child/mise.toml
+(
+  export MISE_DATA_DIR="$fixtures/inherited-data"
+  cd inherited/child
+  assert_succeed "mise lock"
+  assert_contains "cat ../mise.lock" "test-lib"
+  assert_succeed "mise install --locked"
+  assert_contains "mise run parent" "parent-only"
+)

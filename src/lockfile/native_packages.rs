@@ -28,7 +28,16 @@ pub(super) fn trusted_child_groups(
     let Some(base) = config.monorepo_lockfile_root() else {
         return NativeLocks::new();
     };
-    if locks.is_empty() || crate::config::Settings::safe_mode() || path.is_symlink() {
+    // A child cannot lend trust to a shared lock in an untrusted checkout.
+    // The only missing owner we handle is a local task override where the
+    // trusted workspace has no local config of its own.
+    if locks.is_empty()
+        || crate::config::Settings::safe_mode()
+        || !super::is_local_config(path)
+        || path.is_symlink()
+        || super::leads_out_of(path, &base)
+        || !crate::config::config_file::is_trusted(&base)
+    {
         return NativeLocks::new();
     }
     let mut owners = std::collections::BTreeSet::new();
@@ -41,9 +50,10 @@ pub(super) fn trusted_child_groups(
         };
         if !relative.as_os_str().is_empty()
             && crate::config::config_paths_in_dir(&dir).iter().any(|file| {
-                super::lockfile_path_for_config(file, Some(&base)).0 == path
+                file.extension().is_some_and(|ext| ext == "toml")
+                    && super::lockfile_path_for_config(file, Some(&base)).0 == path
                     && !crate::config::is_project_link_to_global_config(file)
-                    && crate::config::config_file::is_path_trusted(file)
+                    && crate::config::config_file::vouches_for_project(file)
             })
         {
             owners.insert(crate::packages::scope_dir(relative));

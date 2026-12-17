@@ -111,12 +111,22 @@ async fn collect_scopes(
             }
             Err(err) => return Err(err),
         };
-        for task in tasks
-            .iter()
-            .flat_map(|tasks| tasks.values())
-            .filter(|t| !t.packages.is_empty())
-        {
-            super::ensure_enabled()?;
+        let mut inherited = BTreeSet::new();
+        for task in tasks.iter().flat_map(|tasks| tasks.values()) {
+            // An inherited task without its own requirements still runs
+            // against the declaring project's group, not the caller's.
+            if task.packages.is_empty() {
+                if !enabled()
+                    || task.global
+                    || task.config_root == config.project_root
+                    || (project.is_none() && config.monorepo_root().is_none())
+                    || !inherited.insert(task.config_root.as_deref())
+                {
+                    continue;
+                }
+            } else {
+                super::ensure_enabled()?;
+            }
             if let Some(dir) = &task.config_root
                 && !projects.contains_key(dir)
                 && let Some(view) = task_config(config, task).await?
@@ -132,7 +142,11 @@ async fn collect_scopes(
                 .as_ref()
                 .and_then(|dir| projects.get(dir))
                 .map_or((config, &project), |(view, roots)| (view.as_ref(), roots));
-            result.push(Scope::from_task(view, owner.as_ref(), task)?);
+            if task.packages.is_empty() {
+                result.extend(owner.clone());
+            } else {
+                result.push(Scope::from_task(view, owner.as_ref(), task)?);
+            }
         }
     }
     result.extend(project);
