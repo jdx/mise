@@ -204,6 +204,15 @@ fn signed_group_replay_and_private_discovery() -> Result<()> {
     };
     let metadata = receipt_path(&parent, &group)?;
     let original = fs::read(&metadata)?;
+    let saved: serde_json::Value = serde_json::from_slice(&original)?;
+    assert!(saved.get("cmake_prefixes").is_none());
+    assert!(saved.get("pkg_config_dirs").is_none());
+    let index = root.join(OBJECTS);
+    let objects = fs::read(&index)?;
+    fs::write(&index, "[[\"/tmp\"]]")?;
+    assert!(super::environment(&group, &requests).is_err());
+    fs::write(index, objects)?;
+    assert_eq!(super::environment(&group, &requests)?, environment);
     fs::write(&marker, "foreign")?;
     assert!(install().is_err());
     assert_eq!(original, fs::read(&metadata)?);
@@ -327,5 +336,26 @@ endif()
         "CMake failed: {}",
         String::from_utf8_lossy(&result.stderr)
     );
+    Ok(())
+}
+
+#[test]
+fn discovery_rechecks_selected_outputs_and_rejects_escaping_links() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let selected = root.join("0/app");
+    let dependency = root.join("0/dependency");
+    fs::create_dir_all(&selected)?;
+    fs::create_dir_all(dependency.join("lib/pkgconfig"))?;
+    let objects = vec![vec![&selected, &dependency]];
+    fs::write(root.join(OBJECTS), serde_json::to_vec(&objects)?)?;
+    let initial = discover(&root, 1)?;
+    assert!(initial.cmake_prefixes.is_empty() && initial.pkg_config_dirs.is_empty());
+    std::os::unix::fs::symlink(dependency.join("lib"), selected.join("lib"))?;
+    let linked = discover(&root, 1)?;
+    assert_eq!(linked.cmake_prefixes, std::slice::from_ref(&selected));
+    assert_eq!(linked.pkg_config_dirs, [dependency.join("lib/pkgconfig")]);
+    std::os::unix::fs::symlink(dir.path().parent().unwrap(), selected.join("include"))?;
+    assert!(discover(&root, 1).is_err());
     Ok(())
 }

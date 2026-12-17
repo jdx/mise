@@ -121,8 +121,6 @@ struct Receipt {
     group: NixGroup,
     root: PathBuf,
     digest: String,
-    pkg_config_dirs: Vec<PathBuf>,
-    cmake_prefixes: Vec<PathBuf>,
 }
 
 // Tool slots own two-character IDs and bare hash metadata. Keep both
@@ -197,21 +195,54 @@ fn inspect(parent: &Path, group: &NixGroup) -> Result<Installation> {
     if !digest(&root, Verification::Contents).is_ok_and(|actual| actual == receipt.digest) {
         return Ok(Installation::Damaged(meta));
     }
-    for path in receipt
-        .pkg_config_dirs
-        .iter()
-        .chain(&receipt.cmake_prefixes)
-    {
-        ensure!(
-            path.starts_with(&root) && path.is_dir() && path.canonicalize()?.starts_with(&root),
-            "invalid Nix discovery path"
-        );
+    Ok(Installation::Ready(discover(&root, group.outputs.len())?))
+}
+
+// The index is part of the content digest. Each numbered output records
+// its selected object first, then the dependencies that can satisfy links.
+// Only the selected objects contribute search paths.
+const OBJECTS: &str = ".mise-objects";
+
+fn discover(root: &Path, count: usize) -> Result<PackageEnvironment> {
+    let reports: Vec<Vec<PathBuf>> = serde_json::from_slice(&fs::read(root.join(OBJECTS))?)?;
+    ensure!(
+        reports.len() == count,
+        "wrong number of installed Nix outputs"
+    );
+    let mut selected = Vec::new();
+    let mut closure = Vec::new();
+    for (i, objects) in reports.iter().enumerate() {
+        let prefix = root.join(i.to_string());
+        ensure!(!objects.is_empty(), "empty Nix closure");
+        for object in objects {
+            ensure!(
+                object.parent() == Some(prefix.as_path()) && object.canonicalize()? == *object,
+                "invalid installed Nix object"
+            );
+            closure.push(object);
+        }
+        if objects[0].is_dir() {
+            selected.push(&objects[0]);
+        }
     }
-    Ok(Installation::Ready(PackageEnvironment {
-        pkg_config_dirs: receipt.pkg_config_dirs,
-        cmake_prefixes: receipt.cmake_prefixes,
+    let env = mise_pkg_env::from_closure_roots(&selected, closure)?;
+    // Find modules such as FindZLIB also need split headers and library
+    // outputs without a CMake config. Discovery above checked directory links.
+    let cmake_prefixes = selected
+        .into_iter()
+        .filter(|path| {
+            env.cmake_prefixes.contains(path)
+                || ["include", "lib", "lib64"]
+                    .iter()
+                    .any(|dir| path.join(dir).is_dir())
+        })
+        .cloned()
+        .collect();
+    Ok(PackageEnvironment {
+        pkg_config_dirs: env.pkg_config_dirs,
+        cmake_prefixes,
         ..Default::default()
-    }))
+    })
 }
 
 fn read(parent: &Path, group: &NixGroup) -> Result<Option<PackageEnvironment>> {
@@ -348,33 +379,25 @@ fn materialize<R: Read>(
             root.path().join(".mise-package"),
             receipt_path.as_os_str().as_encoded_bytes(),
         )?;
-        // Find modules such as FindZLIB search include and lib relative to
-        // each prefix even when the package ships no CMake config. Only the
-        // first object of each verified report is a requested output.
         let mise_pkg::group::Local::Nix(reports) = installed.local else {
             eyre::bail!("expected Nix installation reports");
         };
-        let mut cmake_prefixes = Vec::new();
-        for report in reports {
-            let output = report
-                .objects
-                .first()
-                .ok_or_else(|| eyre!("empty Nix closure"))?;
-            let path = &output.path;
-            if installed.environment.cmake_prefixes.contains(path)
-                || ["include", "lib", "lib64"]
+        let objects = reports
+            .iter()
+            .map(|report| {
+                report
+                    .objects
                     .iter()
-                    .any(|dir| path.join(dir).is_dir())
-            {
-                cmake_prefixes.push(path.clone());
-            }
-        }
+                    .map(|object| &object.path)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        fs::write(root.path().join(OBJECTS), serde_json::to_vec(&objects)?)?;
+        discover(root.path(), group.outputs.len())?;
         let receipt = Receipt {
             group: group.clone(),
             root: root.path().to_owned(),
             digest: digest(root.path(), Verification::Contents)?,
-            pkg_config_dirs: installed.environment.pkg_config_dirs,
-            cmake_prefixes,
         };
         let pending = tempfile::NamedTempFile::new_in(parent)?;
         serde_json::to_writer(&pending, &receipt)?;
