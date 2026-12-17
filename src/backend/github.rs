@@ -105,7 +105,7 @@ impl AssetVerification {
     };
 }
 
-const ADDITIONAL_ASSETS_STATE_FILENAME: &str = ".mise-additional-assets.toml";
+pub(crate) const ADDITIONAL_ASSETS_STATE_FILENAME: &str = ".mise-additional-assets.toml";
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct AdditionalAssetsInstallState {
@@ -1903,6 +1903,53 @@ impl Backend for UnifiedGitBackend {
             .into_iter()
             .map(|path| runtime_path_for_install_path(tv, path))
             .collect())
+    }
+
+    /// GitHub only: an install names each download after its release asset,
+    /// which is the last part of the URL mise.lock records, so `mise lock` can
+    /// name it the same and unpack it the same. A GitLab or Forgejo release
+    /// link has a name of its own.
+    fn records_install_tree(&self, _tv: &ToolVersion) -> bool {
+        !self.is_gitlab() && !self.is_forgejo()
+    }
+
+    async fn unpack_locked_artifacts(
+        &self,
+        tv: &ToolVersion,
+        target: &PlatformTarget,
+        info: &PlatformInfo,
+        dest: &Path,
+    ) -> Result<()> {
+        let downloads = crate::install_tree::scratch_dir()?;
+        let artifacts = crate::lockfile::generate::download_locked_artifacts(
+            &tv.request,
+            info,
+            downloads.path(),
+        )
+        .await?;
+        let Some((main, additional)) = artifacts.split_first() else {
+            bail!("mise.lock records no artifact");
+        };
+        let raw_opts = tv.request.options();
+        let opts = self.options(&raw_opts);
+        let mut tv = tv.clone();
+        tv.install_path = Some(dest.to_path_buf());
+        // The steps `download_and_install` and
+        // `download_verify_and_install_additional_asset` take after their
+        // downloads, in the same order.
+        crate::backend::static_helpers::for_target(target, || {
+            install_artifact(&tv, main, opts.raw(), ArchiveLayout::Guessed, None)?;
+            if let Some(bins) = opts.filter_bins() {
+                self.create_symlink_bin_dir(&tv, bins)?;
+            }
+            for artifact in additional {
+                self.install_additional_archive(dest, artifact, None)?;
+                if let Some(bins) = opts.filter_bins() {
+                    self.create_symlink_bin_dir(&tv, bins)?;
+                }
+            }
+            eyre::Ok(())
+        })
     }
 
     fn resolve_lockfile_options(

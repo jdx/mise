@@ -3334,15 +3334,9 @@ pub fn untar(
         let tar = open_tar(format, archive)?;
         create_dir_all(dest).wrap_err_with(err)?;
         let copy_limit = extract_limit(archive)?;
-        let saw_appledouble =
-            unpack_tar(tar, dest, opts.preserve_mtime, true, copy_limit).wrap_err_with(err)?;
-        // Before stripping, which unwraps a top-level directory away from its `._<dir>` sidecar.
-        #[cfg(target_os = "macos")]
-        if saw_appledouble {
-            merge_appledouble_files(dest).wrap_err_with(err)?;
-        }
-        #[cfg(not(target_os = "macos"))]
-        let _ = saw_appledouble;
+        // AppleDouble sidecars are dealt with in there, before stripping, which unwraps a
+        // top-level directory away from its `._<dir>` sidecar.
+        unpack_tar(tar, dest, opts.preserve_mtime, true, copy_limit).wrap_err_with(err)?;
         strip_archive_path_components(dest, opts.strip_components).wrap_err_with(|| {
             format!(
                 "failed to strip path components from tar archive: {}",
@@ -3354,8 +3348,8 @@ pub fn untar(
 
 /// Unpacks the tar stream `tar` into `dest` one entry at a time, so that a failure names the
 /// entry, and so that a hard link the filesystem refuses can be written as a copy of its
-/// target, as Android requires of unprivileged apps such as Termux. Returns whether the
-/// archive holds an AppleDouble sidecar.
+/// target, as Android requires of unprivileged apps such as Termux. AppleDouble sidecars are
+/// folded in or removed (`merge_appledouble_files`). Returns whether the archive holds one.
 ///
 /// Without `try_hard_links`, every hard link is written as a copy, which lets tests run that
 /// fallback on a filesystem that allows links.
@@ -3422,6 +3416,11 @@ fn unpack_tar<R: Read>(
                     )
                 })?,
         );
+    }
+    // While every directory is still writable: finishing gives directories their archived
+    // modes, and a sidecar in a read-only one could no longer be removed.
+    if saw_appledouble {
+        merge_appledouble_files(dest)?;
     }
     unpacker.finish()?;
     Ok(saw_appledouble)
@@ -3565,24 +3564,19 @@ fn is_appledouble_name(path: &Path) -> bool {
         .is_some_and(|described| !matches!(described, "" | "." | ".."))
 }
 
-/// Folds each AppleDouble sidecar under `dir` into the file it describes and removes it, as
-/// macOS `tar` does. Left as plain files, the sidecars are extra files inside a signed bundle,
-/// which invalidates its seal so that macOS kills the binary on launch. A sidecar that is not
-/// valid AppleDouble, or that has no file to describe, is left alone.
-#[cfg(target_os = "macos")]
-fn merge_appledouble_files(dir: &Path) -> Result<()> {
-    use std::ffi::CString;
-
+/// The AppleDouble sidecars under `dir`, each with the file it describes: files named
+/// `._<name>` next to an existing `<name>` that start with the AppleDouble magic number. A
+/// file that is not valid AppleDouble, or that has no file to describe, is not one. A
+/// directory that cannot be listed is passed over rather than failing the unpack.
+fn appledouble_sidecars(dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
     // AppleDouble magic number, big endian.
     const MAGIC: [u8; 4] = [0x00, 0x05, 0x16, 0x07];
     let mut sidecars = vec![];
-    for entry in WalkDir::new(dir) {
-        let entry = entry?;
-        if entry.file_type().is_file() && is_appledouble_name(entry.path()) {
-            sidecars.push(entry.into_path());
+    for entry in WalkDir::new(dir).into_iter().filter_map(|entry| entry.ok()) {
+        if !entry.file_type().is_file() || !is_appledouble_name(entry.path()) {
+            continue;
         }
-    }
-    for sidecar in sidecars {
+        let sidecar = entry.into_path();
         let name = sidecar.file_name().unwrap().to_string_lossy();
         let target = sidecar.with_file_name(&name[2..]);
         if target.symlink_metadata().is_err() {
@@ -3596,6 +3590,34 @@ fn merge_appledouble_files(dir: &Path) -> Result<()> {
         {
             continue;
         }
+        sidecars.push((sidecar, target));
+    }
+    Ok(sidecars)
+}
+
+/// Removes each AppleDouble sidecar under `dir`, as macOS `tar` does after folding it into the
+/// file it describes. Elsewhere the sidecars carry nothing a tool reads, and removing them
+/// makes an unpack leave the same files on every OS, which `mise.lock` install digests rely
+/// on.
+#[cfg(not(target_os = "macos"))]
+fn merge_appledouble_files(dir: &Path) -> Result<()> {
+    for (sidecar, _) in appledouble_sidecars(dir)? {
+        if let Err(e) = remove_file(&sidecar) {
+            warn!("failed to remove {}: {e:#}", display_path(&sidecar));
+        }
+    }
+    Ok(())
+}
+
+/// Folds each AppleDouble sidecar under `dir` into the file it describes and removes it, as
+/// macOS `tar` does. Left as plain files, the sidecars are extra files inside a signed bundle,
+/// which invalidates its seal so that macOS kills the binary on launch. A sidecar that cannot
+/// be folded in is removed all the same, so that an unpack leaves the same files on every OS.
+#[cfg(target_os = "macos")]
+fn merge_appledouble_files(dir: &Path) -> Result<()> {
+    use std::ffi::CString;
+
+    for (sidecar, target) in appledouble_sidecars(dir)? {
         let from = CString::new(sidecar.as_os_str().as_bytes())?;
         let to = CString::new(target.as_os_str().as_bytes())?;
         let flags = nix::libc::COPYFILE_UNPACK
@@ -3612,7 +3634,6 @@ fn merge_appledouble_files(dir: &Path) -> Result<()> {
                 display_path(&target),
                 std::io::Error::last_os_error()
             );
-            continue;
         }
         if let Err(e) = remove_file(&sidecar) {
             warn!("failed to remove {}: {e:#}", display_path(&sidecar));

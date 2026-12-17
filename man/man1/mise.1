@@ -7940,6 +7940,13 @@ monorepo root's config. Uses the active MISE_ENV.
 \fB\-\-raw\fR
 Connect install commands directly to the terminal; implies \-\-jobs=1
 .TP
+\fB\-\-verify\fR
+Check installed tools' files against the digests in mise.lock
+
+A tool whose files differ is reinstalled from its checksum\-verified
+download. The same as the `verify_installs` setting, for this run.
+Experimental: needs `experimental = true`.
+.TP
 \fB\-\-shared\fR \fI<DIR>\fR
 Install into DIR instead of the mise data directory
 
@@ -8399,6 +8406,15 @@ the lockfile was generated (such as `github\-attestations`), `checksum
 only`, or `none`. A locked install may check only the recorded checksum
 (see `locked_verify_provenance`). Combine with `\-\-json` for one object
 per platform entry.
+.TP
+\fB\-\-verify\fR
+Record a digest of each tool's installed files for verifying installs
+
+For each platform, downloads and unpacks the locked artifacts and records
+the digest of the files an install there would have, as `tree`. The same
+as the `verify_installs` setting, for this run; see
+https://mise.jdx.dev/dev\-tools/mise\-lock.html#verifying\-installed\-tools.
+Experimental: needs `experimental = true`.
 .TP
 \fB\-h, \-\-help\fR
 Print help

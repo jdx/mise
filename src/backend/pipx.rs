@@ -1767,6 +1767,7 @@ impl PIPXBackend {
                 dry_run: false,
                 explicit_yes: false,
                 locked,
+                verify: false,
                 before_date: None,
                 dependency_context: Default::default(),
             };
@@ -2678,6 +2679,7 @@ mod tests {
             dry_run: false,
             explicit_yes: true,
             locked: false,
+            verify: false,
             before_date: None,
             dependency_context: Default::default(),
         }

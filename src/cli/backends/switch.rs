@@ -365,6 +365,7 @@ impl BackendsSwitch {
             upgrade: false,
             sidecars: false,
             check: false,
+            verify: false,
             lockfiles: None,
         }
     }

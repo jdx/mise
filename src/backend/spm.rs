@@ -2120,6 +2120,7 @@ mod tests {
             dry_run: false,
             explicit_yes: false,
             locked: false,
+            verify: false,
             before_date: None,
             dependency_context: Default::default(),
         };

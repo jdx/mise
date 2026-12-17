@@ -5472,6 +5472,33 @@ description = "Show extra output, such as installation logs, and set the log lev
 env = "MISE_VERBOSE"
 type = "Bool"
 
+[verify_installs]
+default = false
+description = "[experimental] Record a digest of each installed tool's files in `mise.lock` and check installed tools against it."
+docs = """
+With this on, `mise install` and `mise lock` record a `tree` digest next to each
+platform's `checksum` in `mise.lock`: a hash of every file, executable bit and
+symlink the install unpacks, taken before any `postinstall` hook runs.
+`mise lock` downloads and unpacks each platform's artifacts to record it, so a
+Linux CI job gets a digest even when nobody installs the tool on Linux. The
+deprecated `lockfile_mode = "merge"` records only the platform installed on.
+
+`mise install` then hashes each tool that is already installed and compares it
+with that digest. A tool whose files differ is reinstalled from its
+checksum-verified download, with a warning. This is meant for CI jobs that
+restore the installs directory from a cache: a cache entry that was changed,
+by accident or on purpose, is replaced instead of run.
+
+`mise install --verify` does the same for one run.
+
+Only tools whose install just unpacks a release artifact are covered: the
+`github` backend so far. Tools of other backends, tools with a `postinstall`
+hook and Windows are reported as not verified. See
+[Verifying installed tools](/dev-tools/mise-lock.html#verifying-installed-tools).
+"""
+env = "MISE_VERIFY_INSTALLS"
+type = "Bool"
+
 [versions_host_exclude]
 default = []
 description = "GitHub repositories that never use mise-versions, such as `my-org/*`."

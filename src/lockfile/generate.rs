@@ -375,7 +375,10 @@ pub fn is_current(
                     covered.entry(index).or_default().insert(key);
                     continue;
                 };
-                if !bindings_current || !can_reuse(info, &tv.version) {
+                if !bindings_current
+                    || !can_reuse(info, &tv.version)
+                    || needs_install_tree(backend.as_ref(), tv, &platform, info)
+                {
                     return Ok(false);
                 }
                 validate_provenance_settings(ba, tv, &key, info)?;
@@ -405,6 +408,80 @@ pub fn is_current(
         }
     }
     Ok(true)
+}
+
+/// With install verification on, whether `info`, the entry of `tv` on
+/// `platform`, still needs the digest of what an install unpacks.
+fn needs_install_tree(
+    backend: &dyn crate::backend::Backend,
+    tv: &ToolVersion,
+    platform: &Platform,
+    info: &PlatformInfo,
+) -> bool {
+    let options = crate::install_tree::options_fingerprint(tv);
+    !info
+        .tree
+        .as_deref()
+        .is_some_and(|tree| crate::install_tree::same_options(tree, options.as_deref()))
+        && info.url.is_some()
+        && crate::install_tree::enabled(false)
+        && crate::install_tree::recordable(backend, tv, &PlatformTarget::new(platform.clone()))
+}
+
+/// With install verification on, record in `info`, the entry resolved for
+/// `tv` on `platform`, the digest of what an install there unpacks: download
+/// its artifacts, unpack them as that install would and hash the result. Not
+/// when `previous`, the entry the lockfile has, holds one for the same
+/// artifacts and tool options, which the merge keeps. A failure is reported and leaves the
+/// digest out: the entry is good without it, and the tool is then not
+/// verified on that platform.
+async fn record_install_tree(
+    tool: &crate::args::BackendArg,
+    tv: &ToolVersion,
+    platform: &Platform,
+    previous: Option<&PlatformInfo>,
+    info: &mut PlatformInfo,
+) {
+    let Ok(backend) = tv.backend() else {
+        return;
+    };
+    if !needs_install_tree(backend.as_ref(), tv, platform, info) {
+        return;
+    }
+    let options = crate::install_tree::options_fingerprint(tv);
+    if previous.is_some_and(|old| {
+        old.tree
+            .as_deref()
+            .is_some_and(|tree| crate::install_tree::same_options(tree, options.as_deref()))
+            && old.url == info.url
+            && !checksum_changed(old.checksum.as_deref(), info.checksum.as_deref())
+            && !additional_artifacts_changed(&old.additional_artifacts, &info.additional_artifacts)
+    }) {
+        return;
+    }
+    let target = PlatformTarget::new(platform.clone());
+    let unpacked = async {
+        let dir = crate::install_tree::scratch_dir()?;
+        let dest = dir.path().join("install");
+        backend
+            .unpack_locked_artifacts(tv, &target, info, &dest)
+            .await?;
+        crate::install_tree::digest(&dest)
+    };
+    // It downloads the tool's artifacts, as `complete_artifact_checksums` does.
+    match crate::toolset::with_safe_mode_tool_scope(tool, unpacked).await {
+        Ok(digest) => {
+            info.tree = Some(crate::install_tree::recorded_value(
+                &digest,
+                options.as_deref(),
+            ))
+        }
+        Err(err) => warn!(
+            "{}: cannot record the tree digest for {}: {err:#}",
+            tv.style(),
+            target.to_key()
+        ),
+    }
 }
 
 pub(super) fn has_login(url: &str) -> bool {
@@ -1140,7 +1217,12 @@ pub async fn generate(
         let reusable = previous_info
             .as_ref()
             .and_then(|info| reused_resolution(info, &tv.version))
-            .filter(|info| conda_deps_reusable(previous, &platform.to_key(), info));
+            .filter(|info| conda_deps_reusable(previous, &platform.to_key(), info))
+            .filter(|info| {
+                tv.backend().is_ok_and(|backend| {
+                    !needs_install_tree(backend.as_ref(), &tv, &platform, info)
+                })
+            });
         if actual.is_none()
             && let Some(info) = reusable
         {
@@ -1199,6 +1281,7 @@ pub async fn generate(
                     eyre::Ok(())
                 };
                 crate::toolset::with_safe_mode_tool_scope(&tool, checksums).await?;
+                record_install_tree(&tool, &tv, &resolution.3, previous_info.as_ref(), info).await;
                 if let Some(old) = previous_info {
                     preserve_legacy_metadata(&old, info);
                 }
@@ -2332,6 +2415,22 @@ pub(super) async fn artifact_checksum(
     }
     let temp = crate::backend::lock_scratch::download_dir()?;
     let path = temp.path().join("artifact");
+    download_artifact(url, api_url, headers, &path).await?;
+    check(&path)?;
+    Ok(format!(
+        "sha256:{}",
+        crate::hash::file_hash_sha256(&path, None)?
+    ))
+}
+
+/// Download the artifact at `url` to `path`, from `api_url` instead when that
+/// is the one reachable, as [`artifact_checksum`] fetches it.
+async fn download_artifact(
+    url: &str,
+    api_url: Option<&str>,
+    headers: Option<&DownloadHeaders>,
+    path: &std::path::Path,
+) -> Result<()> {
     let url = if let Some(api_url) = api_url {
         crate::github::pick_reachable_asset_url(url, api_url).await
     } else {
@@ -2340,12 +2439,67 @@ pub(super) async fn artifact_checksum(
     // Headers resolved for the API asset endpoint (a forge token) are only valid
     // there; the browser URL was reachable without them.
     let headers = headers.filter(|_| api_url.is_none_or(|api_url| api_url == url));
-    download_with_headers(&url, &path, headers).await?;
-    check(&path)?;
-    Ok(format!(
-        "sha256:{}",
-        crate::hash::file_hash_sha256(&path, None)?
-    ))
+    download_with_headers(&url, path, headers).await
+}
+
+/// Download the artifacts `info` records into `dir`, each named after the last
+/// part of its URL as an install names its download, and check each against
+/// its checksum. Returns the main artifact, then the additional ones in order.
+/// For `mise lock` to unpack them as an install on another platform would
+/// ([`crate::install_tree`]).
+pub(crate) async fn download_locked_artifacts(
+    tr: &crate::toolset::ToolRequest,
+    info: &PlatformInfo,
+    dir: &std::path::Path,
+) -> Result<Vec<std::path::PathBuf>> {
+    let main = info
+        .url
+        .as_deref()
+        .ok_or_else(|| eyre::eyre!("mise.lock records no URL"))?;
+    let mut artifacts = vec![(
+        main.to_owned(),
+        download_url(info).unwrap_or(main).to_owned(),
+        download_url_api(info).map(str::to_owned),
+        info.download_headers.as_ref(),
+        info.checksum.as_deref(),
+    )];
+    for artifact in &info.additional_artifacts {
+        let (url, url_api) = artifact_download_urls(artifact);
+        artifacts.push((
+            artifact.url.clone(),
+            url,
+            url_api,
+            artifact.download_headers.as_ref(),
+            artifact.checksum.as_deref(),
+        ));
+    }
+    let mut paths = Vec::with_capacity(artifacts.len());
+    for (index, (recorded, url, url_api, headers, checksum)) in artifacts.into_iter().enumerate() {
+        let Some((algorithm, hash)) = checksum.and_then(|c| c.split_once(':')) else {
+            bail!(
+                "mise.lock records no checksum for {}",
+                crate::backend::static_helpers::lock_url(&recorded)
+            );
+        };
+        // Each in a directory of its own, so that two artifacts of the same
+        // name do not overwrite each other.
+        let path = dir.join(index.to_string()).join(
+            crate::backend::static_helpers::get_filename_from_url(&recorded),
+        );
+        crate::file::create_dir_all(path.parent().unwrap())?;
+        match local_artifact(Some(tr), &url)? {
+            Some(local) => crate::file::copy(&local, &path)?,
+            None => download_artifact(&url, url_api.as_deref(), headers, &path).await?,
+        }
+        crate::hash::ensure_checksum(&path, hash, None, algorithm).wrap_err_with(|| {
+            ArtifactMismatch {
+                url: crate::backend::static_helpers::lock_url(&recorded),
+                what: LOCKED_CHECKSUM.to_string(),
+            }
+        })?;
+        paths.push(path);
+    }
+    Ok(paths)
 }
 
 /// Download `url` to `path` with `headers`, through the downloader that sends

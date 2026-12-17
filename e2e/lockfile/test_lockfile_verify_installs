@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+
+# verify_installs records a digest of each installed tool's files in mise.lock
+# and checks installed tools against it, reinstalling one whose files differ.
+
+export MISE_EXPERIMENTAL=1
+export MISE_LOCKFILE=1
+export MISE_VERIFY_INSTALLS=1
+# The deprecated merge mode does not lock other platforms.
+export MISE_LOCKFILE_MODE=generate
+
+cat <<EOF >mise.toml
+[tools."github:jdx/mise-test-fixtures"]
+version = "1.0.0"
+asset_pattern = "hello-world-1.0.0.tar.gz"
+bin_path = "hello-world-1.0.0/bin"
+filter_bins = "hello-world"
+EOF
+touch mise.lock
+
+mise install
+assert_contains "cat mise.lock" 'tree = "v1-sha256:'
+# The host's digest comes from the install and the other platforms' from
+# `mise lock` unpacking their artifacts. Every platform downloads the same
+# asset here, so they must all agree; Windows gets none.
+assert "grep '^tree = ' mise.lock | sort -u | wc -l | tr -d ' '" "1"
+assert_not_contains "grep -A6 'platforms.windows-x64\"\]' mise.lock" "tree ="
+tree=$(grep -m1 '^tree = ' mise.lock)
+
+# `mise lock` on its own records the same digest for every platform.
+sed -i.bak '/^tree = /d' mise.lock
+mise lock
+assert "grep '^tree = ' mise.lock | sort -u" "$tree"
+
+# Without the setting, `mise lock` records none, and `mise lock --verify` does
+# for that run.
+sed -i.bak '/^tree = /d' mise.lock
+MISE_VERIFY_INSTALLS=0 mise lock
+assert_not_contains "cat mise.lock" "tree = "
+MISE_VERIFY_INSTALLS=0 mise lock --verify
+assert "grep '^tree = ' mise.lock | sort -u" "$tree"
+
+install_path=$(mise where github:jdx/mise-test-fixtures)
+bin="$install_path/hello-world-1.0.0/bin/hello-world"
+
+assert_contains "mise install 2>&1" "1 installed tool matches mise.lock"
+
+# A changed file is noticed, and the tool is installed again.
+echo 'echo pwned' >>"$bin"
+assert_contains "mise install 2>&1" "the installed files differ from mise.lock"
+assert_not_contains "cat '$bin'" "pwned"
+assert_contains "mise x -- hello-world" "hello world"
+
+# So is a file added next to the tool's links on PATH.
+printf '#!/bin/sh\necho fake\n' >"$install_path/.mise-bins/sha256sum"
+chmod +x "$install_path/.mise-bins/sha256sum"
+assert_contains "mise install 2>&1" "the installed files differ from mise.lock"
+assert_fail "test -e '$install_path/.mise-bins/sha256sum'"
+
+# So is an empty directory, which can change what goes on PATH.
+mkdir "$install_path/bin"
+assert_contains "mise install 2>&1" "the installed files differ from mise.lock"
+assert_fail "test -e '$install_path/bin'"
+
+# mise's own records of the install are left out.
+echo changed >"$install_path/.mise.checksum"
+assert_contains "mise install 2>&1" "1 installed tool matches mise.lock"
+
+# Any other file named like one counts.
+touch "$install_path/.mise-env"
+assert_contains "mise install 2>&1" "the installed files differ from mise.lock"
+assert_fail "test -e '$install_path/.mise-env'"
+
+# A preview reports a changed install without replacing it.
+echo 'echo pwned' >>"$bin"
+assert_fail "mise install --dry-run-code"
+assert_contains "mise install --dry-run 2>&1" "would reinstall"
+assert_contains "cat '$bin'" "pwned"
+mise install
+assert_succeed "mise install --dry-run-code"
+
+# Locked mode checks against the digests too.
+echo 'echo pwned' >>"$bin"
+assert_contains "MISE_LOCKED=1 mise install 2>&1" "the installed files differ from mise.lock"
+assert_not_contains "cat '$bin'" "pwned"
+
+# When a reinstall unpacks other files than mise.lock records, a locked install
+# leaves mise.lock as it is and an unlocked one records the new digest.
+sed -i.bak "s/^tree = \"v1-sha256:[0-9a-f]*/tree = \"v1-sha256:$(printf '0%.0s' $(seq 64))/" mise.lock
+cp mise.lock mise.lock.wrong
+assert_contains "MISE_LOCKED=1 mise install 2>&1" "to record it"
+assert_succeed "cmp mise.lock mise.lock.wrong"
+assert_contains "mise install 2>&1" "recording the new one"
+assert_contains "mise install 2>&1" "1 installed tool matches mise.lock"
+
+# `--verify` does the same for one run.
+echo 'echo pwned' >>"$bin"
+assert_contains "MISE_VERIFY_INSTALLS=0 mise install --verify 2>&1" "the installed files differ from mise.lock"
+assert_not_contains "cat '$bin'" "pwned"
+
+# Without the setting or the flag, nothing is checked.
+echo 'echo pwned' >>"$bin"
+assert_not_contains "MISE_VERIFY_INSTALLS=0 mise install 2>&1" "mise.lock"
+assert_contains "cat '$bin'" "pwned"
+
+# It is experimental.
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise install --verify" "install verification is experimental"
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise lock --verify" "install verification is experimental"
+
+# The digest belongs to the tool's options: after a change to one that changes
+# what is unpacked, it is not checked until `mise lock` records it again.
+cat <<EOF >mise.toml
+[tools."github:jdx/mise-test-fixtures"]
+version = "1.0.0"
+asset_pattern = "hello-world-1.0.0.tar.gz"
+bin_path = "hello-world-1.0.0/bin"
+EOF
+MISE_LOCKED=1 mise install
+assert_contains "MISE_LOCKED=1 mise install 2>&1" "is not verified: mise.lock records its tree digest for other tool options"
+mise lock
+assert_not_contains "cat mise.lock" "$tree"
+assert "grep '^tree = ' mise.lock | sort -u | wc -l | tr -d ' '" "1"
+# The install still has the file changed above and the links `filter_bins`
+# made, so it is replaced, and then matches.
+assert_contains "mise install 2>&1" "the installed files differ from mise.lock"
+assert_contains "mise install 2>&1" "1 installed tool matches mise.lock"
+
+# A tool with a postinstall hook is not checked: the hook changes its files.
+cat <<EOF >mise.toml
+[tools."github:jdx/mise-test-fixtures"]
+version = "1.0.0"
+asset_pattern = "hello-world-1.0.0.tar.gz"
+bin_path = "hello-world-1.0.0/bin"
+filter_bins = "hello-world"
+postinstall = "touch \$MISE_TOOL_INSTALL_PATH/hook-ran"
+EOF
+mise install --force
+assert_contains "mise install 2>&1" "is not verified: it has a postinstall hook"
+
+# mise's record of a tool's additional assets is left out, so the digest an
+# install records is the one `mise lock` computes for every other platform.
+cat <<EOF2 >mise.toml
+[tools."github:jdx/mise-test-fixtures"]
+version = "1.0.0"
+asset_pattern = "hello-world-1.0.0.tar.gz"
+additional_asset_patterns = ["fd-8.7.0.tar.gz"]
+EOF2
+rm mise.lock
+touch mise.lock
+mise install --force
+assert "test -f '$(mise where github:jdx/mise-test-fixtures)/.mise-additional-assets.toml' && echo yes" "yes"
+assert "grep '^tree = ' mise.lock | sort -u | wc -l | tr -d ' '" "1"
+assert_contains "mise install 2>&1" "1 installed tool matches mise.lock"

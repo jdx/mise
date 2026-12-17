@@ -257,6 +257,9 @@ pub struct InstallContext {
     pub explicit_yes: bool,
     /// require lockfile URLs to be present; fail if not
     pub locked: bool,
+    /// `--verify`: check an installed version's files against the digest
+    /// mise.lock records, as the `verify_installs` setting does.
+    pub verify: bool,
     pub before_date: Option<Timestamp>,
     /// One install context belongs to exactly one tool request, so this cache is
     /// intentionally unkeyed. Every caller must use that same request.

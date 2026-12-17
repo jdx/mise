@@ -16,6 +16,7 @@ use crate::file::{
 };
 use crate::install_before::release_age_list_window_for_cutoff;
 use crate::install_context::InstallContext;
+use crate::install_tree::{self, InstalledTree};
 use crate::lockfile::PlatformInfo;
 use crate::platform::Platform;
 use crate::plugins::{PluginType, VERSION_REGEX};
@@ -1811,6 +1812,128 @@ pub trait Backend: Debug + Send + Sync {
         _tv: &ToolVersion,
     ) -> Result<()> {
         Ok(())
+    }
+
+    /// With install verification on, compare the installed files of `tv` with
+    /// the digest mise.lock records for this platform. Warns when they differ.
+    fn check_installed_tree(&self, ctx: &InstallContext, tv: &ToolVersion) -> InstalledTree {
+        if !install_tree::enabled(ctx.verify) {
+            return InstalledTree::NotChecked;
+        }
+        let target = PlatformTarget::from_current();
+        if !install_tree::supported_for(&target) {
+            return InstalledTree::NotVerified("not on Windows");
+        }
+        if tv.request.options().postinstall().is_some() {
+            return InstalledTree::NotVerified("it has a postinstall hook");
+        }
+        if !self.records_install_tree(tv) {
+            return InstalledTree::NotVerified("its backend is not covered");
+        }
+        let key = self.get_platform_key_for(tv);
+        let Some(recorded) = tv
+            .lock_platforms
+            .get(&key)
+            .and_then(|info| info.tree.as_deref())
+        else {
+            return InstalledTree::NotVerified("mise.lock records no tree digest; run `mise lock`");
+        };
+        let next = if ctx.dry_run {
+            "would reinstall"
+        } else {
+            "reinstalling"
+        };
+        let options = install_tree::options_fingerprint(tv);
+        match install_tree::compare(&tv.install_path(), recorded, options.as_deref()) {
+            Ok(install_tree::Comparison::Matches) => InstalledTree::Verified,
+            Ok(install_tree::Comparison::UnknownFormat) => {
+                InstalledTree::NotVerified("mise.lock records a tree digest this mise cannot check")
+            }
+            Ok(install_tree::Comparison::OtherOptions) => InstalledTree::NotVerified(
+                "mise.lock records its tree digest for other tool options; run `mise lock`",
+            ),
+            Ok(install_tree::Comparison::Differs(actual)) => {
+                warn!(
+                    "{}: the installed files differ from mise.lock (tree {recorded} for {key}, found {actual}); {next}",
+                    tv.style()
+                );
+                InstalledTree::Differs
+            }
+            Err(err) => {
+                warn!(
+                    "{}: cannot check the installed files against mise.lock, {next}: {err:#}",
+                    tv.style()
+                );
+                InstalledTree::Differs
+            }
+        }
+    }
+
+    /// With install verification on, record in the tool version's lock entry
+    /// the digest of what its install just unpacked, for mise.lock.
+    fn record_install_tree(&self, ctx: &InstallContext, tv: &mut ToolVersion) {
+        if !install_tree::enabled(ctx.verify)
+            || !Settings::get().lockfile_enabled()
+            || !install_tree::recordable(self, tv, &PlatformTarget::from_current())
+        {
+            return;
+        }
+        let options = install_tree::options_fingerprint(tv);
+        let digest = match install_tree::digest(&tv.install_path()) {
+            Ok(digest) => install_tree::recorded_value(&digest, options.as_deref()),
+            Err(err) => {
+                warn!("{}: cannot record its tree digest: {err:#}", tv.style());
+                return;
+            }
+        };
+        let key = self.get_platform_key_for(tv);
+        let style = tv.style();
+        let info = tv.lock_platforms.entry(key.clone()).or_default();
+        // A digest recorded for other options is replaced without a warning:
+        // the options changed, not the files.
+        if let Some(recorded) = info.tree.as_deref()
+            && install_tree::same_options(recorded, options.as_deref())
+            && recorded != digest
+        {
+            // `mise lock` keeps a digest while the artifact is unchanged, so
+            // the one to record is this install's, by an unlocked install.
+            let next = if ctx.locked {
+                "run `mise install` without `--locked` to record it"
+            } else {
+                "recording the new one"
+            };
+            warn!(
+                "{style}: mise.lock records tree {recorded} for {key}, but this install unpacked {digest}; {next}"
+            );
+        }
+        // A locked install changes nothing mise.lock records.
+        if ctx.locked && info.tree.is_some() {
+            return;
+        }
+        info.tree = Some(digest);
+    }
+
+    /// Whether `mise.lock` can record the digest of the files an install of
+    /// `tv` unpacks (`tree`, see [`crate::install_tree`]). Only for a backend
+    /// whose install does nothing to its files but unpack the artifacts the
+    /// lockfile records, and that unpacks them the same way for any platform in
+    /// [`Self::unpack_locked_artifacts`].
+    fn records_install_tree(&self, _tv: &ToolVersion) -> bool {
+        false
+    }
+
+    /// Unpack the artifacts `info` records into `dest` as an install of `tv` on
+    /// `target` lays them out, for `mise lock` to record their digest. Each
+    /// artifact must match the checksum `info` has for it. Only called when
+    /// [`Self::records_install_tree`] is true.
+    async fn unpack_locked_artifacts(
+        &self,
+        _tv: &ToolVersion,
+        _target: &PlatformTarget,
+        _info: &PlatformInfo,
+        _dest: &Path,
+    ) -> Result<()> {
+        bail!("{} cannot unpack its artifacts for mise lock", self.id())
     }
 
     /// Confirm a newly installed version still satisfies its request after

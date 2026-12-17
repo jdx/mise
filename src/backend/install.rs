@@ -7,6 +7,7 @@ use super::Backend;
 use crate::config::{Settings, SettingsExt};
 use crate::file::{display_path, remove_all_with_warning};
 use crate::install_context::InstallContext;
+use crate::install_tree::{self, InstalledTree};
 use crate::lockfile::ProvenanceType;
 use crate::toolset::{ToolVersion, install_state};
 use crate::{dirs, env, file};
@@ -296,7 +297,8 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
             && backend
                 .is_install_satisfied_or_false(&ctx.config, &tv, true)
                 .await
-            && !rolling_reinstall;
+            && !rolling_reinstall
+            && backend.check_installed_tree(&ctx, &tv) != InstalledTree::Differs;
         tv.install_satisfied = Some(satisfied);
         if satisfied {
             ctx.pr
@@ -374,6 +376,36 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         .is_install_satisfied_or_false(&ctx.config, &tv, true)
         .await
         && !rolling_reinstall;
+    // With install verification on, an install whose files differ from the
+    // digest mise.lock records is replaced, as a forced install would be.
+    // It is checked under the locks, so it is the install another mise may
+    // have just finished.
+    let tree_check = if install_satisfied && !ctx.force {
+        backend.check_installed_tree(&ctx, &tv)
+    } else {
+        InstalledTree::NotChecked
+    };
+    install_tree::note(tv.to_string(), tree_check);
+    let tree_differs = tree_check == InstalledTree::Differs;
+    // A system install that this user cannot replace, because it cannot
+    // write the install or the directory it is in (where removing it takes
+    // sudo), is replaced through the elevated path, which stages the new
+    // files before anything is removed and takes these locks itself.
+    #[cfg(unix)]
+    if tree_differs
+        && tv.install_path_is_explicit
+        && env::install_path_category(&tv.install_path()) == env::InstallPathCategory::System
+        && (crate::system_install::needs_elevation(&tv.install_path())
+            || crate::tool_purgatory::needs_sudo_to_remove(&tv.install_path()))
+    {
+        drop(_state_lock);
+        drop(_identity_lock);
+        let mut ctx = ctx;
+        ctx.force = true;
+        return crate::system_install::install(backend, ctx, tv).await;
+    }
+    install_satisfied &= !tree_differs;
+    let force = ctx.force || tree_differs;
 
     // An identity-layout installation found in a read-only shared root, or a
     // variant standing in for a bare version, is used as it is; anything that
@@ -387,7 +419,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         .postinstall()
         .is_some_and(|(_, always)| always);
     if allocated.as_ref().is_some_and(|a| a.read_only)
-        && (ctx.force || rolling_reinstall || !install_satisfied || always_postinstall)
+        && (force || rolling_reinstall || !install_satisfied || always_postinstall)
     {
         let mut bare = tv.clone();
         bare.install_path = None;
@@ -415,7 +447,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
     // If the install path resolved to a shared dir (but wasn't explicitly set via
     // --system/--shared), redirect forced or incompatible installs to the primary dir
     // to avoid modifying shared installs.
-    if (ctx.force || !install_satisfied)
+    if (force || !install_satisfied)
         && tv.install_path.is_none()
         && env::install_path_category(&tv.install_path()) != env::InstallPathCategory::Local
     {
@@ -423,7 +455,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         install_satisfied = false;
     }
 
-    let will_uninstall = (ctx.force
+    let will_uninstall = (force
         || (rolling_reinstall && !backend.updates_rolling_version_in_place()))
         && backend.is_version_installed(&ctx.config, &tv, true);
 
@@ -432,6 +464,13 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         // has its version link, and remember a lockfile pin that adopted it.
         if let Err(err) = crate::install_layout::resolver::note_reuse(&tv) {
             warn!("could not record the use of {}: {err:#}", tv.style());
+        }
+        // Nothing was installed. With install verification on, every
+        // installed version comes through here to be checked, and is not to
+        // be reported (or passed to hooks) as installed. Without it, one that
+        // comes through was asked for by name, and is reported as before.
+        if install_tree::enabled(ctx.verify) {
+            tv.install_satisfied = Some(true);
         }
         if let Some((script, true)) = tv.request.options().postinstall() {
             tv.install_satisfied = Some(true);
@@ -463,7 +502,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
     }
 
     // Repair in place before anything below removes the working install.
-    if !ctx.force
+    if !force
         && !rolling_reinstall
         && !will_uninstall
         && backend.is_version_installed(&ctx.config, &tv, true)
@@ -535,7 +574,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
     let install_env = tv.install_env();
     let install =
         crate::toolset::with_safe_mode_tool_scope(backend.ba(), backend.install_version_(&ctx, tv));
-    let tv = match crate::env::with_install_env(install_env, install).await {
+    let mut tv = match crate::env::with_install_env(install_env, install).await {
         Ok(tv) => tv,
         Err(e) => {
             backend.cleanup_install_dirs_on_error(&old_tv);
@@ -546,6 +585,8 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
             return Err(e);
         }
     };
+    // What the install unpacked, before a postinstall hook changes it.
+    backend.record_install_tree(&ctx, &mut tv);
 
     let install_path = tv.install_path();
     // Identity layout: the receipt (it marks the install complete), the version
@@ -553,7 +594,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
     // the receipt is written withdraws the install, as below.
     if let Some(allocated) = &allocated
         && let Err(err) =
-            crate::install_layout::resolver::finish(&tv, allocated, ctx.force || rolling_reinstall)
+            crate::install_layout::resolver::finish(&tv, allocated, force || rolling_reinstall)
     {
         crate::install_layout::resolver::unpublish(&install_path);
         return Err(err);

@@ -635,6 +635,77 @@ fn test_extract_archive_folds_appledouble_sidecars_when_stripping() {
     assert!(!dest_dir.join("._data.pak").exists());
 }
 
+/// Off macOS a valid sidecar is removed, so that an unpack leaves the same files there as on
+/// macOS, which folds it into its file.
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn test_extract_archive_removes_appledouble_sidecars() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive_path = dir.path().join("bundle.tar");
+    let dest_dir = dir.path().join("out");
+    let mut sidecar = vec![0x00, 0x05, 0x16, 0x07];
+    sidecar.extend(b"xattrs");
+    std::fs::write(&archive_path, appledouble_tar(&sidecar)).unwrap();
+
+    extract_archive(
+        &archive_path,
+        &dest_dir,
+        ExtractionFormat::Tar,
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        std::fs::read(dest_dir.join("pkg/data.pak")).unwrap(),
+        b"data"
+    );
+    assert!(!dest_dir.join("pkg/._data.pak").exists());
+}
+
+/// A sidecar in a directory the archive makes read-only is removed too: directories get their
+/// archived modes only after the sidecars are gone.
+#[test]
+#[cfg(unix)]
+fn test_extract_archive_removes_appledouble_sidecars_in_read_only_dirs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let archive_path = dir.path().join("bundle.tar");
+    let dest_dir = dir.path().join("out");
+    let mut builder = jdx_tar::Builder::new(Vec::new());
+    let mut header = jdx_tar::Header::new_gnu(EntryType::Directory);
+    header.set_size(0);
+    header.set_mode(0o555);
+    builder
+        .append_data(&mut header, "pkg/", std::io::empty())
+        .unwrap();
+    let mut sidecar = vec![0x00, 0x05, 0x16, 0x07];
+    sidecar.extend(b"xattrs");
+    for (name, contents) in [("pkg/data.pak", &b"data"[..]), ("pkg/._data.pak", &sidecar)] {
+        let mut header = jdx_tar::Header::new_gnu(EntryType::File);
+        header.set_size(contents.len() as u64);
+        header.set_mode(0o644);
+        builder.append_data(&mut header, name, contents).unwrap();
+    }
+    std::fs::write(&archive_path, builder.into_inner().unwrap()).unwrap();
+
+    extract_archive(
+        &archive_path,
+        &dest_dir,
+        ExtractionFormat::Tar,
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+
+    let pkg = dest_dir.join("pkg");
+    let mode = std::fs::metadata(&pkg).unwrap().permissions().mode() & 0o777;
+    // Writable again so that the temporary directory can be removed.
+    std::fs::set_permissions(&pkg, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(mode, 0o555);
+    assert_eq!(std::fs::read(pkg.join("data.pak")).unwrap(), b"data");
+    assert!(!pkg.join("._data.pak").exists());
+}
+
 #[test]
 fn test_extract_archive_keeps_files_that_are_not_appledouble() {
     let dir = tempfile::tempdir().unwrap();

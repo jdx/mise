@@ -476,6 +476,16 @@ pub(crate) struct Lock {
     #[usage(long, setting = "offline", verbatim_doc_comment)]
     pub check: bool,
 
+    /// Record a digest of each tool's installed files for verifying installs
+    ///
+    /// For each platform, downloads and unpacks the locked artifacts and records
+    /// the digest of the files an install there would have, as `tree`. The same
+    /// as the `verify_installs` setting, for this run; see
+    /// https://mise.jdx.dev/dev-tools/mise-lock.html#verifying-installed-tools.
+    /// Experimental: needs `experimental = true`.
+    #[usage(long, verbatim_doc_comment)]
+    pub verify: bool,
+
     /// Restrict the run to these lockfiles, for callers that relock the
     /// entries they rewrote (`mise backends switch`).
     #[usage(skip)]
@@ -1024,6 +1034,10 @@ pub(crate) fn skip_lockfile_updates_when_tasks_fail() {
 
 impl Lock {
     pub(crate) async fn run(self) -> Result<()> {
+        crate::install_tree::ensure_available(self.verify)?;
+        if self.verify {
+            crate::install_tree::request();
+        }
         // Plugins decide which idiomatic version files map to their tool, so a
         // missing one must be installed before the tools to lock are known.
         // Listing sidecars is read-only, so it never installs anything.
@@ -1054,6 +1068,7 @@ impl Lock {
             upgrade: false,
             sidecars: false,
             check: false,
+            verify: false,
             lockfiles: None,
         }
         .run_with_installed(Some(installed), mode, config)
@@ -4674,6 +4689,7 @@ mod tests {
             upgrade: false,
             sidecars: false,
             check: false,
+            verify: false,
             lockfiles: None,
             json: false,
         }
