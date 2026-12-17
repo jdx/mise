@@ -16,28 +16,15 @@ const UNCONFIRMED: &str =
 /// is kept.
 const UNCONFIRMED_UNREADABLE: &str = "its files cannot be checked against a tree digest from mise-versions that no install has confirmed yet";
 
-/// `value` as one word of a command for the user's shell: as it is when it
-/// holds nothing a shell treats specially, otherwise quoted for `sh`, where
-/// single quotes also stop brace expansion, or for cmd.exe on Windows, where
-/// `'` is not a quote.
-fn shell_word(value: &str) -> String {
-    shell_word_for(value, cfg!(windows))
-}
-
-/// [`shell_word`] for cmd.exe when `windows`, for `sh` otherwise.
-fn shell_word_for(value: &str, windows: bool) -> String {
-    let plain = !value.is_empty()
+/// Whether `value` can be one word of a command in any shell mise runs in
+/// (sh, PowerShell, cmd.exe) as it is: no shell quotes the same way, so a
+/// value that needs quoting is not put in a command at all.
+fn is_plain(value: &str) -> bool {
+    !value.is_empty()
         && value.chars().all(|c| {
             c.is_ascii_alphanumeric()
                 || matches!(c, '@' | ':' | '/' | '.' | '_' | '-' | '+' | '=' | ',')
-        });
-    if plain {
-        value.to_string()
-    } else if windows {
-        mise_util::path::escape_arg_for_cmd_line(value)
-    } else {
-        format!("'{}'", value.replace('\'', "'\\''"))
-    }
+        })
 }
 
 /// What the check found for one installed version.
@@ -121,11 +108,21 @@ impl Checked {
     /// tool would also replace installs that hold the user's files, such as
     /// node's global npm packages; a named tool is installed even when lazy.
     fn forced_repair(&self) -> String {
-        format!(
-            "{} --force --verify {}",
-            self.mise_install(),
-            shell_word(&self.target)
-        )
+        self.for_target(&format!("{} --force --verify", self.mise_install()))
+    }
+
+    /// `cmd` given [`Self::target`], in backticks: with the target in the
+    /// command when it needs no quoting, otherwise with a placeholder and the
+    /// target named apart, for the user to quote for their shell.
+    fn for_target(&self, cmd: &str) -> String {
+        if is_plain(&self.target) {
+            format!("`{cmd} {}`", self.target)
+        } else {
+            format!(
+                "`{cmd} <tool>`, with <tool> being `{}` quoted for your shell,",
+                self.target
+            )
+        }
     }
 
     /// `mise install`, with the `experimental` this run took from the
@@ -145,10 +142,9 @@ impl Checked {
     fn advice(&self, kept: Option<&String>) -> String {
         match kept {
             Some(kept) => format!(
-                "a reinstall would delete {kept}; move them out of {}, or run `{} --force {}` to replace the install",
+                "a reinstall would delete {kept}; move them out of {}, or run {} to replace the install",
                 self.install_path,
-                self.mise_install(),
-                shell_word(&self.target),
+                self.for_target(&format!("{} --force", self.mise_install())),
             ),
             None => format!("run `{}` to reinstall it", self.repair()),
         }
@@ -198,12 +194,12 @@ impl Checked {
                 recorded,
                 actual,
             } => Some(format!(
-                "{}: the installed files differ from the tree digest mise-versions gave for {platform} ({recorded}, found {actual}), which no install has confirmed; run `{}` without `--locked` or the `locked` setting to reinstall it from its checked artifacts and record its digest",
+                "{}: the installed files differ from the tree digest mise-versions gave for {platform} ({recorded}, found {actual}), which no install has confirmed; run {} without `--locked` or the `locked` setting to reinstall it from its checked artifacts and record its digest",
                 self.label(),
                 self.forced_repair(),
             )),
             TreeAudit::UnconfirmedUnreadable { platform, error } => Some(format!(
-                "{}: cannot check the installed files against the tree digest mise-versions gave for {platform}, which no install has confirmed: {error}; run `{}` without `--locked` or the `locked` setting to reinstall it from its checked artifacts and record its digest",
+                "{}: cannot check the installed files against the tree digest mise-versions gave for {platform}, which no install has confirmed: {error}; run {} without `--locked` or the `locked` setting to reinstall it from its checked artifacts and record its digest",
                 self.label(),
                 self.forced_repair(),
             )),
@@ -466,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn a_forced_repair_quotes_the_selector_for_the_shell() {
+    fn a_selector_that_needs_quoting_is_named_apart_from_the_command() {
         let mut c = checked(
             "github:o/r",
             "1.0.0",
@@ -476,38 +472,31 @@ mod tests {
                 actual: "v1-sha256:bb".into(),
             },
         );
-        c.target = "github:o/r@prefix:1 && x".into();
+        c.target = "github:o/r@ref:release{1,2} && $(x)".into();
         let warning = c.warning().unwrap();
-        let quoted = shell_word("github:o/r@prefix:1 && x");
-        assert_ne!(quoted, "github:o/r@prefix:1 && x");
         assert!(
-            warning.contains(&format!("run `mise install --force --verify {quoted}`")),
+            warning.contains(
+                "run `mise install --force --verify <tool>`, with <tool> being `github:o/r@ref:release{1,2} && $(x)` quoted for your shell, without `--locked`"
+            ),
             "{warning}"
         );
     }
 
     #[test]
-    fn a_shell_word_quotes_braces_and_globs_for_sh() {
-        assert_eq!(shell_word_for("github:o/r@1.2", false), "github:o/r@1.2");
-        assert_eq!(
-            shell_word_for("github:o/r@ref:release{1,2}", false),
-            "'github:o/r@ref:release{1,2}'"
-        );
-        assert_eq!(shell_word_for("o/r@1*", false), "'o/r@1*'");
-        assert_eq!(shell_word_for("o/r@it's", false), "'o/r@it'\\''s'");
-    }
-
-    #[test]
-    fn a_shell_word_uses_cmd_quoting_on_windows() {
-        assert_eq!(shell_word_for("github:o/r@1.2", true), "github:o/r@1.2");
-        for value in ["o/r@prefix:1 && x", "o/r@it's", "o/r@100%"] {
-            let quoted = shell_word_for(value, true);
-            assert_eq!(
-                quoted,
-                mise_util::path::escape_arg_for_cmd_line(value),
-                "{value}"
-            );
-            assert!(!quoted.starts_with('\''), "{quoted}");
+    fn only_plain_words_go_into_a_command() {
+        assert!(is_plain("github:o/r@1.2"));
+        assert!(is_plain("aqua:o/r@sub-1:latest"));
+        for value in [
+            "",
+            "o/r@1 2",
+            "o/r@{1,2}",
+            "o/r@1*",
+            "o/r@$x",
+            "o/r@100%",
+            "o/r@it's",
+            "o/r@a\\b",
+        ] {
+            assert!(!is_plain(value), "{value}");
         }
     }
 }
