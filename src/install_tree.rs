@@ -382,11 +382,6 @@ const MISE_RECORDS: [&str; 5] = [
     crate::plugins::core::go::ARCHIVE_FILES,
 ];
 
-/// Whether `name`, at the top of an install, is one of mise's records of it.
-pub(crate) fn is_mise_record_name(name: &str) -> bool {
-    MISE_RECORDS.contains(&name)
-}
-
 /// The nonce a packslip install writes. Only in a packslip install, which
 /// holds its statement: the same name in another backend's install is a file
 /// of the artifact.
@@ -399,7 +394,8 @@ fn is_packslip_instance(name: &std::ffi::OsStr, meta: &std::fs::Metadata, root: 
             .is_file()
 }
 
-fn is_mise_record(name: &std::ffi::OsStr, meta: &std::fs::Metadata) -> bool {
+/// Whether `name`, at the top of an install, is one of mise's records of it.
+pub(crate) fn is_mise_record(name: &std::ffi::OsStr, meta: &std::fs::Metadata) -> bool {
     MISE_RECORDS.iter().any(|record| name == *record)
         && meta.file_type().is_file()
         && !is_executable(meta)

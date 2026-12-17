@@ -171,8 +171,7 @@ impl GoPlugin {
             .unwrap_or_default()
             .to_string_lossy();
         pr.set_message(format!("extract {tarball}"));
-        unpack(tarball_path, &tv.install_path(), cfg!(windows), Some(pr))?;
-        write_archive_files(&tv.install_path())
+        unpack(tarball_path, &tv.install_path(), cfg!(windows), Some(pr))
     }
 
     fn verify(&self, tv: &ToolVersion, pr: &dyn SingleReport) -> eyre::Result<()> {
@@ -420,7 +419,11 @@ impl Backend for GoPlugin {
         if go_env("GOBIN").is_some_and(|gobin| leads_into(Path::new(&gobin), &install)) {
             return Some("GOBIN is inside it, so `go install` writes into it");
         }
-        if go_env("GOPATH")
+        // With no GOPATH set, go uses $HOME/go.
+        let gopath = go_env("GOPATH").or_else(|| {
+            configured_env("HOME").map(|home| Path::new(&home).join("go").to_string_lossy().into())
+        });
+        if gopath
             .is_some_and(|gopath| std::env::split_paths(&gopath).any(|p| leads_into(&p, &install)))
         {
             return Some("GOPATH is inside it, so `go install` writes into it");
@@ -437,7 +440,12 @@ impl Backend for GoPlugin {
     /// unknown.
     fn install_tree_kept_files(&self, tv: &ToolVersion) -> Option<String> {
         let install = tv.install_path();
-        let Ok(listed) = file::read_to_string(install.join(ARCHIVE_FILES)) else {
+        // Not a FIFO or device, which could block the read.
+        let listed = file::open_regular_file(install.join(ARCHIVE_FILES)).and_then(|mut f| {
+            let mut listed = String::new();
+            std::io::Read::read_to_string(&mut f, &mut listed).map(|_| listed)
+        });
+        let Ok(listed) = listed else {
             return Some(
                 "anything added to it, which mise cannot tell apart from Go's own files in an install it made before listing them"
                     .to_string(),
@@ -465,7 +473,14 @@ impl Backend for GoPlugin {
                 }
             };
             let path = slash_path(entry.path().strip_prefix(&install).unwrap_or(entry.path()));
-            if entry.depth() == 1 && crate::install_tree::is_mise_record_name(&path) {
+            if entry.depth() == 1
+                && std::fs::symlink_metadata(entry.path()).is_ok_and(|meta| {
+                    crate::install_tree::is_mise_record(
+                        entry.path().file_name().unwrap_or_default(),
+                        &meta,
+                    )
+                })
+            {
                 continue;
             }
             if !listed.contains(path.as_str()) {
@@ -545,8 +560,9 @@ impl Backend for GoPlugin {
 /// below the install, one a line.
 pub(crate) const ARCHIVE_FILES: &str = ".mise-go-files";
 
-/// Lists what the archive just unpacked in `install` brought, in
-/// [`ARCHIVE_FILES`].
+/// Lists what the archive unpacked in `install` brought, in
+/// [`ARCHIVE_FILES`], before it is moved into place, where `go install`
+/// could add to it.
 fn write_archive_files(install: &Path) -> Result<()> {
     let mut paths = Vec::new();
     for entry in walkdir::WalkDir::new(install)
@@ -555,11 +571,7 @@ fn write_archive_files(install: &Path) -> Result<()> {
         .sort_by_file_name()
     {
         let entry = entry?;
-        let path = slash_path(entry.path().strip_prefix(install)?);
-        if entry.depth() == 1 && crate::install_tree::is_mise_record_name(&path) {
-            continue;
-        }
-        paths.push(path);
+        paths.push(slash_path(entry.path().strip_prefix(install)?));
     }
     paths.push(String::new());
     file::write(install.join(ARCHIVE_FILES), paths.join("\n"))
@@ -687,8 +699,10 @@ fn unpack(
             },
         )?;
     }
+    let unpacked = tmp_extract_path.path().join("go");
+    write_archive_files(&unpacked)?;
     file::remove_all(install_path)?;
-    file::rename(tmp_extract_path.path().join("go"), install_path)?;
+    file::rename(unpacked, install_path)?;
     Ok(())
 }
 
@@ -961,8 +975,10 @@ mod tests {
         }
         // An install from before the list is all kept.
         assert!(backend.install_tree_kept_files(&tv).is_some());
-        write(".mise-install.toml");
         write_archive_files(install).unwrap();
+        // mise's records, written after the list, are not kept; a directory
+        // of the same name is.
+        write(".mise-install.toml");
         assert_eq!(backend.install_tree_kept_files(&tv), None);
         // A changed archive file is not kept, so a reinstall repairs it.
         std::fs::write(install.join("VERSION"), "changed").unwrap();
@@ -973,20 +989,38 @@ mod tests {
             "misc/bin/gopls",
             "pkg/gopath/pkg/mod/x",
             ".mise-tools/x",
+            ".mise.checksum/x",
         ] {
             write(path);
         }
         assert_eq!(
             backend.install_tree_kept_files(&tv).as_deref(),
-            Some(".mise-tools, bin/gopls, misc/bin, pkg/gopath")
+            Some(".mise-tools, .mise.checksum, bin/gopls, misc/bin, pkg/gopath")
         );
         for i in 0..3 {
             write(&format!("bin/tool{i}"));
         }
         assert_eq!(
             backend.install_tree_kept_files(&tv).as_deref(),
-            Some(".mise-tools, bin/gopls, bin/tool0, bin/tool1, bin/tool2 and 2 more")
+            Some(".mise-tools, .mise.checksum, bin/gopls, bin/tool0, bin/tool1 and 3 more")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_list_that_is_not_a_file_is_not_read() {
+        let backend = GoPlugin::new();
+        let request = ToolRequest::new(backend.ba().clone(), "1.23.4", ToolSource::Unknown)
+            .expect("valid go request");
+        let mut tv = ToolVersion::new(request, "1.23.4".to_string());
+        let dir = tempfile::tempdir().unwrap();
+        tv.install_path = Some(dir.path().to_path_buf());
+        nix::unistd::mkfifo(
+            &dir.path().join(ARCHIVE_FILES),
+            nix::sys::stat::Mode::S_IRWXU,
+        )
+        .unwrap();
+        assert!(backend.install_tree_kept_files(&tv).is_some());
     }
 
     #[test]
