@@ -597,15 +597,21 @@ fn go_env(key: &str) -> Option<String> {
 }
 
 /// `key` in the environment a `go` mise runs gets: the config's `[env]`,
-/// when it has been resolved, over the environment mise started in.
+/// when it has been resolved, over the environment mise started in, unless
+/// `[env]` unsets it.
 fn configured_env(key: &str) -> Option<String> {
-    crate::config::Config::maybe_get()
-        .and_then(|config| {
-            config
-                .env_results_cached()
-                .and_then(|results| results.env.get(key).map(|(value, _)| value.clone()))
-        })
-        .or_else(|| env::PRISTINE_ENV.get(key).cloned())
+    let config = crate::config::Config::maybe_get();
+    if let Some(results) = config.as_ref().and_then(|c| c.env_results_cached()) {
+        if let Some((value, _)) = results.env.get(key) {
+            return Some(value.clone()).filter(|value| !value.is_empty());
+        }
+        if results.env_remove.contains(key) {
+            return None;
+        }
+    }
+    env::PRISTINE_ENV
+        .get(key)
+        .cloned()
         .filter(|value| !value.is_empty())
 }
 
