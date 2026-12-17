@@ -6,6 +6,10 @@
 export MISE_EXPERIMENTAL=1
 export MISE_LOCKFILE=1
 export MISE_VERIFY_INSTALLS=1
+# Digests from mise-versions' archive lists are not counted as verified until
+# an install confirms them, so whether it has listed the fixture yet would
+# change what these checks report. This test makes up such digests itself.
+export MISE_USE_VERSIONS_HOST=0
 # The deprecated merge mode does not lock other platforms.
 export MISE_LOCKFILE_MODE=generate
 # Every digest here comes from an install or from `mise lock` unpacking the
