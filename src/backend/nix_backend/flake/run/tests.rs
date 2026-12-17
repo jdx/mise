@@ -150,7 +150,7 @@ fn signed_app_replays_offline_and_rejects_tampering() -> Result<()> {
     check_invocation(second, 23)?;
     // A fresh evaluation for build can use a receipt created by run.
     let package = resolve(Installable::Package("tool"))?;
-    let built = build::realize(&package, "bin", &root, client, true, no_fetch)?;
+    let built = build::realize(&package, "bin", &root, client, true, None, no_fetch)?;
     assert!(built.join("bin/file").is_file());
     assert!(built.starts_with(&root));
     // A real app and package fallbacks share only the signed output.
@@ -180,11 +180,11 @@ fn signed_app_replays_offline_and_rejects_tampering() -> Result<()> {
     let other = &package.closure.outputs()["out"];
     let wrong_key = hex::encode(Sha256::digest(format!("output:{other}")));
     fs::copy(&metadata, cache.join(format!("{wrong_key}.json")))?;
-    assert!(build::realize(&package, "out", &root, client, true, no_fetch).is_err());
+    assert!(build::realize(&package, "out", &root, client, true, None, no_fetch).is_err());
     fs::write(&metadata, original.replace("Sig: test:", "Sig: untrusted:"))?;
     assert!(offline().is_err());
     assert!(stage(&resolved, &root, client, false, no_fetch).is_err());
-    assert!(build::realize(&package, "bin", &root, client, false, no_fetch).is_err());
+    assert!(build::realize(&package, "bin", &root, client, false, None, no_fetch).is_err());
     fs::write(&metadata, original)?;
     let object = cache
         .join("store")
@@ -196,7 +196,7 @@ fn signed_app_replays_offline_and_rejects_tampering() -> Result<()> {
     fs::set_permissions(&file, permissions)?;
     assert!(offline().is_err());
     assert_eq!(root.read_dir()?.count(), 2);
-    assert!(build::realize(&package, "bin", &root, client, true, no_fetch).is_err());
+    assert!(build::realize(&package, "bin", &root, client, true, None, no_fetch).is_err());
     crate::file::remove_all(root)?;
     Ok(())
 }
@@ -213,7 +213,7 @@ fn build_then_run_rechecks_program_and_ignores_modified_destination() -> Result<
     let signed = Cache::signed(&package.closure.outputs()["bin"])?;
     let client = &signed.client;
     let offline = || stage(&resolved, &root, client, true, no_fetch);
-    let built = build::realize(&package, "bin", &root, client, false, |key| {
+    let built = build::realize(&package, "bin", &root, client, false, None, |key| {
         signed.fetch(key)
     })?;
     let file = built.join("bin/file");
@@ -223,7 +223,7 @@ fn build_then_run_rechecks_program_and_ignores_modified_destination() -> Result<
     let invalid = resolve_app(Some("missing"))?;
     assert!(stage(&invalid, &root, client, true, no_fetch).is_err());
     check_invocation(offline()?, 0)?;
-    let restored = build::realize(&package, "bin", &root, client, true, no_fetch)?;
+    let restored = build::realize(&package, "bin", &root, client, true, None, no_fetch)?;
     assert_ne!(built, restored);
     assert_eq!(fs::read_to_string(file)?, "tampered");
     assert!(fs::read_to_string(restored.join("bin/file"))?.starts_with("#!/bin/sh"));

@@ -681,7 +681,7 @@ Run a command with mise's tools and environment
 [experimental] Inspect, build or run a local flake without installing Nix
 .TP
 \fBflake build\fR
-[experimental] Build a local flake package from the signed Nix cache
+[experimental] Build a local flake package using the signed Nix cache
 .TP
 \fBflake develop\fR
 [experimental] Run a command inside a trusted local flake development shell
@@ -7235,12 +7235,11 @@ mise x \-\-secrets GH_TOKEN \-\- gh release list
 \fB\-h, \-\-help\fR
 Print help
 .SH "MISE FLAKE BUILD"
-[experimental] Build a local flake package from the signed Nix cache
+[experimental] Build a local flake package using the signed Nix cache
 
 Prints the absolute path of a private copy that remains available after
 mise exits. Each invocation creates a fresh copy. Requires a trusted flake
-on Linux or macOS. Missing outputs must be available from cache.nixos.org
-on first use. No local builders, hooks or result links are used.
+on Linux or macOS. No hooks or result links are used.
 .PP
 \fBUsage:\fR mise flake build [OPTIONS] [<FLAKE>]
 .PP
@@ -7249,6 +7248,9 @@ on first use. No local builders, hooks or result links are used.
 .TP
 \fB\-\-output\fR \fI<NAME>\fR
 Select one derivation output (defaults to out or the sole output)
+.TP
+\fB\-\-build\-local\fR
+On Linux, allow the trusted package builder to run in Bubblewrap if the signed cache lacks this output. Dependencies must be cached. Requires an online cache lookup. Local results cannot be replayed.
 .TP
 \fB\-h, \-\-help\fR
 Print help

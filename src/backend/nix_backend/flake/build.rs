@@ -5,7 +5,7 @@ use super::{Config, Settings, SettingsExt, Target, evaluate};
 use super::{output, runtime};
 use eyre::{Result, WrapErr, ensure, eyre};
 use mise_pkg::nix::Client;
-use mise_pkg_nix_build::ResolvedInstallable;
+use mise_pkg_nix_build::{LocalFlake, ResolvedInstallable};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,12 +15,13 @@ pub async fn build(
     config: Arc<Config>,
     reference: String,
     output: Option<String>,
+    build_local: bool,
 ) -> Result<PathBuf> {
     evaluate(
         config,
         reference,
         Target::Package,
-        move |resolved, _, project, _| {
+        move |resolved, _, project, flake| {
             let name = select(&resolved, output.as_deref())?;
             let root = NixRoot::for_project(&project.root)?;
             realize(
@@ -29,6 +30,7 @@ pub async fn build(
                 root.path(),
                 &Client::default(),
                 Settings::get().offline(),
+                build_local.then_some(flake),
                 runtime::transport(),
             )
             .wrap_err_with(|| format!("realizing {} output {name}", resolved.closure.attribute))
@@ -62,10 +64,11 @@ pub(super) fn realize<R: Read>(
     root: &Path,
     client: &Client,
     offline: bool,
-    fetch: impl FnMut(&str) -> io::Result<R>,
+    local: Option<&LocalFlake>,
+    mut fetch: impl FnMut(&str) -> io::Result<R>,
 ) -> Result<PathBuf> {
     let logical = &resolved.closure.outputs()[name];
-    let (dir, path) = output::stage(resolved, name, root, client, offline, fetch, |report, _| {
+    let validate = |report: &mise_pkg::nix::Report| {
         let selected = report
             .objects
             .first()
@@ -75,9 +78,75 @@ pub(super) fn realize<R: Read>(
             "unexpected Nix package output"
         );
         Ok(selected.path.clone())
-    })?;
+    };
+    let (dir, path) = match output::stage(
+        resolved,
+        name,
+        root,
+        client,
+        offline,
+        &mut fetch,
+        |report, _| validate(report),
+    )? {
+        Some(hit) => hit,
+        None => {
+            let flake = local.ok_or_else(|| eyre!("{logical} is missing from the signed Nix cache. On Linux, review the builder before opting in with --build-local"))?;
+            let dir = output::Prefix::new(root)?;
+            let report = build_missing(flake, resolved, name, client, &dir, fetch)?;
+            let path = validate(&report)?;
+            (dir, path)
+        }
+    };
     dir.retain(logical)?;
     Ok(path)
+}
+
+// Called only after a confirmed root miss. Keep local objects out of
+// the signed runtime store and release its writer lock before execution.
+fn build_missing<R: Read>(
+    flake: &LocalFlake,
+    resolved: &ResolvedInstallable,
+    name: &str,
+    client: &Client,
+    dir: &output::Prefix,
+    mut fetch: impl FnMut(&str) -> io::Result<R>,
+) -> Result<mise_pkg::nix::Report> {
+    use mise_pkg_nix_build::{BuildCache, SandboxCheck, check_sandbox};
+    ensure!(cfg!(target_os = "linux"), "--build-local requires Linux");
+    ensure!(
+        check_sandbox()? == SandboxCheck::Verified,
+        "could not verify the Linux build sandbox"
+    );
+    let prefix = dir.path.join("r");
+    runtime::private_dir(&prefix)?;
+    let work = output::Prefix::new(&dir.path)?;
+    let store = work.path.join("store");
+    let builds = work.path.join("builds");
+    runtime::private_dir(&store)?;
+    runtime::private_dir(&builds)?;
+    let closure = &resolved.closure;
+    let missing = mise_pkg::narinfo_path(&closure.outputs()[name])
+        .ok_or_else(|| eyre!("invalid output path"))?;
+    let plan = flake
+        .plan(closure, name, client, &store, &builds, |key| {
+            if key == missing {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            // No other miss may authorize another builder or upstream fetch.
+            fetch(key).map_err(io::Error::other)
+        })
+        .wrap_err("planning a local build with signed dependencies")?;
+    ensure!(
+        plan.builds() == [closure.drv_path.as_str()] && plan.fetches().is_empty(),
+        "only the selected package may be built locally"
+    );
+    let report = plan.execute_trusted(
+        &mut BuildCache::default(),
+        |_| -> io::Result<io::Empty> { Err(io::Error::other("upstream downloads are disabled")) },
+        &prefix,
+        &prefix,
+    )?;
+    Ok(report.relocation)
 }
 
 #[cfg(test)]

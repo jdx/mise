@@ -2,7 +2,7 @@
 //! and the right to execute a particular program are not.
 use super::super::{install::HttpStatus, roots};
 use super::runtime::{Runtime, private_dir};
-use eyre::{Result, ensure, eyre};
+use eyre::{Result, ensure};
 use mise_pkg::nix::{Client, Report};
 use mise_pkg_nix_build::{ClosurePlan, ResolvedInstallable, SubstitutionReceipt};
 use std::fs;
@@ -17,6 +17,18 @@ pub(super) struct Prefix {
 }
 
 impl Prefix {
+    pub(super) fn new(root: &Path) -> Result<Self> {
+        let dir = tempfile::Builder::new()
+            .prefix("")
+            .rand_bytes(roots::ID_LEN)
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(root)?;
+        Ok(Self {
+            path: dir.keep(),
+            retained: false,
+        })
+    }
+
     pub(super) fn retain(mut self, logical: &str) -> Result<()> {
         // GC discovery only. Never read this marker to authorize a replay.
         fs::File::create_new(self.path.join(".mise-flake-build"))?.write_all(logical.as_bytes())?;
@@ -53,6 +65,7 @@ fn cache_error(key: &str, err: io::Error) -> io::Error {
     err
 }
 
+/// Only a confirmed cache miss for the selected root returns None.
 pub(super) fn stage<R: Read>(
     resolved: &ResolvedInstallable,
     name: &str,
@@ -61,7 +74,7 @@ pub(super) fn stage<R: Read>(
     offline: bool,
     mut fetch: impl FnMut(&str) -> io::Result<R>,
     validate: impl FnOnce(&Report, &Path) -> Result<PathBuf>,
-) -> Result<(Prefix, PathBuf)> {
+) -> Result<Option<(Prefix, PathBuf)>> {
     let closure = &resolved.closure;
     let logical = &closure.outputs()[name];
     // Apps and builds share a receipt for a logical output,
@@ -77,15 +90,7 @@ pub(super) fn stage<R: Read>(
         receipt.is_some() || !offline,
         "missing signed flake {kind} receipt for {logical} in offline mode"
     );
-    let dir = tempfile::Builder::new()
-        .prefix("")
-        .rand_bytes(roots::ID_LEN)
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(root)?;
-    let dir = Prefix {
-        path: dir.keep(),
-        retained: false,
-    };
+    let dir = Prefix::new(root)?;
     let prefix = dir.path.join("r");
     private_dir(&prefix)?;
     let (report, pending) = match receipt {
@@ -94,11 +99,18 @@ pub(super) fn stage<R: Read>(
             None,
         ),
         None => {
-            let (report, receipt) = ClosurePlan::substitute_recorded(
-                closure, name, client, &cache.store, &prefix, &prefix,
+            let Some((report, receipt)) = ClosurePlan::substitute_recorded(
+                closure,
+                name,
+                client,
+                &cache.store,
+                &prefix,
+                &prefix,
                 |key| fetch(key).map_err(|err| cache_error(key, err)),
             )?
-            .ok_or_else(|| eyre!("{logical} is missing from the signed Nix cache. Local flake builders are not supported"))?;
+            else {
+                return Ok(None);
+            };
             (report, Some(receipt))
         }
     };
@@ -106,7 +118,7 @@ pub(super) fn stage<R: Read>(
     if let Some(receipt) = pending {
         cache.publish(&receipt)?;
     }
-    Ok((dir, path))
+    Ok(Some((dir, path)))
 }
 
 #[cfg(test)]

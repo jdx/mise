@@ -3,7 +3,7 @@ use super::output::{self, Prefix};
 use super::runtime;
 use super::{Config, Settings, SettingsExt, Target, evaluate};
 use crate::cmd::{RunningPidGuard, prepare_task_child, signal_child_tree};
-use eyre::{Result, WrapErr};
+use eyre::{Result, WrapErr, eyre};
 use mise_pkg::nix::Client;
 use mise_pkg_nix_build::{AppProgram, ResolvedInstallable};
 use std::io::{self, Read};
@@ -77,7 +77,13 @@ fn stage<R: Read>(
         offline,
         fetch,
         |report, prefix| Ok(app.path(report, prefix)?),
-    )?;
+    )?
+    .ok_or_else(|| {
+        eyre!(
+            "{} is missing from the signed Nix cache",
+            resolved.closure.outputs()[app.output()]
+        )
+    })?;
     Ok(Staged { _dir: dir, program })
 }
 

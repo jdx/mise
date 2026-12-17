@@ -266,7 +266,6 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("edit", Destructive),
     ("env", Read),
     ("flake", Read),
-    ("flake build", Write),
     ("flake resolve", Read),
     ("fmt", Write),
     ("generate", Read),
@@ -488,6 +487,10 @@ pub(crate) const UNCLASSIFIED: &[(&str, &str)] = &[
         "flake develop",
         "runs an arbitrary command in a flake development shell",
     ),
+    (
+        "flake build",
+        "can run a trusted package builder with --build-local",
+    ),
     ("flake run", "runs an application selected by a flake"),
     ("mcp", "serves tools that run tasks on request"),
     ("oci run", "runs an arbitrary command in a container"),
@@ -566,7 +569,7 @@ mod tests {
         assert_eq!(cmd("uninstall").effect, Some(Destructive));
         assert_eq!(cmd("ls").effect, Some(Read));
         assert_eq!(cmd("use").effect, Some(Write));
-        assert_eq!(cmd("flake").subcommands["build"].effect, Some(Write));
+        assert_eq!(cmd("flake").subcommands["build"].effect, None);
         // Nested commands are reached too.
         assert_eq!(
             cmd("plugins").subcommands["uninstall"].effect,

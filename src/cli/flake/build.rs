@@ -1,11 +1,10 @@
 use eyre::Result;
 
-/// [experimental] Build a local flake package from the signed Nix cache
+/// [experimental] Build a local flake package using the signed Nix cache
 ///
 /// Prints the absolute path of a private copy that remains available after
 /// mise exits. Each invocation creates a fresh copy. Requires a trusted flake
-/// on Linux or macOS. Missing outputs must be available from cache.nixos.org
-/// on first use. No local builders, hooks or result links are used.
+/// on Linux or macOS. No hooks or result links are used.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
@@ -23,6 +22,12 @@ pub(super) struct Build {
     /// Select one derivation output (defaults to out or the sole output)
     #[usage(long, value_name = "NAME")]
     output: Option<String>,
+
+    /// On Linux, allow the trusted package builder to run in Bubblewrap
+    /// if the signed cache lacks this output. Dependencies must be cached.
+    /// Requires an online cache lookup. Local results cannot be replayed.
+    #[usage(long)]
+    build_local: bool,
 }
 
 impl Build {
@@ -33,6 +38,7 @@ impl Build {
             config,
             self.reference.unwrap_or_default(),
             self.output,
+            self.build_local,
         )
         .await?;
         miseprintln!("{}", path.display());
