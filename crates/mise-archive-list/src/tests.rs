@@ -202,6 +202,82 @@ fn names_and_link_targets_count_against_what_a_list_keeps() {
     assert!(matches!(list(Format::Tar, &tar), Err(Error::TooLarge(_))));
 }
 
+#[test]
+fn tar_metadata_counts_against_the_budget() {
+    // Empty files whose pax records are 64 KiB each: no file contents to
+    // hash, but a megabyte and more of decoded stream.
+    let mut tar = Vec::new();
+    for index in 0..20 {
+        // "<length> comment=<value>\n", the length counting itself.
+        let body = format!(" comment={}\n", "c".repeat(64 * 1024));
+        let mut length = body.len();
+        while length != body.len() + length.to_string().len() {
+            length = body.len() + length.to_string().len();
+        }
+        let record = format!("{length}{body}");
+        tar.extend(ustar_entry(b'x', "pax", record.as_bytes()));
+        tar.extend(ustar_entry(b'0', &format!("empty-{index}"), b""));
+    }
+    tar.extend([0; 1024]);
+    let budget = |bytes| Budget {
+        bytes,
+        entries: MAX_ENTRIES,
+        text: MAX_LISTED_TEXT,
+    };
+    assert!(matches!(
+        list_within(Format::Tar, &tar, budget(1024 * 1024)),
+        Err(Error::TooLarge(_))
+    ));
+    assert_eq!(
+        list_within(Format::Tar, &tar, budget(2 * 1024 * 1024))
+            .unwrap()
+            .entries
+            .len(),
+        20
+    );
+}
+
+#[test]
+fn a_list_from_elsewhere_is_held_to_the_same_limits() {
+    let entry = |path: String| Entry {
+        path,
+        kind: Kind::Dir,
+        mode: None,
+        target: None,
+        sha256: None,
+        appledouble: false,
+    };
+    let with = |entries| ArchiveList {
+        v: VERSION,
+        format: "tar".into(),
+        sha256: String::new(),
+        entries,
+    };
+    assert!(with(vec![entry("a/".into())]).check_limits().is_ok());
+    let long = usize::try_from(MAX_LISTED_TEXT).unwrap() + 1;
+    assert!(matches!(
+        with(vec![entry("a".repeat(long))]).check_limits(),
+        Err(Error::TooLarge(_))
+    ));
+    assert!(matches!(
+        with(vec![entry(String::new()); MAX_ENTRIES + 1]).check_limits(),
+        Err(Error::TooLarge(_))
+    ));
+}
+
+/// One USTAR entry of type `flag`, with no end-of-archive blocks. jdx-tar's
+/// builder writes GNU headers and no pax headers, so a file entry is patched.
+fn ustar_entry(flag: u8, path: &str, contents: &[u8]) -> Vec<u8> {
+    let mut entry = tar_with(|b| file(b, path, 0o644, contents));
+    entry.truncate(entry.len() - 1024);
+    entry[156] = flag;
+    entry[257..265].copy_from_slice(b"ustar\x0000");
+    entry[148..156].fill(b' ');
+    let sum: u32 = entry[..512].iter().map(|&byte| u32::from(byte)).sum();
+    entry[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    entry
+}
+
 fn compress_for_test(format: Format, bytes: &[u8]) -> Vec<u8> {
     stand_in::compress_bytes(format, bytes.to_vec()).unwrap()
 }

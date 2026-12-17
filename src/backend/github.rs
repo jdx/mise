@@ -8427,7 +8427,9 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
 /// (`listed_install_tree` in `src/lockfile/generate.rs`). Each case installs a
 /// real artifact and its stand-in with the same code, and the two digests must
 /// agree.
-#[cfg(test)]
+// Tree digests are not taken on Windows (`install_tree::supported_for`): its
+// installs copy what other platforms link, and record where each copy came from.
+#[cfg(all(test, unix))]
 mod listed_tree_tests {
     use super::*;
     use crate::backend::static_helpers::test_tool_version;

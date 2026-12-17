@@ -17,6 +17,7 @@
 //! Only pure-Rust decoders are used, so the crate builds for
 //! `wasm32-unknown-unknown`.
 
+use std::cell::Cell;
 use std::io::{Cursor, Read};
 
 use serde::{Deserialize, Serialize};
@@ -277,9 +278,21 @@ pub fn list_checked(format: Format, artifact: &[u8], expected: &str) -> Result<A
 
 /// List `artifact`, read as `format`.
 pub fn list(format: Format, artifact: &[u8]) -> Result<ArchiveList, Error> {
-    let mut budget = Budget::for_artifact(artifact.len());
+    list_within(format, artifact, Budget::for_artifact(artifact.len()))
+}
+
+fn list_within(format: Format, artifact: &[u8], mut budget: Budget) -> Result<ArchiveList, Error> {
     let entries = if format.is_tar() {
-        list_tar(decoder(format, artifact)?, &mut budget)?
+        // jdx-tar reads headers and pax records before it yields an entry, so
+        // the whole decoded stream counts, not only file contents.
+        let exceeded = Cell::new(false);
+        let stream = Limited {
+            inner: decoder(format, artifact)?,
+            left: budget.bytes,
+            exceeded: &exceeded,
+        };
+        list_tar(stream, &mut budget)
+            .map_err(|err| if exceeded.get() { past_ratio() } else { err })?
     } else if format == Format::Zip {
         list_zip(artifact, &mut budget)?
     } else {
@@ -300,6 +313,49 @@ pub fn list(format: Format, artifact: &[u8]) -> Result<ArchiveList, Error> {
         sha256: sha256_hex(artifact),
         entries,
     })
+}
+
+impl ArchiveList {
+    /// Checks that the list is no larger than one [`list`] makes, so a list
+    /// read from elsewhere costs no more to use than one made here.
+    pub fn check_limits(&self) -> Result<(), Error> {
+        if self.entries.len() > MAX_ENTRIES {
+            return Err(Error::TooLarge(format!("more than {MAX_ENTRIES} entries")));
+        }
+        let mut budget = Budget::for_artifact(0);
+        for entry in &self.entries {
+            budget.charge_text(entry)?;
+        }
+        Ok(())
+    }
+}
+
+/// A reader that yields at most `left` bytes, and records in `exceeded` that
+/// it refused more, since the error it returns may reach the caller rewrapped.
+struct Limited<'a, R> {
+    inner: R,
+    left: u64,
+    exceeded: &'a Cell<bool>,
+}
+
+impl<R: Read> Read for Limited<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        match self.left.checked_sub(n as u64) {
+            Some(left) => {
+                self.left = left;
+                Ok(n)
+            }
+            None => {
+                self.exceeded.set(true);
+                Err(std::io::Error::other(past_ratio().to_string()))
+            }
+        }
+    }
+}
+
+fn past_ratio() -> Error {
+    Error::TooLarge(format!("unpacks to more than {MAX_RATIO} times its size"))
 }
 
 /// The decoded stream of `artifact`: the tar stream of a tar format, the file
@@ -414,13 +470,18 @@ impl Budget {
 
     /// Charges `entry`'s name and link target to what the list keeps.
     fn keep(&mut self, entry: Entry) -> Result<Entry, Error> {
+        self.charge_text(&entry)?;
+        Ok(entry)
+    }
+
+    fn charge_text(&mut self, entry: &Entry) -> Result<(), Error> {
         let len = entry.path.len() + entry.target.as_ref().map_or(0, String::len);
         self.text = self.text.checked_sub(len as u64).ok_or_else(|| {
             Error::TooLarge(format!(
                 "its names and link targets are longer than {MAX_LISTED_TEXT} bytes"
             ))
         })?;
-        Ok(entry)
+        Ok(())
     }
 
     fn entry(&mut self) -> Result<(), Error> {
@@ -447,9 +508,7 @@ fn hash(
         if n == 0 {
             break;
         }
-        budget.bytes = budget.bytes.checked_sub(n as u64).ok_or_else(|| {
-            Error::TooLarge(format!("unpacks to more than {MAX_RATIO} times its size"))
-        })?;
+        budget.bytes = budget.bytes.checked_sub(n as u64).ok_or_else(past_ratio)?;
         if sidecar && head.len() < 4 {
             let take = (4 - head.len()).min(n);
             head.extend_from_slice(&buf[..take]);

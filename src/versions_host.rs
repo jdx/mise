@@ -192,10 +192,13 @@ static ARCHIVE_LIST_HOSTS: &[&str] = include!(concat!(env!("OUT_DIR"), "/archive
 
 /// Whether mise may ask mise-versions to list the artifact at `url`: one on
 /// GitHub or on a host the aqua registry downloads from, over https, with no
-/// login or port, and not from a repository in `versions_host_exclude`. Others
-/// may be private, and their URLs are never sent.
+/// login, port, query or fragment, and not from a repository in
+/// `versions_host_exclude`. Others may be private, and their URLs are never
+/// sent: a query is how a signed URL carries its credential.
 pub(crate) fn may_list_artifact(url: &str) -> bool {
-    mise_archive_list::allowed_url(url, ARCHIVE_LIST_HOSTS) && !github_url_excluded(url)
+    !url.contains(['?', '#'])
+        && mise_archive_list::allowed_url(url, ARCHIVE_LIST_HOSTS)
+        && !github_url_excluded(url)
 }
 
 /// Whether `url` is a github.com download of a repository that
@@ -283,6 +286,7 @@ fn parse_archive_list(
     format: mise_archive_list::Format,
 ) -> eyre::Result<mise_archive_list::ArchiveList> {
     let list: mise_archive_list::ArchiveList = serde_json::from_str(body)?;
+    list.check_limits()?;
     eyre::ensure!(
         list.v == mise_archive_list::VERSION,
         "list format v{}",
@@ -338,6 +342,13 @@ mod tests {
         assert!(!may_list_artifact(
             "http://github.com/o/r/releases/download/v1/x.tar.gz"
         ));
+        // A signed URL carries its credential in the query.
+        assert!(!may_list_artifact(
+            "https://github.com/o/r/releases/download/v1/x.tar.gz?token=secret"
+        ));
+        assert!(!may_list_artifact(
+            "https://dl.k8s.io/release/v1.30.0/bin/linux/amd64/kubectl#frag"
+        ));
     }
 
     #[test]
@@ -358,6 +369,14 @@ mod tests {
         assert!(parse_archive_list(r#"{"status":"queued"}"#, &list.sha256, format).is_err());
         let newer = body.replacen("\"v\":1", "\"v\":2", 1);
         assert!(parse_archive_list(&newer, &list.sha256, format).is_err());
+        // No larger than a list mise would make itself.
+        let huge = body.replacen(
+            "\"path\":\"\"",
+            &format!("\"path\":\"{}\"", "a".repeat(17 << 20)),
+            1,
+        );
+        assert!(huge.len() > 17 << 20);
+        assert!(parse_archive_list(&huge, &list.sha256, format).is_err());
     }
 
     #[test]
