@@ -44,6 +44,7 @@ include = [
   "/README.md",
   "/build.rs",
   "/build/**/*.rs",
+  "/build/utf8.manifest",
   "/completions/*",
   # build.rs packs the docs into mise's own skill (build/agent_docs)
   "/docs/**/*.md",
