@@ -46,6 +46,9 @@ assert_succeed 'mise dot sync'
 printf 'local-note\n' >"$second/.box/note"
 printf 'local-secret\n' >"$second/.box/auth.json"
 printf 'local-data\n' >"$second/.box/data.json"
+mkdir -p "$second/.box/sub"
+printf 'kept\n' >"$second/.box/sub/keep.txt"
+printf 'dropped\n' >"$second/.box/sub/drop.txt"
 assert_succeed 'b dot sync --fetch-only'
 assert_fail 'b dot pull --yes' paused
 
@@ -54,8 +57,14 @@ cat >"$second/.config/mise/config.toml" <<TOML
 [dotfiles]
 "~/.box/auth.json" = { mode = "track", enabled = false }
 "~/.box/data.json" = { mode = "track", enabled = false }
+"~/.box/sub" = { mode = "track", enabled = false }
+"~/.box/sub/keep.txt" = { mode = "track" }
 TOML
 assert_succeed "b dot save"
 assert "git --git-dir=$second/.local/state/mise/history/repo.git show HEAD:home/.box/note" 'local-note'
 assert_fail "git --git-dir=$second/.local/state/mise/history/repo.git cat-file -e HEAD:home/.box/auth.json"
 assert_fail "git --git-dir=$second/.local/state/mise/history/repo.git cat-file -e HEAD:home/.box/data.json"
+# A file enabled beneath a disabled directory is its own declaration and
+# still saves; its disabled siblings do not.
+assert "git --git-dir=$second/.local/state/mise/history/repo.git show HEAD:home/.box/sub/keep.txt" 'kept'
+assert_fail "git --git-dir=$second/.local/state/mise/history/repo.git cat-file -e HEAD:home/.box/sub/drop.txt"

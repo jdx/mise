@@ -545,20 +545,29 @@ impl TrackedSet {
     /// either.
     pub(crate) fn keep_local_out(&mut self) {
         let local = self.local.clone();
-        self.exclude_paths(&local);
-    }
-
-    /// Drop entries at or under `paths` and exclude them from the entries
-    /// above them, so no walk captures them.
-    pub(crate) fn exclude_paths(&mut self, local: &[PathBuf]) {
         if local.is_empty() {
             return;
         }
         self.entries
             .retain(|entry| !local.iter().any(|path| entry.path.starts_with(path)));
+        self.exclude_paths(&local);
+    }
+
+    /// Exclude `paths` from the entries above them, so no walk captures them.
+    /// Entries at or under them stay: an entry enabled beneath a disabled
+    /// directory is its own declaration. `paths` are normalized, so an entry
+    /// reached through a symlinked ancestor is matched by its resolved path too.
+    pub(crate) fn exclude_paths(&mut self, local: &[PathBuf]) {
+        if local.is_empty() {
+            return;
+        }
         for entry in &mut self.entries {
+            let resolved = normalize_target(&entry.path);
             for path in local {
-                let Ok(relative) = path.strip_prefix(&entry.path) else {
+                let Ok(relative) = path
+                    .strip_prefix(&entry.path)
+                    .or_else(|_| path.strip_prefix(&resolved))
+                else {
                     continue;
                 };
                 if relative.as_os_str().is_empty() {
