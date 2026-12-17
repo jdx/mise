@@ -412,6 +412,7 @@ if [[ $cur_version != "$latest_version" ]]; then
 	MISE_BREW_METADATA_VERSION=""
 	MISE_BOOTSTRAP_VERSION=""
 	MISE_LSP_VERSION=""
+	MISE_ARCHIVE_LIST_VERSION=""
 
 	# Publish in dependency order: mise-cache-core, mise-sigstore, vfox and
 	# mise-util need mise-tls, mise-settings needs mise-cache-core, and
@@ -441,6 +442,12 @@ if [[ $cur_version != "$latest_version" ]]; then
 	# mise-lsp has no workspace dependencies: mise hands it the schema at run time.
 	bump_and_publish_subcrate "mise-lsp" "crates/mise-lsp" "MISE_LSP_VERSION"
 	cargo add -p mise "mise-lsp@$MISE_LSP_VERSION"
+
+	# mise-archive-list has no workspace dependencies. mise uses it at run time
+	# and from build.rs, so both requirements follow the published version.
+	bump_and_publish_subcrate "mise-archive-list" "crates/mise-archive-list" "MISE_ARCHIVE_LIST_VERSION"
+	cargo add -p mise "mise-archive-list@$MISE_ARCHIVE_LIST_VERSION"
+	cargo add -p mise --build "mise-archive-list@$MISE_ARCHIVE_LIST_VERSION"
 
 	# mise-settings re-exports TaskOutput from mise-config, so mise-config and its only
 	# workspace dependency, mise-bootstrap, publish first.
