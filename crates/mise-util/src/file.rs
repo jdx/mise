@@ -3664,11 +3664,20 @@ fn copy_hard_link_target(
         .write(true)
         .create_new(true)
         .open(&output)?;
-    let copied = std::io::copy(&mut (&mut source_file).take(limit), &mut output_file)?;
-    let meta = source_file.metadata()?;
-    output_file.set_permissions(meta.permissions())?;
-    output_file.set_modified(meta.modified()?)?;
-    Ok(copied)
+    let result = (|| {
+        let copied = std::io::copy(&mut (&mut source_file).take(limit), &mut output_file)?;
+        let meta = source_file.metadata()?;
+        output_file.set_permissions(meta.permissions())?;
+        output_file.set_modified(meta.modified()?)?;
+        Ok(copied)
+    })();
+    // A copy that failed partway is not left behind, where another copy could take it for
+    // the whole file. Closed first: Windows does not remove an open file.
+    drop(output_file);
+    if result.is_err() {
+        let _ = fs::remove_file(&output);
+    }
+    result
 }
 
 /// Whether `path` names an AppleDouble sidecar (`._<name>`), which bsdtar on macOS writes to
