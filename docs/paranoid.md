@@ -134,13 +134,22 @@ command. After the session, `cd` into the project makes
 even though you never ran a task.
 
 If you run coding agents in projects you have trusted, turn on the `config`
-category in global config. `add` keeps any categories you already turned on:
+category in global config. `add` keeps categories you listed in an array or
+set to `true`:
 
 ```sh
 mise settings add paranoid config
 ```
 
-With it, the edit makes the file untrusted, and `mise hook-env` and `mise run`
+If `paranoid` is a single name such as `"plugins"`, `add` replaces it, so write
+the full list instead, for example `mise settings paranoid=config,plugins`. If
+`MISE_PARANOID` is set in your environment, it overrides the global setting
+rather than adding to it, so list every category you want there too:
+`MISE_PARANOID=config,plugins`.
+
+A project covered by [`trusted_config_paths`](/configuration/settings.html#trusted_config_paths)
+stays trusted by path even with `config` on, so remove every entry that covers
+it first. With that done, the edit makes the file untrusted, and `mise hook-env` and `mise run`
 refuse to load it until you read it and run `mise trust`. Keep `[tools]`-only
 edits in mind: they need the same re-approval, because trust is bound to the
 whole file. Making the agent's sandbox read-only for `mise.toml` and

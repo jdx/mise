@@ -38,7 +38,8 @@ repository's config can run code.
   commands through `mise activate`, outside the sandbox. If you run coding agents
   in projects you have trusted, turn on
   [`paranoid = ["config"]`](/paranoid.html#coding-agents) so an edit needs your
-  approval again.
+  approval again. A project covered by `trusted_config_paths` stays trusted by
+  path even with this setting, so remove every entry that covers it first.
 - **Tools and plugins.** Choose tools, packages, and asdf or vfox plugins from
   sources you trust. Plugins and install scripts can run with your permissions
   during installation, before you ever run the tool.
