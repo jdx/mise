@@ -486,6 +486,7 @@ async fn record_install_tree(
         let artifacts =
             download_locked_artifacts(&tv.request, info, &dir.path().join("artifacts")).await?;
         backend.unpack_artifacts(tv, &target, &artifacts, &dest)?;
+        ensure_layout_as_on_target()?;
         let rule = crate::install_tree::Rule::for_target(&target);
         eyre::Ok((crate::install_tree::digest(&dest, rule)?, None))
     };
@@ -504,6 +505,18 @@ async fn record_install_tree(
             target.to_key()
         ),
     }
+}
+
+/// Fail when the install just laid out for a Windows target missed a file it
+/// looked for by name while one whose name differs only in case is there:
+/// Windows finds it whatever the case, so an install there would leave other
+/// files ([`crate::backend::static_helpers::exists`]).
+fn ensure_layout_as_on_target() -> eyre::Result<()> {
+    eyre::ensure!(
+        !crate::backend::static_helpers::unpack_depends_on_case(),
+        "laying the install out for Windows looks up a name by case, which Windows does not tell apart"
+    );
+    Ok(())
 }
 
 /// Whether mise-versions may be asked to list `info`'s artifacts: none is
@@ -612,6 +625,7 @@ async fn listed_install_tree(
                 !crate::backend::static_helpers::unpack_read_contents(),
                 "laying the install out reads file contents, which the lists do not have"
             );
+            ensure_layout_as_on_target()?;
             crate::install_tree::digest_listed(dest, &lists, rule)
         });
     match digest {

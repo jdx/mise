@@ -44,8 +44,10 @@
 //!   digest is recorded, and the tool is not verified on Windows.
 //! - a directory and anything else, as above.
 //!
-//! A name Windows cannot give a file (a reserved character, a trailing dot or
-//! space, not Unicode) and two paths that differ only in case are refused too:
+//! A name Windows cannot give a file (a reserved character or device name, a
+//! trailing dot or space, not Unicode) and two paths that differ only in case
+//! are refused too, as is a layout that finds a file only by ignoring case
+//! (`crate::backend::static_helpers::exists`):
 //! unpacking them on Windows does not leave the same files. mise's records of
 //! the install are left out whether or not they look executable. mise on
 //! Windows records digests only for Windows targets: it cannot make the
@@ -293,7 +295,9 @@ pub(crate) fn digest(root: &Path, rule: Rule) -> Result<String> {
 /// artifacts `lists` describe (see [`mise_archive_list::stand_in`]): each file
 /// holds a placeholder, and counts as the contents the list gives for it. The
 /// record of where a `.mise-bins` copy came from, which a Windows install
-/// writes ([`crate::backend::mise_bins`]), is hashed as it is.
+/// writes ([`crate::backend::mise_bins`]), holds no placeholder and is hashed
+/// as it is; a file of that name the artifact brings holds one, and counts as
+/// the list says.
 pub(crate) fn digest_listed(
     root: &Path,
     lists: &[mise_archive_list::ArchiveList],
@@ -301,16 +305,23 @@ pub(crate) fn digest_listed(
 ) -> Result<String> {
     digest_with(root, rule, &|path| {
         use std::io::Read;
-        if crate::backend::mise_bins::is_source_record(path) {
-            return crate::hash::file_hash_sha256(path, None);
-        }
         let mut contents = Vec::new();
         std::fs::File::open(path)?
             .take(mise_archive_list::PLACEHOLDER_MAX_LEN as u64 + 1)
             .read_to_end(&mut contents)?;
-        mise_archive_list::placeholder_index(&contents)
-            .and_then(|(artifact, entry)| lists.get(artifact)?.entries.get(entry)?.sha256.clone())
-            .ok_or_else(|| eyre::eyre!("{} does not come from the artifacts", path.display()))
+        match mise_archive_list::placeholder_index(&contents) {
+            Some((artifact, entry)) => lists
+                .get(artifact)
+                .and_then(|list| list.entries.get(entry)?.sha256.clone())
+                .ok_or_else(|| eyre::eyre!("{} does not come from the artifacts", path.display())),
+            None if crate::backend::mise_bins::is_source_record(path) => {
+                crate::hash::file_hash_sha256(path, None)
+            }
+            None => Err(eyre::eyre!(
+                "{} does not come from the artifacts",
+                path.display()
+            )),
+        }
     })
 }
 
@@ -426,12 +437,23 @@ impl Walk<'_> {
     }
 }
 
+/// Device names Windows reserves, with or without an extension.
+const WINDOWS_DEVICES: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
 /// Fail on a name Windows cannot give a file: one that is not Unicode, holds
-/// a character Windows reserves, or ends in a space or a dot, which Windows
-/// drops. An install there would not have the file under that name.
+/// a character Windows reserves, ends in a space or a dot, which Windows
+/// drops, or names a device (`NUL`, `CON.txt`). An install there would not
+/// have the file under that name.
 fn ensure_windows_name(name: &std::ffi::OsStr, relative: &Path) -> Result<()> {
     let allowed = name.to_str().is_some_and(|name| {
-        !name.ends_with([' ', '.'])
+        let stem = name.split('.').next().unwrap_or(name).trim_end();
+        !WINDOWS_DEVICES
+            .iter()
+            .any(|device| stem.eq_ignore_ascii_case(device))
+            && !name.ends_with([' ', '.'])
             && !name.chars().any(|c| {
                 c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
             })
@@ -824,6 +846,9 @@ mod tests {
             }),
             ("a backslash", |root| {
                 write(&root.join("share/a\\b"), "x", 0o644)
+            }),
+            ("a device name", |root| {
+                write(&root.join("share/nul.txt"), "x", 0o644)
             }),
             ("a trailing dot", |root| {
                 write(&root.join("share/doc."), "x", 0o644)

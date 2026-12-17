@@ -560,6 +560,7 @@ pub(crate) fn for_target<T>(target: &PlatformTarget, f: impl FnOnce() -> T) -> T
     }
     let _restore = Restore(UNPACK_TARGET.with(|current| current.replace(Some(target.clone()))));
     READ_CONTENTS.with(|read| read.set(false));
+    FOLDED_CASE.with(|folded| folded.set(false));
     // Every install removes AppleDouble sidecars, macOS after folding their
     // attributes in. Here they are only removed, on every host: the digest
     // holds no attributes, and a stand-in's are made up.
@@ -575,6 +576,9 @@ thread_local! {
     /// Whether the last [`for_target`] on this thread read a file's contents
     /// to decide how to lay the install out ([`is_executable`]).
     static READ_CONTENTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the last [`for_target`] on this thread looked up a path that
+    /// this host's filesystem, unlike Windows', tells apart by case ([`exists`]).
+    static FOLDED_CASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether the files being unpacked are laid out for Windows: inside
@@ -601,6 +605,48 @@ pub(crate) fn is_executable(path: &Path) -> bool {
     }
     READ_CONTENTS.with(|read| read.set(true));
     file::has_shebang(path)
+}
+
+/// Whether `path` exists, as the install steps that pick a layout by name ask
+/// it. Windows finds a file whatever the case of its name, and Linux does not,
+/// so when laying out an install for Windows on such a host, a missing `path`
+/// with a differently cased match is noted ([`unpack_depends_on_case`]): an
+/// install on Windows would find it and lay the files out otherwise.
+pub(crate) fn exists(path: &Path) -> bool {
+    if path.exists() {
+        return true;
+    }
+    if unpacks_for_windows() && has_case_variant(path) {
+        FOLDED_CASE.with(|folded| folded.set(true));
+    }
+    false
+}
+
+/// Whether the first component of `path` that is missing has an entry in its
+/// directory whose name differs from it only in case.
+fn has_case_variant(path: &Path) -> bool {
+    let Some(missing) = path.ancestors().take_while(|p| !p.exists()).last() else {
+        return false;
+    };
+    let (Some(dir), Some(name)) = (missing.parent(), missing.file_name()) else {
+        return false;
+    };
+    let name = name.to_string_lossy();
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            let entry = entry.file_name();
+            entry.to_string_lossy().eq_ignore_ascii_case(&name) && entry != name.as_ref()
+        })
+}
+
+/// Whether the last [`for_target`] on this thread laid the install out by a
+/// name this host tells apart by case and Windows does not ([`exists`]): the
+/// files would not be the ones an install on Windows leaves.
+pub(crate) fn unpack_depends_on_case() -> bool {
+    FOLDED_CASE.with(|folded| folded.get())
 }
 
 /// Whether the last [`for_target`] on this thread chose part of the layout by
@@ -1335,7 +1381,7 @@ fn archive_bin_search_dir(install_path: &Path, explicit_bin_path: Option<&Path>)
         return dir.to_path_buf();
     }
     let bin_dir = install_path.join("bin");
-    if bin_dir.is_dir() {
+    if exists(&bin_dir) && bin_dir.is_dir() {
         bin_dir
     } else {
         install_path.to_path_buf()
@@ -1387,7 +1433,7 @@ fn auto_clean_single_archive_binary(dir: &Path, tool_name: &str) -> eyre::Result
         return Ok(());
     }
     let dest = dir.join(&cleaned_name);
-    if dest.exists() {
+    if exists(&dest) {
         return Ok(());
     }
     file::rename(path, &dest)?;
@@ -1399,7 +1445,7 @@ fn auto_clean_single_archive_binary(dir: &Path, tool_name: &str) -> eyre::Result
 fn make_configured_bin_executable(search_dir: &Path, bin_name: &str) -> Result<()> {
     ensure_safe_relative_bin_path("bin", bin_name)?;
     let bin_path = search_dir.join(bin_name);
-    if bin_path.is_file() {
+    if exists(&bin_path) && bin_path.is_file() {
         file::make_executable(bin_path)?;
     }
     Ok(())
@@ -1641,14 +1687,14 @@ pub(crate) fn rename_executable_in_dir(
 
     // Check if target already exists before iterating
     // (read_dir order is non-deterministic, so we must check first)
-    if target_path.is_file() && is_executable(&target_path) {
+    if exists(&target_path) && target_path.is_file() && is_executable(&target_path) {
         return Ok(());
     }
 
     // Check for stripped macOS .app bundle (Contents/MacOS at root level)
     // This happens when auto-strip removes the .app wrapper directory
     let contents_macos = dir.join("Contents").join("MacOS");
-    if contents_macos.is_dir() {
+    if exists(&contents_macos) && contents_macos.is_dir() {
         // Rename within Contents/MacOS instead of moving to root
         let target_in_macos = contents_macos.join(new_name);
         if rename_executable_in_app_bundle(&contents_macos, &target_in_macos, tool_name)? {
@@ -1662,7 +1708,7 @@ pub(crate) fn rename_executable_in_dir(
             let dir_name = entry.file_name().unwrap().to_string_lossy();
             if dir_name.ends_with(".app") {
                 let macos_dir = entry.join("Contents").join("MacOS");
-                if macos_dir.is_dir() {
+                if exists(&macos_dir) && macos_dir.is_dir() {
                     // Try to rename executable inside the .app bundle
                     if rename_executable_in_app_bundle(&macos_dir, &target_path, tool_name)? {
                         return Ok(());
@@ -1972,7 +2018,7 @@ fn finish_rename(dir: &Path, path: &Path, file_name: &str, target: &str) -> eyre
     if path == target_path {
         return Ok(());
     }
-    if target_path.exists() {
+    if exists(&target_path) {
         bail!(
             "rename_exe: cannot rename '{}' to '{}': target already exists. \
              Check for duplicate or overlapping rename_exe mappings.",

@@ -838,8 +838,11 @@ Windows gives files an install there would lay out differently, `mise lock`
 records no digest for that entry, and the tool is not verified on Windows:
 
 - a symlink to a directory, to nothing, or out of the install;
-- two paths that differ only in case;
-- a name Windows doesn't allow, such as one with a `:` or a trailing dot.
+- two paths that differ only in case, or a layout that finds a file only by
+  ignoring case (a `Bin` directory, or `filter_bins` naming `TOOL.exe` for
+  `tool.exe`), which Windows would find and another host does not;
+- a name Windows doesn't allow, such as one with a `:`, a trailing dot, or a
+  device name like `NUL` or `CON.txt`.
 
 For a public artifact, `mise lock` first asks
 [mise-versions](/configuration/settings.html#use_versions_host) for the list of

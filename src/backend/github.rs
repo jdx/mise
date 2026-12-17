@@ -3121,15 +3121,16 @@ impl UnifiedGitBackend {
             return Ok(vec![tv.install_path().join(&bin_path)]);
         }
 
+        let exists = crate::backend::static_helpers::exists;
         let bin_path = tv.install_path().join("bin");
-        if bin_path.exists() {
+        if exists(&bin_path) {
             return Ok(vec![bin_path]);
         }
 
         // Check for macOS .app bundle structure at root (happens when auto-strip removed .app wrapper)
         // Look for Contents/MacOS/ which indicates a stripped .app bundle
         let contents_macos = tv.install_path().join("Contents").join("MacOS");
-        if contents_macos.is_dir() {
+        if exists(&contents_macos) && contents_macos.is_dir() {
             return Ok(vec![contents_macos]);
         }
 
@@ -3154,14 +3155,14 @@ impl UnifiedGitBackend {
                     let path_str = path.file_name().unwrap_or_default().to_string_lossy();
                     if path_str.ends_with(".app") {
                         let macos_dir = path.join("Contents").join("MacOS");
-                        if macos_dir.is_dir() {
+                        if exists(&macos_dir) && macos_dir.is_dir() {
                             paths.push(macos_dir);
                             continue;
                         }
                     }
                     // Check for {subdir}/bin
                     let sub_bin_path = path.join("bin");
-                    if sub_bin_path.exists() {
+                    if exists(&sub_bin_path) {
                         paths.push(sub_bin_path);
                     } else {
                         // Check for executables directly in subdir (e.g., tusd_darwin_arm64/tusd)
@@ -4063,7 +4064,7 @@ impl UnifiedGitBackend {
             let mut found = false;
             for dir in &src_dirs {
                 let src = dir.join(&bin_name);
-                if src.exists() {
+                if crate::backend::static_helpers::exists(&src) {
                     let dst = symlink_dir.join(&bin_name);
                     if !dst.exists() {
                         super::mise_bins::link(&src, &dst)?;
@@ -8769,6 +8770,64 @@ mod listed_tree_tests {
                 reads,
                 "{key}"
             );
+        }
+    }
+
+    /// A `.mise-bins/.<name>.source` the artifact brings is one of its files,
+    /// counted as the list says, unlike the record a Windows install writes.
+    #[test]
+    fn a_source_record_from_the_artifact_counts_as_listed() {
+        let artifact = [(
+            "tool.zip",
+            dos_zip(&[
+                ("tool-1.0.0/bin/tool.exe", b"MZ tool"),
+                (
+                    "tool-1.0.0/.mise-bins/.tool.exe.source",
+                    b"from the archive",
+                ),
+            ]),
+        )];
+        assert_same("windows-x64", &[], &artifact);
+        assert_same("linux-x64", &[], &artifact);
+    }
+
+    /// A file in a zip: its path and contents.
+    type ZipFile<'a> = (&'a str, &'a [u8]);
+
+    /// Windows finds `Bin` when asked for `bin`, and `tool.exe` when asked
+    /// for `TOOL.exe`; Linux does not, so a layout that depends on it is
+    /// noticed, and `mise lock` records no Windows digest for it.
+    #[test]
+    fn a_layout_that_depends_on_case_is_noticed() {
+        let backend = UnifiedGitBackend::from_arg(BackendArg::from("github:test/repo"));
+        let cases: [(&[ZipFile], &str); 3] = [
+            (&[("tool-1.0.0/Bin/tool.exe", b"MZ")], "tool.exe"),
+            (&[("tool-1.0.0/bin/tool.exe", b"MZ")], "TOOL.exe"),
+            (&[("tool-1.0.0/bin/tool.exe", b"MZ")], "tool.exe"),
+        ];
+        for (index, (files, bins)) in cases.into_iter().enumerate() {
+            let tv = test_tool_version(&backend, "1.0.0", &[("filter_bins", bins)]);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("0/tool.zip");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, dos_zip(files)).unwrap();
+            for key in ["windows-x64", "linux-x64"] {
+                let target = PlatformTarget::new(crate::platform::Platform::parse(key).unwrap());
+                backend
+                    .unpack_artifacts(
+                        &tv,
+                        &target,
+                        std::slice::from_ref(&path),
+                        &dir.path().join(key),
+                    )
+                    .unwrap();
+                let expected = key == "windows-x64" && index < 2;
+                assert_eq!(
+                    crate::backend::static_helpers::unpack_depends_on_case(),
+                    expected,
+                    "{key} {files:?} {bins}"
+                );
+            }
         }
     }
 
