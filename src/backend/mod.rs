@@ -69,6 +69,9 @@ pub(crate) mod jq;
 pub(crate) mod lock_scratch;
 mod lookup;
 pub mod mise_bins;
+pub(crate) mod nix_backend;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use nix_backend::NixStoreRemoval;
 pub(crate) mod npm;
 pub(crate) mod npm_provenance;
 pub(crate) mod npm_registry;
@@ -3651,6 +3654,7 @@ pub trait Backend: Debug + Send + Sync {
             && env::install_path_category(&install_path) == env::InstallPathCategory::System;
         let was_incomplete = !dryrun && install_state::is_incomplete(tv.ba(), &tv.state_key());
         if !dryrun && !keep_marker {
+            self.check_install_resources(tv)?;
             // A removal in progress leaves a directory that is not the install it was, which a
             // check that takes no lock must not read as complete; the marker is cleared below.
             install_state::mark_incomplete(tv.ba(), &tv.state_key())?;
@@ -3675,6 +3679,9 @@ pub trait Backend: Debug + Send + Sync {
             }
         };
         if !removed_with_sudo {
+            if !dryrun && !keep_marker {
+                self.cleanup_install_resources(tv)?;
+            }
             rmdir(&install_path)?;
         }
         if !dryrun {
@@ -3789,6 +3796,18 @@ pub trait Backend: Debug + Send + Sync {
         ))
     }
 
+    /// Check that private resources can be retired before changing the
+    /// installed state of a locked slot.
+    fn check_install_resources(&self, _tv: &ToolVersion) -> eyre::Result<()> {
+        Ok(())
+    }
+
+    /// Release private resources on uninstall, replacement or retry.
+    /// The slot is locked and marked incomplete.
+    fn cleanup_install_resources(&self, _tv: &ToolVersion) -> eyre::Result<()> {
+        Ok(())
+    }
+
     fn create_install_dirs(&self, tv: &ToolVersion) -> eyre::Result<()> {
         // Mark first: a check that takes no lock (the work list `mise install` builds, which
         // drops what it finds installed) reads a directory without a marker as complete, and
@@ -3797,7 +3816,10 @@ pub trait Backend: Debug + Send + Sync {
         // refuses as a path; the marker sits in a directory named for the same version, so its
         // write is what reports it, naming the path.
         let was_incomplete = install_state::is_incomplete(tv.ba(), &tv.state_key());
+        self.check_install_resources(tv)?;
         install_state::mark_incomplete(tv.ba(), &tv.state_key())?;
+        // An incompatible install may be replaced without a prior uninstall.
+        self.cleanup_install_resources(tv)?;
         let made = make_install_dirs(tv);
         // The marker is shared by every install of this tool version, so a setup that failed
         // without leaving a directory (an explicit destination that cannot be created) must not
@@ -3809,6 +3831,12 @@ pub trait Backend: Debug + Send + Sync {
     }
     fn cleanup_install_dirs_on_error(&self, tv: &ToolVersion) {
         if !Settings::get().always_keep_install {
+            // Preserve the incomplete slot and its recovery link if retiring
+            // a private copy fails. The next attempt can then retry safely.
+            if let Err(err) = self.cleanup_install_resources(tv) {
+                warn!("could not clean up resources for {}: {err:#}", tv.style());
+                return;
+            }
             let install_path = tv.install_path();
             let install_removed = remove_all_with_warning(&install_path).is_ok()
                 && matches!(

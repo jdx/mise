@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+
+# Selection and locks need neither a Nix installation nor a running cache.
+export MISE_EXPERIMENTAL=0
+export MISE_LOCKFILE=1
+cat <<'TOML' >mise.toml
+[tools]
+"nix:jq" = "1.8.2"
+TOML
+
+assert_succeed "mise ls"
+assert_fail_contains "MISE_OFFLINE=1 mise install" "the nix backend is experimental"
+
+export MISE_EXPERIMENTAL=1
+detect_platform
+if [[ $MISE_PLATFORM != linux-x64 && $MISE_PLATFORM != macos-arm64 ]]; then
+  assert_fail_contains "MISE_OFFLINE=1 mise install" "no indexed Nix output"
+  exit 0
+fi
+
+assert "MISE_CACHE_DIR=$PWD/cold MISE_OFFLINE=1 mise ls-remote nix:jq" "1.8.2"
+assert "MISE_CACHE_DIR=$PWD/cold MISE_OFFLINE=1 mise latest nix:jq" "1.8.2"
+assert_contains "mise ls-remote nix:jq" "1.8.2"
+# Repeated listings must still respect the experimental gate.
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise ls-remote nix:jq" "the nix backend is experimental"
+assert_fail_contains "MISE_OFFLINE=1 mise install nix:missing@1" "no indexed Nix output"
+if [[ $MISE_PLATFORM == linux-x64 ]]; then
+  assert_contains "mise ls-remote nix:shfmt" "3.14.1"
+else
+  assert_fail_contains "mise ls-remote nix:shfmt" "no indexed Nix output"
+fi
+# Both entries are available offline, and only the native one may install.
+MISE_OFFLINE=1 mise lock --platform linux-x64,macos-arm64
+assert_contains "cat mise.lock" "platforms.linux-x64"
+assert_contains "cat mise.lock" "platforms.macos-arm64"
+assert_contains "cat mise.lock" "https://cache.nixos.org/wm7v59a2lhj1w2k8jz53spcs1iizm9lv.narinfo"
+assert_contains "cat mise.lock" "sha256:57722649279ae2214a30019ca5abd626fe682fe9445f411ecea380053233babb"
+assert_contains "cat mise.lock" "https://cache.nixos.org/m3y7hqmy20nd1ps6qy8410a326255bf0.narinfo"
+assert_contains "cat mise.lock" "sha256:a5eb58bdb04e11ea5282252fa870c658e968b069d8ba739f8f12af201499f292"
+assert_succeed "MISE_OFFLINE=1 mise install --locked --dry-run"
+assert_fail_contains "MISE_SYSTEM_DATA_DIR=$PWD/system MISE_OFFLINE=1 mise install --system nix:jq@1.8.2" "private user install"
+assert_fail_contains "MISE_OFFLINE=1 mise install --shared $PWD/shared nix:jq@1.8.2" "private user install"
+assert_fail_contains "MISE_NIX_ROOT=/nix MISE_OFFLINE=1 mise install --locked" "outside /nix"
+assert_fail_contains "MISE_NIX_ROOT=/very-long-private-installation-path-which-cannot-fit MISE_OFFLINE=1 mise install --locked" "such as /mise"
+# A custom store can serve more than one data directory.
+mkdir -p managed
+assert_fail_contains "MISE_DATA_DIR=$PWD/managed MISE_NIX_ROOT=$PWD/managed/shared MISE_OFFLINE=1 mise install --locked" "outside the mise data directory"
+assert_fail_contains "MISE_DATA_DIR=$PWD/managed MISE_NIX_ROOT=$PWD/managed/shared mise implode --dry-run" "Move the custom Nix store"
+sed 's/cache.nixos.org/other.invalid/g' mise.lock >bad.lock
+mv bad.lock mise.lock
+assert_fail_contains "MISE_OFFLINE=1 mise install --locked --dry-run" "must pin the Nix cache URL and checksum"

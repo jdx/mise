@@ -7183,6 +7183,7 @@ dependencies = [
  "mise-interactive-config",
  "mise-lsp",
  "mise-oci",
+ "mise-pkg",
  "mise-settings",
  "mise-system",
  "mise-tls",
@@ -7219,6 +7220,7 @@ dependencies = [
  "rmp-serde",
  "rops",
  "rust-embed",
+ "rustix 1.1.6",
  "same-file",
  "self-replace",
  "semver",
@@ -7242,6 +7244,7 @@ dependencies = [
  "test-log",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "toml 1.2.3+spec-1.1.0",
  "toml_edit 0.25.21+spec-1.1.0",
  "toml_writer",
@@ -7460,6 +7463,68 @@ dependencies = [
  "tokio-util",
  "url",
  "walkdir 3.1.1",
+ "zstd",
+]
+
+[[package]]
+name = "mise-pkg"
+version = "0.0.2"
+source = "git+https://github.com/jdx/mise-pkg?rev=7d5f6915e65d4b0a109cfbb31349fed77549e44a#7d5f6915e65d4b0a109cfbb31349fed77549e44a"
+dependencies = [
+ "getrandom 0.4.4",
+ "mise-pkg-core",
+ "mise-pkg-index",
+ "mise-pkg-relocate",
+ "mise-pkg-store",
+ "rustix 1.1.6",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "mise-pkg-core"
+version = "0.0.2"
+source = "git+https://github.com/jdx/mise-pkg?rev=7d5f6915e65d4b0a109cfbb31349fed77549e44a#7d5f6915e65d4b0a109cfbb31349fed77549e44a"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "mise-pkg-index"
+version = "0.0.2"
+source = "git+https://github.com/jdx/mise-pkg?rev=7d5f6915e65d4b0a109cfbb31349fed77549e44a#7d5f6915e65d4b0a109cfbb31349fed77549e44a"
+dependencies = [
+ "ed25519-dalek 3.0.0",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "mise-pkg-relocate"
+version = "0.0.2"
+source = "git+https://github.com/jdx/mise-pkg?rev=7d5f6915e65d4b0a109cfbb31349fed77549e44a#7d5f6915e65d4b0a109cfbb31349fed77549e44a"
+dependencies = [
+ "data-encoding",
+ "memchr",
+ "object 0.41.1",
+ "rustix 1.1.6",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "mise-pkg-store"
+version = "0.0.2"
+source = "git+https://github.com/jdx/mise-pkg?rev=7d5f6915e65d4b0a109cfbb31349fed77549e44a#7d5f6915e65d4b0a109cfbb31349fed77549e44a"
+dependencies = [
+ "base64 0.23.1",
+ "ed25519-dalek 3.0.0",
+ "rustix 1.1.6",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
  "zstd",
 ]
 

@@ -4466,6 +4466,9 @@
             "^cargo:": {
               "$ref": "#/$defs/tool_cargo"
             },
+            "^nix:": {
+              "$ref": "#/$defs/tool_nix"
+            },
             "^npm:": {
               "$ref": "#/$defs/tool_npm"
             },
@@ -6262,6 +6265,23 @@
           }
         }
       }
+    },
+    "tool_nix": {
+      "description": "[experimental] a tool installed from the Nix binary cache",
+      "oneOf": [
+        {
+          "description": "version of the tool to install",
+          "type": "string"
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/tool"
+            }
+          ],
+          "type": "object"
+        }
+      ]
     },
     "tool_npm": {
       "description": "a tool installed with the npm backend",
@@ -12769,6 +12789,20 @@
             },
             {
               "$ref": "#/$defs/tool_cargo"
+            }
+          ]
+        },
+        "^nix:": {
+          "description": "[experimental] a tool installed from the Nix binary cache",
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/tool_nix"
+              }
+            },
+            {
+              "$ref": "#/$defs/tool_nix"
             }
           ]
         },

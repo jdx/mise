@@ -1,0 +1,109 @@
+use super::super::create_root;
+use super::*;
+use std::os::unix::fs::symlink;
+
+fn private_home() -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+}
+
+#[test]
+fn containment_checks_the_parent_identity_before_store_creation() -> Result<()> {
+    let tmp = private_home()?;
+    let data = tmp.path().join("data");
+    fs::create_dir(&data)?;
+    let alias = tmp.path().join("alias");
+    symlink(&data, &alias)?;
+    assert!(NixStoreRemoval::contains(&data, &alias.join("new"))?);
+    assert!(NixStoreRemoval::contains(
+        &data,
+        &alias.join("absent/shared")
+    )?);
+    assert!(NixStoreRemoval::contains(&alias, &data.join("new"))?);
+    assert!(!NixStoreRemoval::contains(
+        &data,
+        &tmp.path().join("sibling")
+    )?);
+    Ok(())
+}
+
+#[test]
+fn data_removal_retires_owned_stores_and_preserves_link_targets() -> Result<()> {
+    let tmp = private_home()?;
+    let data = tmp.path().canonicalize()?;
+    let root = data.join("nix");
+    create_root(&root, &data, false)?;
+    fs::write(root.join("payload"), b"contents")?;
+    let held = NixStoreRemoval::lock_data(&data)?;
+    NixStoreRemoval::retire_in_data(&data, &held)?;
+    assert!(!root.exists());
+    assert!(open_directory(&data)?.try_lock().is_err());
+    drop(held);
+    let target = data.join("keep");
+    create_root(&target, &data, false)?;
+    symlink(&target, &root)?;
+    let held = NixStoreRemoval::lock_data(&data)?;
+    NixStoreRemoval::retire_in_data(&data, &held)?;
+    assert!(target.is_dir());
+    assert!(root.is_symlink());
+    Ok(())
+}
+
+#[test]
+fn short_store_removal_keeps_the_data_lock_until_the_slot_is_gone() -> Result<()> {
+    let tmp = private_home()?;
+    let home = tmp.path().canonicalize()?;
+    let data = home.join("data");
+    fs::create_dir(&data)?;
+    let root = home.join(".mpkg");
+    create_root(&root, &data, false)?;
+    let held = NixStoreRemoval::lock_data(&data)?;
+    let removal = NixStoreRemoval::inspect(root.clone(), &data).unwrap();
+    removal.remove_owned(&data, Some(&held))?;
+    assert!(!root.exists());
+    let publisher = open_directory(&data)?;
+    assert!(publisher.try_lock_shared().is_err());
+    fs::remove_dir(&data)?;
+    drop(held);
+    fs::create_dir(&data)?;
+    publisher.lock_shared()?;
+    assert!(check_locked_directory(&publisher, &data).is_err());
+    Ok(())
+}
+
+#[test]
+fn confirmation_does_not_authorize_a_replacement_store() -> Result<()> {
+    let tmp = private_home()?;
+    let home = tmp.path().canonicalize()?;
+    let data = home.join("data");
+    fs::create_dir(&data)?;
+    let root = home.join(".mpkg");
+    create_root(&root, &data, false)?;
+    let removal = NixStoreRemoval::inspect(root.clone(), &data).unwrap();
+    let installer = open_directory(&root)?;
+    fs::rename(&root, home.join("old"))?;
+    create_root(&root, &data, false)?;
+    fs::write(root.join("keep"), "new")?;
+    installer.lock_shared()?;
+    assert!(check_locked_directory(&installer, &root).is_err());
+    drop(installer);
+    let held = NixStoreRemoval::lock_data(&data)?;
+    assert!(removal.remove_owned(&data, Some(&held)).is_err());
+    drop(held);
+    assert_eq!(fs::read(root.join("keep"))?, b"new");
+    let alias = home.join("alias");
+    symlink(&home, &alias)?;
+    fs::remove_dir(&data)?;
+    let missing = alias.join("data");
+    let retry = NixStoreRemoval::inspect(root.clone(), &missing).unwrap();
+    fs::create_dir(&data)?;
+    assert!(retry.remove_owned(&missing, None).is_err());
+    assert_eq!(fs::read(root.join("keep"))?, b"new");
+    fs::remove_dir(&data)?;
+    NixStoreRemoval::inspect(root.clone(), &missing)
+        .unwrap()
+        .remove_owned(&missing, None)?;
+    assert!(!root.exists());
+    Ok(())
+}

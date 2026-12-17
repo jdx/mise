@@ -294,6 +294,9 @@
             "^cargo:": {
               "$ref": "#/$defs/tool_cargo"
             },
+            "^nix:": {
+              "$ref": "#/$defs/tool_nix"
+            },
             "^npm:": {
               "$ref": "#/$defs/tool_npm"
             },
@@ -1709,6 +1712,23 @@
                   "$ref": "#/$defs/tool_cargo_platforms"
                 }
               }
+            }
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "tool_nix": {
+      "description": "[experimental] a tool installed from the Nix binary cache",
+      "oneOf": [
+        {
+          "description": "version of the tool to install",
+          "type": "string"
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/tool"
             }
           ],
           "type": "object"
