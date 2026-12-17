@@ -4495,7 +4495,9 @@ impl AquaBackend {
                 &extract_opts,
             )?;
             #[cfg(unix)]
-            Self::rebase_embedded_guest_rootfs_links(&install_path, pkg)?;
+            if !crate::backend::static_helpers::unpacks_for_windows() {
+                Self::rebase_embedded_guest_rootfs_links(&install_path, pkg)?;
+            }
             file::ensure_symlinks_stay_within(&install_path)?;
             make_executable = true;
         } else if let AquaPackageType::GithubContent = pkg.package_type() {
@@ -4525,7 +4527,9 @@ impl AquaBackend {
                 &extract_opts,
             )?;
             #[cfg(unix)]
-            Self::rebase_embedded_guest_rootfs_links(&install_path, pkg)?;
+            if !crate::backend::static_helpers::unpacks_for_windows() {
+                Self::rebase_embedded_guest_rootfs_links(&install_path, pkg)?;
+            }
             // The bins are chmodded and linked by name below, which would
             // follow a link the archive shipped out of the install directory.
             file::ensure_symlinks_stay_within(&install_path)?;
@@ -4562,8 +4566,12 @@ impl AquaBackend {
             }
         }
 
+        // A Windows install runs a jar through its association and writes no shell
+        // launcher; nor does `mise lock` laying one out on a Unix host.
         #[cfg(unix)]
-        Self::wrap_jar_bins(&srcs, filename)?;
+        if !crate::backend::static_helpers::unpacks_for_windows() {
+            Self::wrap_jar_bins(&srcs, filename)?;
+        }
 
         // Bionic provides no glibc or musl loader, so an asset that names no
         // libc can still be linked against one and die at exec. The interpreter
