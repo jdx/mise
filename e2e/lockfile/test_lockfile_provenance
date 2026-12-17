@@ -29,7 +29,9 @@ if [[ -n $SOPS_ASSET ]]; then
 "github:getsops/sops" = { version = "3.12.1", asset_pattern = "$SOPS_ASSET", github_attestations = false, slsa_signer_identity = "https://github.com/slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@refs/tags/v2.1.0", slsa_signer_issuer = "https://token.actions.githubusercontent.com" }
 EOF
 
-  mise lock --platform "$PLATFORM"
+  # The artifact downloaded for verification goes to MISE_CACHE_DIR, not to the system
+  # temporary directory, which is often a small tmpfs (#16968).
+  TMPDIR="$PWD/no-such-tmp" mise lock --platform "$PLATFORM"
   assert_contains "cat mise.lock" 'provenance.slsa]'
   mise install --locked
   assert "mise where github:getsops/sops@3.12.1"

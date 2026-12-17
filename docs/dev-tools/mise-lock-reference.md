@@ -362,6 +362,13 @@ Any lockfile not named `mise.lock` gets its own subdirectory named after it. If
 you ignore `mise.local.lock` in Git, ignore `.mise/locks/mise.local/` too. In a
 monorepo with root lockfiles, sidecars follow the root lockfile.
 
+The table gives the directory for a new lockfile. Once a lockfile records its
+sidecars in one of these directories, mise keeps using that directory. A global
+config kept in a dotfiles repository is usually locked there as a project, so
+its sidecars go to `.mise/locks/`. When the deployed copy is used as
+`~/.config/mise`, its sidecars stay in `.mise/locks/` and are not moved to
+`locks/`. This also works the other way round.
+
 If `mise.lock` is a symlink, mise resolves sidecar paths relative to the
 symlink's target and writes new sidecars beside it. A dotfiles repository that
 links each file individually therefore keeps new sidecars in the repository
@@ -370,9 +377,10 @@ without extra symlinks.
 Below the lockfile's directory, mise does not follow symlinks to sidecars. A
 sidecar file that is a link, or that sits in a linked directory, counts as
 unreadable, writing a sidecar through such a link fails, and a linked `.mise`
-or `.mise/locks` directory is never cleaned up. A checkout therefore cannot make
-`mise lock` copy one of your files into the repository or delete directories
-outside it.
+or `.mise/locks` directory is never cleaned up. A recorded directory that is
+reached through such a link is not kept either: mise uses the directory from the
+table. A checkout therefore cannot make `mise lock` copy one of your files into
+the repository or delete directories outside it.
 
 ### Listing sidecars
 

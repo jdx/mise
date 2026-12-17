@@ -196,6 +196,8 @@ struct Candidates {
 }
 
 /// The dependency graph sidecar directories of the lockfiles among `paths`.
+/// One reached through a symlink, which can lead out of the checkout, is left
+/// out: mise writes no graphs there, so there is nothing to commit or restore.
 fn sidecar_dirs(paths: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
     paths
         .iter()
@@ -203,7 +205,7 @@ fn sidecar_dirs(paths: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
             p.file_name()
                 .is_some_and(|name| is_lockfile_name(&name.to_string_lossy()))
         })
-        .filter_map(|p| crate::lockfile::sidecar_dir_for(p).ok())
+        .filter_map(|p| crate::lockfile::contained_sidecar_dir_for(p).ok().flatten())
         .map(|dir| canonical(&dir))
         .unique()
         .collect()
@@ -217,10 +219,18 @@ fn is_lockfile_name(name: &str) -> bool {
 }
 
 impl Candidates {
-    fn new(paths: &BTreeSet<PathBuf>) -> Self {
+    /// `paths` and the sidecar directories of their lockfiles, plus `dirs`:
+    /// those the lockfiles used before the upgrade. A lockfile that keeps its
+    /// graphs outside its default directory goes back to the default once the
+    /// upgrade removes its last graph, and the removal must still be committed.
+    fn new(paths: &BTreeSet<PathBuf>, dirs: &[PathBuf]) -> Self {
         Self {
             files: paths.iter().map(|p| canonical(p)).collect(),
-            dirs: sidecar_dirs(paths),
+            dirs: sidecar_dirs(paths)
+                .into_iter()
+                .chain(dirs.iter().cloned())
+                .unique()
+                .collect(),
         }
     }
 
@@ -415,7 +425,7 @@ where
             );
         }
     }
-    let candidates = Candidates::new(&known);
+    let candidates = Candidates::new(&known, &[]);
     // An untracked config or lockfile would be committed whole, with whatever
     // else it holds, so it has to be committed or ignored first.
     let untracked = status_before
@@ -443,6 +453,7 @@ where
         // Config, lockfiles and sidecars outside the commit, such as a parent
         // directory's or an ignored mise.local.toml, are put back from here.
         saved: SavedFiles::read(known.iter().cloned(), sidecar_dirs(&known))?,
+        sidecar_dirs: sidecar_dirs(&known),
         // And the untracked files that were there, which git cannot restore.
         untracked: UntrackedFiles::read(
             status_before
@@ -523,6 +534,8 @@ struct Start {
     before: Snapshot,
     known: BTreeSet<PathBuf>,
     saved: SavedFiles,
+    /// The lockfiles' sidecar directories before the upgrade.
+    sidecar_dirs: Vec<PathBuf>,
     untracked: UntrackedFiles,
 }
 
@@ -748,7 +761,7 @@ where
     let after = Snapshot::take(&config, opts, &git.root).await?;
     known.extend(after.source_paths(&config));
     known.extend(config_paths(&config, &git.root));
-    let candidates = Candidates::new(&known);
+    let candidates = Candidates::new(&known, &start.sidecar_dirs);
     let changed_files = || -> Result<Vec<PathBuf>> {
         Ok(git
             .changed_paths()?
@@ -2115,6 +2128,42 @@ mod tests {
         assert!(!config.is_symlink());
         assert_eq!(std::fs::read_to_string(&config).unwrap(), "mine");
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "other");
+    }
+
+    #[test]
+    fn candidates_keep_the_sidecar_dirs_from_before_the_upgrade() {
+        // The lockfile kept its graphs in `locks/`. The upgrade removed the
+        // last one, so it now names only its default `.mise/locks/`, but the
+        // removal under `locks/` must still be committed.
+        let tmp = tempfile::tempdir().unwrap();
+        let lockfile = tmp.path().join("mise.lock");
+        std::fs::write(&lockfile, "").unwrap();
+        let known = BTreeSet::from([lockfile]);
+        let before = canonical(tmp.path()).join("locks");
+        let removed = tmp.path().join("locks/npm-cowsay/1.6.0/aube-lock.yaml");
+        assert!(!Candidates::new(&known, &[]).contains(&removed));
+        assert!(Candidates::new(&known, std::slice::from_ref(&before)).contains(&removed));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_dirs_leave_out_a_linked_directory() {
+        // `.mise` links out of the checkout. mise writes no graphs through it,
+        // so the upgrade neither commits nor snapshots and restores its target.
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(outside.join("locks")).unwrap();
+        let lockfile = project.join("mise.lock");
+        std::fs::write(&lockfile, "").unwrap();
+        let known = BTreeSet::from([lockfile]);
+        assert_eq!(
+            sidecar_dirs(&known),
+            vec![canonical(&project).join(".mise/locks")]
+        );
+        std::os::unix::fs::symlink(&outside, project.join(".mise")).unwrap();
+        assert_eq!(sidecar_dirs(&known), Vec::<PathBuf>::new());
     }
 
     #[cfg(unix)]
