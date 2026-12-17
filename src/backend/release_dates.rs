@@ -16,7 +16,7 @@ use crate::{dirs, env, file};
 
 /// Holds the date and, on a second line, [`PRERELEASE`] when the source says
 /// the release is a pre-release.
-const MARKER: &str = ".mise.published-at";
+pub(crate) const MARKER: &str = ".mise.published-at";
 const PRERELEASE: &str = "prerelease";
 
 /// Stamps every installed version of `ba` that `versions` has a date for.

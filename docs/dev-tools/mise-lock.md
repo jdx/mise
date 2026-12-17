@@ -872,13 +872,16 @@ one it could not check. `mise install --verify` checks once without the setting.
 When a fresh install unpacks something other than a digest marked
 `tree_source = "mise-versions"`, the install is right: its artifacts passed
 their checksums. mise warns that the digest from mise-versions was wrong and
-records its own, or with `--locked` says to run `mise lock`. When it matches,
-the mark is removed. A digest mise computed itself also replaces a different
-one from mise-versions when two lockfiles are merged.
+records its own, or with `--locked` says to run `mise install` without
+`--locked` to record it (`mise lock` keeps a digest while the artifact is
+unchanged). When it matches, the mark is removed. A digest mise computed
+itself also replaces a different one from mise-versions when two lockfiles
+are merged.
 
-The digest covers the files as the install unpacked them; files mise keeps about
-the install at the top of its directory (named `.mise…`, except `.mise-bins`)
-are left out.
+The digest covers the files as the install unpacked them. The files mise writes
+about the install at the top of its directory afterwards (`.mise-install.toml`,
+`.mise.published-at` and `.mise.checksum`) are left out; any other file counts,
+whatever its name.
 
 What an artifact unpacks to also depends on the tool's options, such as
 `bin_path`, `filter_bins` or `rename_exe`. For a tool that sets options, the

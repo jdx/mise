@@ -637,10 +637,11 @@ impl Toolset {
                 for tv in tvl.versions.iter_mut() {
                     // Take the completed install itself rather than the re-resolved
                     // entry: a lockfile pinning the old version re-resolves `self`
-                    // back to it even though the upgrade installed a newer one.
+                    // back to it even though the upgrade installed a newer one. A
+                    // version that was already installed counts too (`upgrade --bump`
+                    // can select one), though it is not listed as installed.
                     let same_slot = |d: &&ToolVersion| {
-                        d.install_satisfied != Some(true)
-                            && !private_dependency_keys.contains(&graph_key(&d.request))
+                        !private_dependency_keys.contains(&graph_key(&d.request))
                             && d.ba().installs_path() == tv.ba().installs_path()
                             && d.request.source() == tv.request.source()
                             && d.request.lockfile_scope() == tv.request.lockfile_scope()
