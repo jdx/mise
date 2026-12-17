@@ -299,8 +299,20 @@ fn create_root(path: &Path, data: &Path, custom: bool) -> Result<()> {
                 data.canonicalize()?.as_os_str().as_bytes(),
             )?;
         }
-        // Publish without replacing even an empty custom store. Locking
-        // this parent could deadlock with the data lock through a bind mount.
+        // A cooperating recursive removal holds its target exclusively
+        // from the marker scan through deletion. Only first publication
+        // needs to bridge the gap before the marker becomes visible.
+        // Never wait while holding DATA (an ancestor may alias it).
+        let mut publication = Vec::new();
+        if !custom {
+            for directory in parent.ancestors().filter(|p| p.parent().is_some()) {
+                let guard = open_directory(directory)?;
+                guard.try_lock_shared()?;
+                check_locked_directory(&guard, directory)?;
+                publication.push(guard);
+            }
+        }
+        // Publish without replacing even an empty custom store.
         use rustix::fs::{CWD, RenameFlags, renameat_with};
         match renameat_with(CWD, pending.path(), CWD, path, RenameFlags::NOREPLACE) {
             Ok(()) | Err(rustix::io::Errno::EXIST) => (),

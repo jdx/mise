@@ -552,13 +552,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
     // A Nix uninstall authorizes a specific private copy before its hook.
     // Do not replace it while that claim is held. Never wait for a hook
     // while holding the slot lock, as the hook may itself invoke mise.
-    let replacement = if backend.get_type() == super::backend_type::BackendType::Nix {
-        let record = crate::tool_uninstall_hooks::record_of(&tv.install_path());
-        crate::tool_uninstall_hooks::claim(&record)
-            .map_err(|()| eyre!("{tv} is already being uninstalled"))?
-    } else {
-        None
-    };
+    let replacement = crate::tool_uninstall_hooks::claim_nix_slot(backend, &tv)?;
 
     if will_uninstall {
         // A reinstall runs no uninstall commands, and the old record goes with

@@ -351,6 +351,39 @@ pub(crate) fn discard(install_path: &Path) {
     }
 }
 
+// The record belongs in STATE, but a Nix copy can be replaced by another
+// invocation with a different STATE. Keep its claim beside the physical
+// slot so removing the slot cannot release the claim during a replacement.
+pub(crate) fn claim_nix_slot<B: Backend + ?Sized>(
+    backend: &B,
+    tv: &ToolVersion,
+) -> Result<Option<std::fs::File>> {
+    if backend.get_type() != crate::backend::backend_type::BackendType::Nix {
+        return Ok(None);
+    }
+    let path = identity(&tv.install_path());
+    let parent = path.parent().wrap_err("missing Nix slot parent")?;
+    file::create_dir_all(parent)?;
+    let key = hash::hash_to_str(&path.file_name().wrap_err("missing Nix slot name")?);
+    let mut options = std::fs::File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NOFOLLOW);
+    }
+    let claim = options
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(parent.join(format!(".mise-nix-{key}.claim")))?;
+    match claim.try_lock() {
+        Ok(()) => Ok(Some(claim)),
+        Err(std::fs::TryLockError::WouldBlock) => bail!("{tv} is already being uninstalled"),
+        Err(std::fs::TryLockError::Error(err)) => Err(err.into()),
+    }
+}
+
 fn claim_path(record: &Path) -> PathBuf {
     record.with_extension("claim")
 }
@@ -398,6 +431,7 @@ pub async fn uninstall_version(
     let commands = find(config, tv).await;
     // One removal at a time, with or without commands of its own, so that the version
     // stays in place while another's `preuninstall` runs.
+    let _slot_claim = claim_nix_slot(backend.as_ref(), tv)?;
     let Ok(_claim) = claim(&record) else {
         bail!("{tv} is already being uninstalled");
     };

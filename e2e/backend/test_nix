@@ -69,6 +69,24 @@ assert_fail_contains "mise link --force nix:jq@1.8.2 $managed" "does not support
 assert_fail_contains "MISE_NIX_ROOT=/nix MISE_OFFLINE=1 mise install --locked --dry-run" "outside /nix"
 assert_fail_contains "MISE_TASK_CACHE_DIR=$managed MISE_NIX_ROOT=$managed/v2 MISE_OFFLINE=1 mise install --locked --dry-run" "outside the mise cache directory"
 assert_directory_not_exists "$managed/v2"
+# A containing STATE target must check all of DATA before retiring its
+# owned store. A dry run reports the same blockers without touching either.
+tree="$managed/outer"
+data="$tree/data"
+mkdir -p "$data"
+mkdir -m 700 "$data/nix"
+touch "$data/nix/payload"
+preview="MISE_STATE_DIR=$tree MISE_DATA_DIR=$data mise implode --dry-run"
+assert_fail_contains "$preview" "Move the unowned Nix directory"
+printf %s "$(cd "$data" && pwd -P)" >"$data/nix/.mise-data"
+assert_succeed "$preview"
+mkdir -p "$data/child/nix"
+touch "$data/child/nix/.mise-data"
+assert_fail_contains "$preview" "Move the managed Nix store"
+assert_fail_contains "MISE_CACHE_DIR=$tree mise cache clear" "Move the managed Nix store"
+assert_succeed "test -f '$data/nix/payload'"
+assert_succeed "test -f '$data/child/nix/.mise-data'"
+
 # Pause an offline install after it has created its recovery link. Even with
 # an external store, implode must not be able to lock and delete the slot.
 if [[ $MISE_PLATFORM == linux-x64 ]]; then
@@ -118,7 +136,7 @@ mv "$slot/old-bin" "$slot/bin"
 # A reinstall from the preuninstall hook must not replace the checked copy.
 cat >mise.toml <<'TOML'
 [tools]
-"nix:jq" = { version = "1.8.2", preuninstall = 'mise install --force >replacement.log 2>&1 || true' }
+"nix:jq" = { version = "1.8.2", preuninstall = 'MISE_STATE_DIR="$HOME/alt-state" mise install --force >replacement.log 2>&1 || true' }
 [hooks]
 preuninstall = "touch batch-ran"
 TOML

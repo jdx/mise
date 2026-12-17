@@ -1,6 +1,6 @@
 use super::super::create_root;
 use super::*;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{DirBuilderExt, symlink};
 
 fn private_home() -> std::io::Result<tempfile::TempDir> {
     tempfile::Builder::new()
@@ -36,11 +36,13 @@ fn data_removal_retires_owned_stores_and_preserves_link_targets() -> Result<()> 
     create_root(&root, &data, false)?;
     fs::write(root.join("payload"), b"contents")?;
     let held = NixStoreRemoval::lock_data(&data)?;
-    NixStoreRemoval::retire_in_data(&data, &held)?;
+    NixStoreRemoval::retire_in_data(&data, &data, None)?;
+    assert!(root.exists());
+    NixStoreRemoval::retire_in_data(&data, &data, Some(&held))?;
     assert!(!root.exists());
     assert!(open_directory(&data)?.try_lock().is_err());
     create_root(&root, &data, true)?;
-    assert!(NixStoreRemoval::retire_in_data(&data, &held).is_err());
+    assert!(NixStoreRemoval::retire_in_data(&data, &data, Some(&held)).is_err());
     assert!(root.is_dir());
     fs::remove_dir(&root)?;
     drop(held);
@@ -48,7 +50,7 @@ fn data_removal_retires_owned_stores_and_preserves_link_targets() -> Result<()> 
     create_root(&target, &data, false)?;
     symlink(&target, &root)?;
     let held = NixStoreRemoval::lock_data(&data)?;
-    NixStoreRemoval::retire_in_data(&data, &held)?;
+    NixStoreRemoval::retire_in_data(&data, &data, Some(&held))?;
     assert!(target.is_dir());
     assert!(root.is_symlink());
     Ok(())
@@ -60,21 +62,49 @@ fn recursive_removal_never_authorizes_another_installations_store() -> Result<()
     let parent = tmp.path().canonicalize()?;
     let outer = parent.join("data");
     let child = outer.join("child");
-    fs::create_dir_all(&child)?;
-    let held = NixStoreRemoval::lock_data(&outer)?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&child)?;
+    let owned = outer.join("nix");
+    create_root(&owned, &outer, false)?;
     for name in ["nix", ".mpkg"] {
         let store = child.join(name);
         create_root(&store, &child, false)?;
-        NixStoreRemoval::retire_in_data(&outer, &held)?;
-        assert!(NixStoreRemoval::protect_managed(&outer).is_err());
-        assert!(NixStoreRemoval::protect_managed(&store).is_err());
+        let held = NixStoreRemoval::lock_data(&outer)?;
+        assert!(NixStoreRemoval::retire_in_data(&parent, &outer, Some(&held)).is_err());
+        assert!(NixStoreRemoval::retire_in_data(&parent, &outer, None).is_err());
+        assert!(owned_by_mise(&owned, &outer));
+        assert!(NixStoreRemoval::protect_cache(&store).is_err());
         assert!(owned_by_mise(&store, &child));
         let outside = parent.join(name);
         fs::rename(&store, &outside)?;
         symlink(&outside, &store)?;
-        NixStoreRemoval::protect_managed(&outer)?;
-        NixStoreRemoval::protect_managed(&store)?;
+        NixStoreRemoval::retire_in_data(&outer, &outer, None)?;
+        NixStoreRemoval::protect_cache(&store)?;
     }
+    let held = NixStoreRemoval::lock_data(&outer)?;
+    NixStoreRemoval::retire_in_data(&outer, &outer, Some(&held))?;
+    assert!(!owned.exists());
+    Ok(())
+}
+
+#[test]
+fn recursive_cleanup_excludes_first_managed_publication() -> Result<()> {
+    let tmp = private_home()?;
+    let parent = tmp.path().canonicalize()?;
+    let child = parent.join("child");
+    fs::DirBuilder::new().mode(0o700).create(&child)?;
+    let root = child.join("nix");
+    let guard = NixStoreRemoval::protect_cache(&parent)?;
+    assert!(create_root(&root, &child, false).is_err());
+    assert!(!root.exists());
+    drop(guard);
+    create_root(&root, &child, false)?;
+    assert!(NixStoreRemoval::protect_cache(&parent).is_err());
+    let held = NixStoreRemoval::lock_data(&child)?;
+    NixStoreRemoval::retire_in_data(&parent, &child, Some(&held))?;
+    assert!(!root.exists());
     Ok(())
 }
 
@@ -142,6 +172,7 @@ fn removal_refuses_mounts_at_or_below_a_store() -> Result<()> {
     let mounts = b"1 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
 2 1 8:1 /other/store /data/nix rw - ext4 /dev/sda1 rw\n\
 3 1 8:1 /other/payload /home/.mpkg/store rw - ext4 /dev/sda1 rw\n";
+    assert!(check_mounts(Path::new("/data"), mounts).is_err());
     assert!(check_mounts(Path::new("/data/nix"), mounts).is_err());
     assert!(check_mounts(Path::new("/home/.mpkg"), mounts).is_err());
     check_mounts(Path::new("/data/n"), mounts)

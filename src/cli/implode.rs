@@ -79,6 +79,7 @@ impl Implode {
         {
             NixStoreRemoval::protect_custom(store.path())?;
             if self.dry_run {
+                store.preview()?;
                 miseprintln!("rm -rf {}", store.path().display());
             }
             if self.confirm_remove(store.path())? {
@@ -86,29 +87,22 @@ impl Implode {
             }
         }
         for f in files.into_iter().filter(|d| d.exists()) {
+            if !self.dry_run && !self.confirm_remove(f)? {
+                continue;
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let _tree = if f.is_dir() {
+                NixStoreRemoval::prepare_tree(f, data_lock.as_ref(), self.dry_run)?
+            } else {
+                NixStoreRemoval::protect_custom(f)?;
+                None
+            };
             if self.dry_run {
                 miseprintln!("rm -rf {}", f.display());
-            }
-
-            if self.confirm_remove(f)? {
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                NixStoreRemoval::protect_custom(f)?;
-                if f.is_dir() {
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    if f == *dirs::DATA && !f.is_symlink() {
-                        let lock = data_lock.as_ref().ok_or_else(|| {
-                            eyre::eyre!(
-                                "mise data directory appeared during removal, retry mise implode"
-                            )
-                        })?;
-                        NixStoreRemoval::retire_in_data(f, lock)?;
-                    }
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    NixStoreRemoval::protect_managed(f)?;
-                    remove_all(f)?;
-                } else {
-                    file::remove_file(f)?;
-                }
+            } else if f.is_dir() {
+                remove_all(f)?;
+            } else {
+                file::remove_file(f)?;
             }
         }
 
