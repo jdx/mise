@@ -525,8 +525,10 @@ mise deps upgrade --pr      # every detected lockfile, on mise/deps
 
 The commit holds only the files that update owns: the lockfile, the manifests
 `--bump` raises, or the workflows, Dockerfiles and `actions.lock` the CI
-providers edit. A change to any other file stops the pull request. The
-description lists each package or reference that moved. As with
+providers edit. A change to any other tracked file stops the pull request.
+For `--bump` and the `docker` and `github-actions` providers, the description
+lists each package or reference that moved; a plain lockfile refresh lists the
+files. Each run force-pushes the branch, replacing whatever is on it. As with
 `mise upgrade --pr`, the checkout is left as it was, a later run updates the
 open pull request, and `--pr-base`, `--pr-title` and `--pr-verify` work the
 same way. The command needs a clean working tree and a GitHub token.

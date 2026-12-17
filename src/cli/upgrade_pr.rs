@@ -83,6 +83,14 @@ impl PrOptions {
                     }
                 }
             }
+            // Unchanged inputs, such as the other workflows an actions.lock
+            // covers, decide the result too: they must be committed.
+            for path in planned.inputs() {
+                let path = relative(path)?;
+                if !edited.contains(&path) {
+                    files.manifests.insert(path);
+                }
+            }
             files.locks.extend(edited);
         }
         Ok(files)
@@ -367,7 +375,10 @@ where
     F: std::future::Future<Output = Result<()>>,
 {
     let command = opts.command();
-    Settings::get().ensure_experimental(command.trim_matches('`'))?;
+    // `mise deps upgrade` checks its own experimental flag before planning.
+    if opts.tools {
+        Settings::get().ensure_experimental("mise upgrade --pr")?;
+    }
     #[cfg(target_os = "linux")]
     if !opts.upgrades.is_empty() {
         mise_util::sandbox::hide_environment_from_children()?;
@@ -460,7 +471,7 @@ where
         }
         if !missing.is_empty() {
             bail!(
-                "commit these files before running `mise upgrade --deps --pr`:\n  {}",
+                "commit these files before running {command}:\n  {}",
                 missing.iter().join("\n  ")
             );
         }
@@ -610,7 +621,7 @@ impl UntrackedFiles {
             let kept = if meta.file_type().is_symlink() {
                 if cfg!(windows) {
                     bail!(
-                        "commit, ignore or remove {} before `mise upgrade --pr`: an untracked link cannot be put back on Windows",
+                        "commit, ignore or remove {} before opening an upgrade pull request: an untracked link cannot be put back on Windows",
                         display_path(&path)
                     );
                 }
@@ -810,9 +821,15 @@ where
     if opts.project_files(git)? != start.project {
         bail!("workspace membership changed during the upgrade, so no pull request was opened");
     }
-    // Without a tool upgrade, nothing but the update's own files belongs in it.
+    // Without a tool upgrade, nothing but the update's own files belongs in
+    // it. Look at every tracked file, not only the ones a commit would take.
     if !opts.tools
-        && let Some(file) = files.iter().find(|f| !start.project.locks.contains(*f))
+        && let Some(file) = git
+            .changed_paths()?
+            .into_iter()
+            .filter(|(_, untracked)| !untracked)
+            .map(|(path, _)| path)
+            .find(|path| !start.project.locks.contains(path))
     {
         bail!(
             "{} changed during the dependency update, so no pull request was opened",

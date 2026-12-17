@@ -101,16 +101,20 @@ pub(super) struct DepsUpgrade {
     /// Works with every provider and with --bump and --package. Commits only
     /// the files the update is allowed to change (lockfiles, plus the manifests
     /// --bump edits, or the workflows and Dockerfiles docker and github-actions
-    /// edit) to the `mise/deps/<provider>` branch (`--pr-branch`), pushes it to
-    /// the `origin` remote, and opens or updates a pull request against the
-    /// current branch (`--pr-base`). The checkout is left as it was.
+    /// edit) to the `mise/deps/<provider>` branch, or `mise/deps` without a
+    /// provider (`--pr-branch`), pushes it to the `origin` remote, and opens or
+    /// updates a pull request against the current branch (`--pr-base`). A
+    /// change to any other tracked file stops the pull request. The checkout
+    /// is left as it was.
+    ///
+    /// Each run force-pushes the branch, replacing whatever is on it.
     ///
     /// Needs a clean working tree and a GitHub token, as `mise upgrade --pr`
     /// does. Experimental.
     #[usage(long, conflicts = ["dry_run", "json"])]
     pr: bool,
 
-    /// Branch to push the update to [default: mise/deps/<provider>]
+    /// Branch to push the update to [default: mise/deps/<provider>, or mise/deps without a provider]
     #[usage(long, requires = "pr", value_name = "BRANCH")]
     pr_branch: Option<String>,
 
@@ -156,6 +160,11 @@ impl DepsUpgrade {
         });
         let provider = self.provider.clone();
         let dry_run = self.dry_run;
+        // `mise deps --dry-run upgrade --pr` sets dry_run after parsing, past
+        // the flag conflict, so check again before anything runs.
+        if pr.is_some() && dry_run {
+            bail!("--pr cannot be combined with --dry-run");
+        }
         // A preview, or a run that already wrote its edits, has nothing left.
         let Some(upgrades) = self.prepare().await? else {
             return Ok(());
@@ -254,7 +263,15 @@ impl DepsUpgrade {
             // can actually refresh. Check before any registry lookup.
             let config = Config::get().await?;
             let ts = ToolsetBuilder::new().build(&config).await?;
-            let (env, remove) = ts.env_with_path_and_removals(&config).await?;
+            let (mut env, mut remove) = ts.env_with_path_and_removals(&config).await?;
+            // A project .npmrc can send a token to its registry. Keep the
+            // token that pushes the pull request out of those lookups.
+            if self.pr {
+                for key in github_token_vars() {
+                    env.remove(&key);
+                    remove.insert(key);
+                }
+            }
             lock.workspace_command(&env, &remove)?;
             let plan = lock.plan(&self.package, &env, &remove).await?;
             if self.json {
@@ -685,6 +702,18 @@ impl Planned {
             .filter(|(_, (before, after))| before != after)
             .map(|(path, _)| path)
             .collect()
+    }
+
+    /// The absolute paths of the files the update reads but leaves as they are.
+    pub(in crate::cli) fn inputs(&self) -> Vec<&PathBuf> {
+        match &self.edit {
+            PlannedEdit::Bump(_) => vec![],
+            PlannedEdit::Files(files) => files
+                .iter()
+                .filter(|(_, (before, after))| before == after)
+                .map(|(path, _)| path)
+                .collect(),
+        }
     }
 
     /// The lockfile a bump refreshes after editing the manifests.

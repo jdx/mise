@@ -9922,12 +9922,14 @@ Preview changes from planners and print other commands without running them
 \fB\-\-pr\fR
 Commit the update to a branch and open a GitHub pull request for it
 
-Works with every provider and with \-\-bump and \-\-package. Commits only the files the update is allowed to change (lockfiles, plus the manifests \-\-bump edits, or the workflows and Dockerfiles docker and github\-actions edit) to the `mise/deps/<provider>` branch (`\-\-pr\-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`\-\-pr\-base`). The checkout is left as it was.
+Works with every provider and with \-\-bump and \-\-package. Commits only the files the update is allowed to change (lockfiles, plus the manifests \-\-bump edits, or the workflows and Dockerfiles docker and github\-actions edit) to the `mise/deps/<provider>` branch, or `mise/deps` without a provider (`\-\-pr\-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`\-\-pr\-base`). A change to any other tracked file stops the pull request. The checkout is left as it was.
+
+Each run force\-pushes the branch, replacing whatever is on it.
 
 Needs a clean working tree and a GitHub token, as `mise upgrade \-\-pr` does. Experimental.
 .TP
 \fB\-\-pr\-branch\fR \fI<BRANCH>\fR
-Branch to push the update to [default: mise/deps/<provider>]
+Branch to push the update to [default: mise/deps/<provider>, or mise/deps without a provider]
 .TP
 \fB\-\-pr\-base\fR \fI<BRANCH>\fR
 Branch the pull request targets [default: the current branch]

@@ -134,8 +134,9 @@ _.path = ["./bin"]
 
 [deps.hex.upgrade]
 files = ["mix.lock"]
-run = 'echo bumped >mix.lock'
+run = 'echo bumped >mix.lock && if [ -n "$EDIT_README" ]; then echo changed >>"$MISE_DEPS_ROOT/README.md"; fi'
 TOML
+echo readme >README.md
 cat >.github/workflows/ci.yaml <<'YAML'
 jobs:
   test:
@@ -173,6 +174,14 @@ assert_fail_contains "mise deps upgrade github-actions --pr" 'before `mise deps 
 git checkout -q .github/workflows/ci.yaml
 assert_fail "mise deps upgrade github-actions --pr --dry-run"
 assert_fail_contains "mise deps upgrade github-actions --pr-branch x" "--pr"
+assert_fail_contains "mise deps --dry-run upgrade github-actions --pr" "--dry-run"
+assert_not_contains "cat $API_LOG" '"POST"'
+
+# A change to a tracked file the update does not own stops the pull request.
+assert_fail_contains "EDIT_README=1 mise deps upgrade hex --pr" "README.md changed"
+assert "cat README.md" "readme"
+assert_not_contains "cat $API_LOG" '"POST"'
+assert_fail "git -C $REMOTE rev-parse --verify -q refs/heads/mise/deps/hex"
 
 # An action update goes to its own branch with the workflow and the relocked
 # actions.lock, and the checkout is left as it was.
