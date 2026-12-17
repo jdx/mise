@@ -745,24 +745,40 @@ fn lockfile_inputs(root: &Path, lockfile: &Path) -> Result<Vec<(String, PathBuf)
 /// Stops the run before a sidecar file that holds a URL with credentials in it, as
 /// userinfo or in a query parameter whose name says it carries one, goes to the host.
 /// mise stores graphs without them, but one written by an older mise may hold a token.
-/// Each key and value is checked as its reader decodes it (a JSON `https:\/\/` too), one
-/// at a time, so a URL never runs on into the next value; a file that does not parse
-/// is checked line by line. The message names the file and where, never the credential.
+/// Every string is checked on its own, as its reader decodes it (a JSON `https:\/\/`
+/// too), so a URL never runs on into the next value, and so is everything a parser
+/// discards but the file still holds: every JSON string, also a duplicate key's, and
+/// the comments of YAML and TOML. A file that does not parse is checked line by line.
+/// The message names the file and where, never the credential.
 fn refuse_credentials(file: &Path) -> Result<()> {
     let text = String::from_utf8_lossy(&fs::read(file)?).into_owned();
-    let parsed: Option<serde_json::Value> = match file.extension().and_then(|ext| ext.to_str()) {
-        Some("json") => serde_json::from_str(&text).ok(),
-        Some("yaml" | "yml") => mise_util::yaml::from_str(&text).ok(),
-        Some("toml" | "lock") => toml::from_str(&text).ok(),
-        _ => None,
-    };
-    let at = match parsed {
-        Some(value) => value_with_credentials(&value, ""),
-        None => text
-            .lines()
+    let by_line = |text: &str| {
+        text.lines()
             .position(holds_credentials)
-            .map(|line| format!("line {}", line + 1)),
+            .map(|line| format!("line {}", line + 1))
     };
+    let structured = |value: Option<serde_json::Value>| {
+        value.map(|value| {
+            value_with_credentials(&value, "").or_else(|| {
+                // a comment, which the parser drops: from any `#` to the end of its line
+                text.lines()
+                    .position(|line| {
+                        line.match_indices('#')
+                            .any(|(i, _)| holds_credentials(&line[i..]))
+                    })
+                    .map(|line| format!("line {}", line + 1))
+            })
+        })
+    };
+    let at = match file.extension().and_then(|ext| ext.to_str()) {
+        Some("json") if serde_json::from_str::<serde::de::IgnoredAny>(&text).is_ok() => {
+            Some(json_string_with_credentials(&text).map(|line| format!("line {line}")))
+        }
+        Some("yaml" | "yml") => structured(mise_util::yaml::from_str(&text).ok()),
+        Some("toml" | "lock") => structured(toml::from_str(&text).ok()),
+        _ => None,
+    }
+    .unwrap_or_else(|| by_line(&text));
     if let Some(at) = at {
         bail!(
             "mise run --on will not send {}: {at} has a URL with credentials in it; \
@@ -771,6 +787,30 @@ fn refuse_credentials(file: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The line of the first string literal of a JSON `text`, key or value, that holds a URL
+/// with credentials once decoded. Every literal is read, so also the value of a key that
+/// a later duplicate replaces, which a parser drops but the file still holds.
+fn json_string_with_credentials(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += if bytes[i] == b'\\' { 2 } else { 1 };
+            }
+            let literal = &text[start..(i + 1).min(bytes.len())];
+            let decoded = serde_json::from_str::<String>(literal);
+            if holds_credentials(decoded.as_deref().unwrap_or(literal)) {
+                return Some(text[..start].matches('\n').count() + 1);
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Where in `value` a key or a string holds a URL with credentials: the keys that lead
@@ -1643,7 +1683,7 @@ mod tests {
         )
         .unwrap();
         let err = format!("{:#}", lockfile_inputs(root, &lockfile).unwrap_err());
-        assert!(err.contains("a key of dependencies has a URL"), "{err}");
+        assert!(err.contains("package.json: line 1 has a URL"), "{err}");
         assert!(!err.contains(secret), "{err}");
 
         // JSON may escape the slashes of a URL
@@ -1653,10 +1693,19 @@ mod tests {
         )
         .unwrap();
         let err = format!("{:#}", lockfile_inputs(root, &lockfile).unwrap_err());
-        assert!(
-            err.contains("the value of dependencies.cowsay has a URL"),
-            "{err}"
-        );
+        assert!(err.contains("package.json: line 1 has a URL"), "{err}");
+
+        // the value of a key that a later duplicate replaces
+        fs::write(
+            sidecar.join("package.json"),
+            format!(
+                "{{\"dependencies\":{{\n\"cowsay\":\"https://user:{secret}@host/c.tgz\",\n\"cowsay\":\"1.6.0\"}}}}"
+            ),
+        )
+        .unwrap();
+        let err = format!("{:#}", lockfile_inputs(root, &lockfile).unwrap_err());
+        assert!(err.contains("package.json: line 2 has a URL"), "{err}");
+        assert!(!err.contains(secret), "{err}");
 
         // a URL does not run on into the next value
         fs::write(
@@ -1675,6 +1724,27 @@ mod tests {
         let err = format!("{:#}", lockfile_inputs(root, &lockfile).unwrap_err());
         assert!(err.contains("package.json: line 2 has a URL"), "{err}");
         assert!(!err.contains(secret), "{err}");
+        fs::write(sidecar.join("package.json"), "{}").unwrap();
+
+        // a comment, which a YAML or TOML parser drops
+        fs::write(
+            sidecar.join("aube-lock.yaml"),
+            format!("lockfileVersion: '9.0'\n# was https://user:{secret}@host/c.tgz\n"),
+        )
+        .unwrap();
+        let err = format!("{:#}", lockfile_inputs(root, &lockfile).unwrap_err());
+        assert!(err.contains("aube-lock.yaml: line 2 has a URL"), "{err}");
+        let uv_lock = sidecar.join("uv.lock");
+        fs::write(
+            &uv_lock,
+            format!("version = 1 # https://host/s?token={secret}\n[[package]]\nname = \"a#b\"\n"),
+        )
+        .unwrap();
+        let err = format!("{:#}", refuse_credentials(&uv_lock).unwrap_err());
+        assert!(err.contains("uv.lock: line 1 has a URL"), "{err}");
+        assert!(!err.contains(secret), "{err}");
+        fs::write(&uv_lock, "version = 1 # see https://docs.astral.sh/uv/\n").unwrap();
+        refuse_credentials(&uv_lock).unwrap();
     }
 
     #[cfg(unix)]
