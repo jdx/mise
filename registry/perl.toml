@@ -1,4 +1,8 @@
-backends = ["aqua:skaji/relocatable-perl"]
+backends = [
+  { full = "aqua:skaji/relocatable-perl", platforms = ["linux", "macos"] },
+  # relocatable-perl publishes no Windows build; conda-forge's perl does.
+  { full = "conda:perl", platforms = ["windows"] },
+]
 bins = [
   "change-shebang",
   "corelist",
@@ -36,4 +40,5 @@ bins = [
 description = "self-contained, portable perl binaries"
 detect = [".perl-version"]
 idiomatic_files = [".perl-version"]
+os = ["linux", "macos", "windows"]
 version_order = "source"
