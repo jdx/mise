@@ -25,6 +25,7 @@ fn main() -> Result<()> {
     }
     built::write_built_file()?;
     link_without_pie();
+    embed_utf8_manifest();
     build_enclave_helper()?;
 
     pack_builtin_skill()?;
@@ -134,6 +135,26 @@ fn pack_builtin_skill() -> Result<()> {
     std::io::Write::write_all(&mut gz, &archive)?;
     fs::write(out, gz.finish()?)?;
     Ok(())
+}
+
+/// Make the ANSI code page of the Windows `mise.exe` UTF-8. Lua's `io.open`, `os.rename` and
+/// `require` call the ANSI file APIs, so under a non-UTF-8 code page a vfox plugin cannot open a
+/// path with non-ASCII characters, such as a data directory below `C:\\Users\\Ömer`. The linker
+/// merges this with the manifest rustc already embeds.
+fn embed_utf8_manifest() {
+    let manifest = "build/utf8.manifest";
+    println!("cargo:rerun-if-changed={manifest}");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+        && let Ok(root) = env::var("CARGO_MANIFEST_DIR")
+    {
+        let path = Path::new(&root).join(manifest);
+        println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
+        println!(
+            "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",
+            path.display()
+        );
+    }
 }
 
 /// Release builds for Linux GNU set `MISE_NO_PIE=1` (see scripts/build-tarball.sh)
