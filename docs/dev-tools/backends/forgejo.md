@@ -47,6 +47,13 @@ releases, and [`prerelease`](/dev-tools/backends/github.html#prerelease) uses
 Forgejo's prerelease flag: `latest` resolves to the release Forgejo marks as
 latest unless `prerelease = true` is set.
 
+mise saves each download under the file name in the asset's download URL, the
+same name `mise.lock` and a later locked install use. When that name has no
+archive or executable extension, or is not the command's name, set
+[`format`](/dev-tools/backends/github.html#format),
+[`bin`](/dev-tools/backends/github.html#bin) or
+[`rename_exe`](/dev-tools/backends/github.html#rename-exe).
+
 ## Authentication
 
 Public repositories need no token. For a private repository, another server or

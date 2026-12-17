@@ -65,7 +65,9 @@ later locked install use. A link named `for Linux x86_64` that points at
 that URL name has no archive or executable extension, set
 [`bin`](/dev-tools/backends/github.html#bin) for a single binary, as in the
 example above, or [`format`](/dev-tools/backends/github.html#format) for an
-archive.
+archive. A raw binary is named after that URL file name too; set `bin` or
+[`rename_exe`](/dev-tools/backends/github.html#rename-exe) for another command
+name.
 
 ### Version listing
 
