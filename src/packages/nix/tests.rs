@@ -192,7 +192,21 @@ fn signed_group_replay_and_private_discovery() -> Result<()> {
     let root = parent.join(root);
     let marker = root.join(".mise-package");
     let expected = fs::read(&marker)?;
+    let install = || {
+        materialize(
+            &parent,
+            &parent.join("store"),
+            &group,
+            &outputs,
+            &client,
+            |name| Ok(cache[name].as_slice()),
+        )
+    };
+    let metadata = receipt_path(&parent, &group)?;
+    let original = fs::read(&metadata)?;
     fs::write(&marker, "foreign")?;
+    assert!(install().is_err());
+    assert_eq!(original, fs::read(&metadata)?);
     assert!(
         read(&parent, &group)
             .unwrap_err()
@@ -203,6 +217,53 @@ fn signed_group_replay_and_private_discovery() -> Result<()> {
     assert!(read(&parent, &group)?.is_some());
     fs::write(root.join("changed"), "modified")?;
     assert!(super::environment(&group, &requests).is_err());
+    assert!(!installed(&group)?);
+    // A failed replacement keeps both the old receipt and the old prefix.
+    assert!(
+        materialize(
+            &parent,
+            &parent.join("store"),
+            &group,
+            &outputs,
+            &client,
+            |_| Ok(&b"bad signature"[..]),
+        )
+        .is_err()
+    );
+    assert_eq!(original, fs::read(&metadata)?);
+    assert!(root.join("changed").is_file());
+    install()?;
+    let repaired = super::environment(&group, &requests)?;
+    assert_ne!(repaired.pkg_config_dirs, environment.pkg_config_dirs);
+    assert!(root.join("changed").is_file());
+    let pc = repaired.pkg_config_dirs[0].join("demo.pc");
+    fs::set_permissions(pc.parent().unwrap(), fs::Permissions::from_mode(0o700))?;
+    fs::remove_file(&pc)?;
+    assert!(super::environment(&group, &requests).is_err());
+    install()?;
+    let receipt: Receipt = serde_json::from_slice(&fs::read(&metadata)?)?;
+    crate::file::remove_all(&receipt.root)?;
+    assert!(super::environment(&group, &requests).is_err());
+    install()?;
+    assert!(super::environment(&group, &requests).is_ok());
+
+    // Never follow or replace a receipt symlink, malformed JSON or a
+    // receipt for another group, even when a replacement could be fetched.
+    let backup = parent.join("backup");
+    fs::rename(&metadata, &backup)?;
+    std::os::unix::fs::symlink(&backup, &metadata)?;
+    assert!(install().is_err());
+    assert!(metadata.is_symlink());
+    fs::remove_file(&metadata)?;
+    fs::write(&metadata, "broken")?;
+    fs::set_permissions(&metadata, fs::Permissions::from_mode(0o600))?;
+    assert!(install().is_err());
+    assert_eq!(fs::read_to_string(&metadata)?, "broken");
+    let mut foreign: Receipt = serde_json::from_slice(&fs::read(&backup)?)?;
+    foreign.group = single;
+    fs::write(&metadata, serde_json::to_vec(&foreign)?)?;
+    assert!(install().is_err());
+    assert_eq!(fs::read(&metadata)?, serde_json::to_vec(&foreign)?);
     for entry in walkdir::WalkDir::new(parent) {
         let entry = entry?;
         if entry.file_type().is_dir() {

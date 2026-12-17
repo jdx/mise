@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 fn system() -> Result<&'static str> {
@@ -147,20 +147,46 @@ fn receipt_path(parent: &Path, group: &NixGroup) -> Result<PathBuf> {
     )))
 }
 
-fn read(parent: &Path, group: &NixGroup) -> Result<Option<PackageEnvironment>> {
+// Only a verified, owned receipt with missing or damaged contents may be
+// replaced. Malformed metadata and ownership conflicts always fail closed.
+enum Installation {
+    Absent,
+    Ready(PackageEnvironment),
+    Damaged(fs::Metadata),
+}
+
+fn inspect(parent: &Path, group: &NixGroup) -> Result<Installation> {
     let path = receipt_path(parent, group)?;
-    if !path.try_exists()? {
-        return Ok(None);
-    }
-    let file = File::options()
+    let file = match File::options()
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(&path)?;
-    ensure!(file.metadata()?.is_file(), "invalid Nix package receipt");
+        .open(&path)
+    {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Installation::Absent),
+        result => result?,
+    };
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file()
+            && meta.nlink() == 1
+            && meta.uid() == nix::unistd::geteuid().as_raw()
+            && meta.mode() & 0o077 == 0,
+        "invalid Nix package receipt"
+    );
     let receipt: Receipt = serde_json::from_reader(file)?;
     ensure!(&receipt.group == group, "wrong Nix package receipt");
+    ensure!(
+        receipt.digest.len() == 64 && receipt.digest.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid Nix package digest"
+    );
     let root = receipt.root;
     ensure!(group_id(&root, parent), "invalid Nix group root");
+    if root
+        .symlink_metadata()
+        .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+    {
+        return Ok(Installation::Damaged(meta));
+    }
     private(&root)?;
     let marker = root.join(".mise-package");
     ensure!(
@@ -168,10 +194,9 @@ fn read(parent: &Path, group: &NixGroup) -> Result<Option<PackageEnvironment>> {
             && fs::read(&marker)? == path.as_os_str().as_encoded_bytes(),
         "Nix prefix belongs to another package group"
     );
-    ensure!(
-        digest(&root, Verification::Contents)? == receipt.digest,
-        "modified Nix package group"
-    );
+    if !digest(&root, Verification::Contents).is_ok_and(|actual| actual == receipt.digest) {
+        return Ok(Installation::Damaged(meta));
+    }
     for path in receipt
         .pkg_config_dirs
         .iter()
@@ -182,11 +207,21 @@ fn read(parent: &Path, group: &NixGroup) -> Result<Option<PackageEnvironment>> {
             "invalid Nix discovery path"
         );
     }
-    Ok(Some(PackageEnvironment {
+    Ok(Installation::Ready(PackageEnvironment {
         pkg_config_dirs: receipt.pkg_config_dirs,
         cmake_prefixes: receipt.cmake_prefixes,
         ..Default::default()
     }))
+}
+
+fn read(parent: &Path, group: &NixGroup) -> Result<Option<PackageEnvironment>> {
+    match inspect(parent, group)? {
+        Installation::Ready(env) => Ok(Some(env)),
+        Installation::Absent => Ok(None),
+        Installation::Damaged(_) => {
+            eyre::bail!("modified Nix package group. Run `mise install` to repair it")
+        }
+    }
 }
 
 fn existing(group: &NixGroup) -> Result<Option<PackageEnvironment>> {
@@ -197,7 +232,15 @@ fn existing(group: &NixGroup) -> Result<Option<PackageEnvironment>> {
 }
 
 pub(super) fn installed(group: &NixGroup) -> Result<bool> {
-    file::run_blocking(|| Ok(existing(group)?.is_some()))
+    file::run_blocking(|| {
+        let Some(root) = NixRoot::existing()? else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            inspect(root.path(), group)?,
+            Installation::Ready(_)
+        ))
+    })
 }
 
 // Activation has no evaluator or cache client. Match the active requests
@@ -257,18 +300,20 @@ pub(super) fn install(group: &NixGroup, outputs: &[Output]) -> Result<()> {
     file::run_blocking(|| {
         let root = NixRoot::prepare()?;
         let parent = root.path();
-        let _guard = LockFile::at(&receipt_path(parent, group)?.with_extension("lock")).lock()?;
-        if read(parent, group)?.is_some() {
-            return Ok(());
-        }
-        let cache = NixCache::new()?;
+        let mut cache = None;
         materialize(
             parent,
             &root.store(),
             group,
             outputs,
             &mise_pkg::nix::Client::default(),
-            |key| cache.fetch(key),
+            |key| {
+                let client = match cache.as_ref() {
+                    Some(client) => client,
+                    None => cache.insert(NixCache::new().map_err(io::Error::other)?),
+                };
+                client.fetch(key)
+            },
         )
     })
 }
@@ -281,12 +326,22 @@ fn materialize<R: Read>(
     client: &mise_pkg::nix::Client,
     fetch: impl FnMut(&str) -> io::Result<R>,
 ) -> Result<()> {
+    ensure!(
+        outputs.iter().map(Output::record).eq(group.outputs.iter()),
+        "Nix group selection changed"
+    );
+    let receipt_path = receipt_path(parent, group)?;
+    let _guard = LockFile::at(&receipt_path.with_extension("lock")).lock()?;
+    let replace = match inspect(parent, group)? {
+        Installation::Ready(_) => return Ok(()),
+        Installation::Absent => None,
+        Installation::Damaged(meta) => Some(meta),
+    };
     let root = tempfile::Builder::new()
         .prefix("p")
         .rand_bytes(GROUP_ID_LEN)
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(parent)?;
-    let receipt_path = receipt_path(parent, group)?;
     let publish = || -> Result<()> {
         let installed = nixpkgs::install_group(outputs, client, store, root.path(), fetch)?;
         fs::write(
@@ -323,7 +378,21 @@ fn materialize<R: Read>(
         };
         let pending = tempfile::NamedTempFile::new_in(parent)?;
         serde_json::to_writer(&pending, &receipt)?;
-        pending.persist_noclobber(receipt_path)?;
+        if let Some(before) = replace {
+            // The writer lock spans inspection and publication. Never replace
+            // a different receipt or remove a path named by the old one.
+            let after = receipt_path.symlink_metadata()?;
+            ensure!(
+                before.dev() == after.dev()
+                    && before.ino() == after.ino()
+                    && before.ctime() == after.ctime()
+                    && before.ctime_nsec() == after.ctime_nsec(),
+                "Nix package receipt changed during repair"
+            );
+            pending.persist(receipt_path)?;
+        } else {
+            pending.persist_noclobber(receipt_path)?;
+        }
         Ok(())
     };
     if let Err(error) = publish() {
