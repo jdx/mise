@@ -62,6 +62,20 @@ type FileStamp = (Option<std::time::SystemTime>, u64);
 /// each config's own view read the same files into separate caches, and parsing
 /// a lockfile that covers every platform costs more than the lookups it serves.
 static PARSED_LOCKFILE_CACHE: Lazy<Mutex<ParsedLockfiles>> = Lazy::new(Default::default);
+/// The dependency graphs [`Lockfile::drop_what_needs_trust`] dropped, by tool,
+/// version, lock options, graph kind (`aube` or `uv`) and the lockfile that
+/// held each. An install that then finds no graph says why instead of asking
+/// for a `mise lock` that would write the same graph again. A uv graph is kept
+/// unread, to be loaded only if an error asks about it.
+type IgnoredGraphKey = (
+    String,
+    String,
+    BTreeMap<String, String>,
+    &'static str,
+    PathBuf,
+);
+type IgnoredGraphs = HashMap<IgnoredGraphKey, Option<GraphRef<UvLock>>>;
+static IGNORED_GRAPHS: Lazy<Mutex<IgnoredGraphs>> = Lazy::new(Default::default);
 /// What [`read_all_lockfiles`] derives once per [`Config`]: the paths that key
 /// the shared cache, plus the monorepo/legacy discovery results the cache-miss
 /// path needs, so a miss doesn't repeat that discovery.
@@ -7819,16 +7833,24 @@ impl Lockfile {
                     );
                     return false;
                 }
-                entry.uv = None;
+                // A uv graph lists the URL of every wheel, which `uv sync
+                // --frozen` downloads from as it is. It is not read here: the
+                // sidecar is the project's, and only an error needs it.
+                if let Some(graph) = entry.uv.take() {
+                    note_ignored_graph(short, entry, "uv", path, Some(graph));
+                }
                 // The graph pins integrity hashes and the backend fetches from
                 // the user's registry, so it stays unless it names a place to
                 // download from, which only a trusted lockfile may do.
-                if !entry
-                    .aube
-                    .as_ref()
-                    .is_some_and(|graph| graph.load().is_ok_and(aube_graph_names_only_registry))
-                {
-                    entry.aube = None;
+                if let Some(graph) = &entry.aube {
+                    match graph.load() {
+                        Ok(lock) if aube_graph_names_only_registry(lock) => {}
+                        Ok(_) => {
+                            entry.aube = None;
+                            note_ignored_graph(short, entry, "aube", path, None);
+                        }
+                        Err(_) => entry.aube = None,
+                    }
                 }
                 for info in entry.platforms.values_mut() {
                     info.url = None;
@@ -7850,6 +7872,83 @@ impl Lockfile {
         self.tools.retain(|_, entries| !entries.is_empty());
         self.conda_packages.clear();
     }
+}
+
+fn note_ignored_graph(
+    short: &str,
+    entry: &LockfileTool,
+    graph: &'static str,
+    lockfile: &Path,
+    uv: Option<GraphRef<UvLock>>,
+) {
+    IGNORED_GRAPHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            (
+                short.to_string(),
+                entry.version.clone(),
+                entry.options.clone(),
+                graph,
+                lockfile.to_path_buf(),
+            ),
+            uv,
+        );
+}
+
+/// Why `request`'s `version` with lock `options` has no `graph` (`aube` or
+/// `uv`) dependency graph to install from, when the lockfile the request reads
+/// records one that mise ignored because the lockfile is not trusted
+/// ([`Lockfile::drop_what_needs_trust`]). It ends with what to do, for an
+/// error that names the tool first.
+///
+/// A request no file owns reads every lockfile merged, which does not say
+/// which one its entry came from, so it gets no reason.
+pub(crate) fn ignored_graph_reason(
+    config: &Config,
+    request: &ToolRequest,
+    version: &str,
+    options: &BTreeMap<String, String>,
+    graph: &str,
+) -> Option<String> {
+    let (lockfile, _) = lockfile_path_for_tool_source(config, request.lockfile_source()?)?;
+    ignored_graph_reason_in(&lockfile, &request.ba().short, version, options, graph)
+}
+
+fn ignored_graph_reason_in(
+    lockfile: &Path,
+    short: &str,
+    version: &str,
+    options: &BTreeMap<String, String>,
+    graph: &str,
+) -> Option<String> {
+    let uv = IGNORED_GRAPHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|((s, v, o, g, path), _)| {
+            s == short
+                && v == version
+                && o == options
+                && *g == graph
+                && same_file_path(path, lockfile)
+        })
+        .map(|(_, uv)| uv.clone())?;
+    // Trust would not make a graph that does not load usable, so that one
+    // keeps the repair advice.
+    if uv.is_some_and(|uv| uv.load().is_err()) {
+        return None;
+    }
+    let lockfile = display_path(lockfile);
+    Some(if Settings::safe_mode() {
+        format!(
+            "{lockfile} records one, but safe mode ignores the {graph} dependency graph of a project lockfile; mise reads it only outside safe mode"
+        )
+    } else {
+        format!(
+            "{lockfile} records one, but no trusted config owns that lockfile, so mise ignores the graph; see `mise trust`"
+        )
+    })
 }
 
 /// Whether an aube dependency graph resolves every package from the registry
