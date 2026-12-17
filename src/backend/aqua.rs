@@ -4545,6 +4545,11 @@ impl AquaBackend {
         let opts = AquaOptions::new(&raw_opts);
         let mut srcs =
             Self::srcs_for_platform(pkg, v, &install_path, os().as_ref(), arch().as_ref())?;
+        // A disk image or package keeps the links it ships, and the renames, links,
+        // permissions and launchers below would follow one out of the install.
+        if matches!(format, "dmg" | "pkg") {
+            ensure_layout_within(&install_path, &srcs)?;
+        }
         if let Some(rename) = opts.rename_exe() {
             srcs = Self::rename_installed_links(srcs, rename, &install_path)?;
         }
@@ -4657,7 +4662,7 @@ impl AquaBackend {
             // launcher finds its own directory first, following the links the
             // `.mise-bins` entries are. The working directory stays the caller's.
             let script = format!(
-                "#!/bin/sh\nself=$0\ncase $self in /*) ;; *) self=./$self ;; esac\nwhile [ -L \"$self\" ]; do\n  target=$(readlink \"$self\") || target=\n  if [ -z \"$target\" ]; then\n    echo \"mise: cannot resolve $self (readlink failed)\" >&2\n    exit 1\n  fi\n  case $target in\n    /*) self=$target ;;\n    *) self=${{self%/*}}/$target ;;\n  esac\ndone\nhere=$(cd \"${{self%/*}}/\" && pwd -P)\nexec java -jar \"$here\"/'{}' \"$@\"\n",
+                "#!/bin/sh\nself=$0\ncase $self in /*) ;; *) self=./$self ;; esac\nwhile [ -L \"$self\" ]; do\n  target=$(readlink \"$self\") || target=\n  if [ -z \"$target\" ]; then\n    echo \"mise: cannot resolve $self (readlink failed)\" >&2\n    exit 1\n  fi\n  case $target in\n    /*) self=$target ;;\n    *) self=${{self%/*}}/$target ;;\n  esac\ndone\nhere=$(cd -P \"${{self%/*}}/\" && pwd -P)\nexec java -jar \"$here\"/'{}' \"$@\"\n",
                 jar_arg.replace('\'', "'\\''")
             );
             file::write(launcher, script)?;
@@ -5700,6 +5705,49 @@ enum ListedTagCheck {
 /// and dropping the response avoids downloading the artifact.
 async fn artifact_url_exists(url: &str) -> bool {
     HTTP.head(url).await.is_ok() || HTTP.get_async(url).await.is_ok()
+}
+
+/// Fail unless everything an install does to `srcs` stays inside `root`, once the
+/// links the image ships are followed: the directories holding each source and
+/// destination, a source that is itself a link (a jar's mode is changed), and the
+/// `.mise-bins` directory, which must be neither a link nor outside.
+fn ensure_layout_within(root: &Path, srcs: &[AquaFileLink]) -> Result<()> {
+    let real_root = fs::canonicalize(root)?;
+    let outside = |path: &Path, what: &str| -> Result<()> {
+        bail!(
+            "{} is outside of {} through a link the image ships ({what})",
+            path.display(),
+            root.display()
+        )
+    };
+    let parent_within = |path: &Path| -> Result<()> {
+        let mut dir = path.parent();
+        while let Some(candidate) = dir {
+            if fs::symlink_metadata(candidate).is_ok() {
+                if !fs::canonicalize(candidate)?.starts_with(&real_root) {
+                    outside(path, "its directory")?;
+                }
+                return Ok(());
+            }
+            dir = candidate.parent();
+        }
+        Ok(())
+    };
+    let bins = root.join(MISE_BINS_DIR);
+    if fs::symlink_metadata(&bins).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        outside(&bins, "the bins directory")?;
+    }
+    parent_within(&bins.join("x"))?;
+    for link in srcs {
+        parent_within(&link.src)?;
+        parent_within(&link.dst)?;
+        if fs::symlink_metadata(&link.src).is_ok_and(|meta| meta.file_type().is_symlink())
+            && fs::canonicalize(&link.src).is_ok_and(|real| !real.starts_with(&real_root))
+        {
+            outside(&link.src, "the file")?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether a `rename_exe` value (a name, or a table of names) names a jar.
@@ -8752,6 +8800,81 @@ no_asset: true
         assert!(!out.status.success());
         assert!(out.stdout.is_empty());
         assert!(String::from_utf8_lossy(&out.stderr).contains("cannot resolve"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_ensure_layout_within_refuses_what_leaves_the_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = dir.path().join("install");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(install.join("real")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("file"), b"PK\x03\x04").unwrap();
+        let link = |src: PathBuf, dst: PathBuf| AquaFileLink {
+            src,
+            dst,
+            hard: false,
+            explicit_link: false,
+        };
+        let ok = link(install.join("real/tool"), install.join("later/tool"));
+        assert!(ensure_layout_within(&install, std::slice::from_ref(&ok)).is_ok());
+        // `Applications -> /Applications` style links nothing declared uses are fine.
+        std::os::unix::fs::symlink("/Applications", install.join("Applications")).unwrap();
+        assert!(ensure_layout_within(&install, std::slice::from_ref(&ok)).is_ok());
+
+        // A shipped directory link in front of a source or destination.
+        std::os::unix::fs::symlink(&outside, install.join("bin")).unwrap();
+        let through = link(install.join("bin/tool"), install.join("bin/tool"));
+        assert!(ensure_layout_within(&install, &[through]).is_err());
+
+        // A jar that is a link to a file outside.
+        std::os::unix::fs::symlink(outside.join("file"), install.join("real/tool.jar")).unwrap();
+        let jar = link(install.join("real/tool.jar"), install.join("real/tool"));
+        assert!(ensure_layout_within(&install, &[jar]).is_err());
+        std::fs::remove_file(install.join("real/tool.jar")).unwrap();
+
+        // A shipped `.mise-bins` that is a link.
+        std::os::unix::fs::symlink(&outside, install.join(MISE_BINS_DIR)).unwrap();
+        assert!(ensure_layout_within(&install, std::slice::from_ref(&ok)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_wrap_jar_bins_launcher_resolves_nested_links_physically() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let install = dir.path().join("install");
+        std::fs::create_dir_all(install.join("real/bin")).unwrap();
+        std::fs::create_dir_all(install.join("real/x")).unwrap();
+        std::os::unix::fs::symlink("real/bin", install.join("bin")).unwrap();
+        let jar = install.join("real/x/tool.jar");
+        std::fs::write(&jar, b"PK\x03\x04").unwrap();
+        let link = AquaFileLink {
+            src: jar.clone(),
+            dst: install.join("real/x/tool"),
+            hard: false,
+            explicit_link: false,
+        };
+        AquaBackend::wrap_jar_bins(&[link], "tool.jar").unwrap();
+        // bin/alias -> ../x/tool, reached as bin/alias: `bin/..` is not `real`.
+        std::os::unix::fs::symlink("../x/tool", install.join("real/bin/alias")).unwrap();
+        let fake = dir.path().join("fakebin");
+        std::fs::create_dir_all(&fake).unwrap();
+        std::fs::write(fake.join("java"), "#!/bin/sh\necho \"$2\"\n").unwrap();
+        std::fs::set_permissions(fake.join("java"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let out = std::process::Command::new(install.join("bin/alias"))
+            .current_dir(dir.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", fake.display()))
+            .output()
+            .unwrap();
+        let arg = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(arg.trim()).unwrap(),
+            std::fs::canonicalize(&jar).unwrap(),
+            "{arg}"
+        );
     }
 
     #[cfg(unix)]

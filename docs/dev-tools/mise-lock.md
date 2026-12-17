@@ -911,7 +911,9 @@ Some tools are not covered and are reported as not verified:
 
 - Backends other than `github`, `gitlab`, `forgejo`, `aqua`, `http`, `s3`
   and `packslip`. An `aqua` platform that installs from a
-  `platforms.<target>.url` fallback is not covered yet. An `http` tool with
+  `platforms.<target>.url` fallback is not covered yet, and an `aqua` DMG or
+  PKG needs a macOS `mise lock` run to get its digest: other hosts have no
+  native tool to unpack it and record only the checksum. An `http` tool with
   `shared_extraction = true`, or whose URL file name does not say the
   archive format and has no `format` option, is not covered. An `s3://`
   URL is recorded by downloading the artifact; mise-versions does not list
