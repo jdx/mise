@@ -987,6 +987,9 @@ export const commands: { [key: string]: Command } = {
       ls: {
         hide: false,
       },
+      remove: {
+        hide: false,
+      },
       sync: {
         hide: false,
       },

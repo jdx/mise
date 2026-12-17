@@ -205,6 +205,27 @@ impl MiseToml {
         })
     }
 
+    /// Remove `[skills.<name>]`, and `[skills]` when that leaves it empty.
+    /// Returns whether there was an entry.
+    pub fn remove_skill(&mut self, name: &str) -> eyre::Result<bool> {
+        let had = self.skills.shift_remove(name).is_some();
+        let name = name.to_string();
+        self.edit_doc(move |doc| {
+            let Some(skills) = doc.get_mut("skills") else {
+                return Ok(());
+            };
+            let skills = skills
+                .as_table_like_mut()
+                .ok_or_else(|| eyre!("`skills` is not a table"))?;
+            skills.remove(&name);
+            if skills.is_empty() {
+                doc.remove("skills");
+            }
+            Ok(())
+        })?;
+        Ok(had)
+    }
+
     pub fn remove_shell_alias(&mut self, name: &str) -> eyre::Result<()> {
         self.shell_alias.shift_remove(name);
         let mut doc = self.doc_mut()?;
