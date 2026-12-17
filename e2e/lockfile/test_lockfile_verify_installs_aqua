@@ -40,13 +40,20 @@ missing=$(awk '
     if (platform != "" && platform !~ /^windows/ && !has_tree) print platform
   }
 ' mise.lock)
-assert "printf '%s' \"$missing\"" ""
+assert_empty "printf '%s' \"$missing\""
 
 trees=$(grep '^tree = ' mise.lock | sort)
-sed -i.bak '/^tree = /d' mise.lock
+# Trees from mise-versions' lists, when it has them, are the same ones.
+sed -i.bak '/^tree = /d;/^tree_source = /d' mise.lock
 mise lock
 assert "grep '^tree = ' mise.lock | sort" "$trees"
 assert_not_contains "grep -A6 'platforms.windows-x64\"\]' mise.lock" "tree ="
+
+# Taken from the downloads, which an install confirms, so the check below does
+# not depend on whether mise-versions has lists for this release.
+sed -i.bak '/^tree = /d;/^tree_source = /d' mise.lock
+MISE_VERSIONS_HOST_EXCLUDE=BurntSushi/ripgrep mise lock
+assert "grep '^tree = ' mise.lock | sort" "$trees"
 
 assert_contains "mise install 2>&1" "1 installed tool matches mise.lock"
 

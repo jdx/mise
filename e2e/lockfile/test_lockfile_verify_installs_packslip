@@ -10,6 +10,9 @@ export MISE_LOCKFILE=1
 export MISE_VERIFY_INSTALLS=1
 export MISE_LOCKFILE_MODE=generate
 export MISE_MINIMUM_RELEASE_AGE=0
+# Taken from the downloads, which an install confirms, so the checks below do
+# not depend on whether mise-versions has lists for this release.
+export MISE_VERSIONS_HOST_EXCLUDE=jdx/packslip
 
 cat <<EOF >mise.toml
 [tools]

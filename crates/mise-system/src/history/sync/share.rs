@@ -76,7 +76,7 @@ pub(crate) fn current(repo: &HistoryRepo, tracked: &TrackedSet) -> Result<ShareR
         // another machine's version is not this one's to compare against:
         // the live file is what this machine has
         let object = if held {
-            repo.restored_object_at(&head, &file.path)?
+            saved_object(repo, &head, &file.path, entry.policy.encrypt)?
         } else if let Some(live) = usable_live(repo, &local)? {
             // a file missing here while its stream was not selected is not
             // a deletion this machine made: without a base, the pull
@@ -91,7 +91,7 @@ pub(crate) fn current(repo: &HistoryRepo, tracked: &TrackedSet) -> Result<ShareR
             // a directory or unreadable path where the file belongs is that
             // path's own conflict, decided when the pull plans it, not a
             // reason to stop every other file
-            repo.restored_object_at(&head, &file.path)?
+            saved_object(repo, &head, &file.path, entry.policy.encrypt)?
         };
         let Some((mode, oid)) = object else {
             continue;
@@ -101,6 +101,31 @@ pub(crate) fn current(repo: &HistoryRepo, tracked: &TrackedSet) -> Result<ShareR
             .insert(file.path, SharedFile { local, mode, oid });
     }
     Ok(report)
+}
+
+/// The saved version of `path`, decrypted like the live file. The committed
+/// manifest names encrypted paths only once their enrollment is accepted; a
+/// save that records an incoming file while a pull is paused stores it
+/// encrypted before that, so the tracked entry's own policy decides too.
+fn saved_object(
+    repo: &HistoryRepo,
+    head: &str,
+    path: &str,
+    entry_encrypts: bool,
+) -> Result<Option<(String, String)>> {
+    let Some(object) = repo.object_at(head, path)? else {
+        return Ok(None);
+    };
+    // Encryption declared on a file whose last save is still plaintext has
+    // no envelope to open: only a stored envelope is decrypted.
+    if entry_encrypts
+        && !matches!(object.0.as_str(), "040000" | "160000")
+        && super::files::is_envelope(repo, &object)?
+    {
+        return super::files::decrypt(repo, path, &object, console::user_attended_stderr())
+            .map(Some);
+    }
+    repo.restored_object_at(head, path)
 }
 
 /// The version of `path` this machine last held, from its stream's frozen
