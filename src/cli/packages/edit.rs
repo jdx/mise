@@ -140,7 +140,7 @@ impl Edit {
             let root = proposed.config_files[&path].config_root();
             let tasks =
                 crate::config::load_tasks_in_dir(&proposed, &root, &proposed.config_files).await?;
-            let edited = tasks
+            let mut edited = tasks
                 .into_iter()
                 .find(|t| t.name == local_name && t.config_source == path)
                 .ok_or_else(|| eyre!("task {name} is no longer defined"))?;
@@ -157,14 +157,8 @@ impl Edit {
                 }
             }
             let shared = proposed.shared_package_task(&edited).await?;
-            std::iter::once(edited)
-                .chain(shared)
-                .map(|mut task| {
-                    task.name = name.to_owned();
-                    let roots = project.as_ref().filter(|_| !task.packages.is_empty());
-                    Scope::from_task(&proposed, roots, &task)
-                })
-                .collect::<Result<Vec<_>>>()?
+            edited.name = name.to_owned();
+            task_scopes(&proposed, project, &edited, shared)?
         } else {
             // The proposed document exists only in memory. Document::save
             // checks its original bytes separately under the publication locks.
@@ -217,12 +211,7 @@ impl Edit {
             .shift_remove(name)
             .ok_or_else(|| eyre!("task {name} is no longer defined"))?
             .packages;
-        let project = if proposed.packages.is_empty() {
-            None
-        } else {
-            Scope::project(config)?
-        };
-        let scope = Scope::from_task(config, project.as_ref(), &proposed)?;
+        let scopes = task_scopes(config, Scope::project(config)?, &proposed, None)?;
         Ok(Self {
             document: Some(Document {
                 path: path.clone(),
@@ -230,9 +219,32 @@ impl Edit {
                 before: Some(before),
                 after,
             }),
-            scopes: vec![scope],
+            scopes,
         })
     }
+}
+
+fn task_scopes(
+    config: &Config,
+    project: Option<Scope>,
+    edited: &crate::task::Task,
+    mut shared: Option<crate::task::Task>,
+) -> Result<Vec<Scope>> {
+    if let Some(task) = &mut shared {
+        task.name.clone_from(&edited.name);
+    }
+    let mut scopes = Vec::new();
+    for task in std::iter::once(edited).chain(shared.as_ref()) {
+        let roots = project.as_ref().filter(|_| !task.packages.is_empty());
+        scopes.push(Scope::from_task(config, roots, task)?);
+    }
+    // The empty task group retires its old lock. The next run uses the
+    // project group, which may never have been installed on its own.
+    // Removal must not retire an unrelated unsupported project lock.
+    if edited.packages.is_empty() {
+        scopes.extend(project.filter(|s| s.unavailable_provider().is_none()));
+    }
+    Ok(scopes)
 }
 
 fn check_include(root: &Path, path: &Path) -> Result<()> {
