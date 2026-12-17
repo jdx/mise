@@ -1905,6 +1905,10 @@ pub trait Backend: Debug + Send + Sync {
                 "{style}: mise.lock records tree {recorded} for {key}, but this install unpacked {digest}; {next}"
             );
         }
+        // A locked install changes nothing mise.lock records.
+        if ctx.locked && info.tree.is_some() {
+            return;
+        }
         info.tree = Some(digest);
     }
 
