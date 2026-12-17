@@ -880,6 +880,11 @@ mod tests {
         ];
         for (what, change) in cases {
             let dir = tempfile::tempdir().unwrap();
+            if what.contains("case") && !crate::backend::static_helpers::case_sensitive(dir.path())
+            {
+                // A default macOS volume writes `Tool.exe` over `tool.exe`.
+                continue;
+            }
             super::windows_rule_tests::fixed_tree(dir.path());
             windows(dir.path()).unwrap();
             change(dir.path());
