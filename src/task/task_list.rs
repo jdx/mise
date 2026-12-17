@@ -679,11 +679,35 @@ pub async fn get_task_lists(
                         .path_hints
                         .push(relative.to_string_lossy().into_owned());
                 }
-                if let Some(owner) = config
-                    .tasks_with_context(Some(&context))
-                    .await?
-                    .values()
-                    .find(|t| t.is_file_task() && t.file.as_deref() == Some(abs_path.as_ref()))
+                let tasks = match config.tasks_with_context(Some(&context)).await {
+                    Ok(tasks) => Some(tasks),
+                    Err(err)
+                        if task.packages.is_empty()
+                            && !crate::packages::declares_task_packages(config) =>
+                    {
+                        warn!("cannot check unrelated task includes for package overlays: {err:#}");
+                        None
+                    }
+                    Err(err) => return Err(err),
+                };
+                let mut scripts = tasks
+                    .iter()
+                    .flat_map(|tasks| tasks.values())
+                    .filter(|t| t.is_file_task());
+                // Prefer the named path. A symlink alias can otherwise
+                // identify a script outside the task include directory.
+                let owner = scripts
+                    .clone()
+                    .find(|t| t.file.as_deref() == Some(abs_path.as_ref()))
+                    .or_else(|| {
+                        let target = abs_path.canonicalize().ok()?;
+                        scripts.find(|t| {
+                            t.file.as_ref().is_some_and(|path| {
+                                path.canonicalize().as_ref().ok() == Some(&target)
+                            })
+                        })
+                    });
+                if let Some(owner) = owner
                     && !owner.packages.is_empty()
                 {
                     task.name.clone_from(&owner.name);

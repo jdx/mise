@@ -18,57 +18,6 @@ impl Lockfile {
     }
 }
 
-/// A shared local lock may be owned only by tasks in child projects.
-/// A trusted child can vouch for its own groups, never for a sibling.
-pub(super) fn trusted_child_groups(
-    config: &Config,
-    path: &Path,
-    mut locks: NativeLocks,
-) -> NativeLocks {
-    let Some(base) = config.monorepo_lockfile_root() else {
-        return NativeLocks::new();
-    };
-    // A child cannot lend trust to a shared lock in an untrusted checkout.
-    // The only missing owner we handle is a local task override where the
-    // trusted workspace has no local config of its own.
-    if locks.is_empty()
-        || crate::config::Settings::safe_mode()
-        || !super::is_local_config(path)
-        || path.is_symlink()
-        || super::leads_out_of(path, &base)
-        || !crate::config::config_file::is_trusted(&base)
-    {
-        return NativeLocks::new();
-    }
-    let mut owners = std::collections::BTreeSet::new();
-    for dir in config
-        .monorepo_config_root_dirs_for_lockfiles()
-        .unwrap_or_default()
-    {
-        let Ok(relative) = dir.strip_prefix(&base) else {
-            continue;
-        };
-        if !relative.as_os_str().is_empty()
-            && crate::config::config_paths_in_dir(&dir).iter().any(|file| {
-                file.extension().is_some_and(|ext| ext == "toml")
-                    && super::lockfile_path_for_config(file, Some(&base)).0 == path
-                    && !crate::config::is_project_link_to_global_config(file)
-                    && crate::config::config_file::vouches_for_project(file)
-            })
-        {
-            owners.insert(crate::packages::scope_dir(relative));
-        }
-    }
-    for groups in locks.values_mut() {
-        groups.retain(|id, _| {
-            id.split_once("/task:")
-                .is_some_and(|(dir, _)| owners.contains(dir))
-        });
-    }
-    locks.retain(|_, groups| !groups.is_empty());
-    locks
-}
-
 pub(super) fn validate(locks: &NativeLocks) -> Result<()> {
     for (platform, scopes) in locks {
         if platform.trim().is_empty() {
@@ -176,6 +125,7 @@ fn trusted_child_groups(config: &Config, base: &Path, path: &Path, locks: &Nativ
             && vouches_for_project(file)
     };
     let mut allowed = std::collections::BTreeSet::new();
+    let mut task_owners = std::collections::BTreeSet::new();
     let Ok(children) = config.monorepo_config_root_dirs_for_lockfiles() else {
         return false;
     };
@@ -200,7 +150,16 @@ fn trusted_child_groups(config: &Config, base: &Path, path: &Path, locks: &Nativ
                 && trusted_config(file))
             .then_some(file.as_path())
         });
-        let owns = config_paths_in_dir(&child).into_iter().any(|file| {
+        let files = config_paths_in_dir(&child);
+        if files.iter().any(|file| {
+            super::is_local_config(file)
+                && trusted_config(file)
+                && project_by_name(file) == child
+                && super::lockfile_path_for_config(file, Some(base)).0 == path
+        }) {
+            task_owners.insert(crate::packages::scope_dir(relative));
+        }
+        let owns = files.into_iter().any(|file| {
             if super::is_local_config(&file)
                 || !trusted_config(&file)
                 || project_by_name(&file) != child
@@ -237,13 +196,20 @@ fn trusted_child_groups(config: &Config, base: &Path, path: &Path, locks: &Nativ
             });
         }
     }
-    locks
-        .values()
-        .all(|groups| groups.keys().all(|id| allowed.contains(id)))
+    locks.values().all(|groups| {
+        groups.keys().all(|id| {
+            // A directory component or a task name can itself contain
+            // "/task:". Never guess an owner for an ambiguous group.
+            allowed.contains(id)
+                || id.split_once("/task:").is_some_and(|(dir, name)| {
+                    !name.contains("/task:") && task_owners.contains(dir)
+                })
+        })
+    })
 }
 
 /// A local overlay can vouch only for its own filename beside a trusted
-/// child config, and only for the project entries the child wrote there.
+/// child config, and only for groups whose owning configs are trusted.
 pub(super) fn trusted_inherited_local(config: &Config, path: &Path, locks: &NativeLocks) -> bool {
     let trusted = |file: &Path| {
         !crate::config::is_project_link_to_global_config(file)

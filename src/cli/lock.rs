@@ -991,7 +991,11 @@ impl Lock {
             .await
     }
 
-    async fn native_packages(&self, config: &Config) -> Result<crate::packages::Plan> {
+    async fn native_packages(
+        &self,
+        config: &Config,
+        snapshots: &mut BTreeMap<PathBuf, Option<Vec<u8>>>,
+    ) -> Result<crate::packages::Plan> {
         use crate::packages::{Mode, Plan, lock_scopes};
         if self.sidecars || !self.tool.is_empty() || self.lockfiles.is_some() {
             return Ok(Plan::default());
@@ -1013,7 +1017,15 @@ impl Lock {
         {
             return Ok(Plan::default());
         }
-        let groups = lock_scopes(config, self.global, self.local).await?;
+        let groups = lock_scopes(config, self.global, self.local, |tasks| {
+            for path in local_task_files(tasks) {
+                if !snapshots.contains_key(path) {
+                    snapshots.insert(path.clone(), read_optional_file(path)?);
+                }
+            }
+            Ok(())
+        })
+        .await?;
         if groups.is_empty() {
             return Ok(Plan::default());
         }
@@ -1134,13 +1146,13 @@ impl Lock {
 
         // Snapshot task files and all contributing configs before resolving
         // packages, then recheck these same bytes under the publication locks.
-        let config_snapshots = effective_config_files
+        let mut config_snapshots = effective_config_files
             .keys()
             .chain(local_task_files(&tasks))
             .map(|path| Ok((path.clone(), read_optional_file(path)?)))
             .collect::<Result<BTreeMap<_, _>>>()?;
         let (packages, native_problem) = if installed.is_none() {
-            match self.native_packages(&config).await {
+            match self.native_packages(&config, &mut config_snapshots).await {
                 Ok(plan) => (plan, None),
                 Err(err) if self.check && self.json => {
                     (crate::packages::Plan::default(), Some(err))

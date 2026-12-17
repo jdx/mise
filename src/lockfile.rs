@@ -8813,14 +8813,13 @@ pub fn read_lockfile_as_trusted(config: &Config, path: &Path) -> Result<Lockfile
             // A child inheriting local packages owns a local package lock
             // without a matching local config beside it. Only the native
             // entries can inherit trust from the contributing configs.
-            let native = std::mem::take(&mut lockfile.native_packages);
+            let native =
+                native_packages::trusted_inherited_local(config, path, &lockfile.native_packages)
+                    .then(|| std::mem::take(&mut lockfile.native_packages));
             lockfile.drop_what_needs_trust(path);
-            lockfile.native_packages =
-                if native_packages::trusted_inherited_local(config, path, &native) {
-                    native
-                } else {
-                    native_packages::trusted_child_groups(config, path, native)
-                };
+            if let Some(native) = native {
+                lockfile.native_packages = native;
+            }
         }
         Ok(lockfile)
     };

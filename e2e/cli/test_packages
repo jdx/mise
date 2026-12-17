@@ -311,7 +311,7 @@ packages = { test-lib = "*" }
 skip_if = "true"
 run = "echo should-not-run"
 TOML
-assert_succeed "mise run optional"
+assert_not_contains "mise run optional" "should-not-run"
 assert_fail_contains "mise run --force optional" "missing or stale"
 
 # A local project overlay cannot leak into a base task lock.
@@ -395,6 +395,8 @@ assert_contains "mise run check-lib" "file-task-visible"
 assert_contains "mise run '$PWD/.mise/tasks/check-lib'" "file-task-visible"
 assert_contains "mise run overlay-only" "overlay-visible"
 assert_contains "mise run '$PWD/.mise/tasks/overlay-only'" "overlay-visible"
+ln -s .mise/tasks/overlay-only alias-script
+assert_contains "mise run ./alias-script" "overlay-visible"
 
 # Shared task locks must be valid for a teammate without local overrides.
 cd "$fixtures/workspace"
@@ -468,4 +470,92 @@ printf '[packages]\nexample = "*"\n' >inherited/child/mise.toml
   assert_contains "cat ../mise.lock" "test-lib"
   assert_succeed "mise install --locked"
   assert_contains "mise run parent" "parent-only"
+)
+
+# A task inherits the effective template's packages, except for explicit overrides.
+mkdir -p "$fixtures/templates" "$fixtures/inferred/app"
+(
+  cd "$fixtures/templates"
+  cat >mise.toml <<'TOML'
+[task_templates.lib]
+packages = { base-lib = "*" }
+[tasks.check]
+extends = "lib"
+run = 'test -f "$PKG_CONFIG_PATH/test-lib.pc" && echo local-template'
+[tasks.explicit]
+extends = "lib"
+packages = { base-lib = "*", test-lib = "*" }
+run = "echo explicit"
+[tasks.personal]
+extends = "personal"
+packages = { example = "*" }
+run = "echo personal"
+TOML
+  cat >mise.local.toml <<'TOML'
+[task_templates.lib]
+packages = { test-lib = "*" }
+[task_templates.personal]
+description = "Local template"
+TOML
+  assert_succeed "mise lock"
+  assert_contains "cat mise.lock" "task:check"
+  assert_contains "cat mise.lock" "task:explicit"
+  assert_not_contains "cat mise.lock" "task:personal"
+  assert_succeed "mise lock --local"
+  assert_contains "cat mise.local.lock" "task:check"
+  assert_contains "cat mise.local.lock" "task:personal"
+  assert_not_contains "cat mise.local.lock" "task:explicit"
+  assert_succeed "mise install --locked"
+  assert_contains "mise run check" "local-template"
+  mv mise.local.toml disabled.toml
+  assert_fail_contains "mise run personal" "extends template 'personal' which was not found"
+)
+
+# A local rendering config must not redirect the inferred task's shared lock.
+(
+  cd "$fixtures/inferred"
+  cat >mise.toml <<'TOML'
+monorepo_root = true
+[monorepo]
+config_roots = ["app"]
+lockfile = true
+[monorepo.task_defaults.test]
+packages = { test-lib = "*" }
+[settings]
+task.auto_infer = ["node"]
+TOML
+  echo '{"name":"root","private":true,"workspaces":["app"]}' >package.json
+  echo '{"name":"app","scripts":{"test":"echo test"}}' >app/package.json
+  touch app/mise.toml app/mise.local.toml
+  assert_succeed "mise lock"
+  assert_contains "cat mise.lock" "app/task:node:app#test"
+  assert_succeed "mise install --monorepo --locked"
+)
+
+# A shadowed global task still runs using its own locked group.
+mkdir -p "$fixtures/shadow" "$fixtures/global-task"
+(
+  cd "$fixtures/shadow"
+  export MISE_CONFIG_DIR="$fixtures/global-task" MISE_DATA_DIR="$fixtures/shadow-data"
+  cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[tasks.shadow]
+packages = { test-lib = "*" }
+run = 'test -f "$PKG_CONFIG_PATH/test-lib.pc" && echo global-group'
+TOML
+  printf '[tasks.shadow]\nrun = "echo local"\n' >mise.toml
+  assert_succeed "mise lock --global"
+  assert_succeed "mise install --locked"
+  assert_contains "mise run --global shadow" "global-group"
+)
+
+# A directly invoked script with no package metadata should keep working
+# if an unrelated task include is unavailable.
+mkdir -p "$fixtures/plain"
+(
+  cd "$fixtures/plain"
+  printf '[task_config]\nincludes = ["git::file:///nonexistent/tasks?ref=1111111111111111111111111111111111111111"]\n' >mise.toml
+  printf '#!/usr/bin/env bash\necho plain\n' >plain.sh
+  chmod +x plain.sh
+  assert_succeed "mise install --locked"
+  assert_contains "mise run ./plain.sh" "plain"
 )

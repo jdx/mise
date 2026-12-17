@@ -377,6 +377,14 @@ impl TaskFetcher {
                     remote.merge_packages(header);
                 }
                 remote.merge_toml_overlay(overlay);
+                // Fetched headers are unavailable during lock discovery.
+                // Never activate a different group than the one we planned.
+                if remote.packages != original.packages {
+                    eyre::bail!(
+                        "declare packages for remote task '{}' in its TOML configuration so mise can lock them",
+                        original.name
+                    );
+                }
                 remote.upstream_sources = original.upstream_sources.clone();
                 if let Some(upstream) = &mut remote.upstream_sources {
                     upstream.set_unexpanded(remote.sources.clone());

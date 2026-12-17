@@ -42,19 +42,30 @@ impl Task {
         self.lock_config_at_root(config, files, include)
     }
 
-    /// A script's package group belongs to its base config, even when a
-    /// local override was used to render the script from a monorepo root.
+    /// Scripts, includes and inferred tasks use the declaring project's base
+    /// config, even when a local config was used to render them.
     pub(crate) fn package_lock_config_path(&self, config: &Config) -> Option<PathBuf> {
-        if let Some(file) = &self.package_overlay_path {
-            return Some(file.clone());
-        }
-        if !self.is_file_task()
+        let owner = if !self.is_file_task()
             && !self.is_toml_include
+            && self.package_root.is_none()
             && let Some(cf) = self.cf(config)
         {
-            return Some(cf.get_path().to_path_buf());
+            cf.get_path().to_path_buf()
+        } else {
+            self.lock_config_at_root(config, &config.config_files, |path| {
+                !lockfile::is_local_config(path)
+            })
+            .or_else(|| self.config_root.as_ref().map(|root| root.join("mise.toml")))?
+        };
+        // An ancestor's template can select a local lock, but the task
+        // still belongs to its own project in a shared monorepo lockfile.
+        if let Some(local) = &self.package_overlay_path
+            && !lockfile::is_local_config(&owner)
+        {
+            let name = crate::packages::inherited_local_name(&owner, local);
+            return Some(owner.with_file_name(name).with_extension("toml"));
         }
-        self.lock_config_at_root(config, &config.config_files, |_| true)
+        Some(owner)
     }
 
     fn lock_config_at_root(
@@ -95,7 +106,7 @@ impl Task {
         self.packages.retain(|key, _| {
             !local
                 .keys()
-                .any(|name| package_name(name) == package_name(key))
+                .any(|name| package_name(name).eq_ignore_ascii_case(package_name(key)))
         });
         self.packages.extend(local);
     }
@@ -303,6 +314,8 @@ impl Task {
             && lockfile::is_local_config(&other.config_source)
         {
             self.package_overlay_path = Some(other.config_source.clone());
+        } else if other.package_overlay_path.is_some() {
+            self.package_overlay_path = other.package_overlay_path;
         }
         // Both sides already inherited workspace defaults. A metadata-only
         // overlay must not reapply them on top of explicit script requirements.

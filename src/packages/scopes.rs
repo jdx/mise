@@ -13,7 +13,12 @@ fn enabled() -> bool {
 
 /// A global lock uses only global declarations, even inside a project with
 /// its own packages and tasks of the same name.
-pub async fn lock_scopes(config: &Config, global: bool, local: bool) -> Result<Vec<Scope>> {
+pub async fn lock_scopes(
+    config: &Config,
+    global: bool,
+    local: bool,
+    snapshot: impl FnOnce(&BTreeMap<String, Task>) -> Result<()>,
+) -> Result<Vec<Scope>> {
     let project = Scope::project_for(config, global, local)?;
     let globals = if global {
         GlobalTasks::Only
@@ -21,18 +26,18 @@ pub async fn lock_scopes(config: &Config, global: bool, local: bool) -> Result<V
         GlobalTasks::Exclude
     };
     let all = !global && config.monorepo_lockfile_root().is_some();
-    let mut groups = collect_scopes(
-        config,
-        project,
-        TaskLoadContext {
-            globals,
-            load_all: all,
-            shared_only: !local,
-            ..Default::default()
-        },
-        Discovery::Lock { global, local },
-    )
-    .await?;
+    let context = TaskLoadContext {
+        globals,
+        load_all: all,
+        shared_only: !local,
+        ..Default::default()
+    };
+    // A shared lock can load files hidden by the local task map. The
+    // context cache gives discovery the same map we snapshot here.
+    let tasks = config.tasks_with_context(Some(&context)).await?;
+    snapshot(&tasks)?;
+    let mut groups =
+        collect_scopes(config, project, context, Discovery::Lock { global, local }).await?;
     groups.retain(|scope| scope.global == global && scope.local == local);
     Ok(groups)
 }
@@ -53,6 +58,16 @@ pub async fn install_scopes(config: &Config, monorepo: bool) -> Result<Vec<Scope
 enum Discovery {
     Lock { global: bool, local: bool },
     Install,
+}
+
+pub(crate) fn declares_task_packages(config: &Config) -> bool {
+    config.config_files.values().any(|file| {
+        file.tasks().iter().any(|t| !t.packages.is_empty())
+            || file
+                .task_templates()
+                .values()
+                .any(|t| !t.packages.is_empty())
+    })
 }
 
 /// Check local task directories for package declarations even when disabled.
@@ -77,13 +92,7 @@ async fn collect_scopes(
             }
         }
     }
-    let declared = config.config_files.values().any(|file| {
-        file.tasks().iter().any(|t| !t.packages.is_empty())
-            || file
-                .task_templates()
-                .values()
-                .any(|t| !t.packages.is_empty())
-    });
+    let declared = declares_task_packages(config);
     if enabled()
         || declared
         || matches!(discovery, Discovery::Lock { .. })
@@ -101,18 +110,41 @@ async fn collect_scopes(
             Ok(tasks) => Some(tasks),
             // An unreachable task include must not break a plain install.
             // Leave existing task locks alone, as for tool lock updates.
-            Err(err)
-                if matches!(discovery, Discovery::Install)
-                    && !declared
-                    && !(enabled() && Settings::get().locked) =>
-            {
+            Err(err) if matches!(discovery, Discovery::Install) && !declared => {
                 warn!("skipping task package discovery: failed to load tasks: {err:#}");
                 None
             }
             Err(err) => return Err(err),
         };
+        // The ordinary map hides globals shadowed by a project task.
+        // They remain runnable with --global and have separate lock IDs.
+        let globals = if matches!(discovery, Discovery::Install)
+            && enabled()
+            && tasks
+                .as_ref()
+                .is_some_and(|tasks| tasks.values().any(|t| !t.global))
+            && config
+                .config_files
+                .keys()
+                .any(|p| crate::config::is_global_config(p))
+        {
+            Some(
+                config
+                    .tasks_with_context(Some(&TaskLoadContext {
+                        globals: GlobalTasks::Only,
+                        ..Default::default()
+                    }))
+                    .await?,
+            )
+        } else {
+            None
+        };
         let mut inherited = BTreeSet::new();
-        for task in tasks.iter().flat_map(|tasks| tasks.values()) {
+        for task in tasks
+            .iter()
+            .chain(globals.iter())
+            .flat_map(|tasks| tasks.values())
+        {
             // An inherited task without its own requirements still runs
             // against the declaring project's group, not the caller's.
             if task.packages.is_empty() {

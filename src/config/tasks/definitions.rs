@@ -22,6 +22,28 @@ use crate::config::{Config, ConfigMap, configs_at_root};
 pub(crate) struct TaskDefinitions {
     pub(crate) templates: IndexMap<String, SourcedTaskTemplate>,
     pub(crate) workspace_defaults: Option<WorkspaceTaskDefaults>,
+    // Keep even empty definitions so a local-only template is distinguishable
+    // from a local override of an existing shared template.
+    pub(crate) shared_packages: IndexMap<String, IndexMap<String, String>>,
+    pub(crate) shared_only: bool,
+}
+
+impl TaskDefinitions {
+    pub(super) fn extend_templates(&mut self, other: Self) {
+        self.templates.extend(other.templates);
+        self.shared_packages.extend(other.shared_packages);
+    }
+
+    // Shared package discovery deliberately omits local templates. Do not
+    // try to render dependent tasks without them. Normal loads still report
+    // a missing template, including when resolving the local lock.
+    pub(super) fn skip_local_task(&self, task: &Task) -> bool {
+        self.shared_only
+            && task
+                .extends
+                .as_ref()
+                .is_some_and(|name| !self.templates.contains_key(name))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -48,6 +70,11 @@ pub(super) fn collect_task_definitions(
     // Iterate in reverse order (global -> local) so child directories override parent configs
     for cf in config_files.values().rev() {
         for (name, template) in cf.task_templates() {
+            if !crate::lockfile::is_local_config(cf.get_path()) {
+                definitions
+                    .shared_packages
+                    .insert(name.clone(), template.packages.clone());
+            }
             definitions.templates.insert(
                 name,
                 SourcedTaskTemplate {
@@ -133,6 +160,25 @@ pub(crate) fn apply_named_template(task: &mut Task, definitions: &TaskDefinition
             )
         })?;
 
+        if crate::lockfile::is_local_config(&template.source) {
+            // A task without a shared template only exists locally. Otherwise
+            // compare what survives the task's own provider/version overrides.
+            let shared = definitions.shared_packages.get(template_name);
+            if shared.is_none_or(|packages| {
+                packages
+                    .keys()
+                    .chain(template.template.packages.keys())
+                    .any(|key| {
+                        packages.get(key) != template.template.packages.get(key)
+                            && !task.packages.keys().any(|own| {
+                                crate::packages::package_name(own)
+                                    .eq_ignore_ascii_case(crate::packages::package_name(key))
+                            })
+                    })
+            }) {
+                task.package_overlay_path = Some(template.source.clone());
+            }
+        }
         task.merge_extended_template(&template.template);
         task.add_config_source(&template.source);
     }
@@ -156,6 +202,10 @@ pub(crate) fn apply_workspace_task_default(task: &mut Task, definitions: &TaskDe
             .map_or(task.name.as_str(), |(_, name)| name);
         if let Some(default) = defaults.tasks.get(task_name) {
             task.merge_template(&default.template);
+            if task.default_package_count > 0 && crate::lockfile::is_local_config(&default.source) {
+                task.package_overlay_path
+                    .get_or_insert_with(|| default.source.clone());
+            }
             task.add_config_source(&default.source);
         }
     }

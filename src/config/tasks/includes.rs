@@ -472,6 +472,9 @@ pub(super) async fn load_tasks_includes(
         let path = script.path;
         let mut task =
             Task::from_path_unrendered_with_cf(&path, &root, &config_root, monorepo_cf.cloned())?;
+        if templates.skip_local_task(&task) {
+            continue;
+        }
         if let Err(err) = resolve_task_template(&mut task, templates) {
             if monorepo_cf.is_some() {
                 warn!(

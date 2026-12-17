@@ -146,7 +146,8 @@ impl Config {
         let mut config = Config::get().await?;
         // Filtering tasks after the name map is built would lose any shared
         // definition shadowed by a local task or template of the same name.
-        if ctx.is_some_and(|ctx| ctx.shared_only) {
+        let shared_only = ctx.is_some_and(|ctx| ctx.shared_only);
+        if shared_only {
             let mut files = config.config_files.clone();
             files.retain(|path, _| !crate::lockfile::is_local_config(path));
             config = config.with_config_files(files);
@@ -157,13 +158,15 @@ impl Config {
             .monorepo_root()
             .is_some()
             .then(|| config.workspace_project_graph_for_task_loading());
-        let task_definitions = collect_task_definitions(
+        let mut task_definitions = collect_task_definitions(
             &config.config_files,
             workspace_graph
                 .as_ref()
                 .and_then(|graph| graph.as_ref().ok())
                 .map(Arc::as_ref),
         );
+
+        task_definitions.shared_only = shared_only;
 
         // Highest precedence first; the reversed collect lets the last insert win.
         let globals = ctx.map(|c| c.globals).unwrap_or_default();
@@ -372,11 +375,15 @@ async fn inferred_workspace_tasks(
         })
         .map(|project| (project, monorepo_root.join(&project.root)))
         .collect::<Vec<_>>();
-    let project_cfs =
-        futures_util::future::join_all(projects.iter().map(|(_, project_root)| {
-            inferred_project_config(config, &monorepo_root, project_root)
-        }))
-        .await;
+    let project_cfs = futures_util::future::join_all(projects.iter().map(|(_, project_root)| {
+        inferred_project_config(
+            config,
+            &monorepo_root,
+            project_root,
+            task_definitions.shared_only,
+        )
+    }))
+    .await;
 
     for ((project, project_root), project_cf) in projects.into_iter().zip(project_cfs) {
         let path_scope = monorepo_scope(&monorepo_root, &project_root);
@@ -479,14 +486,16 @@ async fn inferred_project_config(
     config: &Config,
     monorepo_root: &Path,
     project_root: &Path,
+    shared_only: bool,
 ) -> Option<Arc<dyn ConfigFile>> {
     let path = project_root
         .ancestors()
         .take_while(|dir| file::path_starts_with_resolved(dir, monorepo_root))
         .find_map(|dir| {
-            config_paths_in_dir(dir)
-                .into_iter()
-                .find(|path| !config_path_is_ignored(path, false))
+            config_paths_in_dir(dir).into_iter().find(|path| {
+                (!shared_only || !crate::lockfile::is_local_config(path))
+                    && !config_path_is_ignored(path, false)
+            })
         })?;
     let cf = match config.config_files.get(&path) {
         Some(cf) => cf.clone(),
@@ -717,18 +726,14 @@ fn with_project_templates(
         }
     }
     let mut definitions = base.clone();
-    definitions
-        .templates
-        .extend(collect_task_definitions(&ordered, None).templates);
+    definitions.extend_templates(collect_task_definitions(&ordered, None));
     // Global override files outrank all project config, so they keep the final say.
     let overrides = loaded_configs
         .iter()
         .filter(|(path, _)| is_override_config(path))
         .map(|(path, cf)| (path.clone(), cf.clone()))
         .collect::<ConfigMap>();
-    definitions
-        .templates
-        .extend(collect_task_definitions(&overrides, None).templates);
+    definitions.extend_templates(collect_task_definitions(&overrides, None));
     definitions
 }
 
@@ -875,6 +880,9 @@ async fn load_config_tasks(
             t.cf = Some(monorepo_cf.clone());
         }
         // Resolve template if the task extends one
+        if templates.skip_local_task(&t) {
+            continue;
+        }
         resolve_task_template(&mut t, templates)?;
         let task_config = if task_has_command(&t) {
             task_config
@@ -1554,6 +1562,9 @@ async fn load_task_file(
     let mut out = vec![];
     for (_, mut task) in tasks {
         let config_root = config_root.to_path_buf();
+        if templates.skip_local_task(&task) {
+            continue;
+        }
         resolve_task_template(&mut task, templates)?;
         let cache_key = rendered_task_cache_key(&task);
         if let Some(cached) = rendered_file_tasks
