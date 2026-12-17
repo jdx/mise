@@ -4,15 +4,22 @@ use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-fn archive(path: &str, contents: &str) -> Vec<u8> {
-    let mut tokens = vec!["nix-archive-1", "("];
-    for name in path.split('/') {
-        tokens.extend(["type", "directory", "entry", "(", "name", name, "node", "("]);
+// Entries are in NAR order, one file per top-level name.
+fn archive(files: &[(&str, &str)]) -> Vec<u8> {
+    let mut tokens = vec!["nix-archive-1", "(", "type", "directory"];
+    for &(path, contents) in files {
+        for (i, name) in path.split('/').enumerate() {
+            if i > 0 {
+                tokens.extend(["type", "directory"]);
+            }
+            tokens.extend(["entry", "(", "name", name, "node", "("]);
+        }
+        tokens.extend(["type", "regular", "contents", contents]);
+        for _ in path.split('/') {
+            tokens.extend([")", ")"]);
+        }
     }
-    tokens.extend(["type", "regular", "contents", contents, ")"]);
-    for _ in path.split('/') {
-        tokens.extend([")", ")"]);
-    }
+    tokens.push(")");
     let mut bytes = Vec::new();
     for token in tokens {
         bytes.extend((token.len() as u64).to_le_bytes());
@@ -39,7 +46,7 @@ fn nar_hash(nar: &[u8]) -> String {
 
 #[test]
 fn signed_group_replay_and_private_discovery() -> Result<()> {
-    let nar = archive(
+    let nar = archive(&[(
         "default.nix",
         r#"{ system, ... }: {
       demo = derivation {
@@ -47,7 +54,7 @@ fn signed_group_replay_and_private_discovery() -> Result<()> {
         outputs = [ "out" "dev" ];
       } // { version = "edge"; };
     }"#,
-    );
+    )]);
     let sri = format!("sha256-{}", BASE64_STANDARD.encode(Sha256::digest(&nar)));
     let source = LargeSource::verify(&nar, &sri)?;
     let requests = [PackageRequest {
@@ -73,12 +80,12 @@ fn signed_group_replay_and_private_discovery() -> Result<()> {
         BASE64_STANDARD.encode(key.verifying_key().to_bytes())
     ))?;
     let mut cache = BTreeMap::new();
-    for (record, path) in group
-        .outputs
-        .iter()
-        .zip(["lib/pkgconfig/demo.pc", "lib/cmake/demo.cmake"])
-    {
-        let nar = archive(path, "fixture");
+    let dev = archive(&[
+        ("include/zlib.h", "#define ZLIB_VERSION \"1.4\"\n"),
+        ("share/pkgconfig/demo.pc", "fixture"),
+    ]);
+    let out = archive(&[("lib/libz.a", "fixture")]);
+    for (record, nar) in group.outputs.iter().zip([dev, out]) {
         let hash = nar_hash(&nar);
         let size = nar.len();
         let store = &record.store_path;
@@ -175,13 +182,8 @@ fn signed_group_replay_and_private_discovery() -> Result<()> {
     );
     let environment = active;
     assert_eq!(environment.pkg_config_dirs.len(), 1);
-    assert_eq!(environment.cmake_prefixes.len(), 1);
     assert!(environment.pkg_config_dirs[0].join("demo.pc").is_file());
-    assert!(
-        environment.cmake_prefixes[0]
-            .join("lib/cmake/demo.cmake")
-            .is_file()
-    );
+    check_task_cmake(&environment)?;
     let root = environment.pkg_config_dirs[0]
         .strip_prefix(&parent)?
         .components()
@@ -207,5 +209,62 @@ fn signed_group_replay_and_private_discovery() -> Result<()> {
             fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o700))?;
         }
     }
+    Ok(())
+}
+
+fn check_task_cmake(package: &PackageEnvironment) -> Result<()> {
+    use crate::env_diff::EnvMap;
+    use crate::packages::activation::paths_for_child;
+    let [dev, out] = package.cmake_prefixes.as_slice() else {
+        eyre::bail!("expected only the selected dev and out prefixes");
+    };
+    assert!(dev.join("include/zlib.h").is_file());
+    assert!(out.join("lib/libz.a").is_file());
+    let mut task = EnvMap::from([("CMAKE_PREFIX_PATH".into(), "/caller".into())]);
+    let mut remove = BTreeSet::new();
+    let paths = paths_for_child(Some(package), &mut task, &mut remove)?;
+    assert_eq!(
+        paths["CMAKE_PREFIX_PATH"],
+        format!("{}:{}:/caller", dev.display(), out.display())
+    );
+    assert_eq!(paths.len(), 2);
+    assert!(paths.contains_key("PKG_CONFIG_PATH"));
+    assert!(paths_for_child(None, &mut task, &mut remove)?.is_empty());
+    assert_eq!(task["CMAKE_PREFIX_PATH"], "/caller");
+
+    // Configure only. FindZLIB must discover the split synthetic outputs
+    // through the same child environment as a task, without a config file.
+    let dir = tempfile::tempdir()?;
+    fs::write(
+        dir.path().join("CMakeLists.txt"),
+        r#"cmake_minimum_required(VERSION 3.15)
+project(check NONE)
+set(CMAKE_FIND_USE_SYSTEM_ENVIRONMENT_PATH FALSE)
+set(CMAKE_FIND_USE_CMAKE_SYSTEM_PATH FALSE)
+find_package(ZLIB REQUIRED)
+if(NOT ZLIB_INCLUDE_DIR STREQUAL "$ENV{EXPECTED_DEV}/include" OR
+   NOT ZLIB_LIBRARY_RELEASE STREQUAL "$ENV{EXPECTED_OUT}/lib/libz.a")
+  message(FATAL_ERROR "Selected a library outside the task group")
+endif()
+"#,
+    )?;
+    let result = std::process::Command::new("cmake")
+        .current_dir(dir.path())
+        .args(["-S", ".", "-B", "build"])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("CMAKE_PREFIX_PATH", &paths["CMAKE_PREFIX_PATH"])
+        .env("EXPECTED_DEV", dev)
+        .env("EXPECTED_OUT", out)
+        .output();
+    let result = match result {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    };
+    ensure!(
+        result.status.success(),
+        "CMake failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
     Ok(())
 }

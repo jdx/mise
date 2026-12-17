@@ -294,12 +294,33 @@ fn materialize<R: Read>(
             root.path().join(".mise-package"),
             receipt_path.as_os_str().as_encoded_bytes(),
         )?;
+        // Find modules such as FindZLIB search include and lib relative to
+        // each prefix even when the package ships no CMake config. Only the
+        // first object of each verified report is a requested output.
+        let mise_pkg::group::Local::Nix(reports) = installed.local else {
+            eyre::bail!("expected Nix installation reports");
+        };
+        let mut cmake_prefixes = Vec::new();
+        for report in reports {
+            let output = report
+                .objects
+                .first()
+                .ok_or_else(|| eyre!("empty Nix closure"))?;
+            let path = &output.path;
+            if installed.environment.cmake_prefixes.contains(path)
+                || ["include", "lib", "lib64"]
+                    .iter()
+                    .any(|dir| path.join(dir).is_dir())
+            {
+                cmake_prefixes.push(path.clone());
+            }
+        }
         let receipt = Receipt {
             group: group.clone(),
             root: root.path().to_owned(),
             digest: digest(root.path(), Verification::Contents)?,
             pkg_config_dirs: installed.environment.pkg_config_dirs,
-            cmake_prefixes: installed.environment.cmake_prefixes,
+            cmake_prefixes,
         };
         let pending = tempfile::NamedTempFile::new_in(parent)?;
         serde_json::to_writer(&pending, &receipt)?;

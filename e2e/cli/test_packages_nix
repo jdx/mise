@@ -28,6 +28,27 @@ Path("pin").write_text("sha256-" + base64.b64encode(hashlib.sha256(nar).digest()
 PY
 MISE_NIXPKGS_NAR_HASH=$(cat pin)
 export MISE_NIXPKGS_NAR_HASH
+# Adopt mise in an existing flake without importing its development shell.
+cat >flake.nix <<'NIX'
+{
+  outputs = { self }: {
+    devShells = builtins.listToAttrs (map (system: {
+      name = system;
+      value.default = derivation {
+        inherit system;
+        name = "flake-only-shell";
+        builder = "/never-built";
+        shellHook = "touch hook-ran";
+      };
+    }) [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ]);
+  };
+}
+NIX
+echo '{"nodes":{"root":{}},"root":"root","version":7}' >flake.lock
+cp flake.nix saved.nix
+cp flake.lock saved-flake.lock
+assert_contains "mise flake resolve --dev-shell" "flake-only-shell"
+assert_fail "test -e mise.lock"
 cat >mise.toml <<'TOML'
 [packages]
 "nix:demo" = "rolling"
@@ -49,6 +70,19 @@ assert_not_contains "cat mise.lock" "$PWD"
 assert_not_contains "cat mise.lock" "[tools."
 assert_not_contains "mise ls --current" "nix:demo"
 cp mise.lock saved.lock
+cp mise.toml saved.toml
+assert_succeed "cmp saved-flake.lock flake.lock"
+echo '{"nodes":{"updated":{}},"root":"updated","version":7}' >flake.lock
+cp flake.lock saved-flake.lock
+assert_succeed "mise lock"
+assert_succeed "mise lock --check"
+assert_contains "mise flake resolve --dev-shell" "flake-only-shell"
+assert_fail_contains "mise pkg add --task build nix:Demo@wrong" "exact version"
+assert_succeed "cmp saved.toml mise.toml"
+assert_succeed "cmp saved.lock mise.lock"
+assert_succeed "cmp saved-flake.lock flake.lock"
+assert_succeed "cmp saved.nix flake.nix"
+assert_fail "test -e hook-ran"
 # Lock inspection and activation must never fetch or re-evaluate nixpkgs.
 # A missing receipt still fails locally, even when network access is enabled.
 mv source.nar saved.nar
