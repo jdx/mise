@@ -1121,8 +1121,10 @@ impl HttpBackend {
                 let bin_path = render_bin_path(&bin_path_template, tv)?;
                 dest.join(&bin_path)
             } else {
+                // Case-aware, as in discover_bin_paths: a `Bin` only Windows
+                // finds stops `mise lock` from recording a Windows digest.
                 let bin_dir = dest.join("bin");
-                if bin_dir.is_dir() {
+                if crate::backend::static_helpers::exists(&bin_dir) && bin_dir.is_dir() {
                     bin_dir
                 } else {
                     dest.to_path_buf()
@@ -2270,6 +2272,9 @@ impl HttpBackend {
         if paths.is_empty() {
             Ok(vec![install_path])
         } else {
+            // By name, not in the order the filesystem lists them, so every host
+            // takes a `filter_bins` name found in two of them from the same one.
+            paths.sort();
             Ok(paths)
         }
     }
@@ -2599,6 +2604,27 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&launcher).unwrap(),
             "@echo off\r\nnode \"%~dp0tool.js\" %*\r\n"
+        );
+    }
+
+    /// Nested `bin` directories come in name order, whatever order the
+    /// filesystem lists them in, so a `filter_bins` name two of them hold
+    /// resolves to the same file on every host.
+    #[test]
+    fn nested_bin_dirs_come_in_name_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let install = tmp.path().join("1.0.0");
+        for dir in ["zeta", "alpha", "mid"] {
+            std::fs::create_dir_all(install.join(dir).join("bin")).unwrap();
+        }
+        let mut tv = http_test_tv_with_installs("1.0.0", None);
+        tv.install_path = Some(install.clone());
+        tv.install_path_is_exact = true;
+        let raw_opts = ToolVersionOptions::default();
+        let opts = HttpOptions::new(&raw_opts);
+        assert_eq!(
+            HttpBackend::discover_bin_paths(&opts, &tv).unwrap(),
+            ["alpha", "mid", "zeta"].map(|dir| install.join(dir).join("bin"))
         );
     }
 
