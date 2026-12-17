@@ -158,6 +158,13 @@ assert_contains "MISE_LOCKED=1 mise install 2>&1" "keeping the install"
 assert_contains "MISE_LOCKED=1 mise install 2>&1" 'run `mise install --force` without `--locked`'
 assert_contains "MISE_LOCKED=1 mise install 2>&1" "is not verified: its files differ from a tree digest from mise-versions"
 assert_contains "cat '$bin'" "echo changed"
+# Reinstalling it by name and version confirms the digest for this platform,
+# as a plain reinstall does; the other platforms keep their mark.
+marks=$(grep -c '^tree_source = ' mise.lock)
+mise install --force 'github:jdx/mise-test-fixtures@1.0.0'
+assert_not_contains "cat '$bin'" "echo changed"
+assert "grep -c '^tree_source = ' mise.lock" "$((marks - 1))"
+assert_contains "mise install 2>&1" "1 installed tool matches mise.lock"
 
 # A tool with a postinstall hook is not checked: the hook changes its files.
 cat <<EOF >mise.toml
