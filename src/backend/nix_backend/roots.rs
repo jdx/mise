@@ -234,6 +234,12 @@ pub(super) fn installation_root(output: &super::Output, dry_run: bool) -> Result
         .ok_or_else(|| {
             eyre::eyre!("Nix catalog prefix limit is too short for a private installation")
         })?;
+    select_root(Some((output.name(), limit)), dry_run)
+}
+
+// Evaluated outputs have no catalog prefix budget. Always use the short
+// location for them, including before DATA exists or gains a nix symlink.
+fn select_root(catalog: Option<(&str, usize)>, dry_run: bool) -> Result<PathBuf> {
     let custom = std::env::var_os("MISE_NIX_ROOT");
     let path = if let Some(root) = &custom {
         let root = resolve_root(Path::new(root))?;
@@ -251,29 +257,35 @@ pub(super) fn installation_root(output: &super::Output, dry_run: bool) -> Result
             );
         }
         root
-    } else if dry_run && !dirs::DATA.try_exists()? {
-        if let Some(path) = planned_data_root(&dirs::DATA, limit)? {
-            check_cleanup_paths(&path)?;
-            return Ok(path);
-        }
-        short_root()?
-    } else {
-        let data = dirs::DATA.canonicalize()?;
-        if prefer_data_path(&data, limit) {
-            data.join("nix")
-        } else {
+    } else if let Some((_, limit)) = catalog {
+        if dry_run && !dirs::DATA.try_exists()? {
+            if let Some(path) = planned_data_root(&dirs::DATA, limit)? {
+                check_cleanup_paths(&path)?;
+                return Ok(path);
+            }
             short_root()?
+        } else {
+            let data = dirs::DATA.canonicalize()?;
+            if prefer_data_path(&data, limit) {
+                data.join("nix")
+            } else {
+                short_root()?
+            }
         }
+    } else {
+        short_root()?
     };
     check_cleanup_paths(&path)?;
     validate_root(&path).wrap_err_with(|| format!(
         "cannot use Nix root {}. Set MISE_NIX_ROOT to a short private directory with an existing trusted parent", path.display()
     ))?;
-    ensure!(
-        path.as_os_str().len() <= limit,
-        "the Nix output for {} needs a shorter path. Set MISE_NIX_ROOT to a dedicated private directory you own (at most {limit} bytes), such as /mise on a single-user machine or /mise/alex if an administrator has already prepared /mise",
-        output.name()
-    );
+    if let Some((tool, limit)) = catalog {
+        ensure!(
+            path.as_os_str().len() <= limit,
+            "the Nix output for {} needs a shorter path. Set MISE_NIX_ROOT to a dedicated private directory you own (at most {limit} bytes), such as /mise on a single-user machine or /mise/alex if an administrator has already prepared /mise",
+            tool
+        );
+    }
     match path.symlink_metadata() {
         Ok(_) => check_existing(&path, &dirs::DATA, custom.is_some())?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
@@ -348,17 +360,75 @@ pub(super) fn lock_publication(data: &Path) -> Result<File> {
 
 pub(super) fn prepare(output: &super::Output) -> Result<(PathBuf, File)> {
     let root = installation_root(output, false)?;
-    let custom = std::env::var_os("MISE_NIX_ROOT").is_some();
-    let data = dirs::DATA.canonicalize()?;
-    create_root(&root, &data, custom)?;
-    let guard = open_directory(&root)?;
-    guard.lock_shared()?;
-    check_locked_directory(&guard, &root)?;
-    check_existing(&root, &data, custom)?;
-    if !custom && root != data.join("nix") {
-        link_short_root(&data, &root)?;
-    }
+    let guard = open_root(&root, &dirs::DATA.canonicalize()?, true)?;
     Ok((root, guard))
+}
+
+fn open_root(root: &Path, data: &Path, create: bool) -> Result<File> {
+    let custom = std::env::var_os("MISE_NIX_ROOT").is_some();
+    if create {
+        create_root(root, data, custom)?;
+    }
+    let guard = open_directory(root)?;
+    guard.lock_shared()?;
+    check_locked_directory(&guard, root)?;
+    check_existing(root, data, custom)?;
+    if create && !custom && root != data.join("nix") {
+        link_short_root(data, root)?;
+    }
+    Ok(guard)
+}
+
+/// A private root for evaluated outputs. Keep this alive for the entire
+/// operation. Shared locks exclude removal, not other installs. Callers
+/// reserve their own prefixes and serialize updates to their own receipts.
+pub struct NixRoot {
+    path: PathBuf,
+    _root: File,
+    _publication: File,
+}
+
+impl NixRoot {
+    /// Create the data directory and configured or managed short root as needed.
+    pub fn prepare() -> Result<Self> {
+        prepare_data()?;
+        let data = dirs::DATA.canonicalize()?;
+        let publication = lock_publication(&data)?;
+        let path = select_root(None, false)?;
+        let guard = open_root(&path, &data, true)?;
+        Ok(Self {
+            path,
+            _root: guard,
+            _publication: publication,
+        })
+    }
+
+    /// Look up an existing root without creating directories, markers or links.
+    pub fn existing() -> Result<Option<Self>> {
+        if !dirs::DATA.try_exists()? {
+            return Ok(None);
+        }
+        let data = dirs::DATA.canonicalize()?;
+        let publication = lock_publication(&data)?;
+        let path = select_root(None, true)?;
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let guard = open_root(&path, &data, false)?;
+        Ok(Some(Self {
+            path,
+            _root: guard,
+            _publication: publication,
+        }))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn store(&self) -> PathBuf {
+        self.path.join("store")
+    }
 }
 
 // Use the recorded prefix even when a different location would be selected
