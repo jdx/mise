@@ -127,7 +127,11 @@ covered yet. An `http` tool with `shared_extraction = true`, or whose URL
 file name does not say the archive format and has no `format` option, is
 not covered. An `s3://` URL is recorded by downloading the artifact. A
 packslip install also writes the verified statement and any resources the
-packslip sources from outside the artifact.
+packslip sources from outside the artifact. Of the core tools, `node` and
+`go` record digests too, but `node` is never checked and `go` only with
+`GOBIN` outside its install: `npm install --global` and `go install` write
+packages there, and a reinstall would delete them. See
+[node and go](/dev-tools/mise-lock.html#verifying-node-and-go).
 
 ## GitLab CI {#gitlab-ci}
 

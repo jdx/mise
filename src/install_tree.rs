@@ -22,7 +22,8 @@
 //! Fields end with a NUL byte and records with a newline. Paths are relative to
 //! the install directory and joined with `/`. The files mise writes at the top
 //! of the install directory as its records of the install (`.mise-install.toml`,
-//! `.mise.published-at`, `.mise.checksum`, `.mise-additional-assets.toml`) are
+//! `.mise.published-at`, `.mise.checksum`, `.mise-additional-assets.toml`,
+//! `.mise-go-files`) are
 //! left out when they are plain, non-executable files. Anything else is recorded,
 //! whatever its name: `.mise-bins`, or a `.mise-env` an artifact brings.
 //! Every other file is recorded: unpacking removes the AppleDouble sidecars
@@ -58,6 +59,8 @@ const OPTIONS: &str = ";options=";
 /// versions or order installs are left out, and credentials in values are
 /// redacted before hashing, as for an install's identity. Every platform's
 /// options take part, so an install and `mise lock` for another target agree.
+/// So do the settings the backend names
+/// ([`crate::backend::Backend::install_tree_settings`]).
 pub(crate) fn options_fingerprint(tv: &crate::toolset::ToolVersion) -> Option<String> {
     let options: BTreeMap<String, String> = tv
         .request
@@ -74,15 +77,10 @@ pub(crate) fn options_fingerprint(tv: &crate::toolset::ToolVersion) -> Option<St
         })
         .collect();
     let mut options = options;
-    // A packslip install fetches skills and runs the tool for others by
-    // these settings, so a tree taken with one setting is not another's.
-    if tv
-        .backend()
-        .is_ok_and(|b| b.get_type() == crate::backend::backend_type::BackendType::Packslip)
-    {
-        let settings = crate::config::Settings::get();
-        options.insert("skills.fetch".into(), settings.skills.fetch.to_string());
-        options.insert("packslip.exec".into(), settings.packslip.exec.to_string());
+    // Settings that change what the backend's install leaves on disk, so that
+    // a tree taken with one value is not another's.
+    if let Ok(backend) = tv.backend() {
+        options.extend(backend.install_tree_settings());
     }
     if options.is_empty() {
         return None;
@@ -163,6 +161,14 @@ pub(crate) fn recordable(
     supported_for(target)
         && tv.request.options().postinstall().is_none()
         && backend.records_install_tree_on(tv, target)
+        && backend.install_tree_skipped(tv).is_none()
+}
+
+/// Whether `info` is an entry for a tool built from its source (`install =
+/// "source"`), not unpacked from a prebuilt artifact. A build leaves other
+/// files on each machine, so its tree is never recorded.
+pub(crate) fn built(info: &crate::lockfile::PlatformInfo) -> bool {
+    info.install.is_some()
 }
 
 /// What install verification found for a version that is already installed.
@@ -176,6 +182,11 @@ pub enum InstalledTree {
     NotVerified(&'static str),
     /// The files differ from the digest, or cannot be read.
     Differs,
+    /// The files differ from the digest, but a reinstall would delete files
+    /// the user put in the install
+    /// ([`crate::backend::Backend::install_tree_kept_files`]): the install
+    /// fails instead of replacing them.
+    Refused,
 }
 
 /// What install verification found for each version this process checked,
@@ -363,11 +374,12 @@ fn collect(
 /// `.mise-bins` holds links on PATH, so it counts too. A backend that comes to
 /// record digests ([`crate::backend::Backend::records_install_tree`]) adds the
 /// state files its install writes here.
-const MISE_RECORDS: [&str; 4] = [
+const MISE_RECORDS: [&str; 5] = [
     crate::install_layout::record::RECEIPT_FILE,
     crate::backend::release_dates::MARKER,
     crate::toolset::install_state::CHECKSUM_FILE,
     crate::backend::github::ADDITIONAL_ASSETS_STATE_FILENAME,
+    crate::plugins::core::go::ARCHIVE_FILES,
 ];
 
 /// The nonce a packslip install writes. Only in a packslip install, which
@@ -382,7 +394,8 @@ fn is_packslip_instance(name: &std::ffi::OsStr, meta: &std::fs::Metadata, root: 
             .is_file()
 }
 
-fn is_mise_record(name: &std::ffi::OsStr, meta: &std::fs::Metadata) -> bool {
+/// Whether `name`, at the top of an install, is one of mise's records of it.
+pub(crate) fn is_mise_record(name: &std::ffi::OsStr, meta: &std::fs::Metadata) -> bool {
     MISE_RECORDS.iter().any(|record| name == *record)
         && meta.file_type().is_file()
         && !is_executable(meta)

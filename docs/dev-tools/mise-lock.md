@@ -909,8 +909,9 @@ digest again.
 
 Some tools are not covered and are reported as not verified:
 
-- Backends other than `github`, `gitlab`, `forgejo`, `aqua`, `http`, `s3`
-  and `packslip`. An `aqua` platform that installs from a
+- Backends other than `github`, `gitlab`, `forgejo`, `aqua`, `http`, `s3`,
+  `packslip`, and the core tools `node` and `go`, which have
+  [rules of their own](#verifying-node-and-go). An `aqua` platform that installs from a
   `platforms.<target>.url` fallback is not covered yet, and an `aqua` DMG or
   PKG needs a macOS `mise lock` run to get its digest: other hosts have no
   native tool to unpack it and record only the checksum. An `http` tool with
@@ -921,11 +922,62 @@ Some tools are not covered and are reported as not verified:
   resources the packslip sources from outside the artifact; those files
   are part of the digest. package-manager backends such as `npm` and
   `pipx` and source builds can't be checked this way.
+- A `node` built from source (`install = "source"` in `mise.lock`), since a
+  build leaves different files on each machine.
 - Tools with a `postinstall` hook, since the hook changes the files.
 - Windows, and Windows entries in `mise.lock`.
 - Entries locked with the deprecated
   [`lockfile_mode = "merge"`](/configuration/settings.html#lockfile_mode), which
   records a digest only for the platform you install on.
+
+#### node and go {#verifying-node-and-go}
+
+`node` and `go` record a digest for each platform whose prebuilt archive
+mise installs: the archive's top directory, plus the `bin/npm` wrapper of
+[`node.npm_shim`](/configuration/settings.html#node.npm_shim) for node.
+`node.npm_shim = false` is part of the options fingerprint. `mise lock` asks
+mise-versions for lists of archives from the default download hosts only;
+with [`node.mirror_url`](/configuration/settings.html#node.mirror_url) or
+[`go.download_mirror`](/configuration/settings.html#go.download_mirror) set to
+another URL, it downloads and unpacks the archives itself, and their URLs are
+not sent. No digest is recorded while
+[`node.corepack`](/configuration/settings.html#node.corepack) or a default
+packages file adds files to the install.
+
+Both are package managers whose packages live in the install, so they are
+checked only when nothing else writes there:
+
+- `node` is never checked, only recorded: the install is npm's global prefix,
+  so `npm install --global` writes packages into it, and the reinstall that
+  follows a mismatch would delete them. It is reported as not verified.
+- `go` is checked only while `go install` writes elsewhere. By default mise
+  sets `GOBIN` to the install's `bin`, unless `GOBIN` is already set to
+  another directory. Set
+  [`go.set_gobin = false`](/configuration/settings.html#go.set_gobin), or
+  `GOBIN` outside the install, to check it. It is not checked while a
+  `GOBIN`, `GOPATH`, `GOMODCACHE` or `GOCACHE` from the environment, `[env]`
+  or `go env -w` leads into the install, through a version link such as
+  `installs/go/1.23` too, or with the deprecated `go.set_gopath`, which puts
+  `GOPATH` there.
+
+What `go install` put in the install before you turned this on stays there:
+commands in its `bin`, a module cache, or a `GOPATH` directory. mise lists
+what the Go archive brought when it unpacks it, and anything else in the
+install, wherever it is, is kept: when the installed files differ from
+`mise.lock`, mise does not reinstall go, which would delete them.
+`mise install`, and `mise install --dry-run`, fail and name them. Move them
+out, or run `mise install --force go` to replace the install. A go that an
+earlier mise installed has no such list, so a mismatch in it always needs
+`--force`. A reinstall removes the old go before the new one is fetched,
+so a failed download leaves no go until a later install succeeds, and a
+`go install` writing into the install at that moment loses what it wrote.
+
+```toml
+[settings]
+experimental = true
+verify_installs = true
+go.set_gobin = false
+```
 
 A digest is only as trustworthy as the `mise.lock` it comes from: take the
 lockfile from the commit being built, not from the cache.
