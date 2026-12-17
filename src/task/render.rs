@@ -195,15 +195,14 @@ impl Task {
                 .await?;
             Ok(scripts.into_iter().map(|s| (s, vec![])).collect())
         } else {
+            let script_count = self.run_script_strings().len();
             Ok(scripts
                 .iter()
                 .enumerate()
                 .map(|(i, script)| {
                     // only pass args to the last script if no formal args are defined,
                     // and never to a `{ parallel = [...] }` script
-                    match i == self.run_script_strings().len() - 1
-                        && self.run_phase != TaskRunPhase::Script
-                    {
+                    match i == script_count - 1 && self.run_phase != TaskRunPhase::Script {
                         true => (script.clone(), args.iter().cloned().collect_vec()),
                         false => (script.clone(), vec![]),
                     }
