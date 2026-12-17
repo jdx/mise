@@ -1244,7 +1244,9 @@ async fn load_tasks_from_configs_and_folders(
         } else {
             folder_cascaded_task_config.as_ref()
         };
-        let sources = load_task_sources_from_configs(
+        // A nested task can reload its dependencies on the scheduler's
+        // worker stack. Keep the source loader out of each enclosing future.
+        let sources = Box::pin(load_task_sources_from_configs(
             config,
             &root,
             configs,
@@ -1256,7 +1258,7 @@ async fn load_tasks_from_configs_and_folders(
                 // `dir` is the first root, so only it takes these.
                 default_includes: default_includes.take(),
             },
-        )
+        ))
         .await?;
         let global_precedence = |task: &Task| {
             precedences
