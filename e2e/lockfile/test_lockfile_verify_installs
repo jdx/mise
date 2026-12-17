@@ -8,6 +8,10 @@ export MISE_LOCKFILE=1
 export MISE_VERIFY_INSTALLS=1
 # The deprecated merge mode does not lock other platforms.
 export MISE_LOCKFILE_MODE=generate
+# Every digest here comes from an install or from `mise lock` unpacking the
+# artifact. mise-versions lists this fixture's artifacts too, and a digest from
+# one of those lists is marked unconfirmed (see the end of this test).
+export MISE_VERSIONS_HOST_EXCLUDE=jdx/mise-test-fixtures
 
 cat <<EOF >mise.toml
 [tools."github:jdx/mise-test-fixtures"]
