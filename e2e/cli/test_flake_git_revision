@@ -71,7 +71,26 @@ git update-index --cacheinfo "160000,$rev,vendor/lib"
 assert_contains "mise flake resolve ./sub" "clean-$rev-$short-3"
 mv vendor ../unchecked-out
 assert_contains "mise flake resolve ./sub" "clean-$rev-$short-3"
+mkdir vendor
+echo replacement >vendor/lib
+assert_contains "mise flake resolve ./sub" "modified-$short-dirty"
+mv vendor/lib ../replacement
+ln -s ../lib/input vendor/lib
+assert_contains "mise flake resolve ./sub" "modified-$short-dirty"
+mv vendor ../replaced
 printf 'another\n' >lib/input
+assert_contains "mise flake resolve ./sub" "modified-$short-dirty"
+
+# A former submodule may have become a directory with a nested gitlink.
+# Its previous commit is absent from the parent repository.
+git restore lib/input
+git update-index --force-remove vendor/lib
+git update-index --add --cacheinfo "160000,1111111111111111111111111111111111111111,vendor"
+git commit -qm "track vendor itself as a submodule"
+short=$(git rev-parse --short=7 HEAD)
+git update-index --force-remove vendor
+git update-index --add --cacheinfo "160000,$rev,vendor/lib"
+mkdir -p vendor/lib
 assert_contains "mise flake resolve ./sub" "modified-$short-dirty"
 
 # A source without representable revision metadata is still usable.

@@ -89,10 +89,15 @@ pub async fn resolve(config: Arc<Config>, reference: String, target: Target) -> 
             .flake_dir
             .to_str()
             .ok_or_else(|| eyre!("the flake directory must be valid UTF-8"))?;
-        let root = LocalFlake::snapshot_at(&project.root, flake_dir, |path| project.includes(path))
-            .wrap_err("snapshotting the local flake")?;
+        let root = LocalFlake::snapshot_at_with_gitlinks(
+            &project.root,
+            flake_dir,
+            |path| project.includes(path),
+            &project.gitlinks,
+        )
+        .wrap_err("snapshotting the local flake")?;
         let root = match project.repository.as_ref() {
-            Some(repo) => revision::attach(repo, root, &project.gitlinks)
+            Some(repo) => revision::attach(repo, root, &project.gitlinks, project.replaced_gitlink)
                 .wrap_err("checking the flake's Git revision")?,
             None => root,
         };

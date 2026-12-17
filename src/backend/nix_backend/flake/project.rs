@@ -16,6 +16,7 @@ pub(super) struct Project {
     pub(super) flake_dir: PathBuf,
     tracked: Option<BTreeSet<PathBuf>>,
     pub(super) gitlinks: BTreeSet<PathBuf>,
+    pub(super) replaced_gitlink: bool,
     pub(super) repository: Option<gix::Repository>,
 }
 
@@ -73,6 +74,7 @@ impl Project {
             flake_dir: PathBuf::new(),
             tracked: None,
             gitlinks: BTreeSet::new(),
+            replaced_gitlink: false,
             repository: None,
         }
     }
@@ -98,6 +100,7 @@ impl Project {
             "sparse Git indexes are unsupported for local flakes"
         );
 
+        let mut replaced_gitlink = false;
         let mut gitlinks = BTreeSet::new();
         let mut tracked = BTreeSet::new();
         for entry in index.entries() {
@@ -114,10 +117,14 @@ impl Project {
             );
             let relative = Path::new(OsStr::from_bytes(bytes));
             let gitlink = entry.mode == gix::index::entry::Mode::COMMIT;
+            let kind = worktree_kind(root, relative)?;
             if gitlink {
                 gitlinks.insert(relative.to_owned());
+                // A missing checkout is normal. A file or symlink replacing the
+                // gitlink dirties the revision but still archives as an empty dir.
+                replaced_gitlink |= kind.is_some_and(|kind| !kind.is_dir());
             }
-            if present(root, relative, gitlink)? {
+            if kind.is_some_and(|kind| gitlink || kind.is_file() || kind.is_symlink()) {
                 tracked.extend(relative.ancestors().map(Path::to_owned));
             }
         }
@@ -132,6 +139,7 @@ impl Project {
             flake_dir,
             tracked: Some(tracked),
             gitlinks,
+            replaced_gitlink,
             repository: Some(repo),
         })
     }
@@ -159,26 +167,20 @@ fn entry_type(path: &Path) -> Result<Option<FileType>> {
 // The index specifies membership, while worktree bytes determine the source.
 // A deleted file or a symlink replacing a tracked parent directory has no
 // tracked contents to copy. A checked-out submodule is an empty directory.
-fn present(root: &Path, path: &Path, gitlink: bool) -> Result<bool> {
+fn worktree_kind(root: &Path, path: &Path) -> Result<Option<FileType>> {
     let mut full = root.to_owned();
     let mut parts = path.components().peekable();
     while let Some(part) = parts.next() {
         full.push(part);
-        let Some(kind) = entry_type(&full)? else {
-            return Ok(false);
-        };
+        let kind = entry_type(&full)?;
         if parts.peek().is_none() {
-            return Ok(if gitlink {
-                kind.is_dir()
-            } else {
-                kind.is_file() || kind.is_symlink()
-            });
+            return Ok(kind);
         }
-        if !kind.is_dir() {
-            return Ok(false);
+        if !kind.is_some_and(|kind| kind.is_dir()) {
+            return Ok(None);
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 #[cfg(test)]

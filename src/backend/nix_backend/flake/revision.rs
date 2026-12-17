@@ -8,7 +8,7 @@ use gix::objs::{
 use mise_pkg_nix_build::LocalFlake;
 use mise_pkg_store::source::{Entry, LargeSource};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 // The archive has bounded depth, bytes and entry count. Fold it from the
 // leaves to the root without looking up objects, executing filters, or
@@ -72,10 +72,34 @@ fn hash_tree(mut tree: Tree, hash: gix::hash::Kind) -> Result<gix::ObjectId> {
     Ok(compute_hash(hash, Kind::Tree, &bytes)?)
 }
 
+// A staged change can turn a submodule into the parent of another
+// gitlink. Its commit lives in a separate object database, so descend
+// through trees only, even if the parent repository happens to know it.
+fn head_gitlink(root: &gix::Tree<'_>, path: &Path) -> Result<Option<gix::ObjectId>> {
+    let mut parent = None;
+    let mut components = path.iter().peekable();
+    while let Some(name) = components.next() {
+        let tree = parent.as_ref().unwrap_or(root);
+        let Some(entry) = tree.lookup_entry_by_path(name)? else {
+            return Ok(None);
+        };
+        let kind = entry.mode().kind();
+        if components.peek().is_none() {
+            return Ok((kind == EntryKind::Commit).then(|| entry.object_id()));
+        }
+        if kind != EntryKind::Tree {
+            return Ok(None);
+        }
+        parent = Some(entry.object()?.try_into_tree()?);
+    }
+    Ok(None)
+}
+
 pub(super) fn attach(
     repo: &gix::Repository,
     snapshot: LocalFlake,
     gitlinks: &BTreeSet<PathBuf>,
+    replaced_gitlink: bool,
 ) -> Result<LocalFlake> {
     let mut head = repo.head()?;
     if head.is_unborn() {
@@ -92,16 +116,15 @@ pub(super) fn attach(
     if !gitlinks.is_empty() {
         let tree = commit.tree()?;
         for path in gitlinks {
-            if let Some(entry) = tree.lookup_entry_by_path(path)?
-                && entry.mode().kind() == EntryKind::Commit
-            {
-                links.insert(path.as_os_str().as_encoded_bytes(), entry.object_id());
+            if let Some(oid) = head_gitlink(&tree, path)? {
+                links.insert(path.as_os_str().as_encoded_bytes(), oid);
             }
         }
     }
     let modified = commit.time()?.seconds.try_into()?;
     let source = LargeSource::verify(snapshot.nar(), snapshot.nar_hash())?;
-    if tree_id(&source, commit.id.kind(), &links)? != commit.tree_id()?.detach() {
+    if replaced_gitlink || tree_id(&source, commit.id.kind(), &links)? != commit.tree_id()?.detach()
+    {
         return Ok(snapshot.with_dirty_git_revision(&revision, modified)?);
     }
     let count = if repo.is_shallow()? {
