@@ -4,6 +4,7 @@ use eyre::{Result, bail};
 use indexmap::IndexMap;
 
 use crate::config::config_file::{self, ConfigFile, mise_toml::MiseToml};
+use crate::config::settings::SettingsExt;
 use crate::config::{
     Config, ConfigPathOptions, Settings, is_global_config, is_system_config,
     resolve_target_config_path,
@@ -138,6 +139,17 @@ impl SkillsRemove {
             config = enter_project_of(path, config).await?;
         }
         let settings = Settings::get();
+        // Safe mode hides every project `[skills]` entry from a sync, so a
+        // prune would take the links of skills that are still declared.
+        if Settings::safe_mode() && project {
+            info!(
+                "safe mode is on, so their links are left; remove them with `mise skills sync --prune` outside it"
+            );
+            if !global {
+                return Ok(());
+            }
+            project = false;
+        }
         let sync = settings.skills.auto_sync && settings.skills.prune;
         for (is_global, touched) in [(false, project), (true, global)] {
             if !touched {
