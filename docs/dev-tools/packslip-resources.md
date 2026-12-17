@@ -684,6 +684,15 @@ listed newest wins. The release needs no assets, because mise reads the skill
 from the source at its tag. A skill takes `ref` or `version`, not both. Tags
 with no GitHub release, and other tag prefixes such as `cli-2.0.0`, need `ref`.
 
+`mise upgrade` and `mise skills upgrade` move a skill within its `version`. To
+move to a newer release line, as `--bump` does for tools, add `--bump`: with
+`version = "2.12"` and `v2.17.0` out, `mise upgrade --bump` (or `mise skills
+upgrade --bump [NAME]`) writes `version = "2.17"`, keeping the precision you
+wrote, and fetches that release. `mise outdated --bump` lists such skills as
+`skill:<name>` with the new `version` in its `bump` column. Skills declared with
+`ref`, and the skills of a directory entry's members, have no `version` of
+their own to bump.
+
 #### Leaving files out {#excluding-skill-files}
 
 `exclude` keeps some of a repository skill's files out of the skill mise links,

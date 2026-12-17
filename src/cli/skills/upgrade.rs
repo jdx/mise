@@ -25,6 +25,13 @@ pub(super) struct SkillsUpgrade {
     #[usage(long, short)]
     global: bool,
 
+    /// Move each `version` to the newest release first, keeping its precision
+    ///
+    /// Like `mise upgrade --bump` for tools: `"2.12"` becomes `"2.17"` and the
+    /// new release is fetched. Writes the config file that declares the skill.
+    #[usage(long, short)]
+    bump: bool,
+
     /// Show what would change without changing anything
     #[usage(long, short = 'n')]
     dry_run: bool,
@@ -39,18 +46,20 @@ pub(super) struct SkillsUpgrade {
 
 impl SkillsUpgrade {
     pub(super) async fn run(self) -> Result<()> {
-        let config = Config::get().await?;
+        let mut config = Config::get().await?;
         let scope = if self.global {
             SkillsScope::Global
         } else {
             SkillsScope::Active
         };
-        let upgrade = crate::skills::upgrade_declared(
-            &config,
+        let cutoff = resolve_cli_minimum_release_age(self.minimum_release_age.as_deref())?;
+        let upgrade = crate::skills::upgrade_bumped(
+            &mut config,
             scope,
             &self.names,
-            resolve_cli_minimum_release_age(self.minimum_release_age.as_deref())?,
+            cutoff,
             self.dry_run,
+            self.bump,
         )
         .await?;
         if upgrade.declared == 0 {

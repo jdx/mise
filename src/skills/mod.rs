@@ -19,9 +19,9 @@ use crate::packslip::skills_of_toolset;
 use crate::toolset::{ConfigScope, ToolSource, ToolsetBuilder};
 
 pub use declared::{
-    AddRequest, DeclaredFetch, DeclaredOutdated, DeclaredUpgrade, LockTargets, OutdatedSkill,
-    SkillLocks, add_declared, check_declared, fetch_declared, lock_declared, outdated_declared,
-    upgrade_declared,
+    AddRequest, DeclaredBump, DeclaredFetch, DeclaredOutdated, DeclaredUpgrade, LockTargets,
+    OutdatedSkill, SkillBump, SkillLocks, add_declared, bump_declared, check_declared,
+    fetch_declared, lock_declared, outdated_declared, upgrade_bumped, upgrade_declared,
 };
 
 /// A skill to link: a directory holding `SKILL.md`. For a tool's, `tool` and

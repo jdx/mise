@@ -205,6 +205,32 @@ impl MiseToml {
         })
     }
 
+    /// Set the `version` of `[skills.<name>]`, keeping the comment after it.
+    /// Returns whether the entry has a `version` to set.
+    pub fn set_skill_version(&mut self, name: &str, version: &str) -> eyre::Result<bool> {
+        let Some(decl) = self.skills.get_mut(name).filter(|d| d.version.is_some()) else {
+            return Ok(false);
+        };
+        decl.version = Some(version.to_string());
+        let name = name.to_string();
+        let version = version.to_string();
+        self.edit_doc(move |doc| {
+            let old = doc
+                .get_mut("skills")
+                .and_then(Item::as_table_like_mut)
+                .and_then(|skills| skills.get_mut(&name))
+                .and_then(Item::as_table_like_mut)
+                .and_then(|entry| entry.get_mut("version"))
+                .and_then(Item::as_value_mut)
+                .ok_or_else(|| eyre!("`skills.{name}.version` is not a string"))?;
+            let decor = old.decor().clone();
+            *old = version.into();
+            *old.decor_mut() = decor;
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
     /// Remove `[skills.<name>]`, and `[skills]` when that leaves it empty.
     /// Returns whether there was an entry.
     pub fn remove_skill(&mut self, name: &str) -> eyre::Result<bool> {

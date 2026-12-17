@@ -25,6 +25,7 @@ use super::{DeclaredSkills, MissingSkill, Obstacle, Skill, SkillsScope, source_o
 use crate::args::BackendArg;
 use crate::backend::github::resolve_release_tag;
 use crate::config::config_file::config_root::config_root;
+use crate::config::config_file::{self, ConfigFile};
 use crate::config::settings::SettingsExt;
 use crate::config::{Config, ConfigMap, Settings, is_global_config};
 use crate::file::{self, display_path};
@@ -33,6 +34,7 @@ use crate::lock_file::LockFile;
 use crate::lockfile::skills::{LockedSkill, change_skills, update_skills};
 use crate::lockfile::{self, Lockfile};
 use crate::toolset::ToolSource;
+use crate::toolset::outdated_info::{check_semver_bump, is_outdated_version};
 use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::ui::progress_report::{ProgressIcon, SingleReport};
 use crate::{dirs, github, hash, packslip};
@@ -760,6 +762,33 @@ impl Declaration {
             None => github::resolve_commit_from(&api_url, repo, git_ref).await?,
         };
         Ok(Pin::of(commit))
+    }
+
+    /// Whether an upgrade can move this skill. None of these does, the last
+    /// for want of a lockfile its root needs.
+    fn can_move(&self, config: &Config) -> bool {
+        self.is_remote()
+            // it moves with its group
+            && self.member.is_none()
+            && self.pins_a_name()
+            && !self.held_by_locked_mode()
+            && !(self.in_locked_root && self.maintained_lockfile(config).is_none())
+    }
+
+    /// The `version` a bump writes, from the newest release of the source.
+    /// `None` for a skill that does not follow releases, or is up to date.
+    async fn bumped_version(&self, cutoff: Option<Timestamp>) -> Result<Option<String>> {
+        let Some(old) = self.decl.version.as_deref() else {
+            return Ok(None);
+        };
+        if self.decl.git_url().is_some() {
+            return Ok(None);
+        }
+        let source = BackendArg::from(self.decl.source.as_str());
+        let cutoff = resolve_before_date_for_tool(&source, cutoff, None)?;
+        let tag =
+            resolve_release_tag(&self.api_url()?, self.decl.repo(), "latest", cutoff, None).await?;
+        Ok(bump_release_version(old, &tag))
     }
 
     /// Remember what the entry resolved to, for when no lockfile says. Of two
@@ -1566,6 +1595,9 @@ pub struct DeclaredUpgrade {
     pub upgraded: usize,
     /// The skills that could not be moved, each already reported.
     pub failed: Vec<String>,
+    /// The same skills with the config file that declares each, as a name may
+    /// be declared in several.
+    pub failed_in: Vec<(PathBuf, String)>,
     /// Whether one of a project's moved, or would.
     pub project_moved: bool,
     /// Whether one of the global config's moved, or would.
@@ -1583,6 +1615,8 @@ pub struct OutdatedSkill {
     pub current: Option<String>,
     /// The tag or short commit an upgrade would move to.
     pub latest: String,
+    /// With `bump`, the `version` an upgrade would write over `requested`.
+    pub bump: Option<String>,
 }
 
 /// What [`outdated_declared`] found.
@@ -1594,37 +1628,52 @@ pub struct DeclaredOutdated {
 }
 
 /// The declared skills in `scope` that [`upgrade_declared`] would move,
-/// changing nothing.
+/// changing nothing. With `bump`, a skill that follows releases is held to the
+/// newest release overall, as a tool is, and lists the `version` that writes.
 pub async fn outdated_declared(
     config: &Arc<Config>,
     scope: SkillsScope,
+    bump: bool,
 ) -> Result<DeclaredOutdated> {
     let mut found = DeclaredOutdated::default();
     let settings = Settings::get();
     if !settings.skills.fetch || settings.offline() {
         return Ok(found);
     }
-    for declaration in every_declaration(config, scope, false)? {
-        // none of these moves, the last for want of a lockfile its root needs
-        if !declaration.is_remote()
-            // it moves with its group
-            || declaration.member.is_some()
-            || !declaration.pins_a_name()
-            || declaration.held_by_locked_mode()
-            || declaration.in_locked_root && declaration.maintained_lockfile(config).is_none()
-        {
+    for mut declaration in every_declaration(config, scope, false)? {
+        if !declaration.can_move(config) {
             continue;
         }
         let current = declaration.known();
+        let requested = declaration.requested().to_string();
+        let mut bumped = None;
+        if bump {
+            match declaration.bumped_version(None).await {
+                Ok(Some(version)) => {
+                    declaration.decl.version = Some(version.clone());
+                    bumped = Some(version);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(
+                        "could not check skill {} from {}: {err:#}",
+                        declaration.name, declaration.decl.source
+                    );
+                    found.unchecked.push(declaration.name);
+                    continue;
+                }
+            }
+        }
         match declaration.resolve(None, current.as_ref(), None).await {
             Ok(latest) => {
                 if current.as_ref().is_some_and(|c| c.same(&latest)) {
                     continue;
                 }
                 found.outdated.push(OutdatedSkill {
-                    requested: declaration.requested().to_string(),
+                    requested,
                     current: current.map(|pin| pin.label().to_string()),
                     latest: latest.label().to_string(),
+                    bump: bumped,
                     name: declaration.name,
                     config: declaration.config,
                 });
@@ -1641,12 +1690,292 @@ pub async fn outdated_declared(
     Ok(found)
 }
 
+/// A `version` that `--bump` rewrites.
+#[derive(Debug, Clone)]
+pub struct SkillBump {
+    pub name: String,
+    /// The config file that declares it.
+    pub config: PathBuf,
+    pub old: String,
+    pub new: String,
+    /// The `source` the release was looked up in.
+    pub source: String,
+}
+
+/// What [`bump_declared`] found.
+#[derive(Debug, Default)]
+pub struct DeclaredBump {
+    pub bumps: Vec<SkillBump>,
+    /// The skills that could not be checked, each already reported.
+    pub unchecked: Vec<String>,
+    /// The skills edited since they were checked, which a bump leaves alone.
+    skipped: Vec<(PathBuf, String)>,
+}
+
+/// Move the `version` of the declared skills in `scope`, or the ones in
+/// `names`, to the newest release, keeping its precision as a tool's bump does,
+/// and write it to the config file. `cutoff` holds back new releases. With
+/// `dry_run` nothing is written. The skills themselves move with
+/// [`upgrade_declared`], once the config is read again.
+pub async fn bump_declared(
+    config: &Arc<Config>,
+    scope: SkillsScope,
+    names: &[String],
+    cutoff: Option<Timestamp>,
+    dry_run: bool,
+) -> Result<DeclaredBump> {
+    let mut found = DeclaredBump::default();
+    let settings = Settings::get();
+    let declarations = every_declaration(config, scope, false)?;
+    // a group's skills are not known until it is listed, which the upgrade
+    // does, and which then refuses a name nothing declares
+    if !declarations.iter().any(Declaration::is_group)
+        && let Some(unknown) = names
+            .iter()
+            .find(|name| !declarations.iter().any(|d| &d.name == *name))
+    {
+        bail!("no skill {unknown} is declared in [skills]");
+    }
+    if !settings.skills.fetch || settings.offline() {
+        return Ok(found);
+    }
+    for declaration in declarations {
+        if !(names.is_empty() || names.contains(&declaration.name))
+            || declaration.decl.version.is_none()
+            || !declaration.can_move(config)
+        {
+            continue;
+        }
+        match declaration.bumped_version(cutoff).await {
+            Ok(Some(new)) => found.bumps.push(SkillBump {
+                old: declaration.requested().to_string(),
+                source: declaration.decl.source.clone(),
+                name: declaration.name,
+                config: declaration.config,
+                new,
+            }),
+            Ok(None) => {}
+            Err(err) => {
+                warn!(
+                    "could not check skill {} from {}: {err:#}",
+                    declaration.name, declaration.decl.source
+                );
+                found.unchecked.push(declaration.name);
+            }
+        }
+    }
+    if dry_run {
+        for bump in &found.bumps {
+            miseprintln!(
+                "Would bump skill {} version {} -> {}",
+                bump.name,
+                bump.old,
+                bump.new
+            );
+        }
+        return Ok(found);
+    }
+    let mut written: Vec<SkillBump> = vec![];
+    for bump in std::mem::take(&mut found.bumps) {
+        match write_bump(&bump).await {
+            Ok(true) => {
+                info!(
+                    "bumped skill {} version {} -> {}",
+                    bump.name, bump.old, bump.new
+                );
+                written.push(bump);
+            }
+            // edited since it was checked, so that edit stands
+            Ok(false) => found.skipped.push((bump.config, bump.name)),
+            Err(err) => {
+                // what was written stays only if the whole run succeeds
+                put_back(written.iter()).await;
+                return Err(err);
+            }
+        }
+    }
+    found.bumps = written;
+    Ok(found)
+}
+
+/// With `bump`, move the `version` of the skills in `scope`, or the ones in
+/// `names`, to the newest release, then upgrade them as [`upgrade_declared`]
+/// does, reading the config again once it is written. A skill that cannot be
+/// moved to its new release has its old `version` put back, and a release that
+/// could not be looked up counts as a failure. A dry run counts a bump as a
+/// skill that would move, and leaves the skill out of the upgrade it prints.
+pub async fn upgrade_bumped(
+    config: &mut Arc<Config>,
+    scope: SkillsScope,
+    names: &[String],
+    cutoff: Option<Timestamp>,
+    dry_run: bool,
+    bump: bool,
+) -> Result<DeclaredUpgrade> {
+    let bumped = if bump {
+        bump_declared(config, scope, names, cutoff, dry_run).await?
+    } else {
+        DeclaredBump::default()
+    };
+    if (!bumped.bumps.is_empty() || !bumped.skipped.is_empty()) && !dry_run {
+        match Config::reset().await {
+            Ok(reset) => *config = reset,
+            Err(err) => {
+                put_back(bumped.bumps.iter()).await;
+                return Err(err);
+            }
+        }
+    }
+    // a skill edited meanwhile is left out of this run; the next one sees the edit
+    let mut skip = bumped.skipped.clone();
+    if dry_run {
+        skip.extend(
+            bumped
+                .bumps
+                .iter()
+                .map(|b| (b.config.clone(), b.name.clone())),
+        );
+    }
+    let mut upgrade =
+        match upgrade_declared_except(config, scope, names, &skip, cutoff, dry_run).await {
+            Ok(upgrade) => upgrade,
+            Err(err) => {
+                if !dry_run {
+                    put_back(bumped.bumps.iter()).await;
+                }
+                return Err(err);
+            }
+        };
+    if dry_run {
+        upgrade.upgraded += bumped.bumps.len();
+        upgrade.declared = upgrade.declared.max(bumped.bumps.len());
+        for b in &bumped.bumps {
+            if is_global_config(&b.config) {
+                upgrade.global_moved = true;
+            } else {
+                upgrade.project_moved = true;
+            }
+        }
+    } else {
+        // a skill that is not at its new release stays as it was
+        let failed = bumped.bumps.iter().filter(|b| {
+            upgrade
+                .failed_in
+                .contains(&(b.config.clone(), b.name.clone()))
+        });
+        let reverted = put_back(failed).await;
+        if reverted {
+            *config = Config::reset().await?;
+        }
+    }
+    for name in bumped.unchecked {
+        if !upgrade.failed.contains(&name) {
+            upgrade.failed.push(name);
+        }
+    }
+    Ok(upgrade)
+}
+
+/// Write back the `version` each of `bumps` replaced, where it is still the one
+/// the bump wrote. Returns whether any went back.
+async fn put_back<'a>(bumps: impl Iterator<Item = &'a SkillBump>) -> bool {
+    let mut reverted = false;
+    for b in bumps {
+        let back = SkillBump {
+            old: b.new.clone(),
+            new: b.old.clone(),
+            ..b.clone()
+        };
+        match write_bump(&back).await {
+            Ok(true) => reverted = true,
+            Ok(false) => {}
+            Err(err) => warn!(
+                "could not put back version {} of skill {}: {err:#}",
+                b.old, b.name
+            ),
+        }
+    }
+    reverted
+}
+
+/// Write `bump` if the entry still has the version it replaces, returning
+/// whether it did; one edited since is left as it is, with a warning.
+async fn write_bump(bump: &SkillBump) -> Result<bool> {
+    // Read under the lock, as another run may be writing the file.
+    let (_lock, _) = config_file::lock_and_parse_or_init(&bump.config).await?;
+    let mut cf = crate::config::config_file::mise_toml::MiseToml::from_file(&bump.config)?;
+    // only the change this run decided on: the file may have been edited since
+    let skills = cf.skills_to_lock();
+    let current = skills.get(&bump.name);
+    if current.and_then(|decl| decl.version.as_deref()) != Some(bump.old.as_str())
+        || current.is_some_and(|decl| decl.source != bump.source)
+    {
+        warn!(
+            "skill {} in {} no longer has version {} from {}, so it is left as it is",
+            bump.name,
+            display_path(&bump.config),
+            bump.old,
+            bump.source
+        );
+        return Ok(false);
+    }
+    if !cf.set_skill_version(&bump.name, &bump.new)? {
+        bail!(
+            "skill {} is not declared in {}",
+            bump.name,
+            display_path(&bump.config)
+        );
+    }
+    cf.save()?;
+    Ok(true)
+}
+
+/// The `version` that keeps the precision of `old` and reaches `tag`, if that
+/// is a newer release. A `v` in front stays as written.
+fn bump_release_version(old: &str, tag: &str) -> Option<String> {
+    let bare = |s: &str| {
+        s.strip_prefix('v')
+            .filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+            .map(str::to_string)
+    };
+    let (old_bare, tag_bare) = (bare(old), bare(tag));
+    let old_version = old_bare.as_deref().unwrap_or(old);
+    let new_version = tag_bare.as_deref().unwrap_or(tag);
+    // never moves back to an older release, and a tag with another prefix,
+    // such as `cli@2.0.0`, is not one `version` can write
+    if !old_version.starts_with(|c: char| c.is_ascii_digit())
+        || !new_version.starts_with(|c: char| c.is_ascii_digit())
+        || !is_outdated_version(old_version, new_version)
+    {
+        return None;
+    }
+    let bumped = check_semver_bump(old_version, new_version)?;
+    let bumped = if old_bare.is_some() {
+        format!("v{bumped}")
+    } else {
+        bumped
+    };
+    (bumped != old).then_some(bumped)
+}
+
 /// Move the declared skills in `scope`, or the ones in `names`, to the commit
 /// their `ref` or `version` names now, in the store and in their lockfiles.
 pub async fn upgrade_declared(
     config: &Arc<Config>,
     scope: SkillsScope,
     names: &[String],
+    cutoff: Option<Timestamp>,
+    dry_run: bool,
+) -> Result<DeclaredUpgrade> {
+    upgrade_declared_except(config, scope, names, &[], cutoff, dry_run).await
+}
+
+/// [`upgrade_declared`] that leaves the skills in `skip` alone.
+async fn upgrade_declared_except(
+    config: &Arc<Config>,
+    scope: SkillsScope,
+    names: &[String],
+    skip: &[(PathBuf, String)],
     cutoff: Option<Timestamp>,
     dry_run: bool,
 ) -> Result<DeclaredUpgrade> {
@@ -1681,7 +2010,8 @@ pub async fn upgrade_declared(
             names.contains(&d.name) || groups.contains(&(d.name.clone(), d.config.clone()))
         });
     }
-    declarations.retain(|d| d.member.is_none());
+    declarations
+        .retain(|d| d.member.is_none() && !skip.contains(&(d.config.clone(), d.name.clone())));
     let mut outcome = DeclaredUpgrade {
         declared: declarations.len(),
         ..Default::default()
@@ -1812,6 +2142,9 @@ pub async fn upgrade_declared(
                     declaration.decl.source
                 );
                 outcome.failed.push(name.clone());
+                outcome
+                    .failed_in
+                    .push((declaration.config.clone(), name.clone()));
             }
         }
     }
@@ -3082,6 +3415,28 @@ fn short(commit: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bump_keeps_the_precision_of_a_version() {
+        assert_eq!(
+            bump_release_version("2.12", "v2.17.0").as_deref(),
+            Some("2.17")
+        );
+        assert_eq!(bump_release_version("2", "v3.1.0").as_deref(), Some("3"));
+        assert_eq!(
+            bump_release_version("2.12.1", "2.17.0").as_deref(),
+            Some("2.17.0")
+        );
+        assert_eq!(
+            bump_release_version("v2.12", "v2.17.0").as_deref(),
+            Some("v2.17")
+        );
+        // already on the line, never older, and no version to bump
+        assert_eq!(bump_release_version("2", "v2.17.0"), None);
+        assert_eq!(bump_release_version("3.1", "v2.17.0"), None);
+        assert_eq!(bump_release_version("latest", "v2.17.0"), None);
+        assert_eq!(bump_release_version("2.12", "cli@2.17.0"), None);
+    }
 
     #[test]
     fn a_pin_reads_what_it_recorded() {

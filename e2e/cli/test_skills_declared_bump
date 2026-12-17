@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+
+# `--bump` moves a `[skills]` `version` to the newest release line, keeping its
+# precision, as it does for tools.
+skill=.agents/skills/registry-submission
+
+mkdir project
+cd project || exit 1
+git init -q .
+
+cat >mise.toml <<EOF2
+[skills.registry-submission]
+source = "github:jdx/mise"
+path = "$skill"
+version = "2026.11" # the line to follow
+EOF2
+assert_succeed "mise lock"
+assert_contains "cat mise.lock" 'version = "2026.11"'
+
+# looking changes nothing
+assert_contains "mise outdated --bump" "skill:registry-submission"
+assert_contains "mise outdated --bump --json" '"bump":'
+assert_contains "cat mise.toml" 'version = "2026.11"'
+assert_contains "mise skills upgrade --bump --dry-run 2>&1" "Would bump skill registry-submission version 2026.11 ->"
+assert_contains "mise upgrade --bump --dry-run 2>&1" "Would bump skill registry-submission version 2026.11 ->"
+assert_fail "mise upgrade --bump --dry-run-code"
+assert_not_contains "mise skills upgrade --bump --dry-run 2>&1" "Would upgrade"
+assert_contains "cat mise.toml" 'version = "2026.11"'
+
+# naming a skill that is not declared is an error
+assert_fail "mise skills upgrade --bump nope" "no skill nope is declared"
+
+assert_succeed "mise skills upgrade --bump registry-submission"
+assert_not_contains "cat mise.toml" 'version = "2026.11"'
+assert_contains "cat mise.toml" "# the line to follow"
+assert_not_contains "cat mise.lock" 'version = "2026.11"'
+assert_not_contains "mise outdated --bump 2>&1" "skill:registry-submission"
+
+# `mise upgrade --bump` does the same for every skill
+sed -i.bak 's/^version = .*/version = "2026.11"/' mise.toml && rm mise.toml.bak
+assert_succeed "mise lock"
+assert_succeed "mise upgrade --bump"
+assert_not_contains "cat mise.toml" 'version = "2026.11"'

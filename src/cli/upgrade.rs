@@ -60,7 +60,8 @@ struct ExplicitConfigBump {
 /// are enabled; see https://mise.jdx.dev/dev-tools/mise-lock.html
 ///
 /// A run that names no tools also moves the skills `[skills]` declares to what
-/// their `ref` names now, unless it is `--interactive` or `--vulnerable`.
+/// their `ref` or `version` names now, unless it is `--interactive` or
+/// `--vulnerable`. With `--bump`, a `version` moves to the newest release first.
 ///
 /// The version you upgraded from is removed after the `upgrade.prune_after`
 /// setting's grace period unless a tracked config or tool stub still uses it.
@@ -188,8 +189,9 @@ pub(crate) struct Upgrade {
     /// Implies --no-global. Runs `mise deps upgrade` after upgrading the tools.
     /// With --pr, include project updates (including go.mod) in the same PR. With
     /// --dry-run, list the package manager commands without running them.
-    /// --bump applies only to tools. An explicit --minimum-release-age also
-    /// applies to project packages within their manifest ranges.
+    /// --bump also moves the `version` of each `[skills]` entry, but only when
+    /// no tool is named. It does not apply to project packages. An explicit --minimum-release-age also
+    /// applies to them within their manifest ranges.
     ///
     /// The npm provider updates the first existing lockfile. It checks
     /// aube-lock.yaml, pnpm-lock.yaml, bun.lock, yarn.lock,
@@ -432,7 +434,7 @@ impl Upgrade {
     /// Move the skills `[skills]` declares, when every tool is being upgraded:
     /// naming tools, or choosing among them, leaves skills alone. The links of
     /// the ones that moved follow at once, whatever happens to the tools.
-    async fn upgrade_skills(&self, config: &Arc<Config>) -> Result<DeclaredUpgrade> {
+    async fn upgrade_skills(&self, config: &mut Arc<Config>) -> Result<DeclaredUpgrade> {
         if !self.tool.is_empty() || self.interactive || self.vulnerable || self.for_auto_update {
             return Ok(DeclaredUpgrade::default());
         }
@@ -441,12 +443,13 @@ impl Upgrade {
             ConfigScope::LocalOnly => SkillsScope::Project,
             ConfigScope::All => SkillsScope::Active,
         };
-        let upgrade = crate::skills::upgrade_declared(
+        let upgrade = crate::skills::upgrade_bumped(
             config,
             scope,
             &[],
             self.get_before_date()?,
             self.is_dry_run(),
+            self.bump,
         )
         .await?;
         if upgrade.upgraded > 0 && !self.is_dry_run() {
@@ -616,7 +619,7 @@ impl Upgrade {
         if !self.is_dry_run() && !self.for_auto_update && !Settings::get().generate_lockfiles() {
             crate::lockfile::migrate_monorepo_lockfiles(&config, false)?;
         }
-        let skills = self.upgrade_skills(&config).await?;
+        let skills = self.upgrade_skills(&mut config).await?;
         let ts = self
             .toolset_builder()
             .with_resolution_progress(self.show_resolution_progress())
