@@ -456,51 +456,41 @@ mod tests {
     // instead of iterating through all tasks_to_run (which was the bug)
     #[tokio::test]
     async fn test_resolve_depends_post_uses_self_only() {
+        use crate::config::Config;
         use crate::task::task_dep::TaskDep;
 
-        // Create a task with depends_post
-        let task_with_post_deps = Task {
+        let dep = |task: &str| TaskDep {
+            task: task.to_string(),
+            args: vec![],
+            env: Default::default(),
+            optional: false,
+            tags: Default::default(),
+        };
+        // Two tasks run together, each with its own depends_post. Tasks load from the working
+        // directory's config, so the post tasks are the test fixture's `lint`, `test` and
+        // `configtask`.
+        let task_with_post = Task {
             name: "task_with_post".to_string(),
-            depends_post: vec![
-                TaskDep {
-                    task: "post1".to_string(),
-                    args: vec![],
-                    env: Default::default(),
-                    optional: false,
-                    tags: Default::default(),
-                },
-                TaskDep {
-                    task: "post2".to_string(),
-                    args: vec![],
-                    env: Default::default(),
-                    optional: false,
-                    tags: Default::default(),
-                },
-            ],
+            depends_post: vec![dep("lint"), dep("test")],
             ..Default::default()
         };
-
-        // Create another task with different depends_post
         let other_task = Task {
             name: "other_task".to_string(),
-            depends_post: vec![TaskDep {
-                task: "other_post".to_string(),
-                args: vec![],
-                env: Default::default(),
-                optional: false,
-                tags: Default::default(),
-            }],
+            depends_post: vec![dep("configtask")],
             ..Default::default()
         };
 
-        // Verify that task_with_post_deps has the expected depends_post
-        assert_eq!(task_with_post_deps.depends_post.len(), 2);
-        assert_eq!(task_with_post_deps.depends_post[0].task, "post1");
-        assert_eq!(task_with_post_deps.depends_post[1].task, "post2");
-
-        // Verify that other_task doesn't interfere (would have before the fix)
-        assert_eq!(other_task.depends_post.len(), 1);
-        assert_eq!(other_task.depends_post[0].task, "other_post");
+        let config = Config::get().await.unwrap();
+        let resolved = task_with_post
+            .resolve_depends(&config, &[task_with_post.clone(), other_task])
+            .await
+            .unwrap();
+        let names = resolved
+            .depends_post
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["lint", "test"]);
     }
 
     #[test]
