@@ -73,6 +73,17 @@ pub(crate) fn options_fingerprint(tv: &crate::toolset::ToolVersion) -> Option<St
             (key, value)
         })
         .collect();
+    let mut options = options;
+    // A packslip install fetches skills and runs the tool for others by
+    // these settings, so a tree taken with one setting is not another's.
+    if tv
+        .backend()
+        .is_ok_and(|b| b.get_type() == crate::backend::backend_type::BackendType::Packslip)
+    {
+        let settings = crate::config::Settings::get();
+        options.insert("skills.fetch".into(), settings.skills.fetch.to_string());
+        options.insert("packslip.exec".into(), settings.packslip.exec.to_string());
+    }
     if options.is_empty() {
         return None;
     }
@@ -309,6 +320,9 @@ fn collect(
         if dir == root && is_mise_record(&entry.file_name(), &meta) {
             continue;
         }
+        if file_type.is_dir() && CACHE_DIRS.iter().any(|cache| relative == Path::new(cache)) {
+            continue;
+        }
         let name = path_bytes(relative);
         if file_type.is_symlink() {
             let target = std::fs::read_link(&path)?;
@@ -316,8 +330,15 @@ fn collect(
             record.extend(link_target(&target, relative.parent(), roots));
             records.push((name, record));
         } else if file_type.is_dir() {
+            let before = records.len();
             collect(&path, roots, root, file_hash, records)?;
-            records.push((name, b"d".to_vec()));
+            // A directory only a skipped cache made is not part of the tree.
+            let cache_parent = CACHE_DIRS
+                .iter()
+                .any(|cache| Path::new(cache).parent() == Some(relative));
+            if !(cache_parent && records.len() == before) {
+                records.push((name, b"d".to_vec()));
+            }
         } else if file_type.is_file() {
             let mut record = b"f".to_vec();
             record.extend(execute_bits(&meta));
@@ -343,6 +364,11 @@ const MISE_RECORDS: [&str; 4] = [
     crate::toolset::install_state::CHECKSUM_FILE,
     crate::backend::github::ADDITIONAL_ASSETS_STATE_FILENAME,
 ];
+
+/// Directories under the install that mise fills after it, with caches that
+/// are generated on use (packslip's completion scripts and CLI specs): they
+/// are not part of what an install unpacks.
+const CACHE_DIRS: [&str; 2] = [".mise-packslip/completions-v2", ".mise-packslip/specs"];
 
 fn is_mise_record(name: &std::ffi::OsStr, meta: &std::fs::Metadata) -> bool {
     MISE_RECORDS.iter().any(|record| name == *record)
@@ -456,6 +482,17 @@ mod tests {
         let digest = digest(a.path()).unwrap();
         assert!(digest.starts_with(PREFIX), "{digest}");
         assert_eq!(digest, super::digest(b.path()).unwrap());
+    }
+
+    #[test]
+    fn generated_caches_are_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path());
+        let before = digest(dir.path()).unwrap();
+        for cache in CACHE_DIRS {
+            write(&dir.path().join(cache).join("t/zsh.completion"), "x", 0o644);
+        }
+        assert_eq!(before, digest(dir.path()).unwrap());
     }
 
     #[test]

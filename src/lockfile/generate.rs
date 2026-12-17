@@ -457,6 +457,9 @@ async fn record_install_tree(
         && old.url == info.url
         && !checksum_changed(old.checksum.as_deref(), info.checksum.as_deref())
         && !additional_artifacts_changed(&old.additional_artifacts, &info.additional_artifacts)
+        // The tree also holds what the statement, not the artifact, decides:
+        // linked executables and fetched resources.
+        && backend.get_type() != crate::backend::backend_type::BackendType::Packslip
     {
         info.tree = old.tree.clone();
         info.tree_source = old.tree_source;
@@ -561,7 +564,15 @@ async fn listed_install_tree(
 ) -> Option<String> {
     // The URL check only sees github.com downloads; a tool of an excluded
     // repository may download from another host, and stays private there too.
+    // A packslip tool's repository is the statement's, not its name: with
+    // any exclusion set, its artifacts are downloaded, not listed.
+    let packslip_excluded = backend.get_type()
+        == crate::backend::backend_type::BackendType::Packslip
+        && !crate::config::Settings::get()
+            .versions_host_exclude
+            .is_empty();
     if !may_ask_for_lists(info)
+        || packslip_excluded
         || mise_util::versions_host::backend_excluded(&backend.ba().full_without_opts())
     {
         return None;
