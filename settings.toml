@@ -5523,8 +5523,9 @@ never sees its name: use this for internal or private repositories while keeping
 versions_host_exclude = ["my-org/*", "other-org/internal-cli"]
 ```
 
-Covers release, tag, contents and attestation lookups of the `github:` backend and
-mise's own releases. A listing already cached while the repository was not excluded
+Covers release, tag, contents and attestation lookups of the `github:` backend,
+the archive lists [`verify_installs`](#verify_installs) asks for (wherever the
+tool's artifacts are downloaded from), and mise's own releases. A listing already cached while the repository was not excluded
 is not reused.
 """
 env = "MISE_VERSIONS_HOST_EXCLUDE"

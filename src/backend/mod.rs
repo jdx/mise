@@ -5131,6 +5131,13 @@ pub trait Backend: Debug + Send + Sync {
         };
         let options = install_tree::options_fingerprint(tv);
         match install_tree::compare(&tv.install_path(), recorded, options.as_deref()) {
+            // A digest no install has confirmed only says what mise-versions
+            // listed: the install is kept, but not reported as verified.
+            Ok(install_tree::Comparison::Matches) if info.tree_source.is_some() => {
+                InstalledTree::NotVerified(
+                    "it matches a tree digest from mise-versions that no install has confirmed yet",
+                )
+            }
             Ok(install_tree::Comparison::Matches) => InstalledTree::Verified,
             Ok(install_tree::Comparison::UnknownFormat) => {
                 InstalledTree::NotVerified("mise.lock records a tree digest this mise cannot check")

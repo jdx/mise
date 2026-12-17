@@ -94,9 +94,14 @@ pub(crate) fn recorded_value(digest: &str, options: Option<&str>) -> String {
     }
 }
 
+/// The fingerprint of the options `recorded` was taken with, if any.
+pub(crate) fn recorded_options(recorded: &str) -> Option<&str> {
+    recorded.split_once(OPTIONS).map(|(_, o)| o)
+}
+
 /// Whether `recorded` was taken with the options whose fingerprint is `options`.
 pub(crate) fn same_options(recorded: &str, options: Option<&str>) -> bool {
-    recorded.split_once(OPTIONS).map(|(_, o)| o) == options
+    recorded_options(recorded) == options
 }
 
 /// Whether install verification is on: the setting, or `--verify` for this

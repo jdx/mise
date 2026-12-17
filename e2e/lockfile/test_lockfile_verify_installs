@@ -107,6 +107,13 @@ assert "grep '^tree = ' mise.lock | sort -u | wc -l | tr -d ' '" "1"
 assert_contains "mise install 2>&1" "the installed files differ from mise.lock"
 assert_contains "mise install 2>&1" "1 installed tool matches mise.lock"
 
+# A digest from mise-versions that no install has confirmed is not counted as
+# a match: the install is kept, and reported as not verified.
+awk '{ print } /^tree = / { print "tree_source = \"mise-versions\"" }' mise.lock >mise.lock.new
+mv mise.lock.new mise.lock
+assert_contains "MISE_LOCKED=1 mise install 2>&1" "is not verified: it matches a tree digest from mise-versions that no install has confirmed yet"
+assert_not_contains "MISE_LOCKED=1 mise install 2>&1" "matches mise.lock"
+
 # A tool with a postinstall hook is not checked: the hook changes its files.
 cat <<EOF >mise.toml
 [tools."github:jdx/mise-test-fixtures"]

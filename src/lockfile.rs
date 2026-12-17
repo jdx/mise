@@ -1646,8 +1646,11 @@ fn merge_platform_info(existing: &PlatformInfo, platform_info: PlatformInfo) -> 
 
 /// The tree digest a merge keeps, and where it came from: `ours`, or
 /// `theirs` when that describes the same artifacts. A digest mise computed
-/// itself wins over one from mise-versions ([`ChecksumSource::VersionsHost`]):
-/// the same digest from both loses the mark, and a different one is replaced.
+/// itself wins over one from mise-versions ([`ChecksumSource::VersionsHost`])
+/// taken with the same tool options: the same digest from both loses the
+/// mark, and a different one is replaced. Taken with other options, the
+/// computed one describes another layout, so `ours`, the side resolved for
+/// the current options when locking, stays.
 fn merge_tree(
     ours: (Option<&str>, Option<ChecksumSource>),
     theirs: Option<(Option<&str>, Option<ChecksumSource>)>,
@@ -1661,7 +1664,10 @@ fn merge_tree(
         ((Some(a), a_source), Some((Some(b), b_source))) if a == b => {
             (Some(a.to_owned()), a_source.and(b_source))
         }
-        ((Some(a), Some(_)), Some((Some(b), None))) => {
+        ((Some(a), Some(_)), Some((Some(b), None)))
+            if crate::install_tree::recorded_options(a)
+                == crate::install_tree::recorded_options(b) =>
+        {
             debug!("mise.lock: tree {b} replaces {a}, which came from mise-versions");
             (Some(b.to_owned()), None)
         }
@@ -2743,6 +2749,24 @@ mod tree_digest {
             assert_eq!(merged.tree.as_deref(), Some(tree));
             assert_eq!(merged.tree_source, source);
         }
+    }
+
+    /// A computed digest taken with other tool options (say an old `bin`)
+    /// does not replace a listed one resolved for the current options: it
+    /// describes another layout, and keeping it would leave installs
+    /// unverified however often `mise lock` ran.
+    #[test]
+    fn a_computed_tree_for_other_options_does_not_win() {
+        let old = "v1-sha256:4567;options=0123456789abcdef";
+        let current = format!("{TREE};options=fedcba9876543210");
+        let merged = merge_platform_info(&computed(old), listed(&current));
+        assert_eq!(merged.tree.as_deref(), Some(current.as_str()));
+        assert_eq!(merged.tree_source, Some(ChecksumSource::VersionsHost));
+        // With the same options, the computed one still wins.
+        let same = "v1-sha256:4567;options=fedcba9876543210";
+        let merged = merge_platform_info(&computed(same), listed(&current));
+        assert_eq!(merged.tree.as_deref(), Some(same));
+        assert_eq!(merged.tree_source, None);
     }
 }
 

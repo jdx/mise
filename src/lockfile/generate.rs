@@ -540,8 +540,9 @@ pub(crate) fn may_ask_for_lists(info: &PlatformInfo) -> bool {
 /// backend's own install code, and hashed as the contents the lists give.
 /// `None` when mise-versions does not have every list, or may not be asked
 /// ([`may_ask_for_lists`]): an artifact with no sha256, a login, headers of
-/// its own, or a URL it may not be sent
-/// ([`crate::versions_host::may_list_artifact`]).
+/// its own, a URL it may not be sent
+/// ([`crate::versions_host::may_list_artifact`]), or a tool from a repository
+/// in `versions_host_exclude`, wherever its artifacts are downloaded from.
 async fn listed_install_tree(
     backend: &dyn crate::backend::Backend,
     tv: &ToolVersion,
@@ -550,7 +551,11 @@ async fn listed_install_tree(
     dir: &std::path::Path,
     dest: &std::path::Path,
 ) -> Option<String> {
-    if !may_ask_for_lists(info) {
+    // The URL check only sees github.com downloads; a tool of an excluded
+    // repository may download from another host, and stays private there too.
+    if !may_ask_for_lists(info)
+        || mise_util::versions_host::backend_excluded(&backend.ba().full_without_opts())
+    {
         return None;
     }
     let mut artifacts = vec![(info.url.as_deref()?, info.checksum.as_deref()?)];

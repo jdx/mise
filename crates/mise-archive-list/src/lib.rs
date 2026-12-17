@@ -96,6 +96,9 @@ const MAX_ENTRIES: usize = 200_000;
 /// The largest zstd window decoded, as mise's extractor allows (2^30).
 const ZSTD_MAX_WINDOW: u64 = 1 << 30;
 
+/// The longest symlink target a zip entry may hold, in bytes.
+const MAX_LINK_TARGET: u64 = 64 * 1024;
+
 /// AppleDouble's magic number, big endian.
 pub const APPLEDOUBLE_MAGIC: [u8; 4] = [0x00, 0x05, 0x16, 0x07];
 
@@ -296,20 +299,97 @@ pub fn list(format: Format, artifact: &[u8]) -> Result<ArchiveList, Error> {
 }
 
 /// The decoded stream of `artifact`: the tar stream of a tar format, the file
-/// of a single-file one. The same decoders, single-stream included, that
-/// mise's extractor picks.
+/// of a single-file one. They read what mise's extractor reads: one gzip,
+/// xz or bzip2 stream, and every zstd frame.
 fn decoder<'a>(format: Format, artifact: &'a [u8]) -> Result<Box<dyn Read + 'a>, Error> {
     Ok(match format {
         Format::Tar | Format::Raw => Box::new(artifact),
         Format::TarGz | Format::Gz => Box::new(flate2::read::GzDecoder::new(artifact)),
         Format::TarXz | Format::Xz => Box::new(lzma_rust2::XzReader::new(artifact, false)),
         Format::TarBz2 | Format::Bz2 => Box::new(bzip2::read::BzDecoder::new(artifact)),
-        Format::TarZst | Format::Zst => Box::new(
-            ruzstd::decoding::StreamingDecoder::new_with_max_window_size(artifact, ZSTD_MAX_WINDOW)
-                .map_err(invalid)?,
-        ),
+        Format::TarZst | Format::Zst => Box::new(ZstdFrames::new(artifact).map_err(invalid)?),
         Format::Zip => return Err(invalid("zip is not a stream")),
     })
+}
+
+/// Every frame of a zstd stream, one after another, as libzstd (mise's
+/// extractor) decodes them: tools such as `pzstd` write one frame per chunk,
+/// and ruzstd's decoder stops after the first. Skippable frames hold no data
+/// and are skipped, as libzstd skips them.
+struct ZstdFrames<'a> {
+    /// The input after the current frame, or all of it before the first.
+    rest: &'a [u8],
+    frame: Option<ruzstd::decoding::StreamingDecoder<&'a [u8], ruzstd::decoding::FrameDecoder>>,
+}
+
+impl<'a> ZstdFrames<'a> {
+    fn new(artifact: &'a [u8]) -> std::io::Result<Self> {
+        let mut frames = Self {
+            rest: artifact,
+            frame: None,
+        };
+        // Read the first frame's header now, so a stream that is not zstd at
+        // all fails here.
+        if !frames.open_next()? {
+            return Err(std::io::Error::other("no zstd frame"));
+        }
+        Ok(frames)
+    }
+
+    /// Opens the next frame with data, skipping skippable ones. `false` at
+    /// the end of the input.
+    fn open_next(&mut self) -> std::io::Result<bool> {
+        use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
+        loop {
+            if self.rest.is_empty() {
+                return Ok(false);
+            }
+            match ruzstd::decoding::StreamingDecoder::new_with_max_window_size(
+                self.rest,
+                ZSTD_MAX_WINDOW,
+            ) {
+                Ok(frame) => {
+                    self.frame = Some(frame);
+                    return Ok(true);
+                }
+                Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame {
+                    length,
+                    ..
+                })) => {
+                    // A 4-byte magic number and a 4-byte length, then data.
+                    let skip = usize::try_from(length)
+                        .ok()
+                        .and_then(|length| length.checked_add(8))
+                        .filter(|skip| *skip <= self.rest.len())
+                        .ok_or_else(|| std::io::Error::other("truncated skippable zstd frame"))?;
+                    self.rest = &self.rest[skip..];
+                }
+                Err(err) => return Err(std::io::Error::other(err)),
+            }
+        }
+    }
+}
+
+impl Read for ZstdFrames<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let Some(frame) = self.frame.as_mut() else {
+                return Ok(0);
+            };
+            let read = frame.read(buf)?;
+            if read > 0 {
+                return Ok(read);
+            }
+            // This frame is done, checksum included: go on after it.
+            self.rest = self.frame.take().expect("a frame is open").into_inner();
+            if !self.open_next()? {
+                return Ok(0);
+            }
+        }
+    }
 }
 
 /// What an artifact may unpack to.
@@ -468,11 +548,18 @@ fn list_zip(artifact: &[u8], budget: &mut Budget) -> Result<Vec<Entry>, Error> {
         // so one entry can be both. `ZipArchive::extract` makes it a symlink,
         // so ask in the same order.
         let listed = if file.is_symlink() {
+            // Read one byte past the limit: a longer target is refused, not
+            // cut short into one the archive does not hold.
             let mut target = Vec::new();
             (&mut file)
-                .take(64 * 1024)
+                .take(MAX_LINK_TARGET + 1)
                 .read_to_end(&mut target)
                 .map_err(invalid)?;
+            if target.len() as u64 > MAX_LINK_TARGET {
+                return Err(Error::TooLarge(format!(
+                    "{path} links to a target longer than {MAX_LINK_TARGET} bytes"
+                )));
+            }
             Entry {
                 kind: Kind::Symlink,
                 mode,

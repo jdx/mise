@@ -110,6 +110,64 @@ fn every_tar_compression_reads_the_same() {
     }
 }
 
+#[test]
+fn every_zstd_frame_is_read() {
+    // Two frames with a skippable one between, as `pzstd` and others write.
+    let mut zst = compress_for_test(Format::Zst, b"first ");
+    zst.extend([0x50, 0x2a, 0x4d, 0x18, 3, 0, 0, 0, b'x', b'y', b'z']);
+    zst.extend(compress_for_test(Format::Zst, b"second"));
+    let single = list(Format::Zst, &zst).unwrap();
+    assert_eq!(
+        single.entries[0].sha256.as_deref(),
+        Some(sha256_hex(b"first second").as_str())
+    );
+
+    let tar = sample_tar();
+    let (head, tail) = tar.split_at(700);
+    let mut tar_zst = compress_for_test(Format::TarZst, head);
+    tar_zst.extend(compress_for_test(Format::TarZst, tail));
+    assert_eq!(
+        list(Format::TarZst, &tar_zst).unwrap().entries,
+        list(Format::Tar, &tar).unwrap().entries
+    );
+
+    // A cut-off skippable frame, or bytes after the last frame that are not
+    // zstd, are refused rather than left out.
+    let mut truncated = compress_for_test(Format::Zst, b"a");
+    truncated.extend([0x50, 0x2a, 0x4d, 0x18, 9, 0, 0, 0, b'x']);
+    assert!(matches!(
+        list(Format::Zst, &truncated),
+        Err(Error::Invalid(_))
+    ));
+    let mut trailing = compress_for_test(Format::Zst, b"a");
+    trailing.extend(b"not zstd");
+    assert!(matches!(
+        list(Format::Zst, &trailing),
+        Err(Error::Invalid(_))
+    ));
+}
+
+#[test]
+fn a_zip_link_target_past_the_limit_is_refused() {
+    use zip::write::SimpleFileOptions;
+    let zip_linking_to = |target: &str| {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer
+            .add_symlink("link", target, SimpleFileOptions::default())
+            .unwrap();
+        writer.finish().unwrap().into_inner()
+    };
+    let limit = usize::try_from(MAX_LINK_TARGET).unwrap();
+    let longest = "a".repeat(limit);
+    let listed = list(Format::Zip, &zip_linking_to(&longest)).unwrap();
+    assert_eq!(listed.entries[0].target.as_deref(), Some(longest.as_str()));
+    let longer = "a".repeat(limit + 1);
+    assert!(matches!(
+        list(Format::Zip, &zip_linking_to(&longer)),
+        Err(Error::TooLarge(_))
+    ));
+}
+
 fn compress_for_test(format: Format, bytes: &[u8]) -> Vec<u8> {
     stand_in::compress_bytes(format, bytes.to_vec()).unwrap()
 }
