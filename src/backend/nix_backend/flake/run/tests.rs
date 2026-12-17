@@ -263,3 +263,16 @@ fn check_invocation(app: Staged, code: i32) -> Result<()> {
     assert_eq!(fs::read_dir(cwd)?.count(), 1);
     Ok(())
 }
+
+#[test]
+fn tracked_app_preserves_exit_status_and_arguments() -> Result<()> {
+    let mut command = Command::new("/bin/sh");
+    command.args([
+        "-c",
+        r#"test "$1" = 'two words' && exit 42"#,
+        "sh",
+        "two words",
+    ]);
+    assert_eq!(run_app(command)?.code(), Some(42));
+    Ok(())
+}
