@@ -117,6 +117,7 @@ mod shim;
 mod skills;
 mod sponsors;
 mod ssh;
+mod status;
 mod sync;
 pub(crate) mod system;
 mod tasks;
@@ -401,6 +402,7 @@ pub(crate) enum Commands {
     Settings(settings::Settings),
     Shell(shell::Shell),
     Ssh(ssh::Ssh),
+    Status(status::Status),
     ShellAlias(shell_alias::ShellAlias),
     Skills(skills::Skills),
     Sponsors(sponsors::Sponsors),
@@ -479,6 +481,7 @@ impl Commands {
                 | Self::Settings(_)
                 | Self::Shell(_)
                 | Self::Ssh(_)
+                | Self::Status(_)
                 | Self::Usage(_)
                 | Self::Version(_)
         )
@@ -502,7 +505,7 @@ impl Commands {
     /// cleanup will run on the next ordinary command instead. The cleanup also
     /// loads the current directory's config, which `trust` and `untrust` are
     /// deciding about and so must not load. `lock --check` only reads the
-    /// lockfile, so it must not uninstall tools either.
+    /// lockfile, so it must not uninstall tools either, and `status` only reads.
     fn allows_tool_purgatory_auto_prune(&self) -> bool {
         !matches!(
             self,
@@ -514,6 +517,7 @@ impl Commands {
                 | Self::PublishSystemInstall(_)
                 | Self::Sbom(_)
                 | Self::Ssh(_)
+                | Self::Status(_)
                 | Self::ToolUpdate(_)
                 | Self::Trust(_)
                 | Self::Untrust(_)
@@ -611,6 +615,7 @@ impl Commands {
             Self::Settings(cmd) => Box::pin(cmd.run()),
             Self::Shell(cmd) => Box::pin(cmd.run()),
             Self::Ssh(cmd) => Box::pin(cmd.run()),
+            Self::Status(cmd) => Box::pin(cmd.run()),
             Self::ShellAlias(cmd) => Box::pin(cmd.run()),
             Self::Skills(cmd) => Box::pin(cmd.run()),
             Self::Sponsors(cmd) => Box::pin(async move { cmd.run() }),
@@ -637,10 +642,10 @@ impl Commands {
     }
 }
 
-// Explicit cache commands choose their own scope, and previews must not
-// run the opportunistic all-cache sweep before the command.
+// Explicit cache commands choose their own scope, and previews and `status`, which only
+// reads, must not run the opportunistic all-cache sweep before the command.
 fn allows_cache_auto_prune(command: Option<&Commands>, dry_run_requested: bool) -> bool {
-    !dry_run_requested && !matches!(command, Some(Commands::Cache(_)))
+    !dry_run_requested && !matches!(command, Some(Commands::Cache(_) | Commands::Status(_)))
 }
 
 fn has_dry_run_flag(args: &[String], allow_short: bool) -> bool {
@@ -1308,7 +1313,12 @@ impl Cli {
         );
         // Validate --cd path BEFORE Settings processes it and changes the directory
         validate_cd_path(&cli.cd)?;
-        let command_local = command_local_settings(&cli_settings)?;
+        let mut command_local = command_local_settings(&cli_settings)?;
+        // `mise status` promises a summary without the network, from startup on: the registry
+        // refresh and version aliases read this, not only the toolset it resolves.
+        if matches!(&cli.command, Some(Commands::Status(_))) {
+            command_local.offline = Some(true);
+        }
         measure!("add_cli_matches", {
             Settings::add_cli_matches(cli.settings_layer(command_local))
         });
@@ -2285,6 +2295,7 @@ mod tests {
             vec!["mise", "cache", "prune", "node"],
             vec!["mise", "cache", "prune", "node", "--dry-run"],
             vec!["mise", "cache", "task", "build"],
+            vec!["mise", "status"],
         ] {
             let cli = parse_cli(&args).unwrap();
             assert!(

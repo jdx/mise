@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use eyre::{Result, bail};
 
+use super::agents_md::Outcome;
 use crate::config::{Config, Settings};
 use crate::file::display_path;
 use crate::skills::{PlannedSync, Skill, SkillsScope, SkillsTarget};
@@ -29,6 +30,10 @@ use crate::skills::{PlannedSync, Skill, SkillsScope, SkillsTarget};
 /// A `[skills]` entry with `dirs` is linked only into those directories, and
 /// --prune removes the links mise made for it in the others that sync links
 /// into. --dir takes every skill.
+///
+/// An agent that loads no skills reads `AGENTS.md` instead. --agents-md adds
+/// one line there that tells it the project uses mise and to run `mise status`
+/// first.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
@@ -43,6 +48,10 @@ use crate::skills::{PlannedSync, Skill, SkillsScope, SkillsTarget};
     example(
         r###"mise skills sync --global"###,
         help = r###"Link the skills of global tools and mise's own skill under your home directory"###
+    ),
+    example(
+        r###"mise skills sync --agents-md"###,
+        help = r###"Also add a line pointing agents at `mise status` to the project's AGENTS.md"###
     ),
     effect = "write"
 )]
@@ -62,11 +71,47 @@ pub(super) struct SkillsSync {
     /// Remove links mise made for skills that are no longer active
     #[usage(long)]
     prune: bool,
+
+    /// Also add a line about mise to the project's AGENTS.md
+    ///
+    /// For agents that read `AGENTS.md` and load no skills. The line says the
+    /// project uses mise for its tools, environment variables and tasks, and
+    /// to run `mise status` before adding a version manager, an `.envrc`, or a
+    /// Makefile target. It goes at the end of `AGENTS.md` in the project root,
+    /// of `CLAUDE.md` when only that exists, or into a new `AGENTS.md` when
+    /// neither does. A file that already mentions `mise status` is left alone,
+    /// and nothing else in the file changes. A `CLAUDE.md` that links to
+    /// `AGENTS.md` is written through, so the line appears once. Any other
+    /// link, or a file with other hard links, is refused, and mise prints the
+    /// line to add by hand.
+    #[usage(long, conflicts = "global")]
+    agents_md: bool,
 }
 
 impl SkillsSync {
     pub(super) async fn run(self) -> Result<()> {
         let config = Config::get().await?;
+        if self.agents_md {
+            let root = config
+                .project_root
+                .clone()
+                .map(Ok)
+                .unwrap_or_else(std::env::current_dir)?;
+            match super::agents_md::add_pointer(&root)? {
+                Outcome::Added(path) => {
+                    miseprintln!("added a line about `mise status` to {}", display_path(path))
+                }
+                Outcome::Created(path) => {
+                    miseprintln!(
+                        "created {} with a line about `mise status`",
+                        display_path(path)
+                    )
+                }
+                Outcome::Present(path) => {
+                    miseprintln!("{} already mentions `mise status`", display_path(path))
+                }
+            }
+        }
         let syncs = match (&self.dir, self.global) {
             (Some(dir), _) => vec![PlannedSync {
                 target: SkillsTarget::at(dir.clone()),

@@ -62,6 +62,20 @@ type FileStamp = (Option<std::time::SystemTime>, u64);
 /// each config's own view read the same files into separate caches, and parsing
 /// a lockfile that covers every platform costs more than the lookups it serves.
 static PARSED_LOCKFILE_CACHE: Lazy<Mutex<ParsedLockfiles>> = Lazy::new(Default::default);
+/// The dependency graphs [`Lockfile::drop_what_needs_trust`] dropped, by tool,
+/// version, lock options, graph kind (`aube` or `uv`) and the lockfile that
+/// held each. An install that then finds no graph says why instead of asking
+/// for a `mise lock` that would write the same graph again. A uv graph is kept
+/// unread, to be loaded only if an error asks about it.
+type IgnoredGraphKey = (
+    String,
+    String,
+    BTreeMap<String, String>,
+    &'static str,
+    PathBuf,
+);
+type IgnoredGraphs = HashMap<IgnoredGraphKey, Option<GraphRef<UvLock>>>;
+static IGNORED_GRAPHS: Lazy<Mutex<IgnoredGraphs>> = Lazy::new(Default::default);
 /// What [`read_all_lockfiles`] derives once per [`Config`]: the paths that key
 /// the shared cache, plus the monorepo/legacy discovery results the cache-miss
 /// path needs, so a miss doesn't repeat that discovery.
@@ -1220,6 +1234,8 @@ pub struct SidecarRef {
     pub version: String,
     /// The native graph kind: `aube` or `uv`.
     pub graph: &'static str,
+    /// The names of the files the directory holds.
+    pub files: &'static [&'static str],
     /// Absolute directory, beside the lockfile's symlink target.
     pub dir: PathBuf,
     pub digest: String,
@@ -1228,6 +1244,16 @@ pub struct SidecarRef {
 }
 
 impl Lockfile {
+    /// The directories the entries' dependency graphs are recorded in,
+    /// including those of graphs resolved again in place of a recorded one.
+    fn sidecar_dirs(&self) -> impl Iterator<Item = &Path> {
+        self.tools.values().flatten().flat_map(|entry| {
+            let uv = entry.uv.as_ref().and_then(|graph| graph.dir());
+            let aube = entry.aube.as_ref().and_then(|graph| graph.dir());
+            uv.into_iter().chain(aube)
+        })
+    }
+
     /// Sidecar directories the entries reference, in lockfile order. Legacy
     /// inline graphs have no directory yet and are not listed.
     pub fn sidecar_refs(&self) -> Vec<SidecarRef> {
@@ -1242,6 +1268,7 @@ impl Lockfile {
                 short: short.to_string(),
                 version: entry.version.clone(),
                 graph: kind,
+                files: T::SIDECAR_FILES,
                 dir: dir.to_path_buf(),
                 digest: graph.identity(),
                 exists: dir.join(T::GRAPH_FILE).is_file(),
@@ -1265,19 +1292,54 @@ impl Lockfile {
     }
 }
 
+/// Where mise keeps the sidecars of the lockfile at `target`, which is not
+/// followed if it is a symlink: the directory its entries record, or
+/// [`sidecar_root`] for a lockfile that records none.
+pub fn recorded_sidecar_dir(target: &Path) -> PathBuf {
+    match Lockfile::read(target) {
+        Ok(lockfile) => graph::recorded_sidecar_root(target, lockfile.sidecar_dirs()),
+        Err(_) => sidecar_root(target),
+    }
+}
+
+/// The directory holding the graphs of the lockfile at `source`, which a
+/// monorepo migration empties once they are merged into the root lockfile, or
+/// `None` when they are in a directory another lockfile uses by default.
+fn migrated_sidecar_dir(source: &Path) -> Option<PathBuf> {
+    match Lockfile::read(source) {
+        Ok(lockfile) => graph::owned_sidecar_root(source, lockfile.sidecar_dirs()),
+        Err(_) => Some(sidecar_root(source)),
+    }
+}
+
 /// Where mise keeps the sidecars of a lockfile. A symlinked lockfile keeps
 /// them beside its target, as [`Lockfile::read`] does.
 pub fn sidecar_dir_for(lockfile: &Path) -> Result<PathBuf> {
+    Ok(sidecar_dir_and_link(lockfile)?.0)
+}
+
+/// [`sidecar_dir_for`], or `None` when the directory is reached through a
+/// symlink below the lockfile's directory. mise neither reads nor writes
+/// graphs through such a link, so nothing there belongs to the lockfile.
+pub fn contained_sidecar_dir_for(lockfile: &Path) -> Result<Option<PathBuf>> {
+    let (root, linked) = sidecar_dir_and_link(lockfile)?;
+    Ok((!linked).then_some(root))
+}
+
+fn sidecar_dir_and_link(lockfile: &Path) -> Result<(PathBuf, bool)> {
     let target = if lockfile.is_symlink() {
         fs::canonicalize(lockfile)?
     } else {
         lockfile.to_path_buf()
     };
-    Ok(if target.is_absolute() {
-        sidecar_root(&target)
+    let root = recorded_sidecar_dir(&target);
+    let linked = symlink_below(target.parent().unwrap_or(Path::new(".")), &root).is_some();
+    let root = if root.is_absolute() {
+        root
     } else {
-        env::current_dir()?.join(sidecar_root(&target))
-    })
+        env::current_dir()?.join(root)
+    };
+    Ok((root, linked))
 }
 
 impl Default for Lockfile {
@@ -1860,7 +1922,7 @@ async fn locked_download_checksum(
     // network.
     eyre::ensure!(!Settings::get().offline(), "offline mode is enabled");
     let (url, headers) = crate::backend::github::locked_download_request(download).await?;
-    let dir = tempfile::tempdir()?;
+    let dir = crate::backend::lock_scratch::download_dir()?;
     let path = dir.path().join("artifact");
     let fetched = async {
         crate::http::HTTP
@@ -2782,6 +2844,22 @@ impl Lockfile {
         }
     }
 
+    /// Order `short`'s entries as `previous` had them, followed by the ones it
+    /// did not have. Restoring entries would otherwise move them, rewriting a
+    /// lockfile whose content did not change.
+    pub fn follow_entry_order(&mut self, previous: &Lockfile, short: &str) {
+        let key = crate::toolset::install_state::state_short(short);
+        let (Some(old), Some(entries)) = (previous.tools_for(short), self.tools.get_mut(&*key))
+        else {
+            return;
+        };
+        entries.sort_by_key(|entry| {
+            old.iter()
+                .position(|o| o.version == entry.version && o.options == entry.options)
+                .unwrap_or(old.len())
+        });
+    }
+
     /// Generation dropped the shared package records that the conda_deps of `platforms`, an
     /// entry's restored platforms, name along with them, so bring them back from `previous`.
     /// Only the missing ones: a record this run wrote for the same package file was resolved
@@ -2897,6 +2975,44 @@ impl Lockfile {
         }
         tools[target_idx].specifiers.insert(specifier.to_string());
         true
+    }
+
+    /// Drop the entries that every request they had in `previous` has moved
+    /// off. Left with no specifiers they would read as legacy entries, which
+    /// lookups match by version prefix. An entry whose request was only unbound
+    /// stays, as do those of a package pinned to more than one repository, and
+    /// a repository that only dropped entries named stays pinned.
+    pub fn remove_moved_entries(&mut self, previous: &Lockfile) {
+        let disagreeing = self.disagreeing_packages();
+        for (short, entries) in &mut self.tools {
+            let Some(previous) = previous.tools.get(short) else {
+                continue;
+            };
+            let moved = entries
+                .iter()
+                .map(|entry| {
+                    entry.specifiers.is_empty()
+                        && !entry
+                            .backend
+                            .as_ref()
+                            .is_some_and(|backend| disagreeing.contains(backend))
+                        && previous.iter().any(|old| {
+                            old.version == entry.version
+                                && old.options == entry.options
+                                && !old.specifiers.is_empty()
+                                && old.specifiers.iter().all(|specifier| {
+                                    entries.iter().any(|other| {
+                                        other.options == entry.options
+                                            && other.specifiers.contains(specifier)
+                                    })
+                                })
+                        })
+                })
+                .collect_vec();
+            let mut moved = moved.into_iter();
+            entries.retain(|_| !moved.next().unwrap_or_default());
+        }
+        self.keep_package_pins_of(previous);
     }
 
     pub fn read<P: AsRef<Path>>(path: P) -> Result<Self> {
@@ -3276,7 +3392,12 @@ impl Lockfile {
 
         // Write tools section
         let mut tools = toml::Table::new();
-        let mut sidecars = graph::SidecarWrites::new(path);
+        // The lockfile on disk also says where its graphs are kept: a version
+        // bump drops the only entry that recorded the layout.
+        let on_disk = Lockfile::read(path).unwrap_or_default();
+        let mut sidecars =
+            graph::SidecarWrites::keeping(path, self.sidecar_dirs().chain(on_disk.sidecar_dirs()));
+        sidecars.reserve_neighbours(path);
         for entry in self.tools.values().flatten() {
             if let Some(graph) = &entry.uv {
                 sidecars.reserve(graph);
@@ -4444,6 +4565,34 @@ fn checkout_root(lockfile_path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// A tool stub registered in the lockfile at `lockfile_path` that Git's sparse
+/// checkout left out, which unlike a deleted one is still in the project. The
+/// path is relative to the checkout.
+pub fn tool_stub_not_checked_out(lockfile_path: &Path) -> Option<PathBuf> {
+    let lockfile = Lockfile::read(lockfile_path).ok()?;
+    if lockfile.tool_stubs().is_empty() {
+        return None;
+    }
+    let dir = dunce::canonicalize(lockfile_path.parent()?).ok()?;
+    let lockfile_path = dir.join(lockfile_path.file_name()?);
+    let missing = lockfile
+        .tool_stubs()
+        .iter()
+        .map(|reference| tool_stub_path(&lockfile_path, reference))
+        .filter(|stub| !stub.is_file())
+        .collect_vec();
+    if missing.is_empty() {
+        return None;
+    }
+    let checkout = checkout_root(&lockfile_path)?;
+    let skipped = crate::config::sparse_checkout_skipped_files(&checkout);
+    missing.iter().find_map(|stub| {
+        let stub = stub.absolutize().ok()?;
+        let stub = stub.strip_prefix(&checkout).ok()?;
+        skipped.iter().find(|file| *file == stub).cloned()
+    })
+}
+
 /// A stub's path relative to its lockfile's directory, with `/` separators so
 /// the reference is the same on every platform.
 fn tool_stub_reference(lockfile_path: &Path, stub: &Path) -> Result<String> {
@@ -4736,9 +4885,11 @@ fn migrate_monorepo_lockfiles_inner(
         if !source.exists() {
             continue;
         }
+        // Read before the source lockfile is removed.
+        let source_sidecars = migrated_sidecar_dir(source);
         if generated_targets.is_some_and(|targets| targets.contains(target)) {
             fs::remove_file(source)?;
-            remove_migrated_sidecars(source, target)?;
+            remove_migrated_sidecars(source, source_sidecars.clone(), target)?;
             migrated += 1;
             continue;
         }
@@ -4792,7 +4943,7 @@ fn migrate_monorepo_lockfiles_inner(
         {
             return Err(err.into());
         }
-        remove_migrated_sidecars(source, target)?;
+        remove_migrated_sidecars(source, source_sidecars.clone(), target)?;
         migrated += 1;
     }
 
@@ -4807,17 +4958,23 @@ fn migrate_monorepo_lockfiles_inner(
 }
 
 /// Remove legacy graphs only after publication, retaining any dangling pointers.
-fn remove_migrated_sidecars(source: &Path, target: &Path) -> Result<()> {
-    let root = graph::sidecar_root(source);
-    if root == graph::sidecar_root(target) {
+/// `root` is the directory holding the source lockfile's graphs, from
+/// [`migrated_sidecar_dir`]; `None` leaves them in place.
+fn remove_migrated_sidecars(source: &Path, root: Option<PathBuf>, target: &Path) -> Result<()> {
+    let Some(root) = root else {
+        return Ok(());
+    };
+    let root = root.as_path();
+    if graph::absolute(root) == graph::absolute(&recorded_sidecar_dir(target)) {
         return Ok(());
     }
     let published = Lockfile::read(target)?;
-    let mut cleanup = graph::SidecarWrites::new(source);
+    let mut cleanup = graph::SidecarWrites::with_root(source, root.to_path_buf());
     // A legacy root reached through a symlink is not part of this project.
     if cleanup.root_is_linked() {
         return Ok(());
     }
+    cleanup.reserve_neighbours(source);
     for entry in published.tools.values().flatten() {
         if let Some(graph) = &entry.uv {
             cleanup.reserve(graph);
@@ -4831,7 +4988,7 @@ fn remove_migrated_sidecars(source: &Path, target: &Path) -> Result<()> {
     cleanup.collect_garbage();
     cleanup.prune()?;
     // Remove an empty legacy root, but retain roots containing sibling lockfiles.
-    match fs::remove_dir(&root) {
+    match fs::remove_dir(root) {
         Ok(()) => {}
         Err(error)
             if matches!(
@@ -6969,8 +7126,10 @@ pub async fn resolve_tool_lock_info(
                 (Err(e.to_string()), options, BTreeMap::new())
             }
             Err(e) => (
+                // `:#` keeps the causes: "lock-time provenance verification failed"
+                // alone hides that the download ran out of space (#16968).
                 Err(format!(
-                    "failed to resolve {} for {}: {}",
+                    "failed to resolve {} for {}: {:#}",
                     ba.short,
                     platform.to_key(),
                     e
@@ -7735,16 +7894,24 @@ impl Lockfile {
                     );
                     return false;
                 }
-                entry.uv = None;
+                // A uv graph lists the URL of every wheel, which `uv sync
+                // --frozen` downloads from as it is. It is not read here: the
+                // sidecar is the project's, and only an error needs it.
+                if let Some(graph) = entry.uv.take() {
+                    note_ignored_graph(short, entry, "uv", path, Some(graph));
+                }
                 // The graph pins integrity hashes and the backend fetches from
                 // the user's registry, so it stays unless it names a place to
                 // download from, which only a trusted lockfile may do.
-                if !entry
-                    .aube
-                    .as_ref()
-                    .is_some_and(|graph| graph.load().is_ok_and(aube_graph_names_only_registry))
-                {
-                    entry.aube = None;
+                if let Some(graph) = &entry.aube {
+                    match graph.load() {
+                        Ok(lock) if aube_graph_names_only_registry(lock) => {}
+                        Ok(_) => {
+                            entry.aube = None;
+                            note_ignored_graph(short, entry, "aube", path, None);
+                        }
+                        Err(_) => entry.aube = None,
+                    }
                 }
                 for info in entry.platforms.values_mut() {
                     info.url = None;
@@ -7766,6 +7933,83 @@ impl Lockfile {
         self.tools.retain(|_, entries| !entries.is_empty());
         self.conda_packages.clear();
     }
+}
+
+fn note_ignored_graph(
+    short: &str,
+    entry: &LockfileTool,
+    graph: &'static str,
+    lockfile: &Path,
+    uv: Option<GraphRef<UvLock>>,
+) {
+    IGNORED_GRAPHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            (
+                short.to_string(),
+                entry.version.clone(),
+                entry.options.clone(),
+                graph,
+                lockfile.to_path_buf(),
+            ),
+            uv,
+        );
+}
+
+/// Why `request`'s `version` with lock `options` has no `graph` (`aube` or
+/// `uv`) dependency graph to install from, when the lockfile the request reads
+/// records one that mise ignored because the lockfile is not trusted
+/// ([`Lockfile::drop_what_needs_trust`]). It ends with what to do, for an
+/// error that names the tool first.
+///
+/// A request no file owns reads every lockfile merged, which does not say
+/// which one its entry came from, so it gets no reason.
+pub(crate) fn ignored_graph_reason(
+    config: &Config,
+    request: &ToolRequest,
+    version: &str,
+    options: &BTreeMap<String, String>,
+    graph: &str,
+) -> Option<String> {
+    let (lockfile, _) = lockfile_path_for_tool_source(config, request.lockfile_source()?)?;
+    ignored_graph_reason_in(&lockfile, &request.ba().short, version, options, graph)
+}
+
+fn ignored_graph_reason_in(
+    lockfile: &Path,
+    short: &str,
+    version: &str,
+    options: &BTreeMap<String, String>,
+    graph: &str,
+) -> Option<String> {
+    let uv = IGNORED_GRAPHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|((s, v, o, g, path), _)| {
+            s == short
+                && v == version
+                && o == options
+                && *g == graph
+                && same_file_path(path, lockfile)
+        })
+        .map(|(_, uv)| uv.clone())?;
+    // Trust would not make a graph that does not load usable, so that one
+    // keeps the repair advice.
+    if uv.is_some_and(|uv| uv.load().is_err()) {
+        return None;
+    }
+    let lockfile = display_path(lockfile);
+    Some(if Settings::safe_mode() {
+        format!(
+            "{lockfile} records one, but safe mode ignores the {graph} dependency graph of a project lockfile; mise reads it only outside safe mode"
+        )
+    } else {
+        format!(
+            "{lockfile} records one, but no trusted config owns that lockfile, so mise ignores the graph; see `mise trust`"
+        )
+    })
 }
 
 /// Whether an aube dependency graph resolves every package from the registry

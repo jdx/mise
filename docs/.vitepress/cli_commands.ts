@@ -1001,6 +1001,9 @@ export const commands: { [key: string]: Command } = {
   ssh: {
     hide: false,
   },
+  status: {
+    hide: false,
+  },
   sync: {
     hide: false,
     subcommands: {

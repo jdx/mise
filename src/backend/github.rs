@@ -857,7 +857,7 @@ async fn checksum_of_download(
     headers: &reqwest::header::HeaderMap,
     expected: Option<&str>,
 ) -> Result<String> {
-    let dir = tempfile::tempdir()?;
+    let dir = super::lock_scratch::download_dir()?;
     let path = dir.path().join("artifact");
     HTTP.download_file_with_headers(url, &path, headers, None)
         .await?;
@@ -2467,7 +2467,7 @@ impl UnifiedGitBackend {
     ) -> Result<Option<ProvenanceType>> {
         let repo = self.repo();
         let api_url = opts.api_url();
-        let tmp_dir = tempfile::tempdir()?;
+        let tmp_dir = super::lock_scratch::download_dir()?;
         let filename = get_filename_from_url(&asset.url);
         let artifact_path = tmp_dir.path().join(&filename);
 
@@ -4485,7 +4485,7 @@ impl UnifiedGitBackend {
         let provenance_path = provenance_dir.path().join("provenance");
 
         ctx.pr
-            .set_message(format!("download {}", provenance_asset.name));
+            .set_message(format!("fetch {}", provenance_asset.name));
         if let Err(e) = HTTP
             .download_file(
                 &provenance_asset.browser_download_url,
@@ -7962,7 +7962,7 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
             // Cache-keying: a stale cached filter must never silently override
             // mise.toml, so both keys must be install-time keys for every type
             // (gitlab/forgejo inherit github's list via the routing in mod.rs).
-            let itk = crate::backend::install_time_option_keys_for_type(&backend_type);
+            let itk = crate::backend::option_spec::install_time_option_keys_for_type(&backend_type);
             assert!(
                 itk.contains(&"matching".to_string())
                     && itk.contains(&"matching_regex".to_string()),

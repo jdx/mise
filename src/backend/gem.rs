@@ -1181,32 +1181,42 @@ mod tests {
             "brace{1,2}",
             "quote's",
         ];
+        // macOS checks every executable file the first time it runs, and on a
+        // busy host each check can take a large part of a second. So the test
+        // writes one executable, gives each case a link to it, and has bash
+        // read each wrapper rather than run it, so nothing else it runs is new.
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        std::fs::write(
+            &target,
+            "#!/bin/sh\necho \"home=$GEM_HOME\"\nprintf '<%s>\\n' \"$@\"\n",
+        )
+        .unwrap();
+        file::make_executable(&target).unwrap();
         // A bare name keeps the executable path free of its own metacharacters,
         // so only the install directory can make the path need quoting.
-        for (dir_name, exe_name) in dir_names
+        for (i, (dir_name, exe_name)) in dir_names
             .into_iter()
             .flat_map(|d| ["tool", "tool;touch injected"].map(|e| (d, e)))
+            .enumerate()
         {
-            let tmp = tempfile::tempdir().unwrap();
-            let libexec = tmp.path().join(dir_name).join("libexec");
+            let case = tmp.path().join(i.to_string());
+            let libexec = case.join(dir_name).join("libexec");
             let bin = libexec.join("bin");
             std::fs::create_dir_all(&bin).unwrap();
             let exe = bin.join(exe_name);
-            std::fs::write(
-                &exe,
-                "#!/bin/sh\necho \"home=$GEM_HOME\"\nprintf '<%s>\\n' \"$@\"\n",
-            )
-            .unwrap();
-            file::make_executable(&exe).unwrap();
+            std::os::unix::fs::symlink(&target, &exe).unwrap();
 
-            let wrapper = tmp.path().join("wrapper");
+            let wrapper = case.join("wrapper");
             let script = unix_wrapper_script(libexec.to_str().unwrap(), exe.to_str().unwrap());
+            // Running the file would start it with `/usr/bin/env bash`.
+            assert!(script.starts_with("#!/usr/bin/env bash\n"), "{script}");
             std::fs::write(&wrapper, script).unwrap();
-            file::make_executable(&wrapper).unwrap();
 
-            let out = std::process::Command::new(&wrapper)
+            let out = std::process::Command::new("bash")
+                .arg(&wrapper)
                 .args(["a", "b c"])
-                .current_dir(tmp.path())
+                .current_dir(&case)
                 .output()
                 .unwrap();
             assert!(out.status.success(), "{dir_name} {exe_name}: {out:?}");
@@ -1215,11 +1225,8 @@ mod tests {
                 format!("home={}\n<a>\n<b c>\n", libexec.display()),
                 "{dir_name} {exe_name}"
             );
-            assert!(
-                !tmp.path().join("injected").exists(),
-                "{dir_name} {exe_name}"
-            );
-            assert!(!tmp.path().join("pwned").exists(), "{dir_name} {exe_name}");
+            assert!(!case.join("injected").exists(), "{dir_name} {exe_name}");
+            assert!(!case.join("pwned").exists(), "{dir_name} {exe_name}");
         }
     }
 

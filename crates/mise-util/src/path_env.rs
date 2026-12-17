@@ -17,7 +17,6 @@ pub struct PathEnv {
     mise: Vec<PathBuf>,
     marked: Vec<PathBuf>,
     post: Vec<PathBuf>,
-    seen_shims: bool,
 }
 
 impl Default for PathEnv {
@@ -34,7 +33,6 @@ impl PathEnv {
             mise: Vec::new(),
             marked: Vec::new(),
             post: Vec::new(),
-            seen_shims: false,
         }
     }
 
@@ -131,28 +129,29 @@ impl Display for PathEnv {
 
 impl FromIterator<PathBuf> for PathEnv {
     fn from_iter<T: IntoIterator<Item = PathBuf>>(paths: T) -> Self {
-        let settings = Settings::get();
-
-        let mut path_env = Self::new();
-        let shims = crate::file::ShimsDirs::current();
-
-        for path in paths {
-            if path_env.seen_shims {
-                path_env.post.push(path);
-            } else if !settings.activate_aggressive && shims.contains(&path) {
-                path_env.seen_shims = true;
-                path_env.post.push(path);
-            } else {
-                path_env.pre.push(path);
-            }
+        let mut post: Vec<PathBuf> = paths.into_iter().collect();
+        let pre = post.drain(..entries_ahead_of_mise(&post)).collect();
+        Self {
+            pre,
+            post,
+            ..Self::new()
         }
-        if !path_env.seen_shims {
-            path_env.post = path_env.pre;
-            path_env.pre = Vec::new();
-        }
-
-        path_env
     }
+}
+
+/// How many leading entries of an inherited PATH [`PathEnv::from_iter`] keeps ahead of the
+/// directories mise adds: the ones before the first mise shims directory, which the user put
+/// ahead of mise on purpose. Every later entry, and every entry of a PATH with no shims
+/// directory (or with `activate_aggressive`), goes behind them.
+pub fn entries_ahead_of_mise(paths: &[PathBuf]) -> usize {
+    if Settings::get().activate_aggressive {
+        return 0;
+    }
+    let shims = crate::file::ShimsDirs::current();
+    paths
+        .iter()
+        .position(|path| shims.contains(path))
+        .unwrap_or(0)
 }
 
 impl PathEnv {

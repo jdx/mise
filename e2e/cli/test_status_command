@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+
+# An untrusted config is listed, never loaded: its templates do not run and its
+# tasks and variables are not reported.
+mkdir untrusted
+cat >untrusted/mise.toml <<'EOF'
+[env]
+FROM_UNTRUSTED = "{{ exec(command='touch ran') }}"
+
+[tasks.untrusted_task]
+run = "echo untrusted"
+EOF
+(
+  cd untrusted || exit 1
+  # The harness trusts the test directory, and mise trusts config in CI.
+  export MISE_TRUSTED_CONFIG_PATHS=""
+  unset CI GITHUB_ACTIONS GITHUB_ACTION
+  assert_contains "mise status </dev/null" "skipped, not trusted"
+  # The command names the real path: a quoted `~` would not expand.
+  assert_contains "mise status" "run \`mise trust $PWD\`"
+  assert_contains "mise status" "Untrusted config was skipped"
+  assert_not_contains "mise status" "untrusted_task"
+  assert_not_contains "mise status" "FROM_UNTRUSTED"
+  assert "mise status --json | jq -r '.config_files[] | select(.loaded | not) | .untrusted != null'" "true"
+  [[ ! -e ran ]] || fail "mise status ran a template from an untrusted config"
+
+  # The project's lockfile is reported even though its config was skipped.
+  touch mise.lock
+  assert "mise status --json | jq -r '.lockfiles[]' | xargs -n1 basename" "mise.lock"
+
+  # A skipped config keeps its place in precedence order: the parent before
+  # the trusted child.
+  mkdir child
+  echo '[tools]' >child/mise.toml
+  mise trust -q child/mise.toml
+  cd child || exit 1
+  assert "mise status --json | jq -r '[.config_files[] | select(.global | not) | .loaded] | map(tostring) | join(\",\")'" "false,true"
+
+  # An idiomatic version file in the child loads between the two.
+  echo 20 >.node-version
+  assert "MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=node mise status --json | jq -r '[.config_files[] | select(.global | not) | .path | split(\"/\") | .[-1]] | join(\",\")'" "mise.toml,.node-version,mise.toml"
+)
+
+# An untrusted task file is skipped on its own: the trusted project's tasks
+# still list, and its template does not run.
+mkdir -p mixed/sub/mise-tasks
+cat >mixed/mise.toml <<'EOF'
+[tasks.parent_task]
+description = "From the parent"
+run = "echo parent"
+EOF
+echo '[tools]' >mixed/sub/mise.toml
+cat >mixed/sub/mise-tasks/sub_task <<'EOF'
+#!/usr/bin/env bash
+#MISE description="{{ exec(command='touch ran') }}"
+echo sub
+EOF
+chmod +x mixed/sub/mise-tasks/sub_task
+(
+  export MISE_TRUSTED_CONFIG_PATHS=""
+  unset CI GITHUB_ACTIONS GITHUB_ACTION
+  mise trust -q mixed/mise.toml
+  cd mixed/sub || exit 1
+  assert_contains "mise status" "parent_task  From the parent"
+  assert_contains "mise status" "sub_task  skipped, not trusted"
+  # A lockfile beside a task file is not the project's.
+  touch mise-tasks/mise.lock
+  assert "mise status --json | jq -r '.lockfiles | length'" "0"
+  [[ ! -e ran ]] || fail "mise status ran a template from an untrusted task file"
+)
+
+cat >mise.toml <<'EOF'
+[tools]
+jq = "1.7.1"
+
+[env]
+SECRET_TOKEN = "hunter2"
+NODE_ENV = "development"
+_.file = ".env.local"
+_.path = ["./bin"]
+
+[tasks.build]
+description = "Build the project"
+run = "echo building"
+EOF
+
+assert_contains "mise status" "jq  1.7.1  missing"
+assert_contains "mise status" "mise install"
+assert_contains "mise status" "build  Build the project"
+assert_contains "mise status" "sets: SECRET_TOKEN, NODE_ENV"
+assert_contains "mise status" "loads: .env.local"
+assert_contains "mise status" "adds to PATH: ./bin"
+# names only, never a value
+assert_not_contains "mise status" "hunter2"
+assert_not_contains "mise status --json" "hunter2"
+
+assert "mise status --json | jq -r '.tools[] | select(.name == \"jq\") | .installed'" "false"
+assert "mise status --json | jq -r '.tasks | map(.name) | join(\",\")'" "build"
+assert "mise status --json | jq -r '.env.names | join(\",\")'" "SECRET_TOKEN,NODE_ENV"
+
+# A version from the environment overrides the project and is shown with it,
+# not folded into global config.
+assert "MISE_JQ_VERSION=1.7.1 mise status --json | jq -r '.tools[] | select(.name == \"jq\") | .global'" "false"
+
+# In paranoid mode a task file reached through a link inside the project is
+# refused for that reason, which no `mise trust` fixes; the report says so.
+mkdir -p "$HOME/outside" linked/mise-tasks
+printf '#!/usr/bin/env bash\necho hi\n' >"$HOME/outside/t.sh"
+chmod +x "$HOME/outside/t.sh"
+ln -s "$HOME/outside/t.sh" linked/mise-tasks/via_link
+echo '[tools]' >linked/mise.toml
+(
+  export MISE_TRUSTED_CONFIG_PATHS="" MISE_PARANOID=1
+  unset CI GITHUB_ACTIONS GITHUB_ACTION
+  cd linked || exit 1
+  mise trust -q
+  assert_contains "mise status" "via_link  skipped, it is reached through a symlink"
+  assert_contains "mise status" "Replace the link"
+)
+
+# A request that resolves only from a cache, such as dotnet `lts`, is still listed
+# when the cache is empty, since `mise status` never fetches.
+mkdir -p dotnet_lts
+echo '[tools]' >dotnet_lts/mise.toml
+echo 'dotnet = "lts"' >>dotnet_lts/mise.toml
+(
+  cd dotnet_lts || exit 1
+  assert_contains "mise status 2>/dev/null" "dotnet  lts  not resolved offline"
+  assert "mise status --json 2>/dev/null | jq -c '.tools[] | select(.name == \"dotnet\") | [.request, .resolved, .installed]'" '["lts",false,false]'
+  # Each request of a tool is decided on its own, whichever comes first.
+  echo '[tools]' >mise.toml
+  echo 'dotnet = ["lts", "8.0.100"]' >>mise.toml
+  assert "mise status --json 2>/dev/null | jq -c '[.tools[] | select(.name == \"dotnet\") | [.request, .resolved]]'" '[["lts",false],["8.0.100",true]]'
+  echo '[tools]' >mise.toml
+  echo 'dotnet = ["8.0.100", "lts"]' >>mise.toml
+  assert "mise status --json 2>/dev/null | jq -c '[.tools[] | select(.name == \"dotnet\") | [.request, .resolved]]'" '[["8.0.100",true],["lts",false]]'
+)
+
+# Offline, `latest` or a prefix with nothing installed or cached comes back as
+# itself, which is not a version.
+# An npm range from package.json has the dots of a release but is not one.
+mkdir -p package_range
+cat <<'EOF' >package_range/mise.toml
+[settings]
+idiomatic_version_file_enable_tools = ["node"]
+EOF
+echo '{"devEngines": {"runtime": {"name": "node", "version": ">=20.0.0 <21"}}}' >package_range/package.json
+(
+  cd package_range || exit 1
+  assert "mise status --json 2>/dev/null | jq -c '[.tools[] | select(.name == \"node\") | [.request, .version, .resolved]]'" \
+    '[[">=20.0.0 <21",">=20.0.0 <21",false]]'
+)
+
+mkdir -p unconfirmed
+cat <<'EOF' >unconfirmed/mise.toml
+[tools]
+node = ["20", "prefix:20.1", "stable", "exact", "ref:main", "20.11.1", "sub-1:latest", "oldlatest", "prefix:20.11.1", "sub-1:22.11.1"]
+shellcheck = "latest"
+# a plugin that is not installed: nothing can look a version up
+"vfox:version-fox/vfox-nodejs" = ["20", "20.11.1", "pinned", "head"]
+
+[tool_alias.node.versions]
+stable = "prefix:20.1"
+exact = "20.11.1"
+oldlatest = "sub-1:latest"
+
+[tool_alias."vfox:version-fox/vfox-nodejs".versions]
+pinned = "20.11.1"
+head = "ref:main"
+EOF
+(
+  cd unconfirmed || exit 1
+  # A source reference and an exact pin name what they install, also through an
+  # alias. A selector with the dots of a release (`prefix:20.11.1`) is not one.
+  assert "mise status --json 2>/dev/null | jq -c '[.tools[] | select(.name != \"jq\") | [.request, .version, .resolved]]'" \
+    '[["20","20",false],["prefix:20.1","prefix:20.1",false],["stable","stable",false],["exact","20.11.1",true],["ref:main","ref:main",true],["20.11.1","20.11.1",true],["sub-1:latest","sub-1:latest",false],["oldlatest","oldlatest",false],["prefix:20.11.1","prefix:20.11.1",false],["sub-1:22.11.1","sub-1:22.11.1",false],["latest","latest",false],["20","20",false],["20.11.1","20.11.1",true],["pinned","20.11.1",true],["head","ref:main",true]]'
+  assert_succeed "mise status 2>/dev/null | grep -Eq '^  node +20  not resolved offline'"
+  # Once the version list is cached, the backend picks from it.
+  mise ls-remote node >/dev/null
+  assert "mise status --json 2>/dev/null | jq -c '[.tools[] | select(.name == \"node\") | .resolved] | all'" "true"
+  assert "mise status --json 2>/dev/null | jq -r '.tools[] | select(.request == \"stable\") | .version'" "20.1.0"
+  # `mise status` installs no plugin.
+  assert_fail "mise plugins ls | grep -q vfox-nodejs"
+)
+
+# An explicit `prefix:` takes no alias, as when mise resolves it; a plain version
+# does.
+mkdir -p prefix_alias
+cat <<'EOF' >prefix_alias/mise.toml
+[tools]
+node = ["prefix:20", "20"]
+
+[tool_alias.node.versions]
+"20" = "22"
+EOF
+(
+  cd prefix_alias || exit 1
+  assert "mise status --json 2>/dev/null | jq -r '.tools[] | select(.name == \"node\") | .version | split(\".\")[0]'" "20
+22"
+)
+# With node's list cached, the range picks the newest release it covers, under a
+# release-date cutoff too.
+(
+  cd package_range || exit 1
+  assert "mise status --json 2>/dev/null | jq -r '.tools[] | select(.name == \"node\") | [(.version | split(\".\")[0]), .resolved] | @tsv'" "20	true"
+  assert "MISE_INSTALL_BEFORE=2024-01-01 mise status --json 2>/dev/null | jq -r '.tools[] | select(.name == \"node\") | .version'" "20.10.0"
+)
+# mise reads ranges only from package.json: one in mise.toml matches nothing.
+mkdir -p toml_range
+echo 'tools.node = ">=20.0.0 <21"' >toml_range/mise.toml
+(
+  cd toml_range || exit 1
+  assert "mise status --json 2>/dev/null | jq -c '[.tools[] | select(.name == \"node\") | [.version, .resolved]]'" '[[">=20.0.0 <21",false]]'
+)
+
+# With no channel list cached, dotnet `lts` is not looked up at all offline.
+echo '[tools]' >dotnet_lts/mise.toml
+echo 'dotnet = "lts"' >>dotnet_lts/mise.toml
+assert_contains "cd dotnet_lts && MISE_DEBUG=1 mise status 2>&1" "no .NET channel list is cached"

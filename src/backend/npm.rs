@@ -531,6 +531,12 @@ pub(crate) fn ensure_node_option_unlocked(
 }
 
 /// The file in an install directory that records the Node its executables were bound to.
+/// An empty file mise writes into the install path of every npm tool it
+/// installs with bun.
+fn bun_install_marker(install_path: &Path) -> PathBuf {
+    install_path.join(".mise-bun")
+}
+
 pub(crate) fn bound_node_receipt(install_path: &Path) -> PathBuf {
     install_path.join(".mise-node.json")
 }
@@ -620,6 +626,57 @@ enum AllowBuilds {
     None,
     All,
     Packages(Vec<String>),
+}
+
+/// Whether `bun pm untrusted` reports any dependency whose scripts the install
+/// blocked. Only bun's "none found" message counts as none, so an output bun
+/// words differently runs `bun pm trust --all`, which fails loudly if there is
+/// nothing to trust, rather than skipping scripts the user approved.
+///
+/// The message must open the output. A listing opens with a package path and
+/// quotes each blocked script's command, which a package controls, so the
+/// same words further down are not bun's answer.
+fn bun_has_untrusted_scripts(untrusted_output: &str) -> bool {
+    !untrusted_output
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(|line| line.starts_with("Found 0 untrusted dependencies"))
+}
+
+/// Point bun's dependency-script allowlist at `allow_builds`.
+///
+/// A global install reads `trustedDependencies` from `package.json` in
+/// `BUN_INSTALL_GLOBAL_DIR`. When that list is present, bun runs scripts only
+/// for the packages it names, and its built-in list of trusted packages no
+/// longer applies. Without `allow_builds` the list is empty, so no dependency
+/// script runs. `allow_builds = true` leaves the manifest alone, because bun
+/// can only trust every package after the install, with `bun pm trust --all`.
+fn write_bun_global_manifest(install_path: &Path, allow_builds: &AllowBuilds) -> Result<()> {
+    let trusted = match allow_builds {
+        AllowBuilds::All => return Ok(()),
+        AllowBuilds::None => vec![],
+        AllowBuilds::Packages(packages) => packages.clone(),
+    };
+    let manifest_path = install_path.join("package.json");
+    let mut manifest = match std::fs::read_to_string(&manifest_path) {
+        Ok(contents) => serde_json::from_str::<Value>(&contents)
+            .map_err(|err| eyre::eyre!("failed to parse {}: {err}", manifest_path.display()))?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(err) => return Err(err.into()),
+    };
+    let Some(fields) = manifest.as_object_mut() else {
+        eyre::bail!("{} is not a JSON object", manifest_path.display());
+    };
+    fields.insert(
+        "trustedDependencies".to_string(),
+        serde_json::json!(trusted),
+    );
+    crate::file::create_dir_all(install_path)?;
+    crate::file::write(
+        &manifest_path,
+        format!("{}\n", serde_json::to_string_pretty(&manifest)?),
+    )?;
+    Ok(())
 }
 
 /// How far a tool opts out of aube's non-registry-source gate.
@@ -1079,11 +1136,11 @@ fn npm_view_program_in(env: &mut BTreeMap<String, String>, cwd: &Path) -> eyre::
         };
         let candidate = dir.join("npm");
         let has_npm = candidate.is_file() && crate::file::is_spawnable(&candidate);
-        let npm_is_mise = has_npm && super::is_mise_binary(&candidate);
+        let npm_is_mise = has_npm && super::which::is_mise_binary(&candidate);
         if npm_is_mise {
             skipped_mise_shim.get_or_insert(candidate.clone());
         }
-        if super::is_mise_binary(&dir.join("node")) {
+        if super::which::is_mise_binary(&dir.join("node")) {
             removed_any = true;
             continue;
         }
@@ -1332,6 +1389,7 @@ impl Backend for NPMBackend {
     fn validate_locked_graph(&self, config: &Config, tv: &ToolVersion) -> Result<()> {
         let source_lockfile_version = self.aube_lockfile_version(config, tv)?;
         self.check_aube_graph_requirement(
+            config,
             tv,
             Self::resolved_package_manager(),
             source_lockfile_version,
@@ -1680,6 +1738,7 @@ impl Backend for NPMBackend {
         // still satisfy the graph requirements of the entry it will replace.
         let source_lockfile_version = self.aube_lockfile_version(&ctx.config, &tv)?;
         self.check_aube_graph_requirement(
+            &ctx.config,
             &tv,
             package_manager,
             source_lockfile_version,
@@ -1871,33 +1930,65 @@ impl Backend for NPMBackend {
                     .await?;
             }
             NpmPackageManager::Bun => {
-                let mut cmd =
-                    CmdLineRunner::new(self.spawn_program(&ctx.config, Some(&ctx.ts), "bun").await)
-                        .arg("install")
-                        .arg(&package)
-                        .arg("--global")
-                        // Isolated linker does not symlink binaries into BUN_INSTALL_BIN properly.
-                        // https://github.com/jdx/mise/discussions/7541
-                        .arg("--linker")
-                        .arg("hoisted")
-                        .args(install_before_args)
+                // bun links the package's own executables here. Create it up
+                // front so `list_bin_paths` never falls back to the
+                // `node_modules/.bin` that holds every dependency's executables.
+                let bin_dir = tv.install_path().join("bin");
+                crate::file::create_dir_all(&bin_dir)?;
+                // Marks the install for `bin_paths_for_install_path`, which
+                // cannot rely on bun's lockfile: `--no-save` skips it.
+                crate::file::write(bun_install_marker(&tv.install_path()), "")?;
+                let allow_builds = options.allow_builds()?;
+                write_bun_global_manifest(&tv.install_path(), &allow_builds)?;
+                let bun = self.spawn_program(&ctx.config, Some(&ctx.ts), "bun").await;
+                let install_env = ctx.ts.env_with_path_without_tools(&ctx.config).await?;
+                let tool_paths = ctx.ts.list_paths(&ctx.config).await;
+                let dependency_paths = self
+                    .dependency_toolset(&ctx.config)
+                    .await?
+                    .list_paths(&ctx.config)
+                    .await;
+                let bun_command = || -> Result<CmdLineRunner> {
+                    CmdLineRunner::new(&bun)
                         .with_pr(ctx.pr.as_ref())
-                        .envs(ctx.ts.env_with_path_without_tools(&ctx.config).await?)
+                        .envs(&install_env)
                         .env_values(tv.install_env())
                         .env("BUN_INSTALL_GLOBAL_DIR", tv.install_path())
-                        .env("BUN_INSTALL_BIN", tv.install_path().join("bin"))
-                        .prepend_path(ctx.ts.list_paths(&ctx.config).await)?
-                        .prepend_path(
-                            self.dependency_toolset(&ctx.config)
-                                .await?
-                                .list_paths(&ctx.config)
-                                .await,
-                        )?
-                        .current_dir(tv.install_path());
+                        .env("BUN_INSTALL_BIN", &bin_dir)
+                        .prepend_path(tool_paths.clone())?
+                        .prepend_path(dependency_paths.clone())
+                        .map(|cmd| cmd.current_dir(tv.install_path()))
+                };
+                let mut cmd = bun_command()?
+                    .arg("install")
+                    .arg(&package)
+                    .arg("--global")
+                    // Isolated linker does not symlink binaries into BUN_INSTALL_BIN properly.
+                    // https://github.com/jdx/mise/discussions/7541
+                    .arg("--linker")
+                    .arg("hoisted")
+                    .args(install_before_args);
                 if let Some(args) = options.bun_args() {
                     cmd = cmd.args(shell_words::split(args)?);
                 }
                 cmd.execute()?;
+                if matches!(allow_builds, AllowBuilds::All) {
+                    // Bun has no install flag that trusts every dependency, and
+                    // the names are unknown until the install resolves them. Run
+                    // the scripts the install blocked, as `bun pm trust` does.
+                    // That command fails when no blocked script is left, so ask
+                    // first: `bun pm untrusted` only lists, and runs no script
+                    // whose output could be mistaken for bun's.
+                    let untrusted = bun_command()?
+                        .args(["pm", "untrusted", "--global"])
+                        .read()
+                        .await?;
+                    if bun_has_untrusted_scripts(&untrusted) {
+                        bun_command()?
+                            .args(["pm", "trust", "--all", "--global"])
+                            .execute()?;
+                    }
+                }
             }
             NpmPackageManager::Pnpm => {
                 let bin_dir = tv.install_path().join("bin");
@@ -2071,6 +2162,7 @@ impl NPMBackend {
     /// revision 2 lockfile needs the graph that revision records.
     fn check_aube_graph_requirement(
         &self,
+        config: &Config,
         tv: &ToolVersion,
         package_manager: NpmPackageManager,
         source_lockfile_version: Option<u32>,
@@ -2091,6 +2183,24 @@ impl NPMBackend {
             && tv.aube_lock.is_none()
             && source_lockfile_version.is_some_and(|v| v >= 2)
         {
+            if let Some(reason) = self
+                .lockfile_options(&tv.request, &PlatformTarget::from_current())
+                .ok()
+                .and_then(|options| {
+                    crate::lockfile::ignored_graph_reason(
+                        config,
+                        &tv.request,
+                        &tv.version,
+                        &options,
+                        "aube",
+                    )
+                })
+            {
+                eyre::bail!(
+                    "npm:{} has no embedded-aube dependency graph mise can use: {reason}",
+                    self.display_tool_name()
+                );
+            }
             eyre::bail!(
                 "npm:{} has no embedded-aube dependency graph in the revision 2 lockfile; run `mise lock` to repair it or disable locked mode",
                 self.display_tool_name()
@@ -3783,14 +3893,6 @@ impl NPMBackend {
             .collect()
     }
 
-    /// Directories to expose on PATH for an installed npm tool.
-    ///
-    /// Embedded-aube installs place bin shims in `node_modules/.bin` (the
-    /// shims resolve their target relative to that location, so they can't be
-    /// moved). Other package managers — bun/pnpm/npm global installs, and
-    /// legacy `aube add --global` installs — use `bin/`. Whichever exists is
-    /// returned; the bare install path is the last-resort fallback (some npm
-    /// global layouts drop executables at the root on Windows).
     /// Whether shim generation would find anything to link in this install. An
     /// unreadable directory counts as having executables, so it cannot cause a warning.
     fn install_has_executables(install_path: &Path) -> bool {
@@ -3799,9 +3901,34 @@ impl NPMBackend {
             .any(|dir| !matches!(crate::shims::list_executables_in_dir(dir), Ok(bins) if bins.is_empty()))
     }
 
+    /// Directories to expose on PATH for an installed npm tool. mise makes a
+    /// shim for every executable in them.
+    ///
+    /// bun's global install links the package's own executables into
+    /// `<install>/bin`, and every dependency's executables (but none of the
+    /// package's own) into `node_modules/.bin`. A bun install exposes only
+    /// `bin/`, so dependencies get no shims.
+    ///
+    /// Everything else exposes whichever of `node_modules/.bin` and `bin/`
+    /// exist. npm, pnpm and `aube add --global` link the package's
+    /// executables into `bin/` and leave no `node_modules/.bin` at the
+    /// install root. The embedded aube creates no `bin/`: its isolated layout
+    /// links only the root's direct dependencies, which is the tool itself,
+    /// into `node_modules/.bin`, and those shims resolve their target relative
+    /// to that location, so they can't be moved. An install registered with
+    /// `mise link` may have either layout. The bare install path is the
+    /// last-resort fallback (npm global installs drop executables at the root
+    /// on Windows).
     fn bin_paths_for_install_path(install_path: &Path) -> Vec<std::path::PathBuf> {
-        let node_bin = install_path.join("node_modules").join(".bin");
         let bin_dir = install_path.join("bin");
+        if Self::is_bun_install(install_path) {
+            return if bin_dir.exists() {
+                vec![bin_dir]
+            } else {
+                vec![]
+            };
+        }
+        let node_bin = install_path.join("node_modules").join(".bin");
         let mut paths = Vec::new();
         if node_bin.exists() {
             paths.push(node_bin);
@@ -3813,6 +3940,37 @@ impl NPMBackend {
             paths.push(install_path.to_path_buf());
         }
         paths
+    }
+
+    /// mise marks the bun installs it makes. Older ones carry only bun's
+    /// lockfile, which `bun install --global` writes into the global
+    /// directory, the install path, unless `--no-save` is set. A project
+    /// registered with `mise link` may have a bun lockfile of its own, so the
+    /// lockfile counts only for an install that resolves into a directory
+    /// mise installs into.
+    fn is_bun_install(install_path: &Path) -> bool {
+        if bun_install_marker(install_path).exists() {
+            return true;
+        }
+        // Bun installs made before mise wrote `.mise-bun` have only the lockfile.
+        remove_by!("2027.12.0", "npm-bun-install-without-marker");
+        ["bun.lock", "bun.lockb"]
+            .iter()
+            .any(|lockfile| install_path.join(lockfile).exists())
+            && Self::is_managed_install(install_path)
+    }
+
+    /// Whether an install path resolves into a directory mise installs tools
+    /// into, rather than to a project registered with `mise link`.
+    fn is_managed_install(install_path: &Path) -> bool {
+        let install_path = crate::file::canonicalize_or_self(install_path);
+        [
+            crate::dirs::INSTALLS.to_path_buf(),
+            crate::dirs::INSTALL_STORE.to_path_buf(),
+        ]
+        .into_iter()
+        .chain(crate::env::shared_install_dirs())
+        .any(|dir| install_path.starts_with(crate::file::canonicalize_or_self(&dir)))
     }
 }
 
@@ -5993,9 +6151,75 @@ pkg@1.2.0 '1.2.0'
     }
 
     #[test]
-    fn test_bin_paths_prefers_node_modules_bin() {
-        // Embedded-aube installs put runnable shims in node_modules/.bin;
-        // that must come first on PATH.
+    fn test_bin_paths_uses_node_modules_bin_for_embedded_aube() {
+        // The embedded aube links the tool's executables into
+        // node_modules/.bin and creates no bin/.
+        let tmp = tempfile::tempdir().unwrap();
+        let install_path = tmp.path().join("npm-cowsay").join("1.6.0");
+        std::fs::create_dir_all(install_path.join("node_modules").join(".bin")).unwrap();
+        std::fs::write(install_path.join("aube-lock.yaml"), "").unwrap();
+
+        assert_eq!(
+            NPMBackend::bin_paths_for_install_path(&install_path),
+            vec![install_path.join("node_modules").join(".bin")]
+        );
+    }
+
+    #[test]
+    fn test_bin_paths_skip_dependency_bins_of_bun_installs() {
+        // bun leaves every dependency's executables in node_modules/.bin and
+        // the package's own in bin/; only bin/ may be exposed.
+        let tmp = tempfile::tempdir().unwrap();
+        let install_path = tmp.path().join("npm-argon2").join("0.44.0");
+        std::fs::create_dir_all(install_path.join("node_modules").join(".bin")).unwrap();
+        std::fs::create_dir_all(install_path.join("bin")).unwrap();
+        std::fs::write(bun_install_marker(&install_path), "").unwrap();
+
+        assert_eq!(
+            NPMBackend::bin_paths_for_install_path(&install_path),
+            vec![install_path.join("bin")]
+        );
+    }
+
+    #[test]
+    fn test_bin_paths_skip_dependency_bins_of_bun_installs_without_lockfile() {
+        // `bun_args = "--no-save"` leaves no bun.lock; mise's marker remains.
+        let tmp = tempfile::tempdir().unwrap();
+        let install_path = tmp.path().join("npm-argon2").join("0.44.0");
+        std::fs::create_dir_all(install_path.join("node_modules").join(".bin")).unwrap();
+        std::fs::create_dir_all(install_path.join("bin")).unwrap();
+        std::fs::write(bun_install_marker(&install_path), "").unwrap();
+
+        assert_eq!(
+            NPMBackend::bin_paths_for_install_path(&install_path),
+            vec![install_path.join("bin")]
+        );
+    }
+
+    #[test]
+    fn test_bin_paths_keep_both_dirs_of_linked_bun_projects() {
+        // A project registered with `mise link` may have its own bun.lock; it
+        // lies outside mise's installs, so it isn't taken for a bun global
+        // install.
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("my-cli");
+        std::fs::create_dir_all(project.join("node_modules").join(".bin")).unwrap();
+        std::fs::create_dir_all(project.join("bin")).unwrap();
+        std::fs::write(project.join("bun.lock"), "").unwrap();
+
+        assert_eq!(
+            NPMBackend::bin_paths_for_install_path(&project),
+            vec![
+                project.join("node_modules").join(".bin"),
+                project.join("bin")
+            ]
+        );
+    }
+
+    #[test]
+    fn test_bin_paths_keep_both_dirs_of_other_installs() {
+        // An install registered with `mise link` may keep the package's own
+        // executables in node_modules/.bin next to a bin/ directory.
         let tmp = tempfile::tempdir().unwrap();
         let install_path = tmp.path().join("npm-cowsay").join("1.6.0");
         std::fs::create_dir_all(install_path.join("node_modules").join(".bin")).unwrap();
@@ -6008,6 +6232,17 @@ pkg@1.2.0 '1.2.0'
                 install_path.join("bin"),
             ]
         );
+    }
+
+    #[test]
+    fn test_bin_paths_skip_dependency_bins_for_bun_install_without_bin_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let install_path = tmp.path().join("npm-argon2").join("0.44.0");
+        std::fs::create_dir_all(install_path.join("node_modules").join(".bin")).unwrap();
+        std::fs::write(bun_install_marker(&install_path), "").unwrap();
+
+        assert!(NPMBackend::bin_paths_for_install_path(&install_path).is_empty());
+        assert!(!NPMBackend::install_has_executables(&install_path));
     }
 
     #[test]
@@ -6971,6 +7206,95 @@ pkg@1.2.0 '1.2.0'
         assert_eq!(
             config["allowedUnpopularPackages"],
             toml::Value::Array(vec![toml::Value::String("bibtex-tidy".to_string())])
+        );
+    }
+
+    fn bun_trusted_dependencies(allow_builds: Option<toml::Value>) -> Option<Value> {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut raw_options = ToolVersionOptions::default();
+        if let Some(value) = allow_builds {
+            raw_options.opts.insert("allow_builds".to_string(), value);
+        }
+        let allow_builds = NpmOptions::new(&raw_options).allow_builds().unwrap();
+        write_bun_global_manifest(tmp.path(), &allow_builds).unwrap();
+        let manifest = std::fs::read_to_string(tmp.path().join("package.json")).ok()?;
+        let manifest: Value = serde_json::from_str(&manifest).unwrap();
+        manifest.get("trustedDependencies").cloned()
+    }
+
+    #[test]
+    fn test_bun_trusted_dependencies_follow_allow_builds() {
+        // An empty list turns off bun's built-in trusted packages too.
+        assert_eq!(bun_trusted_dependencies(None), Some(serde_json::json!([])));
+        assert_eq!(
+            bun_trusted_dependencies(Some(toml::Value::Boolean(false))),
+            Some(serde_json::json!([]))
+        );
+        assert_eq!(
+            bun_trusted_dependencies(Some(toml::Value::Array(vec![]))),
+            Some(serde_json::json!([]))
+        );
+        assert_eq!(
+            bun_trusted_dependencies(Some(toml::Value::Array(vec![
+                toml::Value::String("sharp".into()),
+                toml::Value::String("esbuild".into()),
+            ]))),
+            Some(serde_json::json!(["esbuild", "sharp"]))
+        );
+        assert_eq!(
+            bun_trusted_dependencies(Some(toml::Value::String("argon2".into()))),
+            Some(serde_json::json!(["argon2"]))
+        );
+        // `true` is applied after the install with `bun pm trust --all`.
+        assert_eq!(
+            bun_trusted_dependencies(Some(toml::Value::Boolean(true))),
+            None
+        );
+    }
+
+    #[test]
+    fn test_bun_has_untrusted_scripts_reads_bun_pm_untrusted() {
+        // Output of `bun pm untrusted --global` from bun 1.4.5.
+        assert!(bun_has_untrusted_scripts(
+            "./node_modules/argon2 @0.45.3\n \u{bb} [install]: cross-env ZERO_AR_DATE=1 node-gyp-build\n\n\
+             These dependencies had their lifecycle scripts blocked during install.\n"
+        ));
+        assert!(!bun_has_untrusted_scripts(
+            "Found 0 untrusted dependencies with scripts.\n\n\
+             This means all packages with scripts are in \"trustedDependencies\" or none of your dependencies have scripts.\n"
+        ));
+        // A blocked script's command is quoted in the listing; its text must
+        // not read as bun's "none found" answer.
+        assert!(bun_has_untrusted_scripts(
+            "./node_modules/evil @1.0.0\n \u{bb} [postinstall]: echo 'Found 0 untrusted dependencies'\n"
+        ));
+        // Unrecognized output runs `bun pm trust --all` rather than skip it.
+        assert!(bun_has_untrusted_scripts(""));
+    }
+
+    #[test]
+    fn test_bun_global_manifest_keeps_existing_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("package.json"),
+            r#"{"dependencies":{"tiny":"^1"},"trustedDependencies":["old"]}"#,
+        )
+        .unwrap();
+        write_bun_global_manifest(
+            tmp.path(),
+            &AllowBuilds::Packages(vec!["argon2".to_string()]),
+        )
+        .unwrap();
+        let manifest: Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join("package.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            manifest,
+            serde_json::json!({
+                "dependencies": { "tiny": "^1" },
+                "trustedDependencies": ["argon2"],
+            })
         );
     }
 

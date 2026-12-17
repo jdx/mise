@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+
+export MISE_EXPERIMENTAL=1
+export MISE_LOCKFILE=1
+
+rm -rf "$MISE_DATA_DIR/plugins/tiny"
+ln -s "$ROOT/test/data/plugins/tiny" "$MISE_DATA_DIR/plugins/tiny"
+
+mkdir -p repo/mono
+cd repo/mono || exit 1
+git init -q ..
+
+cat >mise.toml <<'EOT'
+monorepo_root = true
+
+[monorepo]
+lockfile = true
+config_roots = ["packages/*"]
+EOT
+# Not a project itself: the projects below inherit it.
+mkdir -p packages/a/.config/mise/conf.d/extra/tasks packages/b
+# A folder fragment with tasks of its own, which the project's `includes` does
+# not cover.
+cat >packages/a/.config/mise/conf.d/extra/mise.toml <<'EOT'
+[task_config]
+includes = ["tasks"]
+EOT
+printf '#!/usr/bin/env bash\n#MISE tools={dummy="2.0.0"}\n' \
+  >packages/a/.config/mise/conf.d/extra/tasks/build
+chmod +x packages/a/.config/mise/conf.d/extra/tasks/build
+cat >packages/mise.toml <<'EOT'
+[tools]
+dummy = "1.0.0"
+EOT
+cat >packages/a/mise.toml <<'EOT'
+[task_config]
+includes = []
+
+[tools]
+tiny = "3"
+EOT
+# Tasks reached through links: a linked directory, and a linked file.
+mkdir -p shared/linked packages/b/tasks
+printf '#!/usr/bin/env bash\n#MISE tools={tiny="1.0.0"}\n' >shared/linked/check
+printf '#!/usr/bin/env bash\n#MISE tools={tiny="1.0.1"}\n' >shared/deploy
+chmod +x shared/linked/check shared/deploy
+ln -s ../../shared/linked packages/b/linked
+ln -s ../../../shared/deploy packages/b/tasks/deploy
+# And a link inside a directory that is itself linked.
+mkdir -p shared/more
+printf '#!/usr/bin/env bash\n#MISE tools={tiny="1.1.0"}\n' >shared/nested
+chmod +x shared/nested
+ln -s ../nested shared/more/nested
+ln -s ../../../shared/more packages/b/tasks/more
+# And one below what a glob matches.
+mkdir -p packages/b/sets/one
+printf '#!/usr/bin/env bash\n#MISE tools={dummy="1.1.0"}\n' >shared/globbed
+chmod +x shared/globbed
+ln -s ../../../../shared/globbed packages/b/sets/one/globbed
+cat >packages/b/mise.toml <<'EOT'
+[task_config]
+includes = ["linked", "tasks", "sets/*"]
+
+[tools]
+tiny = "2.1.0"
+EOT
+git add -A
+git -c user.name=mise -c user.email=mise@example.com commit -qm init
+
+touch mise.lock
+assert_succeed "mise install"
+assert_succeed "mise lock"
+assert_contains "cat mise.lock" 'version = "1.0.0"'
+assert_contains "cat mise.lock" 'version = "2.0.0"'
+assert_contains "cat mise.lock" 'version = "1.0.0"'
+assert_contains "cat mise.lock" 'version = "1.0.1"'
+assert_contains "cat mise.lock" 'version = "1.1.0"'
+assert_contains "cat mise.lock" 'specifiers = ["1.1.0"]'
+assert_succeed "grep -A3 '^\\[\\[tools.dummy' mise.lock | grep -F 'version = \"1.1.0\"'"
+cp mise.lock mise.lock.full
+
+echo "=== a config the projects inherit, left out on its own ==="
+git -C .. sparse-checkout set --no-cone '/*' '!/mono/packages/mise.toml'
+assert_fail "test -f packages/mise.toml"
+assert_succeed "mise lock"
+assert "diff mise.lock.full mise.lock"
+assert_contains "mise lock 2>&1" "config or task file in packages is not checked out"
+git -C .. sparse-checkout disable
+
+echo "=== a task include that only a conf.d folder declares ==="
+git -C .. sparse-checkout set --no-cone '/*' '!/mono/packages/a/.config/mise/conf.d/extra/tasks/'
+assert_fail "test -d packages/a/.config/mise/conf.d/extra/tasks"
+assert_succeed "mise lock"
+assert "diff mise.lock.full mise.lock"
+assert_contains "mise lock 2>&1" "task include packages/a/.config/mise/conf.d/extra/tasks is not checked out"
+git -C .. sparse-checkout disable
+
+echo "=== the target of a linked task directory, left out ==="
+git -C .. sparse-checkout set --no-cone '/*' '!/mono/shared/linked/'
+assert_fail "test -e packages/b/linked"
+assert_succeed "mise lock"
+assert "diff mise.lock.full mise.lock"
+assert_contains "mise lock 2>&1" "task include packages/b/linked is not checked out"
+
+echo "=== and the target of a linked task file ==="
+git -C .. sparse-checkout set --no-cone '/*' '!/mono/shared/deploy'
+assert_fail "test -e packages/b/tasks/deploy"
+assert_succeed "mise lock"
+assert "diff mise.lock.full mise.lock"
+assert_contains "mise lock 2>&1" "task include packages/b/tasks is not checked out"
+
+echo "=== and one behind a linked directory ==="
+git -C .. sparse-checkout set --no-cone '/*' '!/mono/shared/nested'
+assert_fail "test -e packages/b/tasks/more/nested"
+assert_succeed "mise lock"
+assert "diff mise.lock.full mise.lock"
+assert_contains "mise lock 2>&1" "task include packages/b/tasks is not checked out"
+git -C .. sparse-checkout disable
+
+echo "=== and one below what a glob include matches ==="
+git -C .. sparse-checkout set --no-cone '/*' '!/mono/shared/globbed'
+assert_fail "test -e packages/b/sets/one/globbed"
+assert_succeed "mise lock"
+assert "diff mise.lock.full mise.lock"
+assert_contains "mise lock 2>&1" "task include packages/b/sets/* is not checked out"
+git -C .. sparse-checkout disable
+
+echo "=== an upgrade in merge mode leaves no entry without a request ==="
+git -C .. sparse-checkout set --cone mono/packages/a
+assert_fail "test -d packages/b"
+sed -i.bak 's/^version = "3.1.0"/version = "3.0.0"/' mise.lock
+assert_contains "cat mise.lock" 'version = "3.0.0"'
+assert_contains "MISE_LOCKFILE_MODE=merge mise lock --bump --dry-run --json" '"3.0.0"'
+assert_not_contains "MISE_LOCKFILE_MODE=merge mise lock --bump --dry-run --json | jq -c '.[].new_versions'" '3.0.0'
+assert_contains "MISE_LOCKFILE_MODE=merge mise lock --bump --json | jq -c '.[].new_versions'" '3.1.0'
+assert_not_contains "cat mise.lock" 'version = "3.0.0"'
+assert_contains "cat mise.lock" 'version = "3.1.0"'
+assert_contains "cat mise.lock" 'version = "2.1.0"'

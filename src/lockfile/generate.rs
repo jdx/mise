@@ -272,7 +272,8 @@ async fn resolve(
                 )
                 .await
             {
-                resolution.4 = Err(error.to_string());
+                // With its causes, as a resolve error keeps them: a full disk is in a cause.
+                resolution.4 = Err(format!("{error:#}"));
             }
             resolution
         })
@@ -813,9 +814,10 @@ pub struct Retained<'a> {
     /// Tools (by short name) an install withholds from the lockfile: their
     /// entries at versions `tools` does not lock
     pub withheld: &'a BTreeSet<String>,
-    /// Safe mode skipped a task file, so `tools` lacks what its tasks request:
-    /// every tool keeps its entries at versions `tools` does not lock, as
-    /// `prune_stale_versions` does outside generate mode
+    /// `tools` lacks some requests, because safe mode skipped a task file or a
+    /// monorepo config root is not checked out: every tool keeps its entries
+    /// at versions `tools` does not lock. The same holds below wherever a task
+    /// file is said to be skipped
     pub task_file_skipped: bool,
     /// The revision the generated lockfile is written at, when it is not the
     /// one read (`mise lock --upgrade` raises it after generating). Below
@@ -1344,6 +1346,7 @@ pub async fn generate(
     // task makes. These too are checked with every kept entry below.
     for short in unlocked_or_skipped(previous, &retained) {
         candidate.restore_missing_versions(previous, &short, &excluded);
+        candidate.follow_entry_order(previous, &short);
     }
     if let Err(error) = update.finish(&candidate) {
         report.abandon();
@@ -2327,7 +2330,7 @@ pub(super) async fn artifact_checksum(
             crate::hash::file_hash_sha256(&local, None)?
         ));
     }
-    let temp = tempfile::tempdir()?;
+    let temp = crate::backend::lock_scratch::download_dir()?;
     let path = temp.path().join("artifact");
     let url = if let Some(api_url) = api_url {
         crate::github::pick_reachable_asset_url(url, api_url).await
@@ -2400,7 +2403,7 @@ async fn download_with_headers_for_verification(
     headers: Option<&DownloadHeaders>,
     checksum: &mut Option<String>,
 ) -> Result<tempfile::TempDir> {
-    let directory = tempfile::tempdir()?;
+    let directory = crate::backend::lock_scratch::download_dir()?;
     let path = directory.path().join("artifact");
     match local_artifact(tr, url)? {
         Some(local) => crate::file::copy(&local, &path)?,

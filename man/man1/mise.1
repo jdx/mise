@@ -938,6 +938,9 @@ Set a tool version for the current shell session
 \fBssh\fR
 Open an SSH session, optionally borrowing read\-only GitHub access
 .TP
+\fBstatus\fR
+Summarize what mise sets up here
+.TP
 \fBshell\-alias\fR
 Manage shell aliases
 .TP
@@ -11313,6 +11316,46 @@ Run a command over plain SSH with an identity file, port, and option
 .RS 4
 mise ssh devbox \-i ~/.ssh/devbox \-p 2222 \-o ServerAliveInterval=30 \-\- uname \-a
 .RE
+.SH "MISE STATUS"
+Summarize what mise sets up here
+
+Prints the config files that apply, the tools they select and whether each
+is installed, the tasks, the names of the environment variables `[env]`
+declares, the lockfiles, and any config left unloaded because it is not
+trusted. It is the first command to run in a project you have not seen,
+and the one to point a coding agent at.
+
+`mise status` only reads. An untrusted config is listed, never loaded, and
+nothing asks to trust it, so the summary is safe to run in a checkout you
+have not read. It runs as if `\-\-offline` were given: versions resolve from
+what is installed and cached, and a remote task include is skipped with a
+warning. Environment variables are listed by name, with the files and
+scripts that set more; `mise env` prints the values. A trusted config loads
+as it does for any mise command, templates and `[env]` included.
+.PP
+\fBUsage:\fR mise status [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-J, \-\-json\fR
+Output in JSON format
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBExamples:\fR
+.PP
+Summarize the project in the current directory
+.PP
+.RS 4
+mise status
+.RE
+.PP
+The same summary as JSON, for scripts and agents
+.PP
+.RS 4
+mise status \-\-json
+.RE
 .SH "MISE SHELL-ALIAS"
 Manage shell aliases
 
@@ -11609,6 +11652,10 @@ reported.
 A `[skills]` entry with `dirs` is linked only into those directories, and
 \-\-prune removes the links mise made for it in the others that sync links
 into. \-\-dir takes every skill.
+
+An agent that loads no skills reads `AGENTS.md` instead. \-\-agents\-md adds
+one line there that tells it the project uses mise and to run `mise status`
+first.
 .PP
 \fBUsage:\fR mise skills sync [OPTIONS]
 .PP
@@ -11625,6 +11672,11 @@ Those are `skills.global_dirs`, or else what a project would use. They take the 
 .TP
 \fB\-\-prune\fR
 Remove links mise made for skills that are no longer active
+.TP
+\fB\-\-agents\-md\fR
+Also add a line about mise to the project's AGENTS.md
+
+For agents that read `AGENTS.md` and load no skills. The line says the project uses mise for its tools, environment variables and tasks, and to run `mise status` before adding a version manager, an `.envrc`, or a Makefile target. It goes at the end of `AGENTS.md` in the project root, of `CLAUDE.md` when only that exists, or into a new `AGENTS.md` when neither does. A file that already mentions `mise status` is left alone, and nothing else in the file changes. A `CLAUDE.md` that links to `AGENTS.md` is written through, so the line appears once. Any other link, or a file with other hard links, is refused, and mise prints the line to add by hand.
 .TP
 \fB\-h, \-\-help\fR
 Print help
@@ -11646,6 +11698,12 @@ Link the skills of global tools and mise's own skill under your home directory
 .PP
 .RS 4
 mise skills sync \-\-global
+.RE
+.PP
+Also add a line pointing agents at `mise status` to the project's AGENTS.md
+.PP
+.RS 4
+mise skills sync \-\-agents\-md
 .RE
 .SH "MISE SKILLS UPGRADE"
 Move declared skills to the newest commit their `ref` or `version` names

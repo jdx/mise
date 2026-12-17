@@ -2540,11 +2540,13 @@ impl SkillLocks {
 /// Fetch what locking the declared skills of each target takes: the ones with
 /// no entry, or all of them with `bump`. Nothing is written until
 /// [`SkillLocks::write`], so a skill that cannot be fetched leaves every
-/// lockfile as it was.
+/// lockfile as it was. With `partial_checkout`, some projects of a monorepo are
+/// not there to declare their skills, so nothing is pruned from its lockfiles.
 pub async fn lock_declared(
     config: &Arc<Config>,
     config_files: &ConfigMap,
     lockfiles: &LockTargets,
+    partial_checkout: bool,
     bump: bool,
     cutoff: Option<Timestamp>,
     dry_run: bool,
@@ -2591,7 +2593,9 @@ pub async fn lock_declared(
         }
         // what a withheld skill's old entries answer is not known, as its
         // declaration may have changed since, so nothing is pruned beside one
-        let prune = prune && target.withheld.is_empty();
+        let prune = prune
+            && target.withheld.is_empty()
+            && !(partial_checkout && is_shared(config, &target.lockfile));
         let stale = if prune {
             target.stale()?
         } else {
@@ -2694,6 +2698,7 @@ pub fn check_declared(
     config: &Arc<Config>,
     config_files: &ConfigMap,
     lockfiles: &LockTargets,
+    partial_checkout: bool,
 ) -> Result<Vec<String>> {
     let mut problems = vec![];
     for mut target in targets(config, config_files, lockfiles)? {
@@ -2738,7 +2743,11 @@ pub fn check_declared(
                 ));
             }
         }
-        if Settings::get().lockfile_auto_prune && target.withheld.is_empty() {
+        // as `mise lock` leaves them, which it cannot be asked to change
+        if Settings::get().lockfile_auto_prune
+            && target.withheld.is_empty()
+            && !(partial_checkout && shared)
+        {
             for name in target.stale()? {
                 problems.push(format!(
                     "{lockfile} locks skill {name}, which is no longer declared that way"

@@ -355,6 +355,15 @@ impl Backend for AsdfBackend {
         let context = Self::version_listing_cache_context(env_results);
         let sm = self.script_man_for_version_listing(env_results)?;
         let cache = self.latest_stable_cache(context.as_deref());
+        // The script can reach the network on its own, outside mise's HTTP client. Offline, only
+        // an answer it already gave counts; without one, the caller falls back to the cached
+        // version list, as it does for `list-all`.
+        if Settings::get().offline() {
+            if !self.plugin.has_latest_stable_script() {
+                return Ok(None);
+            }
+            return Ok(cache.get_cached().ok().flatten());
+        }
         timeout::run_with_timeout_async(
             || async {
                 if !self.plugin.has_latest_stable_script() {
@@ -381,6 +390,12 @@ impl Backend for AsdfBackend {
         }
         if !self.plugin.has_list_alias_script() {
             return Ok(BTreeMap::new());
+        }
+        // Like bin/latest-stable, the script can reach the network on its own; offline, only
+        // aliases it listed before count.
+        if Settings::get().offline() {
+            let cached = self.alias_cache.get_cached().unwrap_or_default();
+            return Ok(cached.into_iter().collect());
         }
         let aliases = self
             .alias_cache

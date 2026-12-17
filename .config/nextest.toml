@@ -47,14 +47,6 @@ slow-timeout = { period = "500ms", terminate-after = 4 }
 filter = 'package(mise-agent-docs) & test(/^tests::/)'
 slow-timeout = { period = "500ms", terminate-after = 4 }
 
-# This test writes and runs twelve wrapper scripts, one per combination of
-# hostile install directory and executable name. Most of its time is the first
-# launch of each newly written executable, which macOS checks before it runs, so
-# it takes ~0.9s on the macOS runner, against the ordinary 1s ceiling.
-[[profile.default.overrides]]
-filter = 'test(backend::gem::tests::unix_wrapper_quotes_paths_with_shell_metacharacters)'
-slow-timeout = { period = "500ms", terminate-after = 4 }
-
 # These tests send JSON with more values than `mise_util::http::MAX_JSON_VALUES`
 # allows. That limit is lower only under `cfg(test)` in mise-util itself, which
 # does not reach mise-util when it is built as a dependency of mise, so here
@@ -151,13 +143,13 @@ slow-timeout = { period = "2s", terminate-after = 4 }
 filter = 'package(mise-system-packages) & test(brew::source::tests::shim_virtualenv_install_with_resources)'
 slow-timeout = { period = "5s", terminate-after = 4 }
 
-# Each of these runs a few new executables: a generated gem wrapper script, the
-# brew shim walking a fake post-install, and a child whose pipes outlive its
-# deadline. On the self-hosted Mac minis every first exec of a new file is
-# checked by macOS (about 25ms each, against 4ms for a repeat), so they take
-# 0.15-0.3s on the Namespace runner but sometimes pass 1s on the Mac minis.
+# Each of these runs a few new executables: the brew shim walking a fake
+# post-install, and a child whose pipes outlive its deadline. On the self-hosted
+# Mac minis every first exec of a new file is checked by macOS (about 25ms each,
+# against 4ms for a repeat), so they take 0.15-0.3s on the Namespace runner but
+# sometimes pass 1s on the Mac minis.
 [[profile.ci.overrides]]
-filter = '(package(mise) & test(backend::gem::tests::unix_wrapper_quotes_paths_with_shell_metacharacters)) | (package(mise-system-packages) & test(brew::source::tests::shim_skips_macho_calls_in_post_install)) | (package(mise-util) & test(cmd::tests::test_cmd_line_runner_execute_hashes_async_ignores_late_deadline_when_pipes_closed))'
+filter = '(package(mise-system-packages) & test(brew::source::tests::shim_skips_macho_calls_in_post_install)) | (package(mise-util) & test(cmd::tests::test_cmd_line_runner_execute_hashes_async_ignores_late_deadline_when_pipes_closed))'
 slow-timeout = { period = "500ms", terminate-after = 4 }
 
 # These macOS tests write preferences through cfprefsd and then wait for it to

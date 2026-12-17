@@ -33,7 +33,8 @@ pub(super) struct Tool {
     /// package manager's `32/48 pkgs`. Shown where transfer bytes would be.
     pub(super) detail: Option<String>,
     /// The file the backend chose to download, from its `download <name>`
-    /// status. Kept for the completion line: "which artifact did it pick?" is a
+    /// status. Files fetched beside it (a provenance file, a skill, a usage
+    /// spec) report `fetch <name>` instead and leave this alone. Kept for the completion line: "which artifact did it pick?" is a
     /// question people ask the log after the fact, and a fast install never
     /// lives long enough to appear in a snapshot.
     pub(super) artifact: Option<String>,
@@ -174,6 +175,9 @@ impl Tool {
         let mut operations_done = false;
         let (phase, artifact) = match words.next() {
             Some("download") => ("downloading", words.next()),
+            // A file fetched beside the artifact. Still a download, but naming
+            // it on the completion line would hide which artifact was picked.
+            Some("fetch") => ("downloading", None),
             Some("cached") => {
                 reused = true;
                 ("reusing download", words.next())
@@ -1379,6 +1383,32 @@ mod tests {
         assert_eq!(
             tool.child_detail(start).as_deref(),
             Some("verifying checksum")
+        );
+    }
+
+    #[test]
+    fn files_fetched_beside_the_artifact_do_not_replace_it() {
+        let start = Instant::now();
+        let mut state = state(start);
+        state.tools[0].started = Some(start);
+        let (shared, progress) = tool_progress(state);
+        progress.set_message("download mbx-x86_64-unknown-linux-gnu.tar.gz".into());
+        progress.set_message("extract mbx-x86_64-unknown-linux-gnu.tar.gz".into());
+        progress.set_message("fetch skills/mbx/SKILL.md".into());
+        assert_eq!(shared.lock().unwrap().tools[0].message, "downloading");
+        let line = shared
+            .lock()
+            .unwrap()
+            .finish_tool(
+                0,
+                Outcome::Installed,
+                start + Duration::from_millis(300),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            console::strip_ansi_codes(&line),
+            "✓ tool0@1  300ms  mbx-x86_64-unknown-linux-gnu.tar.gz"
         );
     }
 

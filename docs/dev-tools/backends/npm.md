@@ -181,22 +181,27 @@ not run dependency scripts. Approve specific packages with `allow_builds`:
 `allow_builds = true` allows every dependency script. How the option reaches
 each [installer](#choosing-an-installer):
 
-| Installer               | Without `allow_builds`                    | `allow_builds = ["pkg"]`                    | `allow_builds = true`             |
-| ----------------------- | ----------------------------------------- | ------------------------------------------- | --------------------------------- |
-| embedded aube (default) | Dependency scripts do not run             | Written to the install's `aube.allowBuilds` | Every dependency script runs      |
-| `aube_cli`              | mise passes `--ignore-scripts`            | `--allow-build=<pkg>`                       | `--dangerously-allow-all-builds`  |
-| `pnpm` 10.4 or later    | pnpm's default; pnpm 10 skips them        | `--allow-build=<pkg>`                       | `--dangerously-allow-all-builds`  |
-| `npm` 11.16 or later    | mise passes `--ignore-scripts=true`       | `--allow-scripts=<pkg>`                     | `--dangerously-allow-all-scripts` |
-| older `npm`             | mise passes `--ignore-scripts=true`       | Not supported; mise warns                   | Not supported; mise warns         |
-| `bun`                   | Bun skips untrusted dependencies' scripts | Ignored                                     | Ignored                           |
+| Installer               | Without `allow_builds`                     | `allow_builds = ["pkg"]`                       | `allow_builds = true`                  |
+| ----------------------- | ------------------------------------------ | ---------------------------------------------- | -------------------------------------- |
+| embedded aube (default) | Dependency scripts do not run              | Written to the install's `aube.allowBuilds`    | Every dependency script runs           |
+| `aube_cli`              | mise passes `--ignore-scripts`             | `--allow-build=<pkg>`                          | `--dangerously-allow-all-builds`       |
+| `pnpm` 10.4 or later    | pnpm's default; pnpm 10 skips them         | `--allow-build=<pkg>`                          | `--dangerously-allow-all-builds`       |
+| `npm` 11.16 or later    | mise passes `--ignore-scripts=true`        | `--allow-scripts=<pkg>`                        | `--dangerously-allow-all-scripts`      |
+| older `npm`             | mise passes `--ignore-scripts=true`        | Not supported; mise warns                      | Not supported; mise warns              |
+| `bun`                   | mise writes an empty `trustedDependencies` | Written to the install's `trustedDependencies` | `bun pm trust --all` after the install |
 
 Approvals for one installer do not change another's behavior. With npm 11.16 or
 later, mise drops `--ignore-scripts=true` when `allow_builds` is set, because
 npm's `ignore-scripts` setting would override the allowlist. With older npm,
 upgrade npm, switch to aube or pnpm, or accept every script in the install with
-`npm_args = "--ignore-scripts=false"`. mise installs with Bun globally and does
-not write Bun's `trustedDependencies` list; to trust every script, pass
-`bun_args = "--trust"`.
+`npm_args = "--ignore-scripts=false"`.
+
+Bun reads `trustedDependencies` from the `package.json` in the install
+directory. mise always writes that list unless `allow_builds = true`, so Bun's
+[default trusted packages](https://bun.com/docs/install/lifecycle) (such as
+`argon2` and `node-pty`) do not run their scripts unless you approve them. Bun
+cannot trust every package during an install, so with `allow_builds = true`
+mise runs `bun pm trust --all` once the install finishes.
 
 With pnpm, use `allow_builds` rather than running `pnpm approve-builds` from a
 `postinstall` hook: global `approve-builds -g` existed only in pnpm 10.4 to 10.x
@@ -417,18 +422,18 @@ Set these on the tool's entry in `[tools]`, or inline, as in
 `'npm:some-tool[allow_low_downloads=true]'`. Options every backend accepts are
 described under [tool options](/dev-tools/tool-options.html).
 
-| Option                  | Installers                                          | What it does                                                                                                                         |
-| ----------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `allow_builds`          | embedded aube, `aube_cli`, pnpm, npm 11.16 or later | Approves dependency build scripts; see [build scripts](#build-scripts-and-supply-chain-checks)                                       |
-| `trust_policy_excludes` | embedded aube, `aube_cli`                           | Exempts reviewed packages from the trust policy; see [trust policy](#trust-policy)                                                   |
-| `allow_low_downloads`   | embedded aube, `aube_cli`                           | Approves the requested package for reputation checks; see [low-download and new packages](#low-download-and-new-packages)            |
-| `allow_exotic_deps`     | embedded aube, `aube_cli`                           | Allows dependencies from outside the registry; see [dependencies from outside the registry](#dependencies-from-outside-the-registry) |
-| `aube_args`             | `aube_cli`                                          | Extra arguments for `aube add --global`                                                                                              |
-| `pnpm_args`             | pnpm                                                | Extra arguments for `pnpm add --global`                                                                                              |
-| `bun_args`              | Bun                                                 | Extra arguments for `bun install --global`                                                                                           |
-| `npm_args`              | npm                                                 | Extra arguments for `npm install -g`                                                                                                 |
-| `install_env`           | `aube_cli`, pnpm, Bun, npm                          | Environment variables for the installer; see below                                                                                   |
-| `node`                  | embedded aube                                       | Runs the tool's executables on this mise-managed Node; see below                                                                     |
+| Option                  | Installers                                               | What it does                                                                                                                         |
+| ----------------------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `allow_builds`          | embedded aube, `aube_cli`, pnpm, Bun, npm 11.16 or later | Approves dependency build scripts; see [build scripts](#build-scripts-and-supply-chain-checks)                                       |
+| `trust_policy_excludes` | embedded aube, `aube_cli`                                | Exempts reviewed packages from the trust policy; see [trust policy](#trust-policy)                                                   |
+| `allow_low_downloads`   | embedded aube, `aube_cli`                                | Approves the requested package for reputation checks; see [low-download and new packages](#low-download-and-new-packages)            |
+| `allow_exotic_deps`     | embedded aube, `aube_cli`                                | Allows dependencies from outside the registry; see [dependencies from outside the registry](#dependencies-from-outside-the-registry) |
+| `aube_args`             | `aube_cli`                                               | Extra arguments for `aube add --global`                                                                                              |
+| `pnpm_args`             | pnpm                                                     | Extra arguments for `pnpm add --global`                                                                                              |
+| `bun_args`              | Bun                                                      | Extra arguments for `bun install --global`                                                                                           |
+| `npm_args`              | npm                                                      | Extra arguments for `npm install -g`                                                                                                 |
+| `install_env`           | `aube_cli`, pnpm, Bun, npm                               | Environment variables for the installer; see below                                                                                   |
+| `node`                  | embedded aube                                            | Runs the tool's executables on this mise-managed Node; see below                                                                     |
 
 ### `aube_args`, `pnpm_args`, `bun_args` and `npm_args`
 

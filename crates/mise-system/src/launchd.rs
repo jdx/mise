@@ -28,6 +28,8 @@ pub struct LaunchdRequest {
     pub run_at_load: bool,
     pub keep_alive: bool,
     pub keep_alive_on_failure: bool,
+    /// `KeepAlive.PathState`: path, and whether the job runs while it exists.
+    pub keep_alive_path_state: IndexMap<String, bool>,
     pub start_interval: Option<u64>,
     pub throttle_interval: Option<u64>,
     pub nice: Option<i8>,
@@ -88,6 +90,29 @@ impl LaunchdRequest {
         }
         if config.keep_alive && config.keep_alive_on_failure {
             bail!("{job} cannot set both `keep_alive` and `keep_alive_on_failure`");
+        }
+        if config.keep_alive && !config.keep_alive_path_state.is_empty() {
+            bail!("{job} cannot set both `keep_alive` and `keep_alive_path_state`");
+        }
+        let mut expanded_paths: IndexMap<String, &str> = IndexMap::new();
+        for path in config.keep_alive_path_state.keys() {
+            // a POSIX check on the string, as for `queue_directories` below
+            if !is_absolute_launchd_path(path) {
+                bail!(
+                    "{job} `keep_alive_path_state` path '{path}' must be an absolute path \
+                     (launchd requires absolute paths; `~` and `~/` are expanded)"
+                );
+            }
+            // `~/x` and the absolute path it expands to would be one plist key,
+            // and the later value would silently replace the earlier one;
+            // `/a/./b` and `/a//b` would be two keys for one file
+            let same_file = lexical_path_key(&expand_path_string(path));
+            if let Some(other) = expanded_paths.insert(same_file, path) {
+                bail!(
+                    "{job} `keep_alive_path_state` paths '{other}' and '{path}' name the same \
+                     file; list it once"
+                );
+            }
         }
         if config.nice.is_some_and(|nice| !(-20..=20).contains(&nice)) {
             bail!("{job} `nice` must be between -20 and 20");
@@ -165,6 +190,7 @@ impl LaunchdRequest {
             run_at_load: config.run_at_load,
             keep_alive: config.keep_alive,
             keep_alive_on_failure: config.keep_alive_on_failure,
+            keep_alive_path_state: config.keep_alive_path_state,
             start_interval: config.start_interval,
             throttle_interval: config.throttle_interval,
             nice: config.nice,
@@ -468,10 +494,22 @@ pub(crate) fn plist_dictionary(request: &LaunchdRequest, session_type: Option<&s
     }
     if request.keep_alive {
         dict.insert("KeepAlive".into(), Value::Boolean(true));
-    } else if request.keep_alive_on_failure {
+    } else {
+        // launchd keeps the job running while any of these conditions holds
         let mut keep_alive = Dictionary::new();
-        keep_alive.insert("SuccessfulExit".into(), Value::Boolean(false));
-        dict.insert("KeepAlive".into(), Value::Dictionary(keep_alive));
+        if request.keep_alive_on_failure {
+            keep_alive.insert("SuccessfulExit".into(), Value::Boolean(false));
+        }
+        if !request.keep_alive_path_state.is_empty() {
+            let mut paths = Dictionary::new();
+            for (path, exists) in &request.keep_alive_path_state {
+                paths.insert(expand_path_string(path), Value::Boolean(*exists));
+            }
+            keep_alive.insert("PathState".into(), Value::Dictionary(paths));
+        }
+        if !keep_alive.is_empty() {
+            dict.insert("KeepAlive".into(), Value::Dictionary(keep_alive));
+        }
     }
     if let Some(interval) = request.start_interval {
         dict.insert("StartInterval".into(), Value::Integer(interval.into()));
@@ -782,9 +820,21 @@ fn canonical_process_type(value: &str, job: &str) -> Result<String> {
     ))
 }
 
+/// The file an absolute POSIX path names, as far as its spelling tells:
+/// without empty and `.` components or a trailing `/`. `..` is kept, since
+/// what it leads to depends on symlinks along the way.
+fn lexical_path_key(path: &str) -> String {
+    let components: Vec<&str> = path
+        .split('/')
+        .filter(|component| !component.is_empty() && *component != ".")
+        .collect();
+    format!("/{}", components.join("/"))
+}
+
 fn expand_path_string(path: &str) -> String {
+    // `~/` goes through `replace_path`, which uses the same home
     if path == "~" {
-        return mise_util::dirs::HOME.to_string_lossy().to_string();
+        return mise_util::dirs::TILDE_HOME.to_string_lossy().to_string();
     }
     mise_util::file::replace_path(PathBuf::from(path).as_path())
         .to_string_lossy()
@@ -992,6 +1042,129 @@ mod tests {
         assert!(!dict.contains_key("LowPriorityIO"));
         assert!(!dict.contains_key("AbandonProcessGroup"));
         assert!(!dict.contains_key("StartOnMount"));
+        assert!(!dict.contains_key("KeepAlive"));
+    }
+
+    fn keep_alive_of(toml: &str) -> Result<Option<Value>> {
+        let config: LaunchdTomlConfig = toml::from_str(toml).unwrap();
+        let request = LaunchdRequest::from_toml("watch".into(), config)?;
+        Ok(plist_dictionary(&request, None).get("KeepAlive").cloned())
+    }
+
+    #[test]
+    fn keep_alive_path_state_writes_path_conditions() {
+        let keep_alive = keep_alive_of(
+            r#"
+            program = "/bin/x"
+            keep_alive_path_state = { "~/.local/state/watch/active" = true, "/tmp/stop" = false }
+            "#,
+        )
+        .unwrap()
+        .unwrap();
+        let mut paths = Dictionary::new();
+        paths.insert(
+            expand_path_string("~/.local/state/watch/active"),
+            Value::Boolean(true),
+        );
+        paths.insert("/tmp/stop".into(), Value::Boolean(false));
+        let mut expected = Dictionary::new();
+        expected.insert("PathState".into(), Value::Dictionary(paths));
+        assert_eq!(keep_alive, Value::Dictionary(expected));
+        assert!(
+            !expand_path_string("~/.local/state/watch/active").starts_with('~'),
+            "`~/` is expanded"
+        );
+    }
+
+    #[test]
+    fn keep_alive_path_state_combines_with_keep_alive_on_failure() {
+        let keep_alive = keep_alive_of(
+            r#"
+            program = "/bin/x"
+            keep_alive_on_failure = true
+            keep_alive_path_state = { "/tmp/active" = true }
+            "#,
+        )
+        .unwrap()
+        .unwrap();
+        let dict = keep_alive.as_dictionary().unwrap();
+        assert_eq!(dict.get("SuccessfulExit"), Some(&Value::Boolean(false)));
+        assert!(dict.get("PathState").unwrap().as_dictionary().is_some());
+    }
+
+    #[test]
+    fn keep_alive_path_state_is_validated() {
+        let err = keep_alive_of(
+            r#"
+            program = "/bin/x"
+            keep_alive = true
+            keep_alive_path_state = { "/tmp/active" = true }
+            "#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("cannot set both `keep_alive` and `keep_alive_path_state`"),
+            "{err}"
+        );
+        for path in ["", "active", "./active", "~user/active"] {
+            let err = keep_alive_of(&format!(
+                "program = \"/bin/x\"\nkeep_alive_path_state = {{ \"{path}\" = true }}"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("must be an absolute path"), "{path:?}: {err}");
+        }
+        // one file spelled two ways is two plist keys that launchd would both watch
+        for spellings in [
+            r#"{ "/tmp/active" = true, "/tmp/./active" = false }"#,
+            r#"{ "/tmp/active" = true, "/tmp//active/" = false }"#,
+        ] {
+            let err = keep_alive_of(&format!(
+                "program = \"/bin/x\"\nkeep_alive_path_state = {spellings}"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("name the same file"), "{spellings}: {err}");
+        }
+        // `..` is not folded: a symlink can make `/a/b/..` other than `/a`
+        assert!(
+            keep_alive_of(
+                r#"
+                program = "/bin/x"
+                keep_alive_path_state = { "/tmp/active" = true, "/tmp/x/../active" = false }
+                "#,
+            )
+            .is_ok()
+        );
+        // an empty table writes nothing, so it does not conflict with `keep_alive`
+        assert_eq!(
+            keep_alive_of(
+                r#"
+                program = "/bin/x"
+                keep_alive = true
+                keep_alive_path_state = {}
+                "#,
+            )
+            .unwrap(),
+            Some(Value::Boolean(true))
+        );
+    }
+
+    /// `~/x` beside the absolute path it expands to would be one plist key.
+    /// Unix only: a Windows home is a drive-letter path, which launchd paths
+    /// never are.
+    #[cfg(unix)]
+    #[test]
+    fn keep_alive_path_state_refuses_paths_that_expand_alike() {
+        let mut paths = toml::Table::new();
+        paths.insert("~/active".into(), true.into());
+        paths.insert(format!("{}/active", expand_path_string("~")), false.into());
+        let mut config = toml::Table::new();
+        config.insert("program".into(), "/bin/x".into());
+        config.insert("keep_alive_path_state".into(), paths.into());
+        let err = keep_alive_of(&config.to_string()).unwrap_err().to_string();
+        assert!(err.contains("name the same file"), "{err}");
     }
 
     #[test]
@@ -1230,6 +1403,7 @@ mod tests {
             run_at_load: true,
             keep_alive: true,
             keep_alive_on_failure: false,
+            keep_alive_path_state: IndexMap::new(),
             start_interval: Some(60),
             throttle_interval: Some(300),
             nice: None,
@@ -1350,6 +1524,7 @@ mod tests {
             run_at_load: false,
             keep_alive: false,
             keep_alive_on_failure: false,
+            keep_alive_path_state: IndexMap::new(),
             start_interval: None,
             throttle_interval: None,
             nice: None,

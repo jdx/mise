@@ -581,6 +581,9 @@ export const values: Record<string, string> = {
     "macos.launchd.agents.<key>.start_calendar_interval.month": "6",
     "macos.launchd.agents.<key>.start_on_mount": "true",
     "macos.launchd.agents.<key>.queue_directories": '["~/Queue"]',
+    "macos.launchd.agents.<key>.keep_alive_path_state":
+      '{ "~/.local/state/watch/active" = true }',
+    "macos.launchd.agents.<key>.keep_alive_path_state.<key>": "true",
     "macos.launchd.agents.<key>.environment":
       '{ PATH = "/usr/local/bin:/usr/bin" }',
     "macos.launchd.agents.<key>.environment.<key>": '"/usr/local/bin:/usr/bin"',
@@ -594,6 +597,9 @@ export const values: Record<string, string> = {
     "macos.launchd.daemons.<name>.program": '"/opt/runner/run.sh"',
     "macos.launchd.daemons.<name>.args": '["--once"]',
     "macos.launchd.daemons.<name>.queue_directories": '["/var/spool/runner"]',
+    "macos.launchd.daemons.<name>.keep_alive_path_state":
+      '{ "/opt/runner/.runner" = true }',
+    "macos.launchd.daemons.<name>.keep_alive_path_state.<key>": "true",
     "macos.launchd.daemons.<name>.environment": '{ HOME = "/opt/runner/home" }',
     "macos.launchd.daemons.<name>.environment.<key>": '"/opt/runner/home"',
     "macos.launchd.daemons.<name>.working_directory": '"/opt/runner"',

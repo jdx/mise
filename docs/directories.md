@@ -52,8 +52,15 @@ project; see [mise.toml](/configuration.html#mise-toml).
 
 Holds data mise can rebuild, such as the list of available versions of each
 tool and cached `exec()` output. `mise cache clear` removes it; run it while no
-install is in progress. Clearing the cache does not uninstall tools as long as
-the cache and data directories are separate. See [Caches](/cache-behavior.html).
+install or `mise lock` is in progress. Clearing the cache does not uninstall
+tools as long as the cache and data directories are separate. See
+[Caches](/cache-behavior.html).
+
+`mise lock` downloads the release artifacts it hashes and verifies for every
+target platform into `lock-provenance` here, not into the temporary directory,
+and deletes each one once it is checked. For large tools several can be there at
+once. To keep them off a small disk, move `MISE_CACHE_DIR`; `MISE_TMP_DIR` does
+not apply to them.
 
 ## `~/.local/state/mise` {#local-state-mise}
 
