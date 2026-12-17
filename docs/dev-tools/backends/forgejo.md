@@ -48,11 +48,14 @@ Forgejo's prerelease flag: `latest` resolves to the release Forgejo marks as
 latest unless `prerelease = true` is set.
 
 mise saves each download under the file name in the asset's download URL, the
-same name `mise.lock` and a later locked install use. When that name has no
-archive or executable extension, or is not the command's name, set
-[`format`](/dev-tools/backends/github.html#format),
+same name `mise.lock` and a later locked install use. An archive whose URL name
+has no archive extension needs
+[`format`](/dev-tools/backends/github.html#format), or mise copies it as a raw
+executable. A raw binary installs under that name with platform suffixes
+removed, so `app_linux_amd64` becomes `app`; set
 [`bin`](/dev-tools/backends/github.html#bin) or
-[`rename_exe`](/dev-tools/backends/github.html#rename-exe).
+[`rename_exe`](/dev-tools/backends/github.html#rename-exe) to choose another
+command name.
 
 ## Authentication
 
