@@ -1866,6 +1866,16 @@ pub trait Backend: Debug + Send + Sync {
                 );
                 InstalledTree::Differs
             }
+            // Failing to check proves even less than a mismatch.
+            TreeAudit::UnconfirmedUnreadable { platform, error } => {
+                warn!(
+                    "{}: cannot check the installed files against the tree digest mise-versions gave for {platform}, which no install has confirmed; keeping the install: {error}",
+                    tv.style()
+                );
+                InstalledTree::NotVerified(
+                    "its files cannot be checked against a tree digest from mise-versions that no install has confirmed yet",
+                )
+            }
             TreeAudit::Unreadable { error, kept, .. } => {
                 // Replaced as a mismatch is, so it keeps the user's files too.
                 if let Some(kept) = kept {
@@ -1892,12 +1902,17 @@ pub trait Backend: Debug + Send + Sync {
     fn audit_installed_tree(&self, tv: &ToolVersion) -> TreeAudit {
         let target = PlatformTarget::from_current();
         if !install_tree::supported_for(&target) {
-            return TreeAudit::NotVerified("not on Windows");
+            return TreeAudit::NotVerified("not on this platform");
+        }
+        if !install_tree::host_lays_out_as_locked() {
+            return TreeAudit::NotVerified(
+                "windows_executable_extensions differs from its default, which tree digests assume",
+            );
         }
         if tv.request.options().postinstall().is_some() {
             return TreeAudit::NotVerified("it has a postinstall hook");
         }
-        if !self.records_install_tree_on(tv, &target) {
+        if !install_tree::covers(self, tv, &target) {
             return TreeAudit::NotVerified("its backend is not covered");
         }
         if let Some(why) = self
@@ -1919,7 +1934,8 @@ pub trait Backend: Debug + Send + Sync {
         };
         let recorded = info.tree.clone().unwrap_or_default();
         let options = install_tree::options_fingerprint(tv);
-        match install_tree::compare(&tv.install_path(), &recorded, options.as_deref()) {
+        let rule = install_tree::Rule::for_target(&target);
+        match install_tree::compare(&tv.install_path(), &recorded, options.as_deref(), rule) {
             // A digest no install has confirmed only says what mise-versions
             // listed: the install is not reported as verified.
             Ok(install_tree::Comparison::Matches) if info.tree_source.is_some() => {
@@ -1947,6 +1963,10 @@ pub trait Backend: Debug + Send + Sync {
                 actual,
                 kept: self.install_tree_kept_files(tv),
             },
+            Err(err) if info.tree_source.is_some() => TreeAudit::UnconfirmedUnreadable {
+                platform: key,
+                error: format!("{err:#}"),
+            },
             Err(err) => TreeAudit::Unreadable {
                 platform: key,
                 error: format!("{err:#}"),
@@ -1960,6 +1980,7 @@ pub trait Backend: Debug + Send + Sync {
     fn record_install_tree(&self, ctx: &InstallContext, tv: &mut ToolVersion) {
         if !install_tree::enabled(ctx.verify)
             || !Settings::get().lockfile_enabled()
+            || !install_tree::host_lays_out_as_locked()
             || !install_tree::recordable(self, tv, &PlatformTarget::from_current())
         {
             return;
@@ -1986,7 +2007,8 @@ pub trait Backend: Debug + Send + Sync {
             return;
         }
         let options = install_tree::options_fingerprint(tv);
-        let digest = match install_tree::digest(&tv.install_path()) {
+        let rule = install_tree::Rule::for_target(&PlatformTarget::from_current());
+        let digest = match install_tree::digest(&tv.install_path(), rule) {
             Ok(digest) => install_tree::recorded_value(&digest, options.as_deref()),
             Err(err) => {
                 warn!("{}: cannot record its tree digest: {err:#}", tv.style());
@@ -2045,6 +2067,15 @@ pub trait Backend: Debug + Send + Sync {
     /// fetches besides the artifacts, so that its tree can be a baseline.
     fn install_tree_complete(&self, _tv: &ToolVersion) -> bool {
         true
+    }
+
+    /// Whether [`Self::unpack_artifacts`] lays out a Windows install as an
+    /// install on Windows does, on every host, so that its tree digest can be
+    /// recorded for a Windows target. Each backend opts in once that is
+    /// checked: Windows copies what other platforms link and finds files
+    /// whatever their case ([`crate::install_tree`]).
+    fn records_windows_install_tree(&self) -> bool {
+        false
     }
 
     /// [`Self::records_install_tree`] for an install on `target`, for a backend
@@ -2151,8 +2182,9 @@ pub trait Backend: Debug + Send + Sync {
         &self,
         dest: &Path,
         lists: &[mise_archive_list::ArchiveList],
+        rule: crate::install_tree::Rule,
     ) -> Result<String> {
-        crate::install_tree::digest_listed(dest, lists)
+        crate::install_tree::digest_listed(dest, lists, rule)
     }
 
     /// Confirm a newly installed version still satisfies its request after

@@ -1700,24 +1700,102 @@ pub async fn upgrade_declared(
     let mut held = vec![];
     // the groups that moved, or would
     let mut moved: Vec<&str> = vec![];
-    for declaration in &declarations {
+    let mut results: Vec<(&Declaration, Result<bool>)> = vec![];
+    // Groups go one at a time, as they share state and decide what moves
+    // after them. The skills on their own then move concurrently.
+    let (groups, singles): (Vec<_>, Vec<_>) = declarations.iter().partition(|d| d.is_group());
+    for declaration in groups {
         // nothing to move to
         if !declaration.pins_a_name() {
             continue;
         }
-        let name = &declaration.name;
         if declaration.held_by_locked_mode() {
-            held.push(name.as_str());
+            held.push(declaration.name.as_str());
             continue;
         }
-        let upgraded = if declaration.is_group() {
-            upgrade_group(config, &mut all, declaration, cutoff, dry_run).await
-        } else {
-            upgrade(config, declaration, &moved, cutoff, dry_run).await
-        };
-        if declaration.is_group() && matches!(upgraded, Ok(true)) {
+        let upgraded = upgrade_group(config, &mut all, declaration, cutoff, dry_run).await;
+        if matches!(upgraded, Ok(true)) {
             moved.push(&declaration.name);
         }
+        results.push((declaration, upgraded));
+    }
+    let mut pending = vec![];
+    for declaration in singles {
+        if !declaration.pins_a_name() {
+            continue;
+        }
+        if declaration.held_by_locked_mode() {
+            held.push(declaration.name.as_str());
+            continue;
+        }
+        pending.push(declaration);
+    }
+    if dry_run {
+        // A dry run prints as it goes, so it keeps its order.
+        for declaration in pending {
+            let upgraded = upgrade(config, declaration, &moved, cutoff, dry_run).await;
+            results.push((declaration, upgraded));
+        }
+    } else {
+        // Fetches hold blocking store locks across awaits, so each upgrade gets
+        // a task of its own: polled together on one task, a waiter for a lock
+        // would stop its holder from ever finishing. Leaving a runtime worker
+        // free keeps all of them from waiting at once.
+        let workers = tokio::runtime::Handle::current().metrics().num_workers();
+        let jobs = settings.jobs.min(workers.saturating_sub(1)).max(1);
+        let gate = Arc::new(tokio::sync::Semaphore::new(jobs));
+        let moved_owned: Vec<String> = moved.iter().map(|m| m.to_string()).collect();
+        // Skills of one source share its repository and store locks, and can
+        // take them in opposite orders, so they go one after another.
+        let mut buckets: IndexMap<String, Vec<usize>> = IndexMap::new();
+        for (i, declaration) in pending.iter().enumerate() {
+            buckets
+                .entry(declaration.decl.source.to_string())
+                .or_default()
+                .push(i);
+        }
+        let handles = buckets
+            .into_values()
+            .map(|indexes| {
+                let (gate, config, moved) = (gate.clone(), config.clone(), moved_owned.clone());
+                let owned = indexes
+                    .iter()
+                    .map(|&i| (i, pending[i].clone()))
+                    .collect_vec();
+                tokio::spawn(async move {
+                    let _permit = gate.acquire_owned().await;
+                    let moved = moved.iter().map(String::as_str).collect_vec();
+                    let mut done = vec![];
+                    for (i, declaration) in owned {
+                        done.push((
+                            i,
+                            upgrade(&config, &declaration, &moved, cutoff, false).await,
+                        ));
+                    }
+                    done
+                })
+            })
+            .collect_vec();
+        let mut done: Vec<Option<Result<bool>>> = pending.iter().map(|_| None).collect();
+        for handle in handles {
+            match handle.await {
+                Ok(finished) => {
+                    for (i, upgraded) in finished {
+                        done[i] = Some(upgraded);
+                    }
+                }
+                Err(err) => warn!("a skill upgrade task failed: {err}"),
+            }
+        }
+        for (declaration, upgraded) in pending.into_iter().zip(done) {
+            results.push((
+                declaration,
+                upgraded.unwrap_or_else(|| Err(eyre!("upgrade task failed"))),
+            ));
+        }
+    }
+    for (declaration, upgraded) in results {
+        let name = &declaration.name;
         match upgraded {
             Ok(true) => {
                 outcome.upgraded += 1;

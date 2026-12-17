@@ -1027,7 +1027,6 @@ pub async fn read_config_to_string_async<P: AsRef<Path>>(path: P) -> Result<Stri
 }
 
 /// The bytes of a UTF-8 byte-order mark, as [`decode_text`] matches them below.
-#[cfg(windows)]
 pub const UTF8_BOM_BYTES: [u8; 3] = [0xef, 0xbb, 0xbf];
 
 /// `s` without a leading UTF-8 byte-order mark.
@@ -2108,7 +2107,9 @@ pub fn make_executable_hint(path: &Path) -> String {
     )
 }
 
-#[cfg(windows)]
+/// Whether `path` has one of the extensions `windows_executable_extensions`
+/// lists, which [`is_executable`] counts as executable on Windows. On every
+/// host, so that `mise lock` can lay out a Windows install as Windows would.
 pub fn has_known_executable_extension(path: &Path) -> bool {
     path.extension().map_or(
         Settings::get()
@@ -2137,7 +2138,6 @@ pub fn has_known_executable_extension(path: &Path) -> bool {
 /// available instead. A UTF-16 mark is deliberately not accepted: no interpreter mise dispatches
 /// to can run a UTF-16 script, so treating one as a task would only trade silence for a
 /// confusing failure at exec time.
-#[cfg(windows)]
 pub fn has_shebang(path: &Path) -> bool {
     std::fs::File::open(path)
         .and_then(|f| {

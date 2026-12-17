@@ -301,13 +301,18 @@ fn ustar_entry(flag: u8, path: &str, contents: &[u8]) -> Vec<u8> {
     entry.truncate(entry.len() - 1024);
     entry[156] = flag;
     entry[257..265].copy_from_slice(b"ustar\x0000");
-    entry[148..156].fill(b' ');
-    let sum: u32 = entry[..512].iter().map(|&byte| u32::from(byte)).sum();
-    entry[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    fix_checksum(&mut entry);
     entry
 }
 
-fn compress_for_test(format: Format, bytes: &[u8]) -> Vec<u8> {
+/// Recomputes the checksum of the header at the start of `tar`.
+fn fix_checksum(tar: &mut [u8]) {
+    tar[148..156].fill(b' ');
+    let sum: u32 = tar[..512].iter().map(|&byte| u32::from(byte)).sum();
+    tar[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+}
+
+pub(crate) fn compress_for_test(format: Format, bytes: &[u8]) -> Vec<u8> {
     stand_in::compress_bytes(format, bytes.to_vec()).unwrap()
 }
 
@@ -542,4 +547,626 @@ packages:
     ] {
         assert!(!allowed_url(url, &hosts), "{url}");
     }
+}
+
+// Listing as the artifact streams in (`Lister`).
+
+/// Feeds `artifact` to a `Lister` `chunk` bytes at a time.
+fn push_list(
+    format: Format,
+    artifact: &[u8],
+    chunk: usize,
+    size: Option<u64>,
+) -> Result<ArchiveList, Error> {
+    let mut lister = Lister::new(format, &sha256_hex(artifact), size);
+    for piece in artifact.chunks(chunk.max(1)) {
+        lister.feed(piece);
+    }
+    lister.finish()
+}
+
+/// The list, or the kind of error, `Lister` gives for `artifact` however it
+/// is cut, checked against `list`'s.
+fn assert_push_matches(format: Format, artifact: &[u8]) {
+    let whole = list(format, artifact).map_err(|err| err.kind());
+    // Byte by byte only where that stays quick.
+    let mut cuts = if artifact.len() < 64 * 1024 {
+        vec![1, 3]
+    } else {
+        vec![]
+    };
+    cuts.extend([511, 4096, 65536, artifact.len()]);
+    let size = Some(artifact.len() as u64);
+    // An unknown size changes only the decoding budget.
+    let cuts = cuts.into_iter().map(|chunk| (chunk, size));
+    for (chunk, size) in cuts.chain([(4096, None)]) {
+        assert_eq!(
+            push_list(format, artifact, chunk, size).map_err(|err| err.kind()),
+            whole,
+            "{format:?} in chunks of {chunk}, size {size:?}"
+        );
+    }
+}
+
+fn sample_zip() -> Vec<u8> {
+    use zip::write::SimpleFileOptions;
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let exec = SimpleFileOptions::default()
+        .unix_permissions(0o755)
+        .system(zip::System::Unix);
+    writer.add_directory("tool/", exec).unwrap();
+    writer.start_file("tool/tool", exec).unwrap();
+    writer.write_all(&b"binary".repeat(10_000)).unwrap();
+    writer
+        .add_symlink("tool/alias", "tool", SimpleFileOptions::default())
+        .unwrap();
+    writer
+        .start_file("tool/._doc", SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(&APPLEDOUBLE_MAGIC).unwrap();
+    writer.finish().unwrap().into_inner()
+}
+
+/// The tar the streaming fixtures hold: more than one decoder buffer and one
+/// zstd block, and padding after the end-of-archive marker, as `tar` writes.
+fn streaming_tar() -> Vec<u8> {
+    let mut tar = sample_tar();
+    tar.truncate(tar.len() - 1024);
+    tar.extend(tar_with(|b| {
+        file(b, "tool-1.0/bulky", 0o644, &bulky());
+        file(b, "tool-1.0/zeros", 0o644, &vec![0; 200_000]);
+    }));
+    tar.extend([0; 4096]);
+    tar
+}
+
+/// 80 KB that compresses poorly.
+fn bulky() -> Vec<u8> {
+    (0..20_000u32)
+        .flat_map(|n| n.wrapping_mul(2_654_435_761).to_le_bytes())
+        .collect()
+}
+
+/// `streaming_tar` and `bulky` read as each of `formats`.
+fn assert_streaming_matches(formats: &[Format]) {
+    let tar = streaming_tar();
+    for &format in formats {
+        let artifact = if format == Format::Zip {
+            sample_zip()
+        } else if format.is_tar() {
+            compress_for_test(format, &tar)
+        } else {
+            compress_for_test(format, &bulky())
+        };
+        assert!(!list(format, &artifact).unwrap().entries.is_empty());
+        assert_push_matches(format, &artifact);
+    }
+}
+
+/// The first block's header is in the first chunk however large it is, so a
+/// chunk that takes the input past the kept head still falls back.
+#[test]
+fn streaming_reads_a_large_xz_with_chained_filters_fed_in_large_chunks() {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let noise: Vec<u8> = (0..300_000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect();
+    let artifact = xz_with_chained_filters(&noise);
+    assert!(artifact.len() > 200 * 1024, "{}", artifact.len());
+    let expected = list(Format::Xz, &artifact).unwrap();
+    for chunk in [artifact.len(), 100 * 1024, 64 * 1024 + 1] {
+        assert_eq!(
+            push_list(Format::Xz, &artifact, chunk, Some(artifact.len() as u64)).unwrap(),
+            expected,
+            "{chunk}"
+        );
+    }
+}
+
+#[test]
+fn streaming_lists_what_list_lists_uncompressed() {
+    assert_streaming_matches(&[Format::Tar, Format::Raw, Format::Zip]);
+    // pax records, and long link names.
+    let mut pax = Vec::new();
+    let record = "30 comment=a pax comment here\n";
+    pax.extend(ustar_entry(b'x', "pax", record.as_bytes()));
+    pax.extend(ustar_entry(b'0', "after-pax", b"contents"));
+    pax.extend(tar_with(|b| {
+        link(b, jdx_tar::EntryType::Symlink, "deep", &"t/".repeat(200));
+    }));
+    assert_eq!(list(Format::Tar, &pax).unwrap().entries.len(), 2);
+    assert_push_matches(Format::Tar, &pax);
+}
+
+#[test]
+fn streaming_lists_what_list_lists_gz() {
+    assert_streaming_matches(&[Format::TarGz, Format::Gz]);
+}
+
+#[test]
+fn streaming_lists_what_list_lists_xz() {
+    assert_streaming_matches(&[Format::TarXz, Format::Xz]);
+}
+
+#[test]
+fn streaming_lists_what_list_lists_bz2() {
+    assert_streaming_matches(&[Format::TarBz2, Format::Bz2]);
+}
+
+#[test]
+fn streaming_lists_what_list_lists_zst() {
+    assert_streaming_matches(&[Format::TarZst, Format::Zst]);
+    // Several frames, with a skippable one between.
+    let tar = sample_tar();
+    let (head, tail) = tar.split_at(700);
+    let mut frames = compress_for_test(Format::TarZst, head);
+    frames.extend([0x50, 0x2a, 0x4d, 0x18, 3, 0, 0, 0, b'x', b'y', b'z']);
+    frames.extend(compress_for_test(Format::TarZst, tail));
+    assert_push_matches(Format::TarZst, &frames);
+}
+
+#[test]
+fn streaming_refuses_what_list_refuses() {
+    let tar = sample_tar();
+    let fifo = tar_with(|b| {
+        let mut header = jdx_tar::Header::new_gnu(jdx_tar::EntryType::Fifo);
+        header.set_mode(0o644);
+        b.append_data(&mut header, "pipe", std::io::empty())
+            .unwrap();
+    });
+    let mut cases = vec![
+        (Format::Tar, fifo),
+        (Format::TarGz, b"not gzip".to_vec()),
+        (Format::Zip, b"not zip".to_vec()),
+        (Format::Tar, tar[..1000].to_vec()),
+        (Format::Zst, b"not zstd".to_vec()),
+    ];
+    for format in Format::ALL {
+        cases.push((format, Vec::new()));
+    }
+    for format in [Format::TarGz, Format::TarXz, Format::TarBz2, Format::TarZst] {
+        let compressed = compress_for_test(format, &tar);
+        // Cut short inside the tar, and inside the compressed stream only.
+        cases.push((format, compressed[..compressed.len() / 2].to_vec()));
+        cases.push((format, compressed[..compressed.len() - 2].to_vec()));
+        // A corrupted stream.
+        let mut corrupt = compressed.clone();
+        let middle = corrupt.len() / 2;
+        corrupt[middle] ^= 0xff;
+        cases.push((format, corrupt));
+        // Bytes after the stream.
+        let mut trailing = compressed;
+        trailing.extend(b"trailing bytes");
+        cases.push((format, trailing));
+    }
+    for format in [Format::Gz, Format::Xz, Format::Bz2, Format::Zst] {
+        let compressed = compress_for_test(format, b"#!/bin/sh\n");
+        cases.push((format, compressed[..compressed.len() - 1].to_vec()));
+        let mut trailing = compressed;
+        trailing.extend(b"trailing bytes");
+        cases.push((format, trailing));
+    }
+    let mut skippable = compress_for_test(Format::Zst, b"a");
+    skippable.extend([0x50, 0x2a, 0x4d, 0x18, 9, 0, 0, 0, b'x']);
+    cases.push((Format::Zst, skippable));
+    for (format, artifact) in cases {
+        assert_push_matches(format, &artifact);
+    }
+}
+
+#[test]
+fn streaming_checks_the_checksum_before_anything_else() {
+    let tar = sample_tar();
+    let mut lister = Lister::new(Format::Tar, &sha256_hex(&tar).to_uppercase(), None);
+    lister.feed(&tar);
+    assert_eq!(lister.finish().unwrap(), list(Format::Tar, &tar).unwrap());
+
+    // Bytes that do not read as the format are the wrong bytes first.
+    let mut lister = Lister::new(Format::TarGz, &"0".repeat(64), None);
+    lister.feed(b"not gzip");
+    assert_eq!(lister.finish().unwrap_err().kind(), "checksum_mismatch");
+
+    // A declared size the artifact does not have.
+    for size in [tar.len() as u64 - 1, tar.len() as u64 + 1] {
+        assert_eq!(
+            push_list(Format::Tar, &tar, 512, Some(size))
+                .unwrap_err()
+                .kind(),
+            "invalid"
+        );
+    }
+}
+
+#[test]
+fn streaming_holds_tar_metadata_to_the_budget() {
+    // As `tar_metadata_counts_against_the_budget`.
+    let mut tar = Vec::new();
+    for index in 0..20 {
+        let body = format!(" comment={}\n", "c".repeat(64 * 1024));
+        let mut length = body.len();
+        while length != body.len() + length.to_string().len() {
+            length = body.len() + length.to_string().len();
+        }
+        tar.extend(ustar_entry(
+            b'x',
+            "pax",
+            format!("{length}{body}").as_bytes(),
+        ));
+        tar.extend(ustar_entry(b'0', &format!("empty-{index}"), b""));
+    }
+    tar.extend([0; 1024]);
+    let budget = |bytes| Budget {
+        bytes,
+        entries: MAX_ENTRIES,
+        text: MAX_LISTED_TEXT,
+    };
+    let streamed = |bytes| {
+        let mut lister = Lister::within(Format::Tar, &sha256_hex(&tar), budget(bytes));
+        for chunk in tar.chunks(4096) {
+            lister.feed(chunk);
+        }
+        lister.finish()
+    };
+    assert!(matches!(streamed(1024 * 1024), Err(Error::TooLarge(_))));
+    assert_eq!(streamed(2 * 1024 * 1024).unwrap().entries.len(), 20);
+
+    // A file's contents count too.
+    let big = tar_with(|b| file(b, "big", 0o644, &vec![0; 300_000]));
+    let mut lister = Lister::within(Format::Tar, &sha256_hex(&big), budget(200_000));
+    lister.feed(&big);
+    assert!(matches!(lister.finish(), Err(Error::TooLarge(_))));
+}
+
+#[test]
+fn streaming_names_and_link_targets_count_against_what_a_list_keeps() {
+    let target = "a".repeat(usize::try_from(MAX_LINK_TARGET).unwrap());
+    let count = usize::try_from(MAX_LISTED_TEXT / MAX_LINK_TARGET).unwrap() + 1;
+    let tar = tar_with(|builder| {
+        for index in 0..count {
+            link(
+                builder,
+                jdx_tar::EntryType::Symlink,
+                &format!("link-{index}"),
+                &target,
+            );
+        }
+    });
+    assert!(matches!(
+        push_list(Format::Tar, &tar, 1 << 20, None),
+        Err(Error::TooLarge(_))
+    ));
+}
+
+#[test]
+fn streaming_holds_a_zip_up_to_a_limit() {
+    assert_push_matches(Format::Zip, &sample_zip());
+    let mut buffer = push::ZipBuffer::default();
+    buffer
+        .push(&vec![1; usize::try_from(MAX_ZIP_BYTES).unwrap()])
+        .unwrap();
+    assert!(matches!(buffer.push(b"x"), Err(Error::TooLarge(_))));
+}
+
+/// A tar far larger than the chunks it arrives in, built as it is fed so the
+/// test never holds it either.
+#[test]
+fn a_large_tar_streams_through_in_small_chunks() {
+    const FILES: usize = 2_000;
+    const BIG: u64 = 4 * 1024 * 1024;
+    /// Hands what the tar builder writes on in 1000-byte pieces.
+    struct Feed<F: FnMut(&[u8])>(F);
+    impl<F: FnMut(&[u8])> Write for Feed<F> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            for piece in buf.chunks(1000) {
+                (self.0)(piece);
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    fn build(out: impl Write) {
+        let mut builder = jdx_tar::Builder::new(out);
+        for index in 0..FILES {
+            let contents = format!("file {index}\n");
+            let mut header = jdx_tar::Header::new_gnu(jdx_tar::EntryType::File);
+            header.set_mode(0o644);
+            header.set_size(contents.len() as u64);
+            builder
+                .append_data(&mut header, format!("many/{index}"), contents.as_bytes())
+                .unwrap();
+        }
+        let mut header = jdx_tar::Header::new_gnu(jdx_tar::EntryType::File);
+        header.set_mode(0o755);
+        header.set_size(BIG);
+        builder
+            .append_data(
+                &mut header,
+                "big",
+                std::io::Read::take(std::io::repeat(b'z'), BIG),
+            )
+            .unwrap();
+        builder.finish().unwrap();
+    }
+
+    let mut hasher = Sha256::new();
+    let mut len = 0u64;
+    build(Feed(|piece: &[u8]| {
+        hasher.update(piece);
+        len += piece.len() as u64;
+    }));
+    let sha256 = hex::encode(hasher.finalize());
+
+    let mut lister = Lister::new(Format::Tar, &sha256, Some(len));
+    build(Feed(|piece: &[u8]| lister.feed(piece)));
+    let listed = lister.finish().unwrap();
+    assert_eq!(listed.sha256, sha256);
+    assert_eq!(listed.entries.len(), FILES + 1);
+    assert_eq!(listed.entries[7].path, "many/7");
+    assert_eq!(
+        listed.entries[7].sha256.as_deref(),
+        Some(sha256_hex(b"file 7\n").as_str())
+    );
+    let big = &listed.entries[FILES];
+    assert_eq!((big.path.as_str(), big.mode), ("big", Some(0o755)));
+    let mut contents = Sha256::new();
+    let block = vec![b'z'; 1 << 20];
+    for _ in 0..BIG / (1 << 20) {
+        contents.update(&block);
+    }
+    assert_eq!(
+        big.sha256.as_deref(),
+        Some(hex::encode(contents.finalize()).as_str())
+    );
+}
+
+#[test]
+fn streaming_does_not_charge_padding_after_the_end_of_a_tar() {
+    // An empty file and the end-of-archive marker fill the budget exactly;
+    // one more block of padding follows, however the input is cut.
+    let mut tar = tar_with(|b| file(b, "empty", 0o644, b""));
+    assert_eq!(tar.len(), 1536);
+    tar.extend([0; 512]);
+    let budget = || Budget {
+        bytes: 1536,
+        entries: MAX_ENTRIES,
+        text: MAX_LISTED_TEXT,
+    };
+    for chunk in [512, 1536, tar.len()] {
+        let mut lister = Lister::within(Format::Tar, &sha256_hex(&tar), budget());
+        for piece in tar.chunks(chunk) {
+            lister.feed(piece);
+        }
+        assert_eq!(
+            lister.finish().unwrap().entries.len(),
+            1,
+            "chunks of {chunk}"
+        );
+    }
+}
+
+/// A GNU sparse file of `logical` bytes whose stored data is 512 bytes of 1s.
+fn sparse_tar(logical: u64) -> Vec<u8> {
+    let mut tar = tar_with(|b| file(b, "sparse", 0o644, &[1; 512]));
+    let octal = |value: u64| format!("{value:011o}\0");
+    tar[156] = b'S';
+    // The first sparse segment: offset 0, 512 bytes; then the real size.
+    tar[386..398].copy_from_slice(octal(0).as_bytes());
+    tar[398..410].copy_from_slice(octal(512).as_bytes());
+    tar[483..495].copy_from_slice(octal(logical).as_bytes());
+    fix_checksum(&mut tar);
+    tar
+}
+
+#[test]
+fn file_contents_count_apart_from_the_tar_stream() {
+    // About 2 KB of tar that holds 300,000 bytes of contents.
+    let tar = sparse_tar(300_000);
+    let budget = |bytes| Budget {
+        bytes,
+        entries: MAX_ENTRIES,
+        text: MAX_LISTED_TEXT,
+    };
+    let streamed = |bytes| {
+        let mut lister = Lister::within(Format::Tar, &sha256_hex(&tar), budget(bytes));
+        lister.feed(&tar);
+        lister.finish()
+    };
+    assert!(matches!(
+        list_within(Format::Tar, &tar, budget(200_000)),
+        Err(Error::TooLarge(_))
+    ));
+    assert!(matches!(streamed(200_000), Err(Error::TooLarge(_))));
+
+    let mut contents = vec![1; 512];
+    contents.resize(300_000, 0);
+    let listed = list_within(Format::Tar, &tar, budget(400_000)).unwrap();
+    assert_eq!(listed.entries[0].sha256, Some(sha256_hex(&contents)));
+    assert_eq!(streamed(400_000).unwrap(), listed);
+}
+
+#[test]
+fn names_that_are_not_utf8_are_refused() {
+    let mut bad_path = tar_with(|b| file(b, "bad-name", 0o644, b"x"));
+    bad_path[3] = 0xff;
+    fix_checksum(&mut bad_path);
+    let mut bad_target = tar_with(|b| link(b, jdx_tar::EntryType::Symlink, "link", "to-x"));
+    bad_target[157 + 3] = 0xff;
+    fix_checksum(&mut bad_target);
+    for tar in [&bad_path, &bad_target] {
+        assert_eq!(list(Format::Tar, tar).unwrap_err().kind(), "unsupported");
+        assert_eq!(
+            push_list(Format::Tar, tar, 512, None).unwrap_err().kind(),
+            "unsupported"
+        );
+    }
+
+    // U+FFFD written as UTF-8 is a name like any other. (Off Unix a link
+    // target holding it is refused, since jdx-tar decodes targets lossily
+    // there; these tests run on Unix.)
+    let replacement = tar_with(|b| file(b, "a\u{FFFD}b", 0o644, b"x"));
+    let listed = list(Format::Tar, &replacement).unwrap();
+    assert_eq!(listed.entries[0].path, "a\u{FFFD}b");
+    assert_eq!(
+        push_list(Format::Tar, &replacement, 512, None).unwrap(),
+        listed
+    );
+}
+
+/// `bytes` as xz whose block chains BCJ and delta filters before LZMA2.
+fn xz_with_chained_filters(bytes: &[u8]) -> Vec<u8> {
+    use lzma_rust2::{FilterType, XzOptions, XzWriter};
+    let mut options = XzOptions::with_preset(0);
+    options.prepend_pre_filter(FilterType::Delta, 4);
+    options.prepend_pre_filter(FilterType::BcjX86, 0);
+    let mut writer = XzWriter::new(Vec::new(), options).unwrap();
+    writer.write_all(bytes).unwrap();
+    writer.finish().unwrap()
+}
+
+#[test]
+fn streaming_reads_an_xz_with_chained_filters_whole() {
+    let tar = streaming_tar();
+    for (format, artifact) in [
+        (Format::TarXz, xz_with_chained_filters(&tar)),
+        (Format::Xz, xz_with_chained_filters(&bulky())),
+    ] {
+        assert!(!list(format, &artifact).unwrap().entries.is_empty());
+        assert_push_matches(format, &artifact);
+    }
+}
+
+/// The 32-bit CRC xz uses.
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    !crc
+}
+
+fn xz_varint(out: &mut Vec<u8>, mut n: u64) {
+    while n >= 0x80 {
+        out.push(n as u8 | 0x80);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+/// The blocks of a one-block xz stream, and its index record (unpadded and
+/// uncompressed size).
+fn xz_block(stream: &[u8]) -> (&[u8], (u64, u64)) {
+    let footer = &stream[stream.len() - 12..];
+    let index_len = (u32::from_le_bytes(footer[4..8].try_into().unwrap()) as usize + 1) * 4;
+    let index = &stream[stream.len() - 12 - index_len..stream.len() - 12];
+    let mut at = 2; // the indicator, and a count of 1
+    let mut varint = || {
+        let mut n = 0u64;
+        let mut shift = 0;
+        loop {
+            let byte = index[at];
+            at += 1;
+            n |= u64::from(byte & 0x7f) << shift;
+            shift += 7;
+            if byte < 0x80 {
+                return n;
+            }
+        }
+    };
+    let record = (varint(), varint());
+    (&stream[12..stream.len() - 12 - index_len], record)
+}
+
+/// One xz stream holding the block of each of `streams`, all with the same
+/// check.
+fn xz_joined(streams: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = streams[0][..12].to_vec();
+    let mut index = vec![0, streams.len() as u8];
+    for stream in streams {
+        let (block, (unpadded, uncompressed)) = xz_block(stream);
+        out.extend_from_slice(block);
+        xz_varint(&mut index, unpadded);
+        xz_varint(&mut index, uncompressed);
+    }
+    while index.len() % 4 != 0 {
+        index.push(0);
+    }
+    index.extend_from_slice(&crc32(&index).to_le_bytes());
+    let mut footer = (index.len() as u32 / 4 - 1).to_le_bytes().to_vec();
+    footer.extend_from_slice(&out[6..8]);
+    out.extend_from_slice(&index);
+    out.extend_from_slice(&crc32(&footer).to_le_bytes());
+    out.extend_from_slice(&footer);
+    out.extend_from_slice(b"YZ");
+    out
+}
+
+/// Too late to read the xz whole: the reader's limit, which the caller can
+/// tell from the artifact's.
+#[test]
+fn a_later_xz_block_with_chained_filters_is_unstreamable() {
+    use lzma_rust2::{XzOptions, XzWriter};
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let noise: Vec<u8> = (0..100_000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect();
+    let mut writer = XzWriter::new(Vec::new(), XzOptions::with_preset(0)).unwrap();
+    writer.write_all(&noise).unwrap();
+    let plain = writer.finish().unwrap();
+    let artifact = xz_joined(&[plain, xz_with_chained_filters(b"the second block")]);
+    assert!(artifact.len() > 64 * 1024 + 4096);
+    let whole = list(Format::Xz, &artifact).unwrap();
+    assert_eq!(whole.entries.len(), 1);
+    // The head is dropped once a chunk takes it past 64 KiB, before the
+    // chunk that holds the second block.
+    for chunk in [4096, 30_000] {
+        let err = push_list(Format::Xz, &artifact, chunk, Some(artifact.len() as u64)).unwrap_err();
+        assert_eq!(err.kind(), "unstreamable", "{chunk}: {err}");
+    }
+    // While the head holds all of the input before the chunk with the second
+    // block, the xz is still read whole.
+    for chunk in [65536, artifact.len()] {
+        assert_eq!(
+            push_list(Format::Xz, &artifact, chunk, None).unwrap(),
+            whole,
+            "{chunk}"
+        );
+    }
+}
+
+/// A gzip whose deflate data is one stored block of `zeros` zero bytes, then
+/// a block of the reserved type, which no decoder reads.
+fn gzip_broken_after(zeros: u16) -> Vec<u8> {
+    let mut gz = hex::decode("1f8b08000000000000ff00").unwrap();
+    gz.extend(zeros.to_le_bytes());
+    gz.extend((!zeros).to_le_bytes());
+    gz.extend(std::iter::repeat_n(0u8, zeros.into()));
+    gz.push(0x07);
+    gz
+}
+
+/// The pull reader stops at the end of the tar, so a gzip broken after it
+/// still lists however it is cut, and one broken before it never does.
+#[test]
+fn a_gzip_broken_after_the_end_of_its_tar_lists_however_it_is_cut() {
+    let after = gzip_broken_after(1536);
+    assert!(list(Format::TarGz, &after).unwrap().entries.is_empty());
+    assert_push_matches(Format::TarGz, &after);
+    let before = gzip_broken_after(512);
+    assert_eq!(list(Format::TarGz, &before).unwrap_err().kind(), "invalid");
+    assert_push_matches(Format::TarGz, &before);
 }

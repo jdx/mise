@@ -216,7 +216,6 @@ fn strip_utf8_bom_removes_only_a_leading_mark() {
     assert_eq!(strip_utf8_bom("x\u{feff}"), "x\u{feff}");
 }
 
-#[cfg(windows)]
 #[test]
 fn has_shebang_looks_past_a_utf8_bom() {
     let tmp = tempfile::tempdir().unwrap();
@@ -234,12 +233,16 @@ fn has_shebang_looks_past_a_utf8_bom() {
     assert!(has_shebang(&bom));
     // On Windows a shebang is the whole of `is_executable` for a file with no known extension,
     // so this is what decided whether the task existed at all.
-    assert!(is_executable(&bom));
+    if cfg!(windows) {
+        assert!(is_executable(&bom));
+    }
 
     // Controls: the unmarked twin, and files that genuinely have no shebang.
     assert!(has_shebang(&write("plain", SCRIPT)));
     assert!(!has_shebang(&write("no_shebang", b"echo hi\n")));
-    assert!(!is_executable(&write("no_shebang2", b"echo hi\n")));
+    if cfg!(windows) {
+        assert!(!is_executable(&write("no_shebang2", b"echo hi\n")));
+    }
     // Shorter than the buffer: a `read_exact` would error here rather than answer.
     assert!(!has_shebang(&write("bom_only", &UTF8_BOM_BYTES)));
     assert!(!has_shebang(&write("empty", b"")));

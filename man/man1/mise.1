@@ -966,7 +966,7 @@ Remove a shell alias from the global config
 .RE
 .TP
 \fBskills\fR
-Add, list and link agent skills
+Add, remove, list and link agent skills
 .RS
 \fIAliases: \fRskill
 .RE
@@ -978,6 +978,12 @@ Add skills from a GitHub repository to mise.toml
 List the skills of the active tools and of `[skills]`
 .RS
 \fIAliases: \fRlist
+.RE
+.TP
+\fBskills remove\fR
+Remove skills from mise.toml
+.RS
+\fIAliases: \fRrm
 .RE
 .TP
 \fBskills sync\fR
@@ -11507,7 +11513,7 @@ Remove ll from the global config
 mise shell\-alias unset ll
 .RE
 .SH "MISE SKILLS"
-Add, list and link agent skills
+Add, remove, list and link agent skills
 
 An agent skill is a directory holding `SKILL.md` and whatever it references,
 in the Agent Skills format. A tool installed with the `packslip:` backend may
@@ -11517,7 +11523,8 @@ declares others, from GitHub repositories. mise also provides one of its own,
 named `mise`, that describes the version that is running; see
 https://mise.jdx.dev/agents.html#mise\-skill
 
-`mise skills add` writes such an entry from a GitHub URL.
+`mise skills add` writes such an entry from a GitHub URL, and
+`mise skills remove` takes it out again.
 
 With no subcommand, lists the skills (same as `mise skills ls`).
 See https://mise.jdx.dev/dev\-tools/packslip\-resources.html#skills
@@ -11651,6 +11658,54 @@ Skill         Tool                        Version    Path
 hk\-configure  packslip:github.com/jdx/hk  2.5.0      ~/.local/share/mise/installs/packslip\-github\-com\-jdx\-hk/2.5.0/skills/hk\-configure
 hk\-debug      packslip:github.com/jdx/hk  2.5.0      ~/.local/share/mise/installs/packslip\-github\-com\-jdx\-hk/2.5.0/skills/hk\-debug
 mise          mise                        2026.12.9  ~/.local/share/mise/builtin\-skills/mise
+.RE
+.SH "MISE SKILLS REMOVE"
+Remove skills from mise.toml
+
+Deletes each named entry from `[skills]`. With `skills.auto_sync` and
+`skills.prune`, the links mise made for it go too. In safe mode (`MISE_SAFE=1`) they are always left, since a sync there cannot see the project's skills; outside it, run `mise skills sync \-\-prune \-\-global` first if a global skill was removed, then `mise skills sync \-\-prune`, the latter from the project of the config `\-\-path` named. Run both with the same `MISE_ENV` as the removed skill's file, or links of skills declared only in another environment are pruned. A `\-\-global` prune also removes the links of any project that shares a skill directory with the global ones; run `mise skills sync` in each such project to restore them. Without `\-\-path`, `\-\-global` or `\-\-env`, mise edits
+the first loaded config that declares the skill. Skills that tools ship are
+not declared in `[skills]`; they go away with the tool.
+
+The skill's entry in `mise.lock` is dropped the next time `mise lock`
+runs, unless the `lockfile_auto_prune` setting is off. Links are removed by `mise skills sync \-\-prune`, or by the
+`skills.prune` setting.
+
+See https://mise.jdx.dev/dev\-tools/packslip\-resources.html#adding\-skills
+.PP
+\fBUsage:\fR mise skills remove [OPTIONS] <NAME> ...
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-g, \-\-global\fR
+Edit the global config file
+.TP
+\fB\-p, \-\-path\fR \fI<PATH>\fR
+Edit this config file, or the config file in this directory
+.TP
+\fB\-e, \-\-env\fR \fI<ENV>\fR
+Edit the config file of this environment, `mise.<ENV>.toml`
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBArguments:\fR
+.PP
+.TP
+\fB<NAME>\fR
+Skills to remove, by their names in `[skills]`
+\fBExamples:\fR
+.PP
+Remove the skill declared as `pdf`
+.PP
+.RS 4
+mise skills remove pdf
+.RE
+.PP
+Remove it from the global config
+.PP
+.RS 4
+mise skills remove \-g pdf
 .RE
 .SH "MISE SKILLS SYNC"
 Link skills where an agent looks for them

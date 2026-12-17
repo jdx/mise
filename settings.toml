@@ -5506,8 +5506,10 @@ by accident or on purpose, is replaced instead of run.
 `mise install --verify` does the same for one run.
 
 Only tools whose install just unpacks a release artifact are covered: the
-`github` backend so far. Tools of other backends, tools with a `postinstall`
-hook and Windows are reported as not verified. See
+`github` backend so far. Tools of other backends and tools with a
+`postinstall` hook are reported as not verified. Windows entries get a digest
+of their own, which an install on Windows and `mise lock` elsewhere agree on;
+`mise lock` on Windows records only those. See
 [Verifying installed tools](/dev-tools/mise-lock.html#verifying-installed-tools).
 """
 env = "MISE_VERIFY_INSTALLS"

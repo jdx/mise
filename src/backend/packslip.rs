@@ -3450,8 +3450,9 @@ impl Backend for PackslipBackend {
         &self,
         dest: &Path,
         lists: &[mise_archive_list::ArchiveList],
+        rule: crate::install_tree::Rule,
     ) -> Result<String> {
-        crate::install_tree::digest_listed_with_local_files(dest, lists)
+        crate::install_tree::digest_listed_with_local_files(dest, lists, rule)
     }
 
     async fn resolve_lock_info(
@@ -5992,12 +5993,20 @@ mod tree_tests {
             std::fs::write(root.join(SELECTED_ARTIFACT_FILE), b"packslip.tar.gz").unwrap();
         }
 
-        assert!(crate::install_tree::digest_listed(&listed, std::slice::from_ref(&list)).is_err());
+        assert!(
+            crate::install_tree::digest_listed(
+                &listed,
+                std::slice::from_ref(&list),
+                crate::install_tree::Rule::Unix
+            )
+            .is_err()
+        );
         assert_eq!(
-            crate::install_tree::digest(&real).unwrap(),
+            crate::install_tree::digest(&real, crate::install_tree::Rule::Unix).unwrap(),
             crate::install_tree::digest_listed_with_local_files(
                 &listed,
-                std::slice::from_ref(&list)
+                std::slice::from_ref(&list),
+                crate::install_tree::Rule::Unix,
             )
             .unwrap()
         );
@@ -6005,9 +6014,13 @@ mod tree_tests {
             PackslipBackend::from_arg(BackendArg::from("packslip:github.com/jdx/packslip"));
         assert_eq!(
             backend
-                .digest_listed_tree(&listed, std::slice::from_ref(&list))
+                .digest_listed_tree(
+                    &listed,
+                    std::slice::from_ref(&list),
+                    crate::install_tree::Rule::Unix
+                )
                 .unwrap(),
-            crate::install_tree::digest(&real).unwrap()
+            crate::install_tree::digest(&real, crate::install_tree::Rule::Unix).unwrap()
         );
     }
 }

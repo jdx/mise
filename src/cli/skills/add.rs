@@ -174,7 +174,7 @@ impl SkillsAdd {
 /// Run the rest as from the project of the config file at `path`, which
 /// `--path` may put elsewhere: its settings and the files beside it decide
 /// whether the skill may be added, where it is locked and where it is linked.
-async fn enter_project_of(path: &Path, config: Arc<Config>) -> Result<Arc<Config>> {
+pub(super) async fn enter_project_of(path: &Path, config: Arc<Config>) -> Result<Arc<Config>> {
     // `.config/mise/mise.toml` and a conf.d folder are roots of their own, and
     // still part of the project around them
     let root = nested_root_project(path).unwrap_or_else(|| config_root(path));

@@ -12,6 +12,10 @@ use crate::toolset::Toolset;
 const UNCONFIRMED: &str =
     "its files differ from a tree digest from mise-versions that no install has confirmed yet";
 
+/// Why an install that cannot be checked against a digest from mise-versions
+/// is kept.
+const UNCONFIRMED_UNREADABLE: &str = "its files cannot be checked against a tree digest from mise-versions that no install has confirmed yet";
+
 /// What the check found for one installed version.
 pub(super) struct Checked {
     tool: String,
@@ -113,6 +117,9 @@ impl Checked {
             TreeAudit::Verified => "verified".to_string(),
             TreeAudit::NotVerified(why) => format!("not verified: {why}"),
             TreeAudit::Unconfirmed { .. } => format!("not verified: {UNCONFIRMED}"),
+            TreeAudit::UnconfirmedUnreadable { .. } => {
+                format!("not verified: {UNCONFIRMED_UNREADABLE}")
+            }
             TreeAudit::Differs { .. } => "differs from mise.lock".to_string(),
             TreeAudit::Unreadable { .. } => "cannot be read".to_string(),
         }
@@ -142,19 +149,23 @@ impl Checked {
     /// A warning for an install that differs from a digest no install has
     /// confirmed, which `mise install` keeps.
     pub(super) fn warning(&self) -> Option<String> {
-        let TreeAudit::Unconfirmed {
-            platform,
-            recorded,
-            actual,
-        } = &self.audit
-        else {
-            return None;
-        };
-        Some(format!(
-            "{}: the installed files differ from the tree digest mise-versions gave for {platform} ({recorded}, found {actual}), which no install has confirmed; run `{}` without `--locked` or the `locked` setting to reinstall it from its checked artifacts and record its digest",
-            self.label(),
-            self.forced_repair(),
-        ))
+        match &self.audit {
+            TreeAudit::Unconfirmed {
+                platform,
+                recorded,
+                actual,
+            } => Some(format!(
+                "{}: the installed files differ from the tree digest mise-versions gave for {platform} ({recorded}, found {actual}), which no install has confirmed; run `{}` without `--locked` or the `locked` setting to reinstall it from its checked artifacts and record its digest",
+                self.label(),
+                self.forced_repair(),
+            )),
+            TreeAudit::UnconfirmedUnreadable { platform, error } => Some(format!(
+                "{}: cannot check the installed files against the tree digest mise-versions gave for {platform}, which no install has confirmed: {error}; run `{}` without `--locked` or the `locked` setting to reinstall it from its checked artifacts and record its digest",
+                self.label(),
+                self.forced_repair(),
+            )),
+            _ => None,
+        }
     }
 
     /// The result as one entry of `install_trees` in `mise doctor --json`.
@@ -174,6 +185,12 @@ impl Checked {
                 "platform": platform,
                 "recorded": recorded,
                 "actual": actual,
+            }),
+            TreeAudit::UnconfirmedUnreadable { platform, error } => serde_json::json!({
+                "status": "not_verified",
+                "reason": UNCONFIRMED_UNREADABLE,
+                "platform": platform,
+                "error": error,
             }),
             TreeAudit::Differs {
                 platform,
@@ -358,5 +375,30 @@ mod tests {
             "go@1.25.0: the installed files differ from mise.lock (tree v1-sha256:aa for linux-x64, found v1-sha256:bb); a reinstall would delete bin/gopls; move them out of ~/.local/share/mise/installs/go/1.25.0, or run `mise install --force go` to replace the install"
         );
         assert_eq!(c.json()["kept"], "bin/gopls");
+    }
+
+    #[test]
+    fn an_unreadable_install_with_an_unconfirmed_digest_only_warns() {
+        let c = checked(
+            "github:o/r",
+            "1.0.0",
+            TreeAudit::UnconfirmedUnreadable {
+                platform: "linux-x64".into(),
+                error: "permission denied".into(),
+            },
+        );
+        assert!(c.error().is_none());
+        let warning = c.warning().unwrap();
+        assert!(warning.contains("permission denied"), "{warning}");
+        assert!(
+            warning.contains("run `mise install --force --verify github:o/r` without `--locked`"),
+            "{warning}"
+        );
+        assert_eq!(
+            c.status(),
+            format!("not verified: {UNCONFIRMED_UNREADABLE}")
+        );
+        assert_eq!(c.json()["status"], "not_verified");
+        assert_eq!(c.json()["error"], "permission denied");
     }
 }
