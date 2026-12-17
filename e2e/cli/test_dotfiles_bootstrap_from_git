@@ -5,7 +5,6 @@
 # its sources, and this machine's tracked files are written by a recoverable
 # pull, the connection is remembered for the watcher, and the ordinary
 # bootstrap runs afterwards. An ordinary repository keeps the old clone.
-# shellcheck disable=SC2016
 
 require_cmd git
 

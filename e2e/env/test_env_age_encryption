@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
 
 # Test basic age encryption with x25519 key
 export MISE_EXPERIMENTAL=true

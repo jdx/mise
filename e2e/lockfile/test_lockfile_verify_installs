@@ -131,6 +131,14 @@ awk '{ print } /^tree = / { print "tree_source = \"mise-versions\"" }' mise.lock
 mv mise.lock.new mise.lock
 assert_contains "MISE_LOCKED=1 mise install 2>&1" "is not verified: it matches a tree digest from mise-versions that no install has confirmed yet"
 assert_not_contains "MISE_LOCKED=1 mise install 2>&1" "matches mise.lock"
+# Nor does a mismatch with one prove the files wrong: the install is kept.
+echo 'echo changed' >>"$bin"
+assert_contains "MISE_LOCKED=1 mise install 2>&1" "keeping the install"
+# A locked install records nothing, so the hint says to run one without it.
+# shellcheck disable=SC2016
+assert_contains "MISE_LOCKED=1 mise install 2>&1" 'run `mise install --force` without `--locked`'
+assert_contains "MISE_LOCKED=1 mise install 2>&1" "is not verified: its files differ from a tree digest from mise-versions"
+assert_contains "cat '$bin'" "echo changed"
 
 # A tool with a postinstall hook is not checked: the hook changes its files.
 cat <<EOF >mise.toml

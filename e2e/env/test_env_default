@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
 
 # Missing vars use the fallback
 cat <<'EOF' >mise.toml

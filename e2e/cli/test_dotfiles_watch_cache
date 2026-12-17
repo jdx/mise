@@ -49,7 +49,6 @@ assert_not_contains "MISE_STATE_DIR='$HOME/other-state' MISE_CACHE_DIR='$HOME/se
 
 # An operation from the shell cache must also exclude captures by the
 # watcher in the service cache. Intermediate file contents are not history.
-# shellcheck disable=SC2016
 mise bootstrap dotfiles capture -- sh -c '
   echo intermediate >"$HOME/watched"
   touch "$HOME/operation-ready"

@@ -2,7 +2,6 @@
 # `mise bootstrap dotfiles rollback` and `undo` across type changes: known absences,
 # directories replacing files (and back), empty directories, and the sources
 # a multi-path rollback records.
-# shellcheck disable=SC2016
 
 require_cmd git
 

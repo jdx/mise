@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
 # Git object formats: a new history takes the format Git gives new
 # repositories, and connecting a setup repository of the other format converts
 # the history, keeping every checkpoint and its number.

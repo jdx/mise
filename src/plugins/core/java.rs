@@ -24,7 +24,7 @@ use crate::ui::progress_report::SingleReport;
 use crate::versions_host::VERSIONS_HOST_HEADERS;
 use crate::{file, plugins};
 use async_trait::async_trait;
-use color_eyre::eyre::Result;
+use color_eyre::eyre::{Result, eyre};
 use indoc::formatdoc;
 use itertools::Itertools;
 use regex::Regex;
@@ -260,7 +260,16 @@ impl JavaPlugin {
                 ..Default::default()
             },
         )?;
-        self.move_to_install_path(tv, m)
+        // Listing and moving the extracted JDK walks these paths by name, which
+        // follows a directory symlink the archive shipped out of the download tree.
+        file::ensure_symlinks_stay_within(&tv.download_path())?;
+        self.move_to_install_path(tv, m)?;
+        // Staging-tree checks can rewrite an absolute link to a relative one that
+        // still sits inside the download directory. Moving the macOS Home tree
+        // changes that link's starting directory, so the installed JDK is checked
+        // again in its final layout.
+        file::ensure_symlinks_stay_within(&tv.install_path())?;
+        Ok(())
     }
 
     fn move_to_install_path(&self, tv: &ToolVersion, m: &JavaMetadata) -> Result<()> {
@@ -272,7 +281,11 @@ impl JavaPlugin {
             .path();
         let contents_dir = basedir.join("Contents");
         let contents_home_dir = contents_dir.join("Home");
-        let source_dir = if cfg!(target_os = "macos") && contents_home_dir.is_dir() {
+        if cfg!(target_os = "macos") {
+            refuse_symlink(&contents_dir)?;
+            refuse_symlink(&contents_home_dir)?;
+        }
+        let source_dir = if cfg!(target_os = "macos") && is_unfollowed_dir(&contents_home_dir) {
             contents_home_dir
         } else {
             basedir
@@ -287,6 +300,11 @@ impl JavaPlugin {
         }
 
         if cfg!(target_os = "macos") {
+            // A link moved out of Home keeps its target but changes its starting
+            // directory, so check the moved tree before the integration step
+            // writes through `install_path/Contents`.
+            refuse_symlink(&tv.install_path().join("Contents"))?;
+            file::ensure_symlinks_stay_within(&tv.install_path())?;
             self.handle_macos_integration(&contents_dir, tv, m)?;
         }
 
@@ -300,7 +318,8 @@ impl JavaPlugin {
         m: &JavaMetadata,
     ) -> Result<()> {
         // move Contents dir to install path for macOS, if it exists
-        if contents_dir.exists() {
+        refuse_symlink(contents_dir)?;
+        if is_unfollowed_dir(contents_dir) {
             file::create_dir_all(tv.install_path().join("Contents"))?;
             for entry in fs::read_dir(contents_dir)? {
                 let entry = entry?;
@@ -326,7 +345,8 @@ impl JavaPlugin {
                 .install_path()
                 .join(format!("zulu-{major_version}.jdk"))
                 .join("Contents");
-            if zulu_contents_path.exists() && !contents_symlink_path.exists() {
+            refuse_symlink(&zulu_contents_path)?;
+            if is_unfollowed_dir(&zulu_contents_path) && !contents_symlink_path.exists() {
                 file::make_symlink(zulu_contents_path.as_path(), &contents_symlink_path)?;
             }
         }
@@ -774,6 +794,26 @@ impl Backend for JavaPlugin {
                 query_regex.is_match(v)
             })
             .collect()
+    }
+}
+
+/// Whether `path` is a directory and not itself a symlink.
+///
+/// `Path::is_dir` follows the final component, which would treat a JDK archive's
+/// `Contents/Home` directory symlink as the tree to install from.
+fn is_unfollowed_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
+}
+
+fn refuse_symlink(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(eyre!(
+            "{} is a symlink; refusing to follow it while installing Java",
+            file::display_path(path)
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
     }
 }
 
@@ -1832,5 +1872,222 @@ mod tests {
                 "temurin-21.0.10+7".to_string()
             ]
         );
+    }
+
+    fn java_tv(version: &str, install_path: &Path) -> ToolVersion {
+        let request = ToolRequest::new(
+            Arc::new(plugins::core::new_backend_arg("java")),
+            version,
+            crate::toolset::ToolSource::Unknown,
+        )
+        .unwrap();
+        let mut tv = ToolVersion::new(request, version.to_string());
+        tv.install_path = Some(install_path.to_path_buf());
+        tv
+    }
+
+    #[cfg(unix)]
+    fn write_java_archive(path: &Path, files: &[(&str, &[u8])], links: &[(&str, &Path)]) {
+        let file = fs::File::create(path).unwrap();
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        let mut builder = jdx_tar::Builder::new(encoder);
+        for (name, contents) in files {
+            let mut header = jdx_tar::Header::new_gnu(jdx_tar::EntryType::File);
+            header.set_size(contents.len() as u64);
+            header.set_mode(0o644);
+            builder.append_data(&mut header, name, *contents).unwrap();
+        }
+        for (name, target) in links {
+            let mut header = jdx_tar::Header::new_gnu(jdx_tar::EntryType::Symlink);
+            header.set_mode(0o777);
+            builder.append_link(&mut header, name, target).unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn java_install_refuses_archive_symlink_that_leaves_the_download_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret"), b"keep-me").unwrap();
+
+        let archive = tmp.path().join("jdk.tar.gz");
+        write_java_archive(
+            &archive,
+            &[("jdk/bin/java", b"#!/bin/sh\n")],
+            &[("jdk/Contents/Home", outside.as_path())],
+        );
+
+        let install_path = tmp.path().join("install");
+        let tv = java_tv("symlink-escape-21", &install_path);
+        let _ = file::remove_all(tv.download_path());
+        file::create_dir_all(tv.download_path()).unwrap();
+        let plugin = JavaPlugin::new();
+        let metadata = JavaMetadata {
+            file_type: Some("tar.gz".to_string()),
+            vendor: "temurin".to_string(),
+            version: "21".to_string(),
+            ..Default::default()
+        };
+        let err = plugin
+            .install(
+                &tv,
+                &crate::ui::progress_report::QuietReport::new(),
+                &archive,
+                &metadata,
+            )
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("points outside of"), "{err:#}");
+        assert_eq!(fs::read(outside.join("secret")).unwrap(), b"keep-me");
+        assert!(!install_path.join("secret").exists());
+        let _ = file::remove_all(tv.download_path());
+    }
+
+    #[test]
+    fn java_move_installs_a_real_macos_contents_home_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let install_path = tmp.path().join("install");
+        let tv = java_tv("real-home-21", &install_path);
+        let _ = file::remove_all(tv.download_path());
+        let basedir = tv.download_path().join("jdk");
+        fs::create_dir_all(basedir.join("Contents/Home/bin")).unwrap();
+        fs::write(basedir.join("Contents/Home/bin/java"), b"java").unwrap();
+        fs::write(basedir.join("Contents/Info.plist"), b"plist").unwrap();
+
+        JavaPlugin::new()
+            .move_to_install_path(
+                &tv,
+                &JavaMetadata {
+                    vendor: "temurin".to_string(),
+                    version: "21".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        if cfg!(target_os = "macos") {
+            assert_eq!(fs::read(install_path.join("bin/java")).unwrap(), b"java");
+            assert_eq!(
+                fs::read(install_path.join("Contents/Info.plist")).unwrap(),
+                b"plist"
+            );
+            assert!(install_path.join("Contents/Home").is_symlink());
+        } else {
+            assert_eq!(
+                fs::read(install_path.join("Contents/Home/bin/java")).unwrap(),
+                b"java"
+            );
+        }
+        let _ = file::remove_all(tv.download_path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn java_move_refuses_a_symlinked_contents_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret"), b"keep-me").unwrap();
+
+        let install_path = tmp.path().join("install");
+        let tv = java_tv("symlink-home-21", &install_path);
+        let _ = file::remove_all(tv.download_path());
+        let contents = tv.download_path().join("jdk/Contents");
+        fs::create_dir_all(&contents).unwrap();
+        std::os::unix::fs::symlink(&outside, contents.join("Home")).unwrap();
+
+        let result = JavaPlugin::new().move_to_install_path(
+            &tv,
+            &JavaMetadata {
+                vendor: "temurin".to_string(),
+                version: "21".to_string(),
+                ..Default::default()
+            },
+        );
+
+        if cfg!(target_os = "macos") {
+            let err = result.unwrap_err();
+            assert!(format!("{err:#}").contains("is a symlink"), "{err:#}");
+        } else {
+            result.unwrap();
+            assert!(install_path.join("Contents/Home").is_symlink());
+            assert!(!install_path.join("secret").exists());
+        }
+        assert_eq!(fs::read(outside.join("secret")).unwrap(), b"keep-me");
+        let _ = file::remove_all(tv.download_path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn java_install_refuses_rewritten_link_that_escapes_after_macos_move() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("jdk.tar.gz");
+        write_java_archive(
+            &archive,
+            &[
+                ("jdk/payload", b"payload"),
+                ("jdk/Contents/Home/bin/keep", b"keep"),
+            ],
+            &[("jdk/Contents/Home/bin/java", Path::new("/jdk/payload"))],
+        );
+
+        let install_path = tmp.path().join("install");
+        let tv = java_tv("symlink-rebase-21", &install_path);
+        let _ = file::remove_all(tv.download_path());
+        file::create_dir_all(tv.download_path()).unwrap();
+        let metadata = JavaMetadata {
+            file_type: Some("tar.gz".to_string()),
+            vendor: "temurin".to_string(),
+            version: "21".to_string(),
+            ..Default::default()
+        };
+        let result = JavaPlugin::new().install(
+            &tv,
+            &crate::ui::progress_report::QuietReport::new(),
+            &archive,
+            &metadata,
+        );
+
+        if cfg!(target_os = "macos") {
+            let err = result.unwrap_err();
+            assert!(format!("{err:#}").contains("points outside of"), "{err:#}");
+        } else {
+            result.unwrap();
+            file::ensure_symlinks_stay_within(&install_path).unwrap();
+        }
+        let _ = file::remove_all(tv.download_path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn java_move_refuses_contents_link_before_macos_integration_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let install_path = tmp.path().join("install");
+        let tv = java_tv("symlink-contents-21", &install_path);
+        let _ = file::remove_all(tv.download_path());
+        let basedir = tv.download_path().join("jdk");
+        // The target resolves next to the install dir once Home's entries move.
+        let victim = tmp.path().join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        fs::create_dir_all(basedir.join("Contents/Home")).unwrap();
+        fs::write(basedir.join("Contents/Info.plist"), b"plist").unwrap();
+        std::os::unix::fs::symlink("../victim", basedir.join("Contents/Home/Contents")).unwrap();
+
+        let result = JavaPlugin::new().move_to_install_path(
+            &tv,
+            &JavaMetadata {
+                vendor: "temurin".to_string(),
+                version: "21".to_string(),
+                ..Default::default()
+            },
+        );
+
+        if cfg!(target_os = "macos") {
+            assert!(result.is_err());
+            assert!(!victim.join("Info.plist").exists());
+        }
+        let _ = file::remove_all(tv.download_path());
     }
 }

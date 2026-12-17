@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
 # Narrowing a tracked directory with `include` stops managing a file; it
 # is not a deletion for the other machines to replay. A file deleted
 # while it is still selected still is.

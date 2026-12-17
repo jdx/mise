@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
 # A tracked directory carries its own exclude list, relative to its path,
 # on top of the global [history] exclude globs.
 require_cmd git

@@ -2,7 +2,6 @@
 # `mise bootstrap dotfiles watch`: edits to tracked files are saved automatically once
 # they are quiet, configuration changes replan the watches, one watcher runs
 # per store, and `--once` reconciles for timers.
-# shellcheck disable=SC2016
 
 require_cmd git
 

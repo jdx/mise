@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
 
 # Test basic $VAR expansion
 cat <<'EOF' >mise.toml

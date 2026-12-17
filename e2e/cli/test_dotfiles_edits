@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # the single-quoted activate lines are intentionally literal
-# shellcheck disable=SC2016
 
 cat <<'EOF' >mise.toml
 [dotfiles]

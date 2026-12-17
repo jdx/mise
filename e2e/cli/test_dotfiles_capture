@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # External commands retain linked pairs and their own exit result.
-# shellcheck disable=SC2016
 require_cmd git
 export MISE_EXPERIMENTAL=0
 printf 'initial\n' >~/.captured

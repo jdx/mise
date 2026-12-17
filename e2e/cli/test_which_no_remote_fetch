@@ -24,7 +24,6 @@ EOF
 rm -rf "$MISE_CACHE_DIR/jq"
 
 # The fuzzy request must resolve to the installed version from disk.
-# shellcheck disable=SC2016 # the expression expands inside the assert helper
 assert_contains '"$(mise which jq)" --version' "jq-1.7.1"
 
 if find "$MISE_CACHE_DIR" -name 'remote_versions*' | grep -q .; then

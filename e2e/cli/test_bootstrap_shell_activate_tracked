@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
 
-# shellcheck disable=SC2016
-
 # Tracking a shell startup file only records its history; bootstrap still
 # writes the mise activation block into it.
 cat <<'EOF' >"$MISE_CONFIG_DIR/config.toml"

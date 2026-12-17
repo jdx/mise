@@ -435,12 +435,18 @@ fn needs_install_tree(
 /// artifacts and tool options, which the merge keeps. A failure is reported and leaves the
 /// digest out: the entry is good without it, and the tool is then not
 /// verified on that platform.
+///
+/// `resolved` says `info` was resolved in this run, so it carries the logins
+/// and headers its downloads need ([`may_ask_for_lists`]). An entry an install
+/// in this run used may have come from `mise.lock`, which records none of
+/// them, so its URLs are never sent to mise-versions.
 async fn record_install_tree(
     tool: &crate::args::BackendArg,
     tv: &ToolVersion,
     platform: &Platform,
     previous: Option<&PlatformInfo>,
     info: &mut PlatformInfo,
+    resolved: bool,
 ) {
     let Ok(backend) = tv.backend() else {
         return;
@@ -467,15 +473,16 @@ async fn record_install_tree(
     let unpacked = async {
         let dir = crate::install_tree::scratch_dir()?;
         let dest = dir.path().join("install");
-        if let Some(digest) = listed_install_tree(
-            backend.as_ref(),
-            &tv,
-            &target,
-            info,
-            &dir.path().join("listed"),
-            &dest,
-        )
-        .await
+        if resolved
+            && let Some(digest) = listed_install_tree(
+                backend.as_ref(),
+                &tv,
+                &target,
+                info,
+                &dir.path().join("listed"),
+                &dest,
+            )
+            .await
         {
             return Ok((digest, Some(ChecksumSource::VersionsHost)));
         }
@@ -1378,6 +1385,7 @@ pub async fn generate(
         tasks.spawn(async move {
             let _permit = semaphore.acquire().await?;
             let tool = ba.clone();
+            let resolved = actual.is_none();
             let mut resolution = if let Some((info, conda)) = actual {
                 (
                     crate::toolset::install_state::state_short(&ba.short).into_owned(),
@@ -1413,7 +1421,15 @@ pub async fn generate(
                     eyre::Ok(())
                 };
                 crate::toolset::with_safe_mode_tool_scope(&tool, checksums).await?;
-                record_install_tree(&tool, &tv, &resolution.3, previous_info.as_ref(), info).await;
+                record_install_tree(
+                    &tool,
+                    &tv,
+                    &resolution.3,
+                    previous_info.as_ref(),
+                    info,
+                    resolved,
+                )
+                .await;
                 if let Some(old) = previous_info {
                     preserve_legacy_metadata(&old, info);
                 }
