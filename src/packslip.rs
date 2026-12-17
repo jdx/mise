@@ -608,7 +608,38 @@ async fn fetch_files_inner(
             _ => {}
         }
     }
-    Ok(complete)
+    Ok(complete && fetched_resources_present(tv, statement, artifact))
+}
+
+/// Whether everything [`fetch_files`] fetches, and every declared skill, is
+/// in the install now. The final state, not what each fetch reported: an
+/// asset archive that unpacked without `SKILL.md` has no skill, and a later
+/// source may still have supplied one.
+pub(crate) fn fetched_resources_present(
+    tv: &ToolVersion,
+    statement: &Statement,
+    artifact: Option<&Artifact>,
+) -> bool {
+    let install_path = tv.install_path();
+    let files = selected_resources(statement, artifact)
+        .into_iter()
+        .filter(|r| r.kind != "skill")
+        .filter(|r| {
+            matches!(
+                r.source(),
+                Some(ResourceSource::Asset | ResourceSource::Repo)
+            )
+        })
+        .all(|r| resource_path(&install_path, r).is_some());
+    files
+        && required_missing_skills(
+            statement,
+            &install_path,
+            &tv.ba().to_string(),
+            &tv.version,
+            artifact,
+        )
+        .is_empty()
 }
 
 /// Put every usable static man page into the layout `man` expects below one
@@ -1637,8 +1668,17 @@ fn generated_dir(install_path: &Path, identity: &str) -> PathBuf {
 
 /// The signed statement and the artifact selected from it, which decide the
 /// binary an install holds.
-fn install_identity(statement: &Statement, artifact: Option<&Artifact>) -> String {
-    let text = serde_json::to_string(&(statement, artifact)).unwrap_or_default();
+fn install_identity(
+    install_path: &Path,
+    statement: &Statement,
+    artifact: Option<&Artifact>,
+) -> String {
+    // The nonce of the install that made the files: a reinstall at the same
+    // path has another, so nothing generated from the old one is read.
+    let instance =
+        std::fs::read_to_string(install_path.join(crate::backend::packslip::INSTANCE_FILE))
+            .unwrap_or_default();
+    let text = serde_json::to_string(&(statement, artifact, instance)).unwrap_or_default();
     mise_util::hash::hash_sha256_to_str(&text)
 }
 
@@ -1734,7 +1774,7 @@ pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) ->
     // The request may have named the tool, and this is the first place its command is
     // known: one the config turns off stays off.
     crate::tool_completions::ensure_not_off(config, bin, shell)?;
-    let identity = install_identity(&statement, artifact.as_ref());
+    let identity = install_identity(&install_path, &statement, artifact.as_ref());
     let cache = completion_cache_path(&install_path, &identity, bin, shell)?;
     // Nothing below happens until a source that runs the tool comes up. A
     // system or shared install is read-only, and a completion that is simply
@@ -2876,8 +2916,19 @@ mod tests {
             statement_with(r#"[{"kind":"completion","bin":"t","shell":"zsh","archive":"_one"}]"#),
             statement_with(r#"[{"kind":"completion","bin":"t","shell":"zsh","archive":"_two"}]"#),
         );
-        assert_ne!(install_identity(&one, None), install_identity(&two, None));
-        assert_eq!(install_identity(&one, None), install_identity(&one, None));
+        assert_ne!(
+            install_identity(root.path(), &one, None),
+            install_identity(root.path(), &two, None)
+        );
+        let before = install_identity(root.path(), &one, None);
+        assert_eq!(before, install_identity(root.path(), &one, None));
+        // The same release installed again is another install.
+        std::fs::write(
+            root.path().join(crate::backend::packslip::INSTANCE_FILE),
+            "other",
+        )
+        .unwrap();
+        assert_ne!(before, install_identity(root.path(), &one, None));
         // Generated scripts are not in the install the lockfile checks.
         assert!(
             !completion_cache_path(root.path(), "id", "t", "zsh")
@@ -3573,6 +3624,32 @@ mod tests {
             ["downloaded"],
             "an exec-only skill remains intentionally absent while other allowed sources stay required"
         );
+    }
+
+    #[test]
+    fn an_install_missing_a_fetched_file_or_skill_is_incomplete() {
+        let backend = crate::backend::packslip::PackslipBackend::from_arg(
+            crate::args::BackendArg::from("packslip:github.com/jdx/packslip"),
+        );
+        let mut tv = crate::backend::static_helpers::test_tool_version(&backend, "1", &[]);
+        let root = tempfile::tempdir().unwrap();
+        tv.install_path = Some(root.path().to_path_buf());
+        let s = statement_with(
+            r#"[
+            {"kind":"man","bin":"t","repo":"docs/t.1"},
+            {"kind":"skill","name":"s","repo":"skills/s"}
+        ]"#,
+        );
+        let artifact = Some(&s.predicate.artifacts[0]);
+        assert!(!fetched_resources_present(&tv, &s, artifact));
+        std::fs::create_dir_all(root.path().join(RESOURCES_DIR).join("repo/docs")).unwrap();
+        std::fs::write(root.path().join(RESOURCES_DIR).join("repo/docs/t.1"), "").unwrap();
+        // The skill directory is there, but it holds no SKILL.md.
+        let skill = root.path().join(RESOURCES_DIR).join("repo/skills/s");
+        std::fs::create_dir_all(&skill).unwrap();
+        assert!(!fetched_resources_present(&tv, &s, artifact));
+        std::fs::write(skill.join("SKILL.md"), "# s").unwrap();
+        assert!(fetched_resources_present(&tv, &s, artifact));
     }
 
     #[test]

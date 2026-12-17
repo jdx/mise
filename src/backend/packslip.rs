@@ -53,6 +53,10 @@ pub(crate) const EXPERIMENTAL: bool = false;
 /// read what the release declared without verifying it again.
 pub(crate) const STATEMENT_FILE: &str = ".mise-packslip.json";
 pub(crate) const SELECTED_ARTIFACT_FILE: &str = ".mise-packslip-artifact";
+/// A nonce an install writes, so that what is generated from one install
+/// (completions) is not read for the install that replaces it. Not part of
+/// an install's tree digest.
+pub(crate) const INSTANCE_FILE: &str = ".mise-packslip-instance";
 
 /// Archive formats mise can unpack, best first. Installers (`deb`, `dmg`,
 /// `msi`, ...) are not among them: mise installs into its own directory.
@@ -2832,6 +2836,14 @@ impl PackslipBackend {
             tv.install_path().join(SELECTED_ARTIFACT_FILE),
             artifact.name.as_bytes(),
         )?;
+        file::write(
+            tv.install_path().join(INSTANCE_FILE),
+            mise_util::hash::hash_sha256_to_str(&format!(
+                "{:?}{}",
+                std::time::SystemTime::now(),
+                std::process::id()
+            )),
+        )?;
         // Completions and CLI specs the vendor keeps outside the artifact.
         if !vfox_plugin {
             crate::packslip::fetch_files(&tv, &statement, Some(&artifact), ctx.pr.as_ref()).await?;
@@ -3318,6 +3330,24 @@ impl Backend for PackslipBackend {
     /// the artifact are fetched the same way an install fetches them.
     fn records_install_tree(&self, _tv: &ToolVersion) -> bool {
         true
+    }
+
+    /// An install whose external resources are not all there, a completion
+    /// that could not be fetched, say, is not a baseline: the tree `mise
+    /// lock` records needs them, and the next install would differ.
+    fn install_tree_complete(&self, tv: &ToolVersion) -> bool {
+        let install_path = tv.install_path();
+        let Ok(Some(statement)) = crate::packslip::statement(&install_path) else {
+            return true;
+        };
+        let artifact = selected_artifact(
+            &statement,
+            &install_path,
+            PackslipOptions::new(&tv.request.options().literal())
+                .variant()
+                .as_deref(),
+        );
+        crate::packslip::fetched_resources_present(tv, &statement, artifact.as_ref())
     }
 
     fn unpack_artifacts(

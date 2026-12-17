@@ -1889,6 +1889,13 @@ pub trait Backend: Debug + Send + Sync {
         {
             return;
         }
+        if !self.install_tree_complete(tv) {
+            warn!(
+                "{}: not recording its tree digest, the install is missing files it fetches",
+                tv.style()
+            );
+            return;
+        }
         let options = install_tree::options_fingerprint(tv);
         let digest = match install_tree::digest(&tv.install_path()) {
             Ok(digest) => install_tree::recorded_value(&digest, options.as_deref()),
@@ -1941,6 +1948,12 @@ pub trait Backend: Debug + Send + Sync {
     /// [`Self::unpack_artifacts`].
     fn records_install_tree(&self, _tv: &ToolVersion) -> bool {
         false
+    }
+
+    /// Whether the install of `tv` just made holds everything the backend
+    /// fetches besides the artifacts, so that its tree can be a baseline.
+    fn install_tree_complete(&self, _tv: &ToolVersion) -> bool {
+        true
     }
 
     /// Unpack `artifacts`, the files of the artifacts a lock entry records (the
