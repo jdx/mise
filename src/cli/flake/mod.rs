@@ -1,3 +1,4 @@
+mod build;
 mod develop;
 mod resolve;
 mod run;
@@ -5,7 +6,7 @@ mod run;
 use eyre::Result;
 use resolve::Resolve;
 
-/// [experimental] Inspect or run a local flake without installing Nix
+/// [experimental] Inspect, build or run a local flake without installing Nix
 #[derive(Debug, usage_rs::Args)]
 pub(crate) struct Flake {
     #[usage(subcommand)]
@@ -14,6 +15,7 @@ pub(crate) struct Flake {
 
 #[derive(Debug, usage_rs::Subcommands)]
 enum Command {
+    Build(build::Build),
     Develop(develop::Develop),
     Resolve(Resolve),
     Run(run::Run),
@@ -22,6 +24,7 @@ enum Command {
 impl Flake {
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
+            Command::Build(args) => args.run().await,
             Command::Develop(args) => args.run().await,
             Command::Resolve(args) => args.run().await,
             Command::Run(args) => args.run().await,

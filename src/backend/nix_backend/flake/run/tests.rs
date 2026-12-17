@@ -1,3 +1,4 @@
+use super::super::build;
 use super::*;
 use base64::prelude::*;
 use ed25519_dalek::{Signer, SigningKey};
@@ -11,6 +12,10 @@ fn no_fetch(key: &str) -> io::Result<io::Empty> {
 }
 
 fn resolve_app(name: Option<&str>) -> Result<ResolvedInstallable> {
+    resolve(Installable::App(name))
+}
+
+fn resolve(selection: Installable<'_>) -> Result<ResolvedInstallable> {
     let project = tempfile::tempdir()?;
     fs::write(
         project.path().join("flake.nix"),
@@ -26,6 +31,7 @@ fn resolve_app(name: Option<&str>) -> Result<ResolvedInstallable> {
           in {
             apps.x86_64-linux.demo = { type = "app"; program = "${d.bin}/bin/file"; };
             packages.x86_64-linux.demo = throw "app wins";
+            apps.x86_64-linux.missing = { type = "app"; program = "${d.bin}/missing"; };
             apps.x86_64-linux.broken = { type = "app"; };
             packages.x86_64-linux.broken = pkg;
             packages.x86_64-linux.default = pkg;
@@ -39,7 +45,7 @@ fn resolve_app(name: Option<&str>) -> Result<ResolvedInstallable> {
     )?;
     let local = LocalFlake::snapshot(&project.path().canonicalize()?, |_| true)?;
     let inputs = local.fetch(no_fetch)?;
-    Ok(local.resolve_installable(&inputs, "x86_64-linux", Installable::App(name))?)
+    Ok(local.resolve_installable(&inputs, "x86_64-linux", selection)?)
 }
 
 // One synthetic executable with a predictable exit code. Sign the exact
@@ -91,6 +97,38 @@ exit "$text"
     nar
 }
 
+struct Cache {
+    client: Client,
+    files: std::collections::BTreeMap<String, Vec<u8>>,
+}
+
+impl Cache {
+    fn signed(path: &str) -> Result<Self> {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let public = BASE64_STANDARD.encode(key.verifying_key().as_bytes());
+        let client = Client::new(&format!("test:{public}"))?;
+        let nar = archive();
+        let hash = "sha256:0mjfyd1a8ylsn9nskpphbl05karas80r81lbx1s3agp5kdk4rxin";
+        let size = nar.len();
+        let sig = key.sign(format!("1;{path};{hash};{size};").as_bytes());
+        let url = format!("nar/{}.nar", &hash[7..]);
+        let info = format!(
+            "StorePath: {path}\nURL: {url}\nCompression: none\nFileHash: {hash}\n\
+         FileSize: {size}\nNarHash: {hash}\nNarSize: {size}\nReferences: \nSig: test:{}\n",
+            BASE64_STANDARD.encode(sig.to_bytes())
+        );
+        let files = std::collections::BTreeMap::from([
+            (url, nar),
+            (mise_pkg::narinfo_path(path).unwrap(), info.into_bytes()),
+        ]);
+        Ok(Self { client, files })
+    }
+
+    fn fetch(&self, key: &str) -> io::Result<&[u8]> {
+        Ok(&self.files[key])
+    }
+}
+
 #[test]
 fn signed_app_replays_offline_and_rejects_tampering() -> Result<()> {
     let temp = tempfile::Builder::new()
@@ -101,33 +139,20 @@ fn signed_app_replays_offline_and_rejects_tampering() -> Result<()> {
     assert_eq!(resolved.closure.attribute, "packages.x86_64-linux.tool");
     assert!(resolve_app(Some("broken")).is_err());
     let path = &resolved.closure.outputs()["bin"];
-    let key = SigningKey::from_bytes(&[7; 32]);
-    let public = BASE64_STANDARD.encode(key.verifying_key().as_bytes());
-    let client = Client::new(&format!("test:{public}"))?;
-    let nar = archive();
-    let hash = "sha256:0mjfyd1a8ylsn9nskpphbl05karas80r81lbx1s3agp5kdk4rxin";
-    let size = nar.len();
-    let sig = key.sign(format!("1;{path};{hash};{size};").as_bytes());
-    let url = format!("nar/{}.nar", &hash[7..]);
-    let info = format!(
-        "StorePath: {path}\nURL: {url}\nCompression: none\nFileHash: {hash}\n\
-         FileSize: {size}\nNarHash: {hash}\nNarSize: {size}\nReferences: \nSig: test:{}\n",
-        BASE64_STANDARD.encode(sig.to_bytes())
-    );
-    let offline = || stage(&resolved, &root, &client, true, no_fetch);
+    let signed = Cache::signed(path)?;
+    let client = &signed.client;
+    let offline = || stage(&resolved, &root, client, true, no_fetch);
     assert!(offline().is_err());
-    let first = stage(&resolved, &root, &client, false, |key| {
-        if key == url {
-            Ok(nar.as_slice())
-        } else {
-            assert_eq!(key, mise_pkg::narinfo_path(path).unwrap());
-            Ok(info.as_bytes())
-        }
-    })?;
+    let first = stage(&resolved, &root, client, false, |key| signed.fetch(key))?;
     let second = offline()?;
     assert_ne!(first.program, second.program);
     check_invocation(first, 0)?;
     check_invocation(second, 23)?;
+    // A fresh evaluation for build can use a receipt created by run.
+    let package = resolve(Installable::Package("tool"))?;
+    let built = build::realize(&package, "bin", &root, client, true, no_fetch)?;
+    assert!(built.join("bin/file").is_file());
+    assert!(built.starts_with(&root));
     // A real app and package fallbacks share only the signed output.
     // Each replay checks its own program against a fresh relocation.
     for (name, attribute) in [
@@ -138,22 +163,28 @@ fn signed_app_replays_offline_and_rejects_tampering() -> Result<()> {
         let selection = resolve_app(name)?;
         assert_eq!(selection.closure.attribute, attribute);
         assert_eq!(selection.program, resolved.program);
-        check_invocation(stage(&selection, &root, &client, true, no_fetch)?, 0)?;
+        check_invocation(stage(&selection, &root, client, true, no_fetch)?, 0)?;
     }
     // Reject a missing program after replay has populated the prefix.
     let mut missing = resolve_app(Some("demo"))?;
     missing.program = Some(format!("{path}/missing"));
-    assert!(stage(&missing, &root, &client, true, no_fetch).is_err());
-    assert_eq!(root.read_dir()?.count(), 1);
+    assert!(stage(&missing, &root, client, true, no_fetch).is_err());
+    assert_eq!(root.read_dir()?.count(), 2);
     let cache = root.join("runtime");
     let metadata = cache.join(format!(
         "{}.json",
         hex::encode(Sha256::digest(format!("output:{path}")))
     ));
     let original = fs::read_to_string(&metadata)?;
+    // Even an authentic receipt copied under the wrong output must fail.
+    let other = &package.closure.outputs()["out"];
+    let wrong_key = hex::encode(Sha256::digest(format!("output:{other}")));
+    fs::copy(&metadata, cache.join(format!("{wrong_key}.json")))?;
+    assert!(build::realize(&package, "out", &root, client, true, no_fetch).is_err());
     fs::write(&metadata, original.replace("Sig: test:", "Sig: untrusted:"))?;
     assert!(offline().is_err());
-    assert!(stage(&resolved, &root, &client, false, no_fetch).is_err());
+    assert!(stage(&resolved, &root, client, false, no_fetch).is_err());
+    assert!(build::realize(&package, "bin", &root, client, false, no_fetch).is_err());
     fs::write(&metadata, original)?;
     let object = cache
         .join("store")
@@ -164,8 +195,40 @@ fn signed_app_replays_offline_and_rejects_tampering() -> Result<()> {
     fs::write(&file, "tampered")?;
     fs::set_permissions(&file, permissions)?;
     assert!(offline().is_err());
-    assert_eq!(root.read_dir()?.count(), 1);
-    crate::file::remove_all(object)?;
+    assert_eq!(root.read_dir()?.count(), 2);
+    assert!(build::realize(&package, "bin", &root, client, true, no_fetch).is_err());
+    crate::file::remove_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn build_then_run_rechecks_program_and_ignores_modified_destination() -> Result<()> {
+    // Even a signed package cannot authorize an absent app program.
+    let temp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let package = resolve(Installable::Package("tool"))?;
+    let resolved = resolve_app(Some("demo"))?;
+    let signed = Cache::signed(&package.closure.outputs()["bin"])?;
+    let client = &signed.client;
+    let offline = || stage(&resolved, &root, client, true, no_fetch);
+    let built = build::realize(&package, "bin", &root, client, false, |key| {
+        signed.fetch(key)
+    })?;
+    let file = built.join("bin/file");
+    assert!(file.is_file());
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o700))?;
+    fs::write(&file, "tampered")?;
+    let invalid = resolve_app(Some("missing"))?;
+    assert!(stage(&invalid, &root, client, true, no_fetch).is_err());
+    check_invocation(offline()?, 0)?;
+    let restored = build::realize(&package, "bin", &root, client, true, no_fetch)?;
+    assert_ne!(built, restored);
+    assert_eq!(fs::read_to_string(file)?, "tampered");
+    assert!(fs::read_to_string(restored.join("bin/file"))?.starts_with("#!/bin/sh"));
+    assert_eq!(root.read_dir()?.count(), 3);
+    crate::file::remove_all(root)?;
     Ok(())
 }
 

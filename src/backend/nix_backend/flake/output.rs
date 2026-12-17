@@ -6,17 +6,30 @@ use eyre::{Result, ensure, eyre};
 use mise_pkg::nix::{Client, Report};
 use mise_pkg_nix_build::{ClosurePlan, ResolvedInstallable, SubstitutionReceipt};
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 // TempDir alone may leave read-only trees behind on failure.
 pub(super) struct Prefix {
     pub(super) path: PathBuf,
+    retained: bool,
+}
+
+impl Prefix {
+    pub(super) fn retain(mut self, logical: &str) -> Result<()> {
+        // GC discovery only. Never read this marker to authorize a replay.
+        fs::File::create_new(self.path.join(".mise-flake-build"))?.write_all(logical.as_bytes())?;
+        self.retained = true;
+        Ok(())
+    }
 }
 
 impl Drop for Prefix {
     fn drop(&mut self) {
+        if self.retained {
+            return;
+        }
         if let Err(err) = crate::file::remove_all(&self.path) {
             warn!("failed to remove flake prefix: {err}");
         }
@@ -55,16 +68,24 @@ pub(super) fn stage<R: Read>(
     // never an app path, destination, or previously relocated tree.
     let cache = Runtime::open(root, &format!("output:{logical}"))?;
     let receipt = cache.read::<SubstitutionReceipt>()?;
+    let kind = if resolved.program.is_some() {
+        "app"
+    } else {
+        "build"
+    };
     ensure!(
         receipt.is_some() || !offline,
-        "missing signed flake app receipt for {logical} in offline mode"
+        "missing signed flake {kind} receipt for {logical} in offline mode"
     );
     let dir = tempfile::Builder::new()
         .prefix("")
         .rand_bytes(roots::ID_LEN)
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(root)?;
-    let dir = Prefix { path: dir.keep() };
+    let dir = Prefix {
+        path: dir.keep(),
+        retained: false,
+    };
     let prefix = dir.path.join("r");
     private_dir(&prefix)?;
     let (report, pending) = match receipt {

@@ -4679,8 +4679,25 @@ SystemRoot and TEMP.
     example "mise x --secrets GH_TOKEN -- gh release list" help="[experimental] Pass one secret from the project's secrets source"
     complete command type=command
 }
-cmd flake subcommand_required=#true help="[experimental] Inspect or run a local flake without installing Nix" effect=read {
+cmd flake subcommand_required=#true help="[experimental] Inspect, build or run a local flake without installing Nix" effect=read {
     flag "-h --help" help="Print help" action=help builtin=#true
+    cmd build help="[experimental] Build a local flake package from the signed Nix cache" effect=write {
+        long_help #"""
+[experimental] Build a local flake package from the signed Nix cache
+
+Prints the absolute path of a private copy that remains available after
+mise exits. Each invocation creates a fresh copy. Requires a trusted flake
+on Linux or macOS. Missing outputs must be available from cache.nixos.org
+on first use. No local builders, hooks or result links are used.
+"""#
+        flag --output help="Select one derivation output (defaults to out or the sole output)" {
+            arg <NAME>
+        }
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg "[FLAKE]" help="Local directory with an optional #name (defaults to the nearest flake)" required=#false
+        example "mise flake build" help="Get the default package"
+        example "mise flake build .#zlib --output dev" help="Get the development output"
+    }
     cmd develop help="[experimental] Run a command inside a trusted local flake development shell" {
         long_help #"""
 [experimental] Run a command inside a trusted local flake development shell
