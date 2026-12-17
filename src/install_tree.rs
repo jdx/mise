@@ -188,6 +188,14 @@ pub(crate) fn supported_for(target: &PlatformTarget) -> bool {
     !cfg!(windows) || Rule::for_target(target) == Rule::Windows
 }
 
+/// Whether an install on this machine lays its files out as `mise lock` does
+/// for this machine's platform. Not on Windows when `windows_executable_extensions`
+/// differs from its default, by which `mise lock` picks a Windows install's
+/// programs on every host.
+pub(crate) fn host_lays_out_as_locked() -> bool {
+    !cfg!(windows) || crate::backend::static_helpers::windows_extensions_are_default()
+}
+
 /// Whether `mise.lock` gets the digest of what `backend` installs for `tv` on
 /// `target`. Not for a tool with a `postinstall` hook: what the hook changes
 /// would differ from the digest on every check.

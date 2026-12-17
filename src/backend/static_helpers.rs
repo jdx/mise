@@ -592,7 +592,10 @@ pub(crate) fn unpacks_for_windows() -> bool {
 /// the platform it is unpacked for ([`unpacks_for_windows`]): on Windows an
 /// extension `windows_executable_extensions` lists or a shebang, elsewhere an
 /// execute bit. So `mise lock` on Linux picks the same binary for `bin` or
-/// `rename_exe` that an install on Windows picks.
+/// `rename_exe` that an install on Windows picks. Inside [`for_target`] the
+/// setting's default list counts, whatever this machine sets: a digest has to
+/// mean the same on every host, and one whose setting differs does not check
+/// Windows digests ([`windows_extensions_are_default`]).
 pub(crate) fn is_executable(path: &Path) -> bool {
     if !unpacks_for_windows() {
         return file::is_executable(path);
@@ -600,11 +603,50 @@ pub(crate) fn is_executable(path: &Path) -> bool {
     if !path.is_file() {
         return false;
     }
-    if file::has_known_executable_extension(path) {
+    let known = match unpack_target() {
+        Some(_) => has_default_windows_extension(path),
+        None => file::has_known_executable_extension(path),
+    };
+    if known {
         return true;
     }
     READ_CONTENTS.with(|read| read.set(true));
     file::has_shebang(path)
+}
+
+/// The default of `windows_executable_extensions`, lowercase.
+static DEFAULT_WINDOWS_EXTENSIONS: std::sync::LazyLock<std::collections::BTreeSet<String>> =
+    std::sync::LazyLock::new(|| {
+        mise_settings::load_defaults()
+            .map(|defaults| {
+                defaults
+                    .windows_executable_extensions
+                    .iter()
+                    .map(|ext| ext.to_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+
+/// Whether `path` has an extension the default `windows_executable_extensions`
+/// lists.
+fn has_default_windows_extension(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .map_or(String::new(), |ext| ext.to_string_lossy().to_lowercase());
+    DEFAULT_WINDOWS_EXTENSIONS.contains(&ext)
+}
+
+/// Whether this machine's `windows_executable_extensions` counts the same
+/// files as executable as its default, by which `mise lock` lays out every
+/// Windows install ([`is_executable`]).
+pub(crate) fn windows_extensions_are_default() -> bool {
+    let set: std::collections::BTreeSet<String> = crate::config::Settings::get()
+        .windows_executable_extensions
+        .iter()
+        .map(|ext| ext.to_lowercase())
+        .collect();
+    set == *DEFAULT_WINDOWS_EXTENSIONS
 }
 
 /// Whether `path` exists, as the install steps that pick a layout by name ask
@@ -2622,6 +2664,28 @@ mod tests {
     use super::*;
     use crate::toolset::ToolVersionOptions;
     use indexmap::IndexMap;
+
+    /// `mise lock` picks a Windows install's programs by the default
+    /// extensions, whatever this machine's setting says.
+    #[test]
+    fn a_windows_layout_counts_the_default_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "x").unwrap();
+            path
+        };
+        let (exe, ps1, sh, bare) = (file("t.EXE"), file("t.ps1"), file("t.sh"), file("t"));
+        let windows = PlatformTarget::new(crate::platform::Platform::parse("windows-x64").unwrap());
+        for_target(&windows, || {
+            assert!(is_executable(&exe));
+            assert!(is_executable(&ps1));
+            assert!(!is_executable(&sh));
+            assert!(!is_executable(&bare));
+            assert!(unpack_read_contents(), "the bare file's shebang was read");
+        });
+        assert!(windows_extensions_are_default());
+    }
 
     /// A legacy `{version}` in a URL whose text the config-load render escaped still gets the
     /// version, and the escaped text renders back to the data it was.

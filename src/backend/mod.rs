@@ -1824,6 +1824,11 @@ pub trait Backend: Debug + Send + Sync {
         if !install_tree::supported_for(&target) {
             return InstalledTree::NotVerified("not on this platform");
         }
+        if !install_tree::host_lays_out_as_locked() {
+            return InstalledTree::NotVerified(
+                "windows_executable_extensions differs from its default, which tree digests assume",
+            );
+        }
         if tv.request.options().postinstall().is_some() {
             return InstalledTree::NotVerified("it has a postinstall hook");
         }
@@ -1895,6 +1900,7 @@ pub trait Backend: Debug + Send + Sync {
     fn record_install_tree(&self, ctx: &InstallContext, tv: &mut ToolVersion) {
         if !install_tree::enabled(ctx.verify)
             || !Settings::get().lockfile_enabled()
+            || !install_tree::host_lays_out_as_locked()
             || !install_tree::recordable(self, tv, &PlatformTarget::from_current())
         {
             return;
