@@ -500,9 +500,14 @@ impl Config {
             // Each declared root overlays base_config_files, so its request
             // for a short can shadow the monorepo root's own request. Lockfile
             // maintenance needs the root directory as an additional effective
-            // hierarchy so its requests stay live.
+            // hierarchy so its requests stay live. Load it from the root
+            // itself so the result does not depend on where mise runs.
+            let root_config_files = match self.monorepo_root() {
+                Some(root) => load_config_hierarchy(&root, &idiomatic_filenames).await?,
+                None => base_config_files,
+            };
             let root_trs = ToolRequestSetBuilder::new()
-                .with_config_files(base_config_files)
+                .with_config_files(root_config_files)
                 .without_runtime_args()
                 .build(self)
                 .await?;
