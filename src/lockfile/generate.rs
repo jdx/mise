@@ -1359,7 +1359,11 @@ pub async fn generate(
                 actual.ba().full() == ba.full()
                     && actual.version == tv.version
                     && actual.request.options() == tv.request.options()
-                    && actual.request.source() == tv.request.source()
+                    // `mise install tool@version` names a configured tool as an
+                    // argument; with the same version and options it is the
+                    // same tool, and its install is the entry's.
+                    && (actual.request.source() == tv.request.source()
+                        || matches!(actual.request.source(), crate::toolset::ToolSource::Argument))
             })
             .and_then(|actual| {
                 let backend = actual.backend().ok()?;
