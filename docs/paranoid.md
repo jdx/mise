@@ -134,10 +134,10 @@ command. After the session, `cd` into the project makes
 even though you never ran a task.
 
 If you run coding agents in projects you have trusted, turn on the `config`
-category in global config:
+category in global config. `add` keeps any categories you already turned on:
 
 ```sh
-mise settings paranoid=config
+mise settings add paranoid config
 ```
 
 With it, the edit makes the file untrusted, and `mise hook-env` and `mise run`
