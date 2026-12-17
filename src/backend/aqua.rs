@@ -4545,16 +4545,13 @@ impl AquaBackend {
         let opts = AquaOptions::new(&raw_opts);
         let mut srcs =
             Self::srcs_for_platform(pkg, v, &install_path, os().as_ref(), arch().as_ref())?;
+        // A disk image or package keeps the links it ships, and the renames, links,
+        // permissions and launchers below would follow one out of the install.
+        if matches!(format, "dmg" | "pkg") {
+            ensure_layout_within(&install_path, &srcs)?;
+        }
         if let Some(rename) = opts.rename_exe() {
             srcs = Self::rename_installed_links(srcs, rename, &install_path)?;
-        }
-        // A disk image or package keeps the links it ships, and the links, moves and
-        // launchers below would follow a directory link out of the install.
-        if matches!(format, "dmg" | "pkg") {
-            for link in &srcs {
-                ensure_parent_within(&install_path, &link.src)?;
-                ensure_parent_within(&install_path, &link.dst)?;
-            }
         }
         for link in &srcs {
             if link.src != link.dst && link.src.exists() {
@@ -5710,24 +5707,45 @@ async fn artifact_url_exists(url: &str) -> bool {
     HTTP.head(url).await.is_ok() || HTTP.get_async(url).await.is_ok()
 }
 
-/// Fail unless the directory holding `path` is, once links are followed, inside
-/// `root`. The directory may not exist yet: its nearest existing ancestor counts.
-fn ensure_parent_within(root: &Path, path: &Path) -> Result<()> {
+/// Fail unless everything an install does to `srcs` stays inside `root`, once the
+/// links the image ships are followed: the directories holding each source and
+/// destination, a source that is itself a link (a jar's mode is changed), and the
+/// `.mise-bins` directory, which must be neither a link nor outside.
+fn ensure_layout_within(root: &Path, srcs: &[AquaFileLink]) -> Result<()> {
     let real_root = fs::canonicalize(root)?;
-    let mut dir = path.parent();
-    while let Some(candidate) = dir {
-        if fs::symlink_metadata(candidate).is_ok() {
-            let real = fs::canonicalize(candidate)?;
-            if !real.starts_with(&real_root) {
-                bail!(
-                    "{} is outside of {} through a link the image ships",
-                    path.display(),
-                    root.display()
-                );
+    let outside = |path: &Path, what: &str| -> Result<()> {
+        bail!(
+            "{} is outside of {} through a link the image ships ({what})",
+            path.display(),
+            root.display()
+        )
+    };
+    let parent_within = |path: &Path| -> Result<()> {
+        let mut dir = path.parent();
+        while let Some(candidate) = dir {
+            if fs::symlink_metadata(candidate).is_ok() {
+                if !fs::canonicalize(candidate)?.starts_with(&real_root) {
+                    outside(path, "its directory")?;
+                }
+                return Ok(());
             }
-            return Ok(());
+            dir = candidate.parent();
         }
-        dir = candidate.parent();
+        Ok(())
+    };
+    let bins = root.join(MISE_BINS_DIR);
+    if fs::symlink_metadata(&bins).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        outside(&bins, "the bins directory")?;
+    }
+    parent_within(&bins.join("x"))?;
+    for link in srcs {
+        parent_within(&link.src)?;
+        parent_within(&link.dst)?;
+        if fs::symlink_metadata(&link.src).is_ok_and(|meta| meta.file_type().is_symlink())
+            && fs::canonicalize(&link.src).is_ok_and(|real| !real.starts_with(&real_root))
+        {
+            outside(&link.src, "the file")?;
+        }
     }
     Ok(())
 }
@@ -8786,18 +8804,39 @@ no_asset: true
 
     #[cfg(unix)]
     #[test]
-    fn test_ensure_parent_within_refuses_a_link_out_of_the_install() {
+    fn test_ensure_layout_within_refuses_what_leaves_the_install() {
         let dir = tempfile::tempdir().unwrap();
         let install = dir.path().join("install");
         let outside = dir.path().join("outside");
-        std::fs::create_dir_all(&install).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        std::os::unix::fs::symlink(&outside, install.join("bin")).unwrap();
         std::fs::create_dir_all(install.join("real")).unwrap();
-        assert!(ensure_parent_within(&install, &install.join("bin/tool")).is_err());
-        assert!(ensure_parent_within(&install, &install.join("bin/new/tool")).is_err());
-        assert!(ensure_parent_within(&install, &install.join("real/tool")).is_ok());
-        assert!(ensure_parent_within(&install, &install.join("later/tool")).is_ok());
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("file"), b"PK\x03\x04").unwrap();
+        let link = |src: PathBuf, dst: PathBuf| AquaFileLink {
+            src,
+            dst,
+            hard: false,
+            explicit_link: false,
+        };
+        let ok = link(install.join("real/tool"), install.join("later/tool"));
+        assert!(ensure_layout_within(&install, std::slice::from_ref(&ok)).is_ok());
+        // `Applications -> /Applications` style links nothing declared uses are fine.
+        std::os::unix::fs::symlink("/Applications", install.join("Applications")).unwrap();
+        assert!(ensure_layout_within(&install, std::slice::from_ref(&ok)).is_ok());
+
+        // A shipped directory link in front of a source or destination.
+        std::os::unix::fs::symlink(&outside, install.join("bin")).unwrap();
+        let through = link(install.join("bin/tool"), install.join("bin/tool"));
+        assert!(ensure_layout_within(&install, &[through]).is_err());
+
+        // A jar that is a link to a file outside.
+        std::os::unix::fs::symlink(outside.join("file"), install.join("real/tool.jar")).unwrap();
+        let jar = link(install.join("real/tool.jar"), install.join("real/tool"));
+        assert!(ensure_layout_within(&install, &[jar]).is_err());
+        std::fs::remove_file(install.join("real/tool.jar")).unwrap();
+
+        // A shipped `.mise-bins` that is a link.
+        std::os::unix::fs::symlink(&outside, install.join(MISE_BINS_DIR)).unwrap();
+        assert!(ensure_layout_within(&install, std::slice::from_ref(&ok)).is_err());
     }
 
     #[cfg(unix)]
