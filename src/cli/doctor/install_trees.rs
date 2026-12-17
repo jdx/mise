@@ -1,0 +1,231 @@
+//! The `install_trees` section of `mise doctor`: with install verification on,
+//! how each installed tool compares with the `tree` digest mise.lock records
+//! for this platform. It only reads: nothing is reinstalled or written.
+
+use std::sync::Arc;
+
+use crate::config::Config;
+use crate::install_tree::{self, TreeAudit};
+use crate::toolset::Toolset;
+
+/// Why an install that differs from a digest from mise-versions is kept.
+const UNCONFIRMED: &str =
+    "its files differ from a tree digest from mise-versions that no install has confirmed yet";
+
+/// What the check found for one installed version.
+pub(super) struct Checked {
+    tool: String,
+    version: String,
+    audit: TreeAudit,
+}
+
+/// Check every installed version of `ts` against mise.lock, or `None` when
+/// install verification is off.
+pub(super) fn check(config: &Arc<Config>, ts: &Toolset) -> Option<Vec<Checked>> {
+    if !install_tree::enabled(false) {
+        return None;
+    }
+    Some(
+        ts.list_current_installed_versions(config)
+            .into_iter()
+            .map(|(backend, tv)| Checked {
+                tool: backend.ba().to_string(),
+                version: tv.version.clone(),
+                audit: backend.audit_installed_tree(&tv),
+            })
+            .collect(),
+    )
+}
+
+impl Checked {
+    /// The tool and version, as `mise install` takes them.
+    pub(super) fn label(&self) -> String {
+        format!("{}@{}", self.tool, self.version)
+    }
+
+    /// The result as one line of the `install_trees` section.
+    pub(super) fn status(&self) -> String {
+        match &self.audit {
+            TreeAudit::Verified => "verified".to_string(),
+            TreeAudit::NotVerified(why) => format!("not verified: {why}"),
+            TreeAudit::Unconfirmed { .. } => format!("not verified: {UNCONFIRMED}"),
+            TreeAudit::Differs { .. } => "differs from mise.lock".to_string(),
+            TreeAudit::Unreadable { .. } => "cannot be read".to_string(),
+        }
+    }
+
+    /// A problem that makes `mise doctor` fail, for an install that differs.
+    pub(super) fn error(&self) -> Option<String> {
+        let tool = self.label();
+        match &self.audit {
+            TreeAudit::Differs {
+                platform,
+                recorded,
+                actual,
+            } => Some(format!(
+                "{tool}: the installed files differ from mise.lock (tree {recorded} for {platform}, found {actual}); run `mise install` to reinstall it"
+            )),
+            TreeAudit::Unreadable { error, .. } => Some(format!(
+                "{tool}: cannot check the installed files against mise.lock: {error}; run `mise install` to reinstall it"
+            )),
+            _ => None,
+        }
+    }
+
+    /// A warning for an install that differs from a digest no install has
+    /// confirmed, which `mise install` keeps.
+    pub(super) fn warning(&self) -> Option<String> {
+        let TreeAudit::Unconfirmed {
+            platform,
+            recorded,
+            actual,
+        } = &self.audit
+        else {
+            return None;
+        };
+        Some(format!(
+            "{}: the installed files differ from the tree digest mise-versions gave for {platform} ({recorded}, found {actual}), which no install has confirmed; run `mise install --force {}` to reinstall it from its checked artifacts and record its digest",
+            self.label(),
+            self.label(),
+        ))
+    }
+
+    /// The result as one entry of `install_trees` in `mise doctor --json`.
+    pub(super) fn json(&self) -> serde_json::Value {
+        let mut out = match &self.audit {
+            TreeAudit::Verified => serde_json::json!({ "status": "verified" }),
+            TreeAudit::NotVerified(why) => {
+                serde_json::json!({ "status": "not_verified", "reason": why })
+            }
+            TreeAudit::Unconfirmed {
+                platform,
+                recorded,
+                actual,
+            } => serde_json::json!({
+                "status": "not_verified",
+                "reason": UNCONFIRMED,
+                "platform": platform,
+                "recorded": recorded,
+                "actual": actual,
+            }),
+            TreeAudit::Differs {
+                platform,
+                recorded,
+                actual,
+            } => serde_json::json!({
+                "status": "differs",
+                "platform": platform,
+                "recorded": recorded,
+                "actual": actual,
+            }),
+            TreeAudit::Unreadable { platform, error } => serde_json::json!({
+                "status": "differs",
+                "platform": platform,
+                "error": error,
+            }),
+        };
+        out["tool"] = self.tool.clone().into();
+        out["version"] = self.version.clone().into();
+        out
+    }
+}
+
+/// For tests: a result without reading an install.
+#[cfg(test)]
+pub(super) fn checked(tool: &str, version: &str, audit: TreeAudit) -> Checked {
+    Checked {
+        tool: tool.to_string(),
+        version: version.to_string(),
+        audit,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn differs() -> TreeAudit {
+        TreeAudit::Differs {
+            platform: "linux-x64".into(),
+            recorded: "v1-sha256:aa".into(),
+            actual: "v1-sha256:bb".into(),
+        }
+    }
+
+    #[test]
+    fn a_differing_install_is_a_problem() {
+        let c = checked("github:o/r", "1.0.0", differs());
+        assert_eq!(c.status(), "differs from mise.lock");
+        assert_eq!(
+            c.error().unwrap(),
+            "github:o/r@1.0.0: the installed files differ from mise.lock (tree v1-sha256:aa for linux-x64, found v1-sha256:bb); run `mise install` to reinstall it"
+        );
+        assert!(c.warning().is_none());
+        assert_eq!(
+            c.json(),
+            serde_json::json!({
+                "tool": "github:o/r",
+                "version": "1.0.0",
+                "status": "differs",
+                "platform": "linux-x64",
+                "recorded": "v1-sha256:aa",
+                "actual": "v1-sha256:bb",
+            })
+        );
+    }
+
+    #[test]
+    fn an_unreadable_install_is_a_problem() {
+        let c = checked(
+            "github:o/r",
+            "1.0.0",
+            TreeAudit::Unreadable {
+                platform: "linux-x64".into(),
+                error: "permission denied".into(),
+            },
+        );
+        assert!(c.error().unwrap().contains("permission denied"));
+        assert_eq!(c.json()["status"], "differs");
+    }
+
+    #[test]
+    fn an_unconfirmed_digest_only_warns() {
+        let c = checked(
+            "github:o/r",
+            "1.0.0",
+            TreeAudit::Unconfirmed {
+                platform: "linux-x64".into(),
+                recorded: "v1-sha256:aa".into(),
+                actual: "v1-sha256:bb".into(),
+            },
+        );
+        assert!(c.error().is_none());
+        assert!(
+            c.warning()
+                .unwrap()
+                .contains("mise install --force github:o/r@1.0.0")
+        );
+        assert_eq!(c.status(), format!("not verified: {UNCONFIRMED}"));
+        assert_eq!(c.json()["status"], "not_verified");
+        assert_eq!(c.json()["reason"], UNCONFIRMED);
+    }
+
+    #[test]
+    fn verified_and_unchecked_installs_are_listed() {
+        let c = checked("github:o/r", "1.0.0", TreeAudit::Verified);
+        assert_eq!(c.status(), "verified");
+        assert!(c.error().is_none() && c.warning().is_none());
+        assert_eq!(
+            c.json(),
+            serde_json::json!({ "tool": "github:o/r", "version": "1.0.0", "status": "verified" })
+        );
+        let c = checked(
+            "npm:p",
+            "3.0.0",
+            TreeAudit::NotVerified("its backend is not covered"),
+        );
+        assert_eq!(c.status(), "not verified: its backend is not covered");
+        assert_eq!(c.json()["reason"], "its backend is not covered");
+        assert!(c.error().is_none());
+    }
+}

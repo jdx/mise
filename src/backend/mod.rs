@@ -16,7 +16,7 @@ use crate::file::{
 };
 use crate::install_before::release_age_list_window_for_cutoff;
 use crate::install_context::InstallContext;
-use crate::install_tree::{self, InstalledTree};
+use crate::install_tree::{self, InstalledTree, TreeAudit};
 use crate::lockfile::PlatformInfo;
 use crate::platform::Platform;
 use crate::plugins::{PluginType, VERSION_REGEX};
@@ -1820,15 +1820,65 @@ pub trait Backend: Debug + Send + Sync {
         if !install_tree::enabled(ctx.verify) {
             return InstalledTree::NotChecked;
         }
+        let next = if ctx.dry_run {
+            "would reinstall"
+        } else {
+            "reinstalling"
+        };
+        match self.audit_installed_tree(tv) {
+            TreeAudit::Verified => InstalledTree::Verified,
+            TreeAudit::NotVerified(why) => InstalledTree::NotVerified(why),
+            // A mismatch with a digest no install has confirmed does not prove
+            // the files wrong: the list may be. A forced reinstall would remove
+            // a working install before fetching its replacement, so it is kept
+            // and reported instead.
+            TreeAudit::Unconfirmed {
+                platform,
+                recorded,
+                actual,
+            } => {
+                warn!(
+                    "{}: the installed files differ from the tree digest mise-versions gave for {platform} ({recorded}, found {actual}), which no install has confirmed; keeping the install, run `mise install --force` without `--locked` to reinstall it from its checked artifacts and record its digest",
+                    tv.style()
+                );
+                InstalledTree::NotVerified(
+                    "its files differ from a tree digest from mise-versions that no install has confirmed yet",
+                )
+            }
+            TreeAudit::Differs {
+                platform,
+                recorded,
+                actual,
+            } => {
+                warn!(
+                    "{}: the installed files differ from mise.lock (tree {recorded} for {platform}, found {actual}); {next}",
+                    tv.style()
+                );
+                InstalledTree::Differs
+            }
+            TreeAudit::Unreadable { error, .. } => {
+                warn!(
+                    "{}: cannot check the installed files against mise.lock, {next}: {error}",
+                    tv.style()
+                );
+                InstalledTree::Differs
+            }
+        }
+    }
+
+    /// Compare the installed files of `tv` with the digest mise.lock records
+    /// for this platform, whether or not install verification is on, and
+    /// change nothing.
+    fn audit_installed_tree(&self, tv: &ToolVersion) -> TreeAudit {
         let target = PlatformTarget::from_current();
         if !install_tree::supported_for(&target) {
-            return InstalledTree::NotVerified("not on Windows");
+            return TreeAudit::NotVerified("not on Windows");
         }
         if tv.request.options().postinstall().is_some() {
-            return InstalledTree::NotVerified("it has a postinstall hook");
+            return TreeAudit::NotVerified("it has a postinstall hook");
         }
         if !self.records_install_tree(tv) {
-            return InstalledTree::NotVerified("its backend is not covered");
+            return TreeAudit::NotVerified("its backend is not covered");
         }
         let key = self.get_platform_key_for(tv);
         let Some(info) = tv
@@ -1836,56 +1886,41 @@ pub trait Backend: Debug + Send + Sync {
             .get(&key)
             .filter(|info| info.tree.is_some())
         else {
-            return InstalledTree::NotVerified("mise.lock records no tree digest; run `mise lock`");
+            return TreeAudit::NotVerified("mise.lock records no tree digest; run `mise lock`");
         };
-        let next = if ctx.dry_run {
-            "would reinstall"
-        } else {
-            "reinstalling"
-        };
-        let recorded = info.tree.as_deref().unwrap_or_default();
+        let recorded = info.tree.clone().unwrap_or_default();
         let options = install_tree::options_fingerprint(tv);
-        match install_tree::compare(&tv.install_path(), recorded, options.as_deref()) {
+        match install_tree::compare(&tv.install_path(), &recorded, options.as_deref()) {
             // A digest no install has confirmed only says what mise-versions
-            // listed: the install is kept, but not reported as verified.
+            // listed: the install is not reported as verified.
             Ok(install_tree::Comparison::Matches) if info.tree_source.is_some() => {
-                InstalledTree::NotVerified(
+                TreeAudit::NotVerified(
                     "it matches a tree digest from mise-versions that no install has confirmed yet",
                 )
             }
-            Ok(install_tree::Comparison::Matches) => InstalledTree::Verified,
+            Ok(install_tree::Comparison::Matches) => TreeAudit::Verified,
             Ok(install_tree::Comparison::UnknownFormat) => {
-                InstalledTree::NotVerified("mise.lock records a tree digest this mise cannot check")
+                TreeAudit::NotVerified("mise.lock records a tree digest this mise cannot check")
             }
-            Ok(install_tree::Comparison::OtherOptions) => InstalledTree::NotVerified(
+            Ok(install_tree::Comparison::OtherOptions) => TreeAudit::NotVerified(
                 "mise.lock records its tree digest for other tool options; run `mise lock`",
             ),
-            // Nor does a mismatch with one prove the files wrong: the list may
-            // be. A forced reinstall would remove a working install before
-            // fetching its replacement, so it is kept and reported instead.
             Ok(install_tree::Comparison::Differs(actual)) if info.tree_source.is_some() => {
-                warn!(
-                    "{}: the installed files differ from the tree digest mise-versions gave for {key} ({recorded}, found {actual}), which no install has confirmed; keeping the install, run `mise install --force` without `--locked` to reinstall it from its checked artifacts and record its digest",
-                    tv.style()
-                );
-                InstalledTree::NotVerified(
-                    "its files differ from a tree digest from mise-versions that no install has confirmed yet",
-                )
+                TreeAudit::Unconfirmed {
+                    platform: key,
+                    recorded,
+                    actual,
+                }
             }
-            Ok(install_tree::Comparison::Differs(actual)) => {
-                warn!(
-                    "{}: the installed files differ from mise.lock (tree {recorded} for {key}, found {actual}); {next}",
-                    tv.style()
-                );
-                InstalledTree::Differs
-            }
-            Err(err) => {
-                warn!(
-                    "{}: cannot check the installed files against mise.lock, {next}: {err:#}",
-                    tv.style()
-                );
-                InstalledTree::Differs
-            }
+            Ok(install_tree::Comparison::Differs(actual)) => TreeAudit::Differs {
+                platform: key,
+                recorded,
+                actual,
+            },
+            Err(err) => TreeAudit::Unreadable {
+                platform: key,
+                error: format!("{err:#}"),
+            },
         }
     }
 

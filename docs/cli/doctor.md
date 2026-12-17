@@ -17,6 +17,11 @@ directories, the config files, tools, and environment in use, and its settings,
 then lists any problems and warnings with a suggested fix. Exits with status 1
 when it finds a problem. Include this output when you report a bug.
 
+With the experimental `verify_installs` setting on, it also checks each
+installed tool against the `tree` digest mise.lock records for it, and
+reports a tool whose files differ as a problem, without reinstalling it; see
+<https://mise.jdx.dev/dev-tools/mise-lock.html#verifying-installed-tools>.
+
 ## Flags
 - **`-J --json`** — Output in JSON format
 - **`-h --help`** — Print help

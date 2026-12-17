@@ -167,6 +167,32 @@ pub enum InstalledTree {
     Differs,
 }
 
+/// How the files of an installed version compare with the digest `mise.lock`
+/// records for this platform, before anything acts on it: `mise install`
+/// reinstalls what differs, and `mise doctor` only reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TreeAudit {
+    /// The files match the digest `mise.lock` records.
+    Verified,
+    /// The files cannot be checked, for this reason.
+    NotVerified(&'static str),
+    /// The files differ from a digest from mise-versions that no install has
+    /// confirmed, so it is not known which of them is wrong.
+    Unconfirmed {
+        platform: String,
+        recorded: String,
+        actual: String,
+    },
+    /// The files differ from the digest.
+    Differs {
+        platform: String,
+        recorded: String,
+        actual: String,
+    },
+    /// The files cannot be read to compute their digest.
+    Unreadable { platform: String, error: String },
+}
+
 /// What install verification found for each version this process checked,
 /// for [`report`].
 static CHECKED: std::sync::Mutex<Vec<(String, InstalledTree)>> = std::sync::Mutex::new(Vec::new());
