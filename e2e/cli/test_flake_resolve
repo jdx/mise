@@ -25,6 +25,18 @@ cat >flake.nix <<'NIX'
         shellHook = "touch hook-ran";
       };
     in {
+      apps.HOST_SYSTEM.default = {
+        type = "app";
+        program = "${pkg "starter"}/bin/start";
+      };
+      apps.HOST_SYSTEM.demo = {
+        type = "app";
+        program = "${pkg "demo"}/bin/demo";
+      };
+      apps.HOST_SYSTEM.bad = {
+        type = "app";
+        program = "/bin/false";
+      };
       packages.HOST_SYSTEM.default = pkg "flake-tool";
       packages.HOST_SYSTEM.other = pkg "other-tool";
       devShells.HOST_SYSTEM.default = pkg "default-shell";
@@ -44,6 +56,11 @@ assert_fail_contains "MISE_EXPERIMENTAL=0 mise flake resolve" "experimental"
 assert_fail_contains "MISE_SAFE=1 mise flake resolve" "safe mode"
 assert_contains "mise flake resolve" "flake-tool"
 assert_contains "mise flake resolve .#other" "other-tool"
+assert_contains "mise flake resolve --app" "starter/bin/start"
+assert_contains "mise flake resolve .#demo --app --json" "demo/bin/demo"
+assert_contains "mise flake resolve .#other --app" "other-tool/bin/other-tool"
+assert_fail "mise flake resolve .#bad --app"
+assert_fail "mise flake resolve --app --dev-shell"
 assert_contains "mise flake resolve --dev-shell" "default-shell"
 assert_contains "cd src && mise flake resolve .#ci --dev-shell --json" "devShells.$system.ci"
 assert_fail "mise flake resolve .#missing --dev-shell"

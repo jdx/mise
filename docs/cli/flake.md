@@ -16,7 +16,7 @@ description: "[experimental] Inspect a local Nix flake without installing Nix"
 
 ## Subcommands
 
-- [`mise flake resolve [--dev-shell] [--json] [FLAKE]`](/cli/flake/resolve.html)
+- [`mise flake resolve [FLAGS] [FLAKE]`](/cli/flake/resolve.html)
 
 <!-- generated reference navigation -->
 

@@ -4681,9 +4681,9 @@ SystemRoot and TEMP.
 }
 cmd flake subcommand_required=#true help="[experimental] Inspect a local Nix flake without installing Nix" effect=read {
     flag "-h --help" help="Print help" action=help builtin=#true
-    cmd resolve help="[experimental] Resolve a package or development shell to its Nix store paths" effect=read {
+    cmd resolve help="[experimental] Resolve a package, app or development shell to its Nix store paths" effect=read {
         long_help #"""
-[experimental] Resolve a package or development shell to its Nix store paths
+[experimental] Resolve a package, app or development shell to its Nix store paths
 
 Evaluates the local flake and its locked inputs for this host. Prints
 logical output paths without building them or running shell hooks.
@@ -4692,9 +4692,11 @@ inputs are cached outside the project for subsequent offline use.
 Neither flake.lock nor mise.lock is written.
 """#
         flag --dev-shell help="Select a development shell using the nix develop search order"
+        flag --app help="Show the logical program path for a flake app without running it" conflicts=--dev-shell
         flag --json help="Include the selected attribute, system, derivation and all outputs in JSON"
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[FLAKE]" help="Local directory with an optional #name (defaults to the nearest flake)" required=#false
+        example "mise flake resolve .#demo --app" help="Inspect an app"
         example "mise flake resolve" help="Resolve the default package"
         example "mise flake resolve .#ci --dev-shell --json" help="Inspect a named development shell"
     }

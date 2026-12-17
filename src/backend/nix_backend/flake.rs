@@ -20,12 +20,15 @@ pub struct Resolution {
     pub drv_path: String,
     pub outputs: BTreeMap<String, String>,
     pub derivations: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub enum Target {
     Package,
     DevShell,
+    App,
 }
 
 fn system() -> Result<&'static str> {
@@ -85,10 +88,14 @@ pub async fn resolve(config: Arc<Config>, reference: String, target: Target) -> 
             Target::Package => {
                 Installable::Package(if output.is_empty() { "default" } else { output })
             }
+            Target::App => Installable::App((!output.is_empty()).then_some(output)),
             Target::DevShell => Installable::DevShell((!output.is_empty()).then_some(output)),
         };
-        let plan = inputs.installable_closure(root.nar(), root.nar_hash(), system, selection)?;
+        let resolved =
+            inputs.resolve_installable(root.nar(), root.nar_hash(), system, selection)?;
+        let plan = resolved.closure;
         Ok(Resolution {
+            program: resolved.program,
             outputs: plan.outputs().clone(),
             attribute: plan.attribute,
             system: system.to_string(),

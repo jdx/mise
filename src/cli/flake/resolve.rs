@@ -1,6 +1,6 @@
 use eyre::Result;
 
-/// [experimental] Resolve a package or development shell to its Nix store paths
+/// [experimental] Resolve a package, app or development shell to its Nix store paths
 ///
 /// Evaluates the local flake and its locked inputs for this host. Prints
 /// logical output paths without building them or running shell hooks.
@@ -10,6 +10,7 @@ use eyre::Result;
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
+    example("mise flake resolve .#demo --app", help = "Inspect an app"),
     example("mise flake resolve", help = "Resolve the default package"),
     example(
         "mise flake resolve .#ci --dev-shell --json",
@@ -25,6 +26,10 @@ pub(super) struct Resolve {
     #[usage(long)]
     dev_shell: bool,
 
+    /// Show the logical program path for a flake app without running it
+    #[usage(long, conflicts = ["dev_shell"])]
+    app: bool,
+
     /// Include the selected attribute, system, derivation and all outputs in JSON
     #[usage(long)]
     json: bool,
@@ -35,7 +40,9 @@ impl Resolve {
     pub(super) async fn run(self) -> Result<()> {
         use crate::backend::nix_flake::{Target, resolve};
         let config = crate::config::Config::get().await?;
-        let target = if self.dev_shell {
+        let target = if self.app {
+            Target::App
+        } else if self.dev_shell {
             Target::DevShell
         } else {
             Target::Package
@@ -43,6 +50,8 @@ impl Resolve {
         let result = resolve(config, self.reference.unwrap_or_default(), target).await?;
         if self.json {
             miseprintln!("{}", serde_json::to_string_pretty(&result)?);
+        } else if let Some(program) = result.program {
+            miseprintln!("{program}");
         } else {
             for path in result.outputs.values() {
                 miseprintln!("{path}");
