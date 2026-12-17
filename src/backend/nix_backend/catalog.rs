@@ -30,7 +30,7 @@ mod native;
 enum Record {
     Indexed(Box<InstallRecord>),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    Native(mise_pkg::nix::nixpkgs::Tool),
+    Native(std::sync::Arc<mise_pkg::nix::nixpkgs::Tool>),
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
