@@ -1567,6 +1567,16 @@ fn test_untar_error_names_the_hard_link_that_failed() {
     );
 }
 
+fn unavailable(links: &[(&str, &str)]) -> UnavailableSymlinks {
+    links
+        .iter()
+        .map(|(path, target)| {
+            let key = windows_name_key(Path::new(path)).unwrap();
+            (key, (PathBuf::from(path), PathBuf::from(target)))
+        })
+        .collect()
+}
+
 /// A symlink Windows refuses to make becomes a copy of the file it names when that is a file
 /// in the archive, and is left out otherwise.
 #[test]
@@ -1576,7 +1586,7 @@ fn test_unavailable_symlinks_are_copied_from_files_in_the_archive() {
     fs::create_dir_all(root.join("bin")).unwrap();
     fs::write(root.join("bin/real.exe"), "program").unwrap();
     fs::write(tmp.path().join("outside"), "secret").unwrap();
-    let links: Vec<(PathBuf, PathBuf)> = [
+    let links = unavailable(&[
         ("bin/foo.exe", "real.exe"),
         ("bin/sub/bar.exe", "../real.exe"),
         ("alias.exe", "bin/./real.exe"),
@@ -1584,11 +1594,10 @@ fn test_unavailable_symlinks_are_copied_from_files_in_the_archive() {
         ("bin/missing", "nothing.exe"),
         ("bin/up", "../../outside"),
         ("bin/abs", "/etc/passwd"),
-    ]
-    .iter()
-    .map(|(path, target)| (PathBuf::from(path), PathBuf::from(target)))
-    .collect();
-    copy_unavailable_symlinks(&root, &links, u64::MAX);
+        ("loop-a", "loop-b"),
+        ("loop-b", "loop-a"),
+    ]);
+    copy_unavailable_symlinks(&root, &links, u64::MAX).unwrap();
     for copy in ["bin/foo.exe", "bin/sub/bar.exe", "alias.exe"] {
         assert_eq!(
             fs::read_to_string(root.join(copy)).unwrap(),
@@ -1596,12 +1605,96 @@ fn test_unavailable_symlinks_are_copied_from_files_in_the_archive() {
             "{copy}"
         );
     }
-    for missing in ["bin/dir", "bin/missing", "bin/up", "bin/abs"] {
+    for missing in [
+        "bin/dir",
+        "bin/missing",
+        "bin/up",
+        "bin/abs",
+        "loop-a",
+        "loop-b",
+    ] {
         assert!(
             fs::symlink_metadata(root.join(missing)).is_err(),
             "{missing}"
         );
     }
+}
+
+/// A link to another unavailable link is copied from the file that one names, in either
+/// order, and not from a file the other link replaces.
+#[test]
+fn test_unavailable_symlink_chains_are_copied_from_their_last_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("real.exe"), "new").unwrap();
+    // An earlier entry left a file at `b.exe`, which the link at `b.exe` replaces.
+    fs::write(root.join("b.exe"), "old").unwrap();
+    let links = unavailable(&[
+        ("a.exe", "b.exe"),
+        ("b.exe", "c.exe"),
+        ("c.exe", "real.exe"),
+    ]);
+    copy_unavailable_symlinks(root, &links, u64::MAX).unwrap();
+    for copy in ["a.exe", "b.exe", "c.exe"] {
+        assert_eq!(
+            fs::read_to_string(root.join(copy)).unwrap(),
+            "new",
+            "{copy}"
+        );
+    }
+}
+
+/// A long chain is followed once, not once per link.
+#[test]
+fn test_a_long_unavailable_symlink_chain_is_followed_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("end"), "").unwrap();
+    let names: Vec<(String, String)> = (0..2000)
+        .map(|i| {
+            (
+                format!("l{i}"),
+                if i == 1999 {
+                    "end".into()
+                } else {
+                    format!("l{}", i + 1)
+                },
+            )
+        })
+        .collect();
+    let pairs: Vec<(&str, &str)> = names
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let links = unavailable(&pairs);
+    let mut sources = HashMap::new();
+    for key in links.keys() {
+        assert_eq!(
+            link_source(&links, key, &mut sources),
+            Some(PathBuf::from("end"))
+        );
+    }
+    assert_eq!(sources.len(), 2000);
+}
+
+/// Copies past the limit fail the extraction rather than leave a program out.
+#[test]
+fn test_unavailable_symlink_copies_past_the_limit_fail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("real.exe"), "0123456789").unwrap();
+    let links = unavailable(&[("a.exe", "real.exe"), ("b.exe", "real.exe")]);
+    assert!(copy_unavailable_symlinks(root, &links, 15).is_err());
+}
+
+/// Names are compared as NTFS compares them.
+#[test]
+fn test_windows_name_key() {
+    let key = |path: &str| windows_name_key(Path::new(path));
+    assert_eq!(key("./bin/Tool.exe"), key("bin/tool.exe"));
+    assert_eq!(key("bin/ς.exe"), key("bin/σ.exe"));
+    assert_ne!(key("ß"), key("SS"));
+    assert_eq!(key("../x"), None);
 }
 
 #[test]
@@ -1611,42 +1704,4 @@ fn test_resolve_in_archive() {
     assert_eq!(resolve("", "./c"), Some(PathBuf::from("c")));
     assert_eq!(resolve("a", "../../c"), None);
     assert_eq!(resolve("a", "/c"), None);
-}
-
-/// A link to another unavailable link is copied once that one is, in either order.
-#[test]
-fn test_unavailable_symlink_chains_are_copied() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    fs::write(root.join("real.exe"), "program").unwrap();
-    let links: Vec<(PathBuf, PathBuf)> = [
-        ("a.exe", "b.exe"),
-        ("b.exe", "c.exe"),
-        ("c.exe", "real.exe"),
-    ]
-    .iter()
-    .map(|(path, target)| (PathBuf::from(path), PathBuf::from(target)))
-    .collect();
-    copy_unavailable_symlinks(root, &links, u64::MAX);
-    for copy in ["a.exe", "b.exe", "c.exe"] {
-        assert_eq!(
-            fs::read_to_string(root.join(copy)).unwrap(),
-            "program",
-            "{copy}"
-        );
-    }
-}
-
-/// A later archive entry at a queued link's path, in any case, replaces the link.
-#[test]
-fn test_a_later_entry_replaces_an_unavailable_symlink() {
-    let mut links = vec![
-        (PathBuf::from("bin/tool.exe"), PathBuf::from("old.exe")),
-        (PathBuf::from("bin/other.exe"), PathBuf::from("old.exe")),
-    ];
-    forget_unavailable_symlink(&mut links, Path::new("./bin/Tool.exe"));
-    assert_eq!(
-        links,
-        vec![(PathBuf::from("bin/other.exe"), PathBuf::from("old.exe"))]
-    );
 }

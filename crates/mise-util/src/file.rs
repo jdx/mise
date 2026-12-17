@@ -3372,7 +3372,7 @@ fn unpack_tar<R: Read>(
     let root = fs::canonicalize(dest)?;
     let mut saw_appledouble = false;
     let mut copied = 0u64;
-    let mut unavailable_symlinks = Vec::new();
+    let mut unavailable_symlinks = UnavailableSymlinks::new();
     for entry in archive.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.into_owned();
@@ -3381,7 +3381,11 @@ fn unpack_tar<R: Read>(
             saw_appledouble = true;
         }
         // A later entry at the same path replaces the link, as it would a link made.
-        forget_unavailable_symlink(&mut unavailable_symlinks, &path);
+        if !unavailable_symlinks.is_empty()
+            && let Some(key) = windows_name_key(&path)
+        {
+            unavailable_symlinks.remove(&key);
+        }
         if entry.entry_type() != EntryType::Hardlink {
             let summary = unpacker
                 .unpack(&mut entry)
@@ -3392,7 +3396,9 @@ fn unpack_tar<R: Read>(
                 .any(|skipped| matches!(skipped.reason, SkipReason::SymlinkUnavailable))
             {
                 let target = entry.header().link_name().map(|t| t.into_owned());
-                unavailable_symlinks.extend(target.map(|target| (path, target)));
+                if let (Some(target), Some(key)) = (target, windows_name_key(&path)) {
+                    unavailable_symlinks.insert(key, (path, target));
+                }
             }
             continue;
         }
@@ -3435,7 +3441,7 @@ fn unpack_tar<R: Read>(
         &root,
         &unavailable_symlinks,
         copy_limit.saturating_sub(copied),
-    );
+    )?;
     // While every directory is still writable: finishing gives directories their archived
     // modes, and a sidecar in a read-only one could no longer be removed.
     if saw_appledouble {
@@ -3445,82 +3451,111 @@ fn unpack_tar<R: Read>(
     Ok(saw_appledouble)
 }
 
-/// Writes, for each archive path in `links` whose symlink Windows refused to make without
-/// privileges, a copy of the file it links to, when that is a regular file inside the
-/// archive. The install then holds the file the program behind the link would run, and the
-/// files `mise lock` counts for it on any host, where such a link counts as a copy of its
-/// target (`crate::install_tree` in mise). A link to a directory, to nothing or out of the
-/// archive stays missing, as before; mise records no Windows digest for one. Copies stop at
-/// `limit` bytes in all. A link to another such link is copied once that one is, whatever
-/// their order in the archive.
-fn copy_unavailable_symlinks(root: &Path, links: &[(PathBuf, PathBuf)], limit: u64) {
+/// Symlinks Windows refused to make without privileges, by the name Windows gives their path
+/// ([`windows_name_key`]), each with its archive path and link target. A later entry at the
+/// same path drops its link, as it would replace a link made.
+type UnavailableSymlinks = HashMap<String, (PathBuf, PathBuf)>;
+
+/// The archive path `path` as Windows compares names, ignoring case, so that two spellings
+/// of one file are one key. `None` for a path that escapes the archive.
+fn windows_name_key(path: &Path) -> Option<String> {
+    let relative = archive_relative_path(path).ok()?;
+    Some(
+        relative
+            .to_string_lossy()
+            .chars()
+            .map(simple_uppercase)
+            .collect(),
+    )
+}
+
+/// `c` in upper case when that is one character, as NTFS compares names: by a table that
+/// maps each character to one, so `ς` and `σ` are both `Σ` while `ß` stays `ß`.
+fn simple_uppercase(c: char) -> char {
+    let mut upper = c.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(upper), None) => upper,
+        _ => c,
+    }
+}
+
+/// Writes, for each symlink in `links`, a copy of the file it links to, when that is a regular
+/// file inside the archive. The install then holds the file the program behind the link would
+/// run, and the files `mise lock` counts for it on any host, where such a link counts as a
+/// copy of its target (`crate::install_tree` in mise). A link to another such link is copied
+/// from the file that one names, whatever their order in the archive and whatever file was at
+/// its path before. A link to a directory, to nothing, out of the archive or round in a circle
+/// stays missing, as before; mise records no Windows digest for one. A copy that fails, or
+/// would take the copies past `limit` bytes in all, fails the extraction, as a refused hard
+/// link's copy does.
+fn copy_unavailable_symlinks(root: &Path, links: &UnavailableSymlinks, limit: u64) -> Result<()> {
+    let mut sources = HashMap::new();
     let mut copied = 0u64;
-    let mut pending: Vec<&(PathBuf, PathBuf)> = links.iter().collect();
-    loop {
-        let before = pending.len();
-        let mut failures = Vec::new();
-        for link in pending {
-            let (path, target) = link;
-            match copy_unavailable_symlink(root, path, target, limit.saturating_sub(copied)) {
-                Ok(n) => copied = copied.saturating_add(n),
-                Err(err) => failures.push((link, err)),
-            }
-        }
-        if failures.is_empty() {
-            return;
-        }
-        // Repeat while a pass copies something, which may be what a link left names.
-        if failures.len() < before {
-            pending = failures.into_iter().map(|(link, _)| link).collect();
-            continue;
-        }
-        for ((path, target), err) in failures {
+    let mut keys: Vec<&String> = links.keys().collect();
+    keys.sort();
+    for key in keys {
+        let (path, target) = &links[key];
+        let source = link_source(links, key, &mut sources).filter(|source| {
+            check_archive_parents(root, source, false).is_ok()
+                && fs::symlink_metadata(root.join(source)).is_ok_and(|meta| meta.is_file())
+        });
+        let Some(source) = source else {
             debug!(
-                "symlink {} -> {} is unavailable and was not copied: {err}",
+                "symlink {} -> {} is unavailable and names no file in the archive to copy",
                 path.display(),
                 target.display()
             );
+            continue;
+        };
+        let n = copy_hard_link_target(root, path, &source, limit.saturating_sub(copied))
+            .wrap_err_with(|| {
+                format!(
+                    "symlink {} -> {}: Windows does not allow it here, and copying the file it names instead failed",
+                    path.display(),
+                    target.display()
+                )
+            })?;
+        copied = copied.saturating_add(n);
+    }
+    Ok(())
+}
+
+/// The archive path of the file the queued link at `key` stands for: its target, or, when
+/// that is another queued link, the file that one stands for. `None` for a target out of the
+/// archive or a circle of links. `sources` keeps each link's answer, so a chain is followed
+/// once however many links share it.
+fn link_source(
+    links: &UnavailableSymlinks,
+    key: &str,
+    sources: &mut HashMap<String, Option<PathBuf>>,
+) -> Option<PathBuf> {
+    let mut chain = Vec::new();
+    let mut seen = HashSet::new();
+    let mut current = key.to_string();
+    let source = loop {
+        if let Some(known) = sources.get(&current) {
+            break known.clone();
         }
-        return;
-    }
-}
-
-/// Writes a copy of the file the archive's symlink at `path` names by `target`, when that is a
-/// regular file inside the archive. Returns the number of bytes copied.
-fn copy_unavailable_symlink(
-    root: &Path,
-    path: &Path,
-    target: &Path,
-    limit: u64,
-) -> std::io::Result<u64> {
-    let source = path
-        .parent()
-        .and_then(|parent| resolve_in_archive(parent, target))
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "the link points out of the archive",
-            )
-        })?;
-    copy_hard_link_target(root, path, &source, limit)
-}
-
-/// Drops the queued unavailable symlink at the archive path `path`, which a later entry
-/// replaces. Paths are compared as Windows does, ignoring case, since only Windows refuses
-/// symlinks this way.
-fn forget_unavailable_symlink(links: &mut Vec<(PathBuf, PathBuf)>, path: &Path) {
-    let key = |path: &Path| {
-        archive_relative_path(path)
-            .ok()
-            .map(|path| path.to_string_lossy().to_lowercase())
+        if !seen.insert(current.clone()) {
+            break None;
+        }
+        let (path, target) = &links[&current];
+        chain.push(current.clone());
+        let Some(next) = path
+            .parent()
+            .and_then(|parent| resolve_in_archive(parent, target))
+        else {
+            break None;
+        };
+        match windows_name_key(&next) {
+            Some(next_key) if links.contains_key(&next_key) => current = next_key,
+            _ => break Some(next),
+        }
     };
-    if links.is_empty() {
-        return;
+    for link in chain {
+        sources.insert(link, source.clone());
     }
-    let Some(replaced) = key(path) else {
-        return;
-    };
-    links.retain(|(link, _)| key(link).as_ref() != Some(&replaced));
+    source
 }
 
 /// The archive path a symlink in the archive directory `dir` names by `target`, resolving `.`
