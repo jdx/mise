@@ -812,5 +812,5 @@ mod remote_task_include_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

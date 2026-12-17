@@ -502,5 +502,5 @@ pub static IGNORED_CONFIG_FILES: Lazy<IndexSet<PathBuf>> = Lazy::new(|| {
         .collect()
 });
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

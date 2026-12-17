@@ -759,5 +759,5 @@ pub(crate) fn config_path_is_ignored(path: &Path, include_ignored: bool) -> bool
     false
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

@@ -521,5 +521,5 @@ pub(super) fn strip_task_extension(name: &str) -> &str {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

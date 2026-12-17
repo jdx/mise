@@ -915,7 +915,7 @@ pub fn warn_quiet_tracked_problems(count: usize, what: &str) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::fs;
 

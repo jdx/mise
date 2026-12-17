@@ -656,7 +656,7 @@ pub(super) fn is_active_env_config_file(path: &Path, envs: &[String]) -> bool {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::fs;

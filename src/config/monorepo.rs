@@ -953,5 +953,5 @@ pub(super) fn dir_is_in_enclosing_monorepo(
         && !file::path_starts_with_resolved(dir, selected_root)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

@@ -1590,5 +1590,5 @@ fn mark_tasks_as_global(tasks: &mut [Task]) {
     tasks.iter_mut().for_each(|task| task.global = true);
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

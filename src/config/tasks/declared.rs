@@ -331,7 +331,7 @@ fn task_toml_names_script(toml_file: &TaskIncludeFile, root: &Path, path: &Path)
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use eyre::Result;

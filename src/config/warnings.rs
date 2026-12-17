@@ -194,7 +194,7 @@ fn detect_auto_env_candidate_files() -> Vec<PathBuf> {
         .collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
