@@ -40,7 +40,6 @@ run = ["echo first", "echo last"]
 run = "mise run test"
 EOF
 mise generate git-pre-commit --write --hook commit-msg --task check-msg >/dev/null
-# shellcheck disable=SC2016 # the literal "$1" written into the hook
 assert "tail -n1 .git/hooks/commit-msg" 'exec mise run check-msg "$1"'
 git add mise.toml
 assert_succeed "git commit -q -m 'subject line'"

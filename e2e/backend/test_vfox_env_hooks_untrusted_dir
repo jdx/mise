@@ -52,7 +52,6 @@ assert_not_contains "cd pipenv-repo && mise hook-env -s bash" "/pipenv-repo/.ven
 assert_not_contains "cd pipenv-repo && MISE_SAFE=1 mise env" "/pipenv-repo/.venv"
 
 # a directory name the hook puts in a shell command runs nothing
-# shellcheck disable=SC2016
 evil_dir='pipenv-$(touch pwned-pipenv)'
 make_repo "$evil_dir" Pipfile
 echo "pipenv 2024.4.1" >"$evil_dir/.tool-versions"

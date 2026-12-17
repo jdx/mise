@@ -244,7 +244,6 @@ if command -v pwsh >/dev/null; then
   mise completion powershell --tool probe --install 2>pwsh.install
   stub="$(sed -n 's/^installing to //p' pwsh.install)"
   rm -f ../2.0.0/calls-powershell
-  # shellcheck disable=SC2016 # the $ names below are PowerShell's, not bash's
   PACKSLIP_STUB="$stub" pwsh -NoProfile -NonInteractive -Command '
     . $env:PACKSLIP_STUB
     if (Test-Path ../2.0.0/calls-powershell) { throw "the stub ran the tool when it was loaded" }

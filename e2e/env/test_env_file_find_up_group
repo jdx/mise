@@ -78,9 +78,7 @@ rm .env.local
 # Every occurrence still loads in order, so a file between two loads of the same file can expand
 # values from the earlier one.
 mkdir -p repeated
-# shellcheck disable=SC2016
 printf 'BASE=/opt/app\nAFTER=$OUTPUT\n' >repeated/base.env
-# shellcheck disable=SC2016
 printf '{"OUTPUT": "$BASE/out"}\n' >repeated/derived.json
 cat >repeated/mise.toml <<'TOML'
 [env]

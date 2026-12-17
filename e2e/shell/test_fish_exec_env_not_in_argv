@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
 # `mise exec -- fish` re-applies mise's env from `-C` because fish's config files run first and may
 # overwrite what it inherited (see `mise en`, #1697). The values must not be in fish's argv, which
 # any local user can read through ps and /proc.

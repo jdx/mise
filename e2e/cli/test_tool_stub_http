@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2103,SC2016
+# shellcheck disable=SC2103
 
 export MISE_EXPERIMENTAL=1
 # Disable GPG verification to avoid test failures

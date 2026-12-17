@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # `[bootstrap.linux.systemd.units]` and `[bootstrap.macos.launchd.agents]`
 # values are Tera templates rendered against the declaring config's context.
-# shellcheck disable=SC2016
 
 cat <<'EOF' >mise.toml
 [vars]

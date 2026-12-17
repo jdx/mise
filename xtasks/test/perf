@@ -139,7 +139,6 @@ print_performance_warnings() {
 print_performance_table "/dev/stdout"
 
 if [ -v GITHUB_STEP_SUMMARY ]; then
-	# shellcheck disable=SC2016
 	echo '## `xtasks/test/perf`' >>../comment.md
 
 	print_performance_table "../comment.md"

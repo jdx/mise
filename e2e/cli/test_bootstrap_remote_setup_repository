@@ -4,7 +4,6 @@
 # inspects the target and the repository, and shows the plan without writing
 # configuration, recording a connection, or keeping the fetched branch; the
 # real run writes what the dry run showed.
-# shellcheck disable=SC2016
 
 require_cmd git
 

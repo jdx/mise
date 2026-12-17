@@ -55,7 +55,6 @@ cd .. || exit 1
 
 # a template or `$VAR` can name the directory a glob is matched in, a `$` written before a
 # template included, but cannot be part of the glob
-# shellcheck disable=SC2016 # mise expands $SUB, not the shell
 for entry in 'env.d/{{ env.SUB }}/*.env' 'env.d/$SUB/*.env' 'env.d/${{ "SUB" }}/*.env'; do
   cat <<EOS >.mise.toml
 [env]
@@ -66,7 +65,6 @@ EOS
 done
 mkdir -p profiles
 echo "DEV_PROFILE=1" >profiles/dev.env
-# shellcheck disable=SC2016 # mise expands $PROFILE, not the shell
 for entry in 'profiles/{{ env.PROFILE }}.e*' 'profiles/$PROFILE.e*' 'profiles/${{ "PROFILE" }}.e*' 'profiles/${% if true %}PROFILE{% endif %}.e*'; do
   cat <<EOS >.mise.toml
 [env]

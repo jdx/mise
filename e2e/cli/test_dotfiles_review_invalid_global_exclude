@@ -149,7 +149,6 @@ assert_contains "mise dot exclude '~/.codex/solo' 2>&1" 'excluded from capture'
 assert_contains "mise dot include '~/.codex/solo' 2>&1" 'removed exclusion rule'
 
 # the $ is the point: it stays literal
-# shellcheck disable=SC2016
 dollar='~/.codex/price$x'
 echo 'dear' >"$HOME/.codex/price\$x"
 assert_fail "mise dot untrack '$dollar'" 'environment variables are not supported'

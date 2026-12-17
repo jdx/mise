@@ -42,7 +42,6 @@ assert \
 export UNSET_ENV=parent
 export UNSET_TOOLS_ENV=parent
 eval "$(mise hook-env -s bash --force)"
-# shellcheck disable=SC2016
 assert \
   'printf "%s|%s" "${UNSET_ENV-absent}" "${UNSET_TOOLS_ENV-absent}"' \
   "absent|absent"

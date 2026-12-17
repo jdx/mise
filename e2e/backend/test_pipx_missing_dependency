@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
 
 # When a pipx package cannot use uvx, the missing-dependency message must not point at uv,
 # and mise must fail with those instructions rather than a bare ENOENT from `pipx install`.

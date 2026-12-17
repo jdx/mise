@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
 
 # `mise generate task-docs --inject` must not touch the output file when the
 # mise-tasks markers are missing. It used to assume the block started at byte 0,

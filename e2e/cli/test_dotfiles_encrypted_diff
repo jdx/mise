@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # Plaintext diffs and restoration never write plaintext into Git objects.
-# shellcheck disable=SC2016
 require_cmd git
 export MISE_AGE_KEY=AGE-SECRET-KEY-142E7VJ8GUWR94MXDCYQJ7ZTQZRXKQSP9PUJU8HUQJ206QN7QPV4SM5QRL8
 cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'

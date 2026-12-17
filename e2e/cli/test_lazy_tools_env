@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
 
-# shellcheck disable=SC2016
-
 export MISE_SHIMS_DIR="$HOME/.local/share/mise/user-shims"
 
 # The environment `mise env` prints places the shim farms on PATH for lazy

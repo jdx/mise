@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # One recovery journey: independent/offline edits, conflicts, an interrupted
 # pull, undo, and fresh setup on a third machine from ordinary Git history.
-# shellcheck disable=SC2016
 require_cmd git
 export MISE_EXPERIMENTAL=0
 
