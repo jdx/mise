@@ -118,6 +118,27 @@ impl MiseHeaderEntry {
     }
 }
 
+/// Whether `line`, the text after a `#MISE` marker, starts a TOML key assignment, which is
+/// what makes it config rather than a usage directive.
+///
+/// The key is a TOML key path: bare segments, quoted segments, or a dotted mix. The old
+/// `[a-z0-9_.-]+` matched neither a quoted segment nor an uppercase one, so
+/// `tools."http:ruff".version = …` and `env.FOO = "bar"` were not recognised
+/// as config at all — they were dropped here and then handed to the usage
+/// parser, which is where the `KdlError` warning came from.
+/// Whitespace is allowed around the dots (TOML's `dot-sep = ws %x2E ws`) but
+/// not in place of them, which is what keeps usage directives out: a
+/// `flag "--jobs" default="4"` reaches a quote before it can reach the `=`.
+/// Nothing has to follow the `=`: a key with no value is still config, and
+/// the TOML parser is what says so. Skipping `deny_net=` here ran the task
+/// without the restriction and without a message.
+pub(super) fn is_header_key_assignment(line: &str) -> bool {
+    regex!(
+        r#"^\s*(?:[A-Za-z0-9_-]+|"(?:[^"\\]|\\.)*"|'[^']*')(?:\s*\.\s*(?:[A-Za-z0-9_-]+|"(?:[^"\\]|\\.)*"|'[^']*'))*\s*="#
+    )
+    .is_match(line)
+}
+
 /// Split the `#MISE` (and `//MISE`, `::MISE`, `# [MISE]`) header lines of a task
 /// script into logical TOML entries.
 ///
@@ -137,20 +158,6 @@ pub(super) fn scan_mise_header_entries(body: &str) -> Vec<MiseHeaderEntry> {
     // was suppressed from the usage text *and* never became config: it set
     // nothing and said nothing.
     let header_regex = regex!(r"^(?:#|//|::|--)\s*(?:MISE|\[MISE\]) (.*)$");
-    // A TOML key path: bare segments, quoted segments, or a dotted mix. The old
-    // `[a-z0-9_.-]+` matched neither a quoted segment nor an uppercase one, so
-    // `tools."http:ruff".version = …` and `env.FOO = "bar"` were not recognised
-    // as config at all — they were dropped here and then handed to the usage
-    // parser, which is where the `KdlError` warning came from.
-    // Whitespace is allowed around the dots (TOML's `dot-sep = ws %x2E ws`) but
-    // not in place of them, which is what keeps usage directives out: a
-    // `flag "--jobs" default="4"` reaches a quote before it can reach the `=`.
-    // Nothing has to follow the `=`: a key with no value is still config, and
-    // the TOML parser is what says so. Skipping `deny_net=` here ran the task
-    // without the restriction and without a message.
-    let entry_regex = regex!(
-        r#"^\s*(?:[A-Za-z0-9_-]+|"(?:[^"\\]|\\.)*"|'[^']*')(?:\s*\.\s*(?:[A-Za-z0-9_-]+|"(?:[^"\\]|\\.)*"|'[^']*'))*\s*=[^\n]*$"#
-    );
     let mut entries: Vec<MiseHeaderEntry> = vec![];
     let mut open: Option<(MiseHeaderEntry, TomlOpenState)> = None;
     for (i, line) in body.lines().enumerate() {
@@ -175,7 +182,7 @@ pub(super) fn scan_mise_header_entries(body: &str) -> Vec<MiseHeaderEntry> {
             }
             continue;
         }
-        if entry_regex.is_match(content) {
+        if is_header_key_assignment(content) {
             let mut state = TomlOpenState::default();
             state.feed(content);
             let entry = MiseHeaderEntry {

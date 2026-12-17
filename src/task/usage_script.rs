@@ -1,6 +1,6 @@
 //! Reading a usage spec from a task script's `#USAGE` comments or its `usage` field.
 
-use super::file_task::scan_mise_header_entries;
+use super::file_task::{is_header_key_assignment, scan_mise_header_entries};
 use crate::config::{self, SettingsExt};
 use crate::env_diff::EnvMap;
 use crate::file;
@@ -344,15 +344,6 @@ pub(super) fn extract_usage_from_comments(full: &str) -> String {
 fn scan_usage_comments(full: &str) -> (String, Vec<usize>) {
     let usage_regex = regex!(r"^(?:#|//|::|--)\s*(?:(USAGE|MISE)|\[(USAGE|MISE)\])(.*)$");
     let blank_comment_regex = regex!(r"^(?:#|//|::|--)\s*$");
-    // The same key path `scan_mise_header_entries` looks for. Both markers now
-    // allow whitespace after the comment character, so the entry ranges below
-    // already cover the ordinary shapes; this stays as the backstop for lines
-    // that only the marker here matches (it does not require a space after
-    // `MISE`), so such a line is dropped rather than handed to the usage
-    // parser. Keep the two key-path patterns identical.
-    let mise_header_regex = regex!(
-        r#"^\s*(?:[A-Za-z0-9_-]+|"(?:[^"\\]|\\.)*"|'[^']*')(?:\s*\.\s*(?:[A-Za-z0-9_-]+|"(?:[^"\\]|\\.)*"|'[^']*'))*\s*="#
-    );
     // Continuation lines of a multi-line `#MISE key=[...]` entry are config, not
     // usage text, even though they don't look like `key=value` on their own.
     let header_entries = scan_mise_header_entries(full);
@@ -373,7 +364,12 @@ fn scan_usage_comments(full: &str) -> (String, Vec<usize>) {
                 .or_else(|| captures.get(2))
                 .map_or("", |m| m.as_str());
             let content = captures.get(3).map_or("", |m| m.as_str());
-            if marker == "MISE" && mise_header_regex.is_match(content.trim()) {
+            // The key path `scan_mise_header_entries` looks for. Both markers allow whitespace
+            // after the comment character, so the entry ranges above already cover the ordinary
+            // shapes; this is the backstop for lines that only the marker here matches (it does
+            // not require a space after `MISE`), so such a line is dropped rather than handed to
+            // the usage parser.
+            if marker == "MISE" && is_header_key_assignment(content.trim()) {
                 continue;
             }
             usage.push(content.trim());
