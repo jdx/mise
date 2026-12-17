@@ -974,7 +974,8 @@ fn holds_incoming(
     let (Some(path), Some(incoming)) = (located.path(), upstream.files.get(branch_path)) else {
         return false;
     };
-    super::apply::live_object(repo, path).is_ok_and(|live| live.as_ref() == Some(incoming))
+    super::apply::live_object(repo, path)
+        .is_ok_and(|live| super::apply::same_object(&live, &Some(incoming.clone())))
 }
 
 fn repository_conflict(status: &mut SyncStatus, error: &eyre::Report) {
