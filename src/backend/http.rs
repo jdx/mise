@@ -1695,9 +1695,17 @@ impl Backend for HttpBackend {
         BackendType::Http
     }
 
-    fn configured_lock_url(&self, tv: &ToolVersion, target: &PlatformTarget) -> Option<String> {
+    fn configured_lock_url(
+        &self,
+        tv: &ToolVersion,
+        target: &PlatformTarget,
+        run_commands: bool,
+    ) -> Option<String> {
         let raw_opts = tv.request.options();
         let opts = HttpOptions::new(&raw_opts);
+        if !run_commands && opts.url_for_target(target)?.contains("exec(") {
+            return None;
+        }
         self.lock_url_for_target(&opts, tv, target)
             .map(|(_, url)| url)
     }

@@ -590,8 +590,14 @@ pub trait Backend: Debug + Send + Sync {
 
     /// The URL this request would lock on `target`, when the backend can tell
     /// from its options alone, without a request. A recorded entry for another
-    /// URL is stale: it is resolved again rather than reused.
-    fn configured_lock_url(&self, _tv: &ToolVersion, _target: &PlatformTarget) -> Option<String> {
+    /// URL is stale: it is resolved again rather than reused. With
+    /// `run_commands` false, a URL that only a command can tell is `None`.
+    fn configured_lock_url(
+        &self,
+        _tv: &ToolVersion,
+        _target: &PlatformTarget,
+        _run_commands: bool,
+    ) -> Option<String> {
         None
     }
 
@@ -604,7 +610,8 @@ pub trait Backend: Debug + Send + Sync {
         key: &str,
         locked: Option<&PlatformInfo>,
     ) -> Option<eyre::Report> {
-        let configured = self.configured_lock_url(tv, target)?;
+        // A check runs offline and must not run the config's commands.
+        let configured = self.configured_lock_url(tv, target, false)?;
         let locked = locked?.url.as_deref()?;
         if static_helpers::is_lock_url(Some(locked), &configured) {
             return None;
@@ -613,8 +620,8 @@ pub trait Backend: Debug + Send + Sync {
             "{}@{}: the locked url on {key} is {}, but the config sets {}; run `mise lock` to update it",
             tv.ba().short,
             tv.version,
-            static_helpers::lock_url(locked),
-            static_helpers::lock_url(&configured),
+            mise_util::redactions::strip_credentials_in_value(locked),
+            mise_util::redactions::strip_credentials_in_value(&configured),
         ))
     }
 

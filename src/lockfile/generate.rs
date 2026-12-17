@@ -421,7 +421,7 @@ fn names_configured_url(
     info: &PlatformInfo,
 ) -> bool {
     backend
-        .configured_lock_url(tv, &PlatformTarget::new(platform.clone()))
+        .configured_lock_url(tv, &PlatformTarget::new(platform.clone()), true)
         .is_none_or(|url| crate::backend::static_helpers::is_lock_url(info.url.as_deref(), &url))
 }
 

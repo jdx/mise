@@ -14,13 +14,10 @@ tar czf srv/tool-a-1.0.0.tar.gz -C pkg bin
 printf '#!/bin/sh\necho B\n' >pkg/bin/mytool
 tar czf srv/tool-b-1.0.0.tar.gz -C pkg bin
 
-(cd srv && exec python3 -m http.server 18942 --bind 127.0.0.1 >/dev/null 2>&1) &
-SERVER_PID=$!
-trap 'kill $SERVER_PID' EXIT
-sleep 1
+start_http_server --dir srv
 
 write_config() {
-  printf '[tools]\n"http:mytool" = { version = "1.0.0", url = "http://127.0.0.1:18942/tool-%s-{{ version }}.tar.gz" }\n' "$1" >mise.toml
+  printf '[tools]\n"http:mytool" = { version = "1.0.0", url = "http://127.0.0.1:%s/tool-%s-{{ version }}.tar.gz" }\n' "$HTTP_PORT" "$1" >mise.toml
 }
 
 write_config a
@@ -29,7 +26,7 @@ assert_contains "cat mise.lock" "tool-a-1.0.0.tar.gz"
 assert "mise lock --check --platform $PLATFORM >/dev/null && echo ok" "ok"
 
 write_config b
-assert_fail "mise lock --check --platform $PLATFORM" "the locked url on $PLATFORM is http://127.0.0.1:18942/tool-a-1.0.0.tar.gz"
+assert_fail "mise lock --check --platform $PLATFORM" "the locked url on $PLATFORM is http://127.0.0.1:$HTTP_PORT/tool-a-1.0.0.tar.gz"
 assert_contains "mise lock --dry-run --platform $PLATFORM" "url changed"
 
 mise lock --platform "$PLATFORM"
