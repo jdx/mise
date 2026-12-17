@@ -121,8 +121,10 @@ If you cache installs anyway, the experimental
 [`verify_installs`](/dev-tools/mise-lock.html#verifying-installed-tools)
 setting checks restored tools against digests `mise.lock` records and
 reinstalls any whose files differ. It covers the `github`, `gitlab`,
-`forgejo` and `aqua` backends so far. An `aqua` platform that installs from a
-`platforms.<target>.url` fallback is not covered yet.
+`forgejo`, `aqua` and `http` backends so far. An `aqua` platform that
+installs from a `platforms.<target>.url` fallback is not covered yet. An
+`http` tool with `shared_extraction = true`, or whose URL file name does not
+say the archive format and has no `format` option, is not covered.
 
 ## GitLab CI {#gitlab-ci}
 

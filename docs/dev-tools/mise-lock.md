@@ -841,7 +841,9 @@ mise asks only about an artifact with a sha256 checksum, an `https` URL on
 `github.com`, on `gitlab.com`, on `codeberg.org` or `code.forgejo.org`, or on
 a host the [aqua registry](https://github.com/aquaproj/aqua-registry)
 downloads from, and no login or headers of its own (such as the http backend's
-`headers` option). A GitLab or Forgejo release can link to another host; that
+`headers` option). An `http` artifact is never listed, because an install
+names it after the URL it is redirected to, which a list cannot say; `mise lock`
+downloads it. A GitLab or Forgejo release can link to another host; that
 URL is listed only when its own host is one of those. A self-hosted GitLab or
 Forgejo is not. Neither is a Forgejo asset that has only an `/attachments/`
 API URL, such as a default Codeberg release's, which `mise lock` downloads. The GitHub token a release download sends does not count, so
@@ -905,13 +907,15 @@ digest again.
 
 Some tools are not covered and are reported as not verified:
 
-- Backends other than `github`, `gitlab`, `forgejo` and `aqua`. An `aqua`
-  platform that installs from a `platforms.<target>.url` fallback is not
-  covered yet, and an `aqua` DMG or PKG needs a macOS `mise lock` run to get
-  its digest: other hosts have no native tool to unpack it and record only the
-  checksum. Release-archive backends such as `http` and `packslip` are
-  planned; package-manager backends such as `npm` and `pipx` and source
-  builds can't be checked this way.
+- Backends other than `github`, `gitlab`, `forgejo`, `aqua` and `http`.
+  An `aqua` platform that installs from a `platforms.<target>.url` fallback
+  is not covered yet, and an `aqua` DMG or PKG needs a macOS `mise lock` run
+  to get its digest: other hosts have no native tool to unpack it and record
+  only the checksum. An `http` tool with `shared_extraction = true`, or
+  whose URL file name does not say the archive format and has no `format`
+  option, is not covered. `s3` and `packslip` are planned;
+  package-manager backends such as `npm` and `pipx` and source builds can't
+  be checked this way.
 - Tools with a `postinstall` hook, since the hook changes the files.
 - Windows, and Windows entries in `mise.lock`.
 - Entries locked with the deprecated

@@ -488,7 +488,8 @@ async fn record_install_tree(
         }
         crate::file::remove_all(&dest)?;
         let artifacts =
-            download_locked_artifacts(&tv.request, info, &dir.path().join("artifacts")).await?;
+            download_locked_artifacts(&tv.request, &target, info, &dir.path().join("artifacts"))
+                .await?;
         backend.unpack_artifacts(&tv, &target, &artifacts, &dest)?;
         eyre::Ok((crate::install_tree::digest(&dest)?, None))
     };
@@ -565,7 +566,10 @@ async fn listed_install_tree(
 ) -> Option<String> {
     // The URL check only sees github.com downloads; a tool of an excluded
     // repository may download from another host, and stays private there too.
-    if !may_ask_for_lists(info)
+    // An http install may name its download after a redirect, which a list of
+    // the artifact's entries cannot say.
+    if backend.ba().backend_type() == crate::backend::backend_type::BackendType::Http
+        || !may_ask_for_lists(info)
         || mise_util::versions_host::backend_excluded(&backend.ba().full_without_opts())
     {
         return None;
@@ -2597,6 +2601,7 @@ async fn download_artifact(
 /// ([`crate::install_tree`]).
 pub(crate) async fn download_locked_artifacts(
     tr: &crate::toolset::ToolRequest,
+    target: &PlatformTarget,
     info: &PlatformInfo,
     dir: &std::path::Path,
 ) -> Result<Vec<std::path::PathBuf>> {
@@ -2631,12 +2636,18 @@ pub(crate) async fn download_locked_artifacts(
         };
         // Each in a directory of its own, so that two artifacts of the same
         // name do not overwrite each other.
-        let path = dir.join(index.to_string()).join(
+        let mut path = dir.join(index.to_string()).join(
             crate::backend::static_helpers::get_filename_from_url(&recorded),
         );
         crate::file::create_dir_all(path.parent().unwrap())?;
+        let mut effective = None;
         match local_artifact(Some(tr), &url)? {
             Some(local) => crate::file::copy(&local, &path)?,
+            // An http install names its download after the URL it was
+            // redirected to, so the unpack has to as well.
+            None if tr.ba().backend_type() == crate::backend::backend_type::BackendType::Http => {
+                effective = download_with_effective_filename(&url, &path, headers).await?;
+            }
             None => download_artifact(&url, url_api.as_deref(), headers, &path).await?,
         }
         crate::hash::ensure_checksum(&path, hash, None, algorithm).wrap_err_with(|| {
@@ -2645,9 +2656,40 @@ pub(crate) async fn download_locked_artifacts(
                 what: LOCKED_CHECKSUM.to_string(),
             }
         })?;
+        if let Some(name) = effective
+            .as_deref()
+            .and_then(|name| crate::backend::http::locked_artifact_name(tr, target, &path, name))
+        {
+            let renamed = path.with_file_name(name);
+            std::fs::rename(&path, &renamed)?;
+            path = renamed;
+        }
         paths.push(path);
     }
     Ok(paths)
+}
+
+/// Download `url` to `path` as an http install does, and return the file name
+/// of the URL it ended up at after redirects.
+async fn download_with_effective_filename(
+    url: &str,
+    path: &std::path::Path,
+    headers: Option<&DownloadHeaders>,
+) -> Result<Option<String>> {
+    let metadata = match headers {
+        Some(DownloadHeaders::Client(headers)) if !headers.is_empty() => {
+            let headers = crate::http::with_host_auth(&reqwest::Url::parse(url)?, headers)?;
+            crate::http::HTTP
+                .download_file_with_headers_metadata(url, path, &headers, None)
+                .await?
+        }
+        _ => {
+            crate::http::HTTP
+                .download_file_with_metadata(url, path, None)
+                .await?
+        }
+    };
+    Ok(metadata.effective_filename)
 }
 
 /// Download `url` to `path` with `headers`, through the downloader that sends
