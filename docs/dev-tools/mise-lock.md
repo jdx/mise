@@ -960,11 +960,16 @@ checked only when nothing else writes there:
   the deprecated `go.set_gopath`, which puts `GOPATH` there.
 
 What `go install` put in the install before you turned this on stays there:
-commands in its `bin`, a module cache in `pkg/mod`, or a `GOPATH` directory.
-When the installed files then differ from `mise.lock`, mise does not reinstall
-go, which would delete them: `mise install`, and `mise install --dry-run`,
-fail and name them. Move them out, or run `mise install --force go` to
-replace the install.
+commands in its `bin`, a module cache, or a `GOPATH` directory. mise lists
+what the Go archive brought when it unpacks it, and anything else in the
+install, wherever it is, is kept: when the installed files differ from
+`mise.lock`, mise does not reinstall go, which would delete them.
+`mise install`, and `mise install --dry-run`, fail and name them. Move them
+out, or run `mise install --force go` to replace the install. A go that an
+earlier mise installed has no such list, so a mismatch in it always needs
+`--force`. A reinstall removes the old go before the new one is fetched,
+so a failed download leaves no go until a later install succeeds, and a
+`go install` writing into the install at that moment loses what it wrote.
 
 ```toml
 [settings]

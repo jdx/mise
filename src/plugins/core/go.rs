@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -170,7 +171,8 @@ impl GoPlugin {
             .unwrap_or_default()
             .to_string_lossy();
         pr.set_message(format!("extract {tarball}"));
-        unpack(tarball_path, &tv.install_path(), cfg!(windows), Some(pr))
+        unpack(tarball_path, &tv.install_path(), cfg!(windows), Some(pr))?;
+        write_archive_files(&tv.install_path())
     }
 
     fn verify(&self, tv: &ToolVersion, pr: &dyn SingleReport) -> eyre::Result<()> {
@@ -426,57 +428,54 @@ impl Backend for GoPlugin {
         None
     }
 
-    /// What `go install` and module downloads may have put in the install,
-    /// before verification was turned on or through a `GOBIN` or `GOPATH`
-    /// mise could not see: commands in `bin` the Go archive does not ship,
-    /// the module cache a `GOPATH` here keeps in `pkg`, and anything at the
-    /// top that is not part of a Go archive, such as the `packages` directory
-    /// `go.set_gopath` fills or a `GOPATH` of the user's. A tree mismatch
-    /// fails rather than deleting them.
-    /// A directory it cannot read counts as kept: what is in it is unknown.
+    /// What is in the install that the Go archive did not bring, as listed in
+    /// [`ARCHIVE_FILES`] when it was unpacked: commands `go install` put in
+    /// `bin`, a `GOPATH` and its module cache, the `packages` directory
+    /// `go.set_gopath` fills, wherever they are. A tree mismatch fails rather
+    /// than deleting them. An install with no list, from before mise wrote
+    /// one, and a directory it cannot read count as kept: what is in them is
+    /// unknown.
     fn install_tree_kept_files(&self, tv: &ToolVersion) -> Option<String> {
         let install = tv.install_path();
-        let mut unreadable = Vec::new();
-        let mut names = |dir: &Path, label: &str| -> Vec<String> {
-            let entries = match std::fs::read_dir(dir) {
-                Ok(entries) => entries,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return vec![],
-                Err(_) => {
-                    unreadable.push(format!("whatever is in {label}"));
-                    return vec![];
+        let Ok(listed) = file::read_to_string(install.join(ARCHIVE_FILES)) else {
+            return Some(
+                "anything added to it, which mise cannot tell apart from Go's own files in an install it made before listing them"
+                    .to_string(),
+            );
+        };
+        let listed: HashSet<&str> = listed.lines().collect();
+        let mut kept = Vec::new();
+        let mut walk = walkdir::WalkDir::new(&install)
+            .min_depth(1)
+            .follow_links(false)
+            .sort_by_file_name()
+            .into_iter();
+        while let Some(entry) = walk.next() {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    let place = err
+                        .path()
+                        .and_then(|path| path.strip_prefix(&install).ok())
+                        .map(slash_path)
+                        .filter(|path| !path.is_empty())
+                        .unwrap_or_else(|| "the install".to_string());
+                    kept.push(format!("whatever is in {place}"));
+                    continue;
                 }
             };
-            let mut names = Vec::new();
-            for entry in entries {
-                match entry {
-                    Ok(entry) => names.push(entry.file_name().to_string_lossy().into_owned()),
-                    Err(_) => unreadable.push(format!("whatever is in {label}")),
-                }
+            let path = slash_path(entry.path().strip_prefix(&install).unwrap_or(entry.path()));
+            if entry.depth() == 1 && crate::install_tree::is_mise_record_name(&path) {
+                continue;
             }
-            names.sort();
-            names.dedup();
-            names
-        };
-        let top = names(&install, "the install");
-        let bin = names(&install.join("bin"), "bin");
-        let commands = archive_commands(&tv.version);
-        let mut kept: Vec<String> = top
-            .into_iter()
-            .filter(|name| !ARCHIVE_TOP.contains(&name.as_str()) && !name.starts_with(".mise"))
-            .collect();
-        kept.extend(
-            bin.into_iter()
-                .filter(|name| !commands.contains(&name.as_str()))
-                .map(|name| format!("bin/{name}")),
-        );
-        unreadable.dedup();
-        kept.extend(unreadable);
-        kept.extend(
-            ["pkg/mod", "pkg/sumdb"]
-                .into_iter()
-                .filter(|path| install.join(path).exists())
-                .map(str::to_string),
-        );
+            if !listed.contains(path.as_str()) {
+                if entry.file_type().is_dir() {
+                    walk.skip_current_dir();
+                }
+                kept.push(path);
+            }
+        }
+        kept.dedup();
         if kept.is_empty() {
             return None;
         }
@@ -541,46 +540,37 @@ impl Backend for GoPlugin {
     }
 }
 
-/// The commands the Go archive of `version` has in `bin`: `godoc` too
-/// before Go 1.13.
-fn archive_commands(version: &str) -> &'static [&'static str] {
-    let mut parts = version.split('.').map(|part| {
-        part.chars()
-            .take_while(char::is_ascii_digit)
-            .collect::<String>()
-            .parse::<u64>()
-    });
-    match (parts.next(), parts.next()) {
-        (Some(Ok(1)), Some(Ok(minor))) if minor < 13 => &["go", "gofmt", "godoc"],
-        _ => &["go", "gofmt"],
+/// The file in a Go install, beside mise's other records of it, that lists
+/// what its archive brought: every file, link and directory, by its path
+/// below the install, one a line.
+pub(crate) const ARCHIVE_FILES: &str = ".mise-go-files";
+
+/// Lists what the archive just unpacked in `install` brought, in
+/// [`ARCHIVE_FILES`].
+fn write_archive_files(install: &Path) -> Result<()> {
+    let mut paths = Vec::new();
+    for entry in walkdir::WalkDir::new(install)
+        .min_depth(1)
+        .follow_links(false)
+        .sort_by_file_name()
+    {
+        let entry = entry?;
+        let path = slash_path(entry.path().strip_prefix(install)?);
+        if entry.depth() == 1 && crate::install_tree::is_mise_record_name(&path) {
+            continue;
+        }
+        paths.push(path);
     }
+    paths.push(String::new());
+    file::write(install.join(ARCHIVE_FILES), paths.join("\n"))
 }
 
-/// What a Go archive has at its top, in any release since Go 1.
-const ARCHIVE_TOP: &[&str] = &[
-    "AUTHORS",
-    "CONTRIBUTING.md",
-    "CONTRIBUTORS",
-    "LICENSE",
-    "PATENTS",
-    "README",
-    "README.md",
-    "SECURITY.md",
-    "VERSION",
-    "api",
-    "bin",
-    "codereview.cfg",
-    "doc",
-    "favicon.ico",
-    "go.env",
-    "include",
-    "lib",
-    "misc",
-    "pkg",
-    "robots.txt",
-    "src",
-    "test",
-];
+fn slash_path(path: &Path) -> String {
+    path.components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
 
 /// `key` as `go` would get it: from the config's `[env]`, when it has been
 /// resolved, from the environment mise started in, or from the file
@@ -622,10 +612,12 @@ fn go_config_dir() -> Option<PathBuf> {
     if cfg!(target_os = "macos") {
         return Some(home()?.join("Library/Application Support"));
     }
-    configured_env("XDG_CONFIG_HOME")
-        .filter(|dir| Path::new(dir).is_absolute())
-        .map(PathBuf::from)
-        .or_else(|| Some(home()?.join(".config")))
+    // Go uses no file when XDG_CONFIG_HOME is relative.
+    match configured_env("XDG_CONFIG_HOME") {
+        Some(dir) if Path::new(&dir).is_absolute() => Some(PathBuf::from(dir)),
+        Some(_) => None,
+        None => Some(home()?.join(".config")),
+    }
 }
 
 /// `key` in a file `go env -w` wrote: one `KEY=value` a line.
@@ -946,61 +938,55 @@ mod tests {
     }
 
     #[test]
-    fn commands_go_install_added_are_kept_from_a_reinstall() {
+    fn what_the_archive_did_not_bring_is_kept_from_a_reinstall() {
         let backend = GoPlugin::new();
         let request = ToolRequest::new(backend.ba().clone(), "1.23.4", ToolSource::Unknown)
             .expect("valid go request");
         let mut tv = ToolVersion::new(request, "1.23.4".to_string());
         let dir = tempfile::tempdir().unwrap();
-        tv.install_path = Some(dir.path().to_path_buf());
-        std::fs::create_dir_all(dir.path().join("bin")).unwrap();
-        for name in ["go", "gofmt"] {
-            std::fs::write(dir.path().join("bin").join(name), "").unwrap();
-        }
-        assert_eq!(backend.install_tree_kept_files(&tv), None);
-        // The archive's own files and mise's records are not kept.
+        let install = dir.path();
+        tv.install_path = Some(install.to_path_buf());
+        let write = |path: &str| {
+            std::fs::create_dir_all(install.join(path).parent().unwrap()).unwrap();
+            std::fs::write(install.join(path), "").unwrap();
+        };
         for path in [
-            "src/fmt/print.go",
+            "bin/go",
+            "bin/gofmt",
+            "misc/README",
             "pkg/tool/x",
             "VERSION",
-            ".mise-install.toml",
         ] {
-            std::fs::create_dir_all(dir.path().join(path).parent().unwrap()).unwrap();
-            std::fs::write(dir.path().join(path), "").unwrap();
+            write(path);
         }
+        // An install from before the list is all kept.
+        assert!(backend.install_tree_kept_files(&tv).is_some());
+        write(".mise-install.toml");
+        write_archive_files(install).unwrap();
         assert_eq!(backend.install_tree_kept_files(&tv), None);
-        // Go 1.23 ships no godoc, so one in its bin is the user's.
-        std::fs::write(dir.path().join("bin/godoc"), "").unwrap();
-        assert_eq!(
-            backend.install_tree_kept_files(&tv).as_deref(),
-            Some("bin/godoc")
-        );
-        std::fs::remove_file(dir.path().join("bin/godoc")).unwrap();
-        std::fs::write(dir.path().join("bin/gopls"), "").unwrap();
-        for path in ["packages", "gopath/bin", "pkg/mod/cache"] {
-            std::fs::create_dir_all(dir.path().join(path)).unwrap();
+        // A changed archive file is not kept, so a reinstall repairs it.
+        std::fs::write(install.join("VERSION"), "changed").unwrap();
+        std::fs::remove_file(install.join("misc/README")).unwrap();
+        assert_eq!(backend.install_tree_kept_files(&tv), None);
+        for path in [
+            "bin/gopls",
+            "misc/bin/gopls",
+            "pkg/gopath/pkg/mod/x",
+            ".mise-tools/x",
+        ] {
+            write(path);
         }
         assert_eq!(
             backend.install_tree_kept_files(&tv).as_deref(),
-            Some("gopath, packages, bin/gopls, pkg/mod")
+            Some(".mise-tools, bin/gopls, misc/bin, pkg/gopath")
         );
-        for i in 0..6 {
-            std::fs::write(dir.path().join(format!("bin/tool{i}")), "").unwrap();
+        for i in 0..3 {
+            write(&format!("bin/tool{i}"));
         }
         assert_eq!(
             backend.install_tree_kept_files(&tv).as_deref(),
-            Some("gopath, packages, bin/gopls, bin/tool0, bin/tool1 and 5 more")
+            Some(".mise-tools, bin/gopls, bin/tool0, bin/tool1, bin/tool2 and 2 more")
         );
-    }
-
-    #[test]
-    fn godoc_is_an_archive_command_only_before_go_1_13() {
-        for version in ["1.12.17", "1.4", "1.12rc1"] {
-            assert!(archive_commands(version).contains(&"godoc"), "{version}");
-        }
-        for version in ["1.13", "1.23.4", "1.30.0", "2.0.0", "tip"] {
-            assert!(!archive_commands(version).contains(&"godoc"), "{version}");
-        }
     }
 
     #[test]

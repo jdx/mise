@@ -22,7 +22,8 @@
 //! Fields end with a NUL byte and records with a newline. Paths are relative to
 //! the install directory and joined with `/`. The files mise writes at the top
 //! of the install directory as its records of the install (`.mise-install.toml`,
-//! `.mise.published-at`, `.mise.checksum`, `.mise-additional-assets.toml`) are
+//! `.mise.published-at`, `.mise.checksum`, `.mise-additional-assets.toml`,
+//! `.mise-go-files`) are
 //! left out when they are plain, non-executable files. Anything else is recorded,
 //! whatever its name: `.mise-bins`, or a `.mise-env` an artifact brings.
 //! Every other file is recorded: unpacking removes the AppleDouble sidecars
@@ -373,12 +374,18 @@ fn collect(
 /// `.mise-bins` holds links on PATH, so it counts too. A backend that comes to
 /// record digests ([`crate::backend::Backend::records_install_tree`]) adds the
 /// state files its install writes here.
-const MISE_RECORDS: [&str; 4] = [
+const MISE_RECORDS: [&str; 5] = [
     crate::install_layout::record::RECEIPT_FILE,
     crate::backend::release_dates::MARKER,
     crate::toolset::install_state::CHECKSUM_FILE,
     crate::backend::github::ADDITIONAL_ASSETS_STATE_FILENAME,
+    crate::plugins::core::go::ARCHIVE_FILES,
 ];
+
+/// Whether `name`, at the top of an install, is one of mise's records of it.
+pub(crate) fn is_mise_record_name(name: &str) -> bool {
+    MISE_RECORDS.contains(&name)
+}
 
 /// The nonce a packslip install writes. Only in a packslip install, which
 /// holds its statement: the same name in another backend's install is a file

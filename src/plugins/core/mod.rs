@@ -18,7 +18,7 @@ mod deno;
 mod dotnet;
 mod elixir;
 mod erlang;
-mod go;
+pub(crate) mod go;
 mod java;
 mod node;
 pub(crate) mod python;
