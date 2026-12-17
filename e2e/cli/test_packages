@@ -57,6 +57,9 @@ test-lib = "*"
 TOML
   assert_fail_contains "env MISE_LOCKFILE=0 mise install" "native packages require lockfile"
   assert_fail "test -f mise.lock"
+  assert_fail_contains "mise install" "set lockfile = true in config"
+  assert_fail "test -f mise.local.lock"
+  printf '\n[settings]\nlockfile = true\n' >>mise.toml
   assert_fail "mise lock --minimum-release-age 2020-01-01"
   assert_fail "mise install --minimum-release-age 2020-01-01"
   assert_fail "mise lock --check"
@@ -81,6 +84,44 @@ TOML
   assert_contains "cat mise.local.lock" "test-lib"
   assert_succeed "mise lock --check"
 )
+
+# Global packages stay out of the project's portable pins. Explicit
+# cross-platform requests still lock native packages for this host alone.
+mkdir -p separate global
+printf '[packages]\ntest-lib = "*"\n' >global/config.toml
+printf '[packages]\nexample = ">=1"\n' >separate/mise.toml
+assert_succeed "env MISE_CONFIG_DIR='$PWD/global' mise --cd separate lock --platform linux-x64,linux-arm64,macos-x64,macos-arm64"
+assert_not_contains "cat separate/mise.lock" "test-lib"
+assert_succeed "mise --cd separate lock --check"
+cp separate/mise.lock original.lock
+sed 's/lockfile_version = 7/lockfile_version = 5/' original.lock >separate/mise.lock
+assert_fail_contains "mise --cd separate lock --check" "native packages require lockfile revision 7"
+sed 's/version = "1.0"/version = "0.5"/g' original.lock >separate/mise.lock
+assert_fail_contains "mise --cd separate lock --check" "locked Conda version"
+assert_succeed "mise --cd separate lock --check --platform windows-x64"
+
+# The child environment also distinguishes locks for an inherited overlay.
+mkdir -p envs/app
+printf '[packages]\ntest-lib = "*"\n' >envs/mise.local.toml
+printf '[packages]\nexample = "*"\n' >envs/app/mise.dev.toml
+printf '[packages]\nbase-lib = "*"\n' >envs/app/mise.prod.toml
+assert_succeed "env MISE_ENV=dev mise --cd envs/app lock --local"
+assert_succeed "env MISE_ENV=prod mise --cd envs/app lock --local"
+assert_contains "cat envs/app/mise.dev.local.lock" "example"
+assert_not_contains "cat envs/app/mise.prod.local.lock" "example"
+assert_succeed "env MISE_ENV=dev mise --cd envs/app lock --local --check"
+cat >envs/mise.toml <<'TOML'
+monorepo_root = true
+[monorepo]
+lockfile = true
+config_roots = ["app"]
+TOML
+assert_succeed "env MISE_ENV=dev mise --cd envs lock --local"
+assert_contains "cat envs/mise.dev.local.lock" "app/project"
+assert_succeed "test -f envs/app/mise.prod.local.lock"
+assert_succeed "env MISE_ENV=prod mise --cd envs lock --local"
+assert_contains "cat envs/mise.prod.local.lock" "app/project"
+assert_not_contains "cat envs/mise.prod.local.lock" "example"
 
 mkdir -p mono/.mise/conf.d mono/packages/api
 : >mono/packages/api/mise.toml
@@ -144,14 +185,31 @@ assert_not_contains "cat mise.lock" "$PWD"
 assert_contains "mise pkg ls" "conda:example@1.0"
 assert_contains "mise pkg why base-lib" "transitive"
 assert_succeed "mise lock --check"
-assert_succeed "mise install --locked"
+assert_succeed "mise install --dry-run-code"
+# A stricter cutoff must preserve existing pins with fresh and cached metadata.
+cp mise.lock pinned.lock
+assert_succeed "mise lock --minimum-release-age 2020-01-01"
+assert_succeed "mise install --locked --minimum-release-age 2020-01-01"
+assert_succeed "mise lock --minimum-release-age 2020-01-01"
+assert_succeed "cmp pinned.lock mise.lock"
 assert_succeed "mise install --dry-run-code"
 assert_succeed "env MISE_SAFE=1 mise x -- true"
 prefix=$(mise x -- printenv CMAKE_PREFIX_PATH)
 records="$(dirname "$(dirname "$prefix")")/records.json"
 assert_succeed "test -f '$records'"
-echo '{' >"$records"
+unlink "$records"
+assert_fail "mise install --dry-run-code"
+assert_fail "test -e '$records'"
 assert_succeed "mise install --locked"
+assert_succeed "mise install --dry-run-code"
+echo '[]' >"$records"
+assert_fail "mise install --dry-run-code"
+assert_succeed "mise install --locked"
+assert_succeed "mise x -- true"
+echo '{' >"$records"
+assert_fail "mise install --dry-run-code"
+assert_succeed "mise install --locked"
+assert_succeed "mise install --dry-run-code"
 assert_succeed "mise x -- true"
 echo damaged >"$prefix/include/example.h"
 assert_fail "mise install --dry-run-code"
@@ -354,6 +412,8 @@ assert_not_contains "cd other && mise pkg ls" "example"
 assert_contains "mise run //app:check" "child-visible"
 assert_contains "cd app && mise run check-lib" "file-task-visible"
 assert_contains "mise run //app:check-lib" "file-task-visible"
+assert_contains "cd app && mise run '$PWD/app/.mise/tasks/check-lib'" "file-task-visible"
+assert_contains "mise run '$PWD/app/.mise/tasks/check-lib'" "file-task-visible"
 
 # Included TOML tasks use the same base lock when loaded from root or child.
 cat >>app/mise.toml <<'TOML'
@@ -399,6 +459,75 @@ assert_contains "cd app && mise pkg ls --task //app:check" "base-lib"
 assert_succeed "mise pkg rm base-lib"
 assert_succeed "mise lock --check"
 assert_succeed "mise install --monorepo --locked"
+
+# A direct script uses the same package overlay as the named task, even
+# when the only package requirement is in TOML.
+cd "$fixtures/scripts-only"
+cat >.mise/tasks/overlay-only <<'SH'
+#!/usr/bin/env bash
+test -f "$PKG_CONFIG_PATH/base-lib.pc" && echo overlay-visible
+SH
+chmod +x .mise/tasks/overlay-only
+cat >>mise.toml <<'TOML'
+[tasks.check-lib]
+packages = { base-lib = "*" }
+[tasks.overlay-only]
+packages = { base-lib = "*" }
+TOML
+assert_succeed "mise lock"
+assert_succeed "mise install --locked"
+assert_contains "mise run check-lib" "file-task-visible"
+assert_contains "mise run '$PWD/.mise/tasks/check-lib'" "file-task-visible"
+assert_contains "mise run overlay-only" "overlay-visible"
+assert_contains "mise run '$PWD/.mise/tasks/overlay-only'" "overlay-visible"
+
+# Shared task locks must be valid for a teammate without local overrides.
+cd "$fixtures/workspace"
+cat >>app/mise.local.toml <<'TOML'
+[tasks.check]
+packages = { base-lib = "*" }
+run = 'echo local-check'
+TOML
+cat >>app/mise.toml <<'TOML'
+[tasks.shared]
+packages = { test-lib = "*" }
+run = 'echo shared-check'
+TOML
+cat >>app/mise.local.toml <<'TOML'
+[tasks.shared]
+packages = { base-lib = "*" }
+run = 'echo local-shared'
+TOML
+assert_succeed "mise lock"
+assert_contains "cat mise.lock" "app/task://app:shared"
+assert_succeed "mise lock --local"
+assert_contains "cat mise.local.lock" "app/task://app:shared"
+assert_succeed "cd app && mise lock --check"
+assert_succeed "mise install --monorepo --locked"
+assert_contains "mise run //app:shared" "local-shared"
+mv app/mise.local.toml app/disabled.toml
+assert_succeed "mise lock --check"
+assert_succeed "mise install --monorepo --locked"
+assert_contains "mise run //app:shared" "shared-check"
+
+# A local TOML overlay on a shared script belongs only in the local lock.
+cd "$fixtures/scripts-only"
+printf '[tasks.check-lib]\npackages = { example = "*" }\n' >mise.local.toml
+assert_succeed "mise lock"
+assert_not_contains "cat mise.lock" "example"
+assert_succeed "mise lock --local"
+assert_contains "cat mise.local.lock" "example"
+assert_succeed "mise install --locked"
+assert_contains "mise run '$PWD/.mise/tasks/check-lib'" "file-task-visible"
+mv mise.local.toml disabled.toml
+assert_succeed "mise lock --check"
+assert_succeed "mise install --locked"
+
+# A teammate's global package cannot enter the shared task lock.
+mkdir -p "$fixtures/global-only"
+printf '[packages]\nexample = "*"\n' >"$fixtures/global-only/config.toml"
+assert_succeed "env MISE_CONFIG_DIR='$fixtures/global-only' mise lock"
+assert_not_contains "cat mise.lock" "example"
 
 cd "$fixtures/project"
 # The config file determines global scope, even with a project overlay.
