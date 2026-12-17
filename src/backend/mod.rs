@@ -1882,6 +1882,15 @@ pub trait Backend: Debug + Send + Sync {
                 )
             }
             Ok(install_tree::Comparison::Differs(actual)) => {
+                if let Some(kept) = self.install_tree_kept_files(tv) {
+                    warn!(
+                        "{}: the installed files differ from mise.lock (tree {recorded} for {key}, found {actual}), but a reinstall would delete {kept}; move them out of {}, or run `mise install --force {}` to replace the install",
+                        tv.style(),
+                        display_path(tv.install_path()),
+                        tv.ba().short,
+                    );
+                    return InstalledTree::Refused;
+                }
                 warn!(
                     "{}: the installed files differ from mise.lock (tree {recorded} for {key}, found {actual}); {next}",
                     tv.style()
@@ -2010,6 +2019,14 @@ pub trait Backend: Debug + Send + Sync {
     /// packages live there. A mismatch would reinstall the tool and delete
     /// them. `None` when it is checked.
     fn install_tree_unchecked(&self, _tv: &ToolVersion) -> Option<&'static str> {
+        None
+    }
+
+    /// Files in the install of `tv` that the user, not the artifact, put
+    /// there, such as commands a package manager installed, said as a short
+    /// list; `None` when there are none. A tree mismatch then fails the
+    /// install instead of reinstalling, which would delete them.
+    fn install_tree_kept_files(&self, _tv: &ToolVersion) -> Option<String> {
         None
     }
 

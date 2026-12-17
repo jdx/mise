@@ -52,10 +52,20 @@ assert_contains "cat '$node_path/README.md'" "changed"
 # Nor is go while GOBIN is its `bin`, as mise sets it by default.
 # shellcheck disable=SC2016
 assert_contains "mise install 2>&1" 'is not verified: `go install` writes into its bin'
-# Nor when GOBIN is set to it by hand.
+# Nor when GOBIN is set to it by hand, through a version link, or in [env].
 go_path=$(mise where go)
-# shellcheck disable=SC2016
-assert_contains "GOBIN='$go_path/bin' MISE_GO_SET_GOBIN=0 mise install 2>&1" 'is not verified: `go install` writes into its bin'
+assert_contains "GOBIN='$go_path/bin' MISE_GO_SET_GOBIN=0 mise install 2>&1" "is not verified: GOBIN is inside it"
+test -L "$(dirname "$go_path")/1.23"
+assert_contains "GOBIN='$(dirname "$go_path")/1.23/bin' MISE_GO_SET_GOBIN=0 mise install 2>&1" "is not verified: GOBIN is inside it"
+assert_contains "GOPATH='$go_path/gopath' MISE_GO_SET_GOBIN=0 mise install 2>&1" "is not verified: GOPATH is inside it"
+cp mise.toml mise.toml.orig
+cat <<EOF >>mise.toml
+
+[env]
+GOBIN = "$go_path/bin"
+EOF
+assert_contains "MISE_GO_SET_GOBIN=0 mise install 2>&1" "is not verified: GOBIN is inside it"
+mv mise.toml.orig mise.toml
 
 # With GOBIN elsewhere, go matches, and `--verify` repairs a changed file.
 assert_contains "MISE_GO_SET_GOBIN=0 mise install 2>&1" "1 installed tool matches mise.lock"
@@ -64,3 +74,13 @@ echo changed >>"$go_path/VERSION"
 assert_contains "MISE_VERIFY_INSTALLS=0 MISE_GO_SET_GOBIN=0 mise install --verify 2>&1" "the installed files differ from mise.lock"
 assert_not_contains "cat '$go_path/VERSION'" "changed"
 assert_contains "mise x -- go version" "go1.23.4"
+
+# A command `go install` put in go's bin before verification was turned on is
+# not deleted: the install fails instead, until it is moved or `--force` is
+# given.
+printf '#!/bin/sh\n' >"$go_path/bin/gopls"
+chmod +x "$go_path/bin/gopls"
+assert_fail_contains "MISE_GO_SET_GOBIN=0 mise install" "a reinstall would delete bin/gopls"
+assert "test -x '$go_path/bin/gopls' && echo kept" "kept"
+MISE_GO_SET_GOBIN=0 mise install --force go
+assert_contains "MISE_GO_SET_GOBIN=0 mise install 2>&1" "1 installed tool matches mise.lock"

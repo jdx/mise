@@ -181,6 +181,11 @@ pub enum InstalledTree {
     NotVerified(&'static str),
     /// The files differ from the digest, or cannot be read.
     Differs,
+    /// The files differ from the digest, but a reinstall would delete files
+    /// the user put in the install
+    /// ([`crate::backend::Backend::install_tree_kept_files`]): the install
+    /// fails instead of replacing them.
+    Refused,
 }
 
 /// What install verification found for each version this process checked,

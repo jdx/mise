@@ -400,20 +400,59 @@ impl Backend for GoPlugin {
 
     /// Not while `go install` writes into the install: mise points `GOBIN`
     /// at its `bin` unless `go.set_gobin` is `false` or `GOBIN` is set
-    /// elsewhere, and `go.set_gopath` points `GOPATH` into it. A reinstall
-    /// would delete what was installed there.
+    /// elsewhere, `go.set_gopath` points `GOPATH` into it, and a `GOBIN` or
+    /// `GOPATH` the user set (in the environment or `[env]`) may lead there
+    /// too, through a link included. A reinstall would delete what was
+    /// installed there.
     fn install_tree_unchecked(&self, tv: &ToolVersion) -> Option<&'static str> {
         let settings = Settings::get();
         if settings.go.set_gopath {
             return Some("go.set_gopath puts GOPATH, and what `go install` writes, in it");
         }
-        let install_path = tv.install_path();
-        let gobin_inside = env::PRISTINE_ENV
-            .get("GOBIN")
-            .is_some_and(|gobin| Path::new(gobin).starts_with(&install_path));
-        (sets_gobin(&settings) || gobin_inside).then_some(
-            "`go install` writes into its bin; set go.set_gobin = false, or GOBIN elsewhere, to verify it",
-        )
+        if sets_gobin(&settings) {
+            return Some(
+                "`go install` writes into its bin; set go.set_gobin = false, or GOBIN elsewhere, to verify it",
+            );
+        }
+        let install = tv.install_path();
+        if go_env("GOBIN").is_some_and(|gobin| leads_into(Path::new(&gobin), &install)) {
+            return Some("GOBIN is inside it, so `go install` writes into it");
+        }
+        if go_env("GOPATH")
+            .is_some_and(|gopath| std::env::split_paths(&gopath).any(|p| leads_into(&p, &install)))
+        {
+            return Some("GOPATH is inside it, so `go install` writes into it");
+        }
+        None
+    }
+
+    /// Commands in `bin` that the Go archive does not ship, and the
+    /// `packages` directory `go.set_gopath` fills: what `go install` put there
+    /// before verification was turned on, or through a `GOBIN` mise could not
+    /// see. A tree mismatch fails rather than deleting them.
+    fn install_tree_kept_files(&self, tv: &ToolVersion) -> Option<String> {
+        let install = tv.install_path();
+        let mut kept: Vec<String> = std::fs::read_dir(install.join("bin"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| !ARCHIVE_COMMANDS.contains(&name.as_str()))
+            .map(|name| format!("bin/{name}"))
+            .collect();
+        kept.sort();
+        if install.join("packages").exists() {
+            kept.push("packages".to_string());
+        }
+        if kept.is_empty() {
+            return None;
+        }
+        let shown = kept.len().min(5);
+        let mut list = kept[..shown].join(", ");
+        if kept.len() > shown {
+            list.push_str(&format!(" and {} more", kept.len() - shown));
+        }
+        Some(list)
     }
 
     /// Only from the default mirror: one the user configured is not sent.
@@ -467,6 +506,48 @@ impl Backend for GoPlugin {
             ..Default::default()
         })
     }
+}
+
+/// The commands a Go archive has in `bin` (`godoc` until Go 1.13).
+const ARCHIVE_COMMANDS: &[&str] = &["go", "gofmt", "godoc"];
+
+/// `key` as `go` would get it: from the config's `[env]`, when it has been
+/// resolved, or else from the environment mise started in.
+fn go_env(key: &str) -> Option<String> {
+    crate::config::Config::maybe_get()
+        .and_then(|config| {
+            config
+                .env_results_cached()
+                .and_then(|results| results.env.get(key).map(|(value, _)| value.clone()))
+        })
+        .or_else(|| env::PRISTINE_ENV.get(key).cloned())
+        .filter(|value| !value.is_empty())
+}
+
+/// `path` with every link resolved, as far as it exists: a directory that
+/// is yet to be made is resolved through its nearest existing parent.
+fn resolve_path(path: &Path) -> PathBuf {
+    let mut existing = path;
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(resolved) = std::fs::canonicalize(existing) {
+            return rest.iter().rev().fold(resolved, |p, name| p.join(name));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+/// Whether `path`, an absolute path, is `install` or inside it once links
+/// on either side are resolved: a version link such as `installs/go/1`
+/// leads into the install it points at.
+fn leads_into(path: &Path, install: &Path) -> bool {
+    path.is_absolute() && resolve_path(path).starts_with(resolve_path(install))
 }
 
 /// Whether mise sets `GOBIN` to the active Go install's `bin`: with
@@ -723,6 +804,59 @@ mod tests {
             // The tree is recorded either way.
             assert!(backend.install_tree_skipped(&tv).is_none());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_leads_into_the_install_through_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = dir.path().join("installs/go/1.23.4");
+        std::fs::create_dir_all(install.join("bin")).unwrap();
+        std::os::unix::fs::symlink(&install, dir.path().join("installs/go/1")).unwrap();
+        for path in [
+            install.join("bin"),
+            dir.path().join("installs/go/1/bin"),
+            // Not made yet: resolved through the parent that exists.
+            dir.path().join("installs/go/1/gopath/bin"),
+            dir.path().join("installs/go/1.23.4/../1.23.4/bin"),
+        ] {
+            assert!(leads_into(&path, &install), "{}", path.display());
+        }
+        for path in [
+            dir.path().join("gobin"),
+            dir.path().join("installs/go/1.23"),
+        ] {
+            assert!(!leads_into(&path, &install), "{}", path.display());
+        }
+        assert!(!leads_into(Path::new("bin"), &install));
+    }
+
+    #[test]
+    fn commands_go_install_added_are_kept_from_a_reinstall() {
+        let backend = GoPlugin::new();
+        let request = ToolRequest::new(backend.ba().clone(), "1.23.4", ToolSource::Unknown)
+            .expect("valid go request");
+        let mut tv = ToolVersion::new(request, "1.23.4".to_string());
+        let dir = tempfile::tempdir().unwrap();
+        tv.install_path = Some(dir.path().to_path_buf());
+        std::fs::create_dir_all(dir.path().join("bin")).unwrap();
+        for name in ["go", "gofmt"] {
+            std::fs::write(dir.path().join("bin").join(name), "").unwrap();
+        }
+        assert_eq!(backend.install_tree_kept_files(&tv), None);
+        std::fs::write(dir.path().join("bin/gopls"), "").unwrap();
+        std::fs::create_dir(dir.path().join("packages")).unwrap();
+        assert_eq!(
+            backend.install_tree_kept_files(&tv).as_deref(),
+            Some("bin/gopls, packages")
+        );
+        for i in 0..6 {
+            std::fs::write(dir.path().join(format!("bin/tool{i}")), "").unwrap();
+        }
+        assert_eq!(
+            backend.install_tree_kept_files(&tv).as_deref(),
+            Some("bin/gopls, bin/tool0, bin/tool1, bin/tool2, bin/tool3 and 3 more")
+        );
     }
 
     #[test]

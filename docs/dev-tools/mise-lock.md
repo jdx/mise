@@ -954,8 +954,15 @@ checked only when nothing else writes there:
   sets `GOBIN` to the install's `bin`, unless `GOBIN` is already set to
   another directory. Set
   [`go.set_gobin = false`](/configuration/settings.html#go.set_gobin), or
-  `GOBIN` outside the install, to check it. With the deprecated
-  `go.set_gopath`, `GOPATH` is inside the install too, and go is not checked.
+  `GOBIN` outside the install, to check it. It is not checked while a `GOBIN`
+  or `GOPATH` from the environment or `[env]` leads into the install, through
+  a version link such as `installs/go/1.23` too, or with the deprecated
+  `go.set_gopath`, which puts `GOPATH` there.
+
+Commands that `go install` put in go's `bin` before you turned this on stay
+there. When the installed files then differ from `mise.lock`, mise does not
+reinstall go, which would delete them: `mise install` fails and names them.
+Move them out, or run `mise install --force go` to replace the install.
 
 ```toml
 [settings]
