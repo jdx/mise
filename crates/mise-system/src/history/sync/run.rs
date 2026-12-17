@@ -871,10 +871,21 @@ fn prepare(
         });
         plans.retain(|plan| !uncaptured_deletion(&roots, set, &uncaptured, plan));
         for (path, object) in shared {
+            let local_mode = roots.locate(path).path().map_or_else(
+                || Ok(local_manifest.file_permissions(path, Some(object))),
+                |local| {
+                    super::apply::saved_permissions(
+                        repo,
+                        heads.local.as_deref(),
+                        path,
+                        Some(object),
+                        local,
+                    )
+                },
+            )?;
             if reconcile::is_gitlink(Some(object))
                 || !eligible(&roots, set, &exclude, path)
-                || local_manifest.file_permissions(path, Some(object))
-                    == set.manifest.file_permissions(path, Some(object))
+                || local_mode == set.manifest.file_permissions(path, Some(object))
             {
                 continue;
             }
@@ -1015,12 +1026,6 @@ fn apply_resolutions(
 ) -> Result<()> {
     let roots = Roots::current();
     let local_head = repo.ref_oid(crate::history::shadow::HistoryRepo::HISTORY_REF)?;
-    let saved_manifest = local_head
-        .as_deref()
-        .map(|head| crate::history::manifest::Manifest::read(repo, head))
-        .transpose()?
-        .flatten()
-        .unwrap_or_default();
     let remote_manifest = upstream
         .commit
         .as_deref()
@@ -1046,7 +1051,21 @@ fn apply_resolutions(
         if shared.get(path) != choice.local.as_ref()
             || upstream.files.get(path) != choice.remote.as_ref()
             || live != choice.live
-            || saved_manifest.file_permissions(path, shared.get(path)) != choice.local_mode
+            || roots
+                .locate(path)
+                .path()
+                .map(|local| {
+                    super::apply::saved_permissions(
+                        repo,
+                        local_head.as_deref(),
+                        path,
+                        shared.get(path),
+                        local,
+                    )
+                })
+                .transpose()?
+                .flatten()
+                != choice.local_mode
             || remote_manifest.file_permissions(path, upstream.files.get(path))
                 != choice.remote_mode
             || roots
@@ -1150,7 +1169,13 @@ fn apply_resolutions(
         let mode_edited = || -> Result<bool> {
             let live_mode = super::apply::live_permissions(path)?;
             if live_mode
-                == saved_manifest.file_permissions(&plan.branch_path, shared.get(&plan.branch_path))
+                == super::apply::saved_permissions(
+                    repo,
+                    local_head.as_deref(),
+                    &plan.branch_path,
+                    shared.get(&plan.branch_path),
+                    path,
+                )?
             {
                 return Ok(false);
             }
@@ -1313,13 +1338,47 @@ pub(super) fn eligible(
 ///
 /// Status and pull already treat those paths as tracked, but this machine's
 /// config is not updated until the pull applies. Saving has to see the same
-/// set: otherwise `mise dot save` reports that nothing changed, and
+/// files: otherwise `mise dot save` reports that nothing changed, and
 /// `--keep-local` cannot publish a version this machine never recorded.
+///
+/// The local set stays the authority for declarations, policies, and
+/// exclusions. Incoming entries are added only when this machine does not
+/// already track the path, and only after a local checkpoint exists.
+/// A machine with no history of its own keeps a differing file by saving
+/// it on top of the adopted history; capturing it first would create an
+/// unrelated root.
 pub fn tracking_for_save(store: &Store, tracked: &TrackedSet) -> TrackedSet {
     let Some(repo) = store.repo() else {
         return tracked.clone();
     };
-    incoming_tracking(repo, tracked).unwrap_or_else(|_| tracked.clone())
+    let Ok(Some(_)) = repo.ref_oid(crate::history::shadow::HistoryRepo::HISTORY_REF) else {
+        return tracked.clone();
+    };
+    let Ok(incoming) = incoming_tracking(repo, tracked) else {
+        return tracked.clone();
+    };
+    let mut save = tracked.clone();
+    for entry in incoming.entries {
+        if save.entry_for(&entry.path).is_some() {
+            continue;
+        }
+        save.save_incoming.push(entry.path.clone());
+        save.entries.push(entry);
+    }
+    if save.save_incoming.is_empty() {
+        return save;
+    }
+    save.keep_local_out();
+    save.save_incoming
+        .retain(|path| save.entries.iter().any(|entry| entry.path == *path));
+    if save.save_incoming.is_empty() {
+        return save;
+    }
+    // Checkpoint creation rebuilds a set that still has local declarations
+    // from the saved history, which would drop these incoming entries.
+    // The pull that accepts them writes the enrollment.
+    save.declarations = None;
+    save
 }
 
 /// A fresh store gets its explicit inventory from the fetched ordinary branch.

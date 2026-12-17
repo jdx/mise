@@ -359,6 +359,7 @@ fn saved_entries(
         .filter(|entry| entry.declared_in.is_some())
         .map(|entry| entry.path.clone())
         .collect();
+    saved.extend(tracked.save_incoming.iter().cloned());
     for path in explicit {
         let known = saved.len();
         saved.extend(tracked.entry_for(path).map(|entry| entry.path.clone()));

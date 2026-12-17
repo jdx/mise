@@ -277,6 +277,11 @@ pub struct TrackedSet {
     /// selected here declares as tracked. This machine does not see the
     /// declaration, but it is not an instruction to stop tracking.
     pub unselected: BTreeSet<String>,
+    /// Incoming entries a save records before the pull applies their
+    /// declarations. A capture started from local config does not list
+    /// them, so a pathless save inside that capture must not treat them
+    /// as already covered.
+    pub save_incoming: Vec<PathBuf>,
 }
 
 /// What a walk of the tracked set found.

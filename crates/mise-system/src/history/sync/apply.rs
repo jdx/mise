@@ -385,11 +385,12 @@ impl Pull<'_> {
                     bail!("{advice}");
                 }
                 let saved = shared.get(&conflict.branch_path).cloned();
-                let saved_mode = permissions_at(
+                let saved_mode = saved_permissions(
                     repo,
                     planned_head.as_deref(),
                     &conflict.branch_path,
                     saved.as_ref(),
+                    &local,
                 )?;
                 if keep_local.contains(&local)
                     && !keep_live
@@ -1564,11 +1565,12 @@ fn hold_reason(
     // Outside an adoption its mode must match too, or the write changes it.
     let already_incoming = live == step.pending.object
         && (local_head.is_none() || live_permissions(&step.path)? == step.desired_mode);
-    let expected_mode = permissions_at(
+    let expected_mode = saved_permissions(
         repo,
         local_head.as_deref(),
         &step.pending.branch_path,
         expected.as_ref(),
+        &step.path,
     )?;
     if !take_remote
         && (live != expected || live_permissions(&step.path)? != expected_mode)
@@ -1620,6 +1622,47 @@ pub(super) fn permissions_at(
         .flatten()
         .unwrap_or_default()
         .file_permissions(path, object))
+}
+
+/// The mode this machine saved for `local`.
+///
+/// A manifest records permissions only for enrolled streams. Saving an
+/// incoming file before the pull enrolls it still records the live mode on
+/// this machine, and that is the saved mode `--keep-local` compares.
+pub(super) fn saved_permissions(
+    repo: &crate::history::shadow::HistoryRepo,
+    commit: Option<&str>,
+    branch_path: &str,
+    object: Option<&Object>,
+    local: &Path,
+) -> Result<Option<u32>> {
+    let manifest = commit
+        .map(|head| crate::history::manifest::Manifest::read(repo, head))
+        .transpose()?
+        .flatten()
+        .unwrap_or_default();
+    if !cfg!(unix) || manifest.owns_stream(branch_path) {
+        return Ok(manifest.file_permissions(branch_path, object));
+    }
+    let Some(commit) = commit else {
+        return Ok(manifest.file_permissions(branch_path, object));
+    };
+    // The repository lives at `<state>/history/repo.git`.
+    let state_dir = repo
+        .dir()
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or_else(|| repo.dir());
+    let display = display_path(local);
+    if let Some(entry) = crate::history::store::list_in(state_dir)?
+        .into_iter()
+        .rev()
+        .find(|entry| entry.commit == commit)
+        && let Some(bits) = entry.checkpoint.tree.modes.get(&display)
+    {
+        return Ok(Some(*bits));
+    }
+    Ok(manifest.file_permissions(branch_path, object))
 }
 
 pub(super) fn live_permissions(path: &Path) -> Result<Option<u32>> {
