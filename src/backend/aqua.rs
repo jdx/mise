@@ -1059,6 +1059,18 @@ impl Backend for AquaBackend {
         {
             return true;
         }
+        // An install refuses a binary Android's loader cannot run, which reads the
+        // bytes' interpreter, and a renamed executable may become a wrapped jar.
+        if target.os_name() == "android" {
+            return true;
+        }
+        let raw_opts = tv.request.options().literal();
+        if AquaOptions::new(&raw_opts)
+            .rename_exe()
+            .is_some_and(names_a_jar)
+        {
+            return true;
+        }
         // An archive's jar is wrapped too, and the list holds no bytes to tell a jar from
         // a program.
         crate::backend::static_helpers::for_target(target, || {
@@ -1876,10 +1888,9 @@ impl AquaBackend {
             .lock_platforms
             .get(&target.to_key())
             .and_then(|info| info.url.as_deref());
-        let tag = url.and_then(|url| {
-            locked_release_tag(&pkg, url, &tv.version, target, tool_libc)
-                .or_else(|| archive_tag_from_url(url))
-        });
+        // The tag an install of the locked URL selects overrides by, and no other
+        // (`resolve_package`): another pick could lay out another tree.
+        let tag = url.and_then(|url| locked_release_tag(&pkg, url, &tv.version, target, tool_libc));
         let versions = resolved_package_version_candidates(&tv.version, tag.as_deref(), &pkg);
         let versions = versions.iter().map(|v| v.as_ref()).collect_vec();
         let mut pkg = Self::package_for_target(target, pkg, &versions, &opts)?;
@@ -4620,7 +4631,15 @@ impl AquaBackend {
             }
             // Relative, so a digest of a scratch unpack matches the install it
             // stands for. The launcher and the jar are both inside the install.
-            let jar_arg = relative_path(launcher.parent().unwrap_or(launcher), &jar)
+            // Both are taken through their real directories, as the launcher's
+            // `pwd -P` sees them: a link such as `bin -> x/y/bin` moves it.
+            let real_dir = |path: &Path| -> Result<PathBuf> {
+                let parent = path.parent().unwrap_or(path);
+                Ok(fs::canonicalize(parent)?)
+            };
+            let launcher_dir = real_dir(launcher)?;
+            let jar_real = real_dir(&jar)?.join(jar.file_name().unwrap_or_default());
+            let jar_arg = relative_path(&launcher_dir, &jar_real)
                 .ok_or_else(|| eyre!("jar launcher is not inside the install"))?
                 .to_string_lossy()
                 .replace('\\', "/");
@@ -5673,20 +5692,13 @@ async fn artifact_url_exists(url: &str) -> bool {
     HTTP.head(url).await.is_ok() || HTTP.get_async(url).await.is_ok()
 }
 
-/// The tag in a GitHub source-archive URL, such as
-/// `https://github.com/owner/repo/archive/refs/tags/v1.0.0.tar.gz`.
-fn archive_tag_from_url(url: &str) -> Option<String> {
-    let url = Url::parse(url).ok()?;
-    if url.host_str()? != "github.com" {
-        return None;
+/// Whether a `rename_exe` value (a name, or a table of names) names a jar.
+fn names_a_jar(value: &toml::Value) -> bool {
+    match value {
+        toml::Value::String(name) => name.to_ascii_lowercase().ends_with(".jar"),
+        toml::Value::Table(table) => table.values().any(names_a_jar),
+        _ => false,
     }
-    let segments = url.path_segments()?.collect::<Vec<_>>();
-    let tag = match segments.as_slice() {
-        [_owner, _name, "archive", "refs", "tags", file] => file.strip_suffix(".tar.gz")?,
-        [_owner, _name, "archive", file] => file.strip_suffix(".tar.gz")?,
-        _ => return None,
-    };
-    urlencoding::decode(tag).ok().map(Cow::into_owned)
 }
 
 /// The version spelling an install from the locked `url` fills into the recipe's
@@ -8657,6 +8669,43 @@ no_asset: true
 
     #[cfg(unix)]
     #[test]
+    fn test_wrap_jar_bins_launcher_in_a_linked_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = dir.path().join("install");
+        std::fs::create_dir_all(install.join("x/y/bin")).unwrap();
+        std::os::unix::fs::symlink("x/y/bin", install.join("bin")).unwrap();
+        let jar = install.join("tool.jar");
+        std::fs::write(&jar, b"PK\x03\x04").unwrap();
+        let link = AquaFileLink {
+            src: jar.clone(),
+            dst: install.join("bin/tool"),
+            hard: false,
+            explicit_link: false,
+        };
+        AquaBackend::wrap_jar_bins(&[link], "tool.jar").unwrap();
+        let fake = dir.path().join("fakebin");
+        std::fs::create_dir_all(&fake).unwrap();
+        std::fs::write(fake.join("java"), "#!/bin/sh\necho \"$2\"\n").unwrap();
+        std::fs::set_permissions(
+            fake.join("java"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let out = std::process::Command::new(install.join("bin/tool"))
+            .current_dir(dir.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", fake.display()))
+            .output()
+            .unwrap();
+        let arg = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(arg.trim()).unwrap(),
+            std::fs::canonicalize(install.join("tool.jar")).unwrap(),
+            "{arg}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn test_wrap_jar_bins_wraps_every_alias_and_unmarks_the_jar() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -8715,15 +8764,6 @@ mod tree_tests {
             assert_eq!(os().as_ref(), "linux");
             assert_eq!(arch().as_ref(), "amd64");
         });
-    }
-
-    #[test]
-    fn archive_tag_comes_from_the_source_url() {
-        assert_eq!(
-            archive_tag_from_url("https://github.com/jqlang/jq/archive/refs/tags/jq-1.7.1.tar.gz")
-                .as_deref(),
-            Some("jq-1.7.1")
-        );
     }
 
     #[test]
