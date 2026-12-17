@@ -838,9 +838,13 @@ mise-versions has no list yet, it lists the artifact for the next request, and
 `mise lock` downloads and unpacks the artifact itself as before.
 
 mise asks only about an artifact with a sha256 checksum, an `https` URL on
-`github.com` or on a host the [aqua registry](https://github.com/aquaproj/aqua-registry)
+`github.com`, on `gitlab.com`, on `codeberg.org` or `code.forgejo.org`, or on
+a host the [aqua registry](https://github.com/aquaproj/aqua-registry)
 downloads from, and no login or headers of its own (such as the http backend's
-`headers` option). The GitHub token a release download sends does not count, so
+`headers` option). A GitLab or Forgejo release can link to another host; that
+URL is listed only when its own host is one of those. A self-hosted GitLab or
+Forgejo is not. Neither is a Forgejo asset that has only an `/attachments/`
+API URL, such as a default Codeberg release's, which `mise lock` downloads. The GitHub token a release download sends does not count, so
 the URL of a private repository's asset is sent too, as its name is for
 mise-versions' GitHub mirror; mise-versions cannot download it. It never asks
 about a repository in
@@ -901,9 +905,10 @@ digest again.
 
 Some tools are not covered and are reported as not verified:
 
-- Backends other than `github`. Release-archive backends such as `aqua`, `http`
-  and `packslip` are planned; package-manager backends such as `npm` and
-  `pipx` and source builds can't be checked this way.
+- Backends other than `github`, `gitlab` and `forgejo`. Release-archive
+  backends such as `aqua`, `http` and `packslip` are planned; package-manager
+  backends such as `npm` and `pipx` and source builds can't be checked this
+  way.
 - Tools with a `postinstall` hook, since the hook changes the files.
 - Windows, and Windows entries in `mise.lock`.
 - Entries locked with the deprecated

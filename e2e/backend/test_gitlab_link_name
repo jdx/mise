@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 
-# A GitLab release link's name is free text. When it says nothing about the
-# file type, the file name in the link's URL does, so the archive is extracted.
+# A GitLab release link's name is free text. The download is saved under the
+# file name in the link's URL, so a link named "for Everyone" still unpacks
+# as hello-tool-linux.tar.gz.
 #
 # Served from a local stand-in for the GitLab API so the test needs no network.
 

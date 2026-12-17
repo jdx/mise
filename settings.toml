@@ -5433,9 +5433,12 @@ change this, and version lists for registry tools still come from this host.
 With [`verify_installs`](#verify_installs), `mise lock` also asks the host for
 the list of entries in a platform's release artifact, to record its `tree`
 digest without downloading it. It sends the artifact's sha256 and URL, and only
-for an `https` URL on github.com or a host the aqua registry downloads from, with
-no login or headers of its own (a GitHub token does not count), and not for a
-repository in [`versions_host_exclude`](#versions_host_exclude).
+for an `https` URL on github.com, gitlab.com, codeberg.org, code.forgejo.org, or
+a host the aqua registry downloads from, with no login or headers of its own
+(a GitHub token does not count), and not for a repository in
+[`versions_host_exclude`](#versions_host_exclude). A GitLab or Forgejo release
+link on another host is listed only when that host is one of those. A
+self-hosted GitLab or Forgejo is not.
 
 Every request to the host sends the mise version and invoking shell in the
 User-Agent. When mise runs in CI, these requests also send an

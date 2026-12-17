@@ -58,14 +58,17 @@ add a `platforms` entry.
 ### Link names
 
 Because mise matches release links by display name, write `asset_pattern` and
-`matching` against the names shown on the Releases page. mise also names the
-downloaded file after the link, unless the link's name has no archive or
-executable extension and the file name in its URL does: a link named
-`for Linux x86_64` that points at `tool-linux.tar.gz` is downloaded as
-`tool-linux.tar.gz` and extracted. When neither name has an extension, set
-[`bin`](/dev-tools/backends/github.html#bin) for a single binary, as in the
-example above, or [`format`](/dev-tools/backends/github.html#format) for an
-archive.
+`matching` against the names shown on the Releases page. The download itself is
+saved under the file name in the link's URL, the same name `mise.lock` and a
+later locked install use. A link named `for Linux x86_64` that points at
+`tool-linux.tar.gz` is downloaded as `tool-linux.tar.gz` and extracted. When
+that URL name has no archive extension, set
+[`format`](/dev-tools/backends/github.html#format) for an archive; otherwise
+mise copies it as a raw executable. A raw binary installs under that name with
+platform suffixes removed, so `app_linux_amd64` becomes `app`; set
+[`bin`](/dev-tools/backends/github.html#bin), as in the example above, or
+[`rename_exe`](/dev-tools/backends/github.html#rename-exe) to choose another
+command name.
 
 ### Version listing
 
