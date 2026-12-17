@@ -243,10 +243,7 @@ impl Install {
             let mut inputs = std::collections::BTreeMap::new();
             let scopes = crate::packages::install_scopes(&config, self.monorepo, |tasks| {
                 if !locked && !self.is_dry_run() {
-                    super::lock::snapshot_task_declarations(
-                        tasks.values().filter(|task| !task.packages.is_empty()),
-                        &mut inputs,
-                    )?;
+                    super::lock::snapshot_task_declarations(tasks.values(), &mut inputs)?;
                 }
                 Ok(())
             })

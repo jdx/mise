@@ -160,10 +160,6 @@ async fn collect_scopes(
         } else {
             None
         };
-        // Snapshot the same maps used below, including shadowed globals.
-        for map in tasks.iter().chain(globals.iter()) {
-            snapshot(map)?;
-        }
         let mut inherited = BTreeSet::new();
         for task in tasks
             .iter()
@@ -203,6 +199,13 @@ async fn collect_scopes(
                 result.extend(owner.clone());
             } else {
                 result.push(Scope::from_task(view, owner.as_ref(), task)?);
+            }
+        }
+        // A task can gain its first package while another group is resolving.
+        // Skip the extra reads only for installs with no native groups.
+        if matches!(discovery, Discovery::Lock { .. }) || !result.is_empty() || project.is_some() {
+            for map in tasks.iter().chain(globals.iter()) {
+                snapshot(map)?;
             }
         }
     }
