@@ -619,7 +619,7 @@ mise skills remove --global review
 
 The links mise made for the skill go with the next `mise skills sync --prune`,
 or at once with `skills.auto_sync` and `skills.prune` on. Its `mise.lock` entry
-is dropped the next time `mise lock` runs. A skill that a tool ships is not in
+is dropped the next time `mise lock` runs, unless `lockfile_auto_prune` is off. A skill that a tool ships is not in
 `[skills]`; it goes away with the tool.
 
 #### Every skill of a directory {#skill-groups}
