@@ -64,16 +64,21 @@ impl Checked {
     /// with the options the tool is configured with. With `--verify` it
     /// reinstalls what differs from mise.lock and records what it confirms,
     /// whether or not `verify_installs` is on for that run.
-    fn repair(&self, force: bool) -> String {
+    fn repair(&self) -> String {
         let mut cmd = self.mise_install();
-        if force {
-            cmd.push_str(" --force");
-        }
         cmd.push_str(" --verify");
         if self.lazy {
             cmd.push_str(" --include-lazy");
         }
         cmd
+    }
+
+    /// The `mise install --force` that reinstalls this tool alone, with its
+    /// configured options, and records its digest. Forcing every configured
+    /// tool would also replace installs that hold the user's files, such as
+    /// node's global npm packages; a named tool is installed even when lazy.
+    fn forced_repair(&self) -> String {
+        format!("{} --force --verify {}", self.mise_install(), self.short)
     }
 
     /// `mise install`, with the `experimental` this run took from the
@@ -98,7 +103,7 @@ impl Checked {
                 self.mise_install(),
                 self.short,
             ),
-            None => format!("run `{}` to reinstall it", self.repair(false)),
+            None => format!("run `{}` to reinstall it", self.repair()),
         }
     }
 
@@ -148,7 +153,7 @@ impl Checked {
         Some(format!(
             "{}: the installed files differ from the tree digest mise-versions gave for {platform} ({recorded}, found {actual}), which no install has confirmed; run `{}` without `--locked` or the `locked` setting to reinstall it from its checked artifacts and record its digest",
             self.label(),
-            self.repair(true),
+            self.forced_repair(),
         ))
     }
 
@@ -288,7 +293,7 @@ mod tests {
         assert!(
             c.warning()
                 .unwrap()
-                .contains("run `mise install --force --verify` without `--locked`")
+                .contains("run `mise install --force --verify github:o/r` without `--locked`")
         );
         assert_eq!(c.status(), format!("not verified: {UNCONFIRMED}"));
         assert_eq!(c.json()["status"], "not_verified");
