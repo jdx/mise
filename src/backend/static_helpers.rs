@@ -2666,6 +2666,17 @@ pub(crate) fn test_link_install(installs: &Path, tool: &str, version: &str, dir:
     file::make_symlink(&Path::new("..").join(dir), &tool_dir.join(version)).unwrap();
 }
 
+/// Whether the filesystem holding `dir` tells names apart by case, for tests
+/// of what [`exists`] notices.
+#[cfg(test)]
+pub(crate) fn case_sensitive(dir: &Path) -> bool {
+    let probe = dir.join("case-probe");
+    std::fs::write(&probe, "").unwrap();
+    let sensitive = !dir.join("CASE-PROBE").exists();
+    std::fs::remove_file(probe).unwrap();
+    sensitive
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2677,6 +2688,11 @@ mod tests {
     #[test]
     fn a_case_variant_must_be_there_all_the_way_down() {
         let dir = tempfile::tempdir().unwrap();
+        if !case_sensitive(dir.path()) {
+            // Windows and a default macOS volume find `bin` as `Bin`
+            // themselves: nothing is missing, so there is no variant.
+            return;
+        }
         std::fs::create_dir_all(dir.path().join("Bin")).unwrap();
         std::fs::write(dir.path().join("Bin/Ä.exe"), "x").unwrap();
         assert!(has_case_variant(&dir.path().join("bin/ä.exe")));

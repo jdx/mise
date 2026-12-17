@@ -8823,7 +8823,11 @@ mod listed_tree_tests {
                         &dir.path().join(key),
                     )
                     .unwrap();
-                let expected = key == "windows-x64" && index < 3;
+                // A filesystem that ignores case finds the file itself, as
+                // Windows does: nothing is missing, so nothing is noticed.
+                let expected = key == "windows-x64"
+                    && index < 3
+                    && crate::backend::static_helpers::case_sensitive(dir.path());
                 assert_eq!(
                     crate::backend::static_helpers::unpack_depends_on_case(),
                     expected,
