@@ -300,6 +300,11 @@ impl JavaPlugin {
         }
 
         if cfg!(target_os = "macos") {
+            // A link moved out of Home keeps its target but changes its starting
+            // directory, so check the moved tree before the integration step
+            // writes through `install_path/Contents`.
+            refuse_symlink(&tv.install_path().join("Contents"))?;
+            file::ensure_symlinks_stay_within(&tv.install_path())?;
             self.handle_macos_integration(&contents_dir, tv, m)?;
         }
 
@@ -2051,6 +2056,37 @@ mod tests {
         } else {
             result.unwrap();
             file::ensure_symlinks_stay_within(&install_path).unwrap();
+        }
+        let _ = file::remove_all(tv.download_path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn java_move_refuses_contents_link_before_macos_integration_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let install_path = tmp.path().join("install");
+        let tv = java_tv("symlink-contents-21", &install_path);
+        let _ = file::remove_all(tv.download_path());
+        let basedir = tv.download_path().join("jdk");
+        // The target resolves next to the install dir once Home's entries move.
+        let victim = tmp.path().join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        fs::create_dir_all(basedir.join("Contents/Home")).unwrap();
+        fs::write(basedir.join("Contents/Info.plist"), b"plist").unwrap();
+        std::os::unix::fs::symlink("../victim", basedir.join("Contents/Home/Contents")).unwrap();
+
+        let result = JavaPlugin::new().move_to_install_path(
+            &tv,
+            &JavaMetadata {
+                vendor: "temurin".to_string(),
+                version: "21".to_string(),
+                ..Default::default()
+            },
+        );
+
+        if cfg!(target_os = "macos") {
+            assert!(result.is_err());
+            assert!(!victim.join("Info.plist").exists());
         }
         let _ = file::remove_all(tv.download_path());
     }
