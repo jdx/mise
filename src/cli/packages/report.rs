@@ -14,10 +14,16 @@ pub(super) async fn list(config: &Config, task: Option<&str>, why: Option<&str>)
     let file = read_lockfile_as_trusted(config, &scope.path)?;
     let pin = scope.locked(&file).filter(|pin| pin.roots == scope.roots);
     let resolved = versions(pin);
+    // Unqualified requirements and the current lock both use Conda.
+    // Never strip an unrelated provider from a query.
     let mut found = false;
     for (key, version) in &scope.roots {
         let name = package_name(key);
-        if why.is_some_and(|wanted| wanted != key && wanted != name) {
+        if why.is_some_and(|wanted| {
+            wanted != key
+                && wanted != name
+                && (key.contains(':') || wanted.strip_prefix("conda:") != Some(key))
+        }) {
             continue;
         }
         found = true;
@@ -25,14 +31,23 @@ pub(super) async fn list(config: &Config, task: Option<&str>, why: Option<&str>)
         let source = if let Some(task) = task.as_deref()
             && task.packages.contains_key(key)
         {
-            format!("[tasks.{}.packages]", task.name)
+            if task.extends.is_some()
+                || !task.additional_config_sources.is_empty()
+                || task.is_file_task()
+                || task.is_toml_include()
+            {
+                format!("effective requirements of task {}", task.name)
+            } else {
+                format!("[tasks.{}.packages]", task.name)
+            }
         } else {
             "[packages]".to_owned()
         };
         miseprintln!("{key}@{version}  {selected}  {source}");
     }
     if let Some(name) = why {
-        if !found && let Some(selected) = resolved.get(name) {
+        if !found && let Some(selected) = resolved.get(name.strip_prefix("conda:").unwrap_or(name))
+        {
             miseprintln!(
                 "{selected} is a transitive dependency of {} ({})",
                 scope.id,

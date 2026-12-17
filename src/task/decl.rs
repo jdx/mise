@@ -26,6 +26,27 @@ pub(crate) struct TaskTomlBoolPresence {
 }
 
 impl Task {
+    pub fn is_toml_include(&self) -> bool {
+        self.is_toml_include
+    }
+
+    /// Only a standalone task in a local project's include has a single
+    /// package table that can be edited without rewriting inherited values.
+    pub fn package_include_root(&self, config: &Config) -> Option<&Path> {
+        if !self.is_toml_include
+            || self.global
+            || self.remote_include.is_some()
+            || !self.additional_config_sources.is_empty()
+            || self.extends.is_some()
+            || self.package_overlay_path.is_some()
+            || self.package_lock_config_path(config).is_none()
+            || config.config_files.contains_key(&self.config_source)
+        {
+            return None;
+        }
+        self.config_root.as_deref()
+    }
+
     /// Match the task tool resolver's config, including a monorepo script's
     /// stored config. Only look for a config at the root when it has none.
     pub fn tool_lock_config_path(

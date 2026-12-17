@@ -16,6 +16,7 @@ pub(super) enum Action {
 
 pub(super) struct Document {
     path: PathBuf,
+    include_root: Option<PathBuf>,
     before: Option<String>,
     after: String,
 }
@@ -30,6 +31,9 @@ fn read(path: &Path) -> Result<Option<String>> {
 
 impl Document {
     pub(super) fn save(self) -> Result<()> {
+        if let Some(root) = &self.include_root {
+            check_include(root, &self.path)?;
+        }
         ensure!(
             read(&self.path)? == self.before,
             "{} changed while resolving packages. Retry the command",
@@ -74,15 +78,6 @@ impl Edit {
         let (path, local_task, owner) = if let Some(task) = task.as_deref() {
             let name = task.name.as_str();
             let owner = packages::task_config(config, task).await?;
-            ensure!(
-                !task.is_file_task()
-                    && owner
-                        .as_deref()
-                        .unwrap_or(config)
-                        .config_files
-                        .contains_key(&task.config_source),
-                "only local TOML tasks can be edited"
-            );
             let local_name = if !task.global && config.monorepo_root().is_some() {
                 name.strip_prefix("//")
                     .and_then(|name| name.split_once(':'))
@@ -90,6 +85,14 @@ impl Edit {
             } else {
                 name
             };
+            let view = owner.as_deref().unwrap_or(config);
+            if task.is_toml_include() {
+                return Self::included(view, task, local_name, action, specs);
+            }
+            ensure!(
+                !task.is_file_task() && view.config_files.contains_key(&task.config_source),
+                "only local TOML tasks can be edited"
+            );
             (task.config_source.clone(), Some((name, local_name)), owner)
         } else {
             (
@@ -168,21 +171,83 @@ impl Edit {
             scopes,
             document: Some(Document {
                 path,
+                include_root: None,
                 before,
                 after,
             }),
         })
     }
+    // Included TOML is a top-level task map. Never load it as a mise
+    // config, which would give task names like "env" a different meaning.
+    fn included(
+        config: &Config,
+        task: &crate::task::Task,
+        name: &str,
+        action: Action,
+        specs: &[String],
+    ) -> Result<Self> {
+        let root = task
+            .package_include_root(config)
+            .ok_or_else(|| eyre!("only standalone local TOML task includes can be edited"))?;
+        let path = &task.config_source;
+        check_include(root, path)?;
+        let before = std::fs::read_to_string(path)?;
+        let mut doc: DocumentMut = before.parse()?;
+        let table = task_table(doc.as_item_mut(), name)?;
+        update_packages(table, true, action, specs)?;
+        let after = doc.to_string();
+        let mut declarations = toml::from_str::<mise_config::task::TaskDecls>(&after)?.0;
+        let mut proposed = task.clone();
+        proposed.packages = declarations
+            .shift_remove(name)
+            .ok_or_else(|| eyre!("task {name} is no longer defined"))?
+            .packages;
+        let project = if proposed.packages.is_empty() {
+            None
+        } else {
+            Scope::project(config)?
+        };
+        let scope = Scope::from_task(config, project.as_ref(), &proposed)?;
+        Ok(Self {
+            document: Some(Document {
+                path: path.clone(),
+                include_root: Some(root.to_owned()),
+                before: Some(before),
+                after,
+            }),
+            scopes: vec![scope],
+        })
+    }
+}
+
+fn check_include(root: &Path, path: &Path) -> Result<()> {
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| eyre!("task include is outside its project"))?;
+    let meta = path.symlink_metadata()?;
+    ensure!(
+        path.extension().is_some_and(|ext| ext == "toml")
+            && !crate::config::is_global_config_write(path)
+            && meta.is_file()
+            && relative
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+            && root.canonicalize()?.join(relative) == path.canonicalize()?,
+        "only regular TOML task includes inside the project can be edited"
+    );
+    #[cfg(unix)]
+    ensure!(
+        std::os::unix::fs::MetadataExt::nlink(&meta) == 1,
+        "cannot edit a hard-linked task include"
+    );
+    Ok(())
 }
 
 fn matches_name(key: &str, requested: &str) -> bool {
     key == requested || package_name(key) == requested
 }
 
-fn task_table<'a>(doc: &'a mut DocumentMut, name: &str) -> Result<&'a mut dyn TableLike> {
-    let tasks = doc
-        .get_mut("tasks")
-        .ok_or_else(|| eyre!("task {name} is no longer defined"))?;
+fn task_table<'a>(tasks: &'a mut Item, name: &str) -> Result<&'a mut dyn TableLike> {
     let inline = tasks.is_inline_table();
     let tasks = tasks
         .as_table_like_mut()
@@ -222,12 +287,24 @@ fn update(
     specs: &[String],
 ) -> Result<()> {
     let parent: &mut dyn TableLike = if let Some(task) = task {
-        task_table(doc, task)?
+        let tasks = doc
+            .get_mut("tasks")
+            .ok_or_else(|| eyre!("task {task} is no longer defined"))?;
+        task_table(tasks, task)?
     } else {
         doc.as_table_mut()
     };
+    update_packages(parent, task.is_some(), action, specs)
+}
+
+fn update_packages(
+    parent: &mut dyn TableLike,
+    task: bool,
+    action: Action,
+    specs: &[String],
+) -> Result<()> {
     if !parent.contains_key("packages") {
-        let table = if parent.is_dotted() || task.is_some() {
+        let table = if parent.is_dotted() || task {
             Item::Value(Value::InlineTable(InlineTable::new()))
         } else {
             Item::Table(Table::new())

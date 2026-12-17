@@ -162,13 +162,19 @@ async fn resolve_task(config: &Config, name: Option<&str>) -> Result<Option<Box<
         return Ok(None);
     };
     let expanded = expand_colon_task_syntax(name, config)?;
-    let context = expanded
-        .starts_with("//")
-        .then(|| TaskLoadContext::from_pattern(&expanded));
+    let context = if expanded.starts_with("//") {
+        Some(TaskLoadContext::from_pattern(&expanded))
+    } else {
+        crate::task::is_workspace_project_task(&expanded).then(TaskLoadContext::all)
+    };
     let tasks = config.tasks_with_context(context.as_ref()).await?;
+    // Resolve exact names and aliases only. A pattern must not select an
+    // arbitrary task for an edit. Canonical names take priority over aliases.
+    let tasks = crate::task::build_task_ref_map(tasks.iter());
     let task = tasks
         .get(&expanded)
-        .or_else(|| tasks.get(name))
+        .or_else(|| (!name.starts_with(':')).then(|| tasks.get(name)).flatten())
+        .copied()
         .ok_or_else(|| eyre!("task {name} not found"))?;
     Ok(Some(Box::new(task.clone())))
 }

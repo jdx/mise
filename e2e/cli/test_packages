@@ -164,10 +164,34 @@ assert_succeed "mise --cd mono lock --local --check"
 
 fixtures=$PWD
 mkdir -p project scripts-only/.mise/tasks workspace/app workspace/other
+# A template supplies effective requirements without a task packages table.
+mkdir templated
+cat >templated/mise.toml <<'TOML'
+[task_templates.libs]
+packages = { test-lib = "*" }
+[tasks.build]
+extends = "libs"
+run = "echo ok"
+TOML
+assert_contains "mise --cd templated pkg why --task build test-lib" "effective requirements of task build"
+assert_not_contains "mise --cd templated pkg ls --task build" "[tasks.build.packages]"
+
+# Reading an include does not grant permission to edit a linked file.
+mkdir included
+printf '[task_config]\nincludes = ["tasks.toml"]\n' >included/mise.toml
+printf '[external]\npackages = { test-lib = "*" }\nrun = "true"\n' >outside.toml
+cp outside.toml outside-before.toml
+ln -s ../outside.toml included/tasks.toml
+assert_contains "mise --cd included pkg ls --task external" "test-lib"
+assert_fail "mise --cd included pkg rm --task external test-lib"
+assert_succeed "cmp outside.toml outside-before.toml"
+assert_fail "test -f included/mise.lock"
+
 cd project
 cat >mise.toml <<'TOML'
 # keep this comment
 [tasks.test]
+alias = "quick"
 run = 'test -f "$PKG_CONFIG_PATH/test-lib.pc" && test -f "$PKG_CONFIG_PATH/example.pc" && echo visible'
 TOML
 
@@ -184,6 +208,8 @@ assert_contains "cat mise.lock" "native-packages"
 assert_not_contains "cat mise.lock" "$PWD"
 assert_contains "mise pkg ls" "conda:example@1.0"
 assert_contains "mise pkg why base-lib" "transitive"
+assert_contains "mise pkg why conda:base-lib" "transitive"
+assert_fail_contains "mise pkg why brew:base-lib" "not in the selected package group"
 assert_succeed "mise lock --check"
 assert_succeed "mise install --dry-run-code"
 # A stricter cutoff must preserve existing pins with fresh and cached metadata.
@@ -226,7 +252,13 @@ pkg-config --cflags example | xargs cc -fsyntax-only check.c
 SH
   assert_succeed "mise x -- sh compile.sh"
 fi
-mise pkg add --task test test-lib
+# Aliases select the canonical task and its lock, even for edits.
+mise pkg add --task quick test-lib
+assert_contains "mise pkg ls --task quick" "[tasks.test.packages]"
+assert_contains "mise pkg why --task quick conda:test-lib" "[tasks.test.packages]"
+assert_fail_contains "mise pkg why --task quick nix:test-lib" "not in the selected package group"
+assert_succeed "mise pkg upgrade --task quick test-lib --dry-run"
+assert_not_contains "cat mise.lock" "task:quick"
 assert_contains "mise pkg ls --task test" "[tasks.test.packages]"
 assert_not_contains "mise pkg ls" "test-lib"
 assert_contains "mise run test" "visible"
@@ -315,7 +347,7 @@ assert_succeed "cmp mise.toml before.toml"
 mise pkg add --task test 'example@>=1'
 assert_contains "mise pkg rm --task test example" "remains available"
 assert_contains "mise run test" "visible"
-mise pkg rm --task test test-lib
+mise pkg rm --task quick test-lib
 assert_not_contains "mise pkg ls --task test" "test-lib"
 assert_not_contains "cat mise.lock" "test-lib"
 mise tasks add another --packages test-lib -- echo ok
@@ -422,6 +454,7 @@ includes = [".mise/tasks", "tasks.toml"]
 TOML
 cat >app/tasks.toml <<'TOML'
 [extra]
+alias = "extra-alias"
 packages = { test-lib = "*" }
 run = 'test -f "$PKG_CONFIG_PATH/test-lib.pc" && echo included-visible'
 TOML
@@ -430,6 +463,23 @@ assert_contains "cat mise.lock" "app/task://app:extra"
 assert_succeed "mise install --monorepo --locked"
 assert_contains "cd app && mise run extra" "included-visible"
 assert_contains "mise run //app:extra" "included-visible"
+
+# Edit top-level task tables in the include. Keep the project config and
+# the workspace lock location intact, including when resolving an alias.
+cp app/mise.toml before-app.toml
+cp app/tasks.toml before-tasks.toml
+cp mise.lock before-include.lock
+assert_succeed "mise pkg add --task //app:extra-alias base-lib --dry-run"
+assert_fail "mise pkg add --task //app:extra missing-lib"
+assert_succeed "cmp app/tasks.toml before-tasks.toml"
+assert_succeed "cmp mise.lock before-include.lock"
+assert_succeed "mise pkg add --task //app:extra-alias base-lib"
+assert_contains "cat app/tasks.toml" "base-lib"
+assert_succeed "cmp app/mise.toml before-app.toml"
+assert_succeed "mise lock --check"
+assert_succeed "cd app && mise pkg rm --task extra base-lib"
+assert_not_contains "cat app/tasks.toml" "base-lib"
+assert_succeed "mise lock --check"
 
 # Address a child task from the root without editing the root config.
 cp mise.toml before-root.toml
