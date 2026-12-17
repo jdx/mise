@@ -539,14 +539,17 @@ reference. Use `--age-exclude` to exempt a specific image.
 
 Use `mise deps upgrade github-actions` to update GitHub Actions, reusable
 workflows and composite actions. This explicit provider uses
-[jactionlint](https://github.com/jdx/jactionlint) to verify existing
+[arbitre](https://github.com/jdx/arbitre) to verify existing
 pins, choose releases and write commit SHAs with version comments.
-It honors the project's jactionlint update policy. If the repository
+It honors the `update` policy in the project's `.github/arbitre.yaml`
+(or `.github/arbitre.yml`), and reads the older `jactionlint.yaml` name
+when no arbitre file exists. The policy file must not be a symlink, and
+the upgrade stops if it changes before mise writes the new pins. If the repository
 tracks `.github/workflows/actions.lock`, mise also runs GitHub's standalone
 `gh-actions-lock` to refresh and verify it while preserving SHA pins.
 
 ```sh
-mise use jactionlint gh-actions-lock
+mise use arbitre gh-actions-lock
 mise deps upgrade github-actions --dry-run --json
 mise deps upgrade github-actions --bump --package actions/checkout --minimum-release-age 7d
 ```
@@ -555,9 +558,15 @@ Run from the repository root with Git and GitHub access. By default mise
 holds back changes between known major versions. Use `--bump` to include
 them. Repeat `--package` or `--exclude-package` with exact action names
 to narrow the update. `--age-exclude owner/repo` waives the cooldown
-for that repository. jactionlint takes release ages in whole days, so
+for that repository. arbitre takes release ages in whole days, so
 mise rounds up. Unverified references stop the upgrade. A preview
 runs the resolver in a temporary repository and leaves your files alone.
+
+::: warning
+arbitre is the new name of jactionlint. When only `jactionlint` is
+installed, mise still runs it and prints a deprecation warning; run
+`mise use arbitre` to switch.
+:::
 
 ### Upgrade another ecosystem
 

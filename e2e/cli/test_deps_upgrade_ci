@@ -13,11 +13,22 @@ jobs:
       - uses: owner/test@v1.2
 YAML
 echo old >.github/workflows/actions.lock
-cat >bin/jactionlint <<'SH'
+cat >bin/arbitre <<'SH'
 #!/bin/sh
 set -eu
 test "$1" = update
 test ! -e .github/workflows/actions.lock
+config=
+for arg; do
+  case $arg in --config-file=*) config=${arg#--config-file=} ;; esac
+done
+if [ -n "${WANT_CONFIG:-}" ]; then
+  case $config in
+    */"$WANT_CONFIG") grep -q cooldown-days "$config" ;;
+    *) echo "config was '$config'" >&2 && exit 4 ;;
+  esac
+fi
+if [ -n "${EDIT_POLICY:-}" ]; then echo '# edited' >>"$config"; fi
 case "$*" in
   *--min-age=7*) ;;
   *) exit 2 ;;
@@ -63,6 +74,32 @@ assert_contains "cat .github/workflows/ci.yaml" "# v1.3"
 assert "cat .github/workflows/actions.lock" "relocked"
 $upgrade --bump
 assert_contains "cat .github/workflows/ci.yaml" "# v6"
+
+# The update policy is the project's .github/arbitre.yaml, or the older
+# jactionlint name when no arbitre file exists.
+assert_fail_contains "WANT_CONFIG=.github/arbitre.yaml $upgrade --dry-run" "config was ''"
+printf 'update:\n  cooldown-days: 3\n' >.github/jactionlint.yml
+assert "WANT_CONFIG=.github/jactionlint.yml $upgrade --dry-run --json" "[]"
+cp .github/jactionlint.yml .github/arbitre.yaml
+assert "WANT_CONFIG=.github/arbitre.yaml $upgrade --dry-run --json" "[]"
+assert_fail_contains "WANT_CONFIG=.github/jactionlint.yml $upgrade --dry-run" "arbitre.yaml'"
+ln -s arbitre.yaml .github/arbitre.yml
+assert_fail_contains "$upgrade --dry-run" "refusing to follow symlink .github/arbitre.yml"
+rm .github/arbitre.yml
+assert_fail_contains "EDIT_POLICY=1 $upgrade" "arbitre.yaml changed while upgrading"
+assert_contains "cat .github/arbitre.yaml" "# edited"
+
+# jactionlint still works until arbitre is installed, with a warning, and
+# reads the arbitre policy. Search only the commands the run needs, so a
+# copy of either tool installed on the host cannot stand in for the stub.
+mkdir "$TMPDIR/only"
+for cmd in mise git sed mv grep; do
+  ln -s "$(command -v "$cmd")" "$TMPDIR/only/$cmd"
+done
+mv bin/arbitre bin/jactionlint
+assert_contains "PATH=$TMPDIR/only WANT_CONFIG=.github/arbitre.yaml $upgrade --dry-run --json 2>&1" "jactionlint was renamed to arbitre"
+rm bin/jactionlint
+assert_fail_contains "PATH=$TMPDIR/only $upgrade --dry-run" "mise use arbitre"
 
 ln -s .github/workflows/ci.yaml action.yml
 mkdir ignored
