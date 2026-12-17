@@ -16,6 +16,10 @@ const UNCONFIRMED: &str =
 pub(super) struct Checked {
     tool: String,
     version: String,
+    /// The tool's short name, which `mise install --force` takes.
+    short: String,
+    /// Where it is installed, as mise shows paths.
+    install_path: String,
     /// `lazy = true`: a bare `mise install` leaves it out.
     lazy: bool,
     /// `experimental` came from `MISE_EXPERIMENTAL`, which may be set for
@@ -40,6 +44,8 @@ pub(super) fn check(config: &Arc<Config>, ts: &Toolset) -> eyre::Result<Option<V
             .map(|(backend, tv)| Checked {
                 tool: backend.ba().to_string(),
                 version: tv.version.clone(),
+                short: tv.ba().short.clone(),
+                install_path: crate::file::display_path(tv.install_path()),
                 lazy: tv.request.options().lazy == Some(true),
                 experimental_from_env,
                 audit: backend.audit_installed_tree(&tv),
@@ -59,11 +65,7 @@ impl Checked {
     /// reinstalls what differs from mise.lock and records what it confirms,
     /// whether or not `verify_installs` is on for that run.
     fn repair(&self, force: bool) -> String {
-        let mut cmd = String::new();
-        if self.experimental_from_env {
-            cmd.push_str("MISE_EXPERIMENTAL=1 ");
-        }
-        cmd.push_str("mise install");
+        let mut cmd = self.mise_install();
         if force {
             cmd.push_str(" --force");
         }
@@ -72,6 +74,32 @@ impl Checked {
             cmd.push_str(" --include-lazy");
         }
         cmd
+    }
+
+    /// `mise install`, with the `experimental` this run took from the
+    /// environment.
+    fn mise_install(&self) -> String {
+        let mut cmd = String::new();
+        if self.experimental_from_env {
+            cmd.push_str("MISE_EXPERIMENTAL=1 ");
+        }
+        cmd.push_str("mise install");
+        cmd
+    }
+
+    /// What to do about an install that differs: reinstall it, unless that
+    /// would delete files the user put in it, which `mise install --verify`
+    /// refuses to do.
+    fn advice(&self, kept: Option<&String>) -> String {
+        match kept {
+            Some(kept) => format!(
+                "a reinstall would delete {kept}; move them out of {}, or run `{} --force {}` to replace the install",
+                self.install_path,
+                self.mise_install(),
+                self.short,
+            ),
+            None => format!("run `{}` to reinstall it", self.repair(false)),
+        }
     }
 
     /// The result as one line of the `install_trees` section.
@@ -88,17 +116,19 @@ impl Checked {
     /// A problem that makes `mise doctor` fail, for an install that differs.
     pub(super) fn error(&self) -> Option<String> {
         let tool = self.label();
-        let repair = self.repair(false);
         match &self.audit {
             TreeAudit::Differs {
                 platform,
                 recorded,
                 actual,
+                kept,
             } => Some(format!(
-                "{tool}: the installed files differ from mise.lock (tree {recorded} for {platform}, found {actual}); run `{repair}` to reinstall it"
+                "{tool}: the installed files differ from mise.lock (tree {recorded} for {platform}, found {actual}); {}",
+                self.advice(kept.as_ref())
             )),
-            TreeAudit::Unreadable { error, .. } => Some(format!(
-                "{tool}: cannot check the installed files against mise.lock: {error}; run `{repair}` to reinstall it"
+            TreeAudit::Unreadable { error, kept, .. } => Some(format!(
+                "{tool}: cannot check the installed files against mise.lock: {error}; {}",
+                self.advice(kept.as_ref())
             )),
             _ => None,
         }
@@ -144,17 +174,34 @@ impl Checked {
                 platform,
                 recorded,
                 actual,
-            } => serde_json::json!({
-                "status": "differs",
-                "platform": platform,
-                "recorded": recorded,
-                "actual": actual,
-            }),
-            TreeAudit::Unreadable { platform, error } => serde_json::json!({
-                "status": "differs",
-                "platform": platform,
-                "error": error,
-            }),
+                kept,
+            } => {
+                let mut out = serde_json::json!({
+                    "status": "differs",
+                    "platform": platform,
+                    "recorded": recorded,
+                    "actual": actual,
+                });
+                if let Some(kept) = kept {
+                    out["kept"] = kept.clone().into();
+                }
+                out
+            }
+            TreeAudit::Unreadable {
+                platform,
+                error,
+                kept,
+            } => {
+                let mut out = serde_json::json!({
+                    "status": "differs",
+                    "platform": platform,
+                    "error": error,
+                });
+                if let Some(kept) = kept {
+                    out["kept"] = kept.clone().into();
+                }
+                out
+            }
         };
         out["tool"] = self.tool.clone().into();
         out["version"] = self.version.clone().into();
@@ -168,6 +215,8 @@ pub(super) fn checked(tool: &str, version: &str, audit: TreeAudit) -> Checked {
     Checked {
         tool: tool.to_string(),
         version: version.to_string(),
+        short: tool.to_string(),
+        install_path: format!("~/.local/share/mise/installs/{tool}/{version}"),
         lazy: false,
         experimental_from_env: false,
         audit,
@@ -183,6 +232,7 @@ mod tests {
             platform: "linux-x64".into(),
             recorded: "v1-sha256:aa".into(),
             actual: "v1-sha256:bb".into(),
+            kept: None,
         }
     }
 
@@ -216,6 +266,7 @@ mod tests {
             TreeAudit::Unreadable {
                 platform: "linux-x64".into(),
                 error: "permission denied".into(),
+                kept: None,
             },
         );
         assert!(c.error().unwrap().contains("permission denied"));
@@ -283,5 +334,24 @@ mod tests {
                 .unwrap()
                 .ends_with("run `MISE_EXPERIMENTAL=1 mise install --verify` to reinstall it")
         );
+    }
+
+    #[test]
+    fn an_install_with_kept_files_is_not_reinstalled() {
+        let c = checked(
+            "go",
+            "1.25.0",
+            TreeAudit::Differs {
+                platform: "linux-x64".into(),
+                recorded: "v1-sha256:aa".into(),
+                actual: "v1-sha256:bb".into(),
+                kept: Some("bin/gopls".into()),
+            },
+        );
+        assert_eq!(
+            c.error().unwrap(),
+            "go@1.25.0: the installed files differ from mise.lock (tree v1-sha256:aa for linux-x64, found v1-sha256:bb); a reinstall would delete bin/gopls; move them out of ~/.local/share/mise/installs/go/1.25.0, or run `mise install --force go` to replace the install"
+        );
+        assert_eq!(c.json()["kept"], "bin/gopls");
     }
 }

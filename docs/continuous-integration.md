@@ -120,8 +120,18 @@ holds up to [`download_cache_max_size`](/configuration/settings.html#download_ca
 If you cache installs anyway, the experimental
 [`verify_installs`](/dev-tools/mise-lock.html#verifying-installed-tools)
 setting checks restored tools against digests `mise.lock` records and
-reinstalls any whose files differ. It covers the `github`, `gitlab` and
-`forgejo` backends so far.
+reinstalls any whose files differ. It covers the `github`, `gitlab`,
+`forgejo`, `aqua`, `http`, `s3` and `packslip` backends so far. An `aqua`
+platform that installs from a `platforms.<target>.url` fallback is not
+covered yet. An `http` tool with `shared_extraction = true`, or whose URL
+file name does not say the archive format and has no `format` option, is
+not covered. An `s3://` URL is recorded by downloading the artifact. A
+packslip install also writes the verified statement and any resources the
+packslip sources from outside the artifact. Of the core tools, `node` and
+`go` record digests too, but `node` is never checked and `go` only with
+`GOBIN` outside its install: `npm install --global` and `go install` write
+packages there, and a reinstall would delete them. See
+[node and go](/dev-tools/mise-lock.html#verifying-node-and-go).
 
 ## GitLab CI {#gitlab-ci}
 

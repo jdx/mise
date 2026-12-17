@@ -22,7 +22,8 @@
 //! Fields end with a NUL byte and records with a newline. Paths are relative to
 //! the install directory and joined with `/`. The files mise writes at the top
 //! of the install directory as its records of the install (`.mise-install.toml`,
-//! `.mise.published-at`, `.mise.checksum`, `.mise-additional-assets.toml`) are
+//! `.mise.published-at`, `.mise.checksum`, `.mise-additional-assets.toml`,
+//! `.mise-go-files`) are
 //! left out when they are plain, non-executable files. Anything else is recorded,
 //! whatever its name: `.mise-bins`, or a `.mise-env` an artifact brings.
 //! Every other file is recorded: unpacking removes the AppleDouble sidecars
@@ -58,6 +59,8 @@ const OPTIONS: &str = ";options=";
 /// versions or order installs are left out, and credentials in values are
 /// redacted before hashing, as for an install's identity. Every platform's
 /// options take part, so an install and `mise lock` for another target agree.
+/// So do the settings the backend names
+/// ([`crate::backend::Backend::install_tree_settings`]).
 pub(crate) fn options_fingerprint(tv: &crate::toolset::ToolVersion) -> Option<String> {
     let options: BTreeMap<String, String> = tv
         .request
@@ -73,6 +76,12 @@ pub(crate) fn options_fingerprint(tv: &crate::toolset::ToolVersion) -> Option<St
             (key, value)
         })
         .collect();
+    let mut options = options;
+    // Settings that change what the backend's install leaves on disk, so that
+    // a tree taken with one value is not another's.
+    if let Ok(backend) = tv.backend() {
+        options.extend(backend.install_tree_settings());
+    }
     if options.is_empty() {
         return None;
     }
@@ -151,7 +160,15 @@ pub(crate) fn recordable(
 ) -> bool {
     supported_for(target)
         && tv.request.options().postinstall().is_none()
-        && backend.records_install_tree(tv)
+        && backend.records_install_tree_on(tv, target)
+        && backend.install_tree_skipped(tv).is_none()
+}
+
+/// Whether `info` is an entry for a tool built from its source (`install =
+/// "source"`), not unpacked from a prebuilt artifact. A build leaves other
+/// files on each machine, so its tree is never recorded.
+pub(crate) fn built(info: &crate::lockfile::PlatformInfo) -> bool {
+    info.install.is_some()
 }
 
 /// What install verification found for a version that is already installed.
@@ -165,6 +182,11 @@ pub enum InstalledTree {
     NotVerified(&'static str),
     /// The files differ from the digest, or cannot be read.
     Differs,
+    /// The files differ from the digest, but a reinstall would delete files
+    /// the user put in the install
+    /// ([`crate::backend::Backend::install_tree_kept_files`]): the install
+    /// fails instead of replacing them.
+    Refused,
 }
 
 /// How the files of an installed version compare with the digest `mise.lock`
@@ -183,14 +205,21 @@ pub enum TreeAudit {
         recorded: String,
         actual: String,
     },
-    /// The files differ from the digest.
+    /// The files differ from the digest. `kept` names files the user put in
+    /// the install that a reinstall would delete
+    /// ([`crate::backend::Backend::install_tree_kept_files`]).
     Differs {
         platform: String,
         recorded: String,
         actual: String,
+        kept: Option<String>,
     },
     /// The files cannot be read to compute their digest.
-    Unreadable { platform: String, error: String },
+    Unreadable {
+        platform: String,
+        error: String,
+        kept: Option<String>,
+    },
 }
 
 /// What install verification found for each version this process checked,
@@ -271,15 +300,34 @@ pub(crate) fn digest_listed(
     lists: &[mise_archive_list::ArchiveList],
 ) -> Result<String> {
     digest_with(root, &|path| {
-        use std::io::Read;
-        let mut contents = Vec::new();
-        std::fs::File::open(path)?
-            .take(mise_archive_list::PLACEHOLDER_MAX_LEN as u64 + 1)
-            .read_to_end(&mut contents)?;
-        mise_archive_list::placeholder_index(&contents)
-            .and_then(|(artifact, entry)| lists.get(artifact)?.entries.get(entry)?.sha256.clone())
+        listed_file_hash(path, lists)
             .ok_or_else(|| eyre::eyre!("{} does not come from the artifacts", path.display()))
     })
+}
+
+/// Like [`digest_listed`], except a file that is not a placeholder counts as
+/// the sha256 of what is on disk. `mise lock` uses this when unpacking a
+/// listed artifact also writes files the list does not describe, such as a
+/// packslip statement or a fetched resource.
+pub(crate) fn digest_listed_with_local_files(
+    root: &Path,
+    lists: &[mise_archive_list::ArchiveList],
+) -> Result<String> {
+    digest_with(root, &|path| {
+        listed_file_hash(path, lists).map_or_else(|| crate::hash::file_hash_sha256(path, None), Ok)
+    })
+}
+
+fn listed_file_hash(path: &Path, lists: &[mise_archive_list::ArchiveList]) -> Option<String> {
+    use std::io::Read;
+    let mut contents = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(mise_archive_list::PLACEHOLDER_MAX_LEN as u64 + 1)
+        .read_to_end(&mut contents)
+        .ok()?;
+    mise_archive_list::placeholder_index(&contents)
+        .and_then(|(artifact, entry)| lists.get(artifact)?.entries.get(entry)?.sha256.clone())
 }
 
 /// The digest of the files under `root`, each file's contents hashed by
@@ -325,7 +373,10 @@ fn collect(
         let relative = path.strip_prefix(root)?;
         let meta = std::fs::symlink_metadata(&path)?;
         let file_type = meta.file_type();
-        if dir == root && is_mise_record(&entry.file_name(), &meta) {
+        if dir == root
+            && (is_mise_record(&entry.file_name(), &meta)
+                || is_packslip_instance(&entry.file_name(), &meta, root))
+        {
             continue;
         }
         let name = path_bytes(relative);
@@ -356,14 +407,28 @@ fn collect(
 /// `.mise-bins` holds links on PATH, so it counts too. A backend that comes to
 /// record digests ([`crate::backend::Backend::records_install_tree`]) adds the
 /// state files its install writes here.
-const MISE_RECORDS: [&str; 4] = [
+const MISE_RECORDS: [&str; 5] = [
     crate::install_layout::record::RECEIPT_FILE,
     crate::backend::release_dates::MARKER,
     crate::toolset::install_state::CHECKSUM_FILE,
     crate::backend::github::ADDITIONAL_ASSETS_STATE_FILENAME,
+    crate::plugins::core::go::ARCHIVE_FILES,
 ];
 
-fn is_mise_record(name: &std::ffi::OsStr, meta: &std::fs::Metadata) -> bool {
+/// The nonce a packslip install writes. Only in a packslip install, which
+/// holds its statement: the same name in another backend's install is a file
+/// of the artifact.
+fn is_packslip_instance(name: &std::ffi::OsStr, meta: &std::fs::Metadata, root: &Path) -> bool {
+    name == crate::backend::packslip::INSTANCE_FILE
+        && meta.file_type().is_file()
+        && !is_executable(meta)
+        && root
+            .join(crate::backend::packslip::STATEMENT_FILE)
+            .is_file()
+}
+
+/// Whether `name`, at the top of an install, is one of mise's records of it.
+pub(crate) fn is_mise_record(name: &std::ffi::OsStr, meta: &std::fs::Metadata) -> bool {
     MISE_RECORDS.iter().any(|record| name == *record)
         && meta.file_type().is_file()
         && !is_executable(meta)
@@ -478,6 +543,56 @@ mod tests {
     }
 
     #[test]
+    fn comparing_changes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let outside = tempfile::tempdir().unwrap();
+        write(&outside.path().join("kept/x"), "x", 0o644);
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path());
+        // A link out of the install, and files where a cache once lived.
+        symlink(outside.path(), dir.path().join(".mise-packslip")).unwrap();
+        write(&dir.path().join("completions-v2"), "x", 0o644);
+        let recorded = digest(dir.path()).unwrap();
+        let mut modes = Vec::new();
+        for path in ["bin", "share"] {
+            let p = dir.path().join(path);
+            modes.push((p.clone(), std::fs::metadata(&p).unwrap().permissions()));
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let compared = compare(dir.path(), &recorded, None);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (p, perms) in modes {
+            std::fs::set_permissions(p, perms).unwrap();
+        }
+        assert!(matches!(compared.unwrap(), Comparison::Matches));
+        assert!(outside.path().join("kept/x").is_file());
+        assert!(dir.path().join("completions-v2").is_file());
+    }
+
+    #[test]
+    fn the_packslip_instance_file_is_left_out_only_of_a_packslip_install() {
+        let name = crate::backend::packslip::INSTANCE_FILE;
+        let plain = tempfile::tempdir().unwrap();
+        tree(plain.path());
+        let before = digest(plain.path()).unwrap();
+        write(&plain.path().join(name), "x", 0o644);
+        assert_ne!(before, digest(plain.path()).unwrap());
+        let packslip = tempfile::tempdir().unwrap();
+        tree(packslip.path());
+        write(
+            &packslip
+                .path()
+                .join(crate::backend::packslip::STATEMENT_FILE),
+            "{}",
+            0o644,
+        );
+        let before = digest(packslip.path()).unwrap();
+        write(&packslip.path().join(name), "x", 0o644);
+        assert_eq!(before, digest(packslip.path()).unwrap());
+    }
+
+    #[test]
     fn mise_records_are_left_out() {
         let dir = tempfile::tempdir().unwrap();
         tree(dir.path());
@@ -578,6 +693,19 @@ mod tests {
         let link = dir.path().join("link");
         symlink(&real, &link).unwrap();
         assert_eq!(digest(&real).unwrap(), digest(&link).unwrap());
+    }
+
+    #[test]
+    fn listed_digest_can_hash_files_that_are_not_placeholders() {
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path());
+        std::fs::write(dir.path().join(".mise-packslip.json"), b"{}").unwrap();
+        let lists: &[mise_archive_list::ArchiveList] = &[];
+        assert!(digest_listed(dir.path(), lists).is_err());
+        assert_eq!(
+            digest(dir.path()).unwrap(),
+            digest_listed_with_local_files(dir.path(), lists).unwrap()
+        );
     }
 
     #[test]
