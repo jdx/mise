@@ -305,6 +305,8 @@ pub struct Task {
     pub packages: IndexMap<String, String>,
     /// Leading entries supplied by the workspace default, before explicit requirements.
     pub(crate) default_package_count: usize,
+    /// The local TOML overlay that contributes packages to a file task.
+    pub(crate) package_overlay_path: Option<PathBuf>,
     /// The project tools the task runs with, besides its own `tools`; `None` for all of them.
     /// See `task_tool_scope`.
     pub enable_tools: Option<Vec<String>>,
@@ -791,6 +793,7 @@ impl Default for Task {
             tools: Default::default(),
             packages: Default::default(),
             default_package_count: 0,
+            package_overlay_path: None,
             enable_tools: None,
             matrix: Default::default(),
             matrix_cell: None,

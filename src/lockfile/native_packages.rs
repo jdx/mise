@@ -18,6 +18,47 @@ impl Lockfile {
     }
 }
 
+/// A shared local lock may be owned only by tasks in child projects.
+/// A trusted child can vouch for its own groups, never for a sibling.
+pub(super) fn trusted_child_groups(
+    config: &Config,
+    path: &Path,
+    mut locks: NativeLocks,
+) -> NativeLocks {
+    let Some(base) = config.monorepo_lockfile_root() else {
+        return NativeLocks::new();
+    };
+    if locks.is_empty() || crate::config::Settings::safe_mode() || path.is_symlink() {
+        return NativeLocks::new();
+    }
+    let mut owners = std::collections::BTreeSet::new();
+    for dir in config
+        .monorepo_config_root_dirs_for_lockfiles()
+        .unwrap_or_default()
+    {
+        let Ok(relative) = dir.strip_prefix(&base) else {
+            continue;
+        };
+        if !relative.as_os_str().is_empty()
+            && crate::config::config_paths_in_dir(&dir).iter().any(|file| {
+                super::lockfile_path_for_config(file, Some(&base)).0 == path
+                    && !crate::config::is_project_link_to_global_config(file)
+                    && crate::config::config_file::is_path_trusted(file)
+            })
+        {
+            owners.insert(crate::packages::scope_dir(relative));
+        }
+    }
+    for groups in locks.values_mut() {
+        groups.retain(|id, _| {
+            id.split_once("/task:")
+                .is_some_and(|(dir, _)| owners.contains(dir))
+        });
+    }
+    locks.retain(|_, groups| !groups.is_empty());
+    locks
+}
+
 pub(super) fn validate(locks: &NativeLocks) -> Result<()> {
     for (platform, scopes) in locks {
         if platform.trim().is_empty() {

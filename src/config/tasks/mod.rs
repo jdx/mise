@@ -143,7 +143,14 @@ impl Config {
         &self,
         ctx: Option<&crate::task::TaskLoadContext>,
     ) -> Result<BTreeMap<String, Task>> {
-        let config = Config::get().await?;
+        let mut config = Config::get().await?;
+        // Filtering tasks after the name map is built would lose any shared
+        // definition shadowed by a local task or template of the same name.
+        if ctx.is_some_and(|ctx| ctx.shared_only) {
+            let mut files = config.config_files.clone();
+            files.retain(|path, _| !crate::lockfile::is_local_config(path));
+            config = config.with_config_files(files);
+        }
         time!("load_all_tasks");
 
         let workspace_graph = config
@@ -565,6 +572,7 @@ async fn load_local_tasks_with_context(
         let subdirs = discover_monorepo_subdirs(monorepo_root, config_roots, ctx)?;
 
         // Load tasks from subdirectories in parallel
+        let shared_only = ctx.is_some_and(|ctx| ctx.shared_only);
         let subdir_tasks_futures: Vec<_> = subdirs
             .into_iter()
             .filter(|subdir| !mise_util::testing::in_tests() || subdir.starts_with(*dirs::HOME))
@@ -573,8 +581,10 @@ async fn load_local_tasks_with_context(
                 let monorepo_root = monorepo_root.clone();
                 let templates = templates.clone();
                 async move {
-                    let exact_config_paths = config_paths_in_dir(&subdir);
-                    let found_config = !exact_config_paths.is_empty();
+                    let include = |path: &Path| {
+                        !shared_only || !crate::lockfile::is_local_config(path)
+                    };
+                    let found_config = config_paths_in_dir(&subdir).iter().any(|path| include(path));
                     let mut seen_config_paths = std::collections::HashSet::new();
                     let mut hierarchy_configs = config
                         .config_files
@@ -602,7 +612,7 @@ async fn load_local_tasks_with_context(
                             // an ignored subproject is left out, as config discovery leaves it
                             // out. This runs first so an ignored link does not mark its target as
                             // seen and hide the config of the project it points into.
-                            if config_path_is_ignored(&config_path, false) {
+                            if !include(&config_path) || config_path_is_ignored(&config_path, false) {
                                 continue;
                             }
                             if !seen_config_paths.insert(file::desymlink_path(&config_path)) {

@@ -27,6 +27,7 @@ pub async fn lock_scopes(config: &Config, global: bool, local: bool) -> Result<V
         TaskLoadContext {
             globals,
             load_all: all,
+            shared_only: !local,
             ..Default::default()
         },
         Discovery::Lock { global, local },

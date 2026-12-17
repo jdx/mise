@@ -363,6 +363,19 @@ impl TaskFetcher {
                 if let Some(upstream) = &original.upstream_sources {
                     overlay.restore_unexpanded_sources(upstream);
                 }
+                // Fetched scripts missed the workspace-default pass. Apply
+                // defaults underneath the script, then explicit TOML on top.
+                if overlay.default_package_count != 0 {
+                    let header = std::mem::take(&mut remote.packages);
+                    remote.packages.extend(
+                        overlay
+                            .packages
+                            .iter()
+                            .take(overlay.default_package_count)
+                            .map(|(key, value)| (key.clone(), value.clone())),
+                    );
+                    remote.merge_packages(header);
+                }
                 remote.merge_toml_overlay(overlay);
                 remote.upstream_sources = original.upstream_sources.clone();
                 if let Some(upstream) = &mut remote.upstream_sources {

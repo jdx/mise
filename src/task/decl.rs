@@ -45,6 +45,9 @@ impl Task {
     /// A script's package group belongs to its base config, even when a
     /// local override was used to render the script from a monorepo root.
     pub(crate) fn package_lock_config_path(&self, config: &Config) -> Option<PathBuf> {
+        if let Some(file) = &self.package_overlay_path {
+            return Some(file.clone());
+        }
         if !self.is_file_task()
             && !self.is_toml_include
             && let Some(cf) = self.cf(config)
@@ -295,6 +298,11 @@ impl Task {
         }
         for (k, v) in other.tools {
             self.tools.insert(k, v);
+        }
+        if other.packages.len() > other.default_package_count
+            && lockfile::is_local_config(&other.config_source)
+        {
+            self.package_overlay_path = Some(other.config_source.clone());
         }
         // Both sides already inherited workspace defaults. A metadata-only
         // overlay must not reapply them on top of explicit script requirements.

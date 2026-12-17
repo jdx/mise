@@ -356,6 +356,8 @@ assert_succeed "mise install --monorepo --locked"
 assert_contains "mise run //app:check" "child-visible"
 assert_contains "cd app && mise run check-lib" "file-task-visible"
 assert_contains "mise run //app:check-lib" "file-task-visible"
+assert_contains "cd app && mise run '$PWD/app/.mise/tasks/check-lib'" "file-task-visible"
+assert_contains "mise run '$PWD/app/.mise/tasks/check-lib'" "file-task-visible"
 
 # Included TOML tasks use the same base lock when loaded from root or child.
 cat >>app/mise.toml <<'TOML'
@@ -372,3 +374,66 @@ assert_contains "cat mise.lock" "app/task://app:extra"
 assert_succeed "mise install --monorepo --locked"
 assert_contains "cd app && mise run extra" "included-visible"
 assert_contains "mise run //app:extra" "included-visible"
+
+# A direct script uses the same package overlay as the named task, even
+# when the only package requirement is in TOML.
+cd "$fixtures/scripts-only"
+cat >.mise/tasks/overlay-only <<'SH'
+#!/usr/bin/env bash
+test -f "$PKG_CONFIG_PATH/base-lib.pc" && echo overlay-visible
+SH
+chmod +x .mise/tasks/overlay-only
+cat >>mise.toml <<'TOML'
+[tasks.check-lib]
+packages = { base-lib = "*" }
+[tasks.overlay-only]
+packages = { base-lib = "*" }
+TOML
+assert_succeed "mise lock"
+assert_succeed "mise install --locked"
+assert_contains "mise run check-lib" "file-task-visible"
+assert_contains "mise run '$PWD/.mise/tasks/check-lib'" "file-task-visible"
+assert_contains "mise run overlay-only" "overlay-visible"
+assert_contains "mise run '$PWD/.mise/tasks/overlay-only'" "overlay-visible"
+
+# Shared task locks must be valid for a teammate without local overrides.
+cd "$fixtures/workspace"
+cat >>app/mise.local.toml <<'TOML'
+[tasks.check]
+packages = { base-lib = "*" }
+run = 'echo local-check'
+TOML
+cat >>app/mise.toml <<'TOML'
+[tasks.shared]
+packages = { test-lib = "*" }
+run = 'echo shared-check'
+TOML
+cat >>app/mise.local.toml <<'TOML'
+[tasks.shared]
+packages = { base-lib = "*" }
+run = 'echo local-shared'
+TOML
+assert_succeed "mise lock"
+assert_contains "cat mise.lock" "app/task://app:shared"
+assert_succeed "mise lock --local"
+assert_contains "cat mise.local.lock" "app/task://app:shared"
+assert_succeed "cd app && mise lock --check"
+assert_succeed "mise install --monorepo --locked"
+assert_contains "mise run //app:shared" "local-shared"
+mv app/mise.local.toml app/disabled.toml
+assert_succeed "mise lock --check"
+assert_succeed "mise install --monorepo --locked"
+assert_contains "mise run //app:shared" "shared-check"
+
+# A local TOML overlay on a shared script belongs only in the local lock.
+cd "$fixtures/scripts-only"
+printf '[tasks.check-lib]\npackages = { example = "*" }\n' >mise.local.toml
+assert_succeed "mise lock"
+assert_not_contains "cat mise.lock" "example"
+assert_succeed "mise lock --local"
+assert_contains "cat mise.local.lock" "example"
+assert_succeed "mise install --locked"
+assert_contains "mise run '$PWD/.mise/tasks/check-lib'" "file-task-visible"
+mv mise.local.toml disabled.toml
+assert_succeed "mise lock --check"
+assert_succeed "mise install --locked"

@@ -645,10 +645,6 @@ pub async fn get_task_lists(
 
     let mut tasks = vec![];
     for (t, args) in args {
-        // Expand :task pattern to match tasks in current directory's config root
-        let original_name = t.clone();
-        let t = crate::task::expand_colon_task_syntax(&t, config)?;
-
         // `mise mcp` passes a client's task name here, which must not become a script to run,
         // even if a file by that path appears after the server checked the name.
         if !*crate::env::MISE_TASK_NAMES_ONLY
@@ -666,21 +662,44 @@ pub async fn get_task_lists(
             let mut task =
                 Task::from_path(config, &abs_path, &PathBuf::new(), &config_root).await?;
             task.name = name_from_path(PathBuf::new(), &path)?;
-            // A direct script still executes its own header. Only borrow the
-            // identity that package discovery used to lock the same file.
+            // Keep the requested script, but use the package declarations
+            // and identity that discovery locked, including TOML overlays.
             if !task.packages.is_empty()
-                && let Some(owner) = config
-                    .tasks()
+                || config::Settings::get()
+                    .experimental_enabled(&mise_config::experimental::PACKAGES)
+            {
+                let mut context = TaskLoadContext {
+                    globals,
+                    ..Default::default()
+                };
+                if let Some(root) = config.monorepo_root()
+                    && let Ok(relative) = abs_path.strip_prefix(root)
+                {
+                    context
+                        .path_hints
+                        .push(relative.to_string_lossy().into_owned());
+                }
+                if let Some(owner) = config
+                    .tasks_with_context(Some(&context))
                     .await?
                     .values()
                     .find(|t| t.is_file_task() && t.file.as_deref() == Some(abs_path.as_ref()))
-            {
-                task.name.clone_from(&owner.name);
-                task.config_root.clone_from(&owner.config_root);
-                task.global = owner.global;
+                    && !owner.packages.is_empty()
+                {
+                    task.name.clone_from(&owner.name);
+                    task.config_root.clone_from(&owner.config_root);
+                    task.global = owner.global;
+                    task.packages.clone_from(&owner.packages);
+                    task.package_overlay_path
+                        .clone_from(&owner.package_overlay_path);
+                }
             }
             return Ok(vec![task.with_args(args)]);
         }
+        // Expand :task pattern to match tasks in current directory's config root
+        let original_name = t.clone();
+        let t = crate::task::expand_colon_task_syntax(&t, config)?;
+
         // Load tasks with the appropriate context
         // If the task was expanded to monorepo syntax (e.g., bare "build" -> "//packages/foo:build"),
         // we need to create a context from the expanded name to load tasks from that location
