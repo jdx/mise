@@ -43,10 +43,13 @@ assert_fail_contains "MISE_OFFLINE=1 mise install --shared $PWD/shared nix:jq@1.
 assert_fail_contains "MISE_NIX_ROOT=/nix MISE_OFFLINE=1 mise install --locked" "outside /nix"
 assert_fail_contains "MISE_NIX_ROOT=/very-long-private-installation-path-which-cannot-fit MISE_OFFLINE=1 mise install --locked" "such as /mise"
 # A custom store can serve more than one data directory.
-mkdir -p managed
-assert_fail_contains "MISE_DATA_DIR=$PWD/managed MISE_NIX_ROOT=$PWD/managed/shared MISE_OFFLINE=1 mise install --locked" "outside the mise data directory"
-assert_fail_contains "MISE_DATA_DIR=$PWD/managed MISE_NIX_ROOT=$PWD/managed/shared mise implode --dry-run" "Move the custom Nix store"
-assert_fail_contains "MISE_CACHE_DIR=$PWD/managed MISE_NIX_ROOT=$PWD/managed/shared MISE_OFFLINE=1 mise install --locked" "outside the mise cache directory"
+managed=$(mktemp -d "$(dirname "$HOME")/managed.XXXXXXXX")
+assert_fail_contains "MISE_DATA_DIR=$managed MISE_NIX_ROOT=$managed/shared MISE_OFFLINE=1 mise install --locked" "outside the mise data directory"
+assert_fail_contains "MISE_DATA_DIR=$managed MISE_NIX_ROOT=$managed/shared mise implode --dry-run" "Move the custom Nix store"
+assert_fail_contains "MISE_CACHE_DIR=$managed MISE_NIX_ROOT=$managed/shared MISE_OFFLINE=1 mise install --locked" "outside the mise cache directory"
+assert_fail_contains "MISE_STATE_DIR=$managed MISE_NIX_ROOT=$managed/shared MISE_OFFLINE=1 mise install --locked" "outside the mise state directory"
+assert_fail_contains "MISE_CONFIG_DIR=$managed MISE_NIX_ROOT=$managed/shared MISE_OFFLINE=1 mise install --locked" "outside the mise config directory"
+assert_fail_contains "MISE_SYSTEM_DATA_DIR=$managed MISE_NIX_ROOT=$managed/shared MISE_OFFLINE=1 mise install --locked" "outside the mise system data directory"
 # Pause an offline install after it has created its recovery link. Even with
 # an external store, implode must not be able to lock and delete the slot.
 if [[ $MISE_PLATFORM == linux-x64 ]]; then

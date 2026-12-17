@@ -62,7 +62,9 @@ impl NixStoreRemoval {
 
     pub fn discover() -> Option<Self> {
         let path = short_root().ok()?;
-        if std::env::var_os("MISE_NIX_ROOT").is_some_and(|root| Path::new(&root) == path) {
+        if std::env::var_os("MISE_NIX_ROOT")
+            .is_some_and(|root| crate::file::desymlink_path(Path::new(&root)) == path)
+        {
             return None;
         }
         Self::inspect(path, &dirs::DATA)

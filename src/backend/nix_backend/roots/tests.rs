@@ -79,3 +79,28 @@ fn publication_excludes_removal_but_allows_parallel_installs() -> Result<()> {
     removal.try_lock()?;
     Ok(())
 }
+
+#[test]
+fn custom_parent_aliases_must_be_trusted_throughout() -> Result<()> {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let base = tmp.path().canonicalize()?;
+    let alias = base.join("alias");
+    let real = base.join("real");
+    fs::create_dir(&real)?;
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o700))?;
+    symlink("real", &alias)?;
+    let path = alias.join("root");
+    assert_eq!(resolve_root(&path)?, real.join("root"));
+    assert!(validate_root(&path).is_err());
+    assert!(resolve_root(&base.join("missing/root")).is_err());
+    symlink("/nix", base.join("forbidden"))?;
+    assert!(resolve_root(&base.join("forbidden/root")).is_err());
+    symlink("loop", base.join("loop"))?;
+    assert!(resolve_root(&base.join("loop/root")).is_err());
+    symlink(&base, real.join("back"))?;
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o777))?;
+    assert!(resolve_root(&alias.join("back/root")).is_err());
+    Ok(())
+}
