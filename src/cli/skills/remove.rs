@@ -16,7 +16,7 @@ use super::add::enter_project_of;
 /// Remove skills from mise.toml
 ///
 /// Deletes each named entry from `[skills]`. With `skills.auto_sync` and
-/// `skills.prune`, the links mise made for it go too. Without `--path`, `--global` or `--env`, mise edits
+/// `skills.prune`, the links mise made for it go too, except in safe mode, which leaves them. Without `--path`, `--global` or `--env`, mise edits
 /// the first loaded config that declares the skill. Skills that tools ship are
 /// not declared in `[skills]`; they go away with the tool.
 ///
@@ -140,15 +140,13 @@ impl SkillsRemove {
         }
         let settings = Settings::get();
         // Safe mode hides every project `[skills]` entry from a sync, so a
-        // prune would take the links of skills that are still declared.
-        if Settings::safe_mode() && project {
+        // prune, even of a directory the global skills share, would take the
+        // links of skills that are still declared.
+        if Settings::safe_mode() {
             info!(
-                "safe mode is on, so their links are left; remove them with `mise skills sync --prune` outside it"
+                "safe mode is on, so their links are left; run `mise skills sync --prune` outside it to remove them"
             );
-            if !global {
-                return Ok(());
-            }
-            project = false;
+            return Ok(());
         }
         let sync = settings.skills.auto_sync && settings.skills.prune;
         for (is_global, touched) in [(false, project), (true, global)] {

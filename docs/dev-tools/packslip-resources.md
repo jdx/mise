@@ -618,7 +618,7 @@ mise skills remove --global review
 ```
 
 The links mise made for the skill go with the next `mise skills sync --prune`,
-or at once with `skills.auto_sync` and `skills.prune` on. Its `mise.lock` entry
+or at once with `skills.auto_sync` and `skills.prune` on. In safe mode (`MISE_SAFE=1`) links are always left, since a sync there cannot see the project's skills; run the sync outside it. Its `mise.lock` entry
 is dropped the next time `mise lock` runs, unless `lockfile_auto_prune` is off. A skill that a tool ships is not in
 `[skills]`; it goes away with the tool.
 
