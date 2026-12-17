@@ -1,3 +1,4 @@
+use super::definitions::task_has_command;
 use crate::config::settings::Settings;
 use crate::file;
 use crate::task::{Task, strip_extension};
@@ -111,10 +112,7 @@ pub(super) fn merge_file_and_config_tasks(
     // own right, so blocks carrying it layer onto that task rather than onto a
     // same-stem script.
     let mut inline_command_precedence: IndexMap<String, usize> = IndexMap::new();
-    for t in config_tasks
-        .iter()
-        .filter(|t| !t.run.is_empty() || !t.run_windows.is_empty() || t.file.is_some())
-    {
+    for t in config_tasks.iter().filter(|t| task_has_command(t)) {
         let precedence = inline_command_precedence
             .entry(t.name.clone())
             .or_insert(t.config_precedence);
@@ -151,7 +149,7 @@ pub(super) fn merge_file_and_config_tasks(
             // the claimant -- `[tasks.hello]` reaches `hello.js` as well as
             // whatever took `hello.sh` over. A command that reaches here lost
             // the slot, so it contributes nothing either way.
-            if owner != t.name && t.run.is_empty() && t.run_windows.is_empty() && t.file.is_none() {
+            if owner != t.name && !task_has_command(&t) {
                 for name in stripped_name_overlay_targets(&by_name, &t.name) {
                     file_task_overlays.entry(name).or_insert_with(|| t.clone());
                 }
@@ -172,7 +170,7 @@ pub(super) fn merge_file_and_config_tasks(
         // a duplicate. Only a block with a command of its own is not an
         // overlay, and only a name some inline block gives a command to is a
         // task of its own that such blocks layer onto instead.
-        if t.run.is_empty() && t.run_windows.is_empty() && t.file.is_none() {
+        if !task_has_command(&t) {
             let targets = file_task_overlay_targets(
                 &by_name,
                 &t.name,
@@ -194,7 +192,7 @@ pub(super) fn merge_file_and_config_tasks(
             // a lower config relies on. When no such block exists it is the
             // base instead: a dependency group runs, so dropping it here left
             // the name a commandless task that `mise run` matched and exited 0.
-            let has_command = !t.run.is_empty() || !t.run_windows.is_empty() || t.file.is_some();
+            let has_command = task_has_command(&t);
             let is_base = has_command
                 || (task_has_executable_content(&t)
                     && !inline_command_precedence.contains_key(&t.name));
@@ -217,7 +215,7 @@ pub(super) fn merge_file_and_config_tasks(
             .filter(|existing| existing.is_toml_include)
         {
             if t.config_precedence <= existing.config_precedence {
-                if t.run.is_empty() && t.run_windows.is_empty() && t.file.is_none() {
+                if !task_has_command(&t) {
                     existing.merge_toml_overlay(t);
                 } else {
                     *existing = t;
@@ -245,7 +243,7 @@ pub(super) fn merge_file_and_config_tasks(
             // No file task claimed this name above, so it is an inline task.
             // A block without a command is queued as an overlay for a
             // command-bearing definition further down the precedence order.
-            let metadata_only = t.run.is_empty() && t.run_windows.is_empty() && t.file.is_none();
+            let metadata_only = !task_has_command(&t);
             if metadata_only {
                 pending_inline_overlays
                     .entry(t.name.clone())
@@ -274,11 +272,7 @@ pub(super) fn merge_file_and_config_tasks(
 /// and overlays a file task rather than shadowing it with a task that runs
 /// nothing.
 fn task_has_executable_content(task: &Task) -> bool {
-    !task.run.is_empty()
-        || !task.run_windows.is_empty()
-        || task.file.is_some()
-        || !task.depends.is_empty()
-        || !task.depends_post.is_empty()
+    task_has_command(task) || !task.depends.is_empty() || !task.depends_post.is_empty()
 }
 
 /// Take the scripts an inline command names out of the running.
