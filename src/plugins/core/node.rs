@@ -1046,7 +1046,7 @@ impl Backend for NodePlugin {
 
     fn unpack_artifacts(
         &self,
-        _tv: &ToolVersion,
+        tv: &ToolVersion,
         target: &PlatformTarget,
         artifacts: &[PathBuf],
         dest: &Path,
@@ -1054,10 +1054,15 @@ impl Backend for NodePlugin {
         let [tarball] = artifacts else {
             bail!("mise.lock records {} artifacts for node", artifacts.len());
         };
-        ensure!(
-            target.os_name() != "windows",
-            "node's Windows archive is not unpacked for mise lock"
-        );
+        if target.os_name() == "windows" {
+            // As `extract_zip` does: the zip's one directory becomes the
+            // install, and mise adds no `bin/npm` wrapper on Windows.
+            return unpack_windows_zip(
+                tarball,
+                &self.build_platform_slug(&tv.version, target),
+                dest,
+            );
+        }
         // As `install_precompiled` and `install_version_` do.
         unpack_binary(tarball, dest, None)?;
         if Settings::get().node.npm_shim {
@@ -1461,6 +1466,19 @@ fn unpack_binary(tarball: &Path, install_path: &Path, pr: Option<&dyn SingleRepo
             ..Default::default()
         },
     )
+}
+
+/// Unpack node's Windows zip into `install_path` as [`Node::extract_zip`] does:
+/// its one top-level directory, named `slug`, becomes the install.
+fn unpack_windows_zip(zip: &Path, slug: &str, install_path: &Path) -> Result<()> {
+    let parent = install_path
+        .parent()
+        .ok_or_else(|| eyre::eyre!("{} has no parent", install_path.display()))?;
+    let tmp_extract_path = tempdir_in(parent)?;
+    file::unzip(zip, tmp_extract_path.path(), &Default::default())?;
+    file::remove_all(install_path)?;
+    file::rename(tmp_extract_path.path().join(slug), install_path)?;
+    Ok(())
 }
 
 /// Replace node's `bin/npm` link with mise's wrapper (`node.npm_shim`).

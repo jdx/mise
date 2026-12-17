@@ -952,8 +952,6 @@ Some tools are not covered and are reported as not verified:
 - A `node` built from source (`install = "source"` in `mise.lock`), since a
   build leaves different files on each machine.
 - Tools with a `postinstall` hook, since the hook changes the files.
-- Windows entries of backends other than `github`, `gitlab` and `forgejo`,
-  whose Windows layout is not checked yet.
 - Linux and macOS entries, when you run `mise lock` on Windows.
 - Entries locked with the deprecated
   [`lockfile_mode = "merge"`](/configuration/settings.html#lockfile_mode), which
@@ -963,7 +961,8 @@ Some tools are not covered and are reported as not verified:
 
 `node` and `go` record a digest for each platform whose prebuilt archive
 mise installs: the archive's top directory, plus the `bin/npm` wrapper of
-[`node.npm_shim`](/configuration/settings.html#node.npm_shim) for node.
+[`node.npm_shim`](/configuration/settings.html#node.npm_shim) for node on
+platforms other than Windows, where mise adds no wrapper.
 `node.npm_shim = false` is part of the options fingerprint. `mise lock` asks
 mise-versions for lists of archives from the default download hosts only;
 with [`node.mirror_url`](/configuration/settings.html#node.mirror_url) or

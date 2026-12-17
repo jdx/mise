@@ -1889,10 +1889,6 @@ impl Backend for UnifiedGitBackend {
         true
     }
 
-    fn records_windows_install_tree(&self) -> bool {
-        true
-    }
-
     fn unpack_artifacts(
         &self,
         tv: &ToolVersion,
