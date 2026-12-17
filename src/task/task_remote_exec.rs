@@ -726,7 +726,8 @@ fn lockfile_inputs(root: &Path, lockfile: &Path) -> Result<Vec<(String, PathBuf)
         .filter_map(|file| {
             // A linked lockfile names its sidecars by its target's real path.
             let path = workspace_path(root, &file).or_else(|| workspace_path(&real_root, &file))?;
-            Some((path, file))
+            // nothing of `.git` is sent, also when a linked lockfile leads into it
+            (!path.split('/').any(|part| part == ".git")).then_some((path, file))
         })
         .collect())
 }
@@ -1441,6 +1442,22 @@ mod tests {
                 "config/.mise/locks/npm-cowsay/1.6.0/aube-lock.yaml",
                 "config/.mise/locks/npm-cowsay/1.6.0/package.json",
             ]
+        );
+
+        // nor are the sidecars of a lockfile that is a link into `.git`
+        let git_sidecar = project.join(".git/.mise/locks/npm-cowsay/1.6.0");
+        fs::create_dir_all(&git_sidecar).unwrap();
+        fs::write(git_sidecar.join("package.json"), "{}").unwrap();
+        write_lockfile(
+            &project.join(".git/mise.lock"),
+            &[("cowsay", ".mise/locks/npm-cowsay/1.6.0")],
+        );
+        fs::create_dir_all(project.join("sub")).unwrap();
+        symlink("../.git/mise.lock", project.join("sub/mise.lock")).unwrap();
+        assert!(
+            lockfile_inputs(&alias, &alias.join("sub/mise.lock"))
+                .unwrap()
+                .is_empty()
         );
 
         // a lockfile that is a link out of the project is not read
