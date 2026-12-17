@@ -558,7 +558,7 @@ impl RemoteExec {
             // with live beside it (`.mise/locks/<tool>/<version>/`); without them the
             // host refuses to install those tools.
             if workspace_path(&self.root, &lockfile).is_some() {
-                for file in lockfile_sidecars(&lockfile) {
+                for file in lockfile_sidecars(&lockfile)? {
                     if let Some(path) = workspace_path(&self.root, &file) {
                         files.insert(path, file);
                     }
@@ -717,34 +717,48 @@ async fn sources(
     Ok(files)
 }
 
-/// The files of the dependency sidecar directories that `lockfile` refers to. Only a
-/// directory that is really beneath the lockfile's own sidecar root (`.mise/locks`) is
-/// read, and links in it are not followed, so a lockfile cannot name other files of the
-/// project to send. A lockfile that cannot be read sends none: mise warns about it
-/// when it loads the lockfile, and the host then reports the tool it cannot install.
-fn lockfile_sidecars(lockfile: &Path) -> Vec<PathBuf> {
+/// The files of the dependency sidecar directories that `lockfile` refers to: for each,
+/// the files of its graph kind (`aube-lock.yaml` and `package.json`, or `uv.lock` and
+/// `pyproject.toml`) and nothing else. A directory must lie beneath the lockfile's own
+/// sidecar root (`.mise/locks`), and no file is sent that is reached through a link
+/// below the lockfile's directory, so a lockfile cannot pick other files of the project
+/// to send. A lockfile that cannot be parsed sends none, as mise warns about it when it
+/// loads it; a sidecar file that exists but cannot be read stops the run here.
+fn lockfile_sidecars(lockfile: &Path) -> Result<Vec<PathBuf>> {
     if !lockfile.is_file() {
-        return vec![];
+        return Ok(vec![]);
     }
-    let (lockfile_read, locks) = match (
-        crate::lockfile::Lockfile::read(lockfile),
-        crate::lockfile::sidecar_dir_for(lockfile).and_then(|dir| Ok(fs::canonicalize(dir)?)),
-    ) {
-        (Ok(read), Ok(locks)) => (read, locks),
-        (Err(err), _) | (_, Err(err)) => {
+    let parsed = match crate::lockfile::Lockfile::read(lockfile) {
+        Ok(parsed) => parsed,
+        Err(err) => {
             debug!(
                 "not sending the sidecars of {}: {err}",
                 display_path(lockfile)
             );
-            return vec![];
+            return Ok(vec![]);
         }
     };
+    // Sidecars belong to the lockfile's target when the lockfile is a link.
+    let target = if lockfile.is_symlink() {
+        fs::canonicalize(lockfile)?
+    } else {
+        lockfile.to_path_buf()
+    };
+    // The directory the lockfile resolves its sidecar paths from, as it does.
+    let parent = target.parent().unwrap_or(Path::new("."));
+    let base = if parent.is_absolute() {
+        parent.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(parent)
+    };
+    let locks = crate::lockfile::sidecar_dir_for(&target)?;
     let mut files = vec![];
-    for sidecar in lockfile_read.sidecar_refs() {
-        let Ok(dir) = fs::canonicalize(&sidecar.dir) else {
-            continue;
-        };
-        if !dir.starts_with(&locks) || !dir.is_dir() {
+    for sidecar in parsed.sidecar_refs() {
+        let beneath = sidecar
+            .dir
+            .strip_prefix(&locks)
+            .is_ok_and(|rest| rest.components().all(|c| matches!(c, Component::Normal(_))));
+        if !beneath {
             debug!(
                 "not sending {}: it is not beneath {}",
                 display_path(&sidecar.dir),
@@ -752,17 +766,28 @@ fn lockfile_sidecars(lockfile: &Path) -> Vec<PathBuf> {
             );
             continue;
         }
-        // Walked by the path in the project, so the files keep the names it sends.
-        let walk = walkdir::WalkDir::new(&sidecar.dir)
-            .follow_root_links(false)
-            .sort_by_file_name();
-        for entry in walk.into_iter().filter_map(Result::ok) {
-            if entry.file_type().is_file() {
-                files.push(entry.into_path());
+        for name in sidecar.files {
+            let file = sidecar.dir.join(name);
+            if let Some(link) = crate::lockfile::symlink_below(&base, &file) {
+                debug!(
+                    "not sending {}: {} is a link",
+                    display_path(&file),
+                    display_path(link)
+                );
+                continue;
+            }
+            match fs::symlink_metadata(&file) {
+                Ok(metadata) if metadata.is_file() => files.push(file),
+                Ok(_) => debug!("not sending {}: not a regular file", display_path(&file)),
+                // the host names the missing graph when it installs the tool
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(err).wrap_err_with(|| format!("reading {}", display_path(&file)));
+                }
             }
         }
     }
-    files
+    Ok(files)
 }
 
 /// Whether `file` is in the project and not only spelled so: the directory it is in,
@@ -1297,55 +1322,84 @@ mod tests {
         assert_eq!(paths("through"), Vec::<String>::new());
     }
 
+    fn write_lockfile(path: &Path, sidecars: &[(&str, &str)]) {
+        let digest = "sha256:7d22722d8ec96308dd1e63a35aab503a54ef7bd80d114b024f9ec53419fb13a3";
+        let mut text = String::new();
+        for (tool, dir) in sidecars {
+            text.push_str(&format!(
+                "[[tools.\"npm:{tool}\"]]\nversion = \"1.0.0\"\naube = {{ path = \"{dir}\", digest = \"{digest}\" }}\nbackend = \"npm:{tool}\"\n\n"
+            ));
+        }
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn sent_sidecars(root: &Path, lockfile: &Path) -> Vec<String> {
+        lockfile_sidecars(lockfile)
+            .unwrap()
+            .iter()
+            .filter_map(|file| workspace_path(root, file))
+            .collect()
+    }
+
     #[test]
     fn the_dependency_graphs_a_lockfile_pins_are_sent_with_it() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let digest = "sha256:7d22722d8ec96308dd1e63a35aab503a54ef7bd80d114b024f9ec53419fb13a3";
         let sidecar = root.join(".mise/locks/npm-cowsay/1.6.0");
         fs::create_dir_all(&sidecar).unwrap();
         fs::write(sidecar.join("package.json"), "{}").unwrap();
         fs::write(sidecar.join("aube-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
-        // a graph the lockfile no longer names stays here
+        // only the files of the graph: nothing else in its directory
+        fs::write(sidecar.join("notes.txt"), "").unwrap();
+        // nor a graph the lockfile no longer names
         fs::create_dir_all(root.join(".mise/locks/npm-cowsay/1.5.0")).unwrap();
         fs::write(root.join(".mise/locks/npm-cowsay/1.5.0/package.json"), "{}").unwrap();
-        // and so does a directory outside the sidecar root that a lockfile names
+        // nor a directory outside the sidecar root that a lockfile names
         fs::create_dir_all(root.join(".git")).unwrap();
-        fs::write(root.join(".git/config"), "").unwrap();
+        fs::write(root.join(".git/package.json"), "").unwrap();
         let lockfile = root.join("mise.lock");
-        fs::write(
+        write_lockfile(
             &lockfile,
-            format!(
-                r#"[[tools."npm:cowsay"]]
-version = "1.6.0"
-aube = {{ path = ".mise/locks/npm-cowsay/1.6.0", digest = "{digest}" }}
-backend = "npm:cowsay"
+            &[
+                ("cowsay", ".mise/locks/npm-cowsay/1.6.0"),
+                ("other", ".git"),
+            ],
+        );
 
-[[tools."npm:other"]]
-version = "1.0.0"
-aube = {{ path = ".git", digest = "{digest}" }}
-backend = "npm:other"
-"#
-            ),
-        )
-        .unwrap();
-
-        let paths = lockfile_sidecars(&lockfile)
-            .iter()
-            .filter_map(|file| workspace_path(root, file))
-            .collect::<Vec<_>>();
         assert_eq!(
-            paths,
+            sent_sidecars(root, &lockfile),
             [
                 ".mise/locks/npm-cowsay/1.6.0/aube-lock.yaml",
                 ".mise/locks/npm-cowsay/1.6.0/package.json",
             ]
         );
-        assert!(lockfile_sidecars(&root.join("missing.lock")).is_empty());
-        // a lockfile mise cannot read sends no sidecars and does not stop the run
+        assert!(
+            lockfile_sidecars(&root.join("missing.lock"))
+                .unwrap()
+                .is_empty()
+        );
+        // a lockfile mise cannot parse sends no sidecars and does not stop the run
         let broken = root.join("broken/mise.lock");
         fs::create_dir_all(broken.parent().unwrap()).unwrap();
         fs::write(&broken, "not = [toml").unwrap();
-        assert!(lockfile_sidecars(&broken).is_empty());
+        assert!(lockfile_sidecars(&broken).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_sidecar_root_sends_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // `.mise/locks` leads into `.git`, so `.mise/locks/hooks` is `.git/hooks`
+        fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        fs::write(root.join(".git/hooks/package.json"), "").unwrap();
+        fs::write(root.join(".git/hooks/aube-lock.yaml"), "").unwrap();
+        fs::create_dir_all(root.join(".mise")).unwrap();
+        std::os::unix::fs::symlink("../.git", root.join(".mise/locks")).unwrap();
+        let lockfile = root.join("mise.lock");
+        write_lockfile(&lockfile, &[("cowsay", ".mise/locks/hooks")]);
+
+        assert_eq!(sent_sidecars(root, &lockfile), Vec::<String>::new());
     }
 }
