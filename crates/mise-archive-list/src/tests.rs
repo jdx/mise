@@ -640,6 +640,31 @@ fn assert_streaming_matches(formats: &[Format]) {
     }
 }
 
+/// The first block's header is in the first chunk however large it is, so a
+/// chunk that takes the input past the kept head still falls back.
+#[test]
+fn streaming_reads_a_large_xz_with_chained_filters_fed_in_large_chunks() {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let noise: Vec<u8> = (0..300_000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect();
+    let artifact = xz_with_chained_filters(&noise);
+    assert!(artifact.len() > 200 * 1024, "{}", artifact.len());
+    let expected = list(Format::Xz, &artifact).unwrap();
+    for chunk in [artifact.len(), 100 * 1024, 64 * 1024 + 1] {
+        assert_eq!(
+            push_list(Format::Xz, &artifact, chunk, Some(artifact.len() as u64)).unwrap(),
+            expected,
+            "{chunk}"
+        );
+    }
+}
+
 #[test]
 fn streaming_lists_what_list_lists_uncompressed() {
     assert_streaming_matches(&[Format::Tar, Format::Raw, Format::Zip]);

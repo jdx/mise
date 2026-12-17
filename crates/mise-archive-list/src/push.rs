@@ -18,7 +18,8 @@
 //! read an xz block that chains more than one filter before LZMA2 (such as
 //! `xz --x86 --delta`), so when the first block is one, the xz is held and
 //! read with its pull decoder at the end instead, as a zip is, up to
-//! [`MAX_ZIP_BYTES`]. A later block of that kind is refused.
+//! [`MAX_ZIP_BYTES`]. A block of that kind is refused only when it is found
+//! in a chunk fed after the first 64 KiB.
 
 use std::io::{self, Read, Seek, SeekFrom};
 
@@ -34,7 +35,8 @@ use crate::{
 pub const MAX_ZIP_BYTES: u64 = 64 * 1024 * 1024;
 
 /// How much of the start of an xz is kept, in case its first block needs the
-/// pull decoder. That block's header follows the 12-byte stream header.
+/// pull decoder. That block's header follows the 12-byte stream header, so
+/// it is in the first chunk that takes the input past this, if not before.
 const XZ_HEAD: usize = 64 * 1024;
 
 /// How much decoded data a decoder hands on at a time.
@@ -56,7 +58,8 @@ pub struct Lister {
     fed: u64,
     failed: Option<Error>,
     body: Body,
-    /// The input so far, while it is the start of an xz.
+    /// The input before the chunk being fed, while it is the start of an xz
+    /// no longer than [`XZ_HEAD`].
     xz_head: Option<Vec<u8>>,
 }
 
@@ -135,13 +138,6 @@ impl Lister {
         {
             return self.fail(invalid(format!("it is longer than {declared} bytes")));
         }
-        if let Some(head) = &mut self.xz_head {
-            if head.len() + chunk.len() <= XZ_HEAD {
-                head.extend_from_slice(chunk);
-            } else {
-                self.xz_head = None;
-            }
-        }
         let limit = self.byte_limit();
         let result = match &mut self.body {
             Body::Tar(decoder, tar) => {
@@ -160,13 +156,21 @@ impl Lister {
             Body::Done => Ok(()),
         };
         match result {
-            Ok(()) => {}
+            Ok(()) => {
+                if let Some(head) = &mut self.xz_head {
+                    if head.len() + chunk.len() <= XZ_HEAD {
+                        head.extend_from_slice(chunk);
+                    } else {
+                        self.xz_head = None;
+                    }
+                }
+            }
             Err(err) if needs_pull_xz(&err) => match self.xz_head.take() {
-                // All of the input so far is in the head: hold it, and the
-                // rest as it comes.
+                // The head and this chunk are all of the input so far: hold
+                // them, and the rest as it comes.
                 Some(head) => {
                     let mut held = ZipBuffer::default();
-                    match held.push(&head) {
+                    match held.push(&head).and_then(|()| held.push(chunk)) {
                         Ok(()) => self.body = Body::HeldXz(held),
                         Err(err) => self.fail(err),
                     }
