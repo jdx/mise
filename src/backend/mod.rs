@@ -1865,7 +1865,7 @@ pub trait Backend: Debug + Send + Sync {
             // fetching its replacement, so it is kept and reported instead.
             Ok(install_tree::Comparison::Differs(actual)) if info.tree_source.is_some() => {
                 warn!(
-                    "{}: the installed files differ from the tree digest mise-versions gave for {key} ({recorded}, found {actual}), which no install has confirmed; keeping the install, run `mise install --force` to reinstall it from its checked artifacts",
+                    "{}: the installed files differ from the tree digest mise-versions gave for {key} ({recorded}, found {actual}), which no install has confirmed; keeping the install, run `mise install --force` without `--locked` to reinstall it from its checked artifacts and record its digest",
                     tv.style()
                 );
                 InstalledTree::NotVerified(
