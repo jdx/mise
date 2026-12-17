@@ -588,6 +588,37 @@ pub trait Backend: Debug + Send + Sync {
         self.platform_variants(platform)
     }
 
+    /// The URL this request would lock on `target`, when the backend can tell
+    /// from its options alone, without a request. A recorded entry for another
+    /// URL is stale: it is resolved again rather than reused. It runs no
+    /// command and reads no file: a URL only those can tell is `None`, unknown.
+    fn configured_lock_url(&self, _tv: &ToolVersion, _target: &PlatformTarget) -> Option<String> {
+        None
+    }
+
+    /// Why the lockfile's entry on `key` names another URL than the config
+    /// sets now, if it does: the checksum it records is of that other artifact.
+    fn locked_url_error(
+        &self,
+        tv: &ToolVersion,
+        target: &PlatformTarget,
+        key: &str,
+        locked: Option<&PlatformInfo>,
+    ) -> Option<eyre::Report> {
+        let configured = self.configured_lock_url(tv, target)?;
+        let locked = locked?.url.as_deref()?;
+        if static_helpers::is_lock_url(Some(locked), &configured) {
+            return None;
+        }
+        // Neither URL is printed: the configured one can hold a value from the
+        // runner that no redaction knows to hide.
+        Some(eyre::eyre!(
+            "{}@{}: the locked url on {key} is not the url the config sets; run `mise lock` to update it",
+            tv.ba().short,
+            tv.version,
+        ))
+    }
+
     /// Whether this backend supports URL-based locking in locked mode.
     /// Backends that use external installers (like rustup for Rust) should override
     /// this to return false, since they don't have downloadable artifacts with lockable URLs.

@@ -1139,6 +1139,35 @@ fn rewrite_legacy_placeholders(text: &str, legacy: &[(&str, String)]) -> String 
     out
 }
 
+/// [`template_string_for_target`] that is `None` where it would fall back to
+/// the template's own text because it does not render. It has no effects: a
+/// template that runs a command or reads a file or the environment does not
+/// render.
+pub(crate) fn try_template_string_for_target(
+    template: &str,
+    tv: &ToolVersion,
+    target: &PlatformTarget,
+) -> Option<String> {
+    if !crate::tera::contains_template_syntax(template) {
+        return Some(template_string_for_target(template, tv, target));
+    }
+    let mut tera = crate::tera::get_tera_for_target_without_exec(
+        None,
+        target.os_name(),
+        target.arch_name(),
+        target.qualifier(),
+    );
+    let mut ctx = crate::tera::BASE_CONTEXT.clone();
+    ctx.insert("version", &tv.version);
+    let legacy = template.contains("{version}") && !template.contains("{{version}}");
+    let source = if legacy {
+        legacy_placeholders_as_tera(template, &["version"], tera.is_v1())
+    } else {
+        template.to_string()
+    };
+    crate::tera::render_str(&mut tera, &source, &ctx).ok()
+}
+
 fn render_template(template: &str, version: &str, mut tera: crate::tera::TeraEngine) -> String {
     // Check for legacy {version} syntax and emit deprecation warning
     let legacy = template.contains("{version}") && !template.contains("{{version}}");

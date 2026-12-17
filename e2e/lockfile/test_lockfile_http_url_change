@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+
+# Changing the `url` of an http tool while keeping its version must refresh the
+# lockfile entry: `mise lock` rewrites it and `mise lock --check` flags it.
+
+export MISE_LOCKFILE=1
+
+detect_platform
+PLATFORM="$MISE_PLATFORM"
+
+mkdir -p srv pkg/bin
+printf '#!/bin/sh\necho A\n' >pkg/bin/mytool
+tar czf srv/tool-a-1.0.0.tar.gz -C pkg bin
+printf '#!/bin/sh\necho B\n' >pkg/bin/mytool
+tar czf srv/tool-b-1.0.0.tar.gz -C pkg bin
+
+start_http_server --dir srv
+
+write_config() {
+  printf '[tools]\n"http:mytool" = { version = "1.0.0", url = "http://127.0.0.1:%s/tool-%s-{{ version }}.tar.gz" }\n' "$HTTP_PORT" "$1" >mise.toml
+}
+
+write_config a
+mise lock --platform "$PLATFORM"
+assert_contains "cat mise.lock" "tool-a-1.0.0.tar.gz"
+assert "mise lock --check --platform $PLATFORM >/dev/null && echo ok" "ok"
+
+write_config b
+assert_fail "mise lock --check --platform $PLATFORM" "the locked url on $PLATFORM is not the url the config sets"
+assert_contains "mise lock --dry-run --platform $PLATFORM" "url changed"
+
+mise lock --platform "$PLATFORM"
+assert_contains "cat mise.lock" "tool-b-1.0.0.tar.gz"
+assert_not_contains "cat mise.lock" "tool-a-1.0.0.tar.gz"
+assert "mise lock --check --platform $PLATFORM >/dev/null && echo ok" "ok"
+
+# `--check` is offline: a URL that needs a command is not rendered, so the
+# command does not run (and the entry is not judged by it).
+printf '[tools]\n"http:mytool" = { version = "1.0.0", url = "http://127.0.0.1:%s/tool-{%% raw %%}{{ exec (command=\\"touch ran\\") }}{%% endraw %%}b-{{ version }}.tar.gz" }\n' "$HTTP_PORT" >mise.toml
+mise lock --check --platform "$PLATFORM" >/dev/null 2>&1 || true
+assert_fail "test -e ran"

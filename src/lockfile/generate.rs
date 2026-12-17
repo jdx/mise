@@ -377,6 +377,7 @@ pub fn is_current(
                 };
                 if !bindings_current
                     || !can_reuse(info, &tv.version)
+                    || !names_configured_url(backend.as_ref(), tv, &platform, info)
                     || needs_install_tree(backend.as_ref(), tv, &platform, info)
                 {
                     return Ok(false);
@@ -408,6 +409,20 @@ pub fn is_current(
         }
     }
     Ok(true)
+}
+
+/// Whether `info`, the entry of `tv` on `platform`, names the URL the config
+/// sets now. An entry for another URL (the `url` of an `http:` tool was edited
+/// and the version kept) holds the checksum of another artifact.
+fn names_configured_url(
+    backend: &dyn crate::backend::Backend,
+    tv: &ToolVersion,
+    platform: &Platform,
+    info: &PlatformInfo,
+) -> bool {
+    backend
+        .configured_lock_url(tv, &PlatformTarget::new(platform.clone()))
+        .is_none_or(|url| crate::backend::static_helpers::is_lock_url(info.url.as_deref(), &url))
 }
 
 /// With install verification on, whether `info`, the entry of `tv` on
@@ -1409,7 +1424,8 @@ pub async fn generate(
             .filter(|info| conda_deps_reusable(previous, &platform.to_key(), info))
             .filter(|info| {
                 tv.backend().is_ok_and(|backend| {
-                    !needs_install_tree(backend.as_ref(), &tv, &platform, info)
+                    names_configured_url(backend.as_ref(), &tv, &platform, info)
+                        && !needs_install_tree(backend.as_ref(), &tv, &platform, info)
                 })
             });
         if actual.is_none()

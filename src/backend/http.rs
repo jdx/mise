@@ -10,7 +10,8 @@ use crate::backend::static_helpers::{
     fetch_checksum_from_shasums_with_headers, for_target, get_filename_from_url,
     lookup_value_with_fallback, pinned_checksum, platform_download, rename_binary_name,
     render_bin_path, resolve_lock_url, shasums_has_entries, template_string,
-    template_string_for_target, template_string_strict, verify_artifact,
+    template_string_for_target, template_string_strict, try_template_string_for_target,
+    verify_artifact,
 };
 use crate::backend::version_list;
 use crate::backend::{MISE_BINS_DIR, runtime_path_for_install_path};
@@ -1722,6 +1723,13 @@ impl Backend for HttpBackend {
 
     fn get_type(&self) -> BackendType {
         BackendType::Http
+    }
+
+    fn configured_lock_url(&self, tv: &ToolVersion, target: &PlatformTarget) -> Option<String> {
+        let raw_opts = tv.request.options();
+        let opts = HttpOptions::new(&raw_opts);
+        // Unknown, not different, where the template does not render.
+        try_template_string_for_target(&opts.url_for_target(target)?, tv, target)
     }
 
     /// A URL template that picks its build with `avx2()` or `libc()` downloads a
