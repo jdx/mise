@@ -105,7 +105,11 @@ fn signed_develop_runs_replays_offline_and_rejects_tampering() -> Result<()> {
           devShells.SYSTEM.default = derivation {
             name = "dev"; inherit system stdenv; builder = shell;
             LD_LIBRARY_PATH = boot;
-            shellHook = "exit 81";
+            shellHook = ''
+              [[ $READY == yes && ! -w . && $(<message) == 'project data' ]] || exit 80
+              [[ ! -e stop ]] || exit 81
+              export FROM_HOOK='two words; $(exit 88)'
+            '';
           };
         };
     }"#
@@ -135,9 +139,10 @@ fn signed_develop_runs_replays_offline_and_rejects_tampering() -> Result<()> {
         snapshot: &snapshot,
         root: &root,
         cwd: &cwd,
+        shell_hook: false,
     };
     let script = r#"
-[[ $READY == yes && ! -v shellHook && $PWD == '/workspace/sub dir' && ! -w . ]]
+[[ $READY == yes && ! -v shellHook && ! -v FROM_HOOK && $PWD == '/workspace/sub dir' && ! -w . ]]
 [[ $(<message) == 'project data' && $# == 4 && $1 == '--flag' && $2 == 'two words; $(exit 88)' && -z $3 ]]
 exit "$4"
 "#;
@@ -166,6 +171,27 @@ exit "$4"
         session.run(&argv, &client, true, no_fetch)?.code(),
         Some(23)
     );
+    // Reuse the same signed receipt. Hook consent belongs to this call only.
+    let hooked = Session {
+        shell_hook: true,
+        ..session
+    };
+    let mut opted_in = argv.clone();
+    opted_in[2] = r#"[[ -n $shellHook && $FROM_HOOK == "$2" && $# == 4 && -z $3 ]]"#.into();
+    assert!(hooked.run(&opted_in, &client, true, no_fetch)?.success());
+    fs::write(cwd.join("stop"), "")?;
+    assert_eq!(hooked.run(&argv, &client, true, no_fetch)?.code(), Some(81));
+    assert_eq!(
+        session.run(&argv, &client, true, no_fetch)?.code(),
+        Some(23)
+    );
+    assert!(!fs::read_dir(root.join("runtime/store"))?.any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b".mise-running-")
+    }));
     let file = root
         .join("runtime/store")
         .join(stdenv.strip_prefix("/nix/store/").unwrap())
@@ -176,6 +202,7 @@ exit "$4"
     fs::set_permissions(&file, mode)?;
     assert!(session.run(&argv, &client, true, no_fetch).is_err());
     assert!(session.run(&argv, &client, false, no_fetch).is_err());
+    assert!(hooked.run(&argv, &client, true, no_fetch).is_err());
     crate::file::remove_all(root.join("runtime"))?;
     Ok(())
 }

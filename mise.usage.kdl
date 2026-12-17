@@ -4704,7 +4704,11 @@ on Linux or macOS. No hooks or result links are used.
 
 Trust the project before running it. The first run fetches signed cached
 inputs. Later runs can verify them offline. The sandbox runs stdenv setup
-and skips shellHook. The command gets a temporary home and no network.
+and skips shellHook by default. The command gets a temporary home and no network.
+
+On Linux, --shell-hook runs the flake's shellHook as Bash code after setup.
+Review it first. It can read the mounted checkout and stdin, change the
+command's environment or exit before the command runs, even with status 0.
 
 Linux uses Bubblewrap and exposes the whole checkout read-only, including
 untracked files and Git metadata. macOS uses Seatbelt with no live checkout
@@ -4715,6 +4719,7 @@ On macOS, an interrupted run can leave a private directory under the Nix root
 (normally ~/.mpkg). Remove only that run's directory after confirming
 that mise and all its children have stopped.
 """#
+        flag --shell-hook help="Run the trusted shellHook before this command (Linux only)"
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[FLAKE]" help="Local directory with an optional #name (defaults to the nearest flake)" required=#false
         arg "<-- COMMAND>…" help="Executable and its arguments" var=#true {
@@ -4722,6 +4727,7 @@ that mise and all its children have stopped.
         }
         example "mise flake develop -- cc --version" help="Use the default shell"
         example "mise flake develop .#ci -- jq --version" help="Use the ci shell"
+        example "mise flake develop --shell-hook .#ci -- cc --version" help="Run the reviewed ci hook first on Linux"
     }
     cmd resolve help="[experimental] Resolve a package, app or development shell to its Nix store paths" effect=read {
         long_help #"""

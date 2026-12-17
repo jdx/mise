@@ -21,7 +21,12 @@ pub async fn develop(
     config: Arc<Config>,
     reference: String,
     args: Vec<String>,
+    shell_hook: bool,
 ) -> Result<ExitStatus> {
+    ensure!(
+        !shell_hook || cfg!(target_os = "linux"),
+        "--shell-hook requires Linux"
+    );
     ensure!(
         args.first()
             .is_some_and(|cmd| !cmd.is_empty() && !cmd.starts_with('-')),
@@ -48,6 +53,8 @@ pub async fn develop(
                 root: root.path(),
                 #[cfg(target_os = "linux")]
                 cwd: &cwd,
+                #[cfg(target_os = "linux")]
+                shell_hook,
             }
             .run(
                 &args,
@@ -68,6 +75,8 @@ struct Session<'a> {
     root: &'a Path,
     #[cfg(target_os = "linux")]
     cwd: &'a Path,
+    #[cfg(target_os = "linux")]
+    shell_hook: bool,
 }
 
 impl Session<'_> {
@@ -104,7 +113,11 @@ impl Session<'_> {
         };
         let running = lease.before_launch()?;
         #[cfg(target_os = "linux")]
-        let result = plan.status_trusted_in(args, &self.project.root, relative);
+        let result = if self.shell_hook {
+            plan.status_trusted_in_with_hook(args, &self.project.root, relative)
+        } else {
+            plan.status_trusted_in(args, &self.project.root, relative)
+        };
         #[cfg(target_os = "macos")]
         let result = darwin::run(&plan, self.root, args);
         let status = result.wrap_err("running the trusted development command")?;

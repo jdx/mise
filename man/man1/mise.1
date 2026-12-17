@@ -7277,7 +7277,11 @@ mise flake build .#zlib \-\-output dev
 
 Trust the project before running it. The first run fetches signed cached
 inputs. Later runs can verify them offline. The sandbox runs stdenv setup
-and skips shellHook. The command gets a temporary home and no network.
+and skips shellHook by default. The command gets a temporary home and no network.
+
+On Linux, \-\-shell\-hook runs the flake's shellHook as Bash code after setup.
+Review it first. It can read the mounted checkout and stdin, change the
+command's environment or exit before the command runs, even with status 0.
 
 Linux uses Bubblewrap and exposes the whole checkout read\-only, including
 untracked files and Git metadata. macOS uses Seatbelt with no live checkout
@@ -7292,6 +7296,9 @@ that mise and all its children have stopped.
 .PP
 \fBOptions:\fR
 .PP
+.TP
+\fB\-\-shell\-hook\fR
+Run the trusted shellHook before this command (Linux only)
 .TP
 \fB\-h, \-\-help\fR
 Print help
@@ -7315,6 +7322,12 @@ Use the ci shell
 .PP
 .RS 4
 mise flake develop .#ci \-\- jq \-\-version
+.RE
+.PP
+Run the reviewed ci hook first on Linux
+.PP
+.RS 4
+mise flake develop \-\-shell\-hook .#ci \-\- cc \-\-version
 .RE
 .SH "MISE FLAKE RESOLVE"
 [experimental] Resolve a package, app or development shell to its Nix store paths
