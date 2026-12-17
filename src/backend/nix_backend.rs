@@ -43,7 +43,9 @@ pub(crate) struct NixBackend {
 
 impl NixBackend {
     pub(crate) fn from_arg(ba: BackendArg) -> Self {
-        Self { ba: Arc::new(ba) }
+        Self {
+            ba: Arc::new(ba.with_registry_install().unwrap_or(ba)),
+        }
     }
 
     async fn fetch(

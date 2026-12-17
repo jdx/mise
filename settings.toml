@@ -2544,6 +2544,20 @@ env = "MISE_NETRC_FILE"
 optional = true
 type = "Path"
 
+[nix.prefer]
+description = "Prefer the experimental Nix backend for registry tools that offer it on this platform."
+docs = """
+Requires `experimental = true`. For example, with `nix.prefer = true`,
+`mise use jq` selects `nix:jq` on Linux x64 and Apple Silicon macOS.
+Run `mise registry jq` to see the order for your platform.
+
+An explicit backend, an override or a backend pinned in `mise.lock` still
+takes precedence. The selected backend must provide the requested version.
+To use a release missing from nixpkgs, choose another backend explicitly.
+"""
+env = "MISE_NIX_PREFER"
+type = "Bool"
+
 [no_env]
 description = "Do not load environment variables from config files."
 docs = """

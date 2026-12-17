@@ -1,4 +1,10 @@
-backends = ["aqua:junegunn/fzf"]
+backends = [
+  "aqua:junegunn/fzf",
+  { full = "nix:fzf", platforms = [
+    "linux-x64",
+    "macos-arm64",
+  ] },
+]
 description = ":cherry_blossom: A command-line fuzzy finder"
 test = { cmd = "fzf --version", expected = "{{version}}" }
 version_order = "semver"

@@ -2739,6 +2739,16 @@
           "description": "Path of the netrc file to use instead of `~/.netrc` (`%USERPROFILE%\\_netrc` on Windows).",
           "type": "string"
         },
+        "nix": {
+          "type": "object",
+          "unevaluatedProperties": false,
+          "properties": {
+            "prefer": {
+              "description": "Prefer the experimental Nix backend for registry tools that offer it on this platform.",
+              "type": "boolean"
+            }
+          }
+        },
         "no_env": {
           "description": "Do not load environment variables from config files.",
           "type": "boolean"
