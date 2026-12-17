@@ -235,6 +235,10 @@ pub enum Error {
     TooLarge(String),
     /// It cannot be read as its format.
     Invalid(String),
+    /// [`list`] reads it, but a [`Lister`] cannot as it streams in: an xz
+    /// block found past the first 64 KiB chains more than one filter before
+    /// LZMA2. That is this reader's limit, not the artifact's.
+    Unstreamable(String),
 }
 
 impl std::fmt::Display for Error {
@@ -246,6 +250,7 @@ impl std::fmt::Display for Error {
             Error::Unsupported(why) => write!(f, "unsupported: {why}"),
             Error::TooLarge(why) => write!(f, "too large: {why}"),
             Error::Invalid(why) => write!(f, "invalid: {why}"),
+            Error::Unstreamable(why) => write!(f, "unstreamable: {why}"),
         }
     }
 }
@@ -260,6 +265,7 @@ impl Error {
             Error::Unsupported(_) => "unsupported",
             Error::TooLarge(_) => "too_large",
             Error::Invalid(_) => "invalid",
+            Error::Unstreamable(_) => "unstreamable",
         }
     }
 }

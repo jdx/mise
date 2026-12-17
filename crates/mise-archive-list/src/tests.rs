@@ -1038,3 +1038,109 @@ fn streaming_reads_an_xz_with_chained_filters_whole() {
         assert_push_matches(format, &artifact);
     }
 }
+
+/// The 32-bit CRC xz uses.
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    !crc
+}
+
+fn xz_varint(out: &mut Vec<u8>, mut n: u64) {
+    while n >= 0x80 {
+        out.push(n as u8 | 0x80);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+/// The blocks of a one-block xz stream, and its index record (unpadded and
+/// uncompressed size).
+fn xz_block(stream: &[u8]) -> (&[u8], (u64, u64)) {
+    let footer = &stream[stream.len() - 12..];
+    let index_len = (u32::from_le_bytes(footer[4..8].try_into().unwrap()) as usize + 1) * 4;
+    let index = &stream[stream.len() - 12 - index_len..stream.len() - 12];
+    let mut at = 2; // the indicator, and a count of 1
+    let mut varint = || {
+        let mut n = 0u64;
+        let mut shift = 0;
+        loop {
+            let byte = index[at];
+            at += 1;
+            n |= u64::from(byte & 0x7f) << shift;
+            shift += 7;
+            if byte < 0x80 {
+                return n;
+            }
+        }
+    };
+    let record = (varint(), varint());
+    (&stream[12..stream.len() - 12 - index_len], record)
+}
+
+/// One xz stream holding the block of each of `streams`, all with the same
+/// check.
+fn xz_joined(streams: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = streams[0][..12].to_vec();
+    let mut index = vec![0, streams.len() as u8];
+    for stream in streams {
+        let (block, (unpadded, uncompressed)) = xz_block(stream);
+        out.extend_from_slice(block);
+        xz_varint(&mut index, unpadded);
+        xz_varint(&mut index, uncompressed);
+    }
+    while index.len() % 4 != 0 {
+        index.push(0);
+    }
+    index.extend_from_slice(&crc32(&index).to_le_bytes());
+    let mut footer = (index.len() as u32 / 4 - 1).to_le_bytes().to_vec();
+    footer.extend_from_slice(&out[6..8]);
+    out.extend_from_slice(&index);
+    out.extend_from_slice(&crc32(&footer).to_le_bytes());
+    out.extend_from_slice(&footer);
+    out.extend_from_slice(b"YZ");
+    out
+}
+
+/// Too late to read the xz whole: the reader's limit, which the caller can
+/// tell from the artifact's.
+#[test]
+fn a_later_xz_block_with_chained_filters_is_unstreamable() {
+    use lzma_rust2::{XzOptions, XzWriter};
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let noise: Vec<u8> = (0..100_000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect();
+    let mut writer = XzWriter::new(Vec::new(), XzOptions::with_preset(0)).unwrap();
+    writer.write_all(&noise).unwrap();
+    let plain = writer.finish().unwrap();
+    let artifact = xz_joined(&[plain, xz_with_chained_filters(b"the second block")]);
+    assert!(artifact.len() > 64 * 1024 + 4096);
+    let whole = list(Format::Xz, &artifact).unwrap();
+    assert_eq!(whole.entries.len(), 1);
+    // The head is dropped once a chunk takes it past 64 KiB, before the
+    // chunk that holds the second block.
+    for chunk in [4096, 30_000] {
+        let err = push_list(Format::Xz, &artifact, chunk, Some(artifact.len() as u64)).unwrap_err();
+        assert_eq!(err.kind(), "unstreamable", "{chunk}: {err}");
+    }
+    // While the head holds all of the input before the chunk with the second
+    // block, the xz is still read whole.
+    for chunk in [65536, artifact.len()] {
+        assert_eq!(
+            push_list(Format::Xz, &artifact, chunk, None).unwrap(),
+            whole,
+            "{chunk}"
+        );
+    }
+}

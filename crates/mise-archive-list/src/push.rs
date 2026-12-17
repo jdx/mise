@@ -18,8 +18,8 @@
 //! read an xz block that chains more than one filter before LZMA2 (such as
 //! `xz --x86 --delta`), so when the first block is one, the xz is held and
 //! read with its pull decoder at the end instead, as a zip is, up to
-//! [`MAX_ZIP_BYTES`]. A block of that kind is refused only when it is found
-//! in a chunk fed after the first 64 KiB.
+//! [`MAX_ZIP_BYTES`]. A block of that kind found in a chunk fed after the
+//! first 64 KiB is refused with [`Error::Unstreamable`].
 
 use std::io::{self, Read, Seek, SeekFrom};
 
@@ -175,7 +175,7 @@ impl Lister {
                         Err(err) => self.fail(err),
                     }
                 }
-                None => self.fail(err),
+                None => self.fail(unstreamable(err)),
             },
             Err(err) => self.fail(err),
         }
@@ -205,12 +205,16 @@ impl Lister {
         let entries = match self.body {
             Body::Tar(mut decoder, mut tar) => {
                 if !tar.ended {
-                    decoder.finish(&mut |bytes| tar.feed(bytes, limit))?;
+                    decoder
+                        .finish(&mut |bytes| tar.feed(bytes, limit))
+                        .map_err(unstreamable)?;
                 }
                 tar.finish(limit)?
             }
             Body::File(mut decoder, mut file) => {
-                decoder.finish(&mut |bytes| file.update(bytes, limit))?;
+                decoder
+                    .finish(&mut |bytes| file.update(bytes, limit))
+                    .map_err(unstreamable)?;
                 vec![Entry {
                     path: String::new(),
                     kind: Kind::File,
@@ -260,6 +264,18 @@ fn zip_too_large() -> Error {
     Error::TooLarge(format!(
         "a zip, or an xz whose blocks chain filters, is read whole, and this one is over {MAX_ZIP_BYTES} bytes"
     ))
+}
+
+/// `err`, or [`Error::Unstreamable`] if it is lzma-rust2's push decoder
+/// refusing chained filters when it is too late to read the xz whole.
+fn unstreamable(err: Error) -> Error {
+    if needs_pull_xz(&err) {
+        Error::Unstreamable(format!(
+            "an xz block past the first {XZ_HEAD} bytes chains more than one filter before LZMA2, which only a whole-artifact list reads"
+        ))
+    } else {
+        err
+    }
 }
 
 /// Whether `err` is lzma-rust2's push decoder refusing a block that chains
