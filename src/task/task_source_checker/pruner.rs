@@ -147,7 +147,7 @@ impl DirPruner {
         self.excludes_from(dir, false)
     }
 
-    /// Like [`Self::excludes`], and also true when an ancestor of `dir` is
+    /// Like `Self::excludes`, and also true when an ancestor of `dir` is
     /// excluded. A walk that starts at `dir` has not passed through its
     /// ancestors, so it must check them itself.
     fn excludes_from(&self, dir: &Path, ancestors: bool) -> bool {
