@@ -1220,9 +1220,23 @@ fn with_executed_name(mut args: Vec<String>, executed: Option<&Path>) -> Vec<Str
 }
 
 /// Whether `argv0` is a path, not a bare name, and leads to the same file as `executed`.
+///
+/// Compared by `stat`, which never opens either file: `argv[0]` is the caller's, and opening a
+/// FIFO with no writer would block mise's start.
 fn is_path_to(argv0: &str, executed: &Path) -> bool {
-    argv0.contains(std::path::MAIN_SEPARATOR)
-        && same_file::is_same_file(argv0, executed).unwrap_or(false)
+    if !argv0.contains(std::path::MAIN_SEPARATOR) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(argv0), std::fs::metadata(executed)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    same_file::is_same_file(argv0, executed).unwrap_or(false)
 }
 
 /// The path this process was started from, as its caller passed it to `execve`: for a shim, the
@@ -1979,6 +1993,13 @@ mod tests {
         let missing = shims.join("missing");
         assert_eq!(
             with_executed_name(args(missing.to_str().unwrap()), Some(&mise)),
+            args(mise_str)
+        );
+        // a FIFO with no writer is looked at, not opened, which would block
+        let fifo = dir.path().join("fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        assert_eq!(
+            with_executed_name(args(fifo.to_str().unwrap()), Some(&mise)),
             args(mise_str)
         );
     }
