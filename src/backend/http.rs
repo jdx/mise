@@ -93,12 +93,15 @@ struct CacheTarget<'a> {
 /// file so, so that its unpack reads the same format and binary name.
 pub(crate) fn locked_artifact_name(
     tr: &crate::toolset::ToolRequest,
+    target: &PlatformTarget,
     path: &Path,
     effective: &str,
 ) -> Option<String> {
     let raw_opts = tr.options();
     let opts = HttpOptions::new(&raw_opts);
-    if opts.format().is_some()
+    // `format` may be set per platform: the install's is the target's.
+    let format = for_target(target, || opts.format());
+    if format.is_some()
         || effective.contains(['/', '\\'])
         || effective == ".."
         || path.file_name().is_some_and(|name| name == effective)
@@ -3649,9 +3652,10 @@ mod tree_tests {
     #[test]
     fn a_redirected_download_is_named_as_an_install_names_it() {
         let backend = backend();
+        let linux = PlatformTarget::new(Platform::parse("linux-x64").unwrap());
         let name = |options: &[(&str, &str)], recorded: &str, effective: &str| {
             let tv = crate::backend::static_helpers::test_tool_version(&backend, "1.0.0", options);
-            locked_artifact_name(&tv.request, Path::new(recorded), effective)
+            locked_artifact_name(&tv.request, &linux, Path::new(recorded), effective)
         };
         let url = ("url", "https://example.com/download.gz");
         assert_eq!(

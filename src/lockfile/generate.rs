@@ -480,7 +480,8 @@ async fn record_install_tree(
         }
         crate::file::remove_all(&dest)?;
         let artifacts =
-            download_locked_artifacts(&tv.request, info, &dir.path().join("artifacts")).await?;
+            download_locked_artifacts(&tv.request, &target, info, &dir.path().join("artifacts"))
+                .await?;
         backend.unpack_artifacts(&tv, &target, &artifacts, &dest)?;
         eyre::Ok((crate::install_tree::digest(&dest)?, None))
     };
@@ -2580,6 +2581,7 @@ async fn download_artifact(
 /// ([`crate::install_tree`]).
 pub(crate) async fn download_locked_artifacts(
     tr: &crate::toolset::ToolRequest,
+    target: &PlatformTarget,
     info: &PlatformInfo,
     dir: &std::path::Path,
 ) -> Result<Vec<std::path::PathBuf>> {
@@ -2636,7 +2638,7 @@ pub(crate) async fn download_locked_artifacts(
         })?;
         if let Some(name) = effective
             .as_deref()
-            .and_then(|name| crate::backend::http::locked_artifact_name(tr, &path, name))
+            .and_then(|name| crate::backend::http::locked_artifact_name(tr, target, &path, name))
         {
             let renamed = path.with_file_name(name);
             std::fs::rename(&path, &renamed)?;
