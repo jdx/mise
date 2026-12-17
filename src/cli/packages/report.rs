@@ -1,6 +1,51 @@
-use crate::packages::{NativeLock, Plan};
-use eyre::Result;
+use super::selected;
+use crate::config::Config;
+use crate::lockfile::read_lockfile_as_trusted;
+use crate::packages::{NativeLock, Plan, package_name};
+use eyre::{Result, ensure};
 use std::collections::BTreeMap;
+
+pub(super) async fn list(config: &Config, task: Option<&str>, why: Option<&str>) -> Result<()> {
+    let Some(scope) = selected(config, task).await? else {
+        ensure!(why.is_none(), "no native packages configured");
+        return Ok(());
+    };
+    let file = read_lockfile_as_trusted(config, &scope.path)?;
+    let pin = scope.locked(&file).filter(|pin| pin.roots == scope.roots);
+    let resolved = versions(pin);
+    let mut found = false;
+    for (key, version) in &scope.roots {
+        let name = package_name(key);
+        if why.is_some_and(|wanted| wanted != key && wanted != name) {
+            continue;
+        }
+        found = true;
+        let selected = resolved.get(name).map_or("unlocked", String::as_str);
+        let source = if let Some(task) = task
+            && config.tasks().await?[task].packages.contains_key(key)
+        {
+            format!("[tasks.{task}.packages]")
+        } else {
+            "[packages]".to_owned()
+        };
+        miseprintln!("{key}@{version}  {selected}  {source}");
+    }
+    if let Some(name) = why {
+        if !found && let Some(selected) = resolved.get(name) {
+            miseprintln!(
+                "{selected} is a transitive dependency of {} ({})",
+                scope.id,
+                scope.roots.keys().cloned().collect::<Vec<_>>().join(", ")
+            );
+            found = true;
+        }
+        ensure!(found, "{name} is not in the selected package group");
+        if pin.is_some() {
+            miseprintln!("Locked in {}", crate::file::display_path(&scope.path));
+        }
+    }
+    Ok(())
+}
 
 fn versions(pin: Option<&NativeLock>) -> BTreeMap<&str, String> {
     pin.into_iter()

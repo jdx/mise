@@ -18,9 +18,10 @@ mod conda;
 mod plan;
 pub(crate) mod scopes;
 pub(crate) use scopes::declares_task_packages;
-pub use scopes::{install_scopes, lock_scopes, task_config};
+pub use scopes::{install_scopes, lock_scopes, scopes, task_config};
 mod spec;
 pub use plan::{Change, Mode, Plan};
+pub use spec::parse_spec;
 
 pub type Roots = BTreeMap<String, String>;
 pub type NativeLocks = BTreeMap<String, BTreeMap<String, NativeLock>>;

@@ -1,2 +1,172 @@
+use crate::config::{Config, Settings};
+use crate::packages::{self, Mode, Plan, Scope};
+use eyre::{Result, ensure, eyre};
+
+mod edit;
 mod report;
 pub(super) use report::preview;
+
+/// [experimental] Manage native libraries for a project or task
+///
+/// `mise pkg add` writes [packages] in mise.toml, resolves dependencies
+/// together and installs a private prefix. Use `mise use` for commands on
+/// PATH and `mise deps add` for language package managers.
+/// This preview supports native Conda packages on Unix.
+#[derive(Debug, usage_rs::Args)]
+#[usage(
+    visible_alias = "pkg",
+    example(
+        "mise pkg add openssl zlib",
+        help = "Install two libraries for this project"
+    ),
+    example(
+        "mise pkg add --task test sqlite",
+        help = "Make SQLite available to the test task"
+    ),
+    example(
+        "mise pkg upgrade openssl --dry-run",
+        help = "Preview changes to the group"
+    )
+)]
+pub(crate) struct Packages {
+    #[usage(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, usage_rs::Subcommands)]
+enum Command {
+    Add(Add),
+    Remove(Remove),
+    Upgrade(Upgrade),
+    Ls(List),
+    Why(Why),
+}
+
+/// Add or change native package requirements and install the group
+#[derive(Debug, usage_rs::Args)]
+struct Add {
+    /// Package names, optionally qualified by provider and version, e.g. 'conda:zlib@>=1.3'
+    #[usage(required = true)]
+    packages: Vec<String>,
+    #[usage(flatten)]
+    options: Options,
+}
+
+/// Remove declarations from the selected scope
+#[derive(Debug, usage_rs::Args)]
+#[usage(visible_alias = "rm")]
+struct Remove {
+    /// Package names to remove
+    #[usage(required = true)]
+    packages: Vec<String>,
+    #[usage(flatten)]
+    options: Options,
+}
+
+/// Resolve the group again within its declared version requirements
+///
+/// A named library and its dependencies share one solution. Other members
+/// of the same group can also change. Preview these changes with --dry-run.
+#[derive(Debug, usage_rs::Args)]
+struct Upgrade {
+    /// Require these direct dependencies to be present in the selected group
+    packages: Vec<String>,
+    #[usage(flatten)]
+    options: Options,
+}
+
+#[derive(Debug, usage_rs::Args)]
+struct Options {
+    /// Change just this TOML task
+    #[usage(long)]
+    task: Option<String>,
+    /// Show the proposed declarations and resolution without writing or installing
+    #[usage(long, short = 'n')]
+    dry_run: bool,
+}
+
+/// Show the requested and locked libraries in this scope
+#[derive(Debug, Default, usage_rs::Args)]
+#[usage(visible_alias = "list")]
+struct List {
+    /// Include packages visible to this task
+    #[usage(long)]
+    task: Option<String>,
+}
+
+/// Show where a library was requested and how the group was resolved
+#[derive(Debug, usage_rs::Args)]
+struct Why {
+    /// Library to explain
+    name: String,
+    /// Inspect a task's effective requirements
+    #[usage(long)]
+    task: Option<String>,
+}
+
+impl Packages {
+    pub(super) fn is_dry_run(&self) -> bool {
+        match &self.command {
+            Some(Command::Add(args)) => args.options.dry_run,
+            Some(Command::Remove(args)) => args.options.dry_run,
+            Some(Command::Upgrade(args)) => args.options.dry_run,
+            _ => false,
+        }
+    }
+
+    pub(super) async fn run(self) -> Result<()> {
+        let config = Config::get().await?;
+        packages::ensure_enabled()?;
+        let (options, specs, action) = match self.command.unwrap_or_default() {
+            Command::Ls(args) => return report::list(&config, args.task.as_deref(), None).await,
+            Command::Why(args) => {
+                return report::list(&config, args.task.as_deref(), Some(&args.name)).await;
+            }
+            Command::Add(args) => (args.options, args.packages, edit::Action::Add),
+            Command::Remove(args) => (args.options, args.packages, edit::Action::Remove),
+            Command::Upgrade(args) => (args.options, args.packages, edit::Action::Upgrade),
+        };
+        ensure!(
+            !Settings::get().locked,
+            "cannot change native packages in locked mode"
+        );
+        let edit = edit::Edit::prepare(&config, &options, action, &specs).await?;
+        let mode = if action == edit::Action::Upgrade {
+            Mode::Upgrade
+        } else {
+            Mode::Sync
+        };
+        let plan = Plan::prepare(&config, edit.scopes, mode).await?;
+        report::preview(&plan, options.dry_run)?;
+        if !options.dry_run {
+            plan.install().await?;
+            plan.publish(&config, || {
+                edit.document.map_or(Ok(()), edit::Document::save)
+            })?;
+        }
+        Ok(())
+    }
+}
+
+impl Default for Command {
+    fn default() -> Self {
+        Self::Ls(List::default())
+    }
+}
+
+async fn selected(config: &Config, task: Option<&str>) -> Result<Option<Scope>> {
+    if let Some(name) = task {
+        let tasks = config.tasks().await?;
+        let task = tasks
+            .get(name)
+            .ok_or_else(|| eyre!("task {name} not found"))?;
+        let view = crate::packages::task_config(config, task).await?;
+        let config = view.as_deref().unwrap_or(config);
+        let project = Scope::project(config)?;
+        if !task.packages.is_empty() {
+            return Scope::from_task(config, project.as_ref(), task).map(Some);
+        }
+        return Ok(project);
+    }
+    Scope::project(config)
+}

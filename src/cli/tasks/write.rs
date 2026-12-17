@@ -113,6 +113,11 @@ pub(super) struct TaskFields {
     /// Do not print the command or its output
     #[usage(long)]
     pub(super) silent: bool,
+    /// Native package for a TOML task, such as sqlite or conda:openssl@>=3
+    ///
+    /// Repeat for several packages. Without a version, writes `*`.
+    #[usage(long, value_name = "PACKAGE@VERSION")]
+    pub(super) packages: Vec<String>,
     /// Tool the task needs, such as node@24 or npm:prettier@3; repeat for several
     ///
     /// Written to the task's `tools` table. Without a version, writes `latest`.
@@ -143,6 +148,7 @@ impl TaskFields {
             run_windows,
             shell,
             silent,
+            packages,
             tools,
             usage,
         } = self;
@@ -154,6 +160,7 @@ impl TaskFields {
             depends_post,
             env_var,
             outputs,
+            packages,
             tools,
         ]
         .iter()
@@ -217,6 +224,14 @@ impl TaskFields {
         if !tools.is_empty() {
             entries.push(("tools", Value::InlineTable(inline_table(&tools))));
         }
+        if !self.packages.is_empty() {
+            let mut packages = InlineTable::new();
+            for spec in &self.packages {
+                let (name, version) = crate::packages::parse_spec(spec)?;
+                insert_package(&mut packages, &name, version.into())?;
+            }
+            entries.push(("packages", Value::InlineTable(packages)));
+        }
         if let Some(usage) = &self.usage {
             entries.push(("usage", usage.into()));
         }
@@ -231,6 +246,9 @@ impl TaskFields {
 
     /// The `#MISE` and `#USAGE` header lines of a file task with these fields.
     pub(super) fn header_lines(&self) -> Result<Vec<String>> {
+        if !self.packages.is_empty() {
+            bail!("--packages requires a TOML task and cannot be used with --file");
+        }
         let mut lines = vec![];
         if !self.depends.is_empty() {
             lines.push(header_line("depends", basic_strings(&self.depends)));
@@ -321,6 +339,24 @@ fn last_wins<'a>(pairs: Vec<(&'a str, &'a str)>) -> Vec<(&'a str, &'a str)> {
         unique.insert(key, value);
     }
     unique.into_iter().collect()
+}
+
+pub(super) fn insert_package(table: &mut dyn TableLike, name: &str, version: Value) -> Result<()> {
+    use crate::packages::package_name;
+    let previous = table
+        .iter()
+        .find(|(key, _)| package_name(key) == package_name(name))
+        .map(|(key, _)| key.to_owned());
+    if let Some(old) = previous
+        && old != name
+    {
+        if !name.contains(':') {
+            bail!("use {old} to change this provider-qualified package");
+        }
+        table.remove(&old);
+    }
+    table.insert(name, Item::Value(version));
+    Ok(())
 }
 
 fn inline_table(pairs: &[(&str, &str)]) -> InlineTable {
@@ -670,7 +706,7 @@ fn is_already_trusted(path: &Path) -> bool {
 /// Writes config file `path` the way `mise set` does: asks for trust beforehand and records trust
 /// for the file after (see [`config_file::trust_after_write`]). Returns what the write newly
 /// trusted, if anything.
-pub(super) fn write_config(path: &Path, content: &str) -> Result<Option<PathBuf>> {
+pub(in crate::cli) fn write_config(path: &Path, content: &str) -> Result<Option<PathBuf>> {
     let already_trusted = is_already_trusted(path);
     config_file::symlink_check_before_write(path)?;
     config_file::trust_check_before_write(path)?;
@@ -771,5 +807,33 @@ impl Report {
             let root = display_path(root);
             info!("trusted {root}{reason}; `mise trust --untrust {root}` undoes it");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packages_write_repeatable_toml_requirements() {
+        let fields = TaskFields {
+            packages: vec![
+                "sqlite".into(),
+                "openssl".into(),
+                "conda:openssl@>=3".into(),
+            ],
+            ..Default::default()
+        };
+        assert!(!fields.is_empty());
+        let entries = fields.toml_entries(&[]).unwrap();
+        let [(key, Value::InlineTable(packages))] = entries.as_slice() else {
+            panic!("expected a packages table");
+        };
+        assert_eq!(*key, "packages");
+        assert_eq!(packages.len(), 2);
+        assert_eq!(packages["sqlite"].as_str(), Some("*"));
+        assert_eq!(packages["conda:openssl"].as_str(), Some(">=3"));
+        assert!(fields.header_lines().is_err());
+        ensure_task_field("packages").unwrap();
     }
 }

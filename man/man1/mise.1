@@ -785,6 +785,33 @@ Run the Model Context Protocol server over stdin/stdout
 \fBoci run\fR
 [experimental] Build the project's image and run a command in it
 .TP
+\fBpackages\fR
+[experimental] Manage native libraries for a project or task
+.RS
+\fIAliases: \fRpkg
+.RE
+.TP
+\fBpackages add\fR
+Add or change native package requirements and install the group
+.TP
+\fBpackages remove\fR
+Remove declarations from the selected scope
+.RS
+\fIAliases: \fRrm
+.RE
+.TP
+\fBpackages upgrade\fR
+Resolve the group again within its declared version requirements
+.TP
+\fBpackages ls\fR
+Show the requested and locked libraries in this scope
+.RS
+\fIAliases: \fRlist
+.RE
+.TP
+\fBpackages why\fR
+Show where a library was requested and how the group was resolved
+.TP
 \fBpackslip\fR
 Inspect and reset the signers mise has pinned for packslip tools
 .TP
@@ -9102,6 +9129,133 @@ Reuse a layout built earlier instead of building again
 .RS 4
 mise oci build \-o ./img && mise oci run \-\-image\-dir ./img \-\- node \-e 'console.log(process.version)'
 .RE
+.SH "MISE PACKAGES"
+[experimental] Manage native libraries for a project or task
+
+`mise pkg add` writes [packages] in mise.toml, resolves dependencies together and installs a private prefix. Use `mise use` for commands on PATH and `mise deps add` for language package managers. This preview supports native Conda packages on Unix.
+.PP
+\fBUsage:\fR mise packages [OPTIONS] [COMMAND]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBExamples:\fR
+.PP
+Install two libraries for this project
+.PP
+.RS 4
+mise pkg add openssl zlib
+.RE
+.PP
+Make SQLite available to the test task
+.PP
+.RS 4
+mise pkg add \-\-task test sqlite
+.RE
+.PP
+Preview changes to the group
+.PP
+.RS 4
+mise pkg upgrade openssl \-\-dry\-run
+.RE
+.SH "MISE PACKAGES ADD"
+Add or change native package requirements and install the group
+.PP
+\fBUsage:\fR mise packages add [OPTIONS] <PACKAGES> ...
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-task\fR \fI<TASK>\fR
+Change just this TOML task
+.TP
+\fB\-n, \-\-dry\-run\fR
+Show the proposed declarations and resolution without writing or installing
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBArguments:\fR
+.PP
+.TP
+\fB<PACKAGES>\fR
+Package names, optionally qualified by provider and version, e.g. 'conda:zlib@>=1.3'
+.SH "MISE PACKAGES REMOVE"
+Remove declarations from the selected scope
+.PP
+\fBUsage:\fR mise packages remove [OPTIONS] <PACKAGES> ...
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-task\fR \fI<TASK>\fR
+Change just this TOML task
+.TP
+\fB\-n, \-\-dry\-run\fR
+Show the proposed declarations and resolution without writing or installing
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBArguments:\fR
+.PP
+.TP
+\fB<PACKAGES>\fR
+Package names to remove
+.SH "MISE PACKAGES UPGRADE"
+Resolve the group again within its declared version requirements
+
+A named library and its dependencies share one solution. Other members of the same group can also change. Preview these changes with \-\-dry\-run.
+.PP
+\fBUsage:\fR mise packages upgrade [OPTIONS] [<PACKAGES>] ...
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-task\fR \fI<TASK>\fR
+Change just this TOML task
+.TP
+\fB\-n, \-\-dry\-run\fR
+Show the proposed declarations and resolution without writing or installing
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBArguments:\fR
+.PP
+.TP
+\fB<PACKAGES>\fR
+Require these direct dependencies to be present in the selected group
+.SH "MISE PACKAGES LS"
+Show the requested and locked libraries in this scope
+.PP
+\fBUsage:\fR mise packages ls [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-task\fR \fI<TASK>\fR
+Include packages visible to this task
+.TP
+\fB\-h, \-\-help\fR
+Print help
+.SH "MISE PACKAGES WHY"
+Show where a library was requested and how the group was resolved
+.PP
+\fBUsage:\fR mise packages why [OPTIONS] <NAME>
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-task\fR \fI<TASK>\fR
+Inspect a task's effective requirements
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBArguments:\fR
+.PP
+.TP
+\fB<NAME>\fR
+Library to explain
 .SH "MISE PACKSLIP"
 Inspect and reset the signers mise has pinned for packslip tools
 
@@ -12119,6 +12273,11 @@ Run the task in a specific shell
 \fB\-\-silent\fR
 Do not print the command or its output
 .TP
+\fB\-\-packages\fR \fI<PACKAGE@VERSION>\fR
+Native package for a TOML task, such as sqlite or conda:openssl@>=3
+
+Repeat for several packages. Without a version, writes `*`.
+.TP
 \fB\-\-tools\fR \fI<TOOL@VERSION>\fR
 Tool the task needs, such as node@24 or npm:prettier@3; repeat for several
 
@@ -12618,7 +12777,7 @@ mise tasks rm \-\-dry\-run \-\-json build
 .SH "MISE TASKS SET"
 Change fields of an existing TOML task
 
-Updates only the fields given and leaves the rest of the task, and the rest of the file, as they are. A list field such as `\-\-depends` replaces the whole list; `\-\-env\-var` and `\-\-tools` add or replace single entries of the task's `env` and `tools` tables. `\-\-unset` removes a field, which is also how a flag such as `hide` goes back to false. A command given after `\-\-` replaces the task's `run`.
+Updates only the fields given and leaves the rest of the task, and the rest of the file, as they are. A list field such as `\-\-depends` replaces the whole list. `\-\-env\-var`, `\-\-tools` and `\-\-packages` add or replace individual entries in their respective tables. `\-\-unset` removes a field, which is also how a flag such as `hide` goes back to false. A command given after `\-\-` replaces the task's `run`.
 
 Without `\-\-env`, `\-\-global` or `\-\-path`, edits the one config file that defines the task, and fails when several do. Like `mise tasks add`, it trusts the file's config root so mise loads it, except in safe mode (`MISE_SAFE=1`). File tasks are scripts: use `mise tasks edit` for them.
 .PP
@@ -12696,6 +12855,11 @@ Run the task in a specific shell
 .TP
 \fB\-\-silent\fR
 Do not print the command or its output
+.TP
+\fB\-\-packages\fR \fI<PACKAGE@VERSION>\fR
+Native package for a TOML task, such as sqlite or conda:openssl@>=3
+
+Repeat for several packages. Without a version, writes `*`.
 .TP
 \fB\-\-tools\fR \fI<TOOL@VERSION>\fR
 Tool the task needs, such as node@24 or npm:prettier@3; repeat for several
