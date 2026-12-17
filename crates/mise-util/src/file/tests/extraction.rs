@@ -1687,6 +1687,20 @@ fn test_unavailable_symlink_copies_past_the_limit_fail() {
     assert!(copy_unavailable_symlinks(root, &links, 15).is_err());
 }
 
+/// A later entry drops a queued link at its path, in any case, or at a directory above it.
+#[test]
+fn test_later_entries_replace_unavailable_symlinks() {
+    let mut links = unavailable(&[
+        ("bin/tool.exe", "old.exe"),
+        ("lib", "other"),
+        ("bin/other.exe", "old.exe"),
+    ]);
+    forget_replaced_symlinks(&mut links, Path::new("./bin/Tool.exe"));
+    forget_replaced_symlinks(&mut links, Path::new("lib/x.dll"));
+    let left: Vec<&PathBuf> = links.values().map(|(path, _)| path).collect();
+    assert_eq!(left, vec![&PathBuf::from("bin/other.exe")]);
+}
+
 /// Names are compared as NTFS compares them.
 #[test]
 fn test_windows_name_key() {

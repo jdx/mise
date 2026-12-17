@@ -3380,12 +3380,7 @@ fn unpack_tar<R: Read>(
         if is_appledouble_name(&path) {
             saw_appledouble = true;
         }
-        // A later entry at the same path replaces the link, as it would a link made.
-        if !unavailable_symlinks.is_empty()
-            && let Some(key) = windows_name_key(&path)
-        {
-            unavailable_symlinks.remove(&key);
-        }
+        forget_replaced_symlinks(&mut unavailable_symlinks, &path);
         if entry.entry_type() != EntryType::Hardlink {
             let summary = unpacker
                 .unpack(&mut entry)
@@ -3455,6 +3450,22 @@ fn unpack_tar<R: Read>(
 /// ([`windows_name_key`]), each with its archive path and link target. A later entry at the
 /// same path drops its link, as it would replace a link made.
 type UnavailableSymlinks = HashMap<String, (PathBuf, PathBuf)>;
+
+/// Drops the queued links a later entry at `path` replaces, as it would replace links made:
+/// one at `path`, and one at a directory above it, which the entry makes a directory.
+fn forget_replaced_symlinks(links: &mut UnavailableSymlinks, path: &Path) {
+    if links.is_empty() {
+        return;
+    }
+    let Ok(relative) = archive_relative_path(path) else {
+        return;
+    };
+    for replaced in relative.ancestors() {
+        if let Some(key) = windows_name_key(replaced) {
+            links.remove(&key);
+        }
+    }
+}
 
 /// The archive path `path` as Windows compares names, ignoring case, so that two spellings
 /// of one file are one key. `None` for a path that escapes the archive.
