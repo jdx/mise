@@ -607,3 +607,17 @@ mkdir -p "$fixtures/plain"
   assert_succeed "mise install --locked"
   assert_contains "mise run ./plain.sh" "plain"
 )
+
+# A broken sibling include cannot hide package requirements outside mise.toml.
+mkdir -p "$fixtures/broken/.mise/tasks"
+(
+  cd "$fixtures/broken"
+  echo '[invalid' >broken.toml
+  printf '[task_config]\nincludes = [".mise/tasks", "broken.toml"]\n' >mise.toml
+  printf '#!/usr/bin/env bash\n#MISE packages = { test-lib = "*" }\necho check\n' >.mise/tasks/check
+  chmod +x .mise/tasks/check
+  assert_fail_contains "mise install --locked" "Error parsing task file"
+  printf '[task_config]\nincludes = ["tasks.toml", "broken.toml"]\n' >mise.toml
+  printf '[check]\npackages = { test-lib = "*" }\nrun = "echo check"\n' >tasks.toml
+  assert_fail_contains "mise install --locked" "Error parsing task file"
+)

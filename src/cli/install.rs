@@ -239,13 +239,23 @@ impl Install {
         }
         let mut packages_pending = false;
         if self.tool.is_none() && !self.system && self.shared.is_none() {
-            let scopes = crate::packages::install_scopes(&config, self.monorepo).await?;
+            let locked = Settings::get().locked;
+            let mut inputs = std::collections::BTreeMap::new();
+            let scopes = crate::packages::install_scopes(&config, self.monorepo, |tasks| {
+                if !locked && !self.is_dry_run() {
+                    super::lock::snapshot_task_declarations(
+                        tasks.values().filter(|task| !task.packages.is_empty()),
+                        &mut inputs,
+                    )?;
+                }
+                Ok(())
+            })
+            .await?;
             if !scopes.is_empty() {
                 eyre::ensure!(
                     Settings::get().lockfile_enabled(),
                     "native packages require lockfile = true"
                 );
-                let locked = Settings::get().locked;
                 if !locked && !config.lockfile_creation_enabled() {
                     for scope in &scopes {
                         eyre::ensure!(
@@ -262,7 +272,6 @@ impl Install {
                 };
                 // The install may spend minutes resolving and materializing
                 // packages. Recheck all contributing inputs before committing.
-                let mut inputs = std::collections::BTreeMap::new();
                 if !locked && !self.is_dry_run() {
                     let union = if self.monorepo {
                         Some(config.monorepo_union().await?)
@@ -273,7 +282,9 @@ impl Install {
                         .as_ref()
                         .map_or(&config.config_files, |u| &u.config_files);
                     for path in files.keys() {
-                        inputs.insert(path.clone(), super::lock::read_optional_file(path)?);
+                        if !inputs.contains_key(path) {
+                            inputs.insert(path.clone(), super::lock::read_optional_file(path)?);
+                        }
                     }
                 }
                 let plan = crate::packages::Plan::prepare_before(

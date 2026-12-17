@@ -17,7 +17,7 @@ pub async fn lock_scopes(
     config: &Config,
     global: bool,
     local: bool,
-    snapshot: impl FnOnce(&BTreeMap<String, Task>) -> Result<()>,
+    snapshot: impl FnMut(&BTreeMap<String, Task>) -> Result<()>,
 ) -> Result<Vec<Scope>> {
     let project = Scope::project_for(config, global, local)?;
     let globals = if global {
@@ -32,17 +32,23 @@ pub async fn lock_scopes(
         shared_only: !local,
         ..Default::default()
     };
-    // A shared lock can load files hidden by the local task map. The
-    // context cache gives discovery the same map we snapshot here.
-    let tasks = config.tasks_with_context(Some(&context)).await?;
-    snapshot(&tasks)?;
-    let mut groups =
-        collect_scopes(config, project, context, Discovery::Lock { global, local }).await?;
+    let mut groups = collect_scopes(
+        config,
+        project,
+        context,
+        Discovery::Lock { global, local },
+        snapshot,
+    )
+    .await?;
     groups.retain(|scope| scope.global == global && scope.local == local);
     Ok(groups)
 }
 
-pub async fn install_scopes(config: &Config, monorepo: bool) -> Result<Vec<Scope>> {
+pub async fn install_scopes(
+    config: &Config,
+    monorepo: bool,
+    snapshot: impl FnMut(&BTreeMap<String, Task>) -> Result<()>,
+) -> Result<Vec<Scope>> {
     collect_scopes(
         config,
         Scope::project(config)?,
@@ -51,6 +57,7 @@ pub async fn install_scopes(config: &Config, monorepo: bool) -> Result<Vec<Scope
             ..Default::default()
         },
         Discovery::Install,
+        snapshot,
     )
     .await
 }
@@ -83,6 +90,7 @@ async fn collect_scopes(
     project: Option<Scope>,
     context: TaskLoadContext,
     discovery: Discovery,
+    mut snapshot: impl FnMut(&BTreeMap<String, Task>) -> Result<()>,
 ) -> Result<Vec<Scope>> {
     let mut result = Vec::new();
     let mut projects = BTreeMap::new();
@@ -102,24 +110,28 @@ async fn collect_scopes(
         || projects
             .values()
             .any(|(view, _)| declares_task_packages(view));
-    if enabled()
-        || declared
-        || matches!(discovery, Discovery::Lock { .. })
-        || config
-            .project_root
-            .clone()
-            .into_iter()
-            .chain(config.config_files.values().map(|cf| cf.config_root()))
-            .any(|root| {
-                crate::config::task_includes_for_dir(&root, &config.config_files)
-                    .is_ok_and(|paths| paths.iter().any(|path| path.exists()))
+    // A script header or included TOML can be the only package declaration.
+    // Only fall back after failed discovery if we can rule out local sources.
+    let has_sources = || {
+        std::iter::once(config)
+            .chain(projects.values().map(|(view, _)| view.as_ref()))
+            .any(|view| {
+                view.project_root
+                    .clone()
+                    .into_iter()
+                    .chain(view.config_files.values().map(|cf| cf.config_root()))
+                    .any(|root| {
+                        crate::config::task_includes_for_dir(&root, &view.config_files)
+                            .map_or(true, |paths| paths.iter().any(|path| path.exists()))
+                    })
             })
-    {
+    };
+    if enabled() || declared || matches!(discovery, Discovery::Lock { .. }) || has_sources() {
         let tasks = match config.tasks_with_context(Some(&context)).await {
             Ok(tasks) => Some(tasks),
             // An unreachable task include must not break a plain install.
             // Leave existing task locks alone, as for tool lock updates.
-            Err(err) if matches!(discovery, Discovery::Install) && !declared => {
+            Err(err) if matches!(discovery, Discovery::Install) && !declared && !has_sources() => {
                 warn!("skipping task package discovery: failed to load tasks: {err:#}");
                 None
             }
@@ -148,6 +160,10 @@ async fn collect_scopes(
         } else {
             None
         };
+        // Snapshot the same maps used below, including shadowed globals.
+        for map in tasks.iter().chain(globals.iter()) {
+            snapshot(map)?;
+        }
         let mut inherited = BTreeSet::new();
         for task in tasks
             .iter()

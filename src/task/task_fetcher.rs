@@ -397,7 +397,13 @@ impl TaskFetcher {
                 remote.global = original.global;
                 remote.matrix_cell = original.matrix_cell.clone();
                 if !original.packages.is_empty() {
-                    remote.remote_package_owner = original.package_lock_config_path(config);
+                    // Included tasks, like the fetched script, select their base lock
+                    // in the owning project's view. The caller may only see the root.
+                    if original.is_toml_include {
+                        remote.package_overlay_path = original.package_overlay_path;
+                    } else {
+                        remote.remote_package_owner = original.package_lock_config_path(config);
+                    }
                 }
                 remote.remote_file_source = Some(source);
                 *t = remote;
@@ -447,6 +453,44 @@ mod tests {
 
         drop(outer);
         assert!(REMOTE_TASK_ARTIFACTS.is_empty());
+    }
+
+    #[tokio::test]
+    async fn included_remote_task_uses_the_child_package_owner() -> Result<()> {
+        use crate::config::config_file::mise_toml::MiseToml;
+        let _test_lock = REMOTE_TASK_ARTIFACT_TEST_LOCK.lock().await;
+        let _artifacts = RemoteTaskArtifactsGuard::new();
+        let mut server = mockito::Server::new_async().await;
+        let remote = server
+            .mock("GET", "/check")
+            .with_body("#!/bin/sh\necho ok\n")
+            .create_async()
+            .await;
+        let config = Config::get().await?;
+        let dir = tempfile::tempdir()?;
+        let owner = dir.path().join("mise.dev.toml");
+        let mut files = crate::config::ConfigMap::new();
+        files.insert(owner.clone(), Arc::new(MiseToml::init(&owner)));
+        let child = config.with_config_files(files);
+        let mut tasks = vec![Task {
+            name: "check".into(),
+            config_source: dir.path().join("tasks.toml"),
+            is_toml_include: true,
+            config_root: Some(dir.path().to_owned()),
+            file: Some(format!("{}/check", server.url()).into()),
+            packages: [("sqlite".into(), "*".into())].into_iter().collect(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            tasks[0].package_lock_config_path(&child),
+            Some(owner.clone())
+        );
+        TaskFetcher::new(true)
+            .fetch_tasks(&config, &mut tasks)
+            .await?;
+        remote.assert_async().await;
+        assert_eq!(tasks[0].package_lock_config_path(&child), Some(owner));
+        Ok(())
     }
 
     #[tokio::test]

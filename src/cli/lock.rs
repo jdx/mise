@@ -736,11 +736,24 @@ fn snapshot_task_files(
     tasks: &BTreeMap<String, Task>,
     snapshots: &mut BTreeMap<PathBuf, Option<Vec<u8>>>,
 ) -> Result<()> {
+    snapshot_task_declarations(tasks.values(), snapshots)?;
+    for path in local_task_files(tasks) {
+        if !snapshots.contains_key(path) {
+            snapshots.insert(path.clone(), read_optional_file(path)?);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn snapshot_task_declarations<'a>(
+    tasks: impl Iterator<Item = &'a Task>,
+    snapshots: &mut BTreeMap<PathBuf, Option<Vec<u8>>>,
+) -> Result<()> {
     // Many tasks can come from one include. Read and hash each file once,
     // checking every declaration even when another map already saw the path.
     use std::collections::btree_map::Entry;
     let mut hashes = BTreeMap::new();
-    for (path, expected) in tasks.values().filter_map(Task::declaration_snapshot) {
+    for (path, expected) in tasks.filter_map(Task::declaration_snapshot) {
         let actual = match hashes.entry(path) {
             Entry::Occupied(entry) => *entry.get(),
             Entry::Vacant(entry) => {
@@ -756,11 +769,6 @@ fn snapshot_task_files(
                 "file {} changed during lockfile generation; retry the command",
                 display_path(path)
             );
-        }
-    }
-    for path in local_task_files(tasks) {
-        if !snapshots.contains_key(path) {
-            snapshots.insert(path.clone(), read_optional_file(path)?);
         }
     }
     Ok(())
@@ -4453,6 +4461,22 @@ mod tests {
         assert!(!is_downgrade("a1b2c3d", "e4f5a6b"));
         assert!(!is_downgrade("2024.01.15", "2024.02.01"));
         assert!(!is_downgrade("nightly", "0.166.0"));
+    }
+
+    #[test]
+    fn task_snapshot_rejects_stale_inline_packages() -> Result<()> {
+        use crate::config::config_file::{ConfigFile, mise_toml::MiseToml};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("mise.toml");
+        let source = "[tasks.build]\nrun = 'true'\npackages = { zlib = '1' }\n";
+        fs::write(&path, source)?;
+        let config = MiseToml::from_file(&path)?;
+        let tasks = BTreeMap::from([("build".to_owned(), config.tasks()[0].clone())]);
+        fs::write(&path, source.replace("'1'", "'2'"))?;
+        let mut snapshots = BTreeMap::from([(path.clone(), Some(fs::read(path)?))]);
+        assert!(snapshot_task_files(&tasks, &mut snapshots).is_err());
+        Ok(())
     }
 
     #[test]
