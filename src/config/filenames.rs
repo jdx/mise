@@ -40,6 +40,8 @@ pub async fn trust_config_filenames() -> Vec<String> {
 /// Every config path [`Config::load`] considers, idiomatic version files included, from the
 /// highest precedence down, with the idiomatic filenames it looked for. A file that is skipped,
 /// such as an untrusted one, is still in the list.
+///
+/// [`Config::load`]: super::Config::load
 pub async fn config_paths_in_load_order() -> Vec<PathBuf> {
     discover_config_paths().await.0
 }

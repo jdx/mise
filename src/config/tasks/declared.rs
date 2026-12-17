@@ -38,10 +38,11 @@ use crate::config::{ConfigMap, config_file, configs_at_root};
 /// this compares only what needs no rendering: a task's literal `file` in a config or in a TOML
 /// task file, and the scripts of the task includes. The task roots are those discovery loads, and
 /// each root's includes and files are chosen by the code discovery uses
-/// ([`resolve_task_include_plan`] and [`select_task_include_files`]), from the literal entries: a
-/// templated include is left out, and a root with a templated exclude counts for nothing. A TOML
-/// task file counts only if discovery would load it without asking for trust. A script left out
-/// is judged by its name, as before; so is one that only a task template's `file` names.
+/// ([`resolve_task_include_plan`] and `includes::select_task_include_files`), from the literal
+/// entries: a templated include is left out, and a root with a templated exclude counts for
+/// nothing. A TOML task file counts only if discovery would load it without asking for trust. A
+/// script left out is judged by its name, as before; so is one that only a task template's `file`
+/// names.
 pub async fn is_declared_task_script(path: &Path) -> bool {
     let Ok(path) = path.absolutize().map(|path| path.into_owned()) else {
         return false;
