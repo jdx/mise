@@ -7596,6 +7596,13 @@
         "description": "url to plugin repository"
       }
     },
+    "packages": {
+      "type": "object",
+      "description": "[experimental] native packages for this project, keyed by name or `provider:name` with provider-specific version requirements",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
     "deps": {
       "type": "object",
       "description": "[experimental] configure deps providers",

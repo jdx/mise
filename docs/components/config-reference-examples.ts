@@ -11,6 +11,19 @@
 const toml = (strings: TemplateStringsArray) => strings[0].replace(/^\n/, "");
 
 export const examples: Record<string, string> = {
+  // ---------------------------------------------------------------- packages
+  packages: toml`
+[settings]
+experimental = true
+
+[packages]
+zlib = "*"
+"conda:openssl" = ">=3"
+`,
+  "packages.<key>": toml`
+[packages]
+"conda:openssl" = ">=3"
+`,
   // ---------------------------------------------------------------- tools
   tools: toml`
 [tools]

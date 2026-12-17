@@ -1,5 +1,6 @@
 pub mod generate;
 mod graph;
+mod native_packages;
 pub mod skills;
 pub mod write;
 
@@ -293,9 +294,9 @@ impl LockfileEntries {
             .map(|value| value.try_into())
             .transpose()?
             .unwrap_or(0);
-        if lockfile_version > SKILLS_LOCKFILE_VERSION {
+        if lockfile_version > NATIVE_PACKAGES_LOCKFILE_VERSION {
             bail!(
-                "unsupported lockfile version {lockfile_version}; this mise supports up to version {SKILLS_LOCKFILE_VERSION}"
+                "unsupported lockfile version {lockfile_version}; this mise supports up to version {NATIVE_PACKAGES_LOCKFILE_VERSION}"
             );
         }
         let tools_table = table
@@ -829,8 +830,10 @@ const PACKAGE_PINS_LOCKFILE_VERSION: u32 = 5;
 /// A lockfile that records declared skills is written as this revision, so that
 /// an older mise, which would drop them when it rewrites the file, refuses it
 /// instead. It is not a newer format: in memory such a lockfile is
-/// [`CURRENT_LOCKFILE_VERSION`], and one with no skills is written as that.
+/// [`CURRENT_LOCKFILE_VERSION`], just like one with native packages.
 const SKILLS_LOCKFILE_VERSION: u32 = 6;
+/// Like skills, native packages need a revision older writers refuse to rewrite.
+const NATIVE_PACKAGES_LOCKFILE_VERSION: u32 = 7;
 // Keep the dates format bumps entered mise here. An older format gets a
 // warning six calendar months after the first newer format was introduced.
 const LOCKFILE_VERSION_DATES: &[(u32, jiff::civil::Date)] = &[
@@ -1199,6 +1202,9 @@ pub struct Lockfile {
     /// What each skill `[skills]` declares is locked to, by name.
     #[serde(skip)]
     skills: skills::LockedSkills,
+    /// Native dependency groups by platform and project or task scope.
+    #[serde(skip)]
+    native_packages: crate::packages::NativeLocks,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1364,6 +1370,7 @@ impl Default for Lockfile {
             entry_lockfile_versions: BTreeMap::new(),
             tool_stubs: BTreeSet::new(),
             skills: BTreeMap::new(),
+            native_packages: BTreeMap::new(),
         }
     }
 }
@@ -3457,6 +3464,11 @@ impl Lockfile {
             lockfile.skills = skills::parse(locked)?;
         }
 
+        if let Some(locked) = table.remove("native-packages") {
+            lockfile.native_packages = locked.try_into().wrap_err("invalid [native-packages]")?;
+            native_packages::validate(&lockfile.native_packages)?;
+        }
+
         if let Some(tool_stubs) = table.remove("tool-stubs") {
             let tool_stubs: Vec<String> = tool_stubs.try_into()?;
             lockfile.tool_stubs = tool_stubs.into_iter().collect();
@@ -3620,7 +3632,9 @@ impl Lockfile {
         }
 
         if self.lockfile_version > 0 {
-            let version = if write_skills {
+            let version = if !self.native_packages.is_empty() {
+                NATIVE_PACKAGES_LOCKFILE_VERSION
+            } else if write_skills {
                 SKILLS_LOCKFILE_VERSION
             } else {
                 self.lockfile_version
@@ -3637,6 +3651,20 @@ impl Lockfile {
 
         if write_skills {
             lockfile.insert("skills".to_string(), toml::Value::try_from(&self.skills)?);
+        }
+
+        if !self.native_packages.is_empty() {
+            if self.lockfile_version < CURRENT_LOCKFILE_VERSION {
+                bail!("locking native packages requires `mise lock --upgrade`");
+            }
+            native_packages::validate(&self.native_packages)?;
+            let value = toml::Value::try_from(&self.native_packages)?;
+            if let Some((field, param)) = find_credential_query(&value, "native-packages".into()) {
+                bail!(
+                    "refusing to record {field} in mise.lock because URL parameter `{param}` looks like a credential"
+                );
+            }
+            lockfile.insert("native-packages".into(), value);
         }
 
         // Write conda-packages section first (before tools for nicer ordering)
@@ -5221,7 +5249,7 @@ fn migrate_monorepo_lockfiles_inner(
         }
         // Stub references are relative to their lockfile, so rebase them.
         let stubs = live_tool_stub_paths(&subproject_lockfile, source);
-        merge_lockfile_preserving_root(&mut root_lockfile, subproject_lockfile);
+        merge_legacy_lockfile(&mut root_lockfile, subproject_lockfile, source, config)?;
         for stub in stubs {
             root_lockfile.add_tool_stub(target, &stub)?;
         }
@@ -5475,6 +5503,22 @@ fn merge_lockfile_for_lookup(root: &mut Lockfile, other: Lockfile) {
     }
     root.lockfile_version = root.lockfile_version.max(other.lockfile_version);
     merge_lockfile_preserving_root(root, other);
+}
+
+fn merge_legacy_lockfile(
+    root: &mut Lockfile,
+    mut legacy: Lockfile,
+    source: &Path,
+    config: &Config,
+) -> Result<()> {
+    native_packages::merge_legacy(
+        &mut root.native_packages,
+        std::mem::take(&mut legacy.native_packages),
+        source,
+        config.monorepo_lockfile_root().as_deref(),
+    )?;
+    merge_lockfile_preserving_root(root, legacy);
+    Ok(())
 }
 
 fn merge_lockfile_preserving_root(root: &mut Lockfile, other: Lockfile) {
@@ -8220,6 +8264,7 @@ impl Lockfile {
         }
         self.tools.retain(|_, entries| !entries.is_empty());
         self.conda_packages.clear();
+        self.native_packages.clear();
     }
 }
 
@@ -8585,7 +8630,7 @@ pub fn read_lockfile_as_trusted(config: &Config, path: &Path) -> Result<Lockfile
     let mut lockfile = read(path)?;
     for (source, target) in monorepo_lockfile_migration_paths(config) {
         if target == path && source.exists() {
-            merge_lockfile_preserving_root(&mut lockfile, read(&source)?);
+            merge_legacy_lockfile(&mut lockfile, read(&source)?, &source, config)?;
         }
     }
     Ok(lockfile)

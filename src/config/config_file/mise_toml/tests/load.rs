@@ -559,6 +559,23 @@ run = 'echo deploy'
 }
 
 #[test]
+fn native_packages_are_inert() {
+    let config: MiseToml = toml::from_str(
+        r#"
+        [packages]
+        "conda:openssl" = ">=3,<4"
+    "#,
+    )
+    .unwrap();
+    assert_eq!(
+        config.clone().packages(),
+        IndexMap::from([("conda:openssl".to_owned(), ">=3,<4".to_owned())])
+    );
+    assert!(MiseToml::default().packages().is_empty());
+    assert!(toml::from_str::<MiseToml>("[packages]\nsqlite = 3").is_err());
+}
+
+#[test]
 fn test_task_templates_confirm_parses() {
     let body = r#"
 [task_templates.deploy]

@@ -1,0 +1,215 @@
+//! Native package groups are independent of tools and their shared Conda artifacts.
+
+use super::Lockfile;
+use crate::packages::NativeLocks;
+use eyre::{Result, bail, eyre};
+use std::path::Path;
+
+impl Lockfile {
+    /// Solved groups keyed by platform and then by project or task scope.
+    pub fn native_packages(&self) -> &NativeLocks {
+        &self.native_packages
+    }
+
+    /// Update only the platforms and scopes being resolved.
+    pub fn native_packages_mut(&mut self) -> &mut NativeLocks {
+        &mut self.native_packages
+    }
+}
+
+pub(super) fn validate(locks: &NativeLocks) -> Result<()> {
+    for (platform, scopes) in locks {
+        if platform.trim().is_empty() {
+            bail!("missing platform in [native-packages]");
+        }
+        for scope in scopes.keys() {
+            // A shared lockfile prefixes the scope with a project directory.
+            // A task name may itself contain slashes.
+            let task = scope
+                .strip_prefix("task:")
+                .or_else(|| scope.split_once("/task:").map(|(_, name)| name));
+            if scope != "project"
+                && !scope.ends_with("/project")
+                && task.is_none_or(|name| name.trim().is_empty())
+            {
+                bail!("expected project or task:<name> scope in [native-packages]");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The shared lockfile uses the config directory relative to the monorepo
+/// root. Keep a subproject's `project` distinct from the root's `project`.
+pub(super) fn merge_legacy(
+    root: &mut NativeLocks,
+    other: NativeLocks,
+    source: &Path,
+    monorepo: Option<&Path>,
+) -> Result<()> {
+    if other.is_empty() {
+        return Ok(());
+    }
+    let dir = monorepo
+        .and_then(|base| source.parent()?.strip_prefix(base).ok())
+        .and_then(Path::to_str)
+        .ok_or_else(|| eyre!("cannot determine native package scope for legacy lockfile"))?
+        .replace('\\', "/");
+    for (platform, scopes) in other {
+        let kept = root.entry(platform).or_default();
+        for (scope, group) in scopes {
+            let key = if dir.is_empty() {
+                scope
+            } else {
+                format!("{dir}/{scope}")
+            };
+            if kept.get(&key).is_some_and(|existing| existing != &group) {
+                bail!("conflicting native package groups during monorepo lockfile migration");
+            }
+            kept.insert(key, group);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::packages::NativeLock;
+    use std::{collections::BTreeSet, fs};
+
+    fn group() -> NativeLock {
+        serde_json::from_value(serde_json::json!({
+            "roots": {"zlib": "*"},
+            "group": {
+                "channel": "test",
+                "lock": {"platform":"linux-64", "virtual_packages":[], "packages":[]}
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn native_groups_survive_tool_writes_and_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mise.lock");
+        fs::write(
+            &path,
+            "lockfile_version = 5\n[[tools.node]]\nversion = '22'\n",
+        )
+        .unwrap();
+        let mut lockfile = Lockfile::read(&path).unwrap();
+        let groups = lockfile
+            .native_packages_mut()
+            .entry("linux-x64".into())
+            .or_default();
+        let mut task = group();
+        task.roots.insert("conda:openssl".into(), ">=3".into());
+        groups.insert("task:test.db".into(), task);
+        groups.insert("project".into(), group());
+        groups.insert("libs/db/project".into(), group());
+        lockfile.write(&path).unwrap();
+
+        let mut loaded = Lockfile::read(&path).unwrap();
+        assert_eq!(loaded.native_packages(), lockfile.native_packages());
+        assert!(loaded.tools_for("node").is_some());
+        assert!(!loaded.needs_upgrade());
+        loaded.retain_tools_by_short_or_backend(&BTreeSet::new(), &BTreeSet::new());
+        loaded.write(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("lockfile_version = 7"));
+        assert!(text.contains("native-packages.linux-x64.\"task:test.db\""));
+        let mut only_native = Lockfile::read(&path).unwrap();
+        assert!(only_native.tools().is_empty());
+        assert_eq!(only_native.native_packages(), lockfile.native_packages());
+        assert!(only_native.prepare_write(&path).unwrap().is_none());
+        only_native.drop_what_needs_trust(&path);
+        assert!(only_native.native_packages().is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+
+    #[test]
+    fn adding_native_groups_to_an_old_revision_requires_an_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mise.lock");
+        fs::write(&path, "lockfile_version = 4\n").unwrap();
+        let mut lockfile = Lockfile::read(&path).unwrap();
+        lockfile
+            .native_packages_mut()
+            .entry("linux-x64".into())
+            .or_default()
+            .insert("project".into(), group());
+        assert!(
+            lockfile
+                .write(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("mise lock --upgrade")
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "lockfile_version = 4\n");
+        lockfile.upgrade();
+        lockfile.write(&path).unwrap();
+        lockfile.native_packages_mut().clear();
+        lockfile.write(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("lockfile_version = 5"));
+        assert!(!text.contains("native-packages"));
+    }
+
+    #[test]
+    fn legacy_groups_keep_their_project_scope() {
+        let mut root =
+            NativeLocks::from([("linux-x64".into(), [("project".into(), group())].into())]);
+        let other = root.clone();
+        let source = Path::new("repo/lib/mise.lock");
+        let base = Some(Path::new("repo"));
+        merge_legacy(&mut root, other.clone(), source, base).unwrap();
+        assert_eq!(root["linux-x64"].len(), 2);
+        root.get_mut("linux-x64")
+            .unwrap()
+            .get_mut("lib/project")
+            .unwrap()
+            .group
+            .channel = "different".into();
+        assert!(merge_legacy(&mut root, other, source, base).is_err());
+    }
+
+    #[test]
+    fn native_group_credentials_are_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mise.lock");
+        let mut lockfile = Lockfile::default();
+        let mut pin = group();
+        pin.group.channel = "https://example.invalid/?token=synthetic".into();
+        lockfile
+            .native_packages_mut()
+            .entry("linux-x64".into())
+            .or_default()
+            .insert("project".into(), pin);
+        let err = lockfile.write(&path).unwrap_err().to_string();
+        assert!(err.contains("credential"));
+        assert!(!err.contains("synthetic"));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn invalid_native_groups_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mise.lock");
+        let mut lockfile = Lockfile::default();
+        let scopes = lockfile
+            .native_packages_mut()
+            .entry("linux-x64".into())
+            .or_default();
+        scopes.insert("task:".into(), group());
+        assert!(lockfile.write(&path).is_err());
+        assert!(!path.exists());
+
+        fs::write(
+            &path,
+            "lockfile_version = 7\n[native-packages.linux-x64.project]\nroots = {}\ngroup = 1\n",
+        )
+        .unwrap();
+        assert!(Lockfile::read(&path).is_err());
+    }
+}

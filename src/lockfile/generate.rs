@@ -167,7 +167,7 @@ pub fn read_previous(config: &Config, path: &Path, upgrade: bool) -> Result<Lock
             previous.lockfile_version = previous.lockfile_version.max(legacy.lockfile_version);
         }
         let stubs = live_tool_stub_paths(&legacy, &source);
-        merge_lockfile_preserving_root(&mut previous, legacy);
+        merge_legacy_lockfile(&mut previous, legacy, &source, config)?;
         for stub in stubs {
             previous.add_tool_stub(path, &stub)?;
         }
@@ -1231,6 +1231,7 @@ pub async fn generate(
         generated_header_url: previous.generated_header_url.clone(),
         tool_stubs: previous.tool_stubs.clone(),
         skills: previous.skills.clone(),
+        native_packages: previous.native_packages.clone(),
         ..Default::default()
     };
     // Compared with lockfile keys, which are credential-free.

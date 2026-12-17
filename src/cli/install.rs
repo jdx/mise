@@ -240,6 +240,26 @@ impl Install {
         if !self.is_dry_run() && !Settings::get().generate_lockfiles() {
             crate::lockfile::migrate_monorepo_lockfiles(&config, false)?;
         }
+        if self.tool.is_none() && !self.system && self.shared.is_none() {
+            let scopes = crate::packages::install_scopes(&config, self.monorepo).await?;
+            if !scopes.is_empty() {
+                let locked = Settings::get().locked;
+                let mode = if locked {
+                    crate::packages::Mode::Locked
+                } else {
+                    crate::packages::Mode::Sync
+                };
+                let plan = crate::packages::Plan::prepare(&config, scopes, mode).await?;
+                if self.is_dry_run() {
+                    super::packages::preview(&plan, true)?;
+                } else {
+                    plan.install().await?;
+                    if !locked {
+                        plan.publish(|| Ok(()))?;
+                    }
+                }
+            }
+        }
         let task_requests = self.collect_task_tool_requests(&config).await?;
         crate::plugins::warn_plugin_drift(&config);
         match &self.tool {

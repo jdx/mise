@@ -1046,8 +1046,43 @@ impl Lock {
         if !self.sidecars && !self.check {
             config = Toolset::install_config_plugins_and_reload(config, self.dry_run).await?;
         }
+        let packages = self.native_packages(&config).await?;
+        let publish = !self.check && !self.dry_run;
         self.run_with_installed(None, LockfileUpdateMode::AllowLocked, config)
-            .await
+            .await?;
+        if publish && !packages.changes.is_empty() {
+            packages.publish(|| Ok(()))?;
+        }
+        Ok(())
+    }
+
+    async fn native_packages(&self, config: &Config) -> Result<crate::packages::Plan> {
+        use crate::packages::{Mode, Plan, lock_scopes};
+        if self.sidecars || !self.tool.is_empty() || self.lockfiles.is_some() {
+            return Ok(Plan::default());
+        }
+        let groups = lock_scopes(config, self.global, self.local).await?;
+        if groups.is_empty() {
+            return Ok(Plan::default());
+        }
+        if !self.platform.is_empty()
+            && Platform::parse_multiple(&self.platform)?
+                .iter()
+                .any(|p| p != &Platform::current())
+        {
+            bail!("native packages can only be locked for the current platform");
+        }
+        if self.check {
+            for group in groups {
+                group.check_lock(config)?;
+            }
+            return Ok(Plan::default());
+        }
+        let plan = Plan::prepare(config, groups, Mode::Sync).await?;
+        if self.show_human_status() {
+            super::packages::preview(&plan, self.dry_run)?;
+        }
+        Ok(plan)
     }
 
     pub(crate) async fn generate_after_install(

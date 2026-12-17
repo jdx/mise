@@ -478,6 +478,12 @@ impl Exec {
                 .await?;
         }
 
+        // A shim forwards a command in its caller's scope. Reapplying the
+        // project group there would replace a task's own package selection.
+        if !*env::IS_RUNNING_AS_SHIM && env::MISE_SHIM_PATH.read().unwrap().is_none() {
+            crate::packages::activation::exec(&config, &mut env, &mut env_remove)?;
+        }
+
         // Ensure MISE_ENV is set in the spawned shell if it was specified via -E flag
         let child_mise_env = env::mise_env_for_child();
         for (key, value) in &child_mise_env {

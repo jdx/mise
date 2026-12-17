@@ -106,6 +106,7 @@ pub struct MiseToml {
     task_templates: TaskTemplates,
     watch_files: Vec<WatchFile>,
     skills: IndexMap<String, mise_config::skills::SkillDecl>,
+    packages: IndexMap<String, String>,
     deps: Option<crate::deps::DepsDecl>,
     oci: Option<OciConfig>,
     bootstrap: Option<BootstrapTomlConfig>,
@@ -614,6 +615,10 @@ impl ConfigFile for MiseToml {
             .collect())
     }
 
+    fn packages(&self) -> IndexMap<String, String> {
+        self.packages.clone()
+    }
+
     fn deps_config(&self) -> eyre::Result<Option<DepsConfig>> {
         let Some(decl) = self.deps.clone() else {
             return Ok(None);
@@ -840,6 +845,7 @@ impl Clone for MiseToml {
             settings: self.settings.clone(),
             watch_files: self.watch_files.clone(),
             skills: self.skills.clone(),
+            packages: self.packages.clone(),
             deps: self.deps.clone(),
             oci: self.oci.clone(),
             bootstrap: self.bootstrap.clone(),

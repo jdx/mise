@@ -455,12 +455,14 @@ impl CondaBackend {
     }
 
     /// The conda platform of the running host
-    fn current_conda_platform() -> Result<CondaPlatform> {
+    pub(crate) fn current_conda_platform() -> Result<CondaPlatform> {
         CondaPlatform::current()
             .ok_or_else(|| eyre::eyre!("conda backend does not support this platform"))
     }
 
-    fn detect_virtual_packages(platform: CondaPlatform) -> Result<Vec<GenericVirtualPackage>> {
+    pub(crate) fn detect_virtual_packages(
+        platform: CondaPlatform,
+    ) -> Result<Vec<GenericVirtualPackage>> {
         VirtualPackages::detect_for_platform(
             platform,
             &VirtualPackageOverrides::from_env(),
@@ -495,7 +497,7 @@ impl CondaBackend {
     /// When the channel released `record`: when it first listed it, or else the
     /// build start the builder recorded. A record with neither, or with a
     /// non-positive one, has no release date.
-    fn record_released_at(record: &PackageRecord) -> Option<jiff::Timestamp> {
+    pub(crate) fn record_released_at(record: &PackageRecord) -> Option<jiff::Timestamp> {
         record
             .indexed_timestamp
             .or(record.timestamp)
@@ -551,9 +553,18 @@ impl CondaBackend {
         platform: CondaPlatform,
         opts: CondaOptions<'_>,
     ) -> Result<Vec<RepoDataRecord>> {
-        let channel = opts.channel()?;
-        let gateway = Self::create_gateway()?;
+        let repodata = Self::query_channel(specs, platform, opts.channel()?).await?;
+        Ok(Self::flatten_repodata(&repodata))
+    }
 
+    // Native package groups check conflicting archive identities before
+    // deduplication. Keep the raw records available to that verifier.
+    pub(crate) async fn query_channel(
+        specs: &[MatchSpec],
+        platform: CondaPlatform,
+        channel: Channel,
+    ) -> Result<Vec<RepoData>> {
+        let gateway = Self::create_gateway()?;
         let repodata: Vec<RepoData> = gateway
             .gateway
             .query([channel], [platform, CondaPlatform::NoArch], specs.to_vec())
@@ -561,7 +572,7 @@ impl CondaBackend {
             .await
             .map_err(|e| eyre::eyre!("failed to fetch repodata: {}", gateway.failure(e)))?
             .to_vec();
-        Ok(Self::flatten_repodata(&repodata))
+        Ok(repodata)
     }
 
     /// The records `mise lock` locks: those `fetch` returns, solved for `specs` on
@@ -715,7 +726,7 @@ impl CondaBackend {
     /// install extracts its own copy, never this path (see
     /// [`Self::download_to`]). The login and a default port are no part of the
     /// key, so the same package keeps one cache entry.
-    fn archive_cache_path(url: &str) -> PathBuf {
+    pub(crate) fn archive_cache_path(url: &str) -> PathBuf {
         let source = lock_url(url);
         let source = url::Url::parse(&source)
             .map(|u| u.to_string())
@@ -1041,7 +1052,7 @@ impl CondaBackend {
     }
 
     /// Download a package by URL with optional checksum (for locked installs).
-    async fn download_url_with_checksum(
+    pub(crate) async fn download_url_with_checksum(
         (url_str, checksum, private_dir): (String, Option<String>, PathBuf),
     ) -> Result<PathBuf> {
         let dest = Self::archive_cache_path(&url_str);

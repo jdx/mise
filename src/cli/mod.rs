@@ -92,6 +92,7 @@ mod lsp;
 mod mcp;
 mod oci;
 mod outdated;
+mod packages;
 mod packslip;
 mod patrons;
 mod plugins;
