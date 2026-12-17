@@ -4,7 +4,8 @@
 //! `mise.lock` (see `src/install_tree.rs` in mise). To record it for a platform
 //! without downloading that platform's artifact, `mise lock` can ask
 //! mise-versions for an [`ArchiveList`] of the artifact. mise-versions builds the
-//! list with this crate, compiled to WebAssembly.
+//! list with this crate, compiled to WebAssembly, as the artifact downloads
+//! ([`Lister`]); [`list`] reads one already in memory.
 //!
 //! The list says what the archive format says and nothing more: each entry's
 //! path, kind, mode, link target and the sha256 of its contents, in archive
@@ -18,13 +19,15 @@
 //! `wasm32-unknown-unknown`.
 
 use std::cell::Cell;
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Seek};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod push;
 mod stand_in;
 
+pub use push::{Lister, MAX_ZIP_BYTES};
 pub use stand_in::{PLACEHOLDER_MAX_LEN, placeholder_index, stand_in};
 
 /// GitHub's release download host, and the hosts it redirects downloads to.
@@ -232,6 +235,10 @@ pub enum Error {
     TooLarge(String),
     /// It cannot be read as its format.
     Invalid(String),
+    /// [`list`] reads it, but a [`Lister`] cannot as it streams in: an xz
+    /// block found past the first 64 KiB chains more than one filter before
+    /// LZMA2. That is this reader's limit, not the artifact's.
+    Unstreamable(String),
 }
 
 impl std::fmt::Display for Error {
@@ -243,6 +250,7 @@ impl std::fmt::Display for Error {
             Error::Unsupported(why) => write!(f, "unsupported: {why}"),
             Error::TooLarge(why) => write!(f, "too large: {why}"),
             Error::Invalid(why) => write!(f, "invalid: {why}"),
+            Error::Unstreamable(why) => write!(f, "unstreamable: {why}"),
         }
     }
 }
@@ -257,6 +265,7 @@ impl Error {
             Error::Unsupported(_) => "unsupported",
             Error::TooLarge(_) => "too_large",
             Error::Invalid(_) => "invalid",
+            Error::Unstreamable(_) => "unstreamable",
         }
     }
 }
@@ -289,30 +298,10 @@ pub fn list(format: Format, artifact: &[u8]) -> Result<ArchiveList, Error> {
 }
 
 fn list_within(format: Format, artifact: &[u8], mut budget: Budget) -> Result<ArchiveList, Error> {
-    let entries = if format.is_tar() {
-        // jdx-tar reads headers and pax records before it yields an entry, so
-        // the whole decoded stream counts, not only file contents.
-        let exceeded = Cell::new(false);
-        let stream = Limited {
-            inner: decoder(format, artifact)?,
-            left: budget.bytes,
-            exceeded: &exceeded,
-        };
-        list_tar(stream, &mut budget)
-            .map_err(|err| if exceeded.get() { past_ratio() } else { err })?
-    } else if format == Format::Zip {
-        list_zip(artifact, &mut budget)?
+    let entries = if format == Format::Zip {
+        list_zip(Cursor::new(artifact), &mut budget)?
     } else {
-        let mut file = decoder(format, artifact)?;
-        let (sha256, _) = hash(&mut file, &mut budget, false)?;
-        vec![Entry {
-            path: String::new(),
-            kind: Kind::File,
-            mode: None,
-            target: None,
-            sha256: Some(sha256),
-            appledouble: false,
-        }]
+        list_decoded(format, decoder(format, artifact)?, budget)?
     };
     Ok(ArchiveList {
         v: VERSION,
@@ -320,6 +309,37 @@ fn list_within(format: Format, artifact: &[u8], mut budget: Budget) -> Result<Ar
         sha256: sha256_hex(artifact),
         entries,
     })
+}
+
+/// The entries of `stream`, the decoded stream of a tar or single-file
+/// `format`.
+fn list_decoded(
+    format: Format,
+    stream: impl Read,
+    mut budget: Budget,
+) -> Result<Vec<Entry>, Error> {
+    if format.is_tar() {
+        // jdx-tar reads headers and pax records before it yields an entry, so
+        // the whole decoded stream counts, not only file contents.
+        let exceeded = Cell::new(false);
+        let stream = Limited {
+            inner: stream,
+            left: budget.bytes,
+            exceeded: &exceeded,
+        };
+        list_tar(stream, &mut budget).map_err(|err| if exceeded.get() { past_ratio() } else { err })
+    } else {
+        let mut file = stream;
+        let (sha256, _) = hash(&mut file, &mut budget, false)?;
+        Ok(vec![Entry {
+            path: String::new(),
+            kind: Kind::File,
+            mode: None,
+            target: None,
+            sha256: Some(sha256),
+            appledouble: false,
+        }])
+    }
 }
 
 impl ArchiveList {
@@ -484,10 +504,15 @@ struct Budget {
 impl Budget {
     fn for_artifact(len: usize) -> Self {
         Self {
-            bytes: (len as u64).saturating_mul(MAX_RATIO).max(MIN_BUDGET),
+            bytes: Self::bytes_for(len as u64),
             entries: MAX_ENTRIES,
             text: MAX_LISTED_TEXT,
         }
+    }
+
+    /// What an artifact of `len` bytes may unpack to.
+    fn bytes_for(len: u64) -> u64 {
+        len.saturating_mul(MAX_RATIO).max(MIN_BUDGET)
     }
 
     /// Charges `entry`'s name and link target to what the list keeps.
@@ -563,12 +588,15 @@ fn os_bytes(path: &std::path::Path) -> Vec<u8> {
     path.as_os_str().as_bytes().to_vec()
 }
 
+/// jdx-tar decodes a name that is not UTF-8 with replacement characters on
+/// targets other than Unix, such as wasm32, so a name holding U+FFFD is
+/// taken for one that was not UTF-8, as it is on Unix.
 #[cfg(not(unix))]
 fn os_bytes(path: &std::path::Path) -> Vec<u8> {
     match path.to_str() {
-        Some(path) => path.as_bytes().to_vec(),
+        Some(path) if !path.contains(char::REPLACEMENT_CHARACTER) => path.as_bytes().to_vec(),
         // Not UTF-8, which `utf8_path` refuses.
-        None => vec![0xff],
+        _ => vec![0xff],
     }
 }
 
@@ -578,7 +606,8 @@ fn list_tar(stream: impl Read, budget: &mut Budget) -> Result<Vec<Entry>, Error>
     for entry in archive.entries().map_err(invalid)? {
         budget.entry()?;
         let mut entry = entry.map_err(invalid)?;
-        let path = utf8_path(os_bytes(&entry.path().map_err(invalid)?), "an entry's path")?;
+        // The stored bytes, which `path()` would decode lossily off Unix.
+        let path = utf8_path(entry.metadata().path_bytes().to_vec(), "an entry's path")?;
         let mode = Some(entry.header().mode());
         let target = || -> Result<String, Error> {
             let target = entry
@@ -628,8 +657,8 @@ fn list_tar(stream: impl Read, budget: &mut Budget) -> Result<Vec<Entry>, Error>
     Ok(entries)
 }
 
-fn list_zip(artifact: &[u8], budget: &mut Budget) -> Result<Vec<Entry>, Error> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(artifact)).map_err(invalid)?;
+fn list_zip(artifact: impl Read + Seek, budget: &mut Budget) -> Result<Vec<Entry>, Error> {
+    let mut archive = zip::ZipArchive::new(artifact).map_err(invalid)?;
     let mut entries = Vec::new();
     for i in 0..archive.len() {
         budget.entry()?;
