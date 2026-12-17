@@ -991,8 +991,14 @@ impl Backend for AquaBackend {
         Ok(paths)
     }
 
-    fn records_install_tree(&self, _tv: &ToolVersion) -> bool {
-        true
+    /// Not for a tool with a platform `url`: an install may take that URL in place of
+    /// the recipe, which `mise lock` cannot tell without asking the registry, so
+    /// neither side records a tree for it.
+    fn records_install_tree(&self, tv: &ToolVersion) -> bool {
+        let options = tv.request.options();
+        BackendOptions::new(&options)
+            .platform_string_for_target_without_base("url", &PlatformTarget::from_current())
+            .is_none()
     }
 
     fn unpack_artifacts(
@@ -4642,12 +4648,12 @@ impl AquaBackend {
             let jar_arg = relative_path(&launcher_dir, &jar_real)
                 .ok_or_else(|| eyre!("jar launcher is not inside the install"))?
                 .to_string_lossy()
-                .replace('\\', "/");
+                .into_owned();
             // `java` resolves a relative jar from the caller's directory, so the
             // launcher finds its own directory first, following the links the
             // `.mise-bins` entries are. The working directory stays the caller's.
             let script = format!(
-                "#!/bin/sh\nself=$0\ncase $self in /*) ;; *) self=./$self ;; esac\nwhile [ -L \"$self\" ]; do\n  target=$(readlink \"$self\")\n  case $target in\n    /*) self=$target ;;\n    *) self=${{self%/*}}/$target ;;\n  esac\ndone\nhere=$(cd \"${{self%/*}}/\" && pwd -P)\nexec java -jar \"$here\"/'{}' \"$@\"\n",
+                "#!/bin/sh\nself=$0\ncase $self in /*) ;; *) self=./$self ;; esac\nwhile [ -L \"$self\" ]; do\n  target=$(readlink \"$self\") || target=\n  if [ -z \"$target\" ]; then\n    echo \"mise: cannot resolve $self (readlink failed)\" >&2\n    exit 1\n  fi\n  case $target in\n    /*) self=$target ;;\n    *) self=${{self%/*}}/$target ;;\n  esac\ndone\nhere=$(cd \"${{self%/*}}/\" && pwd -P)\nexec java -jar \"$here\"/'{}' \"$@\"\n",
                 jar_arg.replace('\'', "'\\''")
             );
             file::write(launcher, script)?;
@@ -8702,6 +8708,46 @@ no_asset: true
             std::fs::canonicalize(install.join("tool.jar")).unwrap(),
             "{arg}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_wrap_jar_bins_keeps_a_backslash_in_the_jar_name_and_stops_without_readlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let jar = dir.path().join("to\\ol.jar");
+        std::fs::write(&jar, b"PK\x03\x04").unwrap();
+        let link = AquaFileLink {
+            src: jar.clone(),
+            dst: dir.path().join("tool"),
+            hard: false,
+            explicit_link: false,
+        };
+        AquaBackend::wrap_jar_bins(&[link], "to\\ol.jar").unwrap();
+        let launcher = dir.path().join("tool");
+        let script = std::fs::read_to_string(&launcher).unwrap();
+        assert!(script.contains("/'to\\ol.jar'"), "{script}");
+        let fake = dir.path().join("fakebin");
+        std::fs::create_dir_all(&fake).unwrap();
+        std::fs::write(fake.join("java"), "#!/bin/sh\necho \"$2\"\n").unwrap();
+        std::fs::set_permissions(fake.join("java"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let run = |launcher: &Path| {
+            std::process::Command::new(launcher)
+                .env("PATH", &fake)
+                .output()
+                .unwrap()
+        };
+        let out = run(&launcher);
+        assert!(String::from_utf8_lossy(&out.stdout).ends_with("to\\ol.jar\n"));
+        // Reached through a link, the launcher needs `readlink`; without it, it
+        // stops instead of handing java a wrong path.
+        let linked = dir.path().join("linked");
+        std::os::unix::fs::symlink(&launcher, &linked).unwrap();
+        let out = run(&linked);
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("cannot resolve"));
     }
 
     #[cfg(unix)]
