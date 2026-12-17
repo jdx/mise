@@ -549,7 +549,10 @@ impl HistoryRepo {
                         metadata.permissions().mode() & 0o100 != 0
                     };
                     #[cfg(not(unix))]
-                    let executable = false;
+                    let executable = match in_history.get(&history_path(&root.label, &rel)?) {
+                        Some(previous) => self.previous_executable(previous)?,
+                        None => false,
+                    };
                     let bytes = mise_util::agecrypt::read_bounded(
                         std::fs::File::open(&live)?,
                         mise_util::agecrypt::MAX_PLAINTEXT_BYTES,
@@ -699,6 +702,8 @@ impl HistoryRepo {
         omitted: &mut Vec<super::store::PathReason>,
     ) -> Result<String> {
         let mut overlays = vec![];
+        #[cfg(not(unix))]
+        let head = self.ref_oid(Self::HISTORY_REF)?;
         for rel in &root.files {
             let live = root.path.join(rel);
             let captured = (|| -> Result<Overlay> {
@@ -724,7 +729,14 @@ impl HistoryRepo {
                         meta.permissions().mode() & 0o100 != 0
                     };
                     #[cfg(not(unix))]
-                    let executable = false;
+                    let executable = self.recorded_executable(
+                        head.as_deref(),
+                        &format!(
+                            "{}/{}",
+                            root.label,
+                            rel.to_string_lossy().replace('\\', "/")
+                        ),
+                    )?;
                     let bytes = mise_util::agecrypt::read_bounded(
                         std::fs::File::open(&live)?,
                         mise_util::agecrypt::MAX_PLAINTEXT_BYTES,
@@ -753,6 +765,43 @@ impl HistoryRepo {
             }
         }
         self.compose(&self.empty_object("tree")?, &overlays)
+    }
+
+    /// Whether history already records `path` as executable. NTFS has no
+    /// executable bit, so a save from there keeps the recorded mode, like
+    /// Git's `core.fileMode = false`, instead of committing the bit's removal.
+    #[cfg(any(not(unix), test))]
+    fn recorded_executable(&self, head: Option<&str>, path: &str) -> Result<bool> {
+        let Some(head) = head else {
+            return Ok(false);
+        };
+        match self.object_at(head, path)? {
+            Some(previous) => self.previous_executable(&previous),
+            None => Ok(false),
+        }
+    }
+
+    /// Whether a previously saved object of an encrypted path was executable:
+    /// an envelope records the real mode (its tree entry is always `100644`),
+    /// while a file saved before encryption was enabled is a plain entry.
+    #[cfg(any(not(unix), test))]
+    fn previous_executable(&self, previous: &(String, String)) -> Result<bool> {
+        // a directory or symlink there holds no file mode, and its object is
+        // not a blob an envelope could be read from
+        if !matches!(previous.0.as_str(), "100644" | "100755") {
+            return Ok(false);
+        }
+        // an unparsable envelope marker is plaintext that merely starts like
+        // one, so it only falls back to the entry's own mode
+        Ok(
+            match super::sync::files::envelope_mode(self, previous)
+                .ok()
+                .flatten()
+            {
+                Some(mode) => mode == "100755",
+                None => previous.0 == "100755",
+            },
+        )
     }
 
     /// One level of tree from an `ls-tree`-style listing.
@@ -3722,6 +3771,49 @@ mod tests {
             )
             .unwrap_err();
         assert!(missing.to_string().contains("not in either snapshot"));
+    }
+
+    #[test]
+    fn previous_executable_falls_back_to_a_plain_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = repo(tmp.path());
+        let blob = repo.hash_blob(b"#!/bin/sh").unwrap();
+        assert!(
+            repo.previous_executable(&("100755".into(), blob.clone()))
+                .unwrap()
+        );
+        assert!(!repo.previous_executable(&("100644".into(), blob)).unwrap());
+        // plaintext that only starts like an envelope is not one
+        let marker = repo.hash_blob(b"mise-encrypted-file-v1\n").unwrap();
+        assert!(
+            repo.previous_executable(&("100755".into(), marker))
+                .unwrap()
+        );
+        let tree = repo.empty_object("tree").unwrap();
+        assert!(!repo.previous_executable(&("040000".into(), tree)).unwrap());
+    }
+
+    #[test]
+    fn recorded_executable_follows_history() {
+        if mise_util::git::plumbing_binary().is_none() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = repo(tmp.path());
+        let blob = repo.hash_blob(b"#!/bin/sh").unwrap();
+        let tree = repo
+            .write_tree(&[
+                ("100755".into(), blob.clone(), "home/run.sh".into()),
+                ("100644".into(), blob, "home/plain".into()),
+            ])
+            .unwrap();
+        assert!(
+            repo.recorded_executable(Some(&tree), "home/run.sh")
+                .unwrap()
+        );
+        assert!(!repo.recorded_executable(Some(&tree), "home/plain").unwrap());
+        assert!(!repo.recorded_executable(Some(&tree), "home/new").unwrap());
+        assert!(!repo.recorded_executable(None, "home/run.sh").unwrap());
     }
 
     #[test]
