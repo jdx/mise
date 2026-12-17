@@ -56,6 +56,11 @@ assert "git --git-dir=$second/.local/state/mise/history/repo.git show HEAD:.mise
 assert "git --git-dir=$second/.local/state/mise/history/repo.git show HEAD:.mise-history/manifest.json | jq -r '.recipients | length'" "1"
 assert_fail "grep history.encryption $second/.config/mise/config.toml"
 
+# A later save replaces an incoming file's earlier saved contents.
+printf 'local-note-2\n' >"$second/.box/note"
+assert_succeed "b dot save $second/.box/note"
+assert "git --git-dir=$second/.local/state/mise/history/repo.git show HEAD:home/.box/note" 'local-note-2'
+
 # The saved encrypted file must still compare equal to the live one, so
 # keeping the local side publishes it instead of refusing as stale.
 assert_succeed "b dot pull --keep-local $second/.box/secret --yes"

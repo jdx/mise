@@ -1365,6 +1365,15 @@ pub fn tracking_for_save(store: &Store, tracked: &TrackedSet) -> TrackedSet {
         if tracked.entry_for(&entry.path).is_some() {
             continue;
         }
+        // A path this machine disabled stays out even when the setup enrolls it.
+        let target = crate::history::tracked::normalize_target(&entry.path);
+        if tracked
+            .disabled
+            .iter()
+            .any(|disabled| target.starts_with(disabled))
+        {
+            continue;
+        }
         save.save_incoming.push(entry.path.clone());
         save.entries.push(entry);
     }
