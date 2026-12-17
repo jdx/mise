@@ -1745,23 +1745,53 @@ pub async fn upgrade_declared(
         let jobs = settings.jobs.min(workers.saturating_sub(1)).max(1);
         let gate = Arc::new(tokio::sync::Semaphore::new(jobs));
         let moved_owned: Vec<String> = moved.iter().map(|m| m.to_string()).collect();
-        let handles = pending
-            .iter()
-            .map(|declaration| {
+        // Skills of one source share its repository and store locks, and can
+        // take them in opposite orders, so they go one after another.
+        let mut buckets: IndexMap<String, Vec<usize>> = IndexMap::new();
+        for (i, declaration) in pending.iter().enumerate() {
+            buckets
+                .entry(declaration.decl.source.to_string())
+                .or_default()
+                .push(i);
+        }
+        let handles = buckets
+            .into_values()
+            .map(|indexes| {
                 let (gate, config, moved) = (gate.clone(), config.clone(), moved_owned.clone());
-                let owned = (*declaration).clone();
+                let owned = indexes
+                    .iter()
+                    .map(|&i| (i, pending[i].clone()))
+                    .collect_vec();
                 tokio::spawn(async move {
                     let _permit = gate.acquire_owned().await;
                     let moved = moved.iter().map(String::as_str).collect_vec();
-                    upgrade(&config, &owned, &moved, cutoff, dry_run).await
+                    let mut done = vec![];
+                    for (i, declaration) in owned {
+                        done.push((
+                            i,
+                            upgrade(&config, &declaration, &moved, cutoff, false).await,
+                        ));
+                    }
+                    done
                 })
             })
             .collect_vec();
-        for (declaration, handle) in pending.into_iter().zip(handles) {
-            let upgraded = handle
-                .await
-                .unwrap_or_else(|err| Err(eyre!("upgrade task failed: {err}")));
-            results.push((declaration, upgraded));
+        let mut done: Vec<Option<Result<bool>>> = pending.iter().map(|_| None).collect();
+        for handle in handles {
+            match handle.await {
+                Ok(finished) => {
+                    for (i, upgraded) in finished {
+                        done[i] = Some(upgraded);
+                    }
+                }
+                Err(err) => warn!("a skill upgrade task failed: {err}"),
+            }
+        }
+        for (declaration, upgraded) in pending.into_iter().zip(done) {
+            results.push((
+                declaration,
+                upgraded.unwrap_or_else(|| Err(eyre!("upgrade task failed"))),
+            ));
         }
     }
     for (declaration, upgraded) in results {
