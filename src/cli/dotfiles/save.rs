@@ -123,6 +123,10 @@ impl DotfilesSave {
             bail!("--rehome saves every file under ~; run it without paths");
         }
         let (store, tracked, entries) = super::history::open().await?;
+        // A paused pull can already treat an incoming path as tracked while
+        // this machine's config still lacks the declaration. Save that set,
+        // or `--keep-local` asks for a checkpoint save cannot write.
+        let tracked = crate::system::history::sync::run::tracking_for_save(&store, &tracked);
         if !crate::system::history::local::active()
             && tracked.invalid_local.iter().any(|invalid| {
                 self.paths.is_empty()

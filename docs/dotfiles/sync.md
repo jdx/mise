@@ -285,6 +285,12 @@ mise dot pull --take-remote ~/.zshrc
 mise dot pull --keep-local ~/.zshrc
 ```
 
+`--keep-local` publishes this machine's saved version, so save the file
+first if it has never been recorded here. While sharing is paused, that
+includes a file the incoming setup already tracks and this machine has
+not applied yet: `mise dot save` records the live copy even though the
+declaration is not in the local config until the pull finishes.
+
 To decide every conflict the same way in one command, use the blanket form.
 `--keep-local` and `--take-remote` then name the exceptions:
 

@@ -1309,6 +1309,19 @@ pub(super) fn eligible(
     }
 }
 
+/// Files a save can record while a pull is paused on incoming enrollment.
+///
+/// Status and pull already treat those paths as tracked, but this machine's
+/// config is not updated until the pull applies. Saving has to see the same
+/// set: otherwise `mise dot save` reports that nothing changed, and
+/// `--keep-local` cannot publish a version this machine never recorded.
+pub fn tracking_for_save(store: &Store, tracked: &TrackedSet) -> TrackedSet {
+    let Some(repo) = store.repo() else {
+        return tracked.clone();
+    };
+    incoming_tracking(repo, tracked).unwrap_or_else(|_| tracked.clone())
+}
+
 /// A fresh store gets its explicit inventory from the fetched ordinary branch.
 /// Do not create an unrelated local root just to discover incoming files.
 pub(super) fn incoming_tracking(
