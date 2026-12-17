@@ -4628,7 +4628,7 @@ impl AquaBackend {
             // launcher finds its own directory first, following the links the
             // `.mise-bins` entries are. The working directory stays the caller's.
             let script = format!(
-                "#!/bin/sh\nself=$0\nwhile [ -L \"$self\" ]; do\n  dir=$(dirname -- \"$self\")\n  target=$(readlink -- \"$self\")\n  case $target in\n    /*) self=$target ;;\n    *) self=$dir/$target ;;\n  esac\ndone\nhere=$(cd -- \"$(dirname -- \"$self\")\" && pwd -P)\nexec java -jar \"$here\"/'{}' \"$@\"\n",
+                "#!/bin/sh\nself=$0\ncase $self in /*) ;; *) self=./$self ;; esac\nwhile [ -L \"$self\" ]; do\n  target=$(readlink \"$self\")\n  case $target in\n    /*) self=$target ;;\n    *) self=${{self%/*}}/$target ;;\n  esac\ndone\nhere=$(cd \"${{self%/*}}/\" && pwd -P)\nexec java -jar \"$here\"/'{}' \"$@\"\n",
                 jar_arg.replace('\'', "'\\''")
             );
             file::write(launcher, script)?;
@@ -8600,8 +8600,43 @@ no_asset: true
         std::fs::write(&java, "#!/bin/sh\necho \"$PWD|$2\"\n").unwrap();
         std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("{}:/usr/bin:/bin", fake.display());
-        for launcher in [&jar, &via_link] {
-            let out = std::process::Command::new(launcher)
+        // Also through a relative link, and under each POSIX shell present.
+        let rel_link = elsewhere.join("rel");
+        std::os::unix::fs::symlink("../install/tool.jar", &rel_link).unwrap();
+        let mut runs: Vec<(PathBuf, Option<&str>)> = vec![
+            (jar.clone(), None),
+            (via_link.clone(), None),
+            (rel_link.clone(), None),
+        ];
+        for shell in ["dash", "busybox"] {
+            let probe: &[&str] = if shell == "busybox" {
+                &["sh", "-c", "exit 0"]
+            } else {
+                &["-c", "exit 0"]
+            };
+            if std::process::Command::new(shell)
+                .args(probe)
+                .status()
+                .is_ok_and(|status| status.success())
+            {
+                runs.push((via_link.clone(), Some(shell)));
+            }
+        }
+        for (launcher, shell) in &runs {
+            let mut cmd = match shell {
+                Some("busybox") => {
+                    let mut c = std::process::Command::new("busybox");
+                    c.arg("sh").arg(launcher);
+                    c
+                }
+                Some(sh) => {
+                    let mut c = std::process::Command::new(sh);
+                    c.arg(launcher);
+                    c
+                }
+                None => std::process::Command::new(launcher),
+            };
+            let out = cmd
                 .current_dir(&elsewhere)
                 .env("PATH", &path)
                 .output()
