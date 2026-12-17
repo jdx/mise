@@ -34,6 +34,12 @@ const GITHUB_HOSTS: &[&str] = &[
     "release-assets.githubusercontent.com",
 ];
 
+/// The default GitLab and Forgejo download hosts. A release link can point
+/// somewhere else; that URL is listed only when its own host is allowed.
+/// `gitlab.com` and `codeberg.org` are also aqua registry hosts today.
+/// `code.forgejo.org` is not.
+const FORGE_HOSTS: &[&str] = &["code.forgejo.org", "codeberg.org", "gitlab.com"];
+
 /// The download hosts an aqua registry names: the literal host of each
 /// `url: https://<host>/...` line of its merged `registry.yml`, sorted and
 /// lowercase. A host made from a template, or with a port or login, is left
@@ -63,9 +69,9 @@ pub fn registry_hosts(registry_yaml: &str) -> Vec<String> {
 }
 
 /// Whether an artifact at `url` may be listed: an `https` URL with no login or
-/// port, on GitHub or one of `aqua_hosts` (from [`registry_hosts`], sorted).
-/// mise asks mise-versions only about such URLs, and mise-versions fetches
-/// only them, redirects included.
+/// port, on GitHub, on a default GitLab or Forgejo download host, or on one of
+/// `aqua_hosts` (from [`registry_hosts`], sorted). mise asks mise-versions only
+/// about such URLs, and mise-versions fetches only them, redirects included.
 pub fn allowed_url<S: AsRef<str>>(url: &str, aqua_hosts: &[S]) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
@@ -77,6 +83,7 @@ pub fn allowed_url<S: AsRef<str>>(url: &str, aqua_hosts: &[S]) -> bool {
     }
     let host = host.to_ascii_lowercase();
     GITHUB_HOSTS.contains(&host.as_str())
+        || FORGE_HOSTS.contains(&host.as_str())
         || aqua_hosts
             .binary_search_by(|known| known.as_ref().cmp(host.as_str()))
             .is_ok()

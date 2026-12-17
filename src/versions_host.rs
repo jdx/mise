@@ -191,10 +191,11 @@ fn gunzip_text(gz: &[u8], limit: usize) -> eyre::Result<String> {
 static ARCHIVE_LIST_HOSTS: &[&str] = include!(concat!(env!("OUT_DIR"), "/archive_list_hosts.rs"));
 
 /// Whether mise may ask mise-versions to list the artifact at `url`: one on
-/// GitHub or on a host the aqua registry downloads from, over https, with no
-/// login, port, query or fragment, and not from a repository in
-/// `versions_host_exclude`. Others may be private, and their URLs are never
-/// sent: a query is how a signed URL carries its credential.
+/// GitHub, on a default GitLab or Forgejo download host, or on a host the aqua
+/// registry downloads from, over https, with no login, port, query or fragment,
+/// and not from a repository in `versions_host_exclude`. Others may be private,
+/// and their URLs are never sent: a query is how a signed URL carries its
+/// credential.
 pub(crate) fn may_list_artifact(url: &str) -> bool {
     !url.contains(['?', '#'])
         && mise_archive_list::allowed_url(url, ARCHIVE_LIST_HOSTS)
@@ -333,8 +334,20 @@ mod tests {
         assert!(may_list_artifact(
             "https://dl.k8s.io/release/v1.30.0/bin/linux/amd64/kubectl"
         ));
+        assert!(may_list_artifact(
+            "https://gitlab.com/gitlab-org/cli/-/releases/v1.50.0/downloads/glab_1.50.0_linux_amd64.tar.gz"
+        ));
+        assert!(may_list_artifact(
+            "https://codeberg.org/mergiraf/mergiraf/releases/download/v0.20.0/mergiraf_x86_64-unknown-linux-gnu.tar.gz"
+        ));
+        assert!(may_list_artifact(
+            "https://code.forgejo.org/forgejo/runner/releases/download/v12.13.3/forgejo-runner-12.13.3-linux-amd64"
+        ));
         assert!(!may_list_artifact(
             "https://internal.example.com/tool.tar.gz"
+        ));
+        assert!(!may_list_artifact(
+            "https://gitlab.example.com/o/r/-/releases/v1/downloads/tool.tar.gz"
         ));
         assert!(!may_list_artifact(
             "https://ci:token@github.com/o/r/releases/download/v1/x.tar.gz"
