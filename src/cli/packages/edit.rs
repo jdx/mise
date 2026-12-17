@@ -54,9 +54,9 @@ impl Edit {
         action: Action,
         specs: &[String],
     ) -> Result<Self> {
-        let task = opts.task.as_deref();
+        let task = super::resolve_task(config, opts.task.as_deref()).await?;
         if action == Action::Upgrade {
-            let scope = selected(config, task)
+            let scope = selected(config, task.as_deref())
                 .await?
                 .ok_or_else(|| eyre!("no native packages configured"))?;
             for name in specs {
@@ -71,13 +71,16 @@ impl Edit {
                 document: None,
             });
         }
-        let (path, local_task, owner) = if let Some(name) = task {
-            let tasks = config.tasks().await?;
-            let task = tasks
-                .get(name)
-                .ok_or_else(|| eyre!("task {name} not found"))?;
+        let (path, local_task, owner) = if let Some(task) = task.as_deref() {
+            let name = task.name.as_str();
+            let owner = packages::task_config(config, task).await?;
             ensure!(
-                !task.is_file_task() && config.config_files.contains_key(&task.config_source),
+                !task.is_file_task()
+                    && owner
+                        .as_deref()
+                        .unwrap_or(config)
+                        .config_files
+                        .contains_key(&task.config_source),
                 "only local TOML tasks can be edited"
             );
             let local_name = if !task.global && config.monorepo_root().is_some() {
@@ -87,11 +90,7 @@ impl Edit {
             } else {
                 name
             };
-            (
-                task.config_source.clone(),
-                Some((name, local_name)),
-                packages::task_config(config, task).await?,
-            )
+            (task.config_source.clone(), Some((name, local_name)), owner)
         } else {
             (
                 resolve_target_config_path(ConfigPathOptions {

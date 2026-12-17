@@ -1,5 +1,6 @@
 use crate::config::{Config, Settings};
 use crate::packages::{self, Mode, Plan, Scope};
+use crate::task::{Task, TaskLoadContext, expand_colon_task_syntax};
 use eyre::{Result, ensure, eyre};
 
 mod edit;
@@ -154,12 +155,26 @@ impl Default for Command {
     }
 }
 
-async fn selected(config: &Config, task: Option<&str>) -> Result<Option<Scope>> {
-    if let Some(name) = task {
-        let tasks = config.tasks().await?;
-        let task = tasks
-            .get(name)
-            .ok_or_else(|| eyre!("task {name} not found"))?;
+/// Use the same project expansion as mise run. The default task map only
+/// includes the current project's ancestors, so request the named child too.
+async fn resolve_task(config: &Config, name: Option<&str>) -> Result<Option<Box<Task>>> {
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    let expanded = expand_colon_task_syntax(name, config)?;
+    let context = expanded
+        .starts_with("//")
+        .then(|| TaskLoadContext::from_pattern(&expanded));
+    let tasks = config.tasks_with_context(context.as_ref()).await?;
+    let task = tasks
+        .get(&expanded)
+        .or_else(|| tasks.get(name))
+        .ok_or_else(|| eyre!("task {name} not found"))?;
+    Ok(Some(Box::new(task.clone())))
+}
+
+async fn selected(config: &Config, task: Option<&Task>) -> Result<Option<Scope>> {
+    if let Some(task) = task {
         let view = crate::packages::task_config(config, task).await?;
         let config = view.as_deref().unwrap_or(config);
         let project = Scope::project(config)?;

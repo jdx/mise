@@ -6,7 +6,8 @@ use eyre::{Result, ensure};
 use std::collections::BTreeMap;
 
 pub(super) async fn list(config: &Config, task: Option<&str>, why: Option<&str>) -> Result<()> {
-    let Some(scope) = selected(config, task).await? else {
+    let task = super::resolve_task(config, task).await?;
+    let Some(scope) = selected(config, task.as_deref()).await? else {
         ensure!(why.is_none(), "no native packages configured");
         return Ok(());
     };
@@ -21,10 +22,10 @@ pub(super) async fn list(config: &Config, task: Option<&str>, why: Option<&str>)
         }
         found = true;
         let selected = resolved.get(name).map_or("unlocked", String::as_str);
-        let source = if let Some(task) = task
-            && config.tasks().await?[task].packages.contains_key(key)
+        let source = if let Some(task) = task.as_deref()
+            && task.packages.contains_key(key)
         {
-            format!("[tasks.{task}.packages]")
+            format!("[tasks.{}.packages]", task.name)
         } else {
             "[packages]".to_owned()
         };

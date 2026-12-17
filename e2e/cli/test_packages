@@ -371,6 +371,18 @@ assert_succeed "mise install --monorepo --locked"
 assert_contains "cd app && mise run extra" "included-visible"
 assert_contains "mise run //app:extra" "included-visible"
 
+# Address a child task from the root without editing the root config.
+cp mise.toml before-root.toml
+assert_contains "mise pkg ls --task //app:check" "test-lib"
+assert_contains "mise pkg why --task //app:check test-lib" "[tasks.//app:check.packages]"
+assert_succeed "mise pkg add --task //app:check base-lib"
+assert_contains "cat app/mise.toml" "base-lib"
+assert_contains "cd app && mise pkg ls --task check" "base-lib"
+assert_succeed "mise lock --check"
+assert_succeed "mise pkg rm --task //app:check base-lib"
+assert_succeed "cmp before-root.toml mise.toml"
+assert_succeed "mise lock --check"
+
 # Editing a parent task from a child must not merge in child-only requirements.
 cat >>mise.toml <<'TOML'
 [tasks.rootcheck]
