@@ -2129,6 +2129,28 @@ pub fn get_tera_for_target(
     arch: &str,
     qualifier: Option<&str>,
 ) -> TeraEngine {
+    tera_for_target(dir, os, arch, qualifier, false)
+}
+
+/// [`get_tera_for_target`] where `exec()` fails instead of running a command,
+/// for a render that must have no effects.
+pub fn get_tera_for_target_without_exec(
+    dir: Option<&Path>,
+    os: &str,
+    arch: &str,
+    qualifier: Option<&str>,
+) -> TeraEngine {
+    tera_for_target(dir, os, arch, qualifier, true)
+}
+
+fn tera_for_target(
+    dir: Option<&Path>,
+    os: &str,
+    arch: &str,
+    qualifier: Option<&str>,
+    without_exec: bool,
+) -> TeraEngine {
+    const MESSAGE: &str = "exec() is disabled in this render";
     // os_family() must follow the target too, not the host.
     let family = if os == "windows" { "windows" } else { "unix" };
     if use_tera_v1() {
@@ -2154,6 +2176,11 @@ pub fn get_tera_for_target(
         tera.register_function("libc", tera1_variant_fn(move || libc.clone()));
         let avx2 = target_avx2_name(qualifier);
         tera.register_function("avx2", tera1_variant_fn(move || avx2.clone()));
+        if without_exec {
+            tera.register_function("exec", move |_: &HashMap<String, JsonValue>| {
+                Err(tera1_err(MESSAGE))
+            });
+        }
         TeraEngine::V1(Box::new(tera))
     } else {
         let mut tera = get_tera_v2(dir);
@@ -2185,6 +2212,11 @@ pub fn get_tera_for_target(
         tera.register_function("libc", tera2_variant_fn(move || libc.clone()));
         let avx2 = target_avx2_name(qualifier);
         tera.register_function("avx2", tera2_variant_fn(move || avx2.clone()));
+        if without_exec {
+            tera.register_function("exec", move |_: Kwargs, _: &State| -> TeraResult<Value> {
+                Err(tera_err(MESSAGE))
+            });
+        }
 
         TeraEngine::V2(Box::new(tera))
     }
