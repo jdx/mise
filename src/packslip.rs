@@ -651,6 +651,43 @@ pub(crate) fn fetched_resources_present(
             artifact,
         )
         .is_empty()
+        && skills_from_first_sources(&install_path, statement, artifact)
+}
+
+/// Whether each skill the install holds came from the source that normally
+/// supplies it, the first of its sources in the order [`fetch_files`] tries
+/// them. One that a lower source supplied after the first failed would lie
+/// elsewhere in the install (and could be generated output), so a tree
+/// taken of it would not be the one a later install, where the first source
+/// works, leaves.
+fn skills_from_first_sources(
+    install_path: &Path,
+    statement: &Statement,
+    artifact: Option<&Artifact>,
+) -> bool {
+    let settings = Settings::get();
+    if !settings.skills.fetch {
+        return true;
+    }
+    let rank = |r: &Resource| match r.source() {
+        Some(ResourceSource::Archive) => 0,
+        Some(ResourceSource::Asset) => 1,
+        Some(ResourceSource::Repo) => 2,
+        Some(ResourceSource::Exec) => 3,
+        None => 4,
+    };
+    let mut skills: Vec<_> = selected_resources(statement, artifact)
+        .into_iter()
+        .filter(|r| r.kind == "skill" && skill_name(r).is_some())
+        .collect();
+    skills.sort_by_key(|r| rank(r));
+    let mut seen = std::collections::BTreeSet::new();
+    skills
+        .into_iter()
+        .filter(|r| seen.insert(skill_name(r)))
+        // Left out by a setting, not supplied by another source.
+        .filter(|r| settings.packslip.exec || !matches!(r.source(), Some(ResourceSource::Exec)))
+        .all(|first| resource_dir(install_path, first).is_some())
 }
 
 /// Put every usable static man page into the layout `man` expects below one
@@ -3681,6 +3718,42 @@ mod tests {
         // The repository source never arrived; the archive holds the skill.
         std::fs::create_dir_all(root.path().join("skills/s")).unwrap();
         std::fs::write(root.path().join("skills/s/SKILL.md"), "#").unwrap();
+        assert!(fetched_resources_present(&tv, &s, artifact));
+    }
+
+    #[test]
+    fn a_skill_a_lower_source_supplied_is_not_a_baseline() {
+        let backend = crate::backend::packslip::PackslipBackend::from_arg(
+            crate::args::BackendArg::from("packslip:github.com/jdx/packslip"),
+        );
+        let mut tv = crate::backend::static_helpers::test_tool_version(&backend, "1", &[]);
+        let root = tempfile::tempdir().unwrap();
+        tv.install_path = Some(root.path().to_path_buf());
+        let s = statement_with(
+            r#"[
+            {"kind":"skill","name":"s","archive":"skills/s"},
+            {"kind":"skill","name":"s","repo":"skills/s"},
+            {"kind":"skill","name":"g","repo":"skills/g"},
+            {"kind":"skill","name":"g","exec":["t","skill"]}
+        ]"#,
+        );
+        let artifact = Some(&s.predicate.artifacts[0]);
+        let res = root.path().join(RESOURCES_DIR);
+        let put = |dir: std::path::PathBuf| {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), "#").unwrap();
+        };
+        // The first sources failed: the repository and exec supplied them.
+        put(res.join("repo/skills/s"));
+        put(res.join("repo/skills/g"));
+        assert!(!fetched_resources_present(&tv, &s, artifact));
+        // With the first source of `s` there, only `g` is off its first.
+        put(root.path().join("skills/s"));
+        std::fs::remove_dir_all(res.join("repo/skills/g")).unwrap();
+        put(res.join("skills/g"));
+        assert!(!fetched_resources_present(&tv, &s, artifact));
+        // The first sources of both worked.
+        put(res.join("repo/skills/g"));
         assert!(fetched_resources_present(&tv, &s, artifact));
     }
 
