@@ -1234,6 +1234,8 @@ pub struct SidecarRef {
     pub version: String,
     /// The native graph kind: `aube` or `uv`.
     pub graph: &'static str,
+    /// The names of the files the directory holds.
+    pub files: &'static [&'static str],
     /// Absolute directory, beside the lockfile's symlink target.
     pub dir: PathBuf,
     pub digest: String,
@@ -1266,6 +1268,7 @@ impl Lockfile {
                 short: short.to_string(),
                 version: entry.version.clone(),
                 graph: kind,
+                files: T::SIDECAR_FILES,
                 dir: dir.to_path_buf(),
                 digest: graph.identity(),
                 exists: dir.join(T::GRAPH_FILE).is_file(),

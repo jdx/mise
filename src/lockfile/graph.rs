@@ -10,6 +10,8 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 
 pub trait NativeGraph: Clone + std::fmt::Debug + Serialize + DeserializeOwned {
     const GRAPH_FILE: &'static str;
+    /// Every file of a sidecar directory: the names [`NativeGraph::files`] writes.
+    const SIDECAR_FILES: &'static [&'static str];
     fn graph_text(&self) -> Result<String>;
     fn files(&self) -> Result<Vec<(&'static str, String)>>;
     /// Read the graph in `dir` from `graph_text` and the sidecar's other files.
@@ -575,6 +577,7 @@ const NO_CUTOFF: &str = "no-cutoff";
 
 impl NativeGraph for UvLock {
     const GRAPH_FILE: &'static str = "uv.lock";
+    const SIDECAR_FILES: &'static [&'static str] = &["uv.lock", "pyproject.toml"];
     fn graph_text(&self) -> Result<String> {
         if self.graph_text.is_empty() {
             Ok(toml::to_string(&self.graph)?)
@@ -599,6 +602,7 @@ impl NativeGraph for UvLock {
 }
 impl NativeGraph for AubeLock {
     const GRAPH_FILE: &'static str = "aube-lock.yaml";
+    const SIDECAR_FILES: &'static [&'static str] = &["aube-lock.yaml", "package.json"];
     fn graph_text(&self) -> Result<String> {
         self.to_yaml()
     }
