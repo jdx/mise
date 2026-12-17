@@ -1756,27 +1756,37 @@ pub async fn bump_declared(
             }
         }
     }
-    for bump in &found.bumps {
-        if dry_run {
+    if dry_run {
+        for bump in &found.bumps {
             miseprintln!(
                 "Would bump skill {} version {} -> {}",
                 bump.name,
                 bump.old,
                 bump.new
             );
-            continue;
         }
-        if let Err(err) = write_bump(bump).await {
-            // what was written stays only if the whole run succeeds
-            let written = found.bumps.iter().take_while(|b| !std::ptr::eq(*b, bump));
-            put_back(written).await;
-            return Err(err);
-        }
-        info!(
-            "bumped skill {} version {} -> {}",
-            bump.name, bump.old, bump.new
-        );
+        return Ok(found);
     }
+    let mut written: Vec<SkillBump> = vec![];
+    for bump in std::mem::take(&mut found.bumps) {
+        match write_bump(&bump).await {
+            Ok(true) => {
+                info!(
+                    "bumped skill {} version {} -> {}",
+                    bump.name, bump.old, bump.new
+                );
+                written.push(bump);
+            }
+            // edited since it was checked, so that edit stands
+            Ok(false) => {}
+            Err(err) => {
+                // what was written stays only if the whole run succeeds
+                put_back(written.iter()).await;
+                return Err(err);
+            }
+        }
+    }
+    found.bumps = written;
     Ok(found)
 }
 
@@ -1868,7 +1878,8 @@ async fn put_back<'a>(bumps: impl Iterator<Item = &'a SkillBump>) -> bool {
             ..b.clone()
         };
         match write_bump(&back).await {
-            Ok(()) => reverted = true,
+            Ok(true) => reverted = true,
+            Ok(false) => {}
             Err(err) => warn!(
                 "could not put back version {} of skill {}: {err:#}",
                 b.old, b.name
@@ -1878,7 +1889,9 @@ async fn put_back<'a>(bumps: impl Iterator<Item = &'a SkillBump>) -> bool {
     reverted
 }
 
-async fn write_bump(bump: &SkillBump) -> Result<()> {
+/// Write `bump` if the entry still has the version it replaces, returning
+/// whether it did; one edited since is left as it is, with a warning.
+async fn write_bump(bump: &SkillBump) -> Result<bool> {
     // Read under the lock, as another run may be writing the file.
     let (_lock, _) = config_file::lock_and_parse_or_init(&bump.config).await?;
     let mut cf = crate::config::config_file::mise_toml::MiseToml::from_file(&bump.config)?;
@@ -1888,12 +1901,13 @@ async fn write_bump(bump: &SkillBump) -> Result<()> {
         .get(&bump.name)
         .and_then(|decl| decl.version.clone());
     if current.as_deref() != Some(bump.old.as_str()) {
-        bail!(
+        warn!(
             "skill {} in {} no longer has version {}, so it is left as it is",
             bump.name,
             display_path(&bump.config),
             bump.old
         );
+        return Ok(false);
     }
     if !cf.set_skill_version(&bump.name, &bump.new)? {
         bail!(
@@ -1902,7 +1916,8 @@ async fn write_bump(bump: &SkillBump) -> Result<()> {
             display_path(&bump.config)
         );
     }
-    cf.save()
+    cf.save()?;
+    Ok(true)
 }
 
 /// The `version` that keeps the precision of `old` and reaches `tag`, if that
