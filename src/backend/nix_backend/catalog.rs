@@ -163,6 +163,7 @@ impl Output {
         Self::select(source, name, platform, version)
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn cached(name: &str, platform: &str, version: &str) -> Result<Self> {
         Self::select(Source::configured()?, name, platform, Some(version))
     }

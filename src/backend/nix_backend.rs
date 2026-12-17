@@ -43,6 +43,7 @@ impl NixBackend {
         Output::fetch(&self.tool_name(), platform, version).await
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn output(&self, version: &str, platform: &str) -> Result<Output> {
         Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
         Output::cached(&self.tool_name(), platform, version)
