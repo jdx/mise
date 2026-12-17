@@ -341,10 +341,18 @@ pub(crate) async fn fetch_files(
     artifact: Option<&Artifact>,
     pr: &dyn SingleReport,
 ) -> Result<()> {
-    fetch_files_inner(tv, statement, artifact, pr, false)
-        .await
-        .map(|_| ())
+    let from_first_sources = fetch_files_inner(tv, statement, artifact, pr, false).await?;
+    if !from_first_sources {
+        // For install_tree_complete: this install is not a baseline.
+        let _ = file::write(tv.install_path().join(FALLBACK_FILE), "");
+    }
+    Ok(())
 }
+
+/// Written in an install where a skill came from a lower source than its
+/// first, which failed: its files are not what a lock made with the first
+/// source records.
+pub(crate) const FALLBACK_FILE: &str = ".mise-packslip-fallback";
 
 /// Like [`fetch_files`], and says whether everything the statement sources
 /// from outside the artifact is on disk when it ends: a source that failed
@@ -359,7 +367,8 @@ pub(crate) async fn fetch_files_complete(
     artifact: Option<&Artifact>,
     pr: &dyn SingleReport,
 ) -> Result<bool> {
-    fetch_files_inner(tv, statement, artifact, pr, true).await
+    let from_first_sources = fetch_files_inner(tv, statement, artifact, pr, true).await?;
+    Ok(from_first_sources && fetched_resources_present(tv, statement, artifact))
 }
 
 async fn fetch_files_inner(
@@ -379,7 +388,31 @@ async fn fetch_files_inner(
         Some(ResourceSource::Exec) => 3,
         None => 4,
     });
+    // Whether every skill came from the first of its sources that applies
+    // here. Judged by what each source did, not by files: sources of a skill
+    // unpack into one directory.
+    let run_exec = Settings::get().packslip.exec;
+    let mut first_of = std::collections::BTreeMap::new();
+    for (index, resource) in resources.iter().enumerate() {
+        if resource.kind == "skill"
+            && let Some(name) = skill_name(resource)
+            && (run_exec || !matches!(resource.source(), Some(ResourceSource::Exec)))
+        {
+            first_of.entry(name).or_insert(index);
+        }
+    }
+    let mut from_first_sources = true;
+    let mut attempted: Option<usize> = None;
     for (index, resource) in resources.iter().copied().enumerate() {
+        if let Some(done) = attempted.take() {
+            note_skill_source(
+                &resources,
+                done,
+                &first_of,
+                &tv.install_path(),
+                &mut from_first_sources,
+            );
+        }
         // Sources are alternatives, not a set to collect: once a higher
         // source has the skill on disk, the ones below it are not fetched
         // and, in particular, a shipped skill never runs the tool.
@@ -404,6 +437,9 @@ async fn fetch_files_inner(
                 tv.style()
             );
             continue;
+        }
+        if resource.kind == "skill" {
+            attempted = Some(index);
         }
         match resource.source() {
             Some(ResourceSource::Asset) => {
@@ -594,7 +630,34 @@ async fn fetch_files_inner(
             _ => {}
         }
     }
-    Ok(fetched_resources_present(tv, statement, artifact))
+    if let Some(done) = attempted.take() {
+        note_skill_source(
+            &resources,
+            done,
+            &first_of,
+            &tv.install_path(),
+            &mut from_first_sources,
+        );
+    }
+    Ok(from_first_sources)
+}
+
+/// A skill source that was tried and left the skill in place supplied it:
+/// when it is not the skill's first source, the first one failed.
+fn note_skill_source(
+    resources: &[&Resource],
+    index: usize,
+    first_of: &std::collections::BTreeMap<&str, usize>,
+    install_path: &Path,
+    from_first_sources: &mut bool,
+) {
+    let resource = resources[index];
+    if let Some(name) = skill_name(resource)
+        && first_of.get(name) != Some(&index)
+        && resource_dir(install_path, resource).is_some()
+    {
+        *from_first_sources = false;
+    }
 }
 
 /// Whether a skill of the install exists only because the tool was run to
@@ -651,43 +714,6 @@ pub(crate) fn fetched_resources_present(
             artifact,
         )
         .is_empty()
-        && skills_from_first_sources(&install_path, statement, artifact)
-}
-
-/// Whether each skill the install holds came from the source that normally
-/// supplies it, the first of its sources in the order [`fetch_files`] tries
-/// them. One that a lower source supplied after the first failed would lie
-/// elsewhere in the install (and could be generated output), so a tree
-/// taken of it would not be the one a later install, where the first source
-/// works, leaves.
-fn skills_from_first_sources(
-    install_path: &Path,
-    statement: &Statement,
-    artifact: Option<&Artifact>,
-) -> bool {
-    let settings = Settings::get();
-    if !settings.skills.fetch {
-        return true;
-    }
-    let rank = |r: &Resource| match r.source() {
-        Some(ResourceSource::Archive) => 0,
-        Some(ResourceSource::Asset) => 1,
-        Some(ResourceSource::Repo) => 2,
-        Some(ResourceSource::Exec) => 3,
-        None => 4,
-    };
-    let mut skills: Vec<_> = selected_resources(statement, artifact)
-        .into_iter()
-        .filter(|r| r.kind == "skill" && skill_name(r).is_some())
-        .collect();
-    skills.sort_by_key(|r| rank(r));
-    let mut seen = std::collections::BTreeSet::new();
-    skills
-        .into_iter()
-        .filter(|r| seen.insert(skill_name(r)))
-        // Left out by a setting, not supplied by another source.
-        .filter(|r| settings.packslip.exec || !matches!(r.source(), Some(ResourceSource::Exec)))
-        .all(|first| resource_dir(install_path, first).is_some())
 }
 
 /// Put every usable static man page into the layout `man` expects below one
@@ -3722,39 +3748,66 @@ mod tests {
     }
 
     #[test]
-    fn a_skill_a_lower_source_supplied_is_not_a_baseline() {
+    fn a_skill_a_lower_source_supplied_is_not_from_its_first_source() {
         let backend = crate::backend::packslip::PackslipBackend::from_arg(
             crate::args::BackendArg::from("packslip:github.com/jdx/packslip"),
         );
-        let mut tv = crate::backend::static_helpers::test_tool_version(&backend, "1", &[]);
-        let root = tempfile::tempdir().unwrap();
-        tv.install_path = Some(root.path().to_path_buf());
-        let s = statement_with(
-            r#"[
-            {"kind":"skill","name":"s","archive":"skills/s"},
-            {"kind":"skill","name":"s","repo":"skills/s"},
-            {"kind":"skill","name":"g","repo":"skills/g"},
-            {"kind":"skill","name":"g","exec":["t","skill"]}
-        ]"#,
-        );
-        let artifact = Some(&s.predicate.artifacts[0]);
-        let res = root.path().join(RESOURCES_DIR);
-        let put = |dir: std::path::PathBuf| {
+        let first = |statement: &Statement, setup: &dyn Fn(&Path)| {
+            let mut tv = crate::backend::static_helpers::test_tool_version(&backend, "1", &[]);
+            let root = tempfile::tempdir().unwrap();
+            tv.install_path = Some(root.path().to_path_buf());
+            setup(root.path());
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let artifact = Some(&statement.predicate.artifacts[0]);
+            rt.block_on(fetch_files_inner(
+                &tv,
+                statement,
+                artifact,
+                &crate::ui::progress_report::QuietReport::new(),
+                false,
+            ))
+            .unwrap()
+        };
+        let put = |root: &Path, dir: &str| {
+            let dir = root.join(dir);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("SKILL.md"), "#").unwrap();
         };
-        // The first sources failed: the repository and exec supplied them.
-        put(res.join("repo/skills/s"));
-        put(res.join("repo/skills/g"));
-        assert!(!fetched_resources_present(&tv, &s, artifact));
-        // With the first source of `s` there, only `g` is off its first.
-        put(root.path().join("skills/s"));
-        std::fs::remove_dir_all(res.join("repo/skills/g")).unwrap();
-        put(res.join("skills/g"));
-        assert!(!fetched_resources_present(&tv, &s, artifact));
-        // The first sources of both worked.
-        put(res.join("repo/skills/g"));
-        assert!(fetched_resources_present(&tv, &s, artifact));
+        // The first source (a repository file the install cannot fetch)
+        // fails and the exec source would run: nothing runs in a test, so
+        // the skill is absent, and the tree is judged on what is there.
+        let s = statement_with(
+            r#"[
+            {"kind":"skill","name":"s","archive":"skills/s"},
+            {"kind":"skill","name":"s","repo":"skills/s"}
+        ]"#,
+        );
+        // The first source supplied it.
+        assert!(first(&s, &|root| put(root, "skills/s")));
+        // A lower source supplied it after the first was missing.
+        assert!(!first(&s, &|root| put(
+            root,
+            &format!("{RESOURCES_DIR}/repo/skills/s")
+        )));
+        // Two fetched sources share one directory: the first having failed,
+        // the second's skill is not the first's.
+        let two = statement_with(
+            r#"[
+            {"kind":"skill","name":"s","repo":"skills/a"},
+            {"kind":"skill","name":"s","repo":"skills/b"}
+        ]"#,
+        );
+        assert!(first(&two, &|root| put(
+            root,
+            &format!("{RESOURCES_DIR}/repo/skills/a")
+        )));
+        assert!(!first(&two, &|root| put(
+            root,
+            &format!("{RESOURCES_DIR}/repo/skills/b")
+        )));
     }
 
     #[test]

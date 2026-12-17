@@ -2986,7 +2986,9 @@ impl PackslipBackend {
             .await
         })?;
         if !complete {
-            bail!("a completion, skill or man page could not be fetched");
+            bail!(
+                "a completion, skill or man page was not fetched, or came from a fallback source"
+            );
         }
         crate::packslip::install_man_pages(&tv.install_path(), statement, Some(artifact))
     }
@@ -3348,7 +3350,8 @@ impl Backend for PackslipBackend {
                 .variant()
                 .as_deref(),
         );
-        crate::packslip::fetched_resources_present(tv, &statement, artifact.as_ref())
+        !install_path.join(crate::packslip::FALLBACK_FILE).exists()
+            && crate::packslip::fetched_resources_present(tv, &statement, artifact.as_ref())
             && !crate::packslip::has_exec_generated_skill(
                 &install_path,
                 &statement,
