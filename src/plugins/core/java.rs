@@ -263,7 +263,13 @@ impl JavaPlugin {
         // Listing and moving the extracted JDK walks these paths by name, which
         // follows a directory symlink the archive shipped out of the download tree.
         file::ensure_symlinks_stay_within(&tv.download_path())?;
-        self.move_to_install_path(tv, m)
+        self.move_to_install_path(tv, m)?;
+        // Staging-tree checks can rewrite an absolute link to a relative one that
+        // still sits inside the download directory. Moving the macOS Home tree
+        // changes that link's starting directory, so the installed JDK is checked
+        // again in its final layout.
+        file::ensure_symlinks_stay_within(&tv.install_path())?;
+        Ok(())
     }
 
     fn move_to_install_path(&self, tv: &ToolVersion, m: &JavaMetadata) -> Result<()> {
@@ -1875,6 +1881,7 @@ mod tests {
         tv
     }
 
+    #[cfg(unix)]
     fn write_java_archive(path: &Path, files: &[(&str, &[u8])], links: &[(&str, &Path)]) {
         let file = fs::File::create(path).unwrap();
         let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
@@ -2004,6 +2011,47 @@ mod tests {
             assert!(!install_path.join("secret").exists());
         }
         assert_eq!(fs::read(outside.join("secret")).unwrap(), b"keep-me");
+        let _ = file::remove_all(tv.download_path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn java_install_refuses_rewritten_link_that_escapes_after_macos_move() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("jdk.tar.gz");
+        write_java_archive(
+            &archive,
+            &[
+                ("jdk/payload", b"payload"),
+                ("jdk/Contents/Home/bin/keep", b"keep"),
+            ],
+            &[("jdk/Contents/Home/bin/java", Path::new("/jdk/payload"))],
+        );
+
+        let install_path = tmp.path().join("install");
+        let tv = java_tv("symlink-rebase-21", &install_path);
+        let _ = file::remove_all(tv.download_path());
+        file::create_dir_all(tv.download_path()).unwrap();
+        let metadata = JavaMetadata {
+            file_type: Some("tar.gz".to_string()),
+            vendor: "temurin".to_string(),
+            version: "21".to_string(),
+            ..Default::default()
+        };
+        let result = JavaPlugin::new().install(
+            &tv,
+            &crate::ui::progress_report::QuietReport::new(),
+            &archive,
+            &metadata,
+        );
+
+        if cfg!(target_os = "macos") {
+            let err = result.unwrap_err();
+            assert!(format!("{err:#}").contains("points outside of"), "{err:#}");
+        } else {
+            result.unwrap();
+            file::ensure_symlinks_stay_within(&install_path).unwrap();
+        }
         let _ = file::remove_all(tv.download_path());
     }
 }
