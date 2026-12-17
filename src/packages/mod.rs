@@ -18,7 +18,7 @@ mod conda;
 mod plan;
 pub(crate) mod scopes;
 pub(crate) use scopes::declares_task_packages;
-pub use scopes::{edit_scopes, install_scopes, lock_scopes, task_config};
+pub use scopes::{edit_scopes, install_scopes, lock_scopes, task_config, task_edit_scopes};
 mod spec;
 pub use plan::{Change, Mode, Plan};
 pub use spec::parse_spec;
@@ -233,11 +233,7 @@ impl Scope {
         {
             scope.path.set_file_name(variant);
             scope.local = local_source.is_some();
-            ensure!(
-                !scope.path.is_symlink(),
-                "inherited native package lock {} must be a regular file",
-                scope.path.display()
-            );
+            scope.check_inherited_path()?;
         }
         Ok(Some(scope))
     }
@@ -271,7 +267,24 @@ impl Scope {
                     task.name
                 )
             })?;
-        Self::for_task(config, project, &path, &task.name, &task.packages)
+        let mut file = path.clone();
+        if crate::lockfile::extract_env_from_config_path(&file).is_none()
+            && let Some(env) = &task.package_environment
+        {
+            // An inline overlay keeps the command's config source. It may
+            // change the lock variant, never the task's project directory.
+            let local = if crate::lockfile::is_local_config(&file) {
+                ".local"
+            } else {
+                ""
+            };
+            file.set_file_name(format!("mise.{env}{local}.toml"));
+        }
+        let scope = Self::for_task(config, project, &file, &task.name, &task.packages)?;
+        if file != path || task.package_overlay_path.is_some() {
+            scope.check_inherited_path()?;
+        }
+        Ok(scope)
     }
 
     pub fn for_task(
@@ -285,18 +298,37 @@ impl Scope {
         // task locks must be reproducible without any local config overlays.
         let global = crate::config::is_global_config(file);
         let include_local = crate::lockfile::is_local_config(file);
-        let mut roots = match project {
-            Some(scope) if scope.global != global || (scope.local && !include_local) => {
-                Self::project_for(config, global, include_local)?
-                    .filter(|scope| scope.global == global)
-                    .map(|s| s.roots)
-                    .unwrap_or_default()
-            }
-            Some(scope) => scope.roots.clone(),
-            None => Roots::new(),
+        let fallback;
+        let project = if project.is_some_and(|s| s.global != global || (s.local && !include_local))
+        {
+            fallback = Self::project_for(config, global, include_local)?;
+            fallback.as_ref().filter(|s| s.global == global)
+        } else {
+            project
         };
+        let mut roots = project.map(|s| s.roots.clone()).unwrap_or_default();
         overlay(&mut roots, local)?;
-        Self::new(config, file, format!("task:{task}"), roots)
+        let mut scope = Self::new(config, file, format!("task:{task}"), roots)?;
+        if crate::lockfile::extract_env_from_config_path(file).is_none()
+            && let Some(project) = project
+            && project.path.parent() == scope.path.parent()
+            && let Some(env) =
+                crate::lockfile::extract_env_from_config_path(&project.path.with_extension("toml"))
+        {
+            let local = if scope.local { ".local" } else { "" };
+            scope.path.set_file_name(format!("mise.{env}{local}.lock"));
+            scope.check_inherited_path()?;
+        }
+        Ok(scope)
+    }
+
+    fn check_inherited_path(&self) -> Result<()> {
+        ensure!(
+            !self.path.is_symlink(),
+            "inherited native package lock {} must be a regular file",
+            self.path.display()
+        );
+        Ok(())
     }
 
     pub fn locked<'a>(&self, lockfile: &'a Lockfile) -> Option<&'a NativeLock> {

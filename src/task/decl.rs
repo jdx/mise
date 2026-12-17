@@ -339,6 +339,11 @@ impl Task {
             self.tools.insert(k, v);
         }
         if other.packages.len() > other.default_package_count {
+            if let Some(env) = lockfile::extract_env_from_config_path(&other.config_source)
+                .or(other.package_environment)
+            {
+                self.package_environment = Some(env);
+            }
             if lockfile::is_local_config(&other.config_source) {
                 self.package_overlay_path = Some(other.config_source.clone());
             } else if other.package_overlay_path.is_some() {

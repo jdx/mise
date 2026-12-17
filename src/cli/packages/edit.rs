@@ -104,13 +104,13 @@ impl Edit {
                 name
             };
             if task.is_toml_include() {
-                return Self::included(config, task, local_name, action, specs);
+                return Self::included(config, task, local_name, action, specs).await;
             }
             ensure!(
                 !task.is_file_task() && config.config_files.contains_key(&task.config_source),
                 "only local TOML tasks can be edited"
             );
-            (task.config_source.clone(), Some((name, local_name)))
+            (task.config_source.clone(), Some((task, local_name)))
         } else {
             (
                 resolve_target_config_path(ConfigPathOptions {
@@ -134,13 +134,14 @@ impl Edit {
         let next = Arc::new(MiseToml::from_str(&after, &path)?);
         let proposed = config.with_package_edit(&path, next);
         let project = Scope::project(&proposed)?;
-        let scopes = if let Some((name, local_name)) = local_task {
+        let scopes = if let Some((previous, local_name)) = local_task {
+            let name = previous.name.as_str();
             // Normal task discovery may reload from disk, which still has the
             // previous declarations. Load directly from the edited config map.
             let root = proposed.config_files[&path].config_root();
             let tasks =
                 crate::config::load_tasks_in_dir(&proposed, &root, &proposed.config_files).await?;
-            let mut edited = tasks
+            let edited = tasks
                 .into_iter()
                 .find(|t| t.name == local_name && t.config_source == path)
                 .ok_or_else(|| eyre!("task {name} is no longer defined"))?;
@@ -156,9 +157,7 @@ impl Edit {
                     }
                 }
             }
-            let shared = proposed.shared_package_task(&edited).await?;
-            edited.name = name.to_owned();
-            task_scopes(&proposed, project, &edited, shared)?
+            packages::task_edit_scopes(config, &proposed, project, previous, edited).await?
         } else {
             // The proposed document exists only in memory. Document::save
             // checks its original bytes separately under the publication locks.
@@ -188,7 +187,7 @@ impl Edit {
     }
     // Included TOML is a top-level task map. Never load it as a mise
     // config, which would give task names like "env" a different meaning.
-    fn included(
+    async fn included(
         config: &Config,
         task: &crate::task::Task,
         name: &str,
@@ -211,7 +210,9 @@ impl Edit {
             .shift_remove(name)
             .ok_or_else(|| eyre!("task {name} is no longer defined"))?
             .packages;
-        let scopes = task_scopes(config, Scope::project(config)?, &proposed, None)?;
+        let scopes =
+            packages::task_edit_scopes(config, config, Scope::project(config)?, task, proposed)
+                .await?;
         Ok(Self {
             document: Some(Document {
                 path: path.clone(),
@@ -222,29 +223,6 @@ impl Edit {
             scopes,
         })
     }
-}
-
-fn task_scopes(
-    config: &Config,
-    project: Option<Scope>,
-    edited: &crate::task::Task,
-    mut shared: Option<crate::task::Task>,
-) -> Result<Vec<Scope>> {
-    if let Some(task) = &mut shared {
-        task.name.clone_from(&edited.name);
-    }
-    let mut scopes = Vec::new();
-    for task in std::iter::once(edited).chain(shared.as_ref()) {
-        let roots = project.as_ref().filter(|_| !task.packages.is_empty());
-        scopes.push(Scope::from_task(config, roots, task)?);
-    }
-    // The empty task group retires its old lock. The next run uses the
-    // project group, which may never have been installed on its own.
-    // Removal must not retire an unrelated unsupported project lock.
-    if edited.packages.is_empty() {
-        scopes.extend(project.filter(|s| s.unavailable_provider().is_none()));
-    }
-    Ok(scopes)
 }
 
 fn check_include(root: &Path, path: &Path) -> Result<()> {

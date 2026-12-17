@@ -85,7 +85,7 @@ impl Config {
 
         // Not cached, load tasks
         let tasks = measure!("config::load_all_tasks_with_context", {
-            self.load_all_tasks_with_context(expanded_ctx.as_ref())
+            self.load_all_tasks_with_context(Config::get().await?, expanded_ctx.as_ref())
                 .await?
         });
         let visible = tasks.visible.clone();
@@ -201,11 +201,22 @@ impl Config {
             .find(|t| t.name == task.name && t.config_source == task.config_source))
     }
 
+    pub(crate) async fn package_edit_tasks(
+        &self,
+        ctx: &crate::task::TaskLoadContext,
+    ) -> Result<Arc<BTreeMap<String, Task>>> {
+        let config = self.with_config_files(self.config_files.clone());
+        Ok(self
+            .load_all_tasks_with_context(config, Some(ctx))
+            .await?
+            .visible)
+    }
+
     async fn load_all_tasks_with_context(
         &self,
+        mut config: Arc<Config>,
         ctx: Option<&crate::task::TaskLoadContext>,
     ) -> Result<CachedTasks> {
-        let mut config = Config::get().await?;
         // Filtering tasks after the name map is built would lose any shared
         // definition shadowed by a local task or template of the same name.
         let shared_only = ctx.is_some_and(|ctx| ctx.shared_only);

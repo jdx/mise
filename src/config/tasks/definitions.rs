@@ -187,6 +187,10 @@ pub(crate) fn apply_named_template(task: &mut Task, definitions: &TaskDefinition
                 task.package_overlay_path = Some(template.source.clone());
             }
         }
+        if !template.template.packages.is_empty() && task.package_environment.is_none() {
+            task.package_environment =
+                crate::lockfile::extract_env_from_config_path(&template.source);
+        }
         task.merge_extended_template(&template.template);
         task.add_config_source(&template.source);
     }
@@ -210,6 +214,10 @@ pub(crate) fn apply_workspace_task_default(task: &mut Task, definitions: &TaskDe
             .map_or(task.name.as_str(), |(_, name)| name);
         if let Some(default) = defaults.tasks.get(task_name) {
             task.merge_template(&default.template);
+            if task.default_package_count > 0 && task.package_environment.is_none() {
+                task.package_environment =
+                    crate::lockfile::extract_env_from_config_path(&default.source);
+            }
             if task.default_package_count > 0 && crate::lockfile::is_local_config(&default.source) {
                 task.package_overlay_path
                     .get_or_insert_with(|| default.source.clone());

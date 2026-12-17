@@ -309,6 +309,8 @@ pub struct Task {
     pub(crate) default_package_count: usize,
     /// The local TOML overlay that contributes packages to a file task.
     pub(crate) package_overlay_path: Option<PathBuf>,
+    /// Named environment contributing package requirements through an overlay.
+    pub(crate) package_environment: Option<String>,
     /// The package lock owner before fetching replaced a TOML task with a script.
     pub(crate) remote_package_owner: Option<PathBuf>,
     /// The project tools the task runs with, besides its own `tools`; `None` for all of them.
@@ -809,6 +811,7 @@ impl Default for Task {
             packages: Default::default(),
             default_package_count: 0,
             package_overlay_path: None,
+            package_environment: None,
             remote_package_owner: None,
             enable_tools: None,
             matrix: Default::default(),

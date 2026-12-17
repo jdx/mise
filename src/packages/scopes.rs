@@ -1,4 +1,8 @@
 //! Select package groups for the command and each task's owning project.
+mod edits;
+use edits::base_edit_view;
+pub use edits::{edit_scopes, task_edit_scopes};
+
 use super::Scope;
 use crate::config::config_file::ConfigFile;
 use crate::config::{Config, Settings, SettingsExt};
@@ -46,25 +50,6 @@ pub async fn lock_scopes(
     Ok(groups)
 }
 
-pub async fn edit_scopes(
-    config: &Config,
-    project: Option<Scope>,
-    path: &std::path::Path,
-    snapshot: impl FnMut(&BTreeMap<String, Task>) -> Result<()>,
-) -> Result<Vec<Scope>> {
-    collect_scopes(
-        config,
-        project,
-        TaskLoadContext {
-            load_all: config.monorepo_lockfile_root().is_some(),
-            ..Default::default()
-        },
-        Discovery::Edit(path),
-        snapshot,
-    )
-    .await
-}
-
 pub async fn install_scopes(
     config: &Config,
     monorepo: bool,
@@ -84,8 +69,14 @@ pub async fn install_scopes(
 }
 
 enum Discovery<'a> {
-    Edit(&'a std::path::Path),
-    Lock { global: bool, local: bool },
+    Edit {
+        path: &'a std::path::Path,
+        base: bool,
+    },
+    Lock {
+        global: bool,
+        local: bool,
+    },
     Install,
 }
 
@@ -123,12 +114,12 @@ async fn collect_scopes(
         {
             // The hierarchy loader reads from disk. Resolve each inheriting
             // child against the proposed document before publishing any lock.
-            if let Discovery::Edit(path) = discovery {
-                view = edited_view(config, view, path);
+            if let Discovery::Edit { path, base } = discovery {
+                view = edited_view(config, view, path, base);
             }
             let roots = match discovery {
                 Discovery::Lock { global, local } => Scope::project_for(&view, global, local)?,
-                Discovery::Install | Discovery::Edit(_) => Scope::project(&view)?,
+                Discovery::Install | Discovery::Edit { .. } => Scope::project(&view)?,
             };
             result.extend(roots.clone());
             if let Some(root) = &view.project_root {
@@ -163,7 +154,14 @@ async fn collect_scopes(
         || matches!(discovery, Discovery::Lock { .. })
         || may_declare_packages()
     {
-        let tasks = match config.tasks_with_context(Some(&context)).await {
+        let load = async |ctx: &TaskLoadContext| {
+            if matches!(discovery, Discovery::Edit { base: true, .. }) {
+                config.package_edit_tasks(ctx).await
+            } else {
+                config.tasks_with_context(Some(ctx)).await
+            }
+        };
+        let tasks = match load(&context).await {
             Ok(tasks) => Some(tasks),
             // An unreachable task include must not break a plain install.
             // Leave existing task locks alone, as for tool lock updates.
@@ -203,21 +201,20 @@ async fn collect_scopes(
             None
         };
         // A local task or template can hide a shared group of the same name.
-        let shared = if let Discovery::Edit(path) = discovery
+        let shared = if let Discovery::Edit { path, .. } = discovery
             && !crate::lockfile::is_local_config(path)
         {
             Some(
-                config
-                    .tasks_with_context(Some(&TaskLoadContext {
-                        shared_only: true,
-                        globals: if crate::config::is_global_config(path) {
-                            GlobalTasks::Only
-                        } else {
-                            GlobalTasks::Exclude
-                        },
-                        ..context.clone()
-                    }))
-                    .await?,
+                load(&TaskLoadContext {
+                    shared_only: true,
+                    globals: if crate::config::is_global_config(path) {
+                        GlobalTasks::Only
+                    } else {
+                        GlobalTasks::Exclude
+                    },
+                    ..context.clone()
+                })
+                .await?,
             )
         } else {
             None
@@ -248,12 +245,12 @@ async fn collect_scopes(
                 && let Some(view) = task_config(config, task).await?
             {
                 let view = match discovery {
-                    Discovery::Edit(path) => edited_view(config, view, path),
+                    Discovery::Edit { path, base } => edited_view(config, view, path, base),
                     _ => view,
                 };
                 let roots = match discovery {
                     Discovery::Lock { global, local } => Scope::project_for(&view, global, local)?,
-                    Discovery::Install | Discovery::Edit(_) => Scope::project(&view)?,
+                    Discovery::Install | Discovery::Edit { .. } => Scope::project(&view)?,
                 };
                 projects.insert(dir.clone(), (view, roots));
             }
@@ -279,7 +276,7 @@ async fn collect_scopes(
     // A shared edit also changes the reproducible base lock when the
     // effective project has a separate local overlay. Use the in-memory
     // views so child locks see the edit before the file is published.
-    if let Discovery::Edit(path) = discovery
+    if let Discovery::Edit { path, .. } = discovery
         && !crate::lockfile::is_local_config(path)
     {
         let views = projects
@@ -341,7 +338,17 @@ impl Config {
     }
 }
 
-fn edited_view(config: &Config, view: Arc<Config>, path: &std::path::Path) -> Arc<Config> {
+fn edited_view(
+    config: &Config,
+    view: Arc<Config>,
+    path: &std::path::Path,
+    base: bool,
+) -> Arc<Config> {
+    let view = if base {
+        base_edit_view(&view, path).unwrap_or(view)
+    } else {
+        view
+    };
     let next = &config.config_files[path];
     // A new file is visible to descendants. Never inject an existing
     // config omitted by discovery or a proposal from an unrelated project.
@@ -492,12 +499,12 @@ mod tests {
         let proposed = base.with_package_edit(&path, parent.1);
         assert_eq!(Scope::project(&proposed)?.unwrap().roots["example"], "2");
         let child = config.with_config_files([child, ancestor].into());
-        let view = edited_view(&proposed, child, &path);
+        let view = edited_view(&proposed, child, &path, false);
         let group = Scope::project(&view)?.unwrap();
         assert_eq!(group.roots["example"], "2");
         assert_eq!(group.roots["test-lib"], "3");
         assert!(
-            !edited_view(&proposed, base, &path)
+            !edited_view(&proposed, base, &path, false)
                 .config_files
                 .contains_key(&path)
         );

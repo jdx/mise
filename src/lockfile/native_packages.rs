@@ -267,6 +267,9 @@ pub(super) fn trusted_inherited_local(
         if !local || config.monorepo_lockfile_root().is_some() {
             return false;
         }
+        let Ok(project) = crate::packages::Scope::project(config) else {
+            return false;
+        };
         // Require one completed discovery to vouch for every group. This
         // includes scripts and TOML includes after template resolution.
         return task_view.loaded_task_maps().iter().any(|tasks| {
@@ -275,17 +278,21 @@ pub(super) fn trusted_inherited_local(
                 if !task.global
                     && !task.packages.is_empty()
                     && task.remote_file_source.is_none()
-                    && let Some(overlay) = task.package_overlay_path.as_deref()
                     && let Some(file) = task.package_lock_owner(config)
                     && file.parent() == path.parent()
-                    && !super::is_local_config(&file)
+                    // A local task can inherit a named project group even
+                    // without an additional local template.
+                    && let Some(overlay) = task.package_overlay_path.as_deref().or_else(|| {
+                        (super::is_local_config(&file) && task.config_source == file)
+                            .then_some(file.as_path())
+                    })
                     && !crate::config::is_global_config(&file)
                     && !crate::config::is_global_config(overlay)
                     && config.config_files.contains_key(&file)
                     && config.config_files.contains_key(overlay)
                     && project_by_name(&file).starts_with(project_by_name(overlay))
-                    && file.with_file_name(crate::packages::inherited_local_name(&file, overlay))
-                        == path
+                    && crate::packages::Scope::from_task(config, project.as_ref(), task)
+                        .is_ok_and(|scope| scope.path == path)
                     && trusted(&file)
                     && trusted(overlay)
                     && task
