@@ -838,9 +838,12 @@ mise-versions has no list yet, it lists the artifact for the next request, and
 `mise lock` downloads and unpacks the artifact itself as before.
 
 mise asks only about an artifact with a sha256 checksum, an `https` URL on
-`github.com` or on a host the [aqua registry](https://github.com/aquaproj/aqua-registry)
+`github.com`, on `gitlab.com`, on `codeberg.org` or `code.forgejo.org`, or on
+a host the [aqua registry](https://github.com/aquaproj/aqua-registry)
 downloads from, and no login or headers of its own (such as the http backend's
-`headers` option). The GitHub token a release download sends does not count, so
+`headers` option). A GitLab or Forgejo release can link to another host; that
+URL is listed only when its own host is one of those. A self-hosted GitLab or
+Forgejo is not. The GitHub token a release download sends does not count, so
 the URL of a private repository's asset is sent too, as its name is for
 mise-versions' GitHub mirror; mise-versions cannot download it. It never asks
 about a repository in

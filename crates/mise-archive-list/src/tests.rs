@@ -520,6 +520,9 @@ packages:
         "https://dl.k8s.io/release/v1.30.0/bin/linux/amd64/kubectl",
         "https://releases.hashicorp.com/terraform/1.9.0/terraform_1.9.0_linux_amd64.zip",
         "https://release-assets.githubusercontent.com/github-production-release-asset/1",
+        "https://gitlab.com/gitlab-org/cli/-/releases/v1.50.0/downloads/glab_1.50.0_linux_amd64.tar.gz",
+        "https://codeberg.org/mergiraf/mergiraf/releases/download/v0.20.0/mergiraf_x86_64-unknown-linux-gnu.tar.gz",
+        "https://code.forgejo.org/forgejo/runner/releases/download/v12.13.3/forgejo-runner-12.13.3-linux-amd64",
     ] {
         assert!(allowed_url(url, &hosts), "{url}");
     }
@@ -529,6 +532,8 @@ packages:
         "https://github.com:8443/a/b/releases/download/v1/x.zip",
         "https://insecure.example.com/x.tar.gz",
         "https://github.com.evil.example/x.tar.gz",
+        "https://gitlab.example.com/o/r/-/releases/v1/downloads/tool.tar.gz",
+        "https://codeberg.org.evil.example/x.tar.gz",
         "github.com/a/b",
         "https://",
     ] {
