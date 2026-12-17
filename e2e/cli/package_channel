@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Only a private, synthetic channel. No package executables or install hooks.
+require_cmd python3
+unset PKG_CONFIG_PATH CMAKE_PREFIX_PATH
+export MISE_EXPERIMENTAL=1 MISE_OFFLINE=1 MISE_LOCKFILE=1
+export MISE_CONDA_CHANNEL="file://$PWD/channel"
+python3 - <<'PY'
+import hashlib
+import io
+import json
+import tarfile
+from pathlib import Path
+
+channel = Path("channel")
+for platform in ["linux-64", "linux-aarch64", "osx-64", "osx-arm64", "noarch"]:
+    target = channel / platform
+    target.mkdir(parents=True)
+    (target / "repodata.json").write_text(json.dumps({"info": {"subdir": platform}, "packages": {}}))
+
+records = {}
+for name, deps in [("base-lib", []), ("example", ["base-lib >=1"]), ("test-lib", [])]:
+    index = dict(name=name, version="1.0", build="0", build_number=0, subdir="noarch", depends=deps)
+    files = {
+        f"lib/pkgconfig/{name}.pc": (
+            f"Name: {name}\nDescription: Synthetic native library\nVersion: 1.0\n"
+            "Cflags: -I${pcfiledir}/../../include\n"
+        ).encode(),
+        f"include/{name}.h": b"#define FIXTURE_VALUE 42\n",
+        f"lib/cmake/{name}.cmake": b"",
+    }
+    paths = [{"_path": path, "path_type": "hardlink", "sha256": hashlib.sha256(data).hexdigest(),
+              "size_in_bytes": len(data)} for path, data in files.items()]
+    files["info/index.json"] = json.dumps(index).encode()
+    files["info/paths.json"] = json.dumps(dict(paths_version=1, paths=paths)).encode()
+    archive = channel / "noarch" / f"{name}-1.0-0.tar.bz2"
+    with tarfile.open(archive, "w:bz2") as tar:
+        for path, data in files.items():
+            info = tarfile.TarInfo(path)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    data = archive.read_bytes()
+    records[archive.name] = dict(index, timestamp=1609459200000, sha256=hashlib.sha256(data).hexdigest(), size=len(data))
+(channel / "noarch/repodata.json").write_text(json.dumps({"info": {"subdir": "noarch"}, "packages": records}))
+PY

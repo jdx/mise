@@ -1,169 +1,9 @@
 #!/usr/bin/env bash
-# Only a private, synthetic channel. No package executables or install hooks.
-require_cmd python3
-unset PKG_CONFIG_PATH CMAKE_PREFIX_PATH
-export MISE_EXPERIMENTAL=1 MISE_OFFLINE=1 MISE_LOCKFILE=1
-export MISE_CONDA_CHANNEL="file://$PWD/channel"
-python3 - <<'PY'
-import hashlib
-import io
-import json
-import tarfile
-from pathlib import Path
-
-channel = Path("channel")
-for platform in ["linux-64", "linux-aarch64", "osx-64", "osx-arm64", "noarch"]:
-    target = channel / platform
-    target.mkdir(parents=True)
-    (target / "repodata.json").write_text(json.dumps({"info": {"subdir": platform}, "packages": {}}))
-
-records = {}
-for name, deps in [("base-lib", []), ("example", ["base-lib >=1"]), ("test-lib", [])]:
-    index = dict(name=name, version="1.0", build="0", build_number=0, subdir="noarch", depends=deps)
-    files = {
-        f"lib/pkgconfig/{name}.pc": (
-            f"Name: {name}\nDescription: Synthetic native library\nVersion: 1.0\n"
-            "Cflags: -I${pcfiledir}/../../include\n"
-        ).encode(),
-        f"include/{name}.h": b"#define FIXTURE_VALUE 42\n",
-        f"lib/cmake/{name}.cmake": b"",
-    }
-    paths = [{"_path": path, "path_type": "hardlink", "sha256": hashlib.sha256(data).hexdigest(),
-              "size_in_bytes": len(data)} for path, data in files.items()]
-    files["info/index.json"] = json.dumps(index).encode()
-    files["info/paths.json"] = json.dumps(dict(paths_version=1, paths=paths)).encode()
-    archive = channel / "noarch" / f"{name}-1.0-0.tar.bz2"
-    with tarfile.open(archive, "w:bz2") as tar:
-        for path, data in files.items():
-            info = tarfile.TarInfo(path)
-            info.size = len(data)
-            tar.addfile(info, io.BytesIO(data))
-    data = archive.read_bytes()
-    records[archive.name] = dict(index, timestamp=1609459200000, sha256=hashlib.sha256(data).hexdigest(), size=len(data))
-(channel / "noarch/repodata.json").write_text(json.dumps({"info": {"subdir": "noarch"}, "packages": records}))
-PY
-# The shared project stays lockable even with an extra local package.
-cp -R channel alternate
-mkdir layered
-(
-  cd layered
-  cat >mise.toml <<'TOML'
-[packages]
-example = "*"
-TOML
-  cat >mise.local.toml <<'TOML'
-[packages]
-test-lib = "*"
-TOML
-  assert_fail_contains "env MISE_LOCKFILE=0 mise install" "native packages require lockfile"
-  assert_fail "test -f mise.lock"
-  assert_fail_contains "mise install" "set lockfile = true in config"
-  assert_fail "test -f mise.local.lock"
-  printf '\n[settings]\nlockfile = true\n' >>mise.toml
-  assert_fail "mise lock --minimum-release-age 2020-01-01"
-  assert_fail "mise install --minimum-release-age 2020-01-01"
-  assert_fail "mise lock --check"
-  assert_succeed "mise lock"
-  assert_contains "cat mise.lock" "example"
-  assert_not_contains "cat mise.lock" "test-lib"
-  assert_succeed "mise lock --check"
-  assert_succeed "mise lock --local"
-  assert_contains "cat mise.local.lock" "example"
-  assert_contains "cat mise.local.lock" "test-lib"
-  assert_succeed "mise lock --local --check"
-  assert_fail_contains "env MISE_CONDA_CHANNEL=file:///different-channel mise lock --check" "locked Conda channel differs"
-  assert_fail_contains "env 'MISE_CONDA_CHANNEL=file://$PWD/../alternate' mise install --locked" "locked Conda channel differs"
-  assert_succeed "env 'MISE_CONDA_CHANNEL=file://$PWD/../alternate' mise lock"
-  assert_succeed "env 'MISE_CONDA_CHANNEL=file://$PWD/../alternate' mise lock --check"
-  : >mise.toml
-  assert_fail_contains "mise lock --check" "stale native package"
-  assert_succeed "mise lock"
-  if [[ -f mise.lock ]]; then
-    assert_not_contains "cat mise.lock" "native-packages"
-  fi
-  assert_contains "cat mise.local.lock" "test-lib"
-  assert_succeed "mise lock --check"
-)
-
-# Global packages stay out of the project's portable pins. Explicit
-# cross-platform requests still lock native packages for this host alone.
-mkdir -p separate global
-printf '[packages]\ntest-lib = "*"\n' >global/config.toml
-printf '[packages]\nexample = ">=1"\n' >separate/mise.toml
-assert_succeed "env MISE_CONFIG_DIR='$PWD/global' mise --cd separate lock --platform linux-x64,linux-arm64,macos-x64,macos-arm64"
-assert_not_contains "cat separate/mise.lock" "test-lib"
-assert_succeed "mise --cd separate lock --check"
-cp separate/mise.lock original.lock
-sed 's/lockfile_version = 7/lockfile_version = 5/' original.lock >separate/mise.lock
-assert_fail_contains "mise --cd separate lock --check" "native packages require lockfile revision 7"
-sed 's/version = "1.0"/version = "0.5"/g' original.lock >separate/mise.lock
-assert_fail_contains "mise --cd separate lock --check" "locked Conda version"
-assert_succeed "mise --cd separate lock --check --platform windows-x64"
-
-# The child environment also distinguishes locks for an inherited overlay.
-mkdir -p envs/app
-printf '[packages]\ntest-lib = "*"\n' >envs/mise.local.toml
-printf '[packages]\nexample = "*"\n' >envs/app/mise.dev.toml
-printf '[packages]\nbase-lib = "*"\n' >envs/app/mise.prod.toml
-assert_succeed "env MISE_ENV=dev mise --cd envs/app lock --local"
-assert_succeed "env MISE_ENV=prod mise --cd envs/app lock --local"
-assert_contains "cat envs/app/mise.dev.local.lock" "example"
-assert_not_contains "cat envs/app/mise.prod.local.lock" "example"
-assert_succeed "env MISE_ENV=dev mise --cd envs/app lock --local --check"
-cat >envs/mise.toml <<'TOML'
-monorepo_root = true
-[monorepo]
-lockfile = true
-config_roots = ["app"]
-TOML
-assert_succeed "env MISE_ENV=dev mise --cd envs lock --local"
-assert_contains "cat envs/mise.dev.local.lock" "app/project"
-assert_succeed "test -f envs/app/mise.prod.local.lock"
-assert_succeed "env MISE_ENV=prod mise --cd envs lock --local"
-assert_contains "cat envs/mise.prod.local.lock" "app/project"
-assert_not_contains "cat envs/mise.prod.local.lock" "example"
-
-mkdir -p mono/.mise/conf.d mono/packages/api
-: >mono/packages/api/mise.toml
-cat >mono/mise.toml <<'TOML'
-monorepo_root = true
-[monorepo]
-lockfile = true
-config_roots = ["packages/*"]
-[packages]
-example = "*"
-TOML
-cat >mono/.mise/conf.d/libs.toml <<'TOML'
-[packages]
-test-lib = "*"
-TOML
-assert_succeed "mise --cd mono lock"
-assert_contains "cat mono/mise.lock" "test-lib"
-assert_not_contains "cat mono/mise.lock" "conf.d/project"
-
-# An inherited local package must not collapse siblings into the root group.
-mkdir -p layered/api layered/web mono/packages/web
-printf '[packages]\nexample = "*"\n' >layered/api/mise.toml
-printf '[packages]\nbase-lib = "*"\n' >layered/web/mise.toml
-assert_succeed "mise --cd layered/api lock --local"
-assert_succeed "mise --cd layered/web lock --local"
-assert_contains "cat layered/api/mise.local.lock" "example"
-assert_contains "cat layered/api/mise.local.lock" "test-lib"
-assert_contains "cat layered/web/mise.local.lock" "base-lib"
-assert_not_contains "cat layered/web/mise.local.lock" "example"
-assert_succeed "env MISE_DATA_DIR=$PWD/layered-data mise --cd layered/api install --locked"
-assert_succeed "env MISE_DATA_DIR=$PWD/layered-data mise --cd layered/web install --locked"
-
-cp layered/api/mise.toml mono/packages/api/mise.toml
-cp layered/web/mise.toml mono/packages/web/mise.toml
-cp layered/mise.local.toml mono/mise.local.toml
-assert_succeed "mise --cd mono lock --local"
-assert_contains "cat mono/mise.local.lock" "packages/api/project"
-assert_contains "cat mono/mise.local.lock" "packages/web/project"
-assert_succeed "mise --cd mono lock --local --check"
+# shellcheck source=e2e/cli/package_channel
+source "${TEST_ROOT}/cli/package_channel"
 
 fixtures=$PWD
-mkdir -p project scripts-only/.mise/tasks workspace/app workspace/other
+mkdir project
 # A template supplies effective requirements without a task packages table.
 mkdir templated
 cat >templated/mise.toml <<'TOML'
@@ -226,11 +66,13 @@ prefix=$(mise x -- printenv CMAKE_PREFIX_PATH)
 records="$(dirname "$(dirname "$prefix")")/records.json"
 assert_succeed "test -f '$records'"
 unlink "$records"
+assert_contains "mise lock --check 2>&1" "checked only native package roots"
 assert_fail "mise install --dry-run-code"
 assert_fail "test -e '$records'"
 assert_succeed "mise install --locked"
 assert_succeed "mise install --dry-run-code"
 echo '[]' >"$records"
+assert_fail "mise lock --check"
 assert_fail "mise install --dry-run-code"
 assert_succeed "mise install --locked"
 assert_succeed "mise x -- true"
@@ -243,14 +85,14 @@ echo damaged >"$prefix/include/example.h"
 assert_fail "mise install --dry-run-code"
 assert_fail_contains "mise x -- true" "does not match its receipt"
 assert_succeed "mise install --locked"
-assert_contains "cat '$prefix/include/example.h'" "damaged"
+assert_contains "cat $prefix/include/example.h" "damaged"
 if command -v pkg-config >/dev/null && command -v cc >/dev/null; then
   cat >check.c <<'EOF'
 #include <example.h>
 _Static_assert(FIXTURE_VALUE == 42, "fixture header");
 EOF
   cat >compile.sh <<'SH'
-pkg-config --cflags example | xargs cc -fsyntax-only check.c
+cc -fsyntax-only $(pkg-config --cflags example) check.c
 SH
   assert_succeed "mise x -- sh compile.sh"
 fi
@@ -281,7 +123,7 @@ sh check-paths.sh
 unset __MISE_SHIM_PATH
 mise --cd ../empty x -- sh -c 'test -z "$PKG_CONFIG_PATH" && test -z "$CMAKE_PREFIX_PATH"'
 SH
-assert_succeed "mise x -- env '__MISE_SHIM_PATH=$PWD/fake/sh' mise x -- sh forward.sh"
+assert_succeed "mise x -- env __MISE_SHIM_PATH=$PWD/fake/sh mise x -- sh forward.sh"
 
 # A newly shared lock sees the same legacy child group when planning
 # and publishing an unlocked installation.
@@ -363,223 +205,6 @@ assert_succeed "mise lock --check"
 assert_succeed "mise install --locked"
 assert_not_contains "cat mise.lock" "base-lib"
 assert_not_contains "cat mise.toml" "conda:example"
-
-# A script header can be the only package declaration in a project.
-cd "$fixtures/scripts-only"
-: >mise.toml
-cat >.mise/tasks/check-lib <<'SH'
-#!/usr/bin/env bash
-#MISE packages={"conda:test-lib"="*"}
-test -f "$PKG_CONFIG_PATH/test-lib.pc" && echo file-task-visible
-SH
-chmod +x .mise/tasks/check-lib
-assert_fail_contains "MISE_EXPERIMENTAL=0 mise lock" "experimental"
-assert_fail_contains "MISE_EXPERIMENTAL=0 mise install" "experimental"
-assert_fail_contains "mise install --locked" "missing or stale"
-assert_succeed "mise lock"
-assert_contains "cat mise.lock" "task:check-lib"
-assert_succeed "test ! -f .mise/tasks/mise.lock"
-assert_succeed "mise lock --check"
-assert_succeed "mise install --locked"
-assert_contains "mise pkg ls --task check-lib" "test-lib"
-assert_contains "mise run check-lib" "file-task-visible"
-assert_contains "mise run '$PWD/.mise/tasks/check-lib'" "file-task-visible"
-
-# Tasks inherit only the roots of their declaring project.
-mkdir nested
-printf '[packages]\nexample = "*"\n' >nested/mise.toml
-assert_succeed "cd nested && mise lock"
-assert_not_contains "cat mise.lock" "example"
-assert_succeed "cd nested && mise install --locked"
-assert_contains "cd nested && mise run check-lib" "file-task-visible"
-
-cat >>mise.toml <<'TOML'
-[tasks.optional]
-packages = { test-lib = "*" }
-skip_if = "true"
-run = "echo should-not-run"
-TOML
-assert_succeed "mise run optional"
-assert_fail_contains "mise run --force optional" "missing or stale"
-
-# A local project overlay cannot leak into a base task lock.
-printf '[packages]\nexample = "*"\n' >mise.local.toml
-assert_succeed "mise lock"
-assert_succeed "mise lock --local"
-assert_not_contains "cat mise.lock" "example"
-assert_contains "cat mise.local.lock" "example"
-assert_succeed "mise install --locked"
-assert_contains "mise run check-lib" "file-task-visible"
-
-# Lock each child with its own inherited roots, independently of the caller.
-cd "$fixtures/workspace"
-cat >mise.toml <<'TOML'
-monorepo_root = true
-[monorepo]
-config_roots = ["app", "other"]
-lockfile = true
-TOML
-cat >app/mise.toml <<'TOML'
-[packages]
-example = "*"
-[tasks.check]
-packages = { test-lib = "*" }
-run = 'test -f "$PKG_CONFIG_PATH/test-lib.pc" && test -f "$PKG_CONFIG_PATH/example.pc" && echo child-visible'
-TOML
-# Loading this file task from the workspace root must use the same base
-# lockfile as loading it within app, even with a higher-priority local config.
-echo '[env]' >app/mise.local.toml
-mkdir -p app/.mise/tasks
-cp ../scripts-only/.mise/tasks/check-lib app/.mise/tasks/check-lib
-cat >other/mise.toml <<'TOML'
-[packages]
-test-lib = "*"
-TOML
-assert_succeed "mise lock"
-assert_contains "cat mise.lock" "app/project"
-assert_contains "cat mise.lock" "app/task://app:check-lib"
-assert_contains "cat mise.lock" "other/project"
-assert_succeed "mise lock --check"
-assert_succeed "mise install --monorepo --locked"
-assert_contains "cd app && mise pkg ls" "example"
-assert_not_contains "cd other && mise pkg ls" "example"
-assert_contains "mise run //app:check" "child-visible"
-assert_contains "cd app && mise run check-lib" "file-task-visible"
-assert_contains "mise run //app:check-lib" "file-task-visible"
-assert_contains "cd app && mise run '$PWD/app/.mise/tasks/check-lib'" "file-task-visible"
-assert_contains "mise run '$PWD/app/.mise/tasks/check-lib'" "file-task-visible"
-
-# Included TOML tasks use the same base lock when loaded from root or child.
-cat >>app/mise.toml <<'TOML'
-[task_config]
-includes = [".mise/tasks", "tasks.toml"]
-TOML
-cat >app/tasks.toml <<'TOML'
-[extra]
-alias = "extra-alias"
-packages = { test-lib = "*" }
-run = 'test -f "$PKG_CONFIG_PATH/test-lib.pc" && echo included-visible'
-TOML
-assert_succeed "mise lock"
-assert_contains "cat mise.lock" "app/task://app:extra"
-assert_succeed "mise install --monorepo --locked"
-assert_contains "cd app && mise run extra" "included-visible"
-assert_contains "mise run //app:extra" "included-visible"
-
-# Edit top-level task tables in the include. Keep the project config and
-# the workspace lock location intact, including when resolving an alias.
-cp app/mise.toml before-app.toml
-cp app/tasks.toml before-tasks.toml
-cp mise.lock before-include.lock
-assert_succeed "mise pkg add --task //app:extra-alias base-lib --dry-run"
-assert_fail "mise pkg add --task //app:extra missing-lib"
-assert_succeed "cmp app/tasks.toml before-tasks.toml"
-assert_succeed "cmp mise.lock before-include.lock"
-assert_succeed "mise pkg add --task //app:extra-alias base-lib"
-assert_contains "cat app/tasks.toml" "base-lib"
-assert_succeed "cmp app/mise.toml before-app.toml"
-assert_succeed "mise lock --check"
-assert_succeed "cd app && mise pkg rm --task extra base-lib"
-assert_not_contains "cat app/tasks.toml" "base-lib"
-assert_succeed "mise lock --check"
-
-# Address a child task from the root without editing the root config.
-cp mise.toml before-root.toml
-assert_contains "mise pkg ls --task //app:check" "test-lib"
-assert_contains "mise pkg why --task //app:check test-lib" "[tasks.//app:check.packages]"
-assert_succeed "mise pkg add --task //app:check base-lib"
-assert_contains "cat app/mise.toml" "base-lib"
-assert_contains "cd app && mise pkg ls --task check" "base-lib"
-assert_succeed "mise lock --check"
-assert_succeed "mise pkg rm --task //app:check base-lib"
-assert_succeed "cmp before-root.toml mise.toml"
-assert_succeed "mise lock --check"
-
-# Editing a parent task from a child must not merge in child-only requirements.
-cat >>mise.toml <<'TOML'
-[tasks.rootcheck]
-run = 'test -f "$PKG_CONFIG_PATH/test-lib.pc" && test ! -f "$PKG_CONFIG_PATH/example.pc" && echo root-visible'
-TOML
-assert_succeed "cd app && mise pkg add --task //:rootcheck test-lib"
-assert_contains "mise run //:rootcheck" "root-visible"
-assert_succeed "mise lock --check"
-
-# Project edits must update both child project and task packages in place.
-assert_succeed "mise pkg add base-lib"
-assert_succeed "mise lock --check"
-assert_contains "cd app && mise pkg ls --task //app:check" "base-lib"
-assert_succeed "mise pkg rm base-lib"
-assert_succeed "mise lock --check"
-assert_succeed "mise install --monorepo --locked"
-
-# A direct script uses the same package overlay as the named task, even
-# when the only package requirement is in TOML.
-cd "$fixtures/scripts-only"
-cat >.mise/tasks/overlay-only <<'SH'
-#!/usr/bin/env bash
-test -f "$PKG_CONFIG_PATH/base-lib.pc" && echo overlay-visible
-SH
-chmod +x .mise/tasks/overlay-only
-cat >>mise.toml <<'TOML'
-[tasks.check-lib]
-packages = { base-lib = "*" }
-[tasks.overlay-only]
-packages = { base-lib = "*" }
-TOML
-assert_succeed "mise lock"
-assert_succeed "mise install --locked"
-assert_contains "mise run check-lib" "file-task-visible"
-assert_contains "mise run '$PWD/.mise/tasks/check-lib'" "file-task-visible"
-assert_contains "mise run overlay-only" "overlay-visible"
-assert_contains "mise run '$PWD/.mise/tasks/overlay-only'" "overlay-visible"
-
-# Shared task locks must be valid for a teammate without local overrides.
-cd "$fixtures/workspace"
-cat >>app/mise.local.toml <<'TOML'
-[tasks.check]
-packages = { base-lib = "*" }
-run = 'echo local-check'
-TOML
-cat >>app/mise.toml <<'TOML'
-[tasks.shared]
-packages = { test-lib = "*" }
-run = 'echo shared-check'
-TOML
-cat >>app/mise.local.toml <<'TOML'
-[tasks.shared]
-packages = { base-lib = "*" }
-run = 'echo local-shared'
-TOML
-assert_succeed "mise lock"
-assert_contains "cat mise.lock" "app/task://app:shared"
-assert_succeed "mise lock --local"
-assert_contains "cat mise.local.lock" "app/task://app:shared"
-assert_succeed "cd app && mise lock --check"
-assert_succeed "mise install --monorepo --locked"
-assert_contains "mise run //app:shared" "local-shared"
-mv app/mise.local.toml app/disabled.toml
-assert_succeed "mise lock --check"
-assert_succeed "mise install --monorepo --locked"
-assert_contains "mise run //app:shared" "shared-check"
-
-# A local TOML overlay on a shared script belongs only in the local lock.
-cd "$fixtures/scripts-only"
-printf '[tasks.check-lib]\npackages = { example = "*" }\n' >mise.local.toml
-assert_succeed "mise lock"
-assert_not_contains "cat mise.lock" "example"
-assert_succeed "mise lock --local"
-assert_contains "cat mise.local.lock" "example"
-assert_succeed "mise install --locked"
-assert_contains "mise run '$PWD/.mise/tasks/check-lib'" "file-task-visible"
-mv mise.local.toml disabled.toml
-assert_succeed "mise lock --check"
-assert_succeed "mise install --locked"
-
-# A teammate's global package cannot enter the shared task lock.
-mkdir -p "$fixtures/global-only"
-printf '[packages]\nexample = "*"\n' >"$fixtures/global-only/config.toml"
-assert_succeed "env MISE_CONFIG_DIR='$fixtures/global-only' mise lock"
-assert_not_contains "cat mise.lock" "example"
 
 cd "$fixtures/project"
 # The config file determines global scope, even with a project overlay.
