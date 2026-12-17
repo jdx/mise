@@ -51,11 +51,13 @@ enum Source {
 impl Source {
     fn configured() -> Result<Self> {
         match std::env::var("MISE_NIX_INDEX").as_deref() {
-            Err(std::env::VarError::NotPresent) | Ok("embedded") => Ok(Self::Embedded),
+            Ok("embedded") => Ok(Self::Embedded),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Ok("hosted") => Ok(Self::Hosted),
+            Err(std::env::VarError::NotPresent) | Ok("hosted") => Ok(Self::Hosted),
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            Ok("hosted") => eyre::bail!("the hosted Nix index requires Linux or macOS"),
+            Err(std::env::VarError::NotPresent) | Ok("hosted") => {
+                eyre::bail!("the hosted Nix index requires Linux or macOS")
+            }
             _ => eyre::bail!("MISE_NIX_INDEX must be embedded or hosted"),
         }
     }
