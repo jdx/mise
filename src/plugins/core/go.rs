@@ -578,6 +578,10 @@ pub(crate) const ARCHIVE_FILES: &str = ".mise-go-files";
 /// [`ARCHIVE_FILES`], before it is moved into place, where `go install`
 /// could add to it.
 fn write_archive_files(install: &Path) -> Result<()> {
+    // A `go` the archive has as a link could lead anywhere.
+    if !std::fs::symlink_metadata(install)?.is_dir() {
+        bail!("{} is not a directory", install.display());
+    }
     // Replace whatever the archive has by that name, and write without
     // following a link it might be.
     let list = install.join(ARCHIVE_FILES);
@@ -1050,6 +1054,21 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(unpacked.join(ARCHIVE_FILES)).unwrap(),
             "bin\nbin/go\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_list_is_written_through_a_go_that_is_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(outside.join(ARCHIVE_FILES)).unwrap();
+        std::fs::write(outside.join(ARCHIVE_FILES).join("x"), "kept").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.path().join("go")).unwrap();
+        assert!(write_archive_files(&dir.path().join("go")).is_err());
+        assert_eq!(
+            std::fs::read_to_string(outside.join(ARCHIVE_FILES).join("x")).unwrap(),
+            "kept"
         );
     }
 
