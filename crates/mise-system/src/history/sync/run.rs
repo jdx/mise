@@ -1140,13 +1140,15 @@ fn apply_resolutions(
             kind = Some(reconcile::ConflictKind::InvalidIncoming);
         }
         let live = super::apply::live_object(repo, path);
-        let live_is_incoming = live.as_ref().is_ok_and(|live| live == incoming);
+        let live_is_incoming = live
+            .as_ref()
+            .is_ok_and(|live| super::apply::same_object(live, incoming));
         match live {
             // a live file that already is the incoming version loses
             // nothing to its write: a machine adopting files it already
             // has, or an apply interrupted before it was recorded
             Ok(live)
-                if live.as_ref() != shared.get(&plan.branch_path)
+                if !super::apply::same_object(&live, &shared.get(&plan.branch_path).cloned())
                     && !live_is_incoming
                     && !status
                         .resolutions
@@ -1528,7 +1530,7 @@ fn unsaved_paths(
                 continue;
             }
         };
-        if live != Some((file.mode.clone(), file.oid.clone())) {
+        if !super::apply::same_object(&live, &Some((file.mode.clone(), file.oid.clone()))) {
             debug!(
                 "history sync: {} has unsaved edits (checkpoint {})",
                 display_path(&file.local),
