@@ -52,7 +52,7 @@ same name `mise.lock` and a later locked install use. When that name has no
 archive or executable extension, or is not the command's name, set
 [`format`](/dev-tools/backends/github.html#format),
 [`bin`](/dev-tools/backends/github.html#bin) or
-[`rename_exe`](/dev-tools/backends/github.html#rename_exe).
+[`rename_exe`](/dev-tools/backends/github.html#rename-exe).
 
 ## Authentication
 
