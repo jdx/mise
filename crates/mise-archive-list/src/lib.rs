@@ -93,6 +93,10 @@ const MAX_RATIO: u64 = 100;
 const MIN_BUDGET: u64 = 256 * 1024 * 1024;
 /// The most entries a list holds.
 const MAX_ENTRIES: usize = 200_000;
+/// The most bytes of names and link targets a list holds. The other budgets
+/// bound what is read; this one bounds what is kept, since every name and
+/// target stays in memory until the list is written out.
+const MAX_LISTED_TEXT: u64 = 16 * 1024 * 1024;
 /// The largest zstd window decoded, as mise's extractor allows (2^30).
 const ZSTD_MAX_WINDOW: u64 = 1 << 30;
 
@@ -392,10 +396,11 @@ impl Read for ZstdFrames<'_> {
     }
 }
 
-/// What an artifact may unpack to.
+/// What an artifact may unpack to, and what its list may keep.
 struct Budget {
     bytes: u64,
     entries: usize,
+    text: u64,
 }
 
 impl Budget {
@@ -403,7 +408,19 @@ impl Budget {
         Self {
             bytes: (len as u64).saturating_mul(MAX_RATIO).max(MIN_BUDGET),
             entries: MAX_ENTRIES,
+            text: MAX_LISTED_TEXT,
         }
+    }
+
+    /// Charges `entry`'s name and link target to what the list keeps.
+    fn keep(&mut self, entry: Entry) -> Result<Entry, Error> {
+        let len = entry.path.len() + entry.target.as_ref().map_or(0, String::len);
+        self.text = self.text.checked_sub(len as u64).ok_or_else(|| {
+            Error::TooLarge(format!(
+                "its names and link targets are longer than {MAX_LISTED_TEXT} bytes"
+            ))
+        })?;
+        Ok(entry)
     }
 
     fn entry(&mut self) -> Result<(), Error> {
@@ -525,7 +542,7 @@ fn list_tar(stream: impl Read, budget: &mut Budget) -> Result<Vec<Entry>, Error>
                 return Err(Error::Unsupported(format!("{path} is a {other:?} entry")));
             }
         };
-        entries.push(listed);
+        entries.push(budget.keep(listed)?);
     }
     Ok(entries)
 }
@@ -588,7 +605,7 @@ fn list_zip(artifact: &[u8], budget: &mut Budget) -> Result<Vec<Entry>, Error> {
                 path,
             }
         };
-        entries.push(listed);
+        entries.push(budget.keep(listed)?);
     }
     Ok(entries)
 }

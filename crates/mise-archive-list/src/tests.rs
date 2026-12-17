@@ -168,6 +168,40 @@ fn a_zip_link_target_past_the_limit_is_refused() {
     ));
 }
 
+#[test]
+fn names_and_link_targets_count_against_what_a_list_keeps() {
+    use zip::write::SimpleFileOptions;
+    // Each target fits its own limit; together they are more than a list
+    // may keep.
+    let target = "a".repeat(usize::try_from(MAX_LINK_TARGET).unwrap());
+    let count = usize::try_from(MAX_LISTED_TEXT / MAX_LINK_TARGET).unwrap() + 1;
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for index in 0..count {
+        writer
+            .add_symlink(
+                format!("link-{index}"),
+                &target,
+                SimpleFileOptions::default(),
+            )
+            .unwrap();
+    }
+    let zip = writer.finish().unwrap().into_inner();
+    assert!(matches!(list(Format::Zip, &zip), Err(Error::TooLarge(_))));
+
+    // The same in a tar, through long link names.
+    let tar = tar_with(|builder| {
+        for index in 0..count {
+            link(
+                builder,
+                jdx_tar::EntryType::Symlink,
+                &format!("link-{index}"),
+                &target,
+            );
+        }
+    });
+    assert!(matches!(list(Format::Tar, &tar), Err(Error::TooLarge(_))));
+}
+
 fn compress_for_test(format: Format, bytes: &[u8]) -> Vec<u8> {
     stand_in::compress_bytes(format, bytes.to_vec()).unwrap()
 }
