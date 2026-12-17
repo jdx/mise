@@ -559,6 +559,7 @@ pub(crate) fn for_target<T>(target: &PlatformTarget, f: impl FnOnce() -> T) -> T
         }
     }
     let _restore = Restore(UNPACK_TARGET.with(|current| current.replace(Some(target.clone()))));
+    READ_CONTENTS.with(|read| read.set(false));
     // Every install removes AppleDouble sidecars, macOS after folding their
     // attributes in. Here they are only removed, on every host: the digest
     // holds no attributes, and a stand-in's are made up.
@@ -568,6 +569,46 @@ pub(crate) fn for_target<T>(target: &PlatformTarget, f: impl FnOnce() -> T) -> T
 /// The platform [`for_target`] is unpacking for, if any.
 fn unpack_target() -> Option<PlatformTarget> {
     UNPACK_TARGET.with(|current| current.borrow().clone())
+}
+
+thread_local! {
+    /// Whether the last [`for_target`] on this thread read a file's contents
+    /// to decide how to lay the install out ([`is_executable`]).
+    static READ_CONTENTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the files being unpacked are laid out for Windows: inside
+/// [`for_target`], whether its target is Windows, and otherwise whether this
+/// machine is.
+pub(crate) fn unpacks_for_windows() -> bool {
+    unpack_target().map_or(cfg!(windows), |target| target.os_name() == "windows")
+}
+
+/// Whether the install being laid out runs `path` as a program, by the rule of
+/// the platform it is unpacked for ([`unpacks_for_windows`]): on Windows an
+/// extension `windows_executable_extensions` lists or a shebang, elsewhere an
+/// execute bit. So `mise lock` on Linux picks the same binary for `bin` or
+/// `rename_exe` that an install on Windows picks.
+pub(crate) fn is_executable(path: &Path) -> bool {
+    if !unpacks_for_windows() {
+        return file::is_executable(path);
+    }
+    if !path.is_file() {
+        return false;
+    }
+    if file::has_known_executable_extension(path) {
+        return true;
+    }
+    READ_CONTENTS.with(|read| read.set(true));
+    file::has_shebang(path)
+}
+
+/// Whether the last [`for_target`] on this thread chose part of the layout by
+/// a file's contents, which a stand-in for the artifact
+/// ([`mise_archive_list::stand_in`]) does not have: a digest taken from its
+/// files could differ from the real install's.
+pub(crate) fn unpack_read_contents() -> bool {
+    READ_CONTENTS.with(|read| read.get())
 }
 
 /// Returns all possible aliases for the current platform (os, arch),
@@ -1600,7 +1641,7 @@ pub(crate) fn rename_executable_in_dir(
 
     // Check if target already exists before iterating
     // (read_dir order is non-deterministic, so we must check first)
-    if target_path.is_file() && file::is_executable(&target_path) {
+    if target_path.is_file() && is_executable(&target_path) {
         return Ok(());
     }
 
@@ -1637,7 +1678,7 @@ pub(crate) fn rename_executable_in_dir(
     let mut substring_match: Option<PathBuf> = None;
     let mut fallback_path: Option<PathBuf> = None;
     for path in file::ls(dir)? {
-        if path.is_file() && file::is_executable(&path) {
+        if path.is_file() && is_executable(&path) {
             let file_name = path.file_name().unwrap().to_string_lossy();
             if should_skip_file(&file_name, false) {
                 continue;
@@ -1970,7 +2011,7 @@ fn rename_executable_in_app_bundle(
 ) -> eyre::Result<bool> {
     // Find the first executable in the Contents/MacOS directory
     for path in file::ls(macos_dir)? {
-        if path.is_file() && file::is_executable(&path) {
+        if path.is_file() && is_executable(&path) {
             let file_name = path.file_name().unwrap().to_string_lossy();
             if should_skip_file(&file_name, false) {
                 continue;
@@ -2019,7 +2060,7 @@ fn keep_required_extensions(
     new_name: &str,
     target_path: PathBuf,
 ) -> PathBuf {
-    if cfg!(windows) {
+    if unpacks_for_windows() {
         return keep_extensions(
             dir,
             file_name,
@@ -2058,7 +2099,7 @@ fn name_with_kept_extension(file_name: &str, new_name: &str, exts: &[&str]) -> O
 /// On Windows, keeps the executable extension of the download so that
 /// `bin = "tool"` for `tool-windows.exe` installs `tool.exe`, which Windows can run.
 pub(crate) fn bin_name_for_download(source_name: &str, bin_name: &str) -> String {
-    if cfg!(windows)
+    if unpacks_for_windows()
         && let Some(name) =
             name_with_kept_extension(source_name, bin_name, WINDOWS_REQUIRED_EXTENSIONS)
     {

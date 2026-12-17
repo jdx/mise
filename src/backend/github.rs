@@ -3138,7 +3138,7 @@ impl UnifiedGitBackend {
         if let Ok(entries) = std::fs::read_dir(tv.install_path()) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.is_file() && file::is_executable(&path) {
+                if path.is_file() && crate::backend::static_helpers::is_executable(&path) {
                     return Ok(vec![tv.install_path()]);
                 }
             }
@@ -3168,7 +3168,9 @@ impl UnifiedGitBackend {
                         if let Ok(sub_entries) = std::fs::read_dir(&path) {
                             for sub_entry in sub_entries.flatten() {
                                 let sub_path = sub_entry.path();
-                                if sub_path.is_file() && file::is_executable(&sub_path) {
+                                if sub_path.is_file()
+                                    && crate::backend::static_helpers::is_executable(&sub_path)
+                                {
                                     paths.push(path.clone());
                                     break;
                                 }
@@ -8404,14 +8406,14 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
 /// entries by installing stand-ins with placeholder contents
 /// (`listed_install_tree` in `src/lockfile/generate.rs`). Each case installs a
 /// real artifact and its stand-in with the same code, and the two digests must
-/// agree.
-// Tree digests are not taken on Windows (`install_tree::supported_for`): its
-// installs copy what other platforms link, and record where each copy came from.
+/// agree. For a Windows target, both must also agree with the digest of the
+/// files an install on Windows leaves, which copies what is linked here.
 #[cfg(all(test, unix))]
 mod listed_tree_tests {
     use super::*;
     use crate::backend::static_helpers::test_tool_version;
     use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     enum Item<'a> {
@@ -8520,9 +8522,10 @@ mod listed_tree_tests {
         backend
             .unpack_artifacts(&tv, &target, &stand_ins, &listed_dest)
             .unwrap();
+        let rule = crate::install_tree::Rule::for_target(&target);
         (
-            crate::install_tree::digest(&real_dest).unwrap(),
-            crate::install_tree::digest_listed(&listed_dest, &lists).unwrap(),
+            crate::install_tree::digest(&real_dest, rule).unwrap(),
+            crate::install_tree::digest_listed(&listed_dest, &lists, rule).unwrap(),
         )
     }
 
@@ -8639,6 +8642,136 @@ mod listed_tree_tests {
         );
     }
 
+    /// A zip made on Windows, which stores no modes.
+    fn dos_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (path, data) in files {
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .system(zip::System::Dos);
+            writer.start_file(*path, options).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    /// The digest of `files` as an install on Windows has them: plain files,
+    /// with no modes and no links.
+    fn as_on_windows(files: &[(&str, &[u8])]) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, contents) in files {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, contents).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        crate::install_tree::digest(dir.path(), crate::install_tree::Rule::Windows).unwrap()
+    }
+
+    /// `mise lock` here lays a Windows artifact out as an install on Windows
+    /// does: the `.mise-bins` entry `filter_bins` makes is a link here and a
+    /// copy there, with a record of the file it came from either way.
+    #[test]
+    fn a_windows_zip_hashes_as_the_files_windows_has() {
+        let artifact = [(
+            "tool-windows-x64.zip",
+            dos_zip(&[
+                ("tool-1.0.0/bin/tool.exe", b"MZ tool"),
+                ("tool-1.0.0/bin/helper.dll", b"MZ dll"),
+                ("tool-1.0.0/README.md", b"read me"),
+            ]),
+        )];
+        let (real, listed) = digests("windows-x64", &[("filter_bins", "tool.exe")], &artifact);
+        assert!(real.starts_with("windows-v1-sha256:"), "{real}");
+        assert_eq!(real, listed);
+        assert_eq!(
+            real,
+            as_on_windows(&[
+                ("bin/tool.exe", b"MZ tool"),
+                ("bin/helper.dll", b"MZ dll"),
+                ("README.md", b"read me"),
+                (".mise-bins/tool.exe", b"MZ tool"),
+                (".mise-bins/.tool.exe.source", b"bin/tool.exe"),
+            ])
+        );
+    }
+
+    /// A tarball with modes and a link, for Windows: neither counts, only the
+    /// contents a copy of the link would have.
+    #[test]
+    fn a_tarball_for_windows_drops_modes_and_follows_links() {
+        let artifact = [("tool-windows-x64.tar.gz", gz(&tar(&release())))];
+        let (real, listed) = digests("windows-x64", &[], &artifact);
+        assert_eq!(real, listed);
+        let tool = &b"#!/bin/sh\necho tool\n"[..];
+        assert_eq!(
+            real,
+            as_on_windows(&[
+                ("bin/tool", tool),
+                ("bin/owner-only", b"#!/bin/sh\n"),
+                ("bin/group-too", b"#!/bin/sh\n"),
+                ("bin/not-the-owner", b"#!/bin/sh\n"),
+                ("README.md", b"read me"),
+                ("bin/tl", tool),
+            ])
+        );
+    }
+
+    /// `bin` keeps a Windows download's `.exe` for a Windows target, on any
+    /// host, as an install on Windows does.
+    #[test]
+    fn bin_keeps_the_exe_for_a_windows_target() {
+        let artifact = [("tool-windows-amd64.exe", b"MZ".to_vec())];
+        let (real, listed) = digests("windows-x64", &[("bin", "tool")], &artifact);
+        assert_eq!(real, listed);
+        assert_eq!(real, as_on_windows(&[("tool.exe", b"MZ")]));
+        let (linux, _) = digests("linux-x64", &[("bin", "tool")], &artifact);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("tool"), b"MZ").unwrap();
+        std::fs::set_permissions(
+            dir.path().join("tool"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        assert_eq!(
+            linux,
+            crate::install_tree::digest(dir.path(), crate::install_tree::Rule::Unix).unwrap()
+        );
+    }
+
+    /// For a Windows target, whether a file without an executable extension
+    /// is a program depends on a shebang, which a stand-in does not have, so
+    /// `mise lock` learns that the lists cannot give the digest.
+    #[test]
+    fn a_layout_that_reads_contents_is_noticed() {
+        let backend = UnifiedGitBackend::from_arg(BackendArg::from("github:test/repo"));
+        let tv = test_tool_version(&backend, "1.0.0", &[("bin", "tool")]);
+        let bytes = dos_zip(&[
+            ("tool-1.0.0/bin/tool", b"#!/bin/sh\necho tool\n"),
+            ("tool-1.0.0/README.md", b"read me"),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("0/tool.zip");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        for (key, reads) in [("windows-x64", true), ("linux-x64", false)] {
+            let target = PlatformTarget::new(crate::platform::Platform::parse(key).unwrap());
+            backend
+                .unpack_artifacts(
+                    &tv,
+                    &target,
+                    std::slice::from_ref(&path),
+                    &dir.path().join(key),
+                )
+                .unwrap();
+            assert_eq!(
+                crate::backend::static_helpers::unpack_read_contents(),
+                reads,
+                "{key}"
+            );
+        }
+    }
+
     #[test]
     fn a_placeholder_must_come_from_the_lists() {
         let bytes = gz(&tar(&release()));
@@ -8655,6 +8788,7 @@ mod listed_tree_tests {
         backend
             .unpack_artifacts(&tv, &target, &[path], &dest)
             .unwrap();
-        assert!(crate::install_tree::digest_listed(&dest, &[list]).is_err());
+        let rule = crate::install_tree::Rule::Unix;
+        assert!(crate::install_tree::digest_listed(&dest, &[list], rule).is_err());
     }
 }

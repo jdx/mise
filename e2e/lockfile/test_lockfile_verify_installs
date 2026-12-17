@@ -6,6 +6,10 @@
 export MISE_EXPERIMENTAL=1
 export MISE_LOCKFILE=1
 export MISE_VERIFY_INSTALLS=1
+# Digests from mise-versions' archive lists are not counted as verified until
+# an install confirms them, so whether it has listed the fixture yet would
+# change what these checks report. This test makes up such digests itself.
+export MISE_USE_VERSIONS_HOST=0
 # The deprecated merge mode does not lock other platforms.
 export MISE_LOCKFILE_MODE=generate
 
@@ -22,15 +26,20 @@ mise install
 assert_contains "cat mise.lock" 'tree = "v1-sha256:'
 # The host's digest comes from the install and the other platforms' from
 # `mise lock` unpacking their artifacts. Every platform downloads the same
-# asset here, so they must all agree; Windows gets none.
-assert "grep '^tree = ' mise.lock | sort -u | wc -l | tr -d ' '" "1"
-assert_not_contains "grep -A6 'platforms.windows-x64\"\]' mise.lock" "tree ="
-tree=$(grep -m1 '^tree = ' mise.lock)
+# asset here, so Linux and macOS must all agree. Windows gets its own, by the
+# Windows rule: the digest of the files an install on Windows leaves, with the
+# `.mise-bins` entry a copy and no execute bits. e2e-win checks that an install
+# there records this same value.
+assert "grep '^tree = \"v1-' mise.lock | sort -u | wc -l | tr -d ' '" "1"
+windows_tree='tree = "windows-v1-sha256:7a3a493f4682f91b4e4106f89c81f6a3be3ccce0fe386925c96fb79d93a3a1dd;options=ced97e14f7168607"'
+assert "grep -A6 'platforms.windows-x64\"\]' mise.lock | grep '^tree = '" "$windows_tree"
+tree=$(grep -m1 '^tree = "v1-' mise.lock)
+trees=$(grep '^tree = ' mise.lock | sort -u)
 
 # `mise lock` on its own records the same digest for every platform.
 sed -i.bak '/^tree = /d' mise.lock
 mise lock
-assert "grep '^tree = ' mise.lock | sort -u" "$tree"
+assert "grep '^tree = ' mise.lock | sort -u" "$trees"
 
 # Without the setting, `mise lock` records none, and `mise lock --verify` does
 # for that run.
@@ -38,7 +47,7 @@ sed -i.bak '/^tree = /d' mise.lock
 MISE_VERIFY_INSTALLS=0 mise lock
 assert_not_contains "cat mise.lock" "tree = "
 MISE_VERIFY_INSTALLS=0 mise lock --verify
-assert "grep '^tree = ' mise.lock | sort -u" "$tree"
+assert "grep '^tree = ' mise.lock | sort -u" "$trees"
 
 install_path=$(mise where github:jdx/mise-test-fixtures)
 bin="$install_path/hello-world-1.0.0/bin/hello-world"
@@ -119,7 +128,7 @@ MISE_LOCKED=1 mise install
 assert_contains "MISE_LOCKED=1 mise install 2>&1" "is not verified: mise.lock records its tree digest for other tool options"
 mise lock
 assert_not_contains "cat mise.lock" "$tree"
-assert "grep '^tree = ' mise.lock | sort -u | wc -l | tr -d ' '" "1"
+assert "grep '^tree = \"v1-' mise.lock | sort -u | wc -l | tr -d ' '" "1"
 # The install still has the file changed above and the links `filter_bins`
 # made, so it is replaced, and then matches.
 assert_contains "mise install 2>&1" "the installed files differ from mise.lock"
@@ -164,5 +173,5 @@ rm mise.lock
 touch mise.lock
 mise install --force
 assert "test -f '$(mise where github:jdx/mise-test-fixtures)/.mise-additional-assets.toml' && echo yes" "yes"
-assert "grep '^tree = ' mise.lock | sort -u | wc -l | tr -d ' '" "1"
+assert "grep '^tree = \"v1-' mise.lock | sort -u | wc -l | tr -d ' '" "1"
 assert_contains "mise install 2>&1" "1 installed tool matches mise.lock"

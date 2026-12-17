@@ -16,7 +16,9 @@ use crate::file;
 /// a copy.
 pub(crate) fn link(src: &Path, dst: &Path) -> Result<()> {
     file::make_symlink_or_copy(src, dst)?;
-    if cfg!(windows) {
+    // For `mise lock` on another OS too, so that the digest of a Windows
+    // install it takes holds the record ([`crate::install_tree`]).
+    if crate::backend::static_helpers::unpacks_for_windows() {
         record_source(src, dst)?;
     }
     Ok(())
@@ -81,6 +83,18 @@ fn record_source(src: &Path, dst: &Path) -> Result<()> {
         .collect::<Vec<_>>()
         .join("/");
     file::write(record, relative)
+}
+
+/// Whether `path` is the record [`link`] writes beside a `.mise-bins` entry: mise writes it, so
+/// it is not one of the artifact's files.
+pub(crate) fn is_source_record(path: &Path) -> bool {
+    path.parent()
+        .and_then(Path::file_name)
+        .is_some_and(|dir| dir == super::MISE_BINS_DIR)
+        && path
+            .file_name()
+            .and_then(|name| name.to_str()?.strip_prefix('.')?.strip_suffix(".source"))
+            .is_some_and(|entry| !entry.is_empty())
 }
 
 /// `.mise-bins/.<name>.source`: a dotfile, so shim generation and `PATH` lookups skip it.

@@ -486,7 +486,8 @@ async fn record_install_tree(
         let artifacts =
             download_locked_artifacts(&tv.request, info, &dir.path().join("artifacts")).await?;
         backend.unpack_artifacts(tv, &target, &artifacts, &dest)?;
-        eyre::Ok((crate::install_tree::digest(&dest)?, None))
+        let rule = crate::install_tree::Rule::for_target(&target);
+        eyre::Ok((crate::install_tree::digest(&dest, rule)?, None))
     };
     // It downloads the tool's artifacts, as `complete_artifact_checksums` does.
     match crate::toolset::with_safe_mode_tool_scope(tool, unpacked).await {
@@ -600,9 +601,19 @@ async fn listed_install_tree(
         }
         lists.push(list);
     }
+    let rule = crate::install_tree::Rule::for_target(target);
     let digest = backend
         .unpack_artifacts(tv, target, &paths, dest)
-        .and_then(|()| crate::install_tree::digest_listed(dest, &lists));
+        .and_then(|()| {
+            // A stand-in has the entries but not their contents, so a layout
+            // chosen by what a file holds (a shebang, for a Windows target)
+            // would be another than the real install's.
+            eyre::ensure!(
+                !crate::backend::static_helpers::unpack_read_contents(),
+                "laying the install out reads file contents, which the lists do not have"
+            );
+            crate::install_tree::digest_listed(dest, &lists, rule)
+        });
     match digest {
         Ok(digest) => Some(digest),
         Err(err) => {

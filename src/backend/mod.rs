@@ -1822,7 +1822,7 @@ pub trait Backend: Debug + Send + Sync {
         }
         let target = PlatformTarget::from_current();
         if !install_tree::supported_for(&target) {
-            return InstalledTree::NotVerified("not on Windows");
+            return InstalledTree::NotVerified("not on this platform");
         }
         if tv.request.options().postinstall().is_some() {
             return InstalledTree::NotVerified("it has a postinstall hook");
@@ -1845,7 +1845,8 @@ pub trait Backend: Debug + Send + Sync {
         };
         let recorded = info.tree.as_deref().unwrap_or_default();
         let options = install_tree::options_fingerprint(tv);
-        match install_tree::compare(&tv.install_path(), recorded, options.as_deref()) {
+        let rule = install_tree::Rule::for_target(&target);
+        match install_tree::compare(&tv.install_path(), recorded, options.as_deref(), rule) {
             // A digest no install has confirmed only says what mise-versions
             // listed: the install is kept, but not reported as verified.
             Ok(install_tree::Comparison::Matches) if info.tree_source.is_some() => {
@@ -1899,7 +1900,8 @@ pub trait Backend: Debug + Send + Sync {
             return;
         }
         let options = install_tree::options_fingerprint(tv);
-        let digest = match install_tree::digest(&tv.install_path()) {
+        let rule = install_tree::Rule::for_target(&PlatformTarget::from_current());
+        let digest = match install_tree::digest(&tv.install_path(), rule) {
             Ok(digest) => install_tree::recorded_value(&digest, options.as_deref()),
             Err(err) => {
                 warn!("{}: cannot record its tree digest: {err:#}", tv.style());

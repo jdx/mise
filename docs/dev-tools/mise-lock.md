@@ -827,6 +827,20 @@ symlink the install unpacks, taken before any `postinstall` hook runs.
 `mise lock` records it for every platform, so the Linux entry is recorded on a
 Mac too.
 
+Windows entries get a digest of their own, written `windows-v1-sha256:`, that
+an install on Windows and `mise lock` on Linux or macOS compute the same way.
+Windows has no executable bits, and an install there copies the files other
+platforms link (the `.mise-bins` entries `filter_bins` makes), so the Windows
+digest leaves executable bits out and counts a symlink as the file it points
+to. mise on Windows records only Windows entries: it can't make the
+executable bits and symlinks a Linux or macOS install has. When unpacking for
+Windows gives files an install there would lay out differently, `mise lock`
+records no digest for that entry, and the tool is not verified on Windows:
+
+- a symlink to a directory, to nothing, or out of the install;
+- two paths that differ only in case;
+- a name Windows doesn't allow, such as one with a `:` or a trailing dot.
+
 For a public artifact, `mise lock` first asks
 [mise-versions](/configuration/settings.html#use_versions_host) for the list of
 what the artifact holds: each entry's path, mode, link target and sha256. mise
@@ -835,7 +849,10 @@ applies its own install steps (stripping a top directory, `bin`, `rename_exe`,
 on that platform would, without downloading the artifact. Such a digest is
 marked `tree_source = "mise-versions"` until an install confirms it. When
 mise-versions has no list yet, it lists the artifact for the next request, and
-`mise lock` downloads and unpacks the artifact itself as before.
+`mise lock` downloads and unpacks the artifact itself as before. It does the
+same for a Windows entry whose layout depends on what a file holds: on
+Windows, `bin` and `rename_exe` count a file without an executable extension
+as a program when it starts with a shebang, and a list has no contents.
 
 mise asks only about an artifact with a sha256 checksum, an `https` URL on
 `github.com`, on `gitlab.com`, on `codeberg.org` or `code.forgejo.org`, or on
@@ -910,7 +927,7 @@ Some tools are not covered and are reported as not verified:
   backends such as `npm` and `pipx` and source builds can't be checked this
   way.
 - Tools with a `postinstall` hook, since the hook changes the files.
-- Windows, and Windows entries in `mise.lock`.
+- Linux and macOS entries, when you run `mise lock` on Windows.
 - Entries locked with the deprecated
   [`lockfile_mode = "merge"`](/configuration/settings.html#lockfile_mode), which
   records a digest only for the platform you install on.

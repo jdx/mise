@@ -33,6 +33,24 @@
 //! take another version, so that a digest one mise recorded is never compared
 //! with one another mise computed differently.
 //!
+//! A Windows target's files are recorded by another rule ([`Rule::Windows`]),
+//! written as `windows-v1-sha256:<hex>`, so that `mise lock` on Linux or macOS
+//! and an install on Windows agree. Windows has no execute bits, and an
+//! install there copies the files other platforms link (`.mise-bins`), so:
+//!
+//! - a file: `f`, its path, the sha256 of its contents, with no execute bits;
+//! - a symlink: recorded as the file it resolves to, a copy of it would be. A
+//!   link to a directory, to nothing, or out of the install is refused: no
+//!   digest is recorded, and the tool is not verified on Windows.
+//! - a directory and anything else, as above.
+//!
+//! A name Windows cannot give a file (a reserved character, a trailing dot or
+//! space, not Unicode) and two paths that differ only in case are refused too:
+//! unpacking them on Windows does not leave the same files. mise's records of
+//! the install are left out whether or not they look executable. mise on
+//! Windows records digests only for Windows targets: it cannot make the
+//! execute bits and links another platform's install has.
+//!
 //! What an archive unpacks to also depends on the tool's options (`bin_path`,
 //! `filter_bins`, `rename_exe`, ...). When the tool has options, `mise.lock`
 //! records the digest followed by `;options=` and a fingerprint of them, and a
@@ -48,8 +66,10 @@ use sha2::{Digest, Sha256};
 use crate::backend::platform_target::PlatformTarget;
 use crate::config::Settings;
 
-/// What a digest this mise computes starts with.
+/// What a digest of an install for Linux or macOS starts with.
 const PREFIX: &str = "v1-sha256:";
+/// What a digest of an install for Windows starts with.
+const WINDOWS_PREFIX: &str = "windows-v1-sha256:";
 /// Between a digest and the fingerprint of the options it was taken with.
 const OPTIONS: &str = ";options=";
 
@@ -132,13 +152,38 @@ pub fn ensure_available(verify_flag: bool) -> Result<()> {
     Ok(())
 }
 
-/// Whether this mise can record the digest of an install for `target`.
-///
-/// Not on Windows, and not for Windows targets: unpacking there has no
-/// executable bits and may copy what other platforms link, so a digest taken
-/// by `mise lock` elsewhere would not match an install made there.
+/// How an install's files are recorded, which depends on the platform the
+/// install is for, never on the one hashing it (see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rule {
+    /// Linux and macOS: execute bits and link targets count.
+    Unix,
+    /// Windows: no execute bits, and a link counts as the file it names.
+    Windows,
+}
+
+impl Rule {
+    pub(crate) fn for_target(target: &PlatformTarget) -> Self {
+        if target.os_name() == "windows" {
+            Rule::Windows
+        } else {
+            Rule::Unix
+        }
+    }
+
+    fn prefix(self) -> &'static str {
+        match self {
+            Rule::Unix => PREFIX,
+            Rule::Windows => WINDOWS_PREFIX,
+        }
+    }
+}
+
+/// Whether this mise can record the digest of an install for `target`: any
+/// target on Linux and macOS, and only Windows targets on Windows, which cannot
+/// make the execute bits and links an install for another platform has.
 pub(crate) fn supported_for(target: &PlatformTarget) -> bool {
-    !cfg!(windows) && target.os_name() != "windows"
+    !cfg!(windows) || Rule::for_target(target) == Rule::Windows
 }
 
 /// Whether `mise.lock` gets the digest of what `backend` installs for `tv` on
@@ -215,16 +260,21 @@ pub(crate) enum Comparison {
 }
 
 /// Compare the install at `root`, made with the options whose fingerprint is
-/// `options`, with `recorded`.
-pub(crate) fn compare(root: &Path, recorded: &str, options: Option<&str>) -> Result<Comparison> {
-    if !recorded.starts_with(PREFIX) {
+/// `options`, with `recorded`, a digest by `rule`.
+pub(crate) fn compare(
+    root: &Path,
+    recorded: &str,
+    options: Option<&str>,
+    rule: Rule,
+) -> Result<Comparison> {
+    if !recorded.starts_with(rule.prefix()) {
         return Ok(Comparison::UnknownFormat);
     }
     if !same_options(recorded, options) {
         return Ok(Comparison::OtherOptions);
     }
     let recorded = recorded.split_once(OPTIONS).map_or(recorded, |(d, _)| d);
-    let actual = digest(root)?;
+    let actual = digest(root, rule)?;
     Ok(if actual.eq_ignore_ascii_case(recorded) {
         Comparison::Matches
     } else {
@@ -232,20 +282,28 @@ pub(crate) fn compare(root: &Path, recorded: &str, options: Option<&str>) -> Res
     })
 }
 
-/// The digest of the files under `root`.
-pub(crate) fn digest(root: &Path) -> Result<String> {
-    digest_with(root, &|path| crate::hash::file_hash_sha256(path, None))
+/// The digest of the files under `root`, by `rule`.
+pub(crate) fn digest(root: &Path, rule: Rule) -> Result<String> {
+    digest_with(root, rule, &|path| {
+        crate::hash::file_hash_sha256(path, None)
+    })
 }
 
 /// The digest of the files under `root`, an install of stand-ins for the
 /// artifacts `lists` describe (see [`mise_archive_list::stand_in`]): each file
-/// holds a placeholder, and counts as the contents the list gives for it.
+/// holds a placeholder, and counts as the contents the list gives for it. The
+/// record of where a `.mise-bins` copy came from, which a Windows install
+/// writes ([`crate::backend::mise_bins`]), is hashed as it is.
 pub(crate) fn digest_listed(
     root: &Path,
     lists: &[mise_archive_list::ArchiveList],
+    rule: Rule,
 ) -> Result<String> {
-    digest_with(root, &|path| {
+    digest_with(root, rule, &|path| {
         use std::io::Read;
+        if crate::backend::mise_bins::is_source_record(path) {
+            return crate::hash::file_hash_sha256(path, None);
+        }
         let mut contents = Vec::new();
         std::fs::File::open(path)?
             .take(mise_archive_list::PLACEHOLDER_MAX_LEN as u64 + 1)
@@ -256,20 +314,28 @@ pub(crate) fn digest_listed(
     })
 }
 
-/// The digest of the files under `root`, each file's contents hashed by
-/// `file_hash` (sha256, in hex).
-fn digest_with(root: &Path, file_hash: &dyn Fn(&Path) -> Result<String>) -> Result<String> {
+/// The digest of the files under `root` by `rule`, each file's contents hashed
+/// by `file_hash` (sha256, in hex).
+fn digest_with(
+    root: &Path,
+    rule: Rule,
+    file_hash: &dyn Fn(&Path) -> Result<String>,
+) -> Result<String> {
     let resolved = std::fs::canonicalize(root)
         .wrap_err_with(|| format!("cannot read the install at {}", root.display()))?;
     let mut records = Vec::new();
-    collect(
-        &resolved,
-        &[root, &resolved],
-        &resolved,
+    let walk = Walk {
+        roots: &[root, &resolved],
+        root: &resolved,
+        rule,
         file_hash,
-        &mut records,
-    )
-    .wrap_err_with(|| format!("cannot hash the install at {}", root.display()))?;
+    };
+    walk.collect(&resolved, &mut records)
+        .and_then(|()| match rule {
+            Rule::Unix => Ok(()),
+            Rule::Windows => ensure_case_distinct(&records),
+        })
+        .wrap_err_with(|| format!("cannot hash the install at {}", root.display()))?;
     records.sort_by(|a, b| a.0.cmp(&b.0));
     let mut hasher = Sha256::new();
     for (path, record) in records {
@@ -280,45 +346,114 @@ fn digest_with(root: &Path, file_hash: &dyn Fn(&Path) -> Result<String>) -> Resu
         hasher.update(&record[1..]);
         hasher.update(b"\n");
     }
-    Ok(format!("{PREFIX}{}", hex::encode(hasher.finalize())))
+    Ok(format!(
+        "{}{}",
+        rule.prefix(),
+        hex::encode(hasher.finalize())
+    ))
 }
 
 /// One record: its path, then its kind followed by its remaining fields.
 type Record = (Vec<u8>, Vec<u8>);
 
-fn collect(
-    dir: &Path,
-    roots: &[&Path],
-    root: &Path,
-    file_hash: &dyn Fn(&Path) -> Result<String>,
-    records: &mut Vec<Record>,
-) -> Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let relative = path.strip_prefix(root)?;
-        let meta = std::fs::symlink_metadata(&path)?;
-        let file_type = meta.file_type();
-        if dir == root && is_mise_record(&entry.file_name(), &meta) {
-            continue;
+/// A walk of an install for its records.
+struct Walk<'a> {
+    /// The install directory as given and resolved, for absolute link targets.
+    roots: &'a [&'a Path],
+    /// The install directory, resolved.
+    root: &'a Path,
+    rule: Rule,
+    file_hash: &'a dyn Fn(&Path) -> Result<String>,
+}
+
+impl Walk<'_> {
+    fn collect(&self, dir: &Path, records: &mut Vec<Record>) -> Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let relative = path.strip_prefix(self.root)?;
+            let meta = std::fs::symlink_metadata(&path)?;
+            let file_type = meta.file_type();
+            if dir == self.root && is_mise_record(&entry.file_name(), &meta, self.rule) {
+                continue;
+            }
+            if self.rule == Rule::Windows {
+                ensure_windows_name(&entry.file_name(), relative)?;
+            }
+            let name = path_bytes(relative);
+            if file_type.is_symlink() && self.rule == Rule::Windows {
+                let mut record = b"f".to_vec();
+                record.extend((self.file_hash)(&self.linked_file(&path, relative)?)?.as_bytes());
+                records.push((name, record));
+            } else if file_type.is_symlink() {
+                let target = std::fs::read_link(&path)?;
+                let mut record = b"l".to_vec();
+                record.extend(link_target(&target, relative.parent(), self.roots));
+                records.push((name, record));
+            } else if file_type.is_dir() {
+                self.collect(&path, records)?;
+                records.push((name, b"d".to_vec()));
+            } else if file_type.is_file() {
+                let mut record = b"f".to_vec();
+                if self.rule == Rule::Unix {
+                    record.extend(execute_bits(&meta));
+                    record.push(0);
+                }
+                record.extend((self.file_hash)(&path)?.as_bytes());
+                records.push((name, record));
+            } else {
+                records.push((name, b"o".to_vec()));
+            }
         }
-        let name = path_bytes(relative);
-        if file_type.is_symlink() {
-            let target = std::fs::read_link(&path)?;
-            let mut record = b"l".to_vec();
-            record.extend(link_target(&target, relative.parent(), roots));
-            records.push((name, record));
-        } else if file_type.is_dir() {
-            collect(&path, roots, root, file_hash, records)?;
-            records.push((name, b"d".to_vec()));
-        } else if file_type.is_file() {
-            let mut record = b"f".to_vec();
-            record.extend(execute_bits(&meta));
-            record.push(0);
-            record.extend(file_hash(&path)?.as_bytes());
-            records.push((name, record));
-        } else {
-            records.push((name, b"o".to_vec()));
+        Ok(())
+    }
+
+    /// The file the link at `path` resolves to, for a Windows target, where
+    /// it stands for a copy of that file. Only a file inside the install:
+    /// Windows makes a link to a directory only with privileges, and a link
+    /// to nothing or out of the install has no contents an install there
+    /// would have the same.
+    fn linked_file(&self, path: &Path, relative: &Path) -> Result<PathBuf> {
+        std::fs::canonicalize(path)
+            .ok()
+            .filter(|resolved| resolved.starts_with(self.root) && resolved.is_file())
+            .ok_or_else(|| {
+                eyre::eyre!(
+                    "{} links to something other than a file in the install, which an install on Windows may not have",
+                    relative.display()
+                )
+            })
+    }
+}
+
+/// Fail on a name Windows cannot give a file: one that is not Unicode, holds
+/// a character Windows reserves, or ends in a space or a dot, which Windows
+/// drops. An install there would not have the file under that name.
+fn ensure_windows_name(name: &std::ffi::OsStr, relative: &Path) -> Result<()> {
+    let allowed = name.to_str().is_some_and(|name| {
+        !name.ends_with([' ', '.'])
+            && !name.chars().any(|c| {
+                c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            })
+    });
+    eyre::ensure!(
+        allowed,
+        "{} has a name no file on Windows can have",
+        relative.display()
+    );
+    Ok(())
+}
+
+/// Fail when two paths differ only in case: Windows does not tell them apart,
+/// so unpacking there leaves one file where elsewhere there are two.
+fn ensure_case_distinct(records: &[Record]) -> Result<()> {
+    let mut seen = std::collections::HashMap::new();
+    for (path, _) in records {
+        let path = String::from_utf8_lossy(path);
+        if let Some(other) = seen.insert(path.to_lowercase(), path.clone()) {
+            eyre::bail!(
+                "{other} and {path} differ only in case, which Windows does not tell apart"
+            );
         }
     }
     Ok(())
@@ -337,10 +472,12 @@ const MISE_RECORDS: [&str; 4] = [
     crate::backend::github::ADDITIONAL_ASSETS_STATE_FILENAME,
 ];
 
-fn is_mise_record(name: &std::ffi::OsStr, meta: &std::fs::Metadata) -> bool {
+/// Under [`Rule::Windows`] whether the file looks executable does not count:
+/// Windows has no execute bits.
+fn is_mise_record(name: &std::ffi::OsStr, meta: &std::fs::Metadata, rule: Rule) -> bool {
     MISE_RECORDS.iter().any(|record| name == *record)
         && meta.file_type().is_file()
-        && !is_executable(meta)
+        && (rule == Rule::Windows || !is_executable(meta))
 }
 
 /// A link's target as recorded, written as publishing a system install writes
@@ -426,6 +563,11 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
+    /// The digest by the rule of Linux and macOS targets.
+    fn digest(root: &Path) -> Result<String> {
+        super::digest(root, Rule::Unix)
+    }
+
     fn write(path: &Path, contents: &str, mode: u32) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, contents).unwrap();
@@ -446,9 +588,9 @@ mod tests {
         let b = tempfile::tempdir().unwrap();
         tree(a.path());
         tree(b.path());
-        let digest = digest(a.path()).unwrap();
-        assert!(digest.starts_with(PREFIX), "{digest}");
-        assert_eq!(digest, super::digest(b.path()).unwrap());
+        let a = digest(a.path()).unwrap();
+        assert!(a.starts_with(PREFIX), "{a}");
+        assert_eq!(a, digest(b.path()).unwrap());
     }
 
     #[test]
@@ -560,11 +702,11 @@ mod tests {
         tree(dir.path());
         let recorded = digest(dir.path()).unwrap();
         assert_eq!(
-            compare(dir.path(), &recorded, None).unwrap(),
+            compare(dir.path(), &recorded, None, Rule::Unix).unwrap(),
             Comparison::Matches
         );
         assert_eq!(
-            compare(dir.path(), "v2-sha256:00", None).unwrap(),
+            compare(dir.path(), "v2-sha256:00", None, Rule::Unix).unwrap(),
             Comparison::UnknownFormat
         );
 
@@ -572,7 +714,13 @@ mod tests {
         let with_options = recorded_value(&recorded, Some("0123456789abcdef"));
         assert!(with_options.starts_with(&recorded));
         assert_eq!(
-            compare(dir.path(), &with_options, Some("0123456789abcdef")).unwrap(),
+            compare(
+                dir.path(),
+                &with_options,
+                Some("0123456789abcdef"),
+                Rule::Unix
+            )
+            .unwrap(),
             Comparison::Matches
         );
         for (recorded, options) in [
@@ -581,7 +729,7 @@ mod tests {
             (recorded.as_str(), Some("0123456789abcdef")),
         ] {
             assert_eq!(
-                compare(dir.path(), recorded, options).unwrap(),
+                compare(dir.path(), recorded, options, Rule::Unix).unwrap(),
                 Comparison::OtherOptions,
                 "{recorded} with {options:?}"
             );
@@ -589,8 +737,183 @@ mod tests {
 
         write(&dir.path().join("bin/tool"), "changed", 0o755);
         assert!(matches!(
-            compare(dir.path(), &recorded, None).unwrap(),
+            compare(dir.path(), &recorded, None, Rule::Unix).unwrap(),
             Comparison::Differs(_)
         ));
+    }
+
+    /// The digest a Linux or macOS target gets is the one mise recorded
+    /// before Windows targets had one: worked out by hand from the record
+    /// format in the module docs.
+    #[test]
+    fn the_unix_digest_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        super::windows_rule_tests::fixed_tree(dir.path());
+        std::fs::set_permissions(
+            dir.path().join("bin/tool.exe"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            dir.path().join("share/doc.txt"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert_eq!(
+            digest(dir.path()).unwrap(),
+            "v1-sha256:e07a2b588448219fe8a6a1ae3e98141d1cb164a018ba6b03a90ab43d001fe78c"
+        );
+    }
+
+    fn windows(root: &Path) -> Result<String> {
+        super::digest(root, Rule::Windows)
+    }
+
+    /// An install on Windows copies what `mise lock` elsewhere links, and has
+    /// no execute bits: both hash the same.
+    #[test]
+    fn a_windows_target_counts_links_as_their_files_and_no_modes() {
+        let linked = tempfile::tempdir().unwrap();
+        write(&linked.path().join("bin/tool.exe"), "MZ", 0o755);
+        write(&linked.path().join("share/doc.txt"), "doc", 0o644);
+        std::fs::create_dir_all(linked.path().join(".mise-bins")).unwrap();
+        symlink(
+            linked.path().join("bin/tool.exe"),
+            linked.path().join(".mise-bins/tool.exe"),
+        )
+        .unwrap();
+        symlink("tool.exe", linked.path().join("bin/alias.exe")).unwrap();
+        let copied = tempfile::tempdir().unwrap();
+        write(&copied.path().join("bin/tool.exe"), "MZ", 0o644);
+        write(&copied.path().join("bin/alias.exe"), "MZ", 0o644);
+        write(&copied.path().join("share/doc.txt"), "doc", 0o600);
+        write(&copied.path().join(".mise-bins/tool.exe"), "MZ", 0o644);
+        let digest = windows(linked.path()).unwrap();
+        assert!(digest.starts_with(WINDOWS_PREFIX), "{digest}");
+        assert_eq!(digest, windows(copied.path()).unwrap());
+        // The Unix rule tells them apart.
+        assert_ne!(
+            super::digest(linked.path(), Rule::Unix).unwrap(),
+            super::digest(copied.path(), Rule::Unix).unwrap()
+        );
+        // Contents still count, through a link too.
+        write(&linked.path().join("bin/tool.exe"), "MZ pwned", 0o755);
+        assert_ne!(digest, windows(linked.path()).unwrap());
+    }
+
+    /// Something done to an install's files.
+    type Change = fn(&Path);
+
+    #[test]
+    fn a_windows_target_refuses_what_windows_cannot_unpack_the_same() {
+        let cases: &[(&str, Change)] = &[
+            ("a link to a directory", |root| {
+                symlink("bin", root.join("tools")).unwrap()
+            }),
+            ("a link to nothing", |root| {
+                symlink("missing.exe", root.join("bin/gone.exe")).unwrap()
+            }),
+            ("a link out of the install", |root| {
+                symlink("/bin/sh", root.join("bin/sh")).unwrap()
+            }),
+            ("names that differ only in case", |root| {
+                write(&root.join("bin/Tool.exe"), "MZ", 0o644)
+            }),
+            ("a reserved character", |root| {
+                write(&root.join("share/a:b"), "x", 0o644)
+            }),
+            ("a backslash", |root| {
+                write(&root.join("share/a\\b"), "x", 0o644)
+            }),
+            ("a trailing dot", |root| {
+                write(&root.join("share/doc."), "x", 0o644)
+            }),
+        ];
+        for (what, change) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            super::windows_rule_tests::fixed_tree(dir.path());
+            windows(dir.path()).unwrap();
+            change(dir.path());
+            assert!(windows(dir.path()).is_err(), "{what}");
+            // The Unix rule records each of them.
+            super::digest(dir.path(), Rule::Unix).unwrap();
+        }
+    }
+
+    #[test]
+    fn mise_records_are_left_out_of_a_windows_digest_even_if_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        super::windows_rule_tests::fixed_tree(dir.path());
+        let before = windows(dir.path()).unwrap();
+        for record in MISE_RECORDS {
+            write(&dir.path().join(record), "x", 0o755);
+        }
+        assert_eq!(before, windows(dir.path()).unwrap());
+    }
+}
+
+/// The Windows rule on any host, Windows included: CI runs these there too,
+/// so a digest Linux computes is checked against one Windows computes.
+#[cfg(test)]
+mod windows_rule_tests {
+    use super::*;
+
+    /// Files and directories every host makes alike: no links, no modes.
+    pub(super) fn fixed_tree(root: &Path) {
+        for (path, contents) in [("bin/tool.exe", "MZ tool\r\n"), ("share/doc.txt", "doc")] {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        std::fs::create_dir_all(root.join("lib")).unwrap();
+    }
+
+    /// Worked out by hand from the record format in the module docs, so a
+    /// Windows install and `mise lock` on any other host must both get it.
+    #[test]
+    fn a_windows_digest_is_the_same_on_every_host() {
+        let dir = tempfile::tempdir().unwrap();
+        fixed_tree(dir.path());
+        assert_eq!(
+            digest(dir.path(), Rule::Windows).unwrap(),
+            "windows-v1-sha256:ce8842f841d3d56079dc7ce3e321814b08d34168f9269686f1f240f7d8fab75c"
+        );
+    }
+
+    #[test]
+    fn each_rule_checks_only_its_own_digests() {
+        let dir = tempfile::tempdir().unwrap();
+        fixed_tree(dir.path());
+        let windows = digest(dir.path(), Rule::Windows).unwrap();
+        assert_eq!(
+            compare(dir.path(), &windows, None, Rule::Windows).unwrap(),
+            Comparison::Matches
+        );
+        assert_eq!(
+            compare(dir.path(), &windows, None, Rule::Unix).unwrap(),
+            Comparison::UnknownFormat
+        );
+        let unix = digest(dir.path(), Rule::Unix).unwrap();
+        assert_eq!(
+            compare(dir.path(), &unix, None, Rule::Windows).unwrap(),
+            Comparison::UnknownFormat
+        );
+    }
+
+    #[test]
+    fn the_rule_follows_the_target() {
+        let rule = |key: &str| {
+            Rule::for_target(&PlatformTarget::new(
+                crate::platform::Platform::parse(key).unwrap(),
+            ))
+        };
+        assert_eq!(rule("windows-x64"), Rule::Windows);
+        assert_eq!(rule("windows-arm64"), Rule::Windows);
+        assert_eq!(rule("linux-x64"), Rule::Unix);
+        assert_eq!(rule("macos-arm64"), Rule::Unix);
+        let windows = PlatformTarget::new(crate::platform::Platform::parse("windows-x64").unwrap());
+        let linux = PlatformTarget::new(crate::platform::Platform::parse("linux-x64").unwrap());
+        assert!(supported_for(&windows));
+        assert_eq!(supported_for(&linux), !cfg!(windows));
     }
 }
