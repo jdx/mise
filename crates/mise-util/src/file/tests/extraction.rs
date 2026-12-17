@@ -1566,3 +1566,49 @@ fn test_untar_error_names_the_hard_link_that_failed() {
         "{err}"
     );
 }
+
+/// A symlink Windows refuses to make becomes a copy of the file it names when that is a file
+/// in the archive, and is left out otherwise.
+#[test]
+fn test_unavailable_symlinks_are_copied_from_files_in_the_archive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    fs::create_dir_all(root.join("bin")).unwrap();
+    fs::write(root.join("bin/real.exe"), "program").unwrap();
+    fs::write(tmp.path().join("outside"), "secret").unwrap();
+    let links: Vec<(PathBuf, PathBuf)> = [
+        ("bin/foo.exe", "real.exe"),
+        ("bin/sub/bar.exe", "../real.exe"),
+        ("alias.exe", "bin/./real.exe"),
+        ("bin/dir", "."),
+        ("bin/missing", "nothing.exe"),
+        ("bin/up", "../../outside"),
+        ("bin/abs", "/etc/passwd"),
+    ]
+    .iter()
+    .map(|(path, target)| (PathBuf::from(path), PathBuf::from(target)))
+    .collect();
+    copy_unavailable_symlinks(&root, &links, u64::MAX);
+    for copy in ["bin/foo.exe", "bin/sub/bar.exe", "alias.exe"] {
+        assert_eq!(
+            fs::read_to_string(root.join(copy)).unwrap(),
+            "program",
+            "{copy}"
+        );
+    }
+    for missing in ["bin/dir", "bin/missing", "bin/up", "bin/abs"] {
+        assert!(
+            fs::symlink_metadata(root.join(missing)).is_err(),
+            "{missing}"
+        );
+    }
+}
+
+#[test]
+fn test_resolve_in_archive() {
+    let resolve = |dir: &str, target: &str| resolve_in_archive(Path::new(dir), Path::new(target));
+    assert_eq!(resolve("a/b", "../c"), Some(PathBuf::from("a/c")));
+    assert_eq!(resolve("", "./c"), Some(PathBuf::from("c")));
+    assert_eq!(resolve("a", "../../c"), None);
+    assert_eq!(resolve("a", "/c"), None);
+}

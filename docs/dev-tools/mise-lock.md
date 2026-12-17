@@ -832,8 +832,9 @@ an install on Windows and `mise lock` on Linux or macOS compute the same way.
 Windows has no executable bits, and an install there copies the files other
 platforms link (the `.mise-bins` entries `filter_bins` makes), so the Windows
 digest leaves executable bits out and counts a symlink as the file it points
-to. mise on Windows records only Windows entries: it can't make the
-executable bits and symlinks a Linux or macOS install has. `mise lock` picks
+to. A Windows machine that may not make symlinks writes that copy in
+place of a symlink a tar archive holds, so its install matches too. mise on
+Windows records only Windows entries: it can't make the executable bits and symlinks a Linux or macOS install has. `mise lock` picks
 a Windows install's programs (for `bin`, `rename_exe` and `filter_bins`) by
 the default
 [`windows_executable_extensions`](/configuration/settings.html#windows_executable_extensions),

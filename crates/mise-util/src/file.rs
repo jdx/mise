@@ -18,7 +18,7 @@ use eyre::bail;
 use eyre::{Context, Result};
 use flate2::read::GzDecoder;
 use itertools::Itertools;
-use jdx_tar::{Archive, EntryType, UnpackOptions};
+use jdx_tar::{Archive, EntryType, SkipReason, UnpackOptions};
 use path_absolutize::Absolutize;
 use sha2::{Digest, Sha256};
 use std::sync::LazyLock as Lazy;
@@ -3348,7 +3348,9 @@ pub fn untar(
 
 /// Unpacks the tar stream `tar` into `dest` one entry at a time, so that a failure names the
 /// entry, and so that a hard link the filesystem refuses can be written as a copy of its
-/// target, as Android requires of unprivileged apps such as Termux. AppleDouble sidecars are
+/// target, as Android requires of unprivileged apps such as Termux. A symlink Windows refuses
+/// to make without privileges becomes a copy of the file it names, too
+/// (`copy_unavailable_symlinks`). AppleDouble sidecars are
 /// folded in or removed (`merge_appledouble_files`). Returns whether the archive holds one.
 ///
 /// Without `try_hard_links`, every hard link is written as a copy, which lets tests run that
@@ -3370,6 +3372,7 @@ fn unpack_tar<R: Read>(
     let root = fs::canonicalize(dest)?;
     let mut saw_appledouble = false;
     let mut copied = 0u64;
+    let mut unavailable_symlinks = Vec::new();
     for entry in archive.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.into_owned();
@@ -3378,9 +3381,17 @@ fn unpack_tar<R: Read>(
             saw_appledouble = true;
         }
         if entry.entry_type() != EntryType::Hardlink {
-            unpacker
+            let summary = unpacker
                 .unpack(&mut entry)
                 .wrap_err_with(|| format!("extract {}", path.display()))?;
+            if summary
+                .skipped
+                .iter()
+                .any(|skipped| matches!(skipped.reason, SkipReason::SymlinkUnavailable))
+            {
+                let target = entry.header().link_name().map(|t| t.into_owned());
+                unavailable_symlinks.extend(target.map(|target| (path, target)));
+            }
             continue;
         }
         let target = entry
@@ -3417,6 +3428,12 @@ fn unpack_tar<R: Read>(
                 })?,
         );
     }
+    // After every entry, since a link may name a file later in the archive.
+    copy_unavailable_symlinks(
+        &root,
+        &unavailable_symlinks,
+        copy_limit.saturating_sub(copied),
+    );
     // While every directory is still writable: finishing gives directories their archived
     // modes, and a sidecar in a read-only one could no longer be removed.
     if saw_appledouble {
@@ -3424,6 +3441,57 @@ fn unpack_tar<R: Read>(
     }
     unpacker.finish()?;
     Ok(saw_appledouble)
+}
+
+/// Writes, for each archive path in `links` whose symlink Windows refused to make without
+/// privileges, a copy of the file it links to, when that is a regular file inside the
+/// archive. The install then holds the file the program behind the link would run, and the
+/// files `mise lock` counts for it on any host, where such a link counts as a copy of its
+/// target (`crate::install_tree` in mise). A link to a directory, to nothing or out of the
+/// archive stays missing, as before; mise records no Windows digest for one. Copies stop at
+/// `limit` bytes in all.
+fn copy_unavailable_symlinks(root: &Path, links: &[(PathBuf, PathBuf)], limit: u64) {
+    let mut copied = 0u64;
+    for (path, target) in links {
+        let source = path
+            .parent()
+            .and_then(|parent| resolve_in_archive(parent, target));
+        let result = match &source {
+            Some(source) => copy_hard_link_target(root, path, source, limit.saturating_sub(copied)),
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the link points out of the archive",
+            )),
+        };
+        match result {
+            Ok(n) => copied = copied.saturating_add(n),
+            Err(err) => debug!(
+                "symlink {} -> {} is unavailable and was not copied: {err}",
+                path.display(),
+                target.display()
+            ),
+        }
+    }
+}
+
+/// The archive path a symlink in the archive directory `dir` names by `target`, resolving `.`
+/// and `..` by their names. `None` for an absolute target or one that climbs out of the
+/// archive.
+fn resolve_in_archive(dir: &Path, target: &Path) -> Option<PathBuf> {
+    let mut resolved = PathBuf::new();
+    for component in dir.components().chain(target.components()) {
+        match component {
+            std::path::Component::Normal(part) => resolved.push(part),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !resolved.pop() {
+                    return None;
+                }
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    Some(resolved)
 }
 
 /// Whether `err`, from making a hard link, says the filesystem or the platform does not allow
