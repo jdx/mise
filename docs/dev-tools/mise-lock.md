@@ -867,7 +867,8 @@ mise WARN  github:BurntSushi/ripgrep@14.1.1: the installed files differ from mis
 ```
 
 At the end, `mise install` says how many installed tools match and names each
-one it could not check. `mise install --verify` checks once without the setting.
+one it could not check. `mise install --verify` checks once without the setting,
+and `mise lock --verify` records the digests once without it.
 
 When a fresh install unpacks something other than a digest marked
 `tree_source = "mise-versions"`, the install is right: its artifacts passed

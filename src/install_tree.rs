@@ -104,12 +104,24 @@ pub(crate) fn same_options(recorded: &str, options: Option<&str>) -> bool {
     recorded_options(recorded) == options
 }
 
+/// Set by a command's `--verify` flag, for the rest of the process: lockfile
+/// generation, which `mise install` also runs, reads [`enabled`] far from it.
+static REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turn install verification on for this run, as `--verify` does.
+pub fn request() {
+    REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Whether install verification is on: the setting, or `--verify` for this
 /// run. It is experimental: without `experimental = true` it is off, and
-/// `mise install` says so ([`ensure_available`]).
+/// `mise install` and `mise lock` say so ([`ensure_available`]).
 pub fn enabled(verify_flag: bool) -> bool {
     let settings = Settings::get();
-    (verify_flag || settings.verify_installs) && settings.experimental
+    (verify_flag
+        || REQUESTED.load(std::sync::atomic::Ordering::Relaxed)
+        || settings.verify_installs)
+        && settings.experimental
 }
 
 /// Fail when install verification was asked for without `experimental = true`.
