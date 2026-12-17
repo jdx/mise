@@ -23,11 +23,10 @@ lockfile = true
 # binary prefix relocation, package hooks or a Python environment.
 [packages]
 zlib = "*"
-"conda:openssl" = ">=3"
 `,
   "packages.<key>": toml`
 [packages]
-"conda:openssl" = ">=3"
+"conda:zlib" = ">=1.2"
 `,
   // ---------------------------------------------------------------- tools
   tools: toml`

@@ -2,6 +2,7 @@ pub mod generate;
 mod graph;
 mod native_packages;
 pub mod skills;
+pub mod transaction;
 pub mod write;
 
 pub use graph::sidecar_root;
@@ -3465,6 +3466,11 @@ impl Lockfile {
         }
 
         if let Some(locked) = table.remove("native-packages") {
+            if lockfile_version < NATIVE_PACKAGES_LOCKFILE_VERSION {
+                bail!(
+                    "native packages require lockfile revision {NATIVE_PACKAGES_LOCKFILE_VERSION}"
+                );
+            }
             lockfile.native_packages = locked.try_into().wrap_err("invalid [native-packages]")?;
             native_packages::validate(&lockfile.native_packages)?;
         }
@@ -5142,7 +5148,7 @@ impl LockfileUpdateMode {
 }
 
 pub fn migrate_monorepo_lockfiles(config: &Config, allow_format_upgrade: bool) -> Result<()> {
-    migrate_monorepo_lockfiles_inner(config, allow_format_upgrade, true, None, None)
+    migrate_monorepo_lockfiles_inner(config, allow_format_upgrade, true, None, None)?.finish()
 }
 
 pub fn monorepo_lockfile_migration_paths(config: &Config) -> Vec<(PathBuf, PathBuf)> {
@@ -5152,6 +5158,16 @@ pub fn monorepo_lockfile_migration_paths(config: &Config) -> Vec<(PathBuf, PathB
     monorepo_legacy_lockfile_paths(config)
         .into_iter()
         .filter_map(|source| {
+            // Safe mode and inactive environments cannot vouch for native
+            // entries. Keep the entire source until its owners are loaded.
+            let inactive = extract_env_from_config_path(&source.with_extension("toml"))
+                .is_some_and(|name| !env::MISE_ENV_WITH_AUTO.contains(&name));
+            if (Settings::safe_mode() || inactive)
+                && source.exists()
+                && Lockfile::read(&source).is_ok_and(|lock| !lock.native_packages.is_empty())
+            {
+                return None;
+            }
             let filename = source.file_name()?;
             let target = crate::config::monorepo_lockfile_dir(&monorepo_root).join(filename);
             (source != target).then_some((source, target))
@@ -5159,12 +5175,50 @@ pub fn monorepo_lockfile_migration_paths(config: &Config) -> Vec<(PathBuf, PathB
         .collect()
 }
 
+/// Keep legacy lockfiles and their graphs readable until all targets and
+/// the native package edit have been published successfully.
+#[derive(Default)]
+#[must_use]
+pub struct MigrationCleanup {
+    sources: Vec<(PathBuf, Option<PathBuf>, PathBuf)>,
+    graphs: Vec<GraphCleanup>,
+    migrated: usize,
+}
+
+impl MigrationCleanup {
+    pub fn finish(self) -> Result<()> {
+        let count = self.sources.len() + self.migrated;
+        self.clean()?;
+        if count > 0 {
+            miseprintln!(
+                "migrated {count} subproject lockfile(s) into the shared monorepo lockfile"
+            );
+        }
+        Ok(())
+    }
+
+    fn clean(self) -> Result<()> {
+        for (source, sidecars, target) in self.sources {
+            if let Err(err) = fs::remove_file(&source)
+                && err.kind() != ErrorKind::NotFound
+            {
+                return Err(err.into());
+            }
+            remove_migrated_sidecars(&source, sidecars, &target)?;
+        }
+        for graph in self.graphs {
+            graph.prune()?;
+        }
+        Ok(())
+    }
+}
+
 pub fn migrate_monorepo_lockfiles_already_locked(
     config: &Config,
     allow_format_upgrade: bool,
     migration_paths: &[(PathBuf, PathBuf)],
     generated_targets: Option<&BTreeSet<PathBuf>>,
-) -> Result<()> {
+) -> Result<MigrationCleanup> {
     migrate_monorepo_lockfiles_inner(
         config,
         allow_format_upgrade,
@@ -5180,14 +5234,14 @@ fn migrate_monorepo_lockfiles_inner(
     acquire_target_locks: bool,
     migration_paths: Option<&[(PathBuf, PathBuf)]>,
     generated_targets: Option<&BTreeSet<PathBuf>>,
-) -> Result<()> {
+) -> Result<MigrationCleanup> {
     if !Settings::get().lockfile_enabled() {
-        return Ok(());
+        return Ok(MigrationCleanup::default());
     }
-    let Some(monorepo_root) = config.monorepo_lockfile_root() else {
-        return Ok(());
+    if config.monorepo_lockfile_root().is_none() {
+        return Ok(MigrationCleanup::default());
     };
-    let mut migrated = 0usize;
+    let mut cleanup = MigrationCleanup::default();
 
     let discovered_paths;
     let migration_paths = match migration_paths {
@@ -5204,9 +5258,9 @@ fn migrate_monorepo_lockfiles_inner(
         // Read before the source lockfile is removed.
         let source_sidecars = migrated_sidecar_dir(source);
         if generated_targets.is_some_and(|targets| targets.contains(target)) {
-            fs::remove_file(source)?;
-            remove_migrated_sidecars(source, source_sidecars.clone(), target)?;
-            migrated += 1;
+            cleanup
+                .sources
+                .push((source.clone(), source_sidecars, target.clone()));
             continue;
         }
         let mut migration_locks = Vec::new();
@@ -5253,24 +5307,20 @@ fn migrate_monorepo_lockfiles_inner(
         for stub in stubs {
             root_lockfile.add_tool_stub(target, &stub)?;
         }
-        root_lockfile.save(target)?;
-        if let Err(err) = fs::remove_file(source)
-            && err.kind() != ErrorKind::NotFound
-        {
-            return Err(err.into());
+        if let Some(write) = root_lockfile.prepare_write(target)? {
+            cleanup.graphs.push(write.publish_deferred()?);
         }
-        remove_migrated_sidecars(source, source_sidecars.clone(), target)?;
-        migrated += 1;
+        cleanup
+            .sources
+            .push((source.clone(), source_sidecars, target.clone()));
+        if acquire_target_locks {
+            // Nontransactional callers release these two locks each iteration.
+            let count = cleanup.migrated + 1;
+            std::mem::take(&mut cleanup).clean()?;
+            cleanup.migrated = count;
+        }
     }
-
-    if migrated > 0 {
-        miseprintln!(
-            "migrated {migrated} subproject lockfile(s) into {} (monorepo uses a single root lockfile)",
-            display_path(crate::config::monorepo_lockfile_dir(&monorepo_root))
-        );
-    }
-
-    Ok(())
+    Ok(cleanup)
 }
 
 /// Remove legacy graphs only after publication, retaining any dangling pointers.

@@ -112,17 +112,19 @@ impl Target {
         locked: Option<&Group>,
         before_date: Option<jiff::Timestamp>,
     ) -> Result<(Group, Vec<RepoDataRecord>)> {
-        let cached = if let Some(group) = locked {
-            self.check(group)?;
-            receipt::cached_records(&group_dir(group)?)?
-        } else {
-            None
-        };
-        let fetched = cached.is_none();
-        let mut records = match cached {
-            Some(records) => records,
-            None => self.query(requests).await?,
-        };
+        if let Some(group) = locked {
+            let host = self.host_lock(group)?;
+            if let Some(records) = receipt::cached_records(&group_dir(group)?)?
+                && host
+                    .verify(requests, self.platform, &self.virtual_packages, &records)
+                    .is_ok()
+            {
+                return Ok((group.clone(), records));
+            }
+        }
+        // Missing or inconsistent cached metadata can be refreshed, but a
+        // fresh query must still reproduce exactly the original lock.
+        let mut records = self.query(requests).await?;
         let lock = if let Some(group) = locked {
             self.host_lock(group)?
                 .verify(requests, self.platform, &self.virtual_packages, &records)
@@ -150,22 +152,20 @@ impl Target {
             channel: self.identity(),
             lock,
         };
-        if fetched {
-            // Replay uses only the selected records. Don't persist URLs from
-            // repodata, which may include credentials or a different origin.
-            let selected: HashSet<_> = group
-                .lock
-                .packages
-                .iter()
-                .map(|p| (p.subdir.clone(), p.filename.clone()))
-                .collect();
-            records.retain(|r| {
-                selected.contains(&(r.package_record.subdir.clone(), r.identifier.to_file_name()))
-            });
-            for record in &mut records {
-                record.channel = None;
-                record.url = Url::parse("https://conda.invalid/")?;
-            }
+        // Replay uses only the selected records. Don't persist URLs from
+        // repodata, which may include credentials or a different origin.
+        let selected: HashSet<_> = group
+            .lock
+            .packages
+            .iter()
+            .map(|p| (p.subdir.clone(), p.filename.clone()))
+            .collect();
+        records.retain(|r| {
+            selected.contains(&(r.package_record.subdir.clone(), r.identifier.to_file_name()))
+        });
+        for record in &mut records {
+            record.channel = None;
+            record.url = Url::parse("https://conda.invalid/")?;
         }
         Ok((group, records))
     }
@@ -192,16 +192,32 @@ pub(super) fn same_channel(group: &Group) -> Result<bool> {
     Ok(Target::current()?.identity() == group.channel)
 }
 
-pub(super) fn installed(group: &Group) -> Result<bool> {
+pub(super) fn installed(group: &Group, records: &[RepoDataRecord]) -> Result<bool> {
     let dir = group_dir(group)?;
     file::run_blocking(|| {
-        Ok(receipt::cached_records(&dir)?.is_some() && receipt::reusable(&dir)?.is_some())
+        Ok(receipt::cached_records(&dir)?.as_deref() == Some(records)
+            && receipt::reusable(&dir)?.is_some())
     })
 }
 
 pub(super) fn check_lock(group: &Group, requests: &[PackageRequest]) -> Result<()> {
     let target = Target::current()?;
     target.check(group)?;
+    for request in requests {
+        let selected = group
+            .lock
+            .packages
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(&request.name))
+            .ok_or_else(|| eyre!("missing native package {}", request.name))?;
+        let spec = VersionSpec::from_str(&request.version, ParseStrictness::Strict)?;
+        ensure!(
+            spec.matches(&selected.version.parse()?),
+            "locked Conda version for {} does not match {}",
+            request.name,
+            request.version
+        );
+    }
     // The lock contains dependency digests, not the rules themselves. A
     // different host needs the selected records to prove compatibility offline.
     if target.virtual_packages != group.lock.virtual_packages {

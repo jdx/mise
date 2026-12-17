@@ -103,6 +103,34 @@ pub(crate) fn scope_dir(dir: &Path) -> String {
         .join("/")
 }
 
+/// An environment-specific child declaration owns its local lock variant.
+/// Otherwise keep the environment selected by the inherited overlay.
+pub(crate) fn inherited_local_name(file: &Path, overlay: &Path) -> String {
+    match crate::lockfile::extract_env_from_config_path(file)
+        .or_else(|| crate::lockfile::extract_env_from_config_path(overlay))
+    {
+        Some(env) => format!("mise.{env}.local.lock"),
+        None => "mise.local.lock".into(),
+    }
+}
+
+/// A single read per target during a planning or pruning pass. Publishing
+/// always reopens the files under the write guards.
+#[derive(Default)]
+struct LockViews(BTreeMap<PathBuf, Lockfile>);
+
+impl LockViews {
+    fn read(&mut self, config: &Config, path: &Path) -> Result<&Lockfile> {
+        use std::collections::btree_map::Entry;
+        Ok(match self.0.entry(path.to_path_buf()) {
+            Entry::Occupied(view) => view.into_mut(),
+            Entry::Vacant(view) => {
+                view.insert(crate::lockfile::read_lockfile_as_trusted(config, path)?)
+            }
+        })
+    }
+}
+
 impl Scope {
     pub fn project(config: &Config) -> Result<Option<Self>> {
         Self::project_for(config, false, true)
@@ -119,6 +147,14 @@ impl Scope {
         global_only: bool,
         include_local: bool,
     ) -> Result<Option<Self>> {
+        // A project group must be reproducible on machines with different
+        // global configs. Global packages are a fallback outside such a group.
+        let use_global = global_only
+            || !config.config_files.iter().any(|(path, file)| {
+                !crate::config::is_global_config(path)
+                    && (include_local || !crate::lockfile::is_local_config(path))
+                    && !file.packages().is_empty()
+            });
         let mut source = None;
         let mut local_source = None;
         let mut roots = Roots::new();
@@ -128,7 +164,7 @@ impl Scope {
                 continue;
             }
             let local = file.packages();
-            if !local.is_empty() && (!global_only || crate::config::is_global_config(path)) {
+            if !local.is_empty() && crate::config::is_global_config(path) == use_global {
                 overlay(&mut roots, &local)?;
                 source = Some(path.as_path());
                 if is_local {
@@ -143,10 +179,7 @@ impl Scope {
             if let Some(local) = local_source
                 && !scope.local
             {
-                let (lock, _) = lockfile_path_for_config(local, None);
-                scope
-                    .path
-                    .set_file_name(lock.file_name().expect("lockfile name"));
+                scope.path.set_file_name(inherited_local_name(path, local));
                 scope.local = true;
             }
             scope
@@ -195,6 +228,7 @@ impl Scope {
         let requests = requests(&self.roots)?;
         #[cfg(unix)]
         conda::check_lock(&pin.group, &requests)?;
+        #[cfg(not(unix))]
         for request in requests {
             ensure!(
                 pin.group

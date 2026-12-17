@@ -28,6 +28,9 @@ monorepo_root = true
 lockfile = true
 config_roots = ["app", "web"]
 TOML
+cp repo/web/mise.lock web-before.lock
+assert_succeed "env MISE_SAFE=1 mise --cd repo install"
+assert_succeed "cmp web-before.lock repo/web/mise.lock"
 assert_succeed "mise --cd repo/app lock --check"
 # An inherited overlay cannot vouch for a link or unrelated tool entries.
 mv repo/web/mise.local.lock repo/web/held.lock

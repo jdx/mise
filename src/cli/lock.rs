@@ -30,6 +30,11 @@ use tokio::task::JoinSet;
 /// A tool to lock for a specific lockfile target.
 type LockTool = (crate::args::BackendArg, crate::toolset::ToolVersion);
 
+#[cfg(test)]
+use crate::lockfile::transaction::restore_lockfile_snapshots;
+use crate::lockfile::transaction::{
+    LockfileSnapshot, prepare_lockfile_rollback, publish_or_restore,
+};
 mod check;
 mod dry_run;
 
@@ -672,16 +677,6 @@ struct StagedUpgradeWrite {
     stale_versions: BTreeMap<String, Vec<String>>,
 }
 
-struct LockfileSnapshot {
-    path: PathBuf,
-    content: Option<Vec<u8>>,
-}
-
-struct PreparedLockfileRollback {
-    path: PathBuf,
-    replacement: Option<crate::file::PreparedAtomicWrite>,
-}
-
 fn publication_lock_paths(
     mutations: &BTreeSet<PathBuf>,
     configs: &BTreeMap<PathBuf, Option<Vec<u8>>>,
@@ -739,64 +734,6 @@ fn read_optional_file(path: &Path) -> Result<Option<Vec<u8>>> {
         Ok(content) => Ok(Some(content)),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err.into()),
-    }
-}
-
-fn prepare_lockfile_rollback(
-    snapshots: &[LockfileSnapshot],
-) -> Result<Vec<PreparedLockfileRollback>> {
-    snapshots
-        .iter()
-        .map(|snapshot| {
-            let replacement = snapshot
-                .content
-                .as_ref()
-                .map(|content| crate::file::prepare_atomic_write(&snapshot.path, content))
-                .transpose()?;
-            Ok(PreparedLockfileRollback {
-                path: snapshot.path.clone(),
-                replacement,
-            })
-        })
-        .collect()
-}
-
-/// Run `publish`, and put the files of `rollbacks` back as they were if it fails.
-fn publish_or_restore(
-    rollbacks: Vec<PreparedLockfileRollback>,
-    publish: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    let Err(err) = publish() else {
-        return Ok(());
-    };
-    if let Err(rollback_err) = restore_lockfile_snapshots(rollbacks) {
-        return Err(err.wrap_err(format!(
-            "failed to roll back lockfile format upgrade: {rollback_err:?}"
-        )));
-    }
-    Err(err)
-}
-
-fn restore_lockfile_snapshots(rollbacks: Vec<PreparedLockfileRollback>) -> Result<()> {
-    let mut errors = Vec::new();
-    for rollback in rollbacks.into_iter().rev() {
-        let result = match rollback.replacement {
-            Some(replacement) => replacement.commit(),
-            None => match fs::remove_file(&rollback.path) {
-                Ok(()) => Ok(()),
-                Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-                Err(err) => Err(err.into()),
-            },
-        };
-        if let Err(err) = result {
-            errors.push(format!("{}: {err:?}", display_path(&rollback.path)));
-        }
-    }
-    lockfile::invalidate_caches();
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        bail!("{}", errors.join("\n"))
     }
 }
 
@@ -1046,8 +983,7 @@ impl Lock {
         if !self.sidecars && !self.check {
             config = Toolset::install_config_plugins_and_reload(config, self.dry_run).await?;
         }
-        let packages = self.native_packages(&config).await?;
-        self.run_with_installed(None, LockfileUpdateMode::AllowLocked, config, packages)
+        self.run_with_installed(None, LockfileUpdateMode::AllowLocked, config)
             .await
     }
 
@@ -1056,16 +992,16 @@ impl Lock {
         if self.sidecars || !self.tool.is_empty() || self.lockfiles.is_some() {
             return Ok(Plan::default());
         }
+        // Native groups are host-specific. Tool locking still visits every
+        // requested platform, including selections that exclude this host.
+        if !self.platform.is_empty()
+            && !Platform::parse_multiple(&self.platform)?.contains(&Platform::current())
+        {
+            return Ok(Plan::default());
+        }
         let groups = lock_scopes(config, self.global, self.local).await?;
         if groups.is_empty() {
             return Ok(Plan::default());
-        }
-        if !self.platform.is_empty()
-            && Platform::parse_multiple(&self.platform)?
-                .iter()
-                .any(|p| p != &Platform::current())
-        {
-            bail!("native packages can only be locked for the current platform");
         }
         if self.check {
             for group in groups {
@@ -1102,12 +1038,7 @@ impl Lock {
             verify: false,
             lockfiles: None,
         }
-        .run_with_installed(
-            Some(installed),
-            mode,
-            config,
-            crate::packages::Plan::default(),
-        )
+        .run_with_installed(Some(installed), mode, config)
         .await
     }
 
@@ -1116,7 +1047,6 @@ impl Lock {
         installed: Option<&[crate::toolset::ToolVersion]>,
         mode: LockfileUpdateMode,
         config: Arc<Config>,
-        packages: crate::packages::Plan,
     ) -> Result<()> {
         lockfile::suppress_outdated_lockfile_warning(&config);
         if self.upgrade && !self.tool.is_empty() {
@@ -1129,10 +1059,6 @@ impl Lock {
         let settings = Settings::get();
         let generate = settings.generate_lockfiles();
         let auto_prune = settings.lockfile_auto_prune;
-        let atomic = self.upgrade || generate || !packages.changes.is_empty();
-        if !self.dry_run && !self.check && !atomic && self.lockfiles.is_none() {
-            lockfile::migrate_monorepo_lockfiles(&config, self.upgrade)?;
-        }
         let before_date = self.get_before_date()?;
         let lock_resolve_options = ResolveOptions {
             before_date,
@@ -1188,6 +1114,22 @@ impl Lock {
             Err(err) => return Err(err),
         };
 
+        // Snapshot task files and all contributing configs before resolving
+        // packages, then recheck these same bytes under the publication locks.
+        let config_snapshots = effective_config_files
+            .keys()
+            .chain(local_task_files(&tasks))
+            .map(|path| Ok((path.clone(), read_optional_file(path)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let packages = if installed.is_none() {
+            self.native_packages(&config).await?
+        } else {
+            crate::packages::Plan::default()
+        };
+        let atomic = self.upgrade || generate || !packages.changes.is_empty();
+        if !self.dry_run && !self.check && !atomic && self.lockfiles.is_none() {
+            lockfile::migrate_monorepo_lockfiles(&config, self.upgrade)?;
+        }
         let not_checked_out = match &monorepo_union {
             Some(union) => {
                 config
@@ -1208,7 +1150,8 @@ impl Lock {
             tasks: &tasks,
         };
         // The generation locks stay held until the tools are locked.
-        let (inputs, generation_locks) = self.snapshot_inputs(&setup, &packages)?;
+        let (inputs, generation_locks) =
+            self.snapshot_inputs(&setup, &packages, config_snapshots)?;
         // `[skills]` entries are locked by a run over every tool; an install
         // records its own.
         let locks_skills = installed.is_none() && self.tool.is_empty();
@@ -1341,14 +1284,9 @@ impl Lock {
         &self,
         setup: &LockSetup<'_>,
         packages: &crate::packages::Plan,
+        config_snapshots: BTreeMap<PathBuf, Option<Vec<u8>>>,
     ) -> Result<(LockInputs, Vec<fslock::LockFile>)> {
         let config = setup.config;
-        let config_snapshots = setup
-            .effective_config_files
-            .keys()
-            .chain(local_task_files(setup.tasks))
-            .map(|path| Ok((path.clone(), read_optional_file(path)?)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
         let scoped_config_paths = match setup.installed {
             Some(installed) => {
                 self.config_paths_after_install(config, setup.effective_config_files, installed)
@@ -2433,11 +2371,7 @@ impl Lock {
                     .iter()
                     .map(|bump| bump.config_path.clone()),
             )
-            .chain(
-                migration_paths
-                    .iter()
-                    .flat_map(|(source, target)| [source.clone(), target.clone()]),
-            )
+            .chain(migration_paths.iter().map(|(_, target)| target.clone()))
             .collect();
         let prepared_writes = staged_upgrade_writes
             .iter()
@@ -2491,13 +2425,14 @@ impl Lock {
         // more file data to be written.
         let rollbacks = prepare_lockfile_rollback(&snapshots)?;
         let mut graph_cleanups = Vec::new();
+        let mut migration = lockfile::MigrationCleanup::default();
         verify_generation_snapshots(config_snapshots.iter().chain(initial_lockfiles.iter()))?;
         publish_or_restore(rollbacks, || {
             crate::toolset::outdated_info::apply_config_bumps(config, deferred_config_bumps)?;
             for prepared in prepared_writes.into_iter().flatten() {
                 graph_cleanups.push(prepared.publish_deferred()?);
             }
-            lockfile::migrate_monorepo_lockfiles_already_locked(
+            migration = lockfile::migrate_monorepo_lockfiles_already_locked(
                 config,
                 self.upgrade,
                 &migration_paths,
@@ -2522,6 +2457,7 @@ impl Lock {
             }
             Ok(())
         })?;
+        migration.finish()?;
         for cleanup in graph_cleanups {
             cleanup.prune()?;
         }
@@ -4703,6 +4639,35 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(fs::read_to_string(first).unwrap(), original);
+        assert_eq!(
+            fs::read_link(&second).unwrap(),
+            std::path::PathBuf::from("other.lock")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_rollback_restores_the_link_target_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.lock");
+        let path = dir.path().join("mise.lock");
+        fs::write(&target, "original").unwrap();
+        std::os::unix::fs::symlink("real.lock", &path).unwrap();
+        let rollbacks = prepare_lockfile_rollback(&[LockfileSnapshot {
+            path: path.clone(),
+            content: Some(b"original".to_vec()),
+        }])
+        .unwrap();
+        let result = super::publish_or_restore(rollbacks, || {
+            fs::write(&target, "new contents")?;
+            eyre::bail!("later publication failed")
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read_link(path).unwrap(),
+            std::path::PathBuf::from("real.lock")
+        );
+        assert_eq!(fs::read_to_string(target).unwrap(), "original");
     }
 
     #[cfg(unix)]

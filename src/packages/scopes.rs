@@ -35,15 +35,11 @@ pub async fn lock_scopes(config: &Config, global: bool, local: bool) -> Result<V
             }
         }
     }
+    let mut views = super::LockViews::default();
     for (key, scope) in candidates {
         if !declared.contains(&key)
             && !groups.contains_key(&key)
-            && scope
-                .locked(&crate::lockfile::read_lockfile_as_trusted(
-                    config,
-                    &scope.path,
-                )?)
-                .is_some()
+            && scope.locked(views.read(config, &scope.path)?).is_some()
         {
             groups.insert(key, scope);
         }

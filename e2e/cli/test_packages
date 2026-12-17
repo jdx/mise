@@ -57,6 +57,9 @@ test-lib = "*"
 TOML
   assert_fail_contains "env MISE_LOCKFILE=0 mise install" "native packages require lockfile"
   assert_fail "test -f mise.lock"
+  assert_fail_contains "mise install" "set lockfile = true in config"
+  assert_fail "test -f mise.local.lock"
+  printf '\n[settings]\nlockfile = true\n' >>mise.toml
   assert_fail "mise lock --minimum-release-age 2020-01-01"
   assert_fail "mise install --minimum-release-age 2020-01-01"
   assert_fail "mise lock --check"
@@ -81,6 +84,44 @@ TOML
   assert_contains "cat mise.local.lock" "test-lib"
   assert_succeed "mise lock --check"
 )
+
+# Global packages stay out of the project's portable pins. Explicit
+# cross-platform requests still lock native packages for this host alone.
+mkdir -p separate global
+printf '[packages]\ntest-lib = "*"\n' >global/config.toml
+printf '[packages]\nexample = ">=1"\n' >separate/mise.toml
+assert_succeed "env MISE_CONFIG_DIR='$PWD/global' mise --cd separate lock --platform linux-x64,linux-arm64,macos-x64,macos-arm64"
+assert_not_contains "cat separate/mise.lock" "test-lib"
+assert_succeed "mise --cd separate lock --check"
+cp separate/mise.lock original.lock
+sed 's/lockfile_version = 7/lockfile_version = 5/' original.lock >separate/mise.lock
+assert_fail_contains "mise --cd separate lock --check" "native packages require lockfile revision 7"
+sed 's/version = "1.0"/version = "0.5"/g' original.lock >separate/mise.lock
+assert_fail_contains "mise --cd separate lock --check" "locked Conda version"
+assert_succeed "mise --cd separate lock --check --platform windows-x64"
+
+# The child environment also distinguishes locks for an inherited overlay.
+mkdir -p envs/app
+printf '[packages]\ntest-lib = "*"\n' >envs/mise.local.toml
+printf '[packages]\nexample = "*"\n' >envs/app/mise.dev.toml
+printf '[packages]\nbase-lib = "*"\n' >envs/app/mise.prod.toml
+assert_succeed "env MISE_ENV=dev mise --cd envs/app lock --local"
+assert_succeed "env MISE_ENV=prod mise --cd envs/app lock --local"
+assert_contains "cat envs/app/mise.dev.local.lock" "example"
+assert_not_contains "cat envs/app/mise.prod.local.lock" "example"
+assert_succeed "env MISE_ENV=dev mise --cd envs/app lock --local --check"
+cat >envs/mise.toml <<'TOML'
+monorepo_root = true
+[monorepo]
+lockfile = true
+config_roots = ["app"]
+TOML
+assert_succeed "env MISE_ENV=dev mise --cd envs lock --local"
+assert_contains "cat envs/mise.dev.local.lock" "app/project"
+assert_succeed "test -f envs/app/mise.prod.local.lock"
+assert_succeed "env MISE_ENV=prod mise --cd envs lock --local"
+assert_contains "cat envs/mise.prod.local.lock" "app/project"
+assert_not_contains "cat envs/mise.prod.local.lock" "example"
 
 mkdir -p mono/.mise/conf.d mono/packages/api
 : >mono/packages/api/mise.toml
@@ -150,6 +191,10 @@ assert_fail "mise install --dry-run-code"
 assert_fail "test -e '$records'"
 assert_succeed "mise install --locked"
 assert_succeed "mise install --dry-run-code"
+echo '[]' >"$records"
+assert_fail "mise install --dry-run-code"
+assert_succeed "mise install --locked"
+assert_succeed "mise x -- true"
 echo '{' >"$records"
 assert_fail "mise install --dry-run-code"
 assert_succeed "mise install --locked"

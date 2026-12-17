@@ -237,9 +237,6 @@ impl Install {
             // install them before the tool requests are built.
             config = Toolset::install_config_plugins_and_reload(config, self.is_dry_run()).await?;
         }
-        if !self.is_dry_run() && !Settings::get().generate_lockfiles() {
-            crate::lockfile::migrate_monorepo_lockfiles(&config, false)?;
-        }
         let mut packages_pending = false;
         if self.tool.is_none() && !self.system && self.shared.is_none() {
             let scopes = crate::packages::install_scopes(&config, self.monorepo).await?;
@@ -249,6 +246,15 @@ impl Install {
                     "native packages require lockfile = true"
                 );
                 let locked = Settings::get().locked;
+                if !locked && !config.lockfile_creation_enabled() {
+                    for scope in &scopes {
+                        eyre::ensure!(
+                            crate::lockfile::generate::has_previous_file(&config, &scope.path),
+                            "missing native package lockfile {}. Run `mise lock` or set lockfile = true in config",
+                            scope.path.display()
+                        );
+                    }
+                }
                 let mode = if locked {
                     crate::packages::Mode::Locked
                 } else {
@@ -271,6 +277,9 @@ impl Install {
                     }
                 }
             }
+        }
+        if !self.is_dry_run() && !Settings::get().generate_lockfiles() {
+            crate::lockfile::migrate_monorepo_lockfiles(&config, false)?;
         }
         let task_requests = self.collect_task_tool_requests(&config).await?;
         crate::plugins::warn_plugin_drift(&config);

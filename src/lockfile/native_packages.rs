@@ -74,8 +74,7 @@ pub(super) fn inherited_local_paths(config: &Config, file: &Path, base: &Path) -
             if !parent.starts_with(base) || !project.starts_with(&parent) || project == parent {
                 return None;
             }
-            let local = super::lockfile_path_for_config(overlay, None).0;
-            Some(lock.with_file_name(local.file_name()?))
+            Some(lock.with_file_name(crate::packages::inherited_local_name(file, overlay)))
         })
         .collect()
 }
@@ -152,7 +151,14 @@ pub(super) fn merge_legacy(
                 if !super::is_local_config(source) {
                     return None;
                 }
-                legacy_configs(source, base).find(|file| !super::is_local_config(file))
+                legacy_configs(source, base).find(|file| {
+                    !super::is_local_config(file)
+                        && super::extract_env_from_config_path(file).is_none_or(|env| {
+                            source.file_name().is_some_and(|name| {
+                                name == format!("mise.{env}.local.lock").as_str()
+                            })
+                        })
+                })
             })
             .map(|file| project_by_name(&file))
     });

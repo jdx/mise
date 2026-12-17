@@ -1,7 +1,7 @@
 use super::{NativeLock, Scope, ensure_enabled};
 use crate::config::Config;
 use crate::lock_file::LockFile;
-use crate::lockfile::{Lockfile, read_lockfile_as_trusted};
+use crate::lockfile::Lockfile;
 use crate::platform::Platform;
 use eyre::{Result, ensure};
 use rattler_conda_types::RepoDataRecord;
@@ -43,11 +43,12 @@ impl Plan {
         mode: Mode,
         before_date: Option<jiff::Timestamp>,
     ) -> Result<Self> {
+        let mut views = super::LockViews::default();
         let mut changes = Vec::new();
         for scope in scopes {
             ensure_enabled()?;
-            let file = read_lockfile_as_trusted(config, &scope.path)?;
-            let before = scope.locked(&file).cloned();
+            let file = views.read(config, &scope.path)?;
+            let before = scope.locked(file).cloned();
             let (after, records) = if scope.roots.is_empty() {
                 ensure!(
                     mode != Mode::Locked || before.is_none(),
@@ -57,7 +58,7 @@ impl Plan {
                 (None, Vec::new())
             } else {
                 let locked = match mode {
-                    Mode::Locked => Some(scope.matching(&file)?),
+                    Mode::Locked => Some(scope.matching(file)?),
                     Mode::Sync => before.as_ref().filter(|pin| pin.roots == scope.roots),
                     Mode::Upgrade => None,
                 };
@@ -113,7 +114,7 @@ impl Plan {
             }
             #[cfg(unix)]
             if let Some(pin) = &change.after
-                && !super::conda::installed(&pin.group)?
+                && !super::conda::installed(&pin.group, &change.records)?
             {
                 return Ok(true);
             }
@@ -174,29 +175,57 @@ impl Plan {
             .into_iter()
             .map(|path| LockFile::new(path).lock())
             .collect::<Result<Vec<_>>>()?;
-        crate::lockfile::migrate_monorepo_lockfiles_already_locked(
-            config,
-            false,
-            &migrations,
-            None,
-        )?;
-        let mut writes = Vec::new();
-        for path in paths {
-            let mut file = Lockfile::read(path)?;
-            if self.apply_to(path, &mut file)? {
-                ensure!(
-                    !file.needs_upgrade(),
-                    "run `mise lock --upgrade` before adding native packages to {}",
-                    path.display()
-                );
-                if let Some(write) = file.prepare_write(path)? {
-                    writes.push(write);
+        use crate::lockfile::transaction::{
+            LockfileSnapshot, prepare_lockfile_rollback, publish_or_restore,
+        };
+        let snapshots = paths
+            .iter()
+            .map(|path| {
+                let content = match std::fs::read(path) {
+                    Ok(data) => Some(data),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(e.into()),
+                };
+                Ok(LockfileSnapshot {
+                    path: path.to_path_buf(),
+                    content,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let rollbacks = prepare_lockfile_rollback(&snapshots)?;
+        let mut migration = crate::lockfile::MigrationCleanup::default();
+        let mut graphs = Vec::new();
+        publish_or_restore(rollbacks, || {
+            migration = crate::lockfile::migrate_monorepo_lockfiles_already_locked(
+                config,
+                false,
+                &migrations,
+                None,
+            )?;
+            let mut writes = Vec::new();
+            for path in paths {
+                let mut file = Lockfile::read(path)?;
+                if self.apply_to(path, &mut file)? {
+                    ensure!(
+                        !file.needs_upgrade(),
+                        "run `mise lock --upgrade` before adding native packages to {}",
+                        path.display()
+                    );
+                    if let Some(write) = file.prepare_write(path)? {
+                        writes.push(write);
+                    }
                 }
             }
-        }
-        edit()?;
-        for write in writes {
-            write.publish()?;
+            for write in writes {
+                graphs.push(write.publish_deferred()?);
+            }
+            // The document verifies its original bytes before committing.
+            // Keep it last so a failed lock write cannot leave an edited config.
+            edit()
+        })?;
+        migration.finish()?;
+        for graph in graphs {
+            graph.prune()?;
         }
         Ok(())
     }
