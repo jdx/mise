@@ -210,6 +210,27 @@ assert_succeed "mise --cd ../legacy install --monorepo"
 assert_contains "cat ../legacy/mise.lock" "packages/api/project"
 assert_succeed "mise --cd ../legacy lock --check"
 
+# Adding a group in a child cannot delete the inherited parent lock.
+mkdir child
+: >child/mise.toml
+cp mise.lock parent.lock
+assert_succeed "cd child && mise pkg add test-lib"
+assert_succeed "cmp parent.lock mise.lock"
+assert_succeed "mise lock --check"
+assert_succeed "cd child && mise pkg rm test-lib"
+assert_succeed "cmp parent.lock mise.lock"
+
+# Shared edits update the base lock even when a local overlay is active.
+mkdir ../overlay
+: >../overlay/mise.toml
+printf '[packages]\ntest-lib = "*"\n' >../overlay/mise.local.toml
+assert_succeed "cd ../overlay && mise pkg add base-lib"
+assert_contains "cat ../overlay/mise.lock" "base-lib"
+assert_not_contains "cat ../overlay/mise.lock" "test-lib"
+assert_contains "cat ../overlay/mise.local.lock" "test-lib"
+assert_succeed "cd ../overlay && mise lock --check"
+assert_succeed "cd ../overlay && mise lock --local --check"
+
 cp mise.toml before.toml
 cp mise.lock before.lock
 assert_fail "mise pkg add missing-lib"

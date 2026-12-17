@@ -139,6 +139,10 @@ impl LockViews {
 }
 
 impl Scope {
+    pub fn empty_project(config: &Config, file: &Path) -> Self {
+        Self::new(config, file, "project".into(), Roots::new())
+    }
+
     pub fn project(config: &Config) -> Result<Option<Self>> {
         Self::project_for(config, false, true)
     }

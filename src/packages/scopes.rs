@@ -244,6 +244,28 @@ async fn collect_scopes(
             }
         }
     }
+    // A shared edit also changes the reproducible base lock when the
+    // effective project has a separate local overlay. Use the in-memory
+    // views so child locks see the edit before the file is published.
+    if let Discovery::Edit(path) = discovery
+        && !crate::lockfile::is_local_config(path)
+    {
+        let views = projects
+            .values()
+            .map(|(view, roots)| (view.as_ref(), roots))
+            .chain([(config, &project)]);
+        for (view, roots) in views {
+            if view.config_files.contains_key(path)
+                && roots.as_ref().is_some_and(|group| group.local)
+            {
+                result.extend(Scope::project_for_lock(
+                    view,
+                    crate::config::is_global_config(path),
+                    false,
+                )?);
+            }
+        }
+    }
     result.extend(project);
     // Several children can inherit the same project group.
     let mut seen = BTreeSet::new();

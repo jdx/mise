@@ -158,13 +158,16 @@ impl Edit {
             )?]
         } else {
             let mut groups = packages::edit_scopes(&proposed, project, &path).await?;
-            if let Some(mut old) = Scope::project(config)?
-                && !groups
+            // Adding a child's first declaration shadows its inherited group.
+            // Only removal can retire a lock, and only the edited file's own.
+            if action == Action::Remove {
+                let removed = Scope::empty_project(config, &path);
+                if !groups
                     .iter()
-                    .any(|group| group.path == old.path && group.id == old.id)
-            {
-                old.roots.clear();
-                groups.push(old);
+                    .any(|group| group.path == removed.path && group.id == removed.id)
+                {
+                    groups.push(removed);
+                }
             }
             groups
         };
