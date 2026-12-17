@@ -324,8 +324,10 @@ mise install --monorepo node
 ```
 
 Add `--include-task-tools` to also install the tools that tasks declare in their
-own `tools`. `mise ls --monorepo` lists the same union, which helps when you
-build CI cache keys or check which config roots contribute a tool.
+own `tools`. `mise ls --monorepo` lists the tools of the config roots, which helps
+when you check which config roots contribute a tool. It leaves out a root version
+that every config root overrides, while `install` still installs it, so do not use
+it alone for CI cache keys.
 
 ## Lockfiles
 

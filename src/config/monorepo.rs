@@ -435,23 +435,26 @@ impl Config {
     /// `mise lock --upgrade` migrated a v0 monorepo lockfile without binding
     /// the root's request and pruned its locked version.
     pub async fn monorepo_lockfile_union(self: &Arc<Self>) -> Result<MonorepoUnion> {
-        self.monorepo_union_with_root_toolset(true).await
+        self.monorepo_union_with_root_toolset(RootToolset::Invocation)
+            .await
     }
 
     pub async fn monorepo_union(self: &Arc<Self>) -> Result<MonorepoUnion> {
-        self.monorepo_union_with_root_toolset(false).await
+        self.monorepo_union_with_root_toolset(RootToolset::Omit)
+            .await
     }
 
     /// Like [`Self::monorepo_union`], plus the monorepo root directory's own
     /// requests, so installing everything does not need `"."` in
     /// `config_roots`. A request a config root overrides is still included.
     pub async fn monorepo_install_union(self: &Arc<Self>) -> Result<MonorepoUnion> {
-        self.monorepo_union_with_root_toolset(true).await
+        self.monorepo_union_with_root_toolset(RootToolset::FromRoot)
+            .await
     }
 
     async fn monorepo_union_with_root_toolset(
         self: &Arc<Self>,
-        include_root_toolset: bool,
+        root_toolset: RootToolset,
     ) -> Result<MonorepoUnion> {
         let idiomatic_filenames = load_idiomatic_filenames().await;
         let config_filenames = idiomatic_filenames
@@ -496,15 +499,17 @@ impl Config {
             extend_monorepo_tool_request_set(&mut union, &root_trs);
         }
 
-        if include_root_toolset {
+        if root_toolset != RootToolset::Omit {
             // Each declared root overlays base_config_files, so its request
             // for a short can shadow the monorepo root's own request. Lockfile
             // maintenance needs the root directory as an additional effective
             // hierarchy so its requests stay live. Load it from the root
             // itself so the result does not depend on where mise runs.
-            let root_config_files = match self.monorepo_root() {
-                Some(root) => load_config_hierarchy(&root, &idiomatic_filenames).await?,
-                None => base_config_files,
+            let root_config_files = match (root_toolset, self.monorepo_root()) {
+                (RootToolset::FromRoot, Some(root)) => {
+                    load_config_hierarchy(&root, &idiomatic_filenames).await?
+                }
+                _ => base_config_files,
             };
             let root_trs = ToolRequestSetBuilder::new()
                 .with_config_files(root_config_files)
@@ -533,6 +538,18 @@ impl Config {
             repo_urls,
         })
     }
+}
+
+/// Where a union takes the monorepo root directory's own requests from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RootToolset {
+    /// Not at all: only the declared config roots.
+    Omit,
+    /// The configs loaded for the current directory, which lockfile
+    /// maintenance relies on.
+    Invocation,
+    /// The monorepo root's own hierarchy, independent of the current directory.
+    FromRoot,
 }
 
 pub struct MonorepoUnion {
