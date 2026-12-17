@@ -114,16 +114,7 @@ impl Target {
     ) -> Result<(Group, Vec<RepoDataRecord>)> {
         let cached = if let Some(group) = locked {
             self.check(group)?;
-            match receipt::records(&group_dir(group)?) {
-                Err(err)
-                    if err
-                        .downcast_ref::<serde_json::Error>()
-                        .is_some_and(|json| !json.is_io()) =>
-                {
-                    None
-                }
-                result => result?,
-            }
+            receipt::cached_records(&group_dir(group)?)?
         } else {
             None
         };
@@ -201,7 +192,9 @@ pub(super) fn same_channel(group: &Group) -> Result<bool> {
 
 pub(super) fn installed(group: &Group) -> Result<bool> {
     let dir = group_dir(group)?;
-    file::run_blocking(|| Ok(receipt::reusable(&dir)?.is_some()))
+    file::run_blocking(|| {
+        Ok(receipt::cached_records(&dir)?.is_some() && receipt::reusable(&dir)?.is_some())
+    })
 }
 
 pub(super) fn check_lock(group: &Group, requests: &[PackageRequest]) -> Result<()> {

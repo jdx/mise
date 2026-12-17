@@ -48,6 +48,21 @@ pub(super) fn records(dir: &Path) -> Result<Option<Vec<RepoDataRecord>>> {
     read(dir, "records.json")
 }
 
+/// Install can fetch absent or malformed records again. Keep I/O and
+/// directory validation errors fatal in both planning and dry runs.
+pub(super) fn cached_records(dir: &Path) -> Result<Option<Vec<RepoDataRecord>>> {
+    match records(dir) {
+        Err(err)
+            if err
+                .downcast_ref::<serde_json::Error>()
+                .is_some_and(|json| !json.is_io()) =>
+        {
+            Ok(None)
+        }
+        result => result,
+    }
+}
+
 pub(super) fn save_records(dir: &Path, records: &[RepoDataRecord]) -> Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
