@@ -394,7 +394,7 @@ impl Pull<'_> {
                 )?;
                 if keep_local.contains(&local)
                     && !keep_live
-                    && (live != saved || live_permissions(&local)? != saved_mode)
+                    && (!same_object(&live, &saved) || live_permissions(&local)? != saved_mode)
                 {
                     // Keeping the local side resolves the conflict by publishing
                     // this machine's *saved* version, so there must be one, and it
@@ -1044,7 +1044,7 @@ impl Applying<'_> {
                 } else {
                     (&step.pending.object, step.desired_mode)
                 };
-                if live_object(repo, &step.path)? != *object
+                if !same_object(&live_object(repo, &step.path)?, object)
                     || live_permissions(&step.path)? != mode
                 {
                     bail!(
@@ -1512,10 +1512,12 @@ fn audit_incoming_history(repo: &crate::history::shadow::HistoryRepo, head: &str
 
 fn recover_step(repo: &crate::history::shadow::HistoryRepo, step: &Step) -> Result<()> {
     let current = live_object(repo, &step.path)?;
-    if current == step.before && live_permissions(&step.path)? == step.before_mode {
+    if same_object(&current, &step.before) && live_permissions(&step.path)? == step.before_mode {
         return Ok(());
     }
-    if current != step.pending.object || live_permissions(&step.path)? != step.desired_mode {
+    if !same_object(&current, &step.pending.object)
+        || live_permissions(&step.path)? != step.desired_mode
+    {
         bail!(
             "{} changed during recovery; left untouched",
             display_path(&step.path)
@@ -1563,7 +1565,7 @@ fn hold_reason(
     // write to lose: a fresh adoption of files this machine already has,
     // or an apply interrupted after its write but before it was recorded.
     // Outside an adoption its mode must match too, or the write changes it.
-    let already_incoming = live == step.pending.object
+    let already_incoming = same_object(&live, &step.pending.object)
         && (local_head.is_none() || live_permissions(&step.path)? == step.desired_mode);
     let expected_mode = saved_permissions(
         repo,
@@ -1573,7 +1575,7 @@ fn hold_reason(
         &step.path,
     )?;
     if !take_remote
-        && (live != expected || live_permissions(&step.path)? != expected_mode)
+        && (!same_object(&live, &expected) || live_permissions(&step.path)? != expected_mode)
         && !already_incoming
     {
         return Ok(Some(
@@ -1721,6 +1723,45 @@ fn stale(reason: impl Into<String>) -> eyre::Report {
 /// reason it could not decide one and by then the path is all it still has.
 fn unusable(path: &Path, what: impl std::fmt::Display) -> eyre::Report {
     eyre::Report::new(UnusableLive(format!("{} {what}", display_path(path))))
+}
+
+/// Whether a live file read stands for a recorded object. NTFS has no
+/// executable bit, so off Unix a file always reads back as `100644`: like
+/// Git's `core.fileMode = false`, the bit is ignored when comparing there.
+pub(super) fn same_object(live: &Option<Object>, recorded: &Option<Object>) -> bool {
+    same_object_with(live, recorded, cfg!(not(unix)))
+}
+
+fn same_object_with(
+    live: &Option<Object>,
+    recorded: &Option<Object>,
+    ignore_exec_bit: bool,
+) -> bool {
+    match (live, recorded) {
+        (Some((lm, lo)), Some((rm, ro))) if ignore_exec_bit => {
+            lo == ro && (lm == rm || (is_plain_file(lm) && is_plain_file(rm)))
+        }
+        _ => live == recorded,
+    }
+}
+
+#[cfg(test)]
+mod exec_bit_tests {
+    use super::same_object_with;
+
+    #[test]
+    fn exec_bit_ignored_only_when_asked() {
+        let a = Some(("100755".to_string(), "abc".to_string()));
+        let b = Some(("100644".to_string(), "abc".to_string()));
+        let c = Some(("100644".to_string(), "def".to_string()));
+        assert!(same_object_with(&a, &b, true));
+        assert!(!same_object_with(&a, &b, false));
+        assert!(!same_object_with(&a, &c, true));
+    }
+}
+
+fn is_plain_file(mode: &str) -> bool {
+    matches!(mode, "100644" | "100755")
 }
 
 pub(crate) fn live_object(
