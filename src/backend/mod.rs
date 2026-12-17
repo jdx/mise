@@ -610,20 +610,10 @@ pub trait Backend: Debug + Send + Sync {
         if static_helpers::is_lock_url(Some(locked), &configured) {
             return None;
         }
-        let (shown_locked, shown_configured) = (
-            mise_util::redactions::strip_credentials_in_value(locked),
-            mise_util::redactions::strip_credentials_in_value(&configured),
-        );
-        // Credentials are not shown, so a difference only in one is said so.
-        let difference = if shown_locked == shown_configured {
-            format!("the locked url on {key} differs from the config's only in a credential")
-        } else {
-            format!(
-                "the locked url on {key} is {shown_locked}, but the config sets {shown_configured}"
-            )
-        };
+        // Neither URL is printed: the configured one can hold a value from the
+        // runner that no redaction knows to hide.
         Some(eyre::eyre!(
-            "{}@{}: {difference}; run `mise lock` to update it",
+            "{}@{}: the locked url on {key} is not the url the config sets; run `mise lock` to update it",
             tv.ba().short,
             tv.version,
         ))

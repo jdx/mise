@@ -26,7 +26,7 @@ assert_contains "cat mise.lock" "tool-a-1.0.0.tar.gz"
 assert "mise lock --check --platform $PLATFORM >/dev/null && echo ok" "ok"
 
 write_config b
-assert_fail "mise lock --check --platform $PLATFORM" "the locked url on $PLATFORM is http://127.0.0.1:$HTTP_PORT/tool-a-1.0.0.tar.gz"
+assert_fail "mise lock --check --platform $PLATFORM" "the locked url on $PLATFORM is not the url the config sets"
 assert_contains "mise lock --dry-run --platform $PLATFORM" "url changed"
 
 mise lock --platform "$PLATFORM"
