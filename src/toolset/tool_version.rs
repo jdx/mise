@@ -9,6 +9,7 @@ use std::{
 };
 
 use crate::args::BackendArg;
+use crate::backend::backend_type::BackendType;
 use crate::backend::platform_target::PlatformTarget;
 use crate::backend::{self, ABackend, VersionInfo};
 use crate::config::env_directive::EnvValue;
@@ -1344,6 +1345,10 @@ impl ToolVersion {
             return unconfirmed(v);
         }
 
+        // The Nix backend can select from its signed local catalog in
+        // MISE_OFFLINE mode. Callers requesting an installed-only lookup
+        // (e.g. prune) must still skip all version listing.
+        let can_list = !is_offline || (!opts.offline && backend.get_type() == BackendType::Nix);
         if v == "latest" {
             if !opts.latest_versions
                 && !should_filter_installed_versions
@@ -1354,7 +1359,7 @@ impl ToolVersion {
             if defer_missing_lazy {
                 return build(v).map(Self::into_deferred);
             }
-            if !is_offline
+            if can_list
                 && let Some(v) = backend
                     .latest_version_with_selection_options(
                         config,
@@ -1519,15 +1524,15 @@ impl ToolVersion {
                 }
             }
         }
-        // When OFFLINE, skip ALL remote version fetching regardless of version format. A version
-        // that names a release by the rule prefer-offline commands use below (`1.7.1`) is that
-        // release; anything else (`20`, a channel) is only the request handed back.
+        // Preserve exact offline requests even when the native catalog
+        // has no entry for the host (e.g. locking another platform).
         if is_offline {
-            return if names_a_release(&backend, &v) {
-                build(v)
-            } else {
-                unconfirmed(v)
-            };
+            if names_a_release(&backend, &v) {
+                return build(v);
+            }
+            if !can_list {
+                return unconfirmed(v);
+            }
         }
         // In prefer-offline mode (hook-env, activate, exec), skip remote version
         // fetching for fully-qualified versions (e.g. "2.3.2") that aren't installed.
