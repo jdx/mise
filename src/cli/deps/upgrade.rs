@@ -98,14 +98,17 @@ pub(super) struct DepsUpgrade {
 
     /// Commit the update to a branch and open a GitHub pull request for it
     ///
-    /// Works with every provider and with --bump and --package. Commits only
-    /// the files the update is allowed to change (lockfiles, plus the manifests
+    /// Works with every provider, and with --bump and --package where the
+    /// provider accepts them (a custom provider with a `run` command takes
+    /// neither). Commits only the files the update is allowed to change
+    /// (lockfiles and the files a custom provider declares, plus the manifests
     /// --bump edits, or the workflows and Dockerfiles docker and github-actions
-    /// edit) to the `mise/deps/<provider>` branch, or `mise/deps` without a
+    /// edit) to the `mise/deps-<provider>` branch, or `mise/deps` without a
     /// provider (`--pr-branch`), pushes it to the `origin` remote, and opens or
     /// updates a pull request against the current branch (`--pr-base`). A
-    /// change to any other tracked file stops the pull request. The checkout
-    /// is left as it was.
+    /// change to any other tracked file stops the pull request, and new files
+    /// it does not own are left out. The tools it runs do not see GitHub token
+    /// variables. The checkout is left as it was.
     ///
     /// Each run force-pushes the branch, replacing whatever is on it.
     ///
@@ -114,7 +117,7 @@ pub(super) struct DepsUpgrade {
     #[usage(long, conflicts = ["dry_run", "json"])]
     pr: bool,
 
-    /// Branch to push the update to [default: mise/deps/<provider>, or mise/deps without a provider]
+    /// Branch to push the update to [default: mise/deps-<provider>, or mise/deps without a provider]
     #[usage(long, requires = "pr", value_name = "BRANCH")]
     pr_branch: Option<String>,
 
@@ -174,7 +177,7 @@ impl DepsUpgrade {
         };
         let opts = crate::cli::upgrade_pr::PrOptions {
             branch: Some(pr.branch.unwrap_or_else(|| match &provider {
-                Some(name) => format!("mise/deps/{name}"),
+                Some(name) => format!("mise/deps-{name}"),
                 None => "mise/deps".into(),
             })),
             base: pr.base,

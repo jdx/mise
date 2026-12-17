@@ -514,18 +514,22 @@ mise upgrade --bump --deps --pr --pr-verify test
 `mise deps upgrade --pr` opens a pull request for any provider, including the
 `docker` and `github-actions` providers and `--bump`, which
 `mise upgrade --deps` does not run. Each provider gets its own branch,
-`mise/deps/<provider>`, so separate updates can land separately:
+`mise/deps-<provider>`, so separate updates can land separately:
 
 ```sh
 mise deps upgrade github-actions --minimum-release-age 7d --pr
 mise deps upgrade docker --minimum-release-age 7d --pr
-mise deps upgrade cargo --bump --package serde --pr --pr-branch mise/deps/serde
+mise deps upgrade cargo --bump --package serde --pr --pr-branch mise/deps-serde
 mise deps upgrade --pr      # every detected lockfile, on mise/deps
 ```
 
-The commit holds only the files that update owns: the lockfile, the manifests
-`--bump` raises, or the workflows, Dockerfiles and `actions.lock` the CI
-providers edit. A change to any other tracked file stops the pull request.
+The commit holds only the files that update owns: the lockfile, the files a
+custom provider declares, the manifests `--bump` raises, or the workflows,
+Dockerfiles and `actions.lock` the CI providers edit. A change to any other
+tracked file stops the pull request, including one git hides with
+`assume-unchanged`, and a new file the update does not own is left out. The
+tools mise runs for the update do not see GitHub token variables, so the token
+that publishes the pull request stays with mise.
 For `--bump` and the `docker` and `github-actions` providers, the description
 lists each package or reference that moved; a plain lockfile refresh lists the
 files. Each run force-pushes the branch, replacing whatever is on it. As with

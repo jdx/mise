@@ -134,7 +134,10 @@ _.path = ["./bin"]
 
 [deps.hex.upgrade]
 files = ["mix.lock"]
-run = 'echo bumped >mix.lock && if [ -n "$EDIT_README" ]; then echo changed >>"$MISE_DEPS_ROOT/README.md"; fi'
+run = 'echo bumped >mix.lock && if [ -n "$EDIT_README" ]; then echo changed >>"$MISE_DEPS_ROOT/README.md"; fi && if [ -n "$NEW_LOCK" ]; then mkdir -p "$MISE_DEPS_ROOT/sub" && echo new >"$MISE_DEPS_ROOT/sub/mise.lock"; fi'
+
+[tasks.edit-readme]
+run = "echo verified >>README.md"
 TOML
 echo readme >README.md
 cat >.github/workflows/ci.yaml <<'YAML'
@@ -150,6 +153,8 @@ cat >bin/jactionlint <<'SH'
 #!/bin/sh
 set -eu
 test "$1" = update
+# The token that publishes the pull request is not passed to it.
+test -z "${GITHUB_TOKEN:-}${MISE_GITHUB_TOKEN:-}"
 sed 's/@v1.2$/@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb # v1.3/' .github/workflows/ci.yaml >tmp
 mv tmp .github/workflows/ci.yaml
 echo '[]'
@@ -181,21 +186,37 @@ assert_not_contains "cat $API_LOG" '"POST"'
 assert_fail_contains "EDIT_README=1 mise deps upgrade hex --pr" "README.md changed"
 assert "cat README.md" "readme"
 assert_not_contains "cat $API_LOG" '"POST"'
-assert_fail "git -C $REMOTE rev-parse --verify -q refs/heads/mise/deps/hex"
+assert_fail "git -C $REMOTE rev-parse --verify -q refs/heads/mise/deps-hex"
+
+# Also when the index hides the change, and a hidden change from before stops
+# the run before anything is updated.
+git update-index --assume-unchanged README.md
+assert_fail_contains "EDIT_README=1 mise deps upgrade hex --pr" "README.md changed"
+assert "cat README.md" "readme"
+echo local >>README.md
+assert_fail_contains "mise deps upgrade hex --pr" "README.md differs from HEAD, but the index hides it"
+assert "cat mix.lock" "start"
+git update-index --no-assume-unchanged README.md
+git checkout -q README.md
+
+# So does one the verify task makes.
+assert_fail_contains "mise deps upgrade hex --pr --pr-verify edit-readme" "README.md changed during verification"
+assert "cat README.md" "readme"
+assert_not_contains "cat $API_LOG" '"POST"'
 
 # An action update goes to its own branch with the workflow and the relocked
 # actions.lock, and the checkout is left as it was.
 assert_contains "mise deps upgrade github-actions --pr" "https://github.example/acme/app/pull/1"
-assert "git -C $REMOTE diff --name-only mise/deps/github-actions^ mise/deps/github-actions" ".github/workflows/actions.lock
+assert "git -C $REMOTE diff --name-only mise/deps-github-actions^ mise/deps-github-actions" ".github/workflows/actions.lock
 .github/workflows/ci.yaml"
-assert_contains "git -C $REMOTE show mise/deps/github-actions:.github/workflows/ci.yaml" "# v1.3"
-assert "git -C $REMOTE show mise/deps/github-actions:.github/workflows/actions.lock" "relocked"
-assert "git -C $REMOTE log -1 --format=%s mise/deps/github-actions" "Update GitHub Actions"
-assert_contains "git -C $REMOTE log -1 --format=%b mise/deps/github-actions" "- owner/test: v1.2 -> bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+assert_contains "git -C $REMOTE show mise/deps-github-actions:.github/workflows/ci.yaml" "# v1.3"
+assert "git -C $REMOTE show mise/deps-github-actions:.github/workflows/actions.lock" "relocked"
+assert "git -C $REMOTE log -1 --format=%s mise/deps-github-actions" "Update GitHub Actions"
+assert_contains "git -C $REMOTE log -1 --format=%b mise/deps-github-actions" "- owner/test: v1.2 -> bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 assert_contains "cat .github/workflows/ci.yaml" "owner/test@v1.2"
 assert "cat .github/workflows/actions.lock" "old"
 assert_empty "git status --porcelain"
-assert_contains "grep '\"POST\"' $API_LOG" '"head": "mise/deps/github-actions"'
+assert_contains "grep '\"POST\"' $API_LOG" '"head": "mise/deps-github-actions"'
 assert_contains "grep '\"POST\"' $API_LOG" '| owner/test | v1.2 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb | `.github/workflows/ci.yaml` |'
 assert_contains "grep '\"POST\"' $API_LOG" 'Opened by `mise deps upgrade --pr`'
 
@@ -205,15 +226,17 @@ assert "grep -c '\"POST\"' $API_LOG" "1"
 assert_contains "grep '\"PATCH\"' $API_LOG" '"title": "chore(deps): update actions"'
 
 # A custom provider opens its own pull request with only its listed files.
-assert_contains "mise deps upgrade hex --pr" "https://github.example/acme/app/pull/2"
-assert "git -C $REMOTE diff --name-only mise/deps/hex^ mise/deps/hex" "mix.lock"
-assert "git -C $REMOTE show mise/deps/hex:mix.lock" "bumped"
-assert "git -C $REMOTE log -1 --format=%s mise/deps/hex" "Update hex dependencies"
+# A new file it does not own, even a lockfile, stays out and is removed.
+assert_contains "NEW_LOCK=1 mise deps upgrade hex --pr" "https://github.example/acme/app/pull/2"
+assert "git -C $REMOTE diff --name-only mise/deps-hex^ mise/deps-hex" "mix.lock"
+assert_fail "test -e sub/mise.lock"
+assert "git -C $REMOTE show mise/deps-hex:mix.lock" "bumped"
+assert "git -C $REMOTE log -1 --format=%s mise/deps-hex" "Update hex dependencies"
 assert "cat mix.lock" "start"
 assert_empty "git status --porcelain"
 
 # Nothing to update: no pull request.
-git -C "$REMOTE" show mise/deps/hex:mix.lock >mix.lock
+git -C "$REMOTE" show mise/deps-hex:mix.lock >mix.lock
 git commit -qam "already updated"
 lines_before=$(wc -l <"$API_LOG")
 assert_contains "mise deps upgrade hex --pr 2>&1" "changed nothing"
@@ -232,11 +255,11 @@ git add bump
 git commit -qm "add npm project"
 mise trust -q bump
 assert_contains "mise --cd bump deps upgrade npm --bump --minimum-release-age 2021-06-01 --pr" "https://github.example/acme/app/pull/3"
-assert "git -C $REMOTE diff --name-only mise/deps/npm^ mise/deps/npm" "bump/aube-lock.yaml
+assert "git -C $REMOTE diff --name-only mise/deps-npm^ mise/deps-npm" "bump/aube-lock.yaml
 bump/package.json"
-assert_contains "git -C $REMOTE show mise/deps/npm:bump/package.json" '"mise-upgrade-fixture":"^2.0.0"'
-assert_contains "git -C $REMOTE show mise/deps/npm:bump/aube-lock.yaml" "mise-upgrade-fixture@2.0.0"
-assert "git -C $REMOTE log -1 --format=%s mise/deps/npm" "Update npm dependencies"
+assert_contains "git -C $REMOTE show mise/deps-npm:bump/package.json" '"mise-upgrade-fixture":"^2.0.0"'
+assert_contains "git -C $REMOTE show mise/deps-npm:bump/aube-lock.yaml" "mise-upgrade-fixture@2.0.0"
+assert "git -C $REMOTE log -1 --format=%s mise/deps-npm" "Update npm dependencies"
 assert_contains "grep '\"POST\"' $API_LOG" '| mise-upgrade-fixture | ^1.0.0 | ^2.0.0 | `package.json` |'
 assert_contains "cat bump/package.json" '"mise-upgrade-fixture":"^1.0.0"'
 assert_empty "git status --porcelain"
