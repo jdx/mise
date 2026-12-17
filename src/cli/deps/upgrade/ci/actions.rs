@@ -15,8 +15,10 @@ use crate::toolset::ToolsetBuilder;
 const LOCK: &str = ".github/workflows/actions.lock";
 
 /// The repository config files arbitre reads its update policy from, in
-/// its order. It reads the jactionlint and actionlint names when no arbitre
-/// file exists, so copy them all and let arbitre pick.
+/// its order: the jactionlint and actionlint names apply only when no
+/// arbitre file exists. mise passes the first one with --config-file, so
+/// jactionlint also honors an arbitre file and relative `extends` entries
+/// resolve against the project rather than the scratch repo.
 const CONFIGS: [&str; 6] = [
     "arbitre.yaml",
     "arbitre.yml",
@@ -26,7 +28,7 @@ const CONFIGS: [&str; 6] = [
     "actionlint.yml",
 ];
 
-fn is_config(path: &Path) -> bool {
+pub(super) fn is_config(path: &Path) -> bool {
     path.parent() == Some(Path::new(".github"))
         && path
             .file_name()
@@ -110,11 +112,14 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         cmd
     };
     let mut inputs = Vec::new();
+    let mut configs = Vec::new();
     for path in files(root, true) {
         let path = path?;
-        let config = is_config(&path);
+        if is_config(&path) {
+            configs.push((path.clone(), std::fs::read_to_string(root.join(&path))?));
+            continue;
+        }
         if !workflow(&path)
-            && !config
             && !matches!(
                 path.file_name().and_then(|s| s.to_str()),
                 Some("action.yml" | "action.yaml")
@@ -126,9 +131,7 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         let copy = work.join(&path);
         std::fs::create_dir_all(copy.parent().expect("project file"))?;
         std::fs::write(&copy, &text)?;
-        if !config {
-            inputs.push((path, text));
-        }
+        inputs.push((path, text));
     }
     if inputs.is_empty() {
         return Ok(Plan::default());
@@ -156,6 +159,16 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     };
     let mut update = command(tool);
     update.args(["update", "--apply", "--freeze", "--format=json"]);
+    let policy = configs.iter().min_by_key(|(path, _)| {
+        CONFIGS
+            .iter()
+            .position(|name| path.file_name().is_some_and(|f| f == *name))
+    });
+    if let Some((path, _)) = policy {
+        let mut arg = std::ffi::OsString::from("--config-file=");
+        arg.push(root.join(path));
+        update.arg(arg);
+    }
     let now = crate::duration::process_now();
     if let Some(deadline) = cutoff(opts)? {
         let day = 86_400_000_000_000_i128;
@@ -190,6 +203,10 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         }
     }
     let mut plan = Plan::default();
+    // The policy chose these pins: stop if it changes before they are written.
+    for (path, text) in configs {
+        plan.edit(root, &path, text.clone(), text);
+    }
     for (path, before) in inputs {
         let copy = work.join(&path);
         let updated = std::fs::read_to_string(&copy)?;

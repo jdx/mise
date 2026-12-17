@@ -543,7 +543,8 @@ workflows and composite actions. This explicit provider uses
 pins, choose releases and write commit SHAs with version comments.
 It honors the `update` policy in the project's `.github/arbitre.yaml`
 (or `.github/arbitre.yml`), and reads the older `jactionlint.yaml` name
-when no arbitre file exists. If the repository
+when no arbitre file exists. The policy file must not be a symlink, and
+the upgrade stops if it changes before mise writes the new pins. If the repository
 tracks `.github/workflows/actions.lock`, mise also runs GitHub's standalone
 `gh-actions-lock` to refresh and verify it while preserving SHA pins.
 
@@ -561,9 +562,11 @@ for that repository. arbitre takes release ages in whole days, so
 mise rounds up. Unverified references stop the upgrade. A preview
 runs the resolver in a temporary repository and leaves your files alone.
 
+::: warning
 arbitre is the new name of jactionlint. When only `jactionlint` is
 installed, mise still runs it and prints a deprecation warning; run
 `mise use arbitre` to switch.
+:::
 
 ### Upgrade another ecosystem
 
