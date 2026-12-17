@@ -40,7 +40,7 @@ missing=$(awk '
     if (platform != "" && platform !~ /^windows/ && !has_tree) print platform
   }
 ' mise.lock)
-assert "printf '%s' \"$missing\"" ""
+assert_empty "printf '%s' \"$missing\""
 
 trees=$(grep '^tree = ' mise.lock | sort)
 # Trees from mise-versions' lists, when it has them, are the same ones.
