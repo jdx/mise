@@ -111,6 +111,13 @@ also updates the request in mise.toml to match.
   only`, or `none`. A locked install may check only the recorded checksum
   (see `locked_verify_provenance`). Combine with `--json` for one object
   per platform entry.
+- **`--verify`** — Record a digest of each tool's installed files for verifying installs
+
+  For each platform, downloads and unpacks the locked artifacts and records
+  the digest of the files an install there would have, as `tree`. The same
+  as the `verify_installs` setting, for this run; see
+  <https://mise.jdx.dev/dev-tools/mise-lock.html#verifying-installed-tools>.
+  Experimental: needs `experimental = true`.
 - **`-h --help`** — Print help
 
 ## Examples

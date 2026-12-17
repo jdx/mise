@@ -466,10 +466,14 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
             warn!("could not record the use of {}: {err:#}", tv.style());
         }
         // Nothing was installed. With install verification on, every
-        // installed version comes through here, and is not to be reported
-        // (or passed to hooks) as installed.
-        tv.install_satisfied = Some(true);
+        // installed version comes through here to be checked, and is not to
+        // be reported (or passed to hooks) as installed. Without it, one that
+        // comes through was asked for by name, and is reported as before.
+        if install_tree::enabled(ctx.verify) {
+            tv.install_satisfied = Some(true);
+        }
         if let Some((script, true)) = tv.request.options().postinstall() {
+            tv.install_satisfied = Some(true);
             ctx.pr
                 .set_message("running custom postinstall hook".to_string());
             backend.run_postinstall_hook(&ctx, &tv, script).await?;

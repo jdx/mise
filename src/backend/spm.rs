@@ -241,7 +241,7 @@ impl Backend for SPMBackend {
         // A bundle with no binary for this target is not what gets installed there, and
         // a locked checksum would stop install from building it from source instead.
         let (bundle_url, bundle_headers) = artifactbundle_download(&provider, &asset).await?;
-        let tmp = tempfile::tempdir()?;
+        let tmp = super::lock_scratch::download_dir()?;
         let download_path = tmp.path().join(&asset.name);
         HTTP.download_file_with_headers(&bundle_url, &download_path, &bundle_headers, None)
             .await?;

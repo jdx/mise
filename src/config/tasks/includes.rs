@@ -1,0 +1,816 @@
+use crate::config::config_file::ConfigFile;
+use crate::config::settings::Settings;
+use crate::file::display_path;
+use crate::remote_source::RemoteSource;
+use crate::task::Task;
+use crate::task::task_file_providers::{
+    OCI_INCLUDE_PREFIX, TaskFileArtifact, TaskFileProvidersBuilder, ZIP_INCLUDE_PREFIX,
+    validate_remote_git_path,
+};
+use crate::tera::{contains_template_syntax, render_str};
+use crate::{dirs, env, file};
+use dashmap::DashMap;
+use eyre::{Result, bail, eyre};
+use itertools::Itertools;
+use path_absolutize::Absolutize;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::LazyLock as Lazy;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::OnceCell;
+use walkdir::WalkDir;
+
+use super::definitions::{
+    ResolvedTaskConfig, TaskDefinitions, cascaded_task_config_for_dir, resolve_task_template,
+};
+use super::include_glob::{expand_bounded_task_include, expand_task_include, is_glob_pattern};
+use super::trust::{
+    note_remote_include_skipped, path_is_spelled_in_dir, safe_mode_task_include_bounds,
+    skip_task_file_outside, task_include_needs_trust, trust_check_task_include,
+};
+use super::{RenderedTaskCache, TaskFileLoad, load_task_file, rendered_task_cache_key};
+use crate::config::filenames::TOML_CONFIG_MATCHERS;
+use crate::config::global_config::{global_config_files, is_global_config};
+use crate::config::trust::{skip_untrusted_path_because, untrusted_reason};
+use crate::config::{Config, ConfigMap, configs_at_root};
+
+type RemoteTaskIncludeKey = (String, Option<String>);
+
+type RemoteTaskIncludeArtifacts = DashMap<RemoteTaskIncludeKey, Arc<OnceCell<TaskFileArtifact>>>;
+
+static REMOTE_TASK_INCLUDE_ARTIFACTS: Lazy<RemoteTaskIncludeArtifacts> = Lazy::new(DashMap::new);
+
+pub(crate) fn take_remote_task_include_artifacts() -> Vec<Arc<OnceCell<TaskFileArtifact>>> {
+    let keys = REMOTE_TASK_INCLUDE_ARTIFACTS
+        .iter()
+        .map(|entry| entry.key().clone())
+        .collect_vec();
+    keys.into_iter()
+        .filter_map(|key| {
+            REMOTE_TASK_INCLUDE_ARTIFACTS
+                .remove(&key)
+                .map(|(_, artifact)| artifact)
+        })
+        .collect()
+}
+
+pub(crate) fn default_task_includes() -> Vec<String> {
+    vec![
+        "mise-tasks".to_string(),
+        ".mise-tasks".to_string(),
+        ".mise/tasks".to_string(),
+        ".config/mise/tasks".to_string(),
+        "mise/tasks".to_string(),
+    ]
+}
+
+/// The default task directories of the user-global scope.
+///
+/// With a global config file, these are the default task directories at
+/// `MISE_GLOBAL_CONFIG_ROOT` plus `$MISE_CONFIG_DIR/tasks`, which
+/// `.config/mise/tasks` covers only when the config directory is the default
+/// `~/.config/mise`. Without one, only `$MISE_CONFIG_DIR/tasks` is global: the
+/// other directories at that root belong to the local walk, which applies the
+/// `task_config` of a config there such as `~/mise.toml`.
+pub(super) fn user_global_task_includes(has_config: bool) -> Vec<String> {
+    let global_tasks = dirs::CONFIG.join("tasks");
+    // The path is a literal directory, so escape any glob metacharacters in it.
+    let global_include = glob::Pattern::escape(&global_tasks.to_string_lossy());
+    if !has_config {
+        return vec![global_include];
+    }
+    let mut includes = default_task_includes();
+    if global_tasks != env::MISE_GLOBAL_CONFIG_ROOT.join(".config/mise/tasks") {
+        includes.push(global_include);
+    }
+    includes
+}
+
+/// Whether `task_dir` is one of the default task directories at `MISE_GLOBAL_CONFIG_ROOT` that the
+/// user-global scope loads its tasks from, by the rule of [`user_global_task_includes`]: with a
+/// global config file, `~/mise-tasks` and the rest hold global tasks.
+pub(super) fn is_user_global_task_dir(task_dir: &Path) -> bool {
+    let has_config = global_config_files().iter().any(|path| path.is_file());
+    user_global_task_includes(has_config)
+        .iter()
+        .map(Path::new)
+        .filter(|include| include.is_relative())
+        .any(|include| {
+            path_is_spelled_in_dir(task_dir, &env::MISE_GLOBAL_CONFIG_ROOT.join(include))
+        })
+}
+
+pub(super) struct LoadTaskIncludesOptions<'a> {
+    pub(super) monorepo_cf: Option<&'a Arc<dyn ConfigFile>>,
+    pub(super) require_trust: bool,
+    pub(super) rendered_file_tasks: Option<&'a mut RenderedTaskCache>,
+    pub(super) excludes: &'a [PathBuf],
+    /// See [`safe_mode_task_include_bounds`].
+    pub(super) bounds: Option<&'a [PathBuf]>,
+    /// Whether the user's own config reached these files: global or system config's
+    /// includes, or a global task directory. Set before the tasks render, so they render as
+    /// the user's own tasks (see `Task::is_operators`).
+    pub(super) global: bool,
+}
+
+/// Whether task discovery skips `path`: it is under `excludes` or the `task.disable_paths` setting.
+pub fn is_task_path_excluded(path: &Path, excludes: &[PathBuf]) -> bool {
+    Settings::get()
+        .task
+        .disable_paths
+        .iter()
+        .chain(excludes)
+        .any(|exclude| file::path_starts_with_resolved(path, exclude))
+}
+
+/// [`is_task_path_excluded`] by the paths as written, without following links, so that whatever
+/// is below such a path is excluded as well. A `..` behind the exclude can lead out of it, as in
+/// `vendor/../shared`, and such a path is not below it.
+pub(super) fn is_task_path_excluded_as_written(path: &Path, excludes: &[PathBuf]) -> bool {
+    Settings::get()
+        .task
+        .disable_paths
+        .iter()
+        .chain(excludes)
+        .any(|exclude| file::path_stays_within(path, exclude))
+}
+
+/// Most entries one task directory walk may visit. Links are followed, and links
+/// that keep leading forward into the same directories (or one into `/sys`)
+/// give a small checkout an exponential number of paths, which walkdir's loop
+/// check never sees because no link leads back to its own parent.
+pub(crate) const TASK_DIR_ENTRY_LIMIT: usize = 100_000;
+
+pub(super) fn collect_task_files(root: &Path, excludes: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    collect_task_files_within(root, excludes, None)
+}
+
+/// [`collect_task_files`] that does not follow a link below `root` to a directory outside
+/// `bounds` (see [`safe_mode_task_include_bounds`]): safe mode would skip every file in it, and
+/// walking it first can take long or fail on a folder that is not the project's. The caller
+/// checks `root` itself.
+pub(crate) fn collect_task_files_within(
+    root: &Path,
+    excludes: &[PathBuf],
+    bounds: Option<&[PathBuf]>,
+) -> Result<Vec<PathBuf>> {
+    collect_task_files_with_limit(root, excludes, bounds, TASK_DIR_ENTRY_LIMIT)
+}
+
+/// Whether the task directory walk leaves out `path`, an entry below its root, and everything
+/// below it: a hidden entry, one under `excludes`, or a link to a directory outside `bounds`.
+/// `is_symlinked_dir` says `path` is a link that resolves to a directory.
+pub(crate) fn task_walk_skips_entry(
+    path: &Path,
+    is_symlinked_dir: bool,
+    excludes: &[PathBuf],
+    bounds: Option<&[PathBuf]>,
+) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+        || excludes
+            .iter()
+            .any(|exclude| file::path_starts_with_resolved(path, exclude))
+        // Only a link leaves the directory it is in: below a directory that stays inside the
+        // bounds, anything else does too.
+        || (is_symlinked_dir && skip_task_file_outside(path, bounds))
+}
+
+fn collect_task_files_with_limit(
+    root: &Path,
+    excludes: &[PathBuf],
+    bounds: Option<&[PathBuf]>,
+    limit: usize,
+) -> Result<Vec<PathBuf>> {
+    let walk = WalkDir::new(root)
+        .follow_links(true)
+        .into_iter()
+        // skip hidden directories (if the root is hidden that's ok)
+        .filter_entry(|entry| {
+            entry.path() == root
+                || !task_walk_skips_entry(
+                    entry.path(),
+                    entry.path_is_symlink() && entry.file_type().is_dir(),
+                    excludes,
+                    bounds,
+                )
+        });
+    let mut files = vec![];
+    for (visited, entry) in walk.enumerate() {
+        if visited >= limit {
+            bail!(
+                "task directory {} has more than {limit} entries; check it for symlinks that reach the same directories many times",
+                display_path(root)
+            );
+        }
+        match entry {
+            Ok(entry) if entry.file_type().is_file() => files.push(entry.path().to_path_buf()),
+            Ok(_) => {}
+            Err(err)
+                if err
+                    .io_error()
+                    .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                debug!("skipping missing task entry: {err}");
+            }
+            // Losing nothing by skipping: walkdir reports this only when a link resolves to a
+            // directory already on the walk stack, so everything under it has been visited
+            // through the real path. A permission or I/O error is not like that -- a whole
+            // subtree goes unseen -- so those stay fatal. One `mise-tasks/current -> mise-tasks`
+            // used to fail every task command, including tasks defined in `mise.toml` that
+            // involve no file at all.
+            Err(err) if err.loop_ancestor().is_some() => {
+                debug!("skipping task path that links back into itself: {err}");
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(files)
+}
+
+/// A file that a task include selects, with what it needs before it loads.
+pub(super) struct TaskIncludeFile {
+    pub(super) path: PathBuf,
+    require_trust: bool,
+}
+
+impl TaskIncludeFile {
+    /// See [`task_include_needs_trust`]. Decided as the file is about to load, so a file
+    /// over the size limit fails no sooner than it would load.
+    pub(super) fn needs_trust(&self) -> Result<bool> {
+        task_include_needs_trust(&self.path, self.require_trust)
+    }
+
+    /// Whether the file may load. An untrusted one fails, unless this command skips untrusted
+    /// config ([`skip_untrusted_configs`]): then it is skipped like a config file, and the
+    /// tasks of the trusted files still load.
+    fn trust_check(&self) -> Result<bool> {
+        let Err(err) = trust_check_task_include(&self.path, self.require_trust) else {
+            return Ok(true);
+        };
+        let skipped =
+            untrusted_reason(&err).is_some_and(|why| skip_untrusted_path_because(&self.path, why));
+        if skipped { Ok(false) } else { Err(err) }
+    }
+}
+
+/// The files of one task include path, in the order they load.
+struct TaskIncludeFiles {
+    toml_files: Vec<TaskIncludeFile>,
+    scripts: Vec<TaskIncludeFile>,
+}
+
+/// The TOML task files and the scripts that the include path `root` selects: `root` itself if
+/// it is a TOML file, or the TOML files and executables below it if it is a directory. Nothing
+/// that `excludes` or `task.disable_paths` excludes, that resolves outside `bounds`, that is
+/// below a hidden directory, or that is named like a mise config. `require_trust` is the
+/// include plan's (see [`TaskIncludePlan`]); each file's own decision also counts the size
+/// limit and global task directories, which vouch for themselves.
+fn select_task_include_files(
+    root: &Path,
+    excludes: &[PathBuf],
+    bounds: Option<&[PathBuf]>,
+    require_trust: bool,
+) -> Result<TaskIncludeFiles> {
+    let include_file = |path: PathBuf| TaskIncludeFile {
+        path,
+        require_trust,
+    };
+    let (toml_files, scripts): (Vec<_>, Vec<_>) =
+        list_task_include_files(root, excludes, bounds, TASK_DIR_ENTRY_LIMIT, |_| true)?
+            .into_iter()
+            .partition(|p| is_task_toml(p));
+    Ok(TaskIncludeFiles {
+        toml_files: toml_files.into_iter().map(include_file).collect(),
+        scripts: scripts.into_iter().map(include_file).collect(),
+    })
+}
+
+/// The TOML task files of [`select_task_include_files`], with no script opened to see whether
+/// it is one. The walk visits at most `limit` entries and fails where discovery's would.
+pub(super) fn select_task_include_toml_files(
+    root: &Path,
+    excludes: &[PathBuf],
+    bounds: Option<&[PathBuf]>,
+    require_trust: bool,
+    limit: usize,
+) -> Result<Vec<TaskIncludeFile>> {
+    Ok(
+        list_task_include_files(root, excludes, bounds, limit, is_task_toml)?
+            .into_iter()
+            .map(|path| TaskIncludeFile {
+                path,
+                require_trust,
+            })
+            .collect(),
+    )
+}
+
+/// Whether [`select_task_include_files`] lists `path`, an absolute path, among the scripts of
+/// the include path `root`. Only `path` and the directories it is in are looked at, so no other
+/// file in the directory is read: a large one is not walked, and on Windows no other file is
+/// opened to look for a shebang. `path` is judged by the walk's own filters, so it counts only
+/// where the walk would reach it.
+pub(super) fn task_include_selects_script(
+    root: &Path,
+    path: &Path,
+    excludes: &[PathBuf],
+    bounds: Option<&[PathBuf]>,
+) -> bool {
+    if is_task_path_excluded(root, excludes)
+        || skip_task_file_outside(root, bounds)
+        || !root.is_dir()
+        || is_task_toml(path)
+        || !path.is_file()
+    {
+        return false;
+    }
+    let Ok(relative) = root.absolutize().map_err(|_| ()).and_then(|root| {
+        path.strip_prefix(root)
+            .map(Path::to_path_buf)
+            .map_err(|_| ())
+    }) else {
+        return false;
+    };
+    let Ok(root_dir) = root.canonicalize() else {
+        return false;
+    };
+    let excludes = task_include_dir_excludes(excludes);
+    let components = relative.components().collect::<Vec<_>>();
+    let mut entry = root.to_path_buf();
+    let mut dirs = vec![root_dir];
+    for (i, component) in components.iter().enumerate() {
+        let Component::Normal(name) = component else {
+            return false;
+        };
+        entry.push(name);
+        let is_dir = i + 1 < components.len();
+        let is_link = entry
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink());
+        if task_walk_skips_entry(&entry, is_link && is_dir, &excludes, bounds) {
+            return false;
+        }
+        if is_dir {
+            // The walk does not descend a link back into a directory it is already in.
+            let Ok(dir) = entry.canonicalize() else {
+                return false;
+            };
+            if dirs.contains(&dir) {
+                return false;
+            }
+            dirs.push(dir);
+        }
+    }
+    !components.is_empty() && task_include_file_kept(root, &entry, bounds)
+}
+
+fn is_task_toml(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "toml")
+}
+
+/// `excludes` and the `task.disable_paths` setting, which a task directory walk skips.
+fn task_include_dir_excludes(excludes: &[PathBuf]) -> Vec<PathBuf> {
+    Settings::get()
+        .task
+        .disable_paths
+        .iter()
+        .chain(excludes)
+        .cloned()
+        .collect()
+}
+
+/// Whether a file the walk of the task include directory `root` found is a task file: one that
+/// resolves inside `bounds`, and a TOML file not named like a mise config or an executable.
+fn task_include_file_kept(root: &Path, path: &Path, bounds: Option<&[PathBuf]>) -> bool {
+    // Where a file resolves is checked first: on Windows, `is_executable` opens a file with no
+    // known extension to look for a shebang, and one outside the project is not to be read.
+    !skip_task_file_outside(path, bounds)
+        && match is_task_toml(path) {
+            true => !is_mise_config_file_in_task_include(root, path),
+            false => file::is_executable(path),
+        }
+}
+
+/// The files [`select_task_include_files`] selects, in load order, of those `wanted` keeps.
+/// `wanted` is asked first, so a file it drops is never opened. A directory walk visits at most
+/// `limit` entries, [`TASK_DIR_ENTRY_LIMIT`] outside tests.
+fn list_task_include_files(
+    root: &Path,
+    excludes: &[PathBuf],
+    bounds: Option<&[PathBuf]>,
+    limit: usize,
+    wanted: impl Fn(&Path) -> bool,
+) -> Result<Vec<PathBuf>> {
+    if is_task_path_excluded(root, excludes) || skip_task_file_outside(root, bounds) {
+        return Ok(vec![]);
+    }
+    if root.is_file() && is_task_toml(root) {
+        return Ok(vec![root.to_path_buf()]);
+    }
+    if !root.is_dir() {
+        return Ok(vec![]);
+    }
+    Ok(
+        collect_task_files_with_limit(root, &task_include_dir_excludes(excludes), bounds, limit)?
+            .into_iter()
+            .filter(|p| wanted(p) && task_include_file_kept(root, p, bounds))
+            .collect(),
+    )
+}
+
+pub(super) async fn load_tasks_includes(
+    config: &Arc<Config>,
+    root: &Path,
+    config_root: &Path,
+    task_config: &ResolvedTaskConfig,
+    templates: &TaskDefinitions,
+    options: LoadTaskIncludesOptions<'_>,
+) -> Result<Vec<Task>> {
+    let LoadTaskIncludesOptions {
+        monorepo_cf,
+        require_trust,
+        mut rendered_file_tasks,
+        excludes,
+        bounds,
+        global,
+    } = options;
+    let TaskIncludeFiles {
+        toml_files,
+        scripts,
+    } = select_task_include_files(root, excludes, bounds, require_trust)?;
+    let mut tasks = vec![];
+    for toml_file in toml_files {
+        if !toml_file.trust_check()? {
+            continue;
+        }
+        tasks.extend(
+            load_task_file(
+                config,
+                &toml_file.path,
+                config_root,
+                task_config,
+                templates,
+                TaskFileLoad {
+                    monorepo_cf,
+                    rendered_file_tasks: rendered_file_tasks.as_deref_mut(),
+                    global,
+                },
+            )
+            .await?,
+        );
+    }
+    let root = Arc::new(root.to_path_buf());
+    let config_root = Arc::new(config_root.to_path_buf());
+    for script in scripts {
+        let root = root.clone();
+        let config_root = config_root.clone();
+        let config = config.clone();
+        if !script.trust_check()? {
+            continue;
+        }
+        let path = script.path;
+        let mut task =
+            Task::from_path_unrendered_with_cf(&path, &root, &config_root, monorepo_cf.cloned())?;
+        if let Err(err) = resolve_task_template(&mut task, templates) {
+            if monorepo_cf.is_some() {
+                warn!(
+                    "Failed to resolve task {} in {}: {err:#}. Task will not be available.",
+                    task.name,
+                    display_path(&path)
+                );
+                continue;
+            } else {
+                return Err(err);
+            }
+        }
+        task.global = global;
+        let cache_key = rendered_task_cache_key(&task);
+        if let Some(cached) = rendered_file_tasks
+            .as_deref()
+            .and_then(|cache| cache.get(&cache_key))
+        {
+            tasks.push(cached.clone());
+            continue;
+        }
+        if task.shell.is_none() {
+            task.shell = task_config.shell.clone();
+        }
+        if let Err(err) = task.render(&config, &config_root).await {
+            if monorepo_cf.is_some() {
+                warn!(
+                    "Failed to render task {} in {}: {err:#}. Task will not be available.",
+                    task.name,
+                    display_path(&path)
+                );
+                continue;
+            } else {
+                return Err(err);
+            }
+        }
+        if task.dir.is_none()
+            && let Some(ref dir) = task_config.dir
+        {
+            task.dir = Some(if contains_template_syntax(dir) {
+                let mut tera = crate::tera::get_tera(Some(config_root.as_ref()));
+                let tera_ctx = task.tera_ctx(&config).await?;
+                // A broken template stays raw so `Task::dir` reports it for this task only.
+                match render_str(&mut tera, dir, &tera_ctx) {
+                    Ok(rendered) => {
+                        task.dir_rendered = true;
+                        rendered
+                    }
+                    Err(err) => {
+                        debug!("failed to render task_config dir {dir:?}: {err:#}");
+                        dir.clone()
+                    }
+                }
+            } else {
+                dir.clone()
+            });
+        }
+        if let Some(cache) = rendered_file_tasks.as_deref_mut() {
+            cache.insert(cache_key, task.clone());
+        }
+        tasks.push(task);
+    }
+    Ok(tasks)
+}
+
+pub(crate) fn is_mise_config_file_in_task_include(root: &Path, path: &Path) -> bool {
+    let Ok(relative_path) = path.strip_prefix(root) else {
+        return false;
+    };
+    let relative_path = relative_path.to_string_lossy().replace('\\', "/");
+    let file_name = path
+        .file_name()
+        .map(|file_name| file_name.to_string_lossy().replace('\\', "/"));
+    TOML_CONFIG_MATCHERS.iter().any(|matcher| {
+        matcher.is_match(&relative_path) || file_name.as_ref().is_some_and(|f| matcher.is_match(f))
+    })
+}
+
+pub(super) static SKIP_REMOTE_TASK_INCLUDES: AtomicBool = AtomicBool::new(false);
+
+/// Makes task loading skip, from now on in this process, the includes it would fetch from a
+/// remote source. For a command that promises to read only local files, such as
+/// `mise lock --check`.
+pub fn skip_remote_task_includes() {
+    SKIP_REMOTE_TASK_INCLUDES.store(true, Ordering::Relaxed);
+}
+
+/// Includes that are fetched from a remote source instead of read from disk.
+pub(crate) fn is_remote_task_include(include: &str) -> bool {
+    include.starts_with("git::")
+        || include.starts_with(OCI_INCLUDE_PREFIX)
+        || include.starts_with(ZIP_INCLUDE_PREFIX)
+}
+
+pub(super) async fn resolve_oci_url_to_path(oci_url: &str) -> Result<TaskFileArtifact> {
+    let no_cache = Settings::get().task.remote_no_cache.unwrap_or(false);
+    let providers = TaskFileProvidersBuilder::new()
+        .with_cache(!no_cache)
+        .build();
+    let provider = providers
+        .get_provider(oci_url)
+        .ok_or_else(|| eyre!("No provider found for OCI URL: {}", oci_url))?;
+    if !no_cache {
+        return provider.get_local_artifact(oci_url).await;
+    }
+    // Pull a given artifact once per run, even when several configs include it.
+    let pulled = REMOTE_TASK_INCLUDE_ARTIFACTS
+        .entry((oci_url.to_string(), None))
+        .or_insert_with(|| Arc::new(OnceCell::new()))
+        .clone();
+    Ok(pulled
+        .get_or_try_init(|| provider.get_local_artifact(oci_url))
+        .await?
+        .clone())
+}
+
+pub(super) async fn resolve_git_url_to_path(git_url: &str) -> Result<TaskFileArtifact> {
+    let no_cache = Settings::get().task.remote_no_cache.unwrap_or(false);
+    if !no_cache {
+        let task_file_providers = TaskFileProvidersBuilder::new().with_cache(true).build();
+        return match task_file_providers.get_provider(git_url) {
+            Some(provider) => provider.get_local_artifact(git_url).await,
+            None => bail!("No provider found for git URL: {}", git_url),
+        };
+    }
+
+    let source = RemoteSource::parse_git(git_url)
+        .ok_or_else(|| eyre!("No provider found for git URL: {}", git_url))?;
+    let cache_key = (source.url.clone(), source.git_ref.clone());
+    let checkout = REMOTE_TASK_INCLUDE_ARTIFACTS
+        .entry(cache_key)
+        .or_insert_with(|| Arc::new(OnceCell::new()))
+        .clone();
+    let checkout = checkout
+        .get_or_try_init(|| async {
+            let task_file_providers = TaskFileProvidersBuilder::new().with_cache(false).build();
+            let provider = task_file_providers
+                .get_provider(git_url)
+                .ok_or_else(|| eyre!("No provider found for git URL: {}", git_url))?;
+            let artifact = provider.get_local_artifact(git_url).await?;
+            let checkout_path = artifact
+                .cleanup_path()
+                .ok_or_else(|| eyre!("no cleanup path for no-cache Git task include"))?
+                .to_path_buf();
+            Ok::<TaskFileArtifact, eyre::Report>(artifact.with_path(checkout_path))
+        })
+        .await?;
+
+    let artifact = checkout.with_path(checkout.path.join(source.path));
+    validate_remote_git_path(&checkout.path, &artifact.path)?;
+    Ok(artifact)
+}
+
+pub(crate) fn resolve_task_excludes(dir: &Path, patterns: &[String]) -> Vec<PathBuf> {
+    patterns
+        .iter()
+        .flat_map(|pattern| {
+            if is_glob_pattern(pattern) {
+                expand_task_include(dir, pattern)
+            } else {
+                let path = file::replace_path(pattern);
+                if path.is_absolute() {
+                    vec![path]
+                } else {
+                    vec![dir.join(path)]
+                }
+            }
+        })
+        .unique()
+        .collect()
+}
+
+/// The task include patterns of `dir`, the directory they resolve against, whether they
+/// are the defaults, and whether they are global config's: global config declared them,
+/// or they are the defaults where global config sits at `dir`. A project config that
+/// shares `dir` with global config (`~/mise.toml`) declares project includes.
+pub(crate) fn task_include_patterns_for_dir(
+    dir: &Path,
+    config_files: &ConfigMap,
+) -> Result<(Vec<String>, PathBuf, bool, bool)> {
+    let configs = configs_at_root(dir, config_files);
+    let global_at_root = configs.iter().any(|cf| is_global_config(cf.get_path()));
+    let cascaded_task_config =
+        if configs.iter().find_map(|cf| cf.task_config().cascade) == Some(false) {
+            None
+        } else {
+            cascaded_task_config_for_dir(dir, config_files)?
+        };
+
+    // Find the highest-precedence config that has explicit task_config.includes
+    // and resolve paths relative to that config file's directory
+    Ok(configs
+        .iter()
+        .find_map(|cf| match cf.task_config_includes() {
+            Ok(Some(includes)) => Some(Ok({
+                // Resolve relative paths from the config root, not the config file's directory
+                (
+                    includes,
+                    cf.config_root(),
+                    false,
+                    is_global_config(cf.get_path()),
+                )
+            })),
+            Ok(None) => None,
+            Err(err) => Some(Err(err)),
+        })
+        .transpose()?
+        .or_else(|| {
+            cascaded_task_config.and_then(|tc| {
+                tc.task_config
+                    .includes
+                    .map(|includes| (includes, tc.includes_root, false, false))
+            })
+        })
+        .unwrap_or_else(|| {
+            // Default includes should be resolved relative to the search directory
+            (
+                default_task_includes(),
+                dir.to_path_buf(),
+                true,
+                global_at_root,
+            )
+        }))
+}
+
+pub fn task_includes_for_dir(dir: &Path, config_files: &ConfigMap) -> Result<Vec<PathBuf>> {
+    Ok(task_includes_and_bounds_for_dir(dir, config_files)?.0)
+}
+
+/// [`task_includes_for_dir`], with the [`safe_mode_task_include_bounds`] that the files
+/// found below them must stay inside (see [`skip_task_file_outside`]).
+pub fn task_includes_and_bounds_for_dir(
+    dir: &Path,
+    config_files: &ConfigMap,
+) -> Result<(Vec<PathBuf>, Option<Vec<PathBuf>>)> {
+    let (includes, resolve_dir, _, is_global) = task_include_patterns_for_dir(dir, config_files)?;
+    let bounds = safe_mode_task_include_bounds(&resolve_dir, is_global, config_files);
+    // An excluded include is dropped before anything walks it, and safe mode did not skip it:
+    // it contributes no tasks either way, so it must not stop `mise prune` or `mise lock`. A
+    // broken `excludes` is reported where the tasks load.
+    let excludes = task_excludes_for_dir(dir, config_files).unwrap_or_default();
+
+    let includes = includes
+        .into_iter()
+        .flat_map(|p| {
+            // Git URLs are handled by load_file_tasks, not here
+            if is_remote_task_include(&p) {
+                note_remote_include_skipped(&p, bounds.as_deref());
+                return vec![];
+            }
+            expand_bounded_task_include(&resolve_dir, &p, &excludes, bounds.as_deref())
+        })
+        .filter(|p| {
+            !is_task_path_excluded(p, &excludes) && !skip_task_file_outside(p, bounds.as_deref())
+        })
+        .unique()
+        .collect::<Vec<_>>();
+    Ok((includes, bounds))
+}
+
+pub fn task_excludes_for_dir(dir: &Path, config_files: &ConfigMap) -> Result<Vec<PathBuf>> {
+    let configs = configs_at_root(dir, config_files);
+    let cascaded_task_config =
+        if configs.iter().find_map(|cf| cf.task_config().cascade) == Some(false) {
+            None
+        } else {
+            cascaded_task_config_for_dir(dir, config_files)?
+        };
+    let (excludes, resolve_dir) = configs
+        .iter()
+        .find_map(|cf| match cf.task_config_excludes() {
+            Ok(Some(excludes)) => Some(Ok((excludes, cf.config_root()))),
+            Ok(None) => None,
+            Err(err) => Some(Err(err)),
+        })
+        .transpose()?
+        .or_else(|| {
+            cascaded_task_config.and_then(|tc| {
+                tc.task_config
+                    .excludes
+                    .map(|excludes| (excludes, tc.excludes_root))
+            })
+        })
+        .unwrap_or_default();
+    Ok(resolve_task_excludes(&resolve_dir, &excludes))
+}
+
+/// Returns the directory where a new file task should be created.
+///
+/// Existing directories are selected in effective `task_config.includes` order. When the
+/// built-in defaults are in use and none exist yet, the first default path is returned so the
+/// caller can create it. Explicit includes must contain an existing directory because a missing
+/// path cannot be distinguished from a task file.
+pub(crate) fn task_creation_dir_for_dir(dir: &Path, config_files: &ConfigMap) -> Result<PathBuf> {
+    let (includes, resolve_dir, uses_defaults, is_global) =
+        task_include_patterns_for_dir(dir, config_files)?;
+    let bounds = safe_mode_task_include_bounds(&resolve_dir, is_global, config_files);
+    let default_create_dir = if uses_defaults {
+        includes
+            .first()
+            .map(|include| resolve_dir.join(file::replace_path(include)))
+    } else {
+        None
+    };
+    if let Some(path) = includes
+        .iter()
+        .filter(|include| !is_remote_task_include(include))
+        .flat_map(|include| {
+            expand_bounded_task_include(&resolve_dir, include, &[], bounds.as_deref())
+        })
+        .filter(|path| !skip_task_file_outside(path, bounds.as_deref()))
+        .find(|path| path.is_dir())
+    {
+        return Ok(path);
+    }
+    if let Some(dir) = default_create_dir {
+        return Ok(dir);
+    }
+    bail!("task includes do not contain an existing directory where a file task can be created")
+}
+
+#[cfg(test)]
+mod remote_task_include_tests {
+    use super::*;
+
+    #[test]
+    fn take_remote_task_include_artifacts_drains_cache() {
+        drop(take_remote_task_include_artifacts());
+        REMOTE_TASK_INCLUDE_ARTIFACTS.insert(
+            ("https://example.test/repo.git".into(), None),
+            Arc::new(OnceCell::new()),
+        );
+
+        let artifacts = take_remote_task_include_artifacts();
+
+        assert!(REMOTE_TASK_INCLUDE_ARTIFACTS.is_empty());
+        assert_eq!(artifacts.len(), 1);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests;

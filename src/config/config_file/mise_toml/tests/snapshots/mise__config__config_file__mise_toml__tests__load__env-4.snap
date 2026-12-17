@@ -1,0 +1,64 @@
+---
+source: src/config/config_file/mise_toml/tests/load.rs
+expression: cf
+---
+MiseToml(~/cwd/.test.mise.toml): ToolRequestSet: <empty> {
+    min_version: MinVersionSpec {
+        hard: Some(
+            Ideal(
+                SemVer {
+                    major: 2024,
+                    minor: 1,
+                    patch: 1,
+                    pre_rel: None,
+                    meta: None,
+                },
+            ),
+        ),
+        soft: None,
+    },
+    env: [
+        Val(
+            "foo",
+            "bar",
+            EnvDirectiveOptions {
+                tools: false,
+                position: Prepend,
+                redact: None,
+                required: False,
+                expand: false,
+                find_up: false,
+                prompt: None,
+                rendered: No,
+            },
+        ),
+        Val(
+            "foo2",
+            "qux\\nquux",
+            EnvDirectiveOptions {
+                tools: false,
+                position: Prepend,
+                redact: None,
+                required: False,
+                expand: false,
+                find_up: false,
+                prompt: None,
+                rendered: No,
+            },
+        ),
+        Val(
+            "foo3",
+            "qux\nquux",
+            EnvDirectiveOptions {
+                tools: false,
+                position: Prepend,
+                redact: None,
+                required: False,
+                expand: false,
+                find_up: false,
+                prompt: None,
+                rendered: No,
+            },
+        ),
+    ],
+}
