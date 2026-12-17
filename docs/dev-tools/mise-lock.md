@@ -901,9 +901,10 @@ digest again.
 
 Some tools are not covered and are reported as not verified:
 
-- Backends other than `github`. Release-archive backends such as `aqua`, `http`
-  and `packslip` are planned; package-manager backends such as `npm` and
-  `pipx` and source builds can't be checked this way.
+- Backends other than `github`, `gitlab` and `forgejo`. Release-archive
+  backends such as `aqua`, `http` and `packslip` are planned; package-manager
+  backends such as `npm` and `pipx` and source builds can't be checked this
+  way.
 - Tools with a `postinstall` hook, since the hook changes the files.
 - Windows, and Windows entries in `mise.lock`.
 - Entries locked with the deprecated

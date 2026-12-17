@@ -1029,36 +1029,13 @@ fn slsa_signer_missing_error(tv: &ToolVersion) -> eyre::Report {
     )
 }
 
-/// The name a GitLab release link is downloaded as, which decides how it is
-/// installed. A link's name is free text, such as `for Linux x86_64`, so when it
-/// does not say what kind of file the link is and the file name in its URL does,
-/// the URL's is used. Assets are still matched by the link's name.
-fn gitlab_download_name(link_name: &str, url: &str) -> String {
-    if names_file_type(link_name) {
-        return link_name.to_string();
-    }
-    let url_name = get_filename_from_url(url);
-    if names_file_type(&url_name) {
-        url_name
-    } else {
-        link_name.to_string()
-    }
-}
-
-/// Whether the extension of `name` is an archive, a compressed file, or an
-/// executable that needs its extension to run.
-fn names_file_type(name: &str) -> bool {
-    if file::ExtractionFormat::from_file_name(name) != file::ExtractionFormat::Raw {
-        return true;
-    }
-    Path::new(name)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            ["exe", "bat", "cmd", "ps1", "sh", "appimage"]
-                .iter()
-                .any(|known| ext.eq_ignore_ascii_case(known))
-        })
+/// The name a GitLab or Forgejo asset is downloaded as. `mise lock` names each
+/// locked artifact after the last part of its URL, and a locked install already
+/// does the same (`locked_primary`). Using that name on a first install too
+/// means the install, `mise lock` and a later locked install unpack the same
+/// files. Assets are still matched by the release's own name.
+fn forge_download_name(url: &str) -> String {
+    get_filename_from_url(url)
 }
 
 /// A tool that names its SLSA signer has asked for that check, so a release
@@ -1905,12 +1882,11 @@ impl Backend for UnifiedGitBackend {
             .collect())
     }
 
-    /// GitHub only: an install names each download after its release asset,
-    /// which is the last part of the URL mise.lock records, so `mise lock` can
-    /// name it the same and unpack it the same. A GitLab or Forgejo release
-    /// link has a name of its own.
+    /// GitHub, GitLab and Forgejo: an install names each download after the
+    /// last part of the URL mise.lock records, so `mise lock` can name it the
+    /// same and unpack it the same.
     fn records_install_tree(&self, _tv: &ToolVersion) -> bool {
-        !self.is_gitlab() && !self.is_forgejo()
+        true
     }
 
     fn unpack_artifacts(
@@ -3597,7 +3573,7 @@ impl UnifiedGitBackend {
                 .await?;
 
             return Ok(ReleaseAsset {
-                name: gitlab_download_name(&asset.name, &asset.direct_asset_url),
+                name: forge_download_name(&asset.direct_asset_url),
                 url: asset.direct_asset_url.clone(),
                 url_api: asset.url,
                 digest,
@@ -3635,7 +3611,7 @@ impl UnifiedGitBackend {
             .await?;
 
         Ok(ReleaseAsset {
-            name: gitlab_download_name(&asset.name, &asset.direct_asset_url),
+            name: forge_download_name(&asset.direct_asset_url),
             url: asset.direct_asset_url.clone(),
             url_api: asset.url.clone(),
             digest,
@@ -3714,7 +3690,7 @@ impl UnifiedGitBackend {
                 .await?;
 
             return Ok(ReleaseAsset {
-                name: asset.name,
+                name: forge_download_name(&asset.browser_download_url),
                 url: asset.browser_download_url,
                 url_api: asset_url_api(&asset.uuid),
                 digest,
@@ -3752,7 +3728,7 @@ impl UnifiedGitBackend {
             .await?;
 
         Ok(ReleaseAsset {
-            name: asset.name.clone(),
+            name: forge_download_name(&asset.browser_download_url),
             url: asset.browser_download_url.clone(),
             url_api: asset_url_api(&asset.uuid),
             digest,
@@ -7423,32 +7399,34 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
     }
 
     #[test]
-    fn test_gitlab_download_name_follows_url_when_link_name_has_no_file_type() {
-        let base = "https://gitlab.com/o/r/-/releases/1.0/downloads";
-        for (link_name, file, expected) in [
-            ("for Linux x86_64", "tool-linux.tar.gz", "tool-linux.tar.gz"),
-            (
-                "for MacOS x86_64 (tar.gz)",
-                "tool-macos.tar.gz",
-                "tool-macos.tar.gz",
+    fn test_forge_download_name_is_the_url_filename() {
+        let gitlab = "https://gitlab.com/o/r/-/releases/1.0/downloads";
+        assert_eq!(
+            forge_download_name(&format!("{gitlab}/tool-linux.tar.gz")),
+            "tool-linux.tar.gz"
+        );
+        assert_eq!(
+            forge_download_name(&format!("{gitlab}/download.tar.gz")),
+            "download.tar.gz"
+        );
+        assert_eq!(
+            forge_download_name(&format!("{gitlab}/tool-linux-amd64")),
+            "tool-linux-amd64"
+        );
+        assert_eq!(
+            forge_download_name(
+                "https://codeberg.org/o/r/releases/download/v1.0.0/hello-world-1.0.0.tar.gz"
             ),
-            ("for Windows x86_64", "tool.EXE", "tool.EXE"),
-            ("tool 1.2", "tool-1.2.zip", "tool-1.2.zip"),
-            // the link name already says what the file is
-            ("tool.zip", "download.tar.gz", "tool.zip"),
-            // neither does: the link name stays
-            (
-                "binary: Linux amd64",
-                "tool-linux-amd64",
-                "binary: Linux amd64",
-            ),
-            ("for MacOS x86_64", "tool.dmg", "for MacOS x86_64"),
-        ] {
-            assert_eq!(
-                gitlab_download_name(link_name, &format!("{base}/{file}")),
-                expected,
-                "{link_name}"
-            );
+            "hello-world-1.0.0.tar.gz"
+        );
+    }
+
+    #[test]
+    fn gitlab_and_forgejo_record_install_trees() {
+        for full in ["github:o/r", "gitlab:o/r", "forgejo:o/r"] {
+            let backend = UnifiedGitBackend::from_arg(BackendArg::from(full));
+            let tv = crate::backend::static_helpers::test_tool_version(&backend, "1.0.0", &[]);
+            assert!(backend.records_install_tree(&tv), "{full}");
         }
     }
 
