@@ -325,7 +325,7 @@ in `mise doctor` and `mise outdated`. `mise tool <tool>` shows it as
 <!-- schema: skip -->
 
 ```toml
-deprecated = "jactionlint is an actively maintained fork of actionlint with upstream fixes merged. Run `mise use jactionlint` instead."
+deprecated = "arbitre is an actively maintained fork of actionlint with upstream fixes merged. Run `mise use arbitre` instead."
 ```
 
 ## Minimum backend versions {#minimum-backend-versions}
