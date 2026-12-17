@@ -3578,9 +3578,11 @@ impl Backend for PackslipBackend {
     }
 }
 
-/// The PATH entry for a canonical Packslip command name.
+/// The PATH entry for a canonical Packslip command name, named for the
+/// platform the install is laid out for, so `mise lock` on another host
+/// names a Windows install's commands as an install on Windows does.
 fn bin_link_path(bins_dir: &Path, name: &str) -> PathBuf {
-    if cfg!(windows) {
+    if crate::backend::static_helpers::unpacks_for_windows() {
         bins_dir.join(format!("{name}.exe"))
     } else {
         bins_dir.join(name)
@@ -5937,6 +5939,21 @@ list_identity_prefix = "https://github.com/jdx/packslip/.github/workflows/packsl
             bins_dir.join("tool")
         };
         assert_eq!(bin_link_path(&bins_dir, "tool"), expected);
+    }
+
+    #[test]
+    fn links_bins_under_the_unpack_targets_executable_names() {
+        use crate::backend::static_helpers::for_target;
+        let bins_dir = Path::new("install").join(MISE_BINS_DIR);
+        let target = |platform| PlatformTarget::new(Platform::parse(platform).unwrap());
+        assert_eq!(
+            for_target(&target("windows-x64"), || bin_link_path(&bins_dir, "tool")),
+            bins_dir.join("tool.exe")
+        );
+        assert_eq!(
+            for_target(&target("linux-x64"), || bin_link_path(&bins_dir, "tool")),
+            bins_dir.join("tool")
+        );
     }
 }
 

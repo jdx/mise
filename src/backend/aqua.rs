@@ -4940,7 +4940,8 @@ impl AquaBackend {
                         let name = name.to_lowercase();
                         let new_name = new_name.to_lowercase();
                         name == new_name
-                            || (cfg!(windows) && without_windows_exe_suffix(&name) == new_name)
+                            || (crate::backend::static_helpers::unpacks_for_windows()
+                                && without_windows_exe_suffix(&name) == new_name)
                     }) =>
                     {
                         bail!(
@@ -5220,7 +5221,10 @@ impl AquaBackend {
             return Ok(());
         }
 
-        if link.hard || (cfg!(windows) && link.explicit_link) {
+        // A Windows install copies or hard links; so does `mise lock` laying
+        // one out on another host.
+        let for_windows = crate::backend::static_helpers::unpacks_for_windows();
+        if link.hard || (for_windows && link.explicit_link) {
             if link.dst.is_dir() {
                 return Err(eyre!(
                     "destination is a directory, cannot create hard link: {}",
@@ -5242,7 +5246,7 @@ impl AquaBackend {
             return Ok(());
         }
 
-        if cfg!(windows) {
+        if for_windows {
             file::copy(&link.src, &link.dst)?;
         } else {
             let target = link

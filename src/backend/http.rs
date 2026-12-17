@@ -1088,10 +1088,7 @@ impl HttpBackend {
         file::copy(file_path, &dest_file)?;
 
         file::make_executable(&dest_file)?;
-        #[cfg(windows)]
-        if let Some(interpreter) = opts.windows_script_interpreter() {
-            write_windows_script_launcher(&dest_file, &interpreter)?;
-        }
+        write_windows_script_launcher(&dest_file, opts.windows_script_interpreter())?;
         Ok(ExtractionType::RawFile { filename })
     }
 
@@ -1623,7 +1620,6 @@ impl HttpBackend {
     }
 }
 
-#[cfg(any(windows, test))]
 fn windows_script_launcher(script: &Path, interpreter: &str) -> Result<(PathBuf, String)> {
     ensure_plain_bin_name("windows_script_interpreter", interpreter)?;
     if interpreter.is_empty()
@@ -1650,10 +1646,32 @@ fn windows_script_launcher(script: &Path, interpreter: &str) -> Result<(PathBuf,
     Ok((launcher, body))
 }
 
-#[cfg(windows)]
-fn write_windows_script_launcher(script: &Path, interpreter: &str) -> Result<()> {
-    let (launcher, body) = windows_script_launcher(script, interpreter)?;
+/// Write the `.cmd` launcher a Windows install runs `script` through, when
+/// it has an interpreter and the install is laid out for Windows: on Windows,
+/// and when `mise lock` lays out a Windows install on another host.
+fn write_windows_script_launcher(script: &Path, interpreter: Option<String>) -> Result<()> {
+    let Some(interpreter) =
+        interpreter.filter(|_| crate::backend::static_helpers::unpacks_for_windows())
+    else {
+        return Ok(());
+    };
+    let (launcher, body) = windows_script_launcher(script, &interpreter)?;
     file::write(launcher, body)
+}
+
+/// The file a `.mise-bins` entry for `src` is made from. A Windows entry is a
+/// copy, which cannot dangle, and its source record has to be spelled through
+/// the install path, so only an install laid out for elsewhere resolves the
+/// link; `mise lock` lays out a Windows install as Windows does on any host.
+/// `bin_path = "."` leaves `.` components, which a source record rejects.
+fn mise_bins_source(src: PathBuf) -> PathBuf {
+    if crate::backend::static_helpers::unpacks_for_windows() {
+        src.components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+            .collect::<PathBuf>()
+    } else {
+        dunce::canonicalize(&src).unwrap_or(src)
+    }
 }
 
 /// Returns install-time-only option keys for HTTP backend.
@@ -2285,17 +2303,7 @@ impl HttpBackend {
             };
             // Link the real file: a link through this install's path would dangle for
             // another tool sharing the extraction once this one is uninstalled.
-            // A Windows entry is a copy, which cannot dangle, and its source record has
-            // to be spelled through the install path, so only Unix resolves the link.
-            // `bin_path = "."` leaves `.` components, which a source record rejects.
-            let src = if cfg!(windows) {
-                src.components()
-                    .filter(|c| !matches!(c, std::path::Component::CurDir))
-                    .collect::<PathBuf>()
-            } else {
-                dunce::canonicalize(&src).unwrap_or(src)
-            };
-            wanted.push((bin_name, src));
+            wanted.push((bin_name, mise_bins_source(src)));
         }
 
         // The sources must outlive the rebuild below.
@@ -2546,6 +2554,68 @@ mod tests {
             assert_ne!(launcher, script);
         }
         assert!(windows_script_launcher(Path::new("tool.js"), "node & echo injected").is_err());
+    }
+
+    fn platform_target(platform: &str) -> crate::backend::platform_target::PlatformTarget {
+        crate::backend::platform_target::PlatformTarget::new(
+            crate::platform::Platform::parse(platform).unwrap(),
+        )
+    }
+
+    /// `mise lock` on any host writes the launcher a Windows install has, and
+    /// none for another platform.
+    #[test]
+    fn script_launcher_follows_the_unpack_target() {
+        use crate::backend::static_helpers::for_target;
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("tool.js");
+        std::fs::write(&script, "console.log(1)").unwrap();
+        let launcher = tmp.path().join("tool.js.cmd");
+        for_target(&platform_target("linux-x64"), || {
+            write_windows_script_launcher(&script, Some("node".into()))
+        })
+        .unwrap();
+        assert!(!launcher.exists());
+        for_target(&platform_target("windows-x64"), || {
+            write_windows_script_launcher(&script, None)
+        })
+        .unwrap();
+        assert!(!launcher.exists());
+        for_target(&platform_target("windows-x64"), || {
+            write_windows_script_launcher(&script, Some("node".into()))
+        })
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&launcher).unwrap(),
+            "@echo off\r\nnode \"%~dp0tool.js\" %*\r\n"
+        );
+    }
+
+    /// A Windows install copies a `.mise-bins` entry from the path `bin_path`
+    /// names, link or not, and records that path; `mise lock` on any host does
+    /// the same. Elsewhere the entry links the real file.
+    #[cfg(unix)]
+    #[test]
+    fn mise_bins_source_follows_the_unpack_target() {
+        use crate::backend::static_helpers::for_target;
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("real.exe"), "x").unwrap();
+        std::os::unix::fs::symlink("real.exe", bin.join("foo.exe")).unwrap();
+        let named = tmp.path().join(".").join("bin").join("foo.exe");
+        assert_eq!(
+            for_target(&platform_target("windows-x64"), || mise_bins_source(
+                named.clone()
+            )),
+            bin.join("foo.exe")
+        );
+        assert_eq!(
+            for_target(&platform_target("linux-x64"), || mise_bins_source(
+                named.clone()
+            )),
+            dunce::canonicalize(bin.join("real.exe")).unwrap()
+        );
     }
 
     #[test]
