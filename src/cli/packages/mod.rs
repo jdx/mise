@@ -142,10 +142,10 @@ impl Packages {
             }
         }
         let edit = edit::Edit::prepare(&config, &options, action, &specs, &mut inputs).await?;
-        let mode = if action == edit::Action::Upgrade {
-            Mode::Upgrade
-        } else {
-            Mode::Sync
+        let mode = match action {
+            edit::Action::Upgrade => Mode::Upgrade,
+            edit::Action::Add => Mode::Sync,
+            edit::Action::Remove => Mode::Remove,
         };
         let plan = Plan::prepare(&config, edit.scopes, mode).await?;
         report::preview(&plan, options.dry_run)?;

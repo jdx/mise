@@ -12,6 +12,9 @@ use std::path::Path;
 pub enum Mode {
     /// Reuse a matching group, resolve only new or changed requests.
     Sync,
+    /// A partial removal can leave an unsupported provider. In that case
+    /// retire the old pin without pretending the remaining group is usable.
+    Remove,
     /// Refuse to solve, even on a fresh machine.
     Locked,
     /// Re-solve the complete affected group within its declared constraints.
@@ -60,7 +63,9 @@ impl Plan {
             ensure_enabled()?;
             let file = views.read(config, &scope.path)?;
             let before = scope.locked(file).cloned();
-            let (after, records) = if scope.roots.is_empty() {
+            let (after, records) = if scope.roots.is_empty()
+                || (mode == Mode::Remove && scope.unavailable_provider().is_some())
+            {
                 ensure!(
                     mode != Mode::Locked || before.is_none(),
                     "locked native package group {} changed",
@@ -70,12 +75,17 @@ impl Plan {
             } else {
                 let locked = match mode {
                     Mode::Locked => Some(scope.matching(file)?),
-                    Mode::Sync => before.as_ref().filter(|pin| pin.roots == scope.roots),
+                    Mode::Sync | Mode::Remove => {
+                        before.as_ref().filter(|pin| pin.roots == scope.roots)
+                    }
                     Mode::Upgrade => None,
                 };
                 #[cfg(unix)]
                 let locked = match locked {
-                    Some(pin) if mode == Mode::Sync && !super::conda::same_channel(&pin.group)? => {
+                    Some(pin)
+                        if matches!(mode, Mode::Sync | Mode::Remove)
+                            && !super::conda::same_channel(&pin.group)? =>
+                    {
                         None
                     }
                     other => other,

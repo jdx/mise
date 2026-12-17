@@ -104,6 +104,12 @@ pkg-config --cflags example | xargs cc -fsyntax-only check.c
 SH
   assert_succeed "mise x -- sh compile.sh"
 fi
+# Read-only inspection sees project libraries. A task upgrade must never
+# re-solve the project when the task has no requirements of its own.
+cp mise.lock before-task.lock
+assert_contains "mise pkg ls --task quick" "conda:example"
+assert_fail_contains "mise pkg upgrade --task quick" "no task-specific packages"
+assert_succeed "cmp mise.lock before-task.lock"
 # Aliases select the canonical task and its lock, even for edits.
 mise pkg add --task quick test-lib
 assert_contains "mise pkg ls --task quick" "[tasks.test.packages]"
@@ -235,6 +241,30 @@ assert_succeed "mise lock --check"
 assert_succeed "mise install --locked"
 assert_not_contains "cat mise.lock" "base-lib"
 assert_not_contains "cat mise.toml" "conda:example"
+
+cd "$fixtures"
+# A partial removal can leave an unsupported provider. Retire stale locks,
+# keep remaining declarations, and keep installs fail-closed.
+mkdir partial
+mise --cd partial pkg add example
+cat >>partial/mise.toml <<'TOML'
+"nix:other" = "*"
+"brew:another" = "*"
+TOML
+cp partial/mise.toml partial/before.toml
+cp partial/mise.lock partial/before.lock
+assert_contains "mise --cd partial pkg rm example --dry-run" "unavailable"
+assert_succeed "cmp partial/mise.toml partial/before.toml"
+assert_succeed "cmp partial/mise.lock partial/before.lock"
+assert_contains "mise --cd partial pkg rm example" "unavailable"
+assert_not_contains "cat partial/mise.toml" "example"
+if [[ -f partial/mise.lock ]]; then
+  assert_not_contains "cat partial/mise.lock" "example"
+fi
+assert_fail_contains "mise --cd partial install" "not available"
+assert_succeed "mise --cd partial pkg rm nix:other"
+assert_contains "cat partial/mise.toml" "brew:another"
+assert_succeed "mise --cd partial pkg rm brew:another"
 
 cd "$fixtures/project"
 # The config file determines global scope, even with a project overlay.

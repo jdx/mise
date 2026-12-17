@@ -73,6 +73,13 @@ impl Edit {
         }
         snapshot_task_declarations(task.as_deref().into_iter(), inputs)?;
         if action == Action::Upgrade {
+            if let Some(task) = task.as_deref() {
+                ensure!(
+                    !task.packages.is_empty(),
+                    "task {} has no task-specific packages to upgrade",
+                    task.name
+                );
+            }
             let scope = selected(config, task.as_deref())?
                 .ok_or_else(|| eyre!("no native packages configured"))?;
             for name in specs {

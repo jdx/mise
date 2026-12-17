@@ -85,7 +85,20 @@ pub(in crate::cli) fn preview(plan: &Plan, dry_run: bool) -> Result<()> {
     for change in &plan.changes {
         let before = versions(change.before.as_ref());
         let after = versions(change.after.as_ref());
-        let verb = if dry_run { "Would resolve" } else { "Resolved" };
+        let verb = if let Some(provider) = change.scope.unavailable_provider() {
+            miseprintln!(
+                "Provider {provider} is unavailable. The remaining group cannot be installed."
+            );
+            if dry_run {
+                "Would leave unlocked"
+            } else {
+                "Leaving unlocked"
+            }
+        } else if dry_run {
+            "Would resolve"
+        } else {
+            "Resolved"
+        };
         miseprintln!(
             "{verb} {} in {}",
             change.scope.id,

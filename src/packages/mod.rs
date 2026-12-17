@@ -44,6 +44,13 @@ pub fn ensure_enabled() -> Result<()> {
     crate::config::Settings::get().ensure_experimental(mise_config::experimental::PACKAGES.what)
 }
 
+fn unavailable_provider(key: &str) -> Option<&str> {
+    match key.split_once(':') {
+        Some(("conda", _)) | None => None,
+        Some((provider, _)) => Some(provider),
+    }
+}
+
 /// The tool and library namespaces are separate. An explicit provider on a
 /// root restricts the whole solve, including requests inherited by a task.
 fn requests(roots: &Roots) -> Result<Vec<PackageRequest>> {
@@ -51,13 +58,10 @@ fn requests(roots: &Roots) -> Result<Vec<PackageRequest>> {
         .iter()
         .map(|(key, version)| {
             spec::validate_name(key)?;
-            let name = match key.split_once(':') {
-                Some(("conda", name)) => name,
-                Some((provider, _)) => {
-                    bail!("native package provider {provider} is not available for this group")
-                }
-                None => key,
-            };
+            if let Some(provider) = unavailable_provider(key) {
+                bail!("native package provider {provider} is not available for this group");
+            }
+            let name = package_name(key);
             ensure!(
                 !version.is_empty() && !version.contains(['\n', '\r', '\0']),
                 "invalid package version for {key}"
@@ -139,6 +143,10 @@ impl LockViews {
 }
 
 impl Scope {
+    pub fn unavailable_provider(&self) -> Option<&str> {
+        self.roots.keys().find_map(|key| unavailable_provider(key))
+    }
+
     /// The inherited environment and local overlay can each select a different
     /// lock. Only retire inactive groups belonging to the edited project.
     pub fn retire_removed(config: &Config, file: &Path, groups: &mut Vec<Self>) -> Result<()> {
