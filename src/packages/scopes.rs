@@ -24,7 +24,7 @@ pub async fn lock_scopes(config: &Config, global: bool, local: bool) -> Result<V
         // Only consider project scopes owned by loaded configs. Do not
         // remove task groups, other platforms or absent monorepo siblings.
         for (file, decl) in &view.config_files {
-            let scope = Scope::new(view, file, "project".into(), Default::default());
+            let scope = Scope::new(view, file, "project".into(), Default::default())?;
             if local && !global && !scope.global && !scope.local {
                 for (inherited, overlay_active) in inherited_candidates(view, file) {
                     let key = (inherited.path.clone(), inherited.id.clone());
@@ -95,10 +95,13 @@ pub(crate) fn inherited_candidates(config: &Config, file: &std::path::Path) -> V
                 return None;
             }
             let parent = project_by_name(overlay);
-            if parent == child || !child.starts_with(parent) {
+            if !child.starts_with(&parent)
+                || (parent == child
+                    && crate::lockfile::extract_env_from_config_path(file).is_none())
+            {
                 return None;
             }
-            let mut scope = Scope::new(config, file, "project".into(), Default::default());
+            let mut scope = Scope::new(config, file, "project".into(), Default::default()).ok()?;
             scope.local = true;
             scope
                 .path

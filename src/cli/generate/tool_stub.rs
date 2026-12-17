@@ -8,7 +8,7 @@ use crate::config::{Config, Settings, SettingsExt};
 use crate::file::display_path;
 use crate::file::{self, ExtractionFormat};
 use crate::http::HTTP;
-use crate::lockfile::{self, Lockfile, PlatformInfo};
+use crate::lockfile::{self, PlatformInfo, transaction::GuardedLockfile};
 use crate::minisign;
 use crate::platform::Platform;
 use crate::toolset::{ResolveOptions, ToolVersion};
@@ -207,8 +207,8 @@ impl ToolStub {
                 &sidecar.lockfile_path,
                 stub_path,
                 &sidecar.checked_content,
-                || {
-                    sidecar.write()?;
+                |guard| {
+                    sidecar.write(guard)?;
                     write_stub(Some(&sidecar.checked_content))
                 },
             )?,
@@ -1070,21 +1070,18 @@ fn with_unchanged_stub<T>(
     lockfile: &Path,
     stub: &Path,
     checked: &str,
-    write: impl FnOnce() -> Result<T>,
+    write: impl FnOnce(&GuardedLockfile<'_>) -> Result<T>,
 ) -> Result<T> {
-    let target = crate::lockfile::transaction::write_target(lockfile)?;
-    let _lock = crate::lock_file::LockFile::new(&target)
-        .with_callback(|l| debug!("waiting for lock on {}", display_path(l)))
-        .lock()?;
+    let guard = GuardedLockfile::lock(lockfile, None)?;
     ensure_unchanged(stub, checked)?;
-    write()
+    write(&guard)
 }
 
 impl SidecarLock {
     /// Records the lock data, called through [`with_unchanged_stub`], which holds the lock.
-    fn write(&self) -> Result<()> {
+    fn write(&self, guard: &GuardedLockfile<'_>) -> Result<()> {
         let stub = &self.stub_path;
-        let mut lockfile = Lockfile::read(&self.lockfile_path)?;
+        let mut lockfile = guard.read()?;
         let tv = &self.tv;
         let short = &tv.ba().short;
         let backend_full = tv.ba().stored_full();
@@ -1107,7 +1104,7 @@ impl SidecarLock {
             lockfile.bind_request(short, &tv.request.version(), &tv.version, &options);
         }
         lockfile.add_tool_stub(&self.lockfile_path, stub)?;
-        lockfile.write(&self.lockfile_path)
+        guard.write(&lockfile)
     }
 }
 
@@ -1230,7 +1227,7 @@ mod tests {
             let (lockfile, stub) = (lockfile.clone(), stub.clone());
             std::thread::spawn(move || {
                 started.send(()).unwrap();
-                with_unchanged_stub(&lockfile, &stub, "version = \"1\"\n", || {
+                with_unchanged_stub(&lockfile, &stub, "version = \"1\"\n", |_| {
                     std::fs::write(&stub, "version = \"1\"\n# rewritten from the old text\n")?;
                     Ok(())
                 })

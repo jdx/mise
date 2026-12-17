@@ -3325,8 +3325,10 @@ impl Lockfile {
             .is_symlink()
             .then(|| fs::canonicalize(path))
             .transpose()?;
-        let link = path;
-        let path = target.as_deref().unwrap_or(path);
+        Self::read_from(path, target.as_deref().unwrap_or(path))
+    }
+
+    fn read_from(link: &Path, path: &Path) -> Result<Self> {
         let content = file::read_config_to_string(path)?;
         let generated_header_url = existing_lockfile_doc_url(&content);
         // Named by the link, not its target: the link decides whether to quote.
@@ -4602,6 +4604,16 @@ pub struct PreparedWrite {
 
 pub struct GraphCleanup(graph::SidecarWrites);
 impl GraphCleanup {
+    /// The transaction already committed. Failure to remove an obsolete
+    /// graph must not tell callers that publication failed.
+    pub fn prune_after_commit(self) {
+        if let Err(err) = self.0.prune() {
+            warn!(
+                "lockfile committed but could not prune dependency graphs in {}: {err:#}",
+                display_path(&self.0.root)
+            );
+        }
+    }
     pub fn prune(self) -> Result<()> {
         self.0.prune()
     }
@@ -4610,6 +4622,40 @@ impl PreparedWrite {
     pub fn mutation_paths(&self) -> impl Iterator<Item = &PathBuf> {
         self.sidecars.files.iter().map(|(path, _)| path)
     }
+    /// A migration may relocate graphs that were not in the initial set
+    /// of staged writes. Save each destination before this write touches it.
+    pub fn publish_in_transaction(
+        self,
+        rollback: &mut Vec<transaction::PreparedLockfileRollback>,
+    ) -> Result<GraphCleanup> {
+        let snapshots = self
+            .mutation_paths()
+            .map(|path| {
+                if symlink_below(&self.sidecars.dir, path).is_some() {
+                    bail!(
+                        "refusing to snapshot a linked dependency graph at {}",
+                        display_path(path)
+                    );
+                }
+                let content = match fs::symlink_metadata(path) {
+                    Ok(meta) if meta.is_file() => Some(fs::read(path)?),
+                    Ok(_) => bail!(
+                        "expected a regular dependency graph at {}",
+                        display_path(path)
+                    ),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(err) => return Err(err.into()),
+                };
+                Ok(transaction::LockfileSnapshot {
+                    path: path.clone(),
+                    content,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        rollback.extend(transaction::prepare_lockfile_rollback(&snapshots)?);
+        self.publish_deferred()
+    }
+
     pub fn publish_deferred(self) -> Result<GraphCleanup> {
         // Detect a deployment switch during preparation before publishing any
         // sidecars. This is a recheck, not a lock against external symlink edits.
@@ -5148,7 +5194,14 @@ impl LockfileUpdateMode {
 }
 
 pub fn migrate_monorepo_lockfiles(config: &Config, allow_format_upgrade: bool) -> Result<()> {
-    migrate_monorepo_lockfiles_inner(config, allow_format_upgrade, None, None, None)?.finish()
+    migrate_monorepo_lockfiles_inner(config, allow_format_upgrade, None, None, None, false)?
+        .finish()
+}
+
+/// The install's native plan publishes its own migrations. Leave mixed
+/// files intact when no native writer selected them.
+pub fn migrate_tool_lockfiles(config: &Config) -> Result<()> {
+    migrate_monorepo_lockfiles_inner(config, false, None, None, None, true)?.finish()
 }
 
 pub fn monorepo_lockfile_migration_paths(config: &Config) -> Vec<(PathBuf, PathBuf)> {
@@ -5230,10 +5283,15 @@ impl MigrationCleanup {
 
     fn clean(self) -> Result<()> {
         for (source, sidecars, target) in self.sources {
-            remove_migrated_sidecars(&source, sidecars, &target)?;
+            if let Err(err) = remove_migrated_sidecars(&source, sidecars.clone(), &target) {
+                warn!(
+                    "lockfile committed but could not remove obsolete dependency graphs at {}: {err:#}",
+                    display_path(sidecars.as_deref().unwrap_or(&source))
+                );
+            }
         }
         for graph in self.graphs {
-            graph.prune()?;
+            graph.prune_after_commit();
         }
         Ok(())
     }
@@ -5245,22 +5303,28 @@ pub fn migrate_monorepo_lockfiles_already_locked(
     migration_paths: &[(PathBuf, PathBuf)],
     generated_targets: Option<&BTreeSet<PathBuf>>,
     targets: &transaction::PublicationTargets,
+    rollback: &mut Vec<transaction::PreparedLockfileRollback>,
 ) -> Result<MigrationCleanup> {
     migrate_monorepo_lockfiles_inner(
         config,
         allow_format_upgrade,
-        Some(targets),
+        Some((targets, rollback)),
         Some(migration_paths),
         generated_targets,
+        false,
     )
 }
 
 fn migrate_monorepo_lockfiles_inner(
     config: &Config,
     allow_format_upgrade: bool,
-    prelocked: Option<&transaction::PublicationTargets>,
+    mut prelocked: Option<(
+        &transaction::PublicationTargets,
+        &mut Vec<transaction::PreparedLockfileRollback>,
+    )>,
     migration_paths: Option<&[(PathBuf, PathBuf)]>,
     generated_targets: Option<&BTreeSet<PathBuf>>,
+    preserve_native: bool,
 ) -> Result<MigrationCleanup> {
     if !Settings::get().lockfile_enabled() {
         return Ok(MigrationCleanup::default());
@@ -5292,8 +5356,8 @@ fn migrate_monorepo_lockfiles_inner(
         }
         let mut migration_locks = Vec::new();
         let local_targets;
-        let targets = if let Some(targets) = prelocked {
-            targets
+        let targets = if let Some((targets, _)) = &prelocked {
+            *targets
         } else {
             local_targets = transaction::PublicationTargets::capture([source, target])?;
             for path in local_targets.lock_paths() {
@@ -5314,6 +5378,9 @@ fn migrate_monorepo_lockfiles_inner(
             Err(err) if is_not_found_report(&err) => continue,
             Err(err) => return Err(err),
         };
+        if preserve_native && !subproject_lockfile.native_packages.is_empty() {
+            continue;
+        }
         if !target_existed {
             root_lockfile.lockfile_version = subproject_lockfile.lockfile_version;
         } else if root_lockfile.lockfile_version != subproject_lockfile.lockfile_version
@@ -5341,7 +5408,10 @@ fn migrate_monorepo_lockfiles_inner(
             root_lockfile.add_tool_stub(target, &stub)?;
         }
         if let Some(write) = targets.prepare_write(&root_lockfile, target)? {
-            cleanup.graphs.push(write.publish_deferred()?);
+            cleanup.graphs.push(match &mut prelocked {
+                Some((_, rollback)) => write.publish_in_transaction(rollback)?,
+                None => write.publish_deferred()?,
+            });
         }
         cleanup
             .sources
@@ -5913,13 +5983,9 @@ pub(crate) async fn update_lockfiles(
         let is_monorepo_root_lockfile = config.monorepo_lockfile_root().is_some_and(|root| {
             lockfile_path.parent() == Some(crate::config::monorepo_lockfile_dir(&root).as_path())
         });
-        let target = transaction::write_target(&lockfile_path)?;
-        let _lock = crate::lock_file::LockFile::new(&target)
-            .with_callback(|l| debug!("waiting for lock on {}", display_path(l)))
-            .lock()?;
+        let guard = transaction::GuardedLockfile::lock(&lockfile_path, None)?;
 
-        let mut existing_lockfile = Lockfile::read(&lockfile_path)
-            .unwrap_or_else(|err| handle_lockfile_read_error(err, &lockfile_path));
+        let mut existing_lockfile = guard.read_for_auto_lock()?;
 
         // Collect all tools from all contributing configs. This starts from the
         // resolved toolset, then overlays newly installed versions because a
@@ -6259,7 +6325,7 @@ pub(crate) async fn update_lockfiles(
         existing_lockfile.cleanup_unreferenced_conda_packages();
 
         // Merge-mode auto-lock publishes new sidecars but never deletes old ones.
-        if let Some(prepared) = existing_lockfile.prepare_write(&lockfile_path)? {
+        if let Some(prepared) = guard.prepare_write(&existing_lockfile)? {
             let _cleanup = prepared.publish_deferred()?;
         }
     }
@@ -7053,12 +7119,8 @@ pub(crate) async fn auto_lock_new_versions(
             continue;
         }
 
-        let target = transaction::write_target(&lockfile_path)?;
-        let _lock = crate::lock_file::LockFile::new(&target)
-            .with_callback(|l| debug!("waiting for lock on {}", display_path(l)))
-            .lock()?;
-        let mut lockfile = Lockfile::read(&lockfile_path)
-            .unwrap_or_else(|err| handle_lockfile_read_error(err, &lockfile_path));
+        let guard = transaction::GuardedLockfile::lock(&lockfile_path, None)?;
+        let mut lockfile = guard.read_for_auto_lock()?;
 
         let existing_keys;
         let pre_install_keys = if deferred_retry_only {
@@ -7242,7 +7304,7 @@ pub(crate) async fn auto_lock_new_versions(
             .map_err(|e| write::in_lockfile(e, &lockfile_path))?;
 
         // Merge-mode auto-lock must not garbage-collect sidecars.
-        if let Some(prepared) = lockfile.prepare_write(&lockfile_path)? {
+        if let Some(prepared) = guard.prepare_write(&lockfile)? {
             let _cleanup = prepared.publish_deferred()?;
         }
 
@@ -8755,11 +8817,24 @@ pub fn read_lockfile_as_trusted(config: &Config, path: &Path) -> Result<Lockfile
         }
         Ok(lockfile)
     };
-    let mut lockfile = read(path)?;
+    // A writer publishes the shared target before retiring the sources.
+    // Read the children first. If one disappears during the handoff,
+    // refresh the target rather than using a view that missed both copies.
+    let mut legacy = Vec::new();
     for (source, target) in monorepo_lockfile_migration_paths(config) {
-        if target == path && source.exists() {
-            merge_legacy_lockfile(&mut lockfile, read(&source)?, &source, config)?;
+        if target == path && source.try_exists()? {
+            let child = read(&source)?;
+            legacy.push((source, child));
         }
+    }
+    let mut lockfile = read(path)?;
+    let before = legacy.len();
+    legacy.retain(|(source, _)| !matches!(source.try_exists(), Ok(false)));
+    if legacy.len() != before {
+        lockfile = read(path)?;
+    }
+    for (source, child) in legacy {
+        merge_legacy_lockfile(&mut lockfile, child, &source, config)?;
     }
     Ok(lockfile)
 }
@@ -10388,6 +10463,33 @@ mod tests;
 #[cfg(test)]
 mod migration_cleanup_tests {
     use super::*;
+
+    #[test]
+    fn rollback_restores_relocated_sidecars() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let target = root.path().join("mise.lock");
+        let existing = root.path().join("existing.lock");
+        let new = root.path().join("new.lock");
+        fs::write(&existing, "original")?;
+        let mut sidecars = graph::SidecarWrites::keeping(&target, []);
+        sidecars.files.push((existing.clone(), "updated".into()));
+        sidecars.files.push((new.clone(), "added".into()));
+        let write = PreparedWrite {
+            target,
+            tmp: None,
+            source_symlink: None,
+            sidecars,
+        };
+        let result = transaction::publish_or_restore(Vec::new(), |rollback| {
+            let _cleanup = write.publish_in_transaction(rollback)?;
+            assert_eq!(fs::read_to_string(&new)?, "added");
+            bail!("config changed")
+        });
+        assert_eq!(result.unwrap_err().to_string(), "config changed");
+        assert_eq!(fs::read_to_string(existing)?, "original");
+        assert!(!new.exists());
+        Ok(())
+    }
 
     #[test]
     fn failed_retirement_or_edit_restores_legacy_inputs() {

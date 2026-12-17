@@ -276,11 +276,13 @@ async fn archive(channel: &Channel, package: &LockedPackage, temp: &Path) -> Res
         );
         return Ok(cached);
     }
-    CondaBackend::download_url_with_checksum((
-        url.into(),
-        Some(format!("sha256:{}", package.sha256)),
-        temp.to_owned(),
-    ))
+    CondaBackend::download_to_with_limit(
+        url.as_str(),
+        &CondaBackend::archive_cache_path(url.as_str()),
+        Some(&format!("sha256:{}", package.sha256)),
+        temp,
+        Some(MAX_ARCHIVE_BYTES),
+    )
     .await
     .map_err(|_| {
         eyre!(
@@ -289,6 +291,8 @@ async fn archive(channel: &Channel, package: &LockedPackage, temp: &Path) -> Res
         )
     })
 }
+
+const MAX_ARCHIVE_BYTES: u64 = 128 << 20;
 
 fn read_archive(path: &Path) -> io::Result<Vec<u8>> {
     // materialize checks both the 128 MiB limit and SHA-256 on these exact bytes.
@@ -304,7 +308,7 @@ fn read_archive(path: &Path) -> io::Result<Vec<u8>> {
             "expected a regular Conda archive",
         ));
     }
-    archive.take((128 << 20) + 1).read_to_end(&mut data)?;
+    archive.take(MAX_ARCHIVE_BYTES + 1).read_to_end(&mut data)?;
     Ok(data)
 }
 

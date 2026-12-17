@@ -100,11 +100,27 @@ sed 's/version = "1.0"/version = "0.5"/g' original.lock >separate/mise.lock
 assert_fail_contains "mise --cd separate lock --check" "locked Conda version"
 assert_succeed "mise --cd separate lock --check --platform windows-x64"
 
+# A local overlay in the same project must not collapse environments.
+mkdir variants
+cp layered/mise.local.toml variants/
+printf '[packages]\nexample = "*"\n' >variants/mise.dev.toml
+printf '[packages]\nbase-lib = "*"\n' >variants/mise.prod.toml
+assert_succeed "env MISE_ENV=dev mise --cd variants lock --local"
+assert_succeed "env MISE_ENV=prod mise --cd variants lock --local"
+assert_contains "cat variants/mise.dev.local.lock" "example"
+assert_not_contains "cat variants/mise.prod.local.lock" "example"
+assert_succeed "env MISE_ENV=dev mise --cd variants lock --local --check"
+
 # The child environment also distinguishes locks for an inherited overlay.
 mkdir -p envs/app
 printf '[packages]\ntest-lib = "*"\n' >envs/mise.local.toml
 printf '[packages]\nexample = "*"\n' >envs/app/mise.dev.toml
 printf '[packages]\nbase-lib = "*"\n' >envs/app/mise.prod.toml
+touch envs/app/held.lock
+ln -s held.lock envs/app/mise.dev.local.lock
+assert_fail_contains "env MISE_ENV=dev mise --cd envs/app lock --local" "must be a regular file"
+assert_fail "test -s envs/app/held.lock"
+unlink envs/app/mise.dev.local.lock
 assert_succeed "env MISE_ENV=dev mise --cd envs/app lock --local"
 assert_succeed "env MISE_ENV=prod mise --cd envs/app lock --local"
 assert_contains "cat envs/app/mise.dev.local.lock" "example"
@@ -116,6 +132,10 @@ monorepo_root = true
 lockfile = true
 config_roots = ["app"]
 TOML
+cp envs/app/mise.dev.local.lock before-migration.lock
+assert_succeed "env MISE_ENV=dev MISE_LOCKFILE_MODE=merge mise --cd envs/app install --locked"
+assert_succeed "cmp before-migration.lock envs/app/mise.dev.local.lock"
+assert_fail "test -e envs/mise.dev.local.lock"
 assert_succeed "env MISE_ENV=dev mise --cd envs lock --local"
 assert_succeed "env MISE_ENV=dev mise --cd envs lock --local --check"
 assert_contains "cat envs/mise.dev.local.lock" "app/project"

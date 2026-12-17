@@ -197,6 +197,15 @@ fn verified_prefix(
         {
             return Ok(None);
         }
+        if repair && path == &prefix {
+            let meta = path.symlink_metadata()?;
+            if meta.is_dir()
+                && meta.uid() == nix::unistd::geteuid().as_raw()
+                && meta.mode() & 0o077 != 0
+            {
+                return Ok(None);
+            }
+        }
         private(path)?;
     }
     match verification {
@@ -341,6 +350,10 @@ mod tests {
             prefix(&dir, Verification::Metadata)?,
             Some(replacement.clone())
         );
+        fs::set_permissions(&replacement, fs::Permissions::from_mode(0o755))?;
+        assert!(prefix(&dir, Verification::Metadata).is_err());
+        assert!(reusable(&dir)?.is_none());
+        let replacement = publish(&dir, install)?;
         nix::unistd::mkfifo(&replacement.join("broken"), nix::sys::stat::Mode::S_IRUSR)?;
         assert!(prefix(&dir, Verification::Contents).is_err());
         assert!(reusable(&dir)?.is_none());

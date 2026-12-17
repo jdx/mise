@@ -148,15 +148,12 @@ impl Lockfile {
 /// Apply `change` to the lockfile at `path` under its lock, writing it if that
 /// changed its skills. Returns whether it did.
 pub fn update_skills(path: &Path, change: impl FnOnce(&mut Lockfile)) -> Result<bool> {
-    let target = super::transaction::write_target(path)?;
-    let _lock = crate::lock_file::LockFile::new(&target)
-        .with_callback(|l| debug!("waiting for lock on {}", display_path(l)))
-        .lock()?;
-    let mut lockfile = Lockfile::read(path)?;
+    let guard = super::transaction::GuardedLockfile::lock(path, None)?;
+    let mut lockfile = guard.read()?;
     if !change_skills(&mut lockfile, path, change) {
         return Ok(false);
     }
-    lockfile.save(path)?;
+    guard.write(&lockfile)?;
     Ok(true)
 }
 

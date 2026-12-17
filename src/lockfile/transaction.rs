@@ -92,6 +92,77 @@ impl PublicationTargets {
     }
 }
 
+/// One direct writer. Keep the guard through the read and publication,
+/// checking the original spelling again after any wait for the guard.
+pub struct GuardedLockfile<'a> {
+    path: &'a Path,
+    targets: PublicationTargets,
+    _guard: Option<fslock::LockFile>,
+}
+
+impl<'a> GuardedLockfile<'a> {
+    pub fn lock(path: &'a Path, held: Option<&PublicationTargets>) -> Result<Self> {
+        let targets = PublicationTargets::capture([path])?;
+        let target = &targets.0[path];
+        if let Some(held) = held
+            && held.0.contains_key(path)
+        {
+            held.check(path, target)?;
+        }
+        let guard = if held.is_some_and(|paths| paths.0.values().any(|p| p == target)) {
+            None
+        } else {
+            Some(
+                crate::lock_file::LockFile::new(target)
+                    .with_callback(|l| debug!("waiting for lock on {}", display_path(l)))
+                    .lock()?,
+            )
+        };
+        targets.verify()?;
+        Ok(Self {
+            path,
+            targets,
+            _guard: guard,
+        })
+    }
+
+    pub fn read(&self) -> Result<super::Lockfile> {
+        self.targets.verify()?;
+        self.read_target()
+    }
+
+    // Auto-lock recovers from parse errors, but a changed target must
+    // never be mistaken for an empty file, even if the link switches back.
+    pub(super) fn read_for_auto_lock(&self) -> Result<super::Lockfile> {
+        self.targets.verify()?;
+        Ok(self
+            .read_target()
+            .unwrap_or_else(|err| super::handle_lockfile_read_error(err, self.path)))
+    }
+
+    fn read_target(&self) -> Result<super::Lockfile> {
+        let target = &self.targets.0[self.path];
+        if !target.is_file() {
+            return Ok(super::Lockfile::default());
+        }
+        super::Lockfile::read_from(self.path, target)
+    }
+
+    pub(super) fn prepare_write(
+        &self,
+        file: &super::Lockfile,
+    ) -> Result<Option<super::PreparedWrite>> {
+        self.targets.prepare_write(file, self.path)
+    }
+
+    pub fn write(&self, file: &super::Lockfile) -> Result<()> {
+        if let Some(write) = self.prepare_write(file)? {
+            write.publish()?;
+        }
+        Ok(())
+    }
+}
+
 pub struct LockfileSnapshot {
     pub path: PathBuf,
     pub content: Option<Vec<u8>>,
@@ -99,7 +170,13 @@ pub struct LockfileSnapshot {
 
 pub struct PreparedLockfileRollback {
     path: PathBuf,
-    replacement: Option<crate::file::PreparedAtomicWrite>,
+    replacement: Replacement,
+}
+
+enum Replacement {
+    File(crate::file::PreparedAtomicWrite),
+    Link(tempfile::TempDir),
+    Remove,
 }
 
 pub fn prepare_lockfile_rollback(
@@ -125,11 +202,24 @@ pub fn prepare_lockfile_rollback(
             } else {
                 location(&snapshot.path)
             };
-            let replacement = snapshot
-                .content
-                .as_ref()
-                .map(|content| crate::file::prepare_atomic_write(&path, content))
-                .transpose()?;
+            let replacement = if let Some(content) = &snapshot.content {
+                Replacement::File(crate::file::prepare_atomic_write(&path, content)?)
+            } else if path.is_symlink() {
+                // A dangling link reads as absent. Stage its exact link text
+                // before publishing so rollback only needs a rename.
+                let dir = tempfile::tempdir_in(
+                    path.parent()
+                        .ok_or_else(|| eyre::eyre!("missing lockfile parent"))?,
+                )?;
+                let target = fs::read_link(&path)?;
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(target, dir.path().join("link"))?;
+                #[cfg(windows)]
+                std::os::windows::fs::symlink_file(target, dir.path().join("link"))?;
+                Replacement::Link(dir)
+            } else {
+                Replacement::Remove
+            };
             Ok(PreparedLockfileRollback { path, replacement })
         })
         .collect()
@@ -137,10 +227,10 @@ pub fn prepare_lockfile_rollback(
 
 /// Run `publish`, and put the files of `rollbacks` back as they were if it fails.
 pub fn publish_or_restore(
-    rollbacks: Vec<PreparedLockfileRollback>,
-    publish: impl FnOnce() -> Result<()>,
+    mut rollbacks: Vec<PreparedLockfileRollback>,
+    publish: impl FnOnce(&mut Vec<PreparedLockfileRollback>) -> Result<()>,
 ) -> Result<()> {
-    let Err(err) = publish() else {
+    let Err(err) = publish(&mut rollbacks) else {
         return Ok(());
     };
     if let Err(rollback_err) = restore_lockfile_snapshots(rollbacks) {
@@ -155,8 +245,12 @@ pub fn restore_lockfile_snapshots(rollbacks: Vec<PreparedLockfileRollback>) -> R
     let mut errors = Vec::new();
     for rollback in rollbacks.into_iter().rev() {
         let result = match rollback.replacement {
-            Some(replacement) => replacement.commit(),
-            None => match fs::remove_file(&rollback.path) {
+            Replacement::File(replacement) => replacement.commit(),
+            Replacement::Link(_) | Replacement::Remove if rollback.path.is_symlink() => Ok(()),
+            Replacement::Link(dir) => {
+                fs::rename(dir.path().join("link"), &rollback.path).map_err(Into::into)
+            }
+            Replacement::Remove => match fs::remove_file(&rollback.path) {
                 Ok(()) => Ok(()),
                 Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
                 Err(err) => Err(err.into()),
@@ -178,6 +272,27 @@ pub fn restore_lockfile_snapshots(rollbacks: Vec<PreparedLockfileRollback>) -> R
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn direct_writer_rejects_retargeted_links_before_read_and_before_write() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let alias = dir.path().join("mise.lock");
+        let old = dir.path().join("old.lock");
+        let new = dir.path().join("new.lock");
+        fs::write(&old, "# old")?;
+        fs::write(&new, "# new")?;
+        symlink(&old, &alias)?;
+        let guard = GuardedLockfile::lock(&alias, None)?;
+        let file = guard.read()?;
+        fs::remove_file(&alias)?;
+        symlink(&new, &alias)?;
+        assert!(guard.read().is_err());
+        assert!(guard.read_for_auto_lock().is_err());
+        assert!(guard.write(&file).is_err());
+        assert_eq!(fs::read_to_string(&old)?, "# old");
+        assert_eq!(fs::read_to_string(&new)?, "# new");
+        Ok(())
+    }
 
     #[test]
     fn aliases_share_a_guard_and_retargeting_cannot_redirect_a_batch() -> Result<()> {

@@ -297,7 +297,9 @@ impl Install {
             }
         }
         if !self.is_dry_run() && !Settings::get().generate_lockfiles() {
-            crate::lockfile::migrate_monorepo_lockfiles(&config, false)?;
+            // Native migrations belong to Plan::publish. A locked or
+            // tool-only install may read those pins but must leave them in place.
+            crate::lockfile::migrate_tool_lockfiles(&config)?;
         }
         let task_requests = self.collect_task_tool_requests(&config).await?;
         crate::plugins::warn_plugin_drift(&config);

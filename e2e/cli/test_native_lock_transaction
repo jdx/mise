@@ -39,7 +39,11 @@ assert_contains "cat overlay/app/mise.dev.local.lock" "native-packages"
 
 # Prune legacy tool entries on the first native lock operation, including
 # in merge mode where the staged lock used to import them a second time.
-mkdir -p merged/app
+mkdir -p merged/app/bin "$MISE_DATA_DIR/plugins"
+if [[ ! -e "$MISE_DATA_DIR/plugins/tiny" ]]; then
+  ln -s "$ROOT/test/data/plugins/tiny" "$MISE_DATA_DIR/plugins/tiny"
+fi
+printf '#!/usr/bin/env -S mise tool-stub\ntool = "tiny"\nversion = "1.1.0"\n' >merged/app/bin/tiny
 cat >merged/mise.toml <<'TOML'
 monorepo_root = true
 [monorepo]
@@ -52,10 +56,26 @@ echo '# node removed' >merged/app/mise.toml
 printf 'lockfile_version = 7\n' >merged/mise.lock
 cat >merged/app/mise.lock <<'TOML'
 lockfile_version = 7
+tool-stubs = ["bin/tiny"]
+[[tools.tiny]]
+version = "1.1.0"
 [[tools.node]]
 version = "22.0.0"
 TOML
 assert_succeed "env MISE_LOCKFILE_MODE=merge mise --cd merged lock"
 assert_not_contains "cat merged/mise.lock" "22.0.0"
+assert_contains "cat merged/mise.lock" "app/bin/tiny"
+assert_contains "cat merged/mise.lock" "1.1.0"
 assert_contains "cat merged/mise.lock" "native-packages"
 assert_fail "test -e merged/app/mise.lock"
+
+# A tool-only install leaves an orphaned package group for explicit migration.
+mkdir -p orphan/app
+cp mise.toml orphan/mise.local.toml
+cp mise.toml orphan/app/mise.toml
+assert_succeed "mise --cd orphan/app lock --local"
+cp orphan/app/mise.local.lock original.local.lock
+unlink orphan/mise.local.toml
+cp merged/mise.toml orphan/mise.toml
+assert_succeed "env MISE_LOCKFILE_MODE=merge mise --cd orphan install tiny@1.1.0"
+assert_succeed "cmp original.local.lock orphan/app/mise.local.lock"

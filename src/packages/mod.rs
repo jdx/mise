@@ -96,11 +96,15 @@ pub struct Scope {
 }
 
 /// Normalize separators without changing literal Unix backslashes.
-pub(crate) fn scope_dir(dir: &Path) -> String {
-    dir.components()
-        .map(|part| part.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
+pub(crate) fn scope_dir(dir: &Path) -> Result<String> {
+    let dir = dir
+        .to_str()
+        .ok_or_else(|| eyre!("native package project paths must be valid UTF-8"))?;
+    Ok(if cfg!(windows) {
+        dir.replace('\\', "/")
+    } else {
+        dir.to_owned()
+    })
 }
 
 /// An environment-specific child declaration owns its local lock variant.
@@ -157,6 +161,7 @@ impl Scope {
             });
         let mut source = None;
         let mut local_source = None;
+        let mut environment = None;
         let mut roots = Roots::new();
         for (path, file) in config.config_files.iter().rev() {
             let is_local = crate::lockfile::is_local_config(path);
@@ -167,42 +172,58 @@ impl Scope {
             if !local.is_empty() && crate::config::is_global_config(path) == use_global {
                 overlay(&mut roots, &local)?;
                 source = Some(path.as_path());
+                if crate::lockfile::extract_env_from_config_path(path).is_some() {
+                    environment = source;
+                }
                 if is_local {
                     local_source = source;
                 }
             }
         }
-        Ok(source.map(|path| {
-            // The nearest declaration owns the directory and monorepo ID.
-            // An inherited local overlay only selects the local lock filename.
-            let mut scope = Self::new(config, path, "project".into(), roots);
-            if let Some(local) = local_source
-                && !scope.local
-            {
-                scope.path.set_file_name(inherited_local_name(path, local));
+        let Some(path) = source else { return Ok(None) };
+        // The nearest declaration owns the directory. A base local file
+        // can override an environment declaration without losing its name.
+        let mut scope = Self::new(config, path, "project".into(), roots)?;
+        if let Some(local) = local_source {
+            let variant = inherited_local_name(
+                path,
+                environment
+                    .filter(|file| {
+                        crate::config::config_file::config_root::project_by_name(file)
+                            == crate::config::config_file::config_root::project_by_name(path)
+                    })
+                    .unwrap_or(local),
+            );
+            if !scope.local || scope.path.file_name() != Some(variant.as_ref()) {
+                scope.path.set_file_name(variant);
                 scope.local = true;
+                ensure!(
+                    !scope.path.is_symlink(),
+                    "inherited native package lock {} must be a regular file",
+                    scope.path.display()
+                );
             }
-            scope
-        }))
+        }
+        Ok(Some(scope))
     }
 
-    fn new(config: &Config, file: &Path, mut id: String, roots: Roots) -> Self {
+    fn new(config: &Config, file: &Path, mut id: String, roots: Roots) -> Result<Self> {
         use crate::config::config_file::config_root::project_by_name;
         let monorepo = config.monorepo_lockfile_root();
         if let Some(root) = &monorepo
             && let Ok(dir) = project_by_name(file).strip_prefix(root)
             && !dir.as_os_str().is_empty()
         {
-            id = format!("{}/{}", scope_dir(dir), id);
+            id = format!("{}/{}", scope_dir(dir)?, id);
         }
         let (path, local) = lockfile_path_for_config(file, monorepo.as_deref());
-        Self {
+        Ok(Self {
             global: crate::config::is_global_config(file),
             local,
             path,
             id,
             roots,
-        }
+        })
     }
 
     pub fn locked<'a>(&self, lockfile: &'a Lockfile) -> Option<&'a NativeLock> {
@@ -276,6 +297,16 @@ pub(crate) fn prefix(config: &Config) -> Result<Option<PathBuf>> {
 #[cfg(test)]
 mod overlay_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_project_names_cannot_alias_each_other() {
+        use std::os::unix::ffi::OsStrExt;
+        for name in [b"apps/\xff", b"apps/\xfe"] {
+            assert!(scope_dir(Path::new(std::ffi::OsStr::from_bytes(name))).is_err());
+        }
+        assert_eq!(scope_dir(Path::new("apps/é")).unwrap(), "apps/é");
+    }
 
     #[test]
     fn conda_identity_is_case_insensitive_across_layers() {

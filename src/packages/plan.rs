@@ -196,13 +196,14 @@ impl Plan {
         let rollbacks = targets.prepare_rollback(&snapshots)?;
         let mut migration = crate::lockfile::MigrationCleanup::default();
         let mut graphs = Vec::new();
-        publish_or_restore(rollbacks, || {
+        publish_or_restore(rollbacks, |rollback| {
             migration = crate::lockfile::migrate_monorepo_lockfiles_already_locked(
                 config,
                 false,
                 &migrations,
                 None,
                 &targets,
+                rollback,
             )?;
             let mut writes = Vec::new();
             for path in paths {
@@ -219,7 +220,7 @@ impl Plan {
                 }
             }
             for write in writes {
-                graphs.push(write.publish_deferred()?);
+                graphs.push(write.publish_in_transaction(rollback)?);
             }
             // The document verifies its original bytes before committing.
             // Keep it last so a failed lock write cannot leave an edited config.
@@ -227,7 +228,7 @@ impl Plan {
         })?;
         migration.finish()?;
         for graph in graphs {
-            graph.prune()?;
+            graph.prune_after_commit();
         }
         Ok(())
     }

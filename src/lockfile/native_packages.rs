@@ -71,7 +71,10 @@ pub(super) fn inherited_local_paths(config: &Config, file: &Path, base: &Path) -
                 return None;
             }
             let parent = project_by_name(overlay);
-            if !parent.starts_with(base) || !project.starts_with(&parent) || project == parent {
+            if !parent.starts_with(base)
+                || !project.starts_with(&parent)
+                || (project == parent && super::extract_env_from_config_path(file).is_none())
+            {
                 return None;
             }
             Some(lock.with_file_name(crate::packages::inherited_local_name(file, overlay)))
@@ -137,7 +140,9 @@ fn trusted_child_groups(config: &Config, base: &Path, path: &Path, locks: &Nativ
             }
             child
                 .ancestors()
-                .skip(1)
+                .skip(usize::from(
+                    super::extract_env_from_config_path(&file).is_none(),
+                ))
                 .take_while(|dir| dir.starts_with(base))
                 .filter(|dir| is_trusted(dir))
                 .flat_map(config_paths_in_dir)
@@ -149,8 +154,8 @@ fn trusted_child_groups(config: &Config, base: &Path, path: &Path, locks: &Nativ
                         })
                 })
         });
-        if owns {
-            allowed.insert(format!("{}/project", crate::packages::scope_dir(relative)));
+        if owns && let Ok(dir) = crate::packages::scope_dir(relative) {
+            allowed.insert(format!("{dir}/project"));
         }
     }
     locks
@@ -253,7 +258,7 @@ pub(super) fn merge_legacy(
         })
         .filter(|dir| dir.to_str().is_some())
         .ok_or_else(|| eyre!("cannot determine native package scope for legacy lockfile"))?;
-    let dir = crate::packages::scope_dir(dir);
+    let dir = crate::packages::scope_dir(dir)?;
     for (platform, scopes) in other {
         let kept = root.entry(platform).or_default();
         for (scope, group) in scopes {
