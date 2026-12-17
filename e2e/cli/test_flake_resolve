@@ -76,6 +76,12 @@ assert_fail "test -e result || test -L result"
 assert_fail "mise flake run .#bad"
 assert_fail_contains "cd src && mise flake run -- --flag" "missing signed flake app receipt"
 assert_fail_contains "mise flake run" "missing signed flake app receipt"
+if [[ $MISE_PLATFORM == linux-* ]]; then
+  assert_fail_contains "mise flake run --sandbox .#demo -- --help" "missing signed sandboxed app receipt"
+  assert_fail_contains "MISE_SAFE=1 mise flake run --sandbox" "safe mode"
+else
+  assert_fail_contains "mise flake run --sandbox" "sandboxed Nix apps require Linux"
+fi
 assert_fail_contains "MISE_SAFE=1 mise flake develop . -- true" "safe mode"
 assert_fail_contains "MISE_EXPERIMENTAL=0 mise flake develop . -- true" "experimental"
 assert_fail "mise flake develop .#missing -- true"

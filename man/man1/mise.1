@@ -7370,13 +7370,21 @@ mise flake resolve .#ci \-\-dev\-shell \-\-json
 
 Selects an app for this host. The first run needs its output and runtime
 dependencies in cache.nixos.org. Subsequent runs verify the stored objects
-and signed receipt offline. No builders or shell hooks run. The app runs
-with your permissions in the current working directory.
+and signed receipt offline. No builders or shell hooks run. By default,
+the app runs with your permissions in the current working directory.
+
+On Linux, \-\-sandbox uses Bubblewrap to present the original /nix/store
+paths inside a private filesystem. The app has no checkout, host
+environment or network access. It inherits standard input and output.
+A sandbox error stops the command without retrying it on the host.
 .PP
 \fBUsage:\fR mise flake run [OPTIONS] [<FLAKE>] [<ARGS>] ...
 .PP
 \fBOptions:\fR
 .PP
+.TP
+\fB\-\-sandbox\fR
+Run in a temporary directory with the original store paths (Linux only)
 .TP
 \fB\-h, \-\-help\fR
 Print help

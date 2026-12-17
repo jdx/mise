@@ -50,7 +50,7 @@ impl Drop for Prefix {
 
 // Only a definite narinfo 404 is a miss. An archive failure, a local
 // NotFound or an unavailable server must never authorize fallback.
-fn cache_error(key: &str, err: io::Error) -> io::Error {
+pub(super) fn cache_error(key: &str, err: io::Error) -> io::Error {
     if key.ends_with(".narinfo")
         && err
             .get_ref()

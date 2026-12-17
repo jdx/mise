@@ -12,13 +12,35 @@ use std::process::{Command, ExitStatus};
 use std::sync::Arc;
 
 /// Run an explicitly selected app. Resolve and discovery never call this function.
-pub async fn run(config: Arc<Config>, reference: String, args: Vec<String>) -> Result<ExitStatus> {
+pub async fn run(
+    config: Arc<Config>,
+    reference: String,
+    args: Vec<String>,
+    sandbox: bool,
+) -> Result<ExitStatus> {
+    eyre::ensure!(
+        !sandbox || cfg!(target_os = "linux"),
+        "sandboxed Nix apps require Linux"
+    );
     evaluate(
         config,
         reference,
         Target::App,
         move |resolved, _, project, _| {
             let root = roots::NixRoot::for_project(&project.root)?;
+            #[cfg(target_os = "linux")]
+            if sandbox {
+                let program = sandbox_program(
+                    &resolved,
+                    root.path(),
+                    &Client::default(),
+                    Settings::get().offline(),
+                    runtime::transport(),
+                )?;
+                return program
+                    .status_trusted(&args)
+                    .wrap_err("running sandboxed flake app");
+            }
             let app = stage(
                 &resolved,
                 root.path(),
@@ -85,6 +107,37 @@ fn stage<R: Read>(
         )
     })?;
     Ok(Staged { _dir: dir, program })
+}
+
+// Keep the authenticated store bytes in common with host runs, but require
+// a receipt for the verbatim closure. Never retry a sandbox failure on host.
+#[cfg(target_os = "linux")]
+fn sandbox_program<R: Read>(
+    resolved: &ResolvedInstallable,
+    root: &Path,
+    client: &Client,
+    offline: bool,
+    mut fetch: impl FnMut(&str) -> io::Result<R>,
+) -> Result<mise_pkg_nix_build::CachedProgram> {
+    use mise_pkg_nix_build::{CachedProgram, CachedProgramReceipt};
+    let app = AppProgram::new(resolved)?;
+    let path = app.store_path();
+    let executable = app.relative_executable();
+    let cache = runtime::Runtime::open(root, &format!("sandbox:{path}"))?;
+    if let Some(receipt) = cache.read::<CachedProgramReceipt>()? {
+        return Ok(receipt.replay(path, executable, &cache.store, &[client])?);
+    }
+    eyre::ensure!(
+        !offline,
+        "missing signed sandboxed app receipt for {path} in offline mode"
+    );
+    let (program, receipt) =
+        CachedProgram::stage_recorded(path, executable, &cache.store, &[client], |_, key| {
+            fetch(key).map_err(|err| output::cache_error(key, err))
+        })?
+        .ok_or_else(|| eyre::eyre!("{path} is missing from the signed Nix cache"))?;
+    cache.publish(&receipt)?;
+    Ok(program)
 }
 
 #[cfg(test)]
