@@ -121,10 +121,13 @@ If you cache installs anyway, the experimental
 [`verify_installs`](/dev-tools/mise-lock.html#verifying-installed-tools)
 setting checks restored tools against digests `mise.lock` records and
 reinstalls any whose files differ. It covers the `github`, `gitlab`,
-`forgejo`, `aqua` and `http` backends so far. An `aqua` platform that
-installs from a `platforms.<target>.url` fallback is not covered yet. An
-`http` tool with `shared_extraction = true`, or whose URL file name does not
-say the archive format and has no `format` option, is not covered.
+`forgejo`, `aqua`, `http`, `s3` and `packslip` backends so far. An `aqua`
+platform that installs from a `platforms.<target>.url` fallback is not
+covered yet. An `http` tool with `shared_extraction = true`, or whose URL
+file name does not say the archive format and has no `format` option, is
+not covered. An `s3://` URL is recorded by downloading the artifact. A
+packslip install also writes the verified statement and any resources the
+packslip sources from outside the artifact.
 
 ## GitLab CI {#gitlab-ci}
 

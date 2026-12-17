@@ -73,6 +73,17 @@ pub(crate) fn options_fingerprint(tv: &crate::toolset::ToolVersion) -> Option<St
             (key, value)
         })
         .collect();
+    let mut options = options;
+    // A packslip install fetches skills and runs the tool for others by
+    // these settings, so a tree taken with one setting is not another's.
+    if tv
+        .backend()
+        .is_ok_and(|b| b.get_type() == crate::backend::backend_type::BackendType::Packslip)
+    {
+        let settings = crate::config::Settings::get();
+        options.insert("skills.fetch".into(), settings.skills.fetch.to_string());
+        options.insert("packslip.exec".into(), settings.packslip.exec.to_string());
+    }
     if options.is_empty() {
         return None;
     }
@@ -245,15 +256,34 @@ pub(crate) fn digest_listed(
     lists: &[mise_archive_list::ArchiveList],
 ) -> Result<String> {
     digest_with(root, &|path| {
-        use std::io::Read;
-        let mut contents = Vec::new();
-        std::fs::File::open(path)?
-            .take(mise_archive_list::PLACEHOLDER_MAX_LEN as u64 + 1)
-            .read_to_end(&mut contents)?;
-        mise_archive_list::placeholder_index(&contents)
-            .and_then(|(artifact, entry)| lists.get(artifact)?.entries.get(entry)?.sha256.clone())
+        listed_file_hash(path, lists)
             .ok_or_else(|| eyre::eyre!("{} does not come from the artifacts", path.display()))
     })
+}
+
+/// Like [`digest_listed`], except a file that is not a placeholder counts as
+/// the sha256 of what is on disk. `mise lock` uses this when unpacking a
+/// listed artifact also writes files the list does not describe, such as a
+/// packslip statement or a fetched resource.
+pub(crate) fn digest_listed_with_local_files(
+    root: &Path,
+    lists: &[mise_archive_list::ArchiveList],
+) -> Result<String> {
+    digest_with(root, &|path| {
+        listed_file_hash(path, lists).map_or_else(|| crate::hash::file_hash_sha256(path, None), Ok)
+    })
+}
+
+fn listed_file_hash(path: &Path, lists: &[mise_archive_list::ArchiveList]) -> Option<String> {
+    use std::io::Read;
+    let mut contents = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(mise_archive_list::PLACEHOLDER_MAX_LEN as u64 + 1)
+        .read_to_end(&mut contents)
+        .ok()?;
+    mise_archive_list::placeholder_index(&contents)
+        .and_then(|(artifact, entry)| lists.get(artifact)?.entries.get(entry)?.sha256.clone())
 }
 
 /// The digest of the files under `root`, each file's contents hashed by
@@ -299,7 +329,10 @@ fn collect(
         let relative = path.strip_prefix(root)?;
         let meta = std::fs::symlink_metadata(&path)?;
         let file_type = meta.file_type();
-        if dir == root && is_mise_record(&entry.file_name(), &meta) {
+        if dir == root
+            && (is_mise_record(&entry.file_name(), &meta)
+                || is_packslip_instance(&entry.file_name(), &meta, root))
+        {
             continue;
         }
         let name = path_bytes(relative);
@@ -336,6 +369,18 @@ const MISE_RECORDS: [&str; 4] = [
     crate::toolset::install_state::CHECKSUM_FILE,
     crate::backend::github::ADDITIONAL_ASSETS_STATE_FILENAME,
 ];
+
+/// The nonce a packslip install writes. Only in a packslip install, which
+/// holds its statement: the same name in another backend's install is a file
+/// of the artifact.
+fn is_packslip_instance(name: &std::ffi::OsStr, meta: &std::fs::Metadata, root: &Path) -> bool {
+    name == crate::backend::packslip::INSTANCE_FILE
+        && meta.file_type().is_file()
+        && !is_executable(meta)
+        && root
+            .join(crate::backend::packslip::STATEMENT_FILE)
+            .is_file()
+}
 
 fn is_mise_record(name: &std::ffi::OsStr, meta: &std::fs::Metadata) -> bool {
     MISE_RECORDS.iter().any(|record| name == *record)
@@ -452,6 +497,56 @@ mod tests {
     }
 
     #[test]
+    fn comparing_changes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let outside = tempfile::tempdir().unwrap();
+        write(&outside.path().join("kept/x"), "x", 0o644);
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path());
+        // A link out of the install, and files where a cache once lived.
+        symlink(outside.path(), dir.path().join(".mise-packslip")).unwrap();
+        write(&dir.path().join("completions-v2"), "x", 0o644);
+        let recorded = digest(dir.path()).unwrap();
+        let mut modes = Vec::new();
+        for path in ["bin", "share"] {
+            let p = dir.path().join(path);
+            modes.push((p.clone(), std::fs::metadata(&p).unwrap().permissions()));
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let compared = compare(dir.path(), &recorded, None);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (p, perms) in modes {
+            std::fs::set_permissions(p, perms).unwrap();
+        }
+        assert!(matches!(compared.unwrap(), Comparison::Matches));
+        assert!(outside.path().join("kept/x").is_file());
+        assert!(dir.path().join("completions-v2").is_file());
+    }
+
+    #[test]
+    fn the_packslip_instance_file_is_left_out_only_of_a_packslip_install() {
+        let name = crate::backend::packslip::INSTANCE_FILE;
+        let plain = tempfile::tempdir().unwrap();
+        tree(plain.path());
+        let before = digest(plain.path()).unwrap();
+        write(&plain.path().join(name), "x", 0o644);
+        assert_ne!(before, digest(plain.path()).unwrap());
+        let packslip = tempfile::tempdir().unwrap();
+        tree(packslip.path());
+        write(
+            &packslip
+                .path()
+                .join(crate::backend::packslip::STATEMENT_FILE),
+            "{}",
+            0o644,
+        );
+        let before = digest(packslip.path()).unwrap();
+        write(&packslip.path().join(name), "x", 0o644);
+        assert_eq!(before, digest(packslip.path()).unwrap());
+    }
+
+    #[test]
     fn mise_records_are_left_out() {
         let dir = tempfile::tempdir().unwrap();
         tree(dir.path());
@@ -552,6 +647,19 @@ mod tests {
         let link = dir.path().join("link");
         symlink(&real, &link).unwrap();
         assert_eq!(digest(&real).unwrap(), digest(&link).unwrap());
+    }
+
+    #[test]
+    fn listed_digest_can_hash_files_that_are_not_placeholders() {
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path());
+        std::fs::write(dir.path().join(".mise-packslip.json"), b"{}").unwrap();
+        let lists: &[mise_archive_list::ArchiveList] = &[];
+        assert!(digest_listed(dir.path(), lists).is_err());
+        assert_eq!(
+            digest(dir.path()).unwrap(),
+            digest_listed_with_local_files(dir.path(), lists).unwrap()
+        );
     }
 
     #[test]

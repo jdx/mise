@@ -1898,6 +1898,13 @@ pub trait Backend: Debug + Send + Sync {
         {
             return;
         }
+        if !self.install_tree_complete(tv) {
+            warn!(
+                "{}: not recording its tree digest, the install is missing files it fetches",
+                tv.style()
+            );
+            return;
+        }
         let options = install_tree::options_fingerprint(tv);
         let digest = match install_tree::digest(&tv.install_path()) {
             Ok(digest) => install_tree::recorded_value(&digest, options.as_deref()),
@@ -1955,6 +1962,12 @@ pub trait Backend: Debug + Send + Sync {
         false
     }
 
+    /// Whether the install of `tv` just made holds everything the backend
+    /// fetches besides the artifacts, so that its tree can be a baseline.
+    fn install_tree_complete(&self, _tv: &ToolVersion) -> bool {
+        true
+    }
+
     /// [`Self::records_install_tree`] for an install on `target`, for a backend
     /// whose answer depends on the platform.
     fn records_install_tree_on(&self, tv: &ToolVersion, _target: &PlatformTarget) -> bool {
@@ -2006,6 +2019,18 @@ pub trait Backend: Debug + Send + Sync {
                 )
             })
             .collect()
+    }
+
+    /// The digest of an install of listed stand-ins under `dest`. Archive
+    /// files hold placeholders and take their hashes from `lists`. A backend
+    /// that also writes files of its own, such as a verified statement, hashes
+    /// those as they are on disk.
+    fn digest_listed_tree(
+        &self,
+        dest: &Path,
+        lists: &[mise_archive_list::ArchiveList],
+    ) -> Result<String> {
+        crate::install_tree::digest_listed(dest, lists)
     }
 
     /// Confirm a newly installed version still satisfies its request after

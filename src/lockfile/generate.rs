@@ -432,8 +432,9 @@ fn needs_install_tree(
 /// `tv` on `platform`, the digest of what an install there unpacks: download
 /// its artifacts, unpack them as that install would and hash the result. Not
 /// when `previous`, the entry the lockfile has, holds one for the same
-/// artifacts and tool options, which the merge keeps. A failure is reported and leaves the
-/// digest out: the entry is good without it, and the tool is then not
+/// artifacts and tool options (a packslip's is recomputed, as the statement
+/// decides it too), which the merge keeps. A failure is reported and leaves
+/// the digest out: the entry is good without it, and the tool is then not
 /// verified on that platform.
 ///
 /// `resolved` says `info` was resolved in this run, so it carries the logins
@@ -455,14 +456,20 @@ async fn record_install_tree(
         return;
     }
     let options = crate::install_tree::options_fingerprint(tv);
-    if previous.is_some_and(|old| {
-        old.tree
+    if let Some(old) = previous
+        && old
+            .tree
             .as_deref()
             .is_some_and(|tree| crate::install_tree::same_options(tree, options.as_deref()))
-            && old.url == info.url
-            && !checksum_changed(old.checksum.as_deref(), info.checksum.as_deref())
-            && !additional_artifacts_changed(&old.additional_artifacts, &info.additional_artifacts)
-    }) {
+        && old.url == info.url
+        && !checksum_changed(old.checksum.as_deref(), info.checksum.as_deref())
+        && !additional_artifacts_changed(&old.additional_artifacts, &info.additional_artifacts)
+        // The tree also holds what the statement, not the artifact, decides:
+        // linked executables and fetched resources.
+        && backend.get_type() != crate::backend::backend_type::BackendType::Packslip
+    {
+        info.tree = old.tree.clone();
+        info.tree_source = old.tree_source;
         return;
     }
     let target = PlatformTarget::new(platform.clone());
@@ -566,9 +573,17 @@ async fn listed_install_tree(
 ) -> Option<String> {
     // The URL check only sees github.com downloads; a tool of an excluded
     // repository may download from another host, and stays private there too.
+    // A packslip tool's repository is the statement's, not its name: with
+    // any exclusion set, its artifacts are downloaded, not listed.
+    let packslip_excluded = backend.get_type()
+        == crate::backend::backend_type::BackendType::Packslip
+        && !crate::config::Settings::get()
+            .versions_host_exclude
+            .is_empty();
     // An http install may name its download after a redirect, which a list of
     // the artifact's entries cannot say.
     if backend.ba().backend_type() == crate::backend::backend_type::BackendType::Http
+        || packslip_excluded
         || !may_ask_for_lists(info)
         || mise_util::versions_host::backend_excluded(&backend.ba().full_without_opts())
     {
@@ -613,7 +628,7 @@ async fn listed_install_tree(
     }
     let digest = backend
         .unpack_artifacts(tv, target, &paths, dest)
-        .and_then(|()| crate::install_tree::digest_listed(dest, &lists));
+        .and_then(|()| backend.digest_listed_tree(dest, &lists));
     match digest {
         Ok(digest) => Some(digest),
         Err(err) => {

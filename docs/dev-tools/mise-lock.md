@@ -712,7 +712,7 @@ for the tool and platform you care about.
 
 | Backend                                                                                            | What `mise.lock` records                                                                                    |
 | -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| aqua, github, gitlab, forgejo, http, s3                                                            | A URL per platform and a checksum where the release provides one or mise can compute it                     |
+| aqua, github, gitlab, forgejo, http, s3, packslip                                                  | A URL per platform and a checksum where the release provides one or mise can compute it                     |
 | packslip                                                                                           | URL and checksum per platform, and the signer the project committed to; policy is checked at installation   |
 | conda                                                                                              | URL and checksum per platform, and the package's dependencies                                               |
 | Core tools that download archives: Bun, Deno, Elixir, Erlang, Go, Java, Node.js, Python, Ruby, Zig | A URL per platform and a checksum where one is available                                                    |
@@ -843,7 +843,9 @@ a host the [aqua registry](https://github.com/aquaproj/aqua-registry)
 downloads from, and no login or headers of its own (such as the http backend's
 `headers` option). An `http` artifact is never listed, because an install
 names it after the URL it is redirected to, which a list cannot say; `mise lock`
-downloads it. A GitLab or Forgejo release can link to another host; that
+downloads it. A packslip artifact is listed when the URL the statement signed
+is one of those hosts, unless `versions_host_exclude` is set. An `s3://` URL
+is not. A GitLab or Forgejo release can link to another host; that
 URL is listed only when its own host is one of those. A self-hosted GitLab or
 Forgejo is not. Neither is a Forgejo asset that has only an `/attachments/`
 API URL, such as a default Codeberg release's, which `mise lock` downloads. The GitHub token a release download sends does not count, so
@@ -907,15 +909,18 @@ digest again.
 
 Some tools are not covered and are reported as not verified:
 
-- Backends other than `github`, `gitlab`, `forgejo`, `aqua` and `http`.
-  An `aqua` platform that installs from a `platforms.<target>.url` fallback
-  is not covered yet, and an `aqua` DMG or PKG needs a macOS `mise lock` run
-  to get its digest: other hosts have no native tool to unpack it and record
-  only the checksum. An `http` tool with `shared_extraction = true`, or
-  whose URL file name does not say the archive format and has no `format`
-  option, is not covered. `s3` and `packslip` are planned;
-  package-manager backends such as `npm` and `pipx` and source builds can't
-  be checked this way.
+- Backends other than `github`, `gitlab`, `forgejo`, `aqua`, `http`, `s3`
+  and `packslip`. An `aqua` platform that installs from a
+  `platforms.<target>.url` fallback is not covered yet, and an `aqua` DMG or
+  PKG needs a macOS `mise lock` run to get its digest: other hosts have no
+  native tool to unpack it and record only the checksum. An `http` tool with
+  `shared_extraction = true`, or whose URL file name does not say the
+  archive format and has no `format` option, is not covered. An `s3://`
+  URL is recorded by downloading the artifact; mise-versions does not list
+  it. A packslip install also writes the verified statement and any
+  resources the packslip sources from outside the artifact; those files
+  are part of the digest. package-manager backends such as `npm` and
+  `pipx` and source builds can't be checked this way.
 - Tools with a `postinstall` hook, since the hook changes the files.
 - Windows, and Windows entries in `mise.lock`.
 - Entries locked with the deprecated

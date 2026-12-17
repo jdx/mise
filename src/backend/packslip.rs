@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use crate::args::BackendArg;
 use crate::backend::options::{BackendOptions, VersionOrder};
 use crate::backend::platform_target::PlatformTarget;
-use crate::backend::static_helpers::{ArchiveLayout, install_artifact};
+use crate::backend::static_helpers::{ArchiveLayout, for_target, install_artifact};
 use crate::backend::{
     Backend, BackendType, MISE_BINS_DIR, SecurityFeature, VersionInfo,
     runtime_path_for_install_path,
@@ -53,6 +53,10 @@ pub(crate) const EXPERIMENTAL: bool = false;
 /// read what the release declared without verifying it again.
 pub(crate) const STATEMENT_FILE: &str = ".mise-packslip.json";
 pub(crate) const SELECTED_ARTIFACT_FILE: &str = ".mise-packslip-artifact";
+/// A nonce an install writes, so that what is generated from one install
+/// (completions) is not read for the install that replaces it. Not part of
+/// an install's tree digest.
+pub(crate) const INSTANCE_FILE: &str = ".mise-packslip-instance";
 
 /// Archive formats mise can unpack, best first. Installers (`deb`, `dmg`,
 /// `msi`, ...) are not among them: mise installs into its own directory.
@@ -2832,6 +2836,14 @@ impl PackslipBackend {
             tv.install_path().join(SELECTED_ARTIFACT_FILE),
             artifact.name.as_bytes(),
         )?;
+        file::write(
+            tv.install_path().join(INSTANCE_FILE),
+            mise_util::hash::hash_sha256_to_str(&format!(
+                "{:?}{}",
+                std::time::SystemTime::now(),
+                std::process::id()
+            )),
+        )?;
         // Completions and CLI specs the vendor keeps outside the artifact.
         if !vfox_plugin {
             crate::packslip::fetch_files(&tv, &statement, Some(&artifact), ctx.pr.as_ref()).await?;
@@ -2855,6 +2867,130 @@ impl PackslipBackend {
                 listed,
             },
         ))
+    }
+
+    /// Run `fut` on a helper thread, so lock unpacking can wait from an
+    /// async caller without nesting runtimes.
+    fn on_runtime<T, F>(fut: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: std::future::Future<Output = Result<T>> + Send + 'static,
+    {
+        // A task-local does not reach the new thread: carry the safe-mode
+        // tool scope of the caller over, so the requests keep its credentials.
+        let fut = mise_util::untrusted_hosts::inherit_trusted_scope(fut);
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(fut)
+        })
+        .join()
+        .map_err(|_| eyre!("packslip lookup panicked"))?
+    }
+
+    /// The verified statement and the artifact `target` installs, as
+    /// [`Self::resolve_lock_info`] and a locked install choose them.
+    fn release_for_target(
+        &self,
+        tv: &ToolVersion,
+        target: &PlatformTarget,
+    ) -> Result<(Statement, Artifact)> {
+        let backend = Self::from_arg((*self.ba).clone());
+        let tv = tv.clone();
+        let target = target.clone();
+        Self::on_runtime(async move { backend.verified_artifact_for_target(&tv, &target).await })
+    }
+
+    async fn verified_artifact_for_target(
+        &self,
+        tv: &ToolVersion,
+        target: &PlatformTarget,
+    ) -> Result<(Statement, Artifact)> {
+        let project = self.project()?;
+        let raw_opts = tv.request.options().literal();
+        let opts = PackslipOptions::new(&raw_opts);
+        let pin = pin(&project, &opts)?;
+        let stamps = crate::packslip_stamps::fetch(&project, &raw_opts).await?;
+        let stamp = match stamps.as_ref() {
+            Some(stamps) => Some(
+                stamps
+                    .stamp(&tv.version)
+                    .ok_or_else(|| stamps.refusal(&project, &tv.version))?,
+            ),
+            None => None,
+        };
+        let (statement, _) = self
+            .verified_release(&project, tv, &pin, &opts, stamp)
+            .await?;
+        let artifact =
+            match select_locked_artifact(&statement, tv.lock_platforms.get(&target.to_key())) {
+                Some(artifact) => artifact.clone(),
+                None => {
+                    let host = opts.host(&target.platform)?;
+                    let selected = if target.is_current() {
+                        select_compatible_artifact(
+                            &statement.predicate.artifacts,
+                            &host,
+                            opts.variant().as_deref(),
+                            raw_opts.get("ignore_requirements") == Some("true"),
+                        )
+                        .await?
+                    } else {
+                        select_artifact(
+                            &statement.predicate.artifacts,
+                            &host,
+                            opts.variant().as_deref(),
+                        )?
+                    };
+                    selected.clone()
+                }
+            };
+        Ok((statement, artifact))
+    }
+
+    /// Name the download as an install does: by the artifact the statement
+    /// selected, which can differ from the last part of the recorded URL.
+    fn named_artifact(path: &Path, name: &str, dest: &Path) -> Result<PathBuf> {
+        if !file::is_plain_file_name(name) {
+            bail!("the packslip names an artifact {name:?}, which is not a plain file name");
+        }
+        let current = path.file_name().unwrap_or_default().to_string_lossy();
+        if current == name {
+            return Ok(path.to_path_buf());
+        }
+        // In a directory of its own: the name may be the unpack destination's.
+        let dir = dest.parent().unwrap_or(dest).join("named-artifact");
+        file::create_dir_all(&dir)?;
+        let named = dir.join(name);
+        file::copy(path, &named)?;
+        Ok(named)
+    }
+
+    fn fetch_install_resources(
+        tv: &ToolVersion,
+        statement: &Statement,
+        artifact: &Artifact,
+    ) -> Result<()> {
+        let fetched = tv.clone();
+        let statement_owned = statement.clone();
+        let artifact_owned = artifact.clone();
+        let complete = Self::on_runtime(async move {
+            let pr = crate::ui::progress_report::QuietReport::new();
+            crate::packslip::fetch_files_complete(
+                &fetched,
+                &statement_owned,
+                Some(&artifact_owned),
+                &pr,
+            )
+            .await
+        })?;
+        if !complete {
+            bail!(
+                "a completion, skill or man page was not fetched, or came from a fallback source"
+            );
+        }
+        crate::packslip::install_man_pages(&tv.install_path(), statement, Some(artifact))
     }
 }
 
@@ -3188,6 +3324,124 @@ impl Backend for PackslipBackend {
             return Err(error);
         }
         Ok(tv)
+    }
+
+    /// A packslip install unpacks the artifact the signed statement selected,
+    /// links the executables it names, and writes that statement beside them.
+    /// Completions, skills and man pages the statement sources from outside
+    /// the artifact are fetched the same way an install fetches them.
+    fn records_install_tree(&self, _tv: &ToolVersion) -> bool {
+        true
+    }
+
+    /// An install whose external resources are not all there, a completion
+    /// that could not be fetched, say, or with a skill the tool generated, is
+    /// not a baseline: the tree `mise
+    /// lock` records needs them, and the next install would differ.
+    fn install_tree_complete(&self, tv: &ToolVersion) -> bool {
+        let install_path = tv.install_path();
+        let Ok(Some(statement)) = crate::packslip::statement(&install_path) else {
+            return true;
+        };
+        let artifact = selected_artifact(
+            &statement,
+            &install_path,
+            PackslipOptions::new(&tv.request.options().literal())
+                .variant()
+                .as_deref(),
+        );
+        !install_path.join(crate::packslip::FALLBACK_FILE).exists()
+            && crate::packslip::fetched_resources_present(tv, &statement, artifact.as_ref())
+            && !crate::packslip::has_exec_generated_skill(
+                &install_path,
+                &statement,
+                artifact.as_ref(),
+            )
+    }
+
+    fn unpack_artifacts(
+        &self,
+        tv: &ToolVersion,
+        target: &PlatformTarget,
+        artifacts: &[PathBuf],
+        dest: &Path,
+    ) -> Result<()> {
+        let Some(artifact) = artifacts.first() else {
+            bail!("mise.lock records no artifact");
+        };
+        if artifacts.len() > 1 {
+            bail!("{} records more than one artifact", self.id());
+        }
+        let (statement, selected) = self.release_for_target(tv, target)?;
+        let mut tv = tv.clone();
+        tv.install_path = Some(dest.to_path_buf());
+        let file_path = Self::named_artifact(artifact, &selected.name, dest)?;
+        for_target(target, || {
+            let bare_bin = selected
+                .format
+                .as_deref()
+                .is_some_and(is_bare_format)
+                .then(|| selected.bin.first())
+                .flatten()
+                .map(|bin| bin.path.as_str());
+            let install_opts =
+                install_options(tv.request.options(), selected.format.as_deref(), bare_bin)?;
+            install_artifact(
+                &tv,
+                &file_path,
+                &install_opts,
+                ArchiveLayout::Declared,
+                None,
+            )?;
+            Self::link_bins(&tv, &selected)?;
+            file::write(
+                dest.join(STATEMENT_FILE),
+                serde_json::to_vec_pretty(&statement)?,
+            )?;
+            file::write(dest.join(SELECTED_ARTIFACT_FILE), selected.name.as_bytes())?;
+            eyre::Ok(())
+        })?;
+        Self::fetch_install_resources(&tv, &statement, &selected)
+    }
+
+    fn artifact_formats(
+        &self,
+        tv: &ToolVersion,
+        target: &PlatformTarget,
+        artifacts: &[PathBuf],
+    ) -> Vec<file::ExtractionFormat> {
+        let named = artifacts.first().and_then(|path| {
+            self.release_for_target(tv, target)
+                .ok()
+                .map(|(_, artifact)| (path.clone(), artifact))
+        });
+        for_target(target, || {
+            artifacts
+                .iter()
+                .map(|path| {
+                    if let Some((first, artifact)) = &named
+                        && first == path
+                        && let Some(format) = artifact
+                            .format
+                            .as_deref()
+                            .and_then(file::ExtractionFormat::from_ext)
+                    {
+                        return format;
+                    }
+                    file::ExtractionFormat::from_file_name(
+                        &path.file_name().unwrap_or_default().to_string_lossy(),
+                    )
+                })
+                .collect()
+        })
+    }
+
+    fn digest_listed_tree(
+        &self,
+        dest: &Path,
+        lists: &[mise_archive_list::ArchiveList],
+    ) -> Result<String> {
+        crate::install_tree::digest_listed_with_local_files(dest, lists)
     }
 
     async fn resolve_lock_info(
@@ -5672,5 +5926,78 @@ list_identity_prefix = "https://github.com/jdx/packslip/.github/workflows/packsl
             bins_dir.join("tool")
         };
         assert_eq!(bin_link_path(&bins_dir, "tool"), expected);
+    }
+}
+
+#[cfg(test)]
+mod tree_tests {
+    use super::*;
+
+    #[test]
+    fn packslip_records_install_trees() {
+        let backend =
+            PackslipBackend::from_arg(BackendArg::from("packslip:github.com/jdx/packslip"));
+        let tv = crate::backend::static_helpers::test_tool_version(&backend, "0.2.0", &[]);
+        assert!(backend.records_install_tree(&tv));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn listed_packslip_tree_hashes_files_the_statement_wrote() {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::PermissionsExt;
+
+        let data = b"#!/bin/sh\necho packslip\n";
+        let mut builder = jdx_tar::Builder::new(Vec::new());
+        let mut header = jdx_tar::Header::new_gnu(jdx_tar::EntryType::File);
+        header.set_mode(0o755);
+        header.set_size(data.len() as u64);
+        builder
+            .append_data(&mut header, "bin/packslip", data.as_slice())
+            .unwrap();
+        let tar = builder.into_inner().unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&tar).unwrap();
+        let bytes = encoder.finish().unwrap();
+
+        let list = mise_archive_list::list(mise_archive_list::Format::TarGz, &bytes).unwrap();
+        let stand_in = mise_archive_list::stand_in(0, &list).unwrap();
+        let mut archive = jdx_tar::Archive::new(flate2::read::GzDecoder::new(stand_in.as_slice()));
+        let mut entry = archive.entries().unwrap().next().unwrap().unwrap();
+        let mut placeholder = Vec::new();
+        entry.read_to_end(&mut placeholder).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let listed = dir.path().join("listed");
+        for (root, contents) in [(&real, data.as_slice()), (&listed, placeholder.as_slice())] {
+            std::fs::create_dir_all(root.join("bin")).unwrap();
+            std::fs::write(root.join("bin/packslip"), contents).unwrap();
+            std::fs::set_permissions(
+                root.join("bin/packslip"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            std::fs::write(root.join(STATEMENT_FILE), b"{\"project\":\"example\"}").unwrap();
+            std::fs::write(root.join(SELECTED_ARTIFACT_FILE), b"packslip.tar.gz").unwrap();
+        }
+
+        assert!(crate::install_tree::digest_listed(&listed, std::slice::from_ref(&list)).is_err());
+        assert_eq!(
+            crate::install_tree::digest(&real).unwrap(),
+            crate::install_tree::digest_listed_with_local_files(
+                &listed,
+                std::slice::from_ref(&list)
+            )
+            .unwrap()
+        );
+        let backend =
+            PackslipBackend::from_arg(BackendArg::from("packslip:github.com/jdx/packslip"));
+        assert_eq!(
+            backend
+                .digest_listed_tree(&listed, std::slice::from_ref(&list))
+                .unwrap(),
+            crate::install_tree::digest(&real).unwrap()
+        );
     }
 }
