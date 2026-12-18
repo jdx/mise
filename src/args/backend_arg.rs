@@ -130,6 +130,7 @@ pub struct BackendArg {
     opts_source: Option<ToolOptionSource>,
     resolution: BackendResolution,
     registry_version: Option<String>,
+    install_short: Option<&'static str>,
     // TODO: make this not a hash key anymore to use this
     // backend: OnceCell<ABackend>,
 }
@@ -436,8 +437,38 @@ impl BackendArg {
             opts_source,
             resolution,
             registry_version: None,
+            install_short: None,
             // backend: Default::default(),
         }
+    }
+
+    /// A preferred Nix tool must not replace the same version of the
+    /// shorthand's regular backend, or be mistaken for it when the
+    /// preference is disabled. Share the explicit Nix installation instead.
+    /// Keep the spelling of the request for config and lockfile lookups.
+    pub(crate) fn with_registry_install(&self) -> Option<Self> {
+        if self.install_short.is_some() || self.short.contains(':') {
+            return None;
+        }
+        let registry = self.registry_tool()?;
+        let candidate = registry
+            .backends
+            .iter()
+            .find(|entry| entry.full.strip_prefix("nix:") == Some(registry.short))?;
+        if candidate.full != self.full_without_opts() {
+            return None;
+        }
+        let mut ba = self.clone();
+        let dir = backend::tool_directory_name(candidate.full);
+        ba.install_short = Some(candidate.full);
+        ba.installs_path = dirs::INSTALLS.join(&dir);
+        ba.cache_path = dirs::CACHE.join(&dir);
+        ba.downloads_path = dirs::DOWNLOADS.join(&dir);
+        Some(ba)
+    }
+
+    pub(crate) fn install_short(&self) -> &str {
+        self.install_short.unwrap_or(&self.short)
     }
 
     /// `installs/<tool dir>`: where this tool's versions are installed.

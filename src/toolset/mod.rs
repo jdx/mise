@@ -501,7 +501,25 @@ impl Toolset {
         self.list_cached_and_current_backends()
             .into_iter()
             .chain(backend::list())
-            .unique_by(|backend| backend.ba().short.clone())
+            // A preference may point a shorthand at another installation
+            // (jq -> nix:jq). Still enumerate the directory jq owned before
+            // that choice, without changing normal backend resolution.
+            .flat_map(|current| {
+                let ba = current.ba();
+                let recorded = if ba.install_short() != ba.short {
+                    install_state::get_tool(&ba.short)
+                        .filter(|tool| tool.full.is_some())
+                        .and_then(|mut tool| {
+                            tool.explicit_backend = true;
+                            backend::arg_to_backend(tool.into())
+                        })
+                        .filter(|b| !backend::is_disabled_backend_type(&b.get_type()))
+                } else {
+                    None
+                };
+                std::iter::once(current).chain(recorded)
+            })
+            .unique_by(|backend| backend.ba().install_short().to_owned())
             .collect()
     }
 
@@ -1114,14 +1132,14 @@ pub type NeededVersions = HashMap<(String, String), BTreeSet<PathBuf>>;
 
 /// The key a tool version is retained or pruned by.
 ///
-/// A legacy install is `(short, version)`. An identity-layout installation is
+/// A legacy install is `(install_short, version)`. An identity-layout installation is
 /// keyed by its directory alone, with an empty tool name, so that a request
 /// spelled `age` and one spelled `aqua:FiloSottile/age` protect the same
 /// installation, and two variants of one version are two keys.
 pub fn needed_key(tv: &ToolVersion) -> (String, String) {
     match crate::install_layout::resolver::dir_name_of(&tv.install_path()) {
         Some(dir) => (String::new(), dir),
-        None => (tv.ba().short.to_string(), tv.tv_pathname()),
+        None => (tv.ba().install_short().to_owned(), tv.tv_pathname()),
     }
 }
 

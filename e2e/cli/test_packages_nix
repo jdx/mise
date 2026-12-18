@@ -60,6 +60,17 @@ packages = { "nix:Demo" = "*" }
 run = 'echo never'
 TOML
 
+# The tools phase drives the same user-level installer as mise install.
+# Preview both groups without changing locks, installing or entering the shell.
+assert_fail_contains "mise bootstrap --only tools --dry-run --yes" "set lockfile = true in config"
+printf '\n[settings]\nlockfile = true\n' >>mise.toml
+assert_contains "mise bootstrap --only tools --dry-run --yes" "nix:demo@rolling"
+assert_contains "mise bootstrap --only tools --dry-run --yes" "nix:Demo@*"
+assert_fail "test -e mise.lock"
+assert_fail "test -e hook-ran"
+assert_directory_not_exists "$MISE_NIX_ROOT"
+assert_succeed "cmp saved-flake.lock flake.lock"
+
 assert_fail_contains "env -u MISE_NIXPKGS_NAR_HASH mise lock" "MISE_NIXPKGS_NAR_HASH"
 assert_succeed "mise lock"
 assert_succeed "mise lock --check"
@@ -136,6 +147,10 @@ mv saved.nar source.nar
 assert_succeed "mise install --locked --dry-run"
 assert_directory_not_exists "$MISE_NIX_ROOT"
 assert_fail_contains "MISE_NIX_ROOT=/nix mise install --locked" "outside /nix"
+assert_fail_contains "MISE_LOCKED=1 mise bootstrap --only tools --yes" "offline"
+assert_succeed "cmp saved.lock mise.lock"
+assert_succeed "cmp saved-flake.lock flake.lock"
+assert_fail "test -e hook-ran"
 assert_fail_contains "mise install --locked" "offline"
 assert_succeed "test -d '$MISE_NIX_ROOT'"
 assert_succeed "test ! -e '$MISE_NIX_ROOT/.mise-data'"

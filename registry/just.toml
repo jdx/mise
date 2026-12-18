@@ -1,4 +1,11 @@
-backends = ["aqua:casey/just", "cargo:just"]
+backends = [
+  "aqua:casey/just",
+  "cargo:just",
+  { full = "nix:just", platforms = [
+    "linux-x64",
+    "macos-arm64",
+  ] },
+]
 description = "Just a command runner"
 test = { cmd = "just --version", expected = "just {{version}}" }
 version_order = "semver"

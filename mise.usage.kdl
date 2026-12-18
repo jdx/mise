@@ -4679,25 +4679,56 @@ SystemRoot and TEMP.
     example "mise x --secrets GH_TOKEN -- gh release list" help="[experimental] Pass one secret from the project's secrets source"
     complete command type=command
 }
-cmd flake subcommand_required=#true help="[experimental] Inspect or run a local flake without installing Nix" effect=read {
+cmd flake subcommand_required=#true help="[experimental] Inspect, build or run a local flake without installing Nix" effect=read {
     flag "-h --help" help="Print help" action=help builtin=#true
+    cmd build help="[experimental] Build a local flake package using the signed Nix cache" {
+        long_help #"""
+[experimental] Build a local flake package using the signed Nix cache
+
+Prints the absolute path of a private copy that remains available after
+mise exits. On supported Linux filesystems, repeated builds verify and
+reuse a signed copy. Changes to a retained copy stop the build. Requires
+a trusted flake on Linux or macOS. No hooks or result links are used.
+"""#
+        flag --output help="Select one output instead of the package’s default output" {
+            arg <NAME>
+        }
+        flag --build-local help="On Linux, allow the trusted package builder to run in Bubblewrap if the signed cache lacks this output. Dependencies must be cached. An initial build requires an online lookup. Repeat with --build-local to verify and reuse the same pinned local out build offline."
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg "[FLAKE]" help="Local directory with an optional #name (defaults to the nearest flake)" required=#false
+        example "mise flake build" help="Get the default package"
+        example "mise flake build .#zlib --output dev" help="Get the development output"
+    }
     cmd develop help="[experimental] Run a command inside a trusted local flake development shell" {
         long_help #"""
 [experimental] Run a command inside a trusted local flake development shell
 
-Linux only. Requires Bubblewrap and signed cached build inputs. The first
-run fetches missing inputs. Later runs can verify them offline. The sandbox
-exposes the whole checkout read-only, including untracked files and Git
-metadata. The command gets a temporary home and no network. This runs
-stdenv setup and skips shellHook. Trust the project before running it.
+Trust the project before running it. The first run fetches signed cached
+inputs. Later runs can verify them offline. The sandbox runs stdenv setup
+and skips shellHook by default. The command gets a temporary home and no network.
+
+On Linux, --shell-hook runs the flake's shellHook as Bash code after setup.
+Review it first. It can read the mounted checkout and stdin, change the
+command's environment or exit before the command runs, even with status 0.
+
+Linux uses Bubblewrap and exposes the whole checkout read-only, including
+untracked files and Git metadata. macOS uses Seatbelt with no live checkout
+or stdin. Use an executable name on the shell PATH. Output is buffered until
+exit. The shell and its inputs must support relocation.
+
+On macOS, an interrupted run can leave a private directory under the Nix root
+(normally ~/.mpkg). Remove only that run's directory after confirming
+that mise and all its children have stopped.
 """#
+        flag --shell-hook help="Run the trusted shellHook before this command (Linux only)"
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[FLAKE]" help="Local directory with an optional #name (defaults to the nearest flake)" required=#false
         arg "<-- COMMAND>…" help="Executable and its arguments" var=#true {
             complete type=command_args
         }
         example "mise flake develop -- cc --version" help="Use the default shell"
-        example "mise flake develop .#ci -- jq .version package.json" help="Use the ci shell"
+        example "mise flake develop .#ci -- jq --version" help="Use the ci shell"
+        example "mise flake develop --shell-hook .#ci -- cc --version" help="Run the reviewed ci hook first on Linux"
     }
     cmd resolve help="[experimental] Resolve a package, app or development shell to its Nix store paths" effect=read {
         long_help #"""
@@ -4705,8 +4736,9 @@ stdenv setup and skips shellHook. Trust the project before running it.
 
 Evaluates the local flake and its locked inputs for this host. Prints
 logical output paths without building them or running shell hooks.
-Requires a trusted project on Linux or macOS. Locked public GitHub
-inputs are cached outside the project for subsequent offline use.
+Requires a trusted project on Linux or macOS. Verified public GitHub
+inputs and pinned nixpkgs release archives are cached outside the
+project for subsequent offline use.
 Neither flake.lock nor mise.lock is written.
 """#
         flag --dev-shell help="Select a development shell using the nix develop search order"
@@ -4724,9 +4756,15 @@ Neither flake.lock nor mise.lock is written.
 
 Selects an app for this host. The first run needs its output and runtime
 dependencies in cache.nixos.org. Subsequent runs verify the stored objects
-and signed receipt offline. No builders or shell hooks run. The app runs
-with your permissions in the current working directory.
+and signed receipt offline. No builders or shell hooks run. By default,
+the app runs with your permissions in the current working directory.
+
+On Linux, --sandbox uses Bubblewrap to present the original /nix/store
+paths inside a private filesystem. The app has no checkout, host
+environment or network access. It inherits standard input and output.
+A sandbox error stops the command without retrying it on the host.
 """#
+        flag --sandbox help="Run in a temporary directory with the original store paths (Linux only)"
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[FLAKE]" help="Local directory with an optional #name (defaults to the nearest flake)" required=#false
         arg "[-- ARGS]…" help="Arguments passed directly to the selected executable" required=#false var=#true

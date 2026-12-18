@@ -4,7 +4,7 @@ use super::fingerprint::{Verification, digest};
 use super::provider::NixGroup;
 use crate::backend::{
     NixCache, NixRoot,
-    nix_backend::{nixpkgs as inputs, private},
+    nix_backend::{gc, nixpkgs as inputs, private},
 };
 use crate::{file, hash, lock_file::LockFile};
 use eyre::{Result, WrapErr, ensure, eyre};
@@ -187,9 +187,14 @@ fn inspect(parent: &Path, group: &NixGroup) -> Result<Installation> {
     }
     private(&root)?;
     let marker = root.join(".mise-package");
+    let marker_meta = match marker.symlink_metadata() {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(Installation::Damaged(meta));
+        }
+        result => result?,
+    };
     ensure!(
-        marker.symlink_metadata()?.is_file()
-            && fs::read(&marker)? == path.as_os_str().as_encoded_bytes(),
+        marker_meta.is_file() && fs::read(&marker)? == path.as_os_str().as_encoded_bytes(),
         "Nix prefix belongs to another package group"
     );
     if !digest(&root, Verification::Contents).is_ok_and(|actual| actual == receipt.digest) {
@@ -355,7 +360,7 @@ fn materialize<R: Read>(
     group: &NixGroup,
     outputs: &[Output],
     client: &mise_pkg::nix::Client,
-    fetch: impl FnMut(&str) -> io::Result<R>,
+    mut fetch: impl FnMut(&str) -> io::Result<R>,
 ) -> Result<()> {
     ensure!(
         outputs.iter().map(Output::record).eq(group.outputs.iter()),
@@ -373,8 +378,23 @@ fn materialize<R: Read>(
         .rand_bytes(GROUP_ID_LEN)
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(parent)?;
+    let registry = gc::registry(store)?;
+    let mut infos = gc::Infos::new();
+    let mut guards = Vec::new();
+    for output in outputs {
+        guards.push(gc::install(
+            &registry,
+            client,
+            &output.record().store_path,
+            None,
+            &mut infos,
+            &mut fetch,
+        )?);
+    }
     let publish = || -> Result<()> {
-        let installed = nixpkgs::install_group(outputs, client, store, root.path(), fetch)?;
+        let installed = nixpkgs::install_group(outputs, client, store, root.path(), |key| {
+            gc::replay(&infos, key)
+        })?;
         fs::write(
             root.path().join(".mise-package"),
             receipt_path.as_os_str().as_encoded_bytes(),
@@ -394,29 +414,34 @@ fn materialize<R: Read>(
             .collect::<Vec<_>>();
         fs::write(root.path().join(OBJECTS), serde_json::to_vec(&objects)?)?;
         discover(root.path(), group.outputs.len())?;
-        let receipt = Receipt {
-            group: group.clone(),
-            root: root.path().to_owned(),
-            digest: digest(root.path(), Verification::Contents)?,
-        };
-        let pending = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer(&pending, &receipt)?;
-        if let Some(before) = replace {
-            // The writer lock spans inspection and publication. Never replace
-            // a different receipt or remove a path named by the old one.
-            let after = receipt_path.symlink_metadata()?;
-            ensure!(
-                before.dev() == after.dev()
-                    && before.ino() == after.ino()
-                    && before.ctime() == after.ctime()
-                    && before.ctime_nsec() == after.ctime_nsec(),
-                "Nix package receipt changed during repair"
-            );
-            pending.persist(receipt_path)?;
-        } else {
-            pending.persist_noclobber(receipt_path)?;
-        }
-        Ok(())
+        // Bind discovery and GC records to the same digest. Repair preserves
+        // the old prefix and its independent receipts for any remaining users.
+        gc::publish(&registry, &guards, &infos, root.path(), || {
+            let receipt = Receipt {
+                group: group.clone(),
+                root: root.path().to_owned(),
+                digest: digest(root.path(), Verification::Contents)?,
+            };
+            let pending = tempfile::NamedTempFile::new_in(parent)?;
+            serde_json::to_writer(&pending, &receipt)?;
+            pending.as_file().sync_all()?;
+            if let Some(before) = replace {
+                // The writer lock spans inspection and publication. Never replace
+                // a different receipt or remove a path named by the old one.
+                let after = receipt_path.symlink_metadata()?;
+                ensure!(
+                    before.dev() == after.dev()
+                        && before.ino() == after.ino()
+                        && before.ctime() == after.ctime()
+                        && before.ctime_nsec() == after.ctime_nsec(),
+                    "Nix package receipt changed during repair"
+                );
+                pending.persist(receipt_path)?;
+            } else {
+                pending.persist_noclobber(receipt_path)?;
+            }
+            Ok(())
+        })
     };
     if let Err(error) = publish() {
         // A later output can fail after read-only objects were published.
@@ -425,7 +450,8 @@ fn materialize<R: Read>(
         return Err(error);
     }
     let _ = root.keep();
-    Ok(())
+    // A sync failure after rename is ambiguous. Keep all receipts and data.
+    gc::sync_dir(parent)
 }
 
 #[cfg(test)]

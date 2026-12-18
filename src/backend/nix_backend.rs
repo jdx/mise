@@ -22,6 +22,8 @@ mod hosted;
 use catalog::{CatalogVersions, Output};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod gc;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod install;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod nixpkgs;
@@ -43,7 +45,9 @@ pub(crate) struct NixBackend {
 
 impl NixBackend {
     pub(crate) fn from_arg(ba: BackendArg) -> Self {
-        Self { ba: Arc::new(ba) }
+        Self {
+            ba: Arc::new(ba.with_registry_install().unwrap_or(ba)),
+        }
     }
 
     async fn fetch(

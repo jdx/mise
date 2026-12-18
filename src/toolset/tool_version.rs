@@ -242,7 +242,10 @@ impl ToolVersion {
     }
 
     pub fn new(request: ToolRequest, version: String) -> Self {
-        let request = request.with_registry_version(&version);
+        let mut request = request.with_registry_version(&version);
+        if let Some(backend) = request.ba().with_registry_install() {
+            request = request.with_backend(backend);
+        }
         ToolVersion {
             request,
             version,

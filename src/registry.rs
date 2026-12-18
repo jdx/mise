@@ -1008,7 +1008,7 @@ impl RegistryTool {
     }
 
     /// The entries `keep` accepts whose backend this platform and
-    /// configuration allow, in registry order.
+    /// configuration allow, in preference order.
     fn eligible_entries(
         &self,
         keep: impl Fn(&RegistryBackend) -> bool,
@@ -1027,9 +1027,13 @@ impl RegistryTool {
         });
         let settings = Settings::get();
         let experimental = settings.experimental;
-        self.backends
+        let prefer_nix =
+            settings.nix.prefer && settings.experimental_enabled(&mise_config::experimental::NIX);
+        let mut entries: Vec<_> = self
+            .backends
             .iter()
             .filter(|rb| keep(rb))
+            .filter(|rb| prefer_nix || !rb.full.starts_with("nix:"))
             .filter(|rb| backend_matches_platform(rb.platforms, &settings))
             .filter(|rb| {
                 rb.full
@@ -1045,7 +1049,13 @@ impl RegistryTool {
                 let backend_type = BackendType::guess(rb.full);
                 !backend_type.is_experimental()
             })
-            .collect()
+            .collect();
+        // Keep the registry order for every other backend. An explicit
+        // override or locked choice is resolved before this preference.
+        if prefer_nix {
+            entries.sort_by_key(|rb| !rb.full.starts_with("nix:"));
+        }
+        entries
     }
 
     /// The entries that each serve a range of this tool's versions, when its
