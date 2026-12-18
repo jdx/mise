@@ -315,3 +315,13 @@ assert "git -C $REMOTE show mise/upgrade-mix:mix.exs" "ecto 3.0
 plug 2.0"
 assert_contains "cat $API_LOG" "no longer plans this update"
 assert_empty "git status --porcelain"
+
+# A group's dir must be in this repository: its pull request goes to it.
+git init -q other
+cat >>mise.toml <<'TOML'
+
+[upgrade_prs.groups.nested]
+dir = "other"
+tools = ["*"]
+TOML
+assert_fail_contains "mise upgrade --pr --dry-run --group nested" "a group's dir must be in the repository its pull requests go to"

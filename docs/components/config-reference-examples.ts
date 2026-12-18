@@ -1021,6 +1021,9 @@ owners = ["alice", "bob"]
 
   // ---------------------------------------------------------------- upgrade pull requests
   upgrade_prs: toml`
+[settings]
+experimental = true
+
 [upgrade_prs]
 minimum_release_age = "7d"
 

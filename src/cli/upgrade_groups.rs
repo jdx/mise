@@ -811,6 +811,33 @@ fn run_child(
     name: &str,
     dir: &Path,
 ) -> Result<Vec<Report>> {
+    // The child publishes from the checkout it runs in, which must be this
+    // one: a dir in another repository, or a submodule, is not this run's.
+    let repository = |dir: &Path| -> Result<PathBuf> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["rev-parse", "--show-toplevel"])
+            .stderr(Stdio::null())
+            .output()
+            .wrap_err_with(|| format!("running git in {}", dir.display()))?;
+        if !out.status.success() {
+            bail!("{} is not in a git repository", dir.display());
+        }
+        Ok(canonical(Path::new(
+            String::from_utf8_lossy(&out.stdout).trim(),
+        )))
+    };
+    let ours = repository(&std::env::current_dir()?)?;
+    let theirs = repository(dir)?;
+    if ours != theirs {
+        bail!(
+            "{} is in the git repository at {}, not this one at {}; a group's dir must be in the repository its pull requests go to",
+            dir.display(),
+            theirs.display(),
+            ours.display()
+        );
+    }
     let table = serde_json::to_string(&Declared {
         root: root.to_path_buf(),
         config: config.clone(),

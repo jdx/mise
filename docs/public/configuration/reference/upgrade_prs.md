@@ -28,6 +28,9 @@ groups that split `mise upgrade --pr` into one pull request each.
 ### `upgrade_prs`
 
 ```toml
+[settings]
+experimental = true
+
 [upgrade_prs]
 minimum_release_age = "7d"
 
