@@ -330,6 +330,9 @@ pub(super) struct GroupUpgrade {
     pub minimum_release_age: Option<String>,
     /// Whether the group also moves `[skills]`.
     pub skills: bool,
+    /// `--jobs` and `--raw` from the command line.
+    pub jobs: Option<usize>,
+    pub raw: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -529,6 +532,8 @@ impl Upgrade {
             pin: group.pin,
             minimum_release_age: group.minimum_release_age,
             skip_skills: !group.skills,
+            jobs: group.jobs,
+            raw: group.raw,
             fail_unchecked: true,
             no_global: true,
             no_prune: true,
@@ -576,6 +581,8 @@ impl Upgrade {
                     base: self.pr_base.take(),
                     dry_run: self.dry_run,
                     json: self.json,
+                    jobs: self.jobs,
+                    raw: self.raw,
                 };
                 return Box::pin(super::upgrade_groups::run(args, declared)).await;
             }
@@ -610,6 +617,8 @@ impl Upgrade {
                 tools: true,
                 upgrades,
                 retire: false,
+                unplanned: false,
+                group: None,
             };
             return super::upgrade_pr::run(opts, Box::pin(self.run_tools())).await;
         }

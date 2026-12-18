@@ -59,8 +59,9 @@ pub(in crate::cli) struct ProviderPlan {
 /// The names `provider`'s packages are matched by: what the manifests
 /// require for cargo and npm, the modules go.mod requires, the gems
 /// Gemfile.lock holds, the images for docker, and the packages with an update
-/// for github-actions and a provider with a `plan` command. None for a
-/// provider that updates its files as a whole, which only needs to exist here.
+/// for github-actions and, without a bump, for a provider with a `plan`
+/// command. None for a provider that updates its files as a whole, which only
+/// needs to exist here.
 pub(in crate::cli) async fn package_names(
     provider: &str,
     exclude_paths: &[PathBuf],
@@ -81,14 +82,7 @@ pub(in crate::cli) async fn package_names(
     }
     let mut upgrades = discover(Some(provider), None).await?;
     if let Some(custom) = upgrades.custom.first_mut() {
-        custom.selection = custom::Selection {
-            bump: true,
-            ..Default::default()
-        };
-        let (env, remove) = planning_env().await?;
-        return Ok(custom
-            .planned(&env, &remove)?
-            .map(|changes| changes.into_iter().map(|change| change.name).collect()));
+        return planned_names(custom, false).await;
     }
     let lock = &upgrades.locks[0];
     let read = |path: &Path| {
@@ -102,14 +96,73 @@ pub(in crate::cli) async fn package_names(
     })
 }
 
-/// Of `package_names`, the cargo or npm requirements a bump knows how to
-/// raise; None for another provider.
+/// The names a group with `bump` takes `provider`'s packages by, where they
+/// differ from `package_names`: the cargo and npm requirements a bump knows
+/// how to raise, and the packages a `plan` command updates with a bump.
 pub(in crate::cli) async fn bumpable_names(provider: &str) -> Result<Option<BTreeSet<String>>> {
-    if !matches!(provider, "cargo" | "npm") {
+    if matches!(provider, "github-actions" | "docker") {
         return Ok(None);
     }
-    let upgrades = discover(Some(provider), None).await?;
-    Ok(Some(upgrades.locks[0].requirement_names()?))
+    let mut upgrades = discover(Some(provider), None).await?;
+    if let Some(custom) = upgrades.custom.first_mut() {
+        return planned_names(custom, true).await;
+    }
+    Ok(match provider {
+        "cargo" | "npm" => Some(upgrades.locks[0].requirement_names()?),
+        _ => None,
+    })
+}
+
+/// The packages a `plan` command updates, with `bump` or without; None for a
+/// provider that updates its files as a whole.
+async fn planned_names(
+    custom: &mut custom::Provider,
+    bump: bool,
+) -> Result<Option<BTreeSet<String>>> {
+    custom.selection = custom::Selection {
+        bump,
+        ..Default::default()
+    };
+    let (env, remove) = planning_env().await?;
+    Ok(custom
+        .planned(&env, &remove)?
+        .map(|changes| changes.into_iter().map(|change| change.name).collect()))
+}
+
+/// The `cargo update` package specs for `names`: a package Cargo.lock holds
+/// at more than one version, such as a parallel release line, is named once
+/// per version, which cargo needs to tell them apart.
+fn cargo_specs(lockfile: &str, names: &[String]) -> Result<Vec<String>> {
+    #[derive(Deserialize)]
+    struct Lock {
+        #[serde(default)]
+        package: Vec<Locked>,
+    }
+    #[derive(Deserialize)]
+    struct Locked {
+        name: String,
+        version: String,
+    }
+    let lock: Lock = toml::from_str(lockfile).wrap_err("reading Cargo.lock")?;
+    let mut specs = vec![];
+    for name in names {
+        let versions = lock
+            .package
+            .iter()
+            .filter(|package| &package.name == name)
+            .map(|package| package.version.as_str())
+            .collect::<BTreeSet<_>>();
+        if versions.len() > 1 {
+            specs.extend(
+                versions
+                    .into_iter()
+                    .map(|version| format!("{name}@{version}")),
+            );
+        } else {
+            specs.push(name.clone());
+        }
+    }
+    Ok(specs)
 }
 
 /// The modules go.mod requires, in `require` lines and blocks.
@@ -235,6 +288,11 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
     }
     if let Some(custom) = upgrades.custom.first_mut() {
         if custom.refresh().is_some() {
+            if req.bump {
+                bail!(
+                    "the {provider} provider updates its files as a whole, so it cannot bump; take it in a group without bump"
+                );
+            }
             if only.is_some() {
                 bail!(
                     "the {provider} provider updates its files as a whole; a group takes it with [\"*\"]"
@@ -325,7 +383,15 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
                     "the {provider} provider refreshes its lockfile as a whole; give the group bump = true to take some of its packages"
                 );
             }
-            lock.select(names.clone())?;
+            let specs = match provider {
+                "cargo" if lock.lockfile.exists() => {
+                    let text = std::fs::read_to_string(&lock.lockfile)
+                        .wrap_err_with(|| format!("reading {}", lock.lockfile.display()))?;
+                    cargo_specs(&text, &names)?
+                }
+                _ => names.clone(),
+            };
+            lock.select(specs)?;
             names
                 .into_iter()
                 .map(|name| Package {
@@ -449,6 +515,30 @@ replace github.com/foo/bar => ../bar
                 "github.com/single/one",
                 "golang.org/x/sync"
             ]
+        );
+    }
+
+    #[test]
+    fn a_package_locked_twice_is_named_by_version() {
+        let lock = r#"
+version = 4
+
+[[package]]
+name = "serde"
+version = "1.0.200"
+
+[[package]]
+name = "tera"
+version = "1.20.0"
+
+[[package]]
+name = "tera"
+version = "2.0.1"
+"#;
+        let names = ["serde", "tera"].map(String::from);
+        assert_eq!(
+            cargo_specs(lock, &names).unwrap(),
+            ["serde", "tera@1.20.0", "tera@2.0.1"]
         );
     }
 

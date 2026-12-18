@@ -213,6 +213,8 @@ impl DepsUpgrade {
             tools: false,
             upgrades,
             retire: false,
+            unplanned: false,
+            group: None,
         };
         crate::cli::upgrade_pr::run(opts, async { Ok(()) }).await
     }

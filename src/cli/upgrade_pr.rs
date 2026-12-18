@@ -126,6 +126,8 @@ const RETIRE_COMMENT: &str = "mise no longer plans this update on a branch of it
 const TRAILER: &str = "Mise-Upgrade-Branch";
 /// Names the tree of the commit, so an amended commit is not taken for mise's.
 const TREE_TRAILER: &str = "Mise-Upgrade-Tree";
+/// Names the `[upgrade_prs]` group a commit is for.
+const GROUP_TRAILER: &str = "Mise-Upgrade-Group";
 
 /// What `--pr` and the flags that go with it ask for.
 #[derive(Debug, Default)]
@@ -141,10 +143,16 @@ pub(super) struct PrOptions {
     /// dependency updates own go into the pull request.
     pub tools: bool,
     pub upgrades: deps_upgrade::Upgrades,
-    /// The run no longer plans this branch's update, so its pull request
-    /// closes when it has nothing to update even if the update has not
-    /// landed, as long as mise's commit is still all it has.
+    /// The run no longer plans this branch's update: a branch without an
+    /// open pull request is left as it is.
+    pub unplanned: bool,
+    /// With `unplanned`, the update went elsewhere, so the pull request closes
+    /// when it has nothing to update even if the update has not landed, as
+    /// long as mise's commit for `group` is still all it has.
     pub retire: bool,
+    /// The `[upgrade_prs]` group the pull request is for, which its commit
+    /// names, so a run of the group retires only its own.
+    pub group: Option<String>,
 }
 
 /// One tool whose resolved versions the upgrade changed.
@@ -772,6 +780,18 @@ async fn publish<F>(
 where
     F: std::future::Future<Output = Result<()>>,
 {
+    // A branch the run no longer plans matters only while its pull request
+    // is open: a closed one's branch stays, and need not be fetched again.
+    if opts.unplanned
+        && repo
+            .open_pull(&target.branch, &target.base)
+            .await?
+            .filter(PullRequest::is_mise)
+            .is_none()
+    {
+        debug!("{} has no open pull request to close", target.branch);
+        return Ok(None);
+    }
     // Someone else's commits on the branch are theirs: leave them, and the
     // pull request, alone rather than force-push over them.
     let tip = match git.remote_tip(repo, &target.branch)? {
@@ -787,6 +807,12 @@ where
         );
         return Ok(None);
     }
+    // Only the group's own commit is retired before it lands: a branch of the
+    // same name that another run of mise made is that run's.
+    let retire = match (&tip, &opts.group) {
+        (Some(tip), Some(group)) if opts.retire => git.made_for_group(tip, group)?,
+        _ => false,
+    };
     // What mise's commit changed, read now: fetching the base into a shallow
     // checkout can cut off the commit's parent.
     let tip_files = match &tip {
@@ -917,7 +943,7 @@ where
                 None => String::new(),
             };
             let landed = !base.is_empty() && git.landed(&tip_files, tip, &base)?;
-            let close = landed || opts.retire;
+            let close = landed || retire;
             if !close {
                 info!(
                     "{} still has updates that are not on {}, so its pull request stays open",
@@ -1020,7 +1046,10 @@ where
         .flat_map(|planned| planned.changes.iter().cloned())
         .collect_vec();
     let body = pr_body(&tools, &changes, &advisories, &files, opts.command());
-    let message = commit_message(&title, &tools, &changes);
+    let mut message = commit_message(&title, &tools, &changes);
+    if let Some(group) = &opts.group {
+        message = format!("{}\n\n{GROUP_TRAILER}: {group}\n", message.trim_end());
+    }
     // Committed before verification, so nothing the task writes can get in.
     git.check_head(&start.head)?;
     let commit = git.commit_paths(
@@ -1719,13 +1748,22 @@ fn has_trailers(message: &str, branch: &str, tree: &str) -> bool {
     lines.contains(&branch.as_str()) && lines.contains(&tree.as_str())
 }
 
+/// Whether `message` names `group` in mise's group trailer.
+fn has_group_trailer(message: &str, group: &str) -> bool {
+    let line = format!("{GROUP_TRAILER}: {group}");
+    message.lines().map(str::trim_end).any(|l| l == line)
+}
+
 /// The message of the commit mise makes: the title and changes, then the
 /// trailers that let a later run tell its own commit from someone else's.
+/// A group trailer already at the end of `message` joins them.
 fn with_trailers(message: &str, branch: &str, tree: &str) -> String {
-    format!(
-        "{}\n\n{TRAILER}: {branch}\n{TREE_TRAILER}: {tree}\n",
-        message.trim_end()
-    )
+    let message = message.trim_end();
+    let separator = match message.lines().last() {
+        Some(last) if last.starts_with(&format!("{GROUP_TRAILER}: ")) => "\n",
+        _ => "\n\n",
+    };
+    format!("{message}{separator}{TRAILER}: {branch}\n{TREE_TRAILER}: {tree}\n")
 }
 
 impl GithubRepo {
@@ -2288,6 +2326,12 @@ impl GitRepo {
     /// Whether `tip` is a commit mise made for `branch`: one parent, and the
     /// trailers naming the branch and the commit's own tree, which an
     /// amended commit no longer matches.
+    /// Whether mise's commit `tip` names `group` as the group it is for.
+    fn made_for_group(&self, tip: &str, group: &str) -> Result<bool> {
+        let message = self.git(&["show", "-s", "--format=%B", tip])?;
+        Ok(has_group_trailer(&message, group))
+    }
+
     fn made_by_mise(&self, tip: &str, branch: &str) -> Result<bool> {
         let shown = self.git(&["show", "-s", "--format=%T %P%n%B", tip])?;
         let (first, message) = shown.split_once('\n').unwrap_or((&shown, ""));
@@ -2783,6 +2827,23 @@ mod tests {
             ),
             "Upgrade node to 22.3.0\n\n- node: 20.1.0 -> 22.3.0\n"
         );
+    }
+
+    #[test]
+    fn a_group_commit_names_its_group_with_the_other_trailers() {
+        let message = with_trailers(
+            "Update plug\n\n- plug: 1 -> 2\n\nMise-Upgrade-Group: mix\n",
+            "mise/upgrade-mix--mix/plug",
+            "abc",
+        );
+        assert_eq!(
+            message,
+            "Update plug\n\n- plug: 1 -> 2\n\nMise-Upgrade-Group: mix\nMise-Upgrade-Branch: mise/upgrade-mix--mix/plug\nMise-Upgrade-Tree: abc\n"
+        );
+        assert!(has_trailers(&message, "mise/upgrade-mix--mix/plug", "abc"));
+        assert!(has_group_trailer(&message, "mix"));
+        assert!(!has_group_trailer(&message, "mi"));
+        assert!(!has_group_trailer("Update plug\n", "mix"));
     }
 
     #[test]

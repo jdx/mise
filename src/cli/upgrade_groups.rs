@@ -34,7 +34,7 @@ use super::deps::upgrade as deps_upgrade;
 use super::deps::upgrade::group::{Package, Request, Selection};
 use crate::args::ToolArg;
 use crate::config::config_file::config_root::spelled_project;
-use crate::config::{Config, Settings};
+use crate::config::{Config, Settings, SettingsExt};
 use crate::file::display_path;
 use crate::toolset::{ConfigScope, ToolsetBuilder};
 
@@ -87,6 +87,8 @@ pub(super) struct Args {
     pub base: Option<String>,
     pub dry_run: bool,
     pub json: bool,
+    pub jobs: Option<usize>,
+    pub raw: bool,
 }
 
 /// What a group takes, as the matcher decided.
@@ -105,17 +107,34 @@ struct Claims {
 struct Universe {
     tools: Vec<String>,
     providers: BTreeMap<String, Option<BTreeSet<String>>>,
-    /// The docker images a group sees past its `exclude_paths`, by those paths.
+    /// The docker images a group sees past its `exclude_paths`, by those
+    /// paths: a file one group skips is read only for the groups that do not.
     excluding: BTreeMap<(String, Vec<String>), BTreeSet<String>>,
     /// The cargo and npm requirements a bump can raise, which are all a group
     /// with `bump` takes: it leaves the others to a group that refreshes them.
     bumpable: BTreeMap<String, BTreeSet<String>>,
-    /// Providers whose names could not be listed, with why. The groups that
-    /// name one fail, and the others still run.
-    failed: BTreeMap<String, String>,
+    /// Providers whose names could not be listed, with why, by the
+    /// `exclude_paths` of the listing for docker. The groups that name one
+    /// fail, and the others still run.
+    failed: BTreeMap<(String, Vec<String>), String>,
 }
 
 impl Universe {
+    /// The key of a listing of `provider`'s names: only docker reads
+    /// `exclude_paths`.
+    fn key(provider: &str, exclude_paths: &[String]) -> (String, Vec<String>) {
+        match provider {
+            "docker" => (provider.to_string(), exclude_paths.to_vec()),
+            _ => (provider.to_string(), vec![]),
+        }
+    }
+
+    /// Why `provider`'s names could not be listed for a group with
+    /// `exclude_paths`.
+    fn failure(&self, provider: &str, exclude_paths: &[String]) -> Option<&String> {
+        self.failed.get(&Self::key(provider, exclude_paths))
+    }
+
     /// The names of `provider`'s packages a group with `exclude_paths`, and
     /// `bump` or not, can take.
     fn names(
@@ -127,10 +146,7 @@ impl Universe {
         if bump && let Some(names) = self.bumpable.get(provider) {
             return Some(names);
         }
-        if let Some(names) = self
-            .excluding
-            .get(&(provider.to_string(), exclude_paths.to_vec()))
-        {
+        if let Some(names) = self.excluding.get(&Self::key(provider, exclude_paths)) {
             return Some(names);
         }
         self.providers.get(provider)?.as_ref()
@@ -179,7 +195,7 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
             }
         }
         for (provider, patterns) in &group.providers {
-            if let Some(err) = universe.failed.get(provider) {
+            if let Some(err) = universe.failure(provider, &group.exclude_paths) {
                 errors.push(format!("listing the {provider} packages failed: {err}"));
                 continue;
             }
@@ -533,19 +549,22 @@ async fn universe(groups: &[(&str, &UpgradePrGroup)]) -> Result<(Universe, Vec<S
         let cwd = canonical(&std::env::current_dir()?);
         let mut tools = IndexSet::new();
         let mut every = IndexSet::new();
-        for (_, tv) in ts.list_current_versions() {
-            let name = tv.ba().short.clone();
-            // Only the config here: a parent directory's tools belong to
-            // the groups that run there.
-            let here = tv
-                .request
-                .source()
-                .path()
-                .is_some_and(|path| canonical(&spelled_project(path)) == cwd);
-            if here {
-                tools.insert(name.clone());
+        // Requests rather than resolved versions: a tool that did not
+        // resolve still belongs to its group, whose upgrade then says why.
+        for (ba, tvl) in &ts.versions {
+            for request in tvl.os_supported_requests() {
+                let name = ba.short.clone();
+                // Only the config here: a parent directory's tools belong to
+                // the groups that run there.
+                let here = request
+                    .source()
+                    .path()
+                    .is_some_and(|path| canonical(&spelled_project(path)) == cwd);
+                if here {
+                    tools.insert(name.clone());
+                }
+                every.insert(name);
             }
-            every.insert(name);
         }
         universe.tools = tools.into_iter().collect();
         all_tools = every.into_iter().collect();
@@ -563,12 +582,29 @@ async fn universe(groups: &[(&str, &UpgradePrGroup)]) -> Result<(Universe, Vec<S
             universe.providers.insert(provider.to_string(), None);
             continue;
         }
+        if provider == "docker" {
+            // Each `exclude_paths` gets a listing of its own, so a file a
+            // group skips is not read for it.
+            for paths in uses.iter().map(|group| &group.exclude_paths).unique() {
+                let skipped = paths.iter().map(PathBuf::from).collect_vec();
+                let key = Universe::key(provider, paths);
+                match deps_upgrade::group::package_names(provider, &skipped).await {
+                    Ok(Some(names)) => {
+                        universe.excluding.insert(key, names);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        universe.failed.insert(key, format!("{err:#}"));
+                    }
+                }
+            }
+            continue;
+        }
+        let key = Universe::key(provider, &[]);
         let names = match deps_upgrade::group::package_names(provider, &[]).await {
             Ok(names) => names,
             Err(err) => {
-                universe
-                    .failed
-                    .insert(provider.to_string(), format!("{err:#}"));
+                universe.failed.insert(key, format!("{err:#}"));
                 continue;
             }
         };
@@ -580,36 +616,7 @@ async fn universe(groups: &[(&str, &UpgradePrGroup)]) -> Result<(Universe, Vec<S
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    universe
-                        .failed
-                        .insert(provider.to_string(), format!("{err:#}"));
-                    continue;
-                }
-            }
-        }
-        if provider != "docker" {
-            continue;
-        }
-        // An image only in the files a group skips is not that group's.
-        let excluding = uses
-            .iter()
-            .map(|group| &group.exclude_paths)
-            .filter(|paths| !paths.is_empty())
-            .unique();
-        for paths in excluding {
-            let skipped = paths.iter().map(PathBuf::from).collect_vec();
-            match deps_upgrade::group::package_names(provider, &skipped).await {
-                Ok(Some(names)) => {
-                    universe
-                        .excluding
-                        .insert((provider.to_string(), paths.clone()), names);
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    universe
-                        .failed
-                        .insert(provider.to_string(), format!("{err:#}"));
-                    break;
+                    universe.failed.insert(key, format!("{err:#}"));
                 }
             }
         }
@@ -627,9 +634,16 @@ async fn run_group(
     let branch = group_branch(ctx.config, name);
     let jobs = plan_group(ctx, name, group, claims, &branch).await?;
     if ctx.args.dry_run {
+        // A group whose updates are all breaking ones has no pull request of
+        // its own to show; a real run still checks whether its old one landed.
+        let several = jobs.len() > 1;
         return Ok(jobs
             .into_iter()
-            .map(|job| Report {
+            .enumerate()
+            .filter(|(i, job)| {
+                !(*i == 0 && several && job.tools.is_empty() && job.packages.is_empty())
+            })
+            .map(|(_, job)| Report {
                 group: name.to_string(),
                 branch: job.branch,
                 dir: ctx.dir.clone(),
@@ -645,14 +659,17 @@ async fn run_group(
     let mut failed = vec![];
     for job in jobs {
         let job_branch = job.branch.clone();
-        if let Err(err) = publish(ctx, name, group, job, false).await {
+        if let Err(err) = publish(ctx, name, group, job, false, false).await {
             error!("{job_branch}: {err:#}");
             failed.push(job_branch);
         }
     }
     // A breaking update that has landed, is no longer one, went to another
     // group, or that the group no longer separates leaves a branch this plan
-    // does not have. Its pull request closes unless someone else pushed to it.
+    // does not have. Its pull request closes unless someone else pushed to it,
+    // but before it lands, only once the pull requests that now take its
+    // update are up to date.
+    let retire = failed.is_empty();
     let prefix = format!("{branch}--");
     for stale in super::upgrade_pr::remote_branches(&prefix)? {
         if live.contains(&stale) {
@@ -665,7 +682,7 @@ async fn run_group(
             packages: vec![],
             upgrades: Default::default(),
         };
-        if let Err(err) = publish(ctx, name, group, job, true).await {
+        if let Err(err) = publish(ctx, name, group, job, true, retire).await {
             error!("{stale}: {err:#}");
             failed.push(stale);
         }
@@ -765,15 +782,16 @@ async fn plan_group(
 }
 
 /// Opens or updates `job`'s pull request, or closes it once it is stale, or
-/// with `retire`, once the group no longer plans it.
+/// with `retire`, once the group no longer plans it (`unplanned`).
 async fn publish(
     ctx: &Context<'_>,
     name: &str,
     group: &UpgradePrGroup,
     job: Job,
+    unplanned: bool,
     retire: bool,
 ) -> Result<()> {
-    let result = publish_job(ctx, name, group, job, retire).await;
+    let result = publish_job(ctx, name, group, job, unplanned, retire).await;
     // The publisher read the upgraded config before it put the files back;
     // the next pull request starts from them as they are.
     let reset = Config::reset().await.map(drop);
@@ -785,6 +803,7 @@ async fn publish_job(
     name: &str,
     group: &UpgradePrGroup,
     job: Job,
+    unplanned: bool,
     retire: bool,
 ) -> Result<()> {
     let tools = !job.tools.is_empty();
@@ -797,7 +816,9 @@ async fn publish_job(
         defer_lazy: true,
         tools,
         upgrades: job.upgrades,
+        unplanned,
         retire,
+        group: Some(name.to_string()),
     };
     if !tools {
         return super::upgrade_pr::run(opts, async { Ok(()) }).await;
@@ -829,6 +850,8 @@ async fn publish_job(
         pin: group.pin,
         minimum_release_age,
         skills: ctx.skills_group.as_deref() == Some(name),
+        jobs: ctx.args.jobs,
+        raw: ctx.args.raw,
     });
     super::upgrade_pr::run(opts, Box::pin(upgrade.run_tools())).await
 }
@@ -845,7 +868,10 @@ fn run_child(
     // The child publishes from the checkout it runs in, which must be this
     // one: a dir in another repository, or a submodule, is not this run's.
     let repository = |dir: &Path| -> Result<PathBuf> {
-        let out = Command::new("git")
+        let mut git = Command::new("git");
+        // GIT_DIR and the like from this process would answer for any dir.
+        crate::git::sanitize_git_command(&mut git);
+        let out = git
             .arg("-C")
             .arg(dir)
             .args(["rev-parse", "--show-toplevel"])
@@ -885,6 +911,15 @@ fn run_child(
     }
     if args.dry_run {
         cmd.arg("--dry-run");
+    }
+    if let Some(jobs) = args.jobs {
+        cmd.arg(format!("--jobs={jobs}"));
+    }
+    if args.raw {
+        cmd.arg("--raw");
+    }
+    if Settings::no_hooks() || Settings::get().no_hooks.unwrap_or(false) {
+        cmd.env("MISE_NO_HOOKS", "1");
     }
     if !args.json {
         let status = cmd
@@ -1058,7 +1093,7 @@ mod tests {
         universe.providers.remove("cargo");
         universe
             .failed
-            .insert("cargo".into(), "crates.io is down".into());
+            .insert(Universe::key("cargo", &[]), "crates.io is down".into());
         let both = group(
             r#"
             tools = ["node"]
@@ -1075,6 +1110,26 @@ mod tests {
                 .unwrap()
                 .contains("crates.io is down")
         );
+    }
+
+    #[test]
+    fn a_file_one_group_skips_fails_only_the_groups_that_read_it() {
+        let mut universe = universe();
+        universe.failed.insert(
+            Universe::key("docker", &[]),
+            "benchmarks/Dockerfile is not UTF-8".into(),
+        );
+        let skips = group(
+            r#"
+            docker = ["node"]
+            exclude_paths = ["benchmarks"]
+            "#,
+        );
+        let reads = group(r#"docker = ["*"]"#);
+        let claims = claim(&[("skips", &skips), ("reads", &reads)], &universe);
+        assert_eq!(claims[0].error, None);
+        assert_eq!(claims[0].providers["docker"], Selection::All);
+        assert!(claims[1].error.as_deref().unwrap().contains("not UTF-8"));
     }
 
     #[test]

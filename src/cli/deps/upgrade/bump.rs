@@ -343,7 +343,14 @@ impl ProjectLock {
         for path in manifests {
             let text = std::fs::read_to_string(&path)?;
             let mut deps = if cargo {
-                cargo_requirements(&text, &workspace, &mut excluded)?
+                // Parallel release lines such as tera and tera1 stay out of a
+                // bump, but a lockfile refresh can still move them.
+                let mut parallel = BTreeSet::new();
+                let deps = cargo_requirements(&text, &workspace, &mut parallel)?;
+                if bumpable {
+                    excluded.extend(parallel);
+                }
+                deps
             } else {
                 excluded.extend(serde_json::from_str::<Member>(&text)?.name);
                 npm_requirements(&text)?
