@@ -641,6 +641,7 @@ Each group takes these keys:
 | `minimum_release_age`    | Overrides `upgrade_prs.minimum_release_age`                                                                                                       |
 | `age_exclude`            | Crates, actions or images exempt from the release age                                                                                             |
 | `exclude_paths`          | Files or directories the docker provider skips                                                                                                    |
+| `exclude_packages`       | Actions, reusable workflows or images (`name` or `name:tag`) the group leaves as they are, such as one pinned to a commit no release tag names    |
 | `verify`                 | A task to run before opening the pull request, as `--pr-verify`, without the GitHub token                                                         |
 
 A group's `verify` task is the project's choice, not the operator's, so it runs

@@ -13091,6 +13091,13 @@
                   "type": "string"
                 }
               },
+              "exclude_packages": {
+                "type": "array",
+                "description": "GitHub Actions and Docker images this group leaves as they are, named as `mise deps upgrade --exclude-package` takes them (an action, reusable workflow, image, or image:tag); they do not go to a later group",
+                "items": {
+                  "type": "string"
+                }
+              },
               "verify": {
                 "type": "string",
                 "description": "a task to run after upgrading; the group opens no pull request if it fails"
