@@ -77,13 +77,20 @@ pub(super) fn scan(
         }
 
         private(&path)?;
-        if id(name, super::super::ID_LEN) {
-            // Uninstall removes the owner proof last, then the directory. An
-            // interruption between the two leaves an empty directory with no
-            // payload, owner or receipt, which counts the same as no prefix.
-            if path.read_dir()?.next().is_none() {
-                continue;
-            }
+        let tool = id(name, super::super::ID_LEN);
+        ensure!(
+            tool || name.strip_prefix('p').is_some_and(|s| id(s, 3)),
+            "unrecognized Nix reservation at {}",
+            path.display()
+        );
+        // An interrupted uninstall (after removing the owner proof) or package
+        // publication (before its first journal) can leave an empty private
+        // directory. It has no payload, owner or receipt, so it counts the
+        // same as no prefix. A receipt naming it still fails below.
+        if path.read_dir()?.next().is_none() {
+            continue;
+        }
+        if tool {
             let build = path.join(".mise-flake-build");
             if present(&build)? {
                 marker(&build)?;
@@ -95,11 +102,6 @@ pub(super) fn scan(
             }
             marker(&path.join(".owner"))?;
         } else {
-            ensure!(
-                name.strip_prefix('p').is_some_and(|s| id(s, 3)),
-                "unrecognized Nix reservation at {}",
-                path.display()
-            );
             marker(&path.join(".mise-package"))?;
         }
         let receipt = gc::Retirement::load(&path, client)?
