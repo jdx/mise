@@ -1214,44 +1214,47 @@ fn test_downloads_queued_behind_a_stuck_pin_lock_give_up_together() {
 
 /// A download that tried a stuck pin lock only once doesn't extend the time
 /// in which others only try once: a wait after the lock was found stuck, the
-/// next download waits for the lock again.
+/// next download waits for the lock again. Recording a pin that can't take the
+/// lock fails naming the wait it gave the lock, so that is what is compared,
+/// not how long anything took.
 #[test]
 fn test_trying_a_stuck_pin_lock_once_does_not_extend_the_shortcut() {
     let _settings = set_test_http_retries(0);
     let cache = tempfile::tempdir().unwrap();
     let wait = Duration::from_millis(100);
     let _cas = CasOverrides::new(cache.path(), wait);
-    let dir = tempfile::tempdir().unwrap();
-    let pin = hello_pin(dir.path());
-    let held = crate::lock_file::LockFile::at(&cache.path().join("pins.lock"))
+    let _held = crate::lock_file::LockFile::at(&cache.path().join("pins.lock"))
         .lock()
         .unwrap();
+    let record = |url: &str| {
+        let keep = cas::Keep {
+            request_hash: url,
+            url,
+            pin: None,
+            validator: None,
+            effective_filename: None,
+        };
+        let hex = "0".repeat(64);
+        cas::record_pin(cache.path(), "sha256", &hex, "blake3".into(), &keep)
+            .unwrap_err()
+            .to_string()
+    };
 
     // The shortcut is timed by a clock the test sets; only the waits take real
-    // time.
+    // time. Found stuck by a download that waited it out, then tried once
+    // halfway through the shortcut.
     let set_now = |now| *cas::TEST_PIN_NOW.lock().unwrap() = Some(now);
     let found_stuck = std::time::Instant::now();
-
-    // Found stuck by a download that waited it out, then tried once halfway
-    // through the shortcut.
     set_now(found_stuck);
-    keep_pinned(dir.path(), "https://first.example.com/artifact", &pin);
+    let waited_out = record("https://first.example.com/artifact");
     set_now(found_stuck + wait / 2);
-    keep_pinned(dir.path(), "https://second.example.com/artifact", &pin);
+    let tried_once = record("https://second.example.com/artifact");
+    assert_ne!(tried_once, waited_out);
 
     // Past the shortcut counted from when the lock was found stuck, though not
-    // from the single try, the next download waits the lock out instead of
-    // trying it once: it takes at least the wait, and a single try returns
-    // well before it.
+    // from the single try, the next download waits the lock out again.
     set_now(found_stuck + wait + wait / 5);
-    let started = std::time::Instant::now();
-    keep_pinned(dir.path(), "https://third.example.com/artifact", &pin);
-    let took = started.elapsed();
-    assert!(
-        took >= wait,
-        "the download tried the lock once, in {took:?}"
-    );
-    drop(held);
+    assert_eq!(record("https://third.example.com/artifact"), waited_out);
 }
 
 fn stored_blob(cache: &std::path::Path) -> PathBuf {

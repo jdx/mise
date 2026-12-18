@@ -494,7 +494,13 @@ fn pin_now() -> std::time::Instant {
 /// `algo:hex` was kept from, replacing that URL's earlier record. Locked across
 /// the read and the write, or two downloads of the same file from different
 /// URLs would each write their own list and one URL would be lost.
-fn record_pin(root: &Path, algo: &str, hex: &str, blake3: String, keep: &Keep<'_>) -> Result<()> {
+pub(super) fn record_pin(
+    root: &Path,
+    algo: &str,
+    hex: &str,
+    blake3: String,
+    keep: &Keep<'_>,
+) -> Result<()> {
     let lock_path = root.join("pins.lock");
     let mut gave_up = PIN_TURN
         .lock()
