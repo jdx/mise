@@ -38,17 +38,12 @@ impl NixStoreRemoval {
     pub(super) fn contains(directory: &Path, store: &Path) -> std::io::Result<bool> {
         let store = crate::file::desymlink_path(store);
         let directory = crate::file::desymlink_path(directory);
-        if store.starts_with(&directory) {
-            return Ok(true);
-        }
+        let inside = store.starts_with(&directory);
         #[cfg(target_os = "linux")]
-        {
-            crate::linux_mounts::contains(&directory, &store)
+        if !inside {
+            return crate::linux_mounts::contains(&directory, &store);
         }
-        #[cfg(target_os = "macos")]
-        {
-            Ok(false)
-        }
+        Ok(inside)
     }
 
     /// Protect the configured location even before another installation

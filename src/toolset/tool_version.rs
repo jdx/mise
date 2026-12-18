@@ -895,7 +895,11 @@ impl ToolVersion {
         if let Some(located) = crate::install_layout::resolver::locate(self) {
             return located.dir;
         }
-        if let Some(p) = INSTALL_PATH_CACHE.get(self) {
+        // ToolVersion equality uses the requested short name. A routed
+        // shorthand and its original backend can have the same version
+        // in different directories. Only cache the original namespace.
+        let cacheable = self.ba().install_short() == self.ba().short;
+        if cacheable && let Some(p) = INSTALL_PATH_CACHE.get(self) {
             return p.clone();
         }
         let pathname = match &self.request {
@@ -931,7 +935,7 @@ impl ToolVersion {
         // location (e.g. a shared install dir created mid-run by `--system` /
         // `--shared`), and the stale cache entry would be returned to callers
         // like core go's `exec_env`, sending wrong values for GOROOT/GOPATH.
-        if path.exists() {
+        if cacheable && path.exists() {
             INSTALL_PATH_CACHE.insert(self.clone(), path.clone());
         }
         path

@@ -462,15 +462,17 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         })?);
     }
 
-    // If the install path resolved to a shared dir (but wasn't explicitly set via
-    // --system/--shared), redirect forced or incompatible installs to the primary dir
-    // to avoid modifying shared installs.
-    if (force || !install_satisfied)
-        && tv.install_path.is_none()
-        && env::install_path_category(&tv.install_path()) != env::InstallPathCategory::Local
-    {
-        tv.install_path = Some(tv.ba().installs_path().join(tv.tv_pathname()));
-        install_satisfied = false;
+    // Only an explicit --system/--shared request may replace a shared install.
+    if (force || !install_satisfied || rolling_reinstall) && tv.install_path.is_none() {
+        let destination = tv.install_path();
+        if env::install_path_category(&destination) != env::InstallPathCategory::Local {
+            tv.install_path = Some(tv.ba().installs_path().join(tv.tv_pathname()));
+            install_satisfied = false;
+        } else if tv.ba().install_short() != tv.ba().short {
+            // Routed shorthands bypass the path cache. Removing the local slot
+            // must not redirect a later lookup to a shared copy of that version.
+            tv.install_path = Some(destination);
+        }
     }
 
     let will_uninstall = (force

@@ -1,8 +1,14 @@
 use super::*;
 use base64::{Engine, prelude::BASE64_STANDARD};
 use ed25519_dalek::{Signer, SigningKey};
+use mise_pkg::nix::{
+    Client, Object,
+    gc::{Entry, Inventory, Reason, Registry, RootKind},
+};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+
+mod recovery;
 
 // Entries are in NAR order, one file per top-level name.
 fn archive(files: &[(&str, &str)]) -> Vec<u8> {
@@ -44,38 +50,159 @@ fn nar_hash(nar: &[u8]) -> String {
     encoded
 }
 
-#[test]
-fn signed_group_replay_and_private_discovery() -> Result<()> {
-    let nar = archive(&[(
-        "default.nix",
-        r#"{ system, ... }: {
+// Recreate the journal that existed immediately before receipt publication.
+// The permanent GC record alone deliberately cannot authorize cleanup.
+fn interrupted(root: &Path, journal: &Path) -> Result<()> {
+    let mut record: serde_json::Value =
+        serde_json::from_reader(File::open(root.join(gc::RECORD))?)?;
+    assert!(record.get("group").is_none());
+    let meta = root.symlink_metadata()?;
+    record["group"] = serde_json::json!({
+        "journal": journal,
+        "device": meta.dev(),
+        "inode": meta.ino(),
+        "state": "Registered",
+    });
+    let mut pending = tempfile::NamedTempFile::new_in(journal.parent().unwrap())?;
+    serde_json::to_writer(&mut pending, &record)?;
+    gc::publish_new(pending, journal)?;
+    Ok(())
+}
+
+struct SignedGroup {
+    group: NixGroup,
+    single: NixGroup,
+    requests: [PackageRequest; 1],
+    outputs: Vec<Output>,
+    sri: String,
+    client: Client,
+    cache: BTreeMap<String, Vec<u8>>,
+}
+
+impl SignedGroup {
+    fn new() -> Result<Self> {
+        let nar = archive(&[(
+            "default.nix",
+            r#"{ system, ... }: {
       demo = derivation {
         inherit system; name = "demo"; builder = "/never";
         outputs = [ "out" "dev" ];
       } // { version = "edge"; };
     }"#,
-    )]);
-    let sri = format!("sha256-{}", BASE64_STANDARD.encode(Sha256::digest(&nar)));
-    let source = LargeSource::verify(&nar, &sri)?;
-    let requests = [PackageRequest {
-        name: "demo".into(),
-        version: "edge".into(),
-        outputs: vec![],
-    }];
-    let (group, _) = select(&source, &requests, None)?;
-    let (_, outputs) = select(&source, &requests, Some(&group))?;
-    let mut changed = group.clone();
-    changed.outputs.push(group.outputs[0].clone());
-    changed.outputs.last_mut().unwrap().attr = "extra".into();
-    assert!(select(&source, &requests, Some(&changed)).is_err());
-    changed.outputs.pop();
-    changed.outputs.reverse();
-    assert!(select(&source, &requests, Some(&changed)).is_err());
-    changed.outputs.pop();
-    assert!(select(&source, &requests, Some(&changed)).is_err());
+        )]);
+        let sri = format!("sha256-{}", BASE64_STANDARD.encode(Sha256::digest(&nar)));
+        let source = LargeSource::verify(&nar, &sri)?;
+        let requests = [PackageRequest {
+            name: "demo".into(),
+            version: "edge".into(),
+            outputs: vec![],
+        }];
+        let (group, _) = select(&source, &requests, None)?;
+        let (_, outputs) = select(&source, &requests, Some(&group))?;
+        let mut changed = group.clone();
+        changed.outputs.push(group.outputs[0].clone());
+        changed.outputs.last_mut().unwrap().attr = "extra".into();
+        assert!(select(&source, &requests, Some(&changed)).is_err());
+        changed.outputs.pop();
+        changed.outputs.reverse();
+        assert!(select(&source, &requests, Some(&changed)).is_err());
+        changed.outputs.pop();
+        assert!(select(&source, &requests, Some(&changed)).is_err());
+        let (client, cache) = signed_cache(&group)?;
+        Ok(Self {
+            group,
+            single: changed,
+            requests,
+            outputs,
+            sri,
+            client,
+            cache,
+        })
+    }
 
+    fn install(&self, parent: &Path) -> Result<()> {
+        materialize(
+            parent,
+            &parent.join("store"),
+            &self.group,
+            &self.outputs,
+            &self.client,
+            |name| Ok(self.cache[name].as_slice()),
+        )
+    }
+
+    fn check_bad_signature(&self, parent: &Path) -> Result<()> {
+        let tool = parent.join("pa");
+        fs::create_dir(&tool)?;
+        fs::write(tool.join(".owner"), "tool slot")?;
+        assert!(!group_id(&tool, parent));
+        let second = mise_pkg::narinfo_path(&self.group.outputs[1].store_path).unwrap();
+        let failed = materialize(
+            parent,
+            &parent.join("store"),
+            &self.group,
+            &self.outputs,
+            &self.client,
+            |name| {
+                if name == second {
+                    Ok(&b"bad signature"[..])
+                } else {
+                    Ok(self.cache[name].as_slice())
+                }
+            },
+        );
+        assert!(failed.is_err());
+        assert!(
+            parent
+                .read_dir()?
+                .all(|e| !group_id(&e.unwrap().path(), parent))
+        );
+        assert_eq!(fs::read_to_string(tool.join(".owner"))?, "tool slot");
+        assert!(read(parent, &self.group)?.is_none());
+        Ok(())
+    }
+
+    fn objects(&self) -> Result<Vec<Object>> {
+        self.outputs
+            .iter()
+            .map(|output| {
+                Ok(output
+                    .resolve(&self.client, |key| Ok(self.cache[key].as_slice()))?
+                    .remove(0))
+            })
+            .collect()
+    }
+
+    fn check_warm_replay(
+        &self,
+        parent: &Path,
+        registry: &Registry,
+        inventory: &Inventory<'_>,
+    ) -> Result<()> {
+        // Both the dev and out roots must survive once the install guards drop.
+        let plan = registry.plan(inventory, 1, 0)?;
+        assert_eq!(plan.objects.len(), 2);
+        for decision in plan.objects {
+            assert!(decision.reasons.iter().any(|r| {
+                matches!(r, Reason::Root(root)
+                    if root.kind == RootKind::Receipt
+                    && root.store_path == decision.object.store_path)
+            }));
+        }
+        materialize(
+            parent,
+            &parent.join("store"),
+            &self.group,
+            &self.outputs,
+            &self.client,
+            |_| -> io::Result<&[u8]> { panic!("warm group must not fetch") },
+        )
+    }
+}
+
+fn signed_cache(group: &NixGroup) -> Result<(Client, BTreeMap<String, Vec<u8>>)> {
     let key = SigningKey::from_bytes(&[23; 32]);
-    let client = mise_pkg::nix::Client::new(&format!(
+    let client = Client::new(&format!(
         "fixture:{}",
         BASE64_STANDARD.encode(key.verifying_key().to_bytes())
     ))?;
@@ -98,55 +225,35 @@ fn signed_group_replay_and_private_discovery() -> Result<()> {
         cache.insert(mise_pkg::narinfo_path(store).unwrap(), info.into_bytes());
         cache.insert(url, nar);
     }
-    let temp = tempfile::Builder::new()
+    Ok((client, cache))
+}
+
+fn private_directory() -> Result<tempfile::TempDir> {
+    Ok(tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()?;
+        .tempdir()?)
+}
+
+fn allow_cleanup(parent: &Path) -> Result<()> {
+    for entry in walkdir::WalkDir::new(parent) {
+        let entry = entry?;
+        if entry.file_type().is_dir() {
+            fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
+// Keep the signed inputs, store and environment private to each phase.
+// nextest runs separate processes. Serialize environment changes in libtest too.
+fn with_group(
+    check: impl FnOnce(&SignedGroup, &Path, &Registry, &Inventory<'_>) -> Result<()>,
+) -> Result<()> {
+    let fixture = SignedGroup::new()?;
+    let temp = private_directory()?;
     let parent = temp.path().canonicalize()?;
-    let tool = parent.join("pa");
-    fs::create_dir(&tool)?;
-    fs::write(tool.join(".owner"), "tool slot")?;
-    assert!(!group_id(&tool, &parent));
-    let second = mise_pkg::narinfo_path(&group.outputs[1].store_path).unwrap();
-    let failed = materialize(
-        &parent,
-        &parent.join("store"),
-        &group,
-        &outputs,
-        &client,
-        |name| {
-            if name == second {
-                Ok(&b"bad signature"[..])
-            } else {
-                Ok(cache[name].as_slice())
-            }
-        },
-    );
-    assert!(failed.is_err());
-    assert!(
-        parent
-            .read_dir()?
-            .all(|e| !group_id(&e.unwrap().path(), &parent))
-    );
-    assert_eq!(fs::read_to_string(tool.join(".owner"))?, "tool slot");
-    assert!(read(&parent, &group)?.is_none());
-    materialize(
-        &parent,
-        &parent.join("store"),
-        &group,
-        &outputs,
-        &client,
-        |name| Ok(cache[name].as_slice()),
-    )?;
-    // Both the dev and out roots must survive once the install guards drop.
-    use mise_pkg::nix::gc::{Entry, Inventory, Reason, Registry, RootKind};
-    let objects = outputs
-        .iter()
-        .map(|output| {
-            Ok(output
-                .resolve(&client, |key| Ok(cache[key].as_slice()))?
-                .remove(0))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    fixture.install(&parent)?;
+    let objects = fixture.objects()?;
     let entries = objects
         .iter()
         .map(|object| Entry {
@@ -160,217 +267,275 @@ fn signed_group_replay_and_private_discovery() -> Result<()> {
         complete: true,
     };
     let registry = Registry::open(&parent.join("store"))?;
-    let snapshot = || registry.plan(&inventory, 1, 0);
-    let plan = snapshot()?;
-    assert_eq!(plan.objects.len(), 2);
-    for decision in plan.objects {
-        assert!(
-            decision
-                .reasons
-                .iter()
-                .any(|r| matches!(r, Reason::Root(root)
-            if root.kind == RootKind::Receipt && root.store_path == decision.object.store_path))
-        );
-    }
-    materialize(
-        &parent,
-        &parent.join("store"),
-        &group,
-        &outputs,
-        &client,
-        |_| -> io::Result<&[u8]> { panic!("warm group must not fetch") },
-    )?;
-    // A separate fixture has no other readers or damaged generations.
-    // Unpublish the trusted receipt durably before releasing its two owners.
-    let isolated = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()?;
-    let other = isolated.path().canonicalize()?;
-    let store = other.join("store");
-    materialize(&other, &store, &group, &outputs, &client, |key| {
-        Ok(cache[key].as_slice())
-    })?;
-    assert!(read(&other, &group)?.is_some());
-    let path = receipt_path(&other, &group)?;
-    let published: Receipt = serde_json::from_reader(File::open(&path)?)?;
-    let retirement = gc::Retirement::load(&published.root, &client)?.unwrap();
-    fs::rename(path, other.join("unpublished"))?;
-    gc::sync_dir(&other)?;
-    retirement.finish()?;
-    assert!(
-        Registry::open(&store)?
-            .plan(&inventory, 1, 0)?
-            .objects
-            .iter()
-            .all(|d| d.is_candidate())
-    );
-    for entry in walkdir::WalkDir::new(&other) {
-        let entry = entry?;
-        if entry.file_type().is_dir() {
-            fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o700))?;
-        }
-    }
-    let mut env = mise_util::testing::EnvVarGuard::new();
-    env.set("MISE_NIX_ROOT", &parent)
-        .set("MISE_NIXPKGS_NAR_HASH", &sri)
-        .set("MISE_NIXPKGS_NAR", parent.join("absent.nar"));
-    // A signed install remains usable without the source archive. Explicit
-    // source replay still has to verify the archive independently.
-    drop(NixRoot::prepare()?);
-    assert!(resolve(&requests, Some(&group), None).is_err());
-    let active = environment(&group, &requests)?;
-    assert_eq!(active, read(&parent, &group)?.unwrap());
-    let mut wrong = requests.clone();
-    wrong[0].version = "other".into();
-    assert!(environment(&group, &wrong).is_err());
-    assert!(read(&parent, &changed)?.is_none());
-    let single = changed;
-    check_requests(&single, &requests)?;
-    assert!(environment(&single, &requests).is_err());
-    for field in [
-        "source_nar_hash",
-        "system",
-        "attr",
-        "output",
-        "version",
-        "drv_path",
-        "store_path",
-    ] {
-        let mut data = serde_json::to_value(&group)?;
-        data["outputs"][0][field] =
-            format!("{}x", data["outputs"][0][field].as_str().unwrap()).into();
-        let forged: NixGroup = serde_json::from_value(data)?;
-        assert!(environment(&forged, &requests).is_err(), "{field}");
-    }
-    // Even a receipt copied to the expected filename must match the group.
-    fs::copy(
-        receipt_path(&parent, &group)?,
-        receipt_path(&parent, &single)?,
-    )?;
-    assert!(
-        environment(&single, &requests)
-            .unwrap_err()
-            .to_string()
-            .contains("wrong Nix package receipt")
-    );
-    let environment = active;
-    assert_eq!(environment.pkg_config_dirs.len(), 1);
-    assert!(environment.pkg_config_dirs[0].join("demo.pc").is_file());
-    check_task_cmake(&environment)?;
-    let root = environment.pkg_config_dirs[0]
-        .strip_prefix(&parent)?
-        .components()
-        .next()
-        .unwrap();
-    let root = parent.join(root);
-    let marker = root.join(".mise-package");
-    let expected = fs::read(&marker)?;
-    let install = || {
-        materialize(
-            &parent,
-            &parent.join("store"),
-            &group,
-            &outputs,
-            &client,
-            |name| Ok(cache[name].as_slice()),
-        )
-    };
-    let metadata = receipt_path(&parent, &group)?;
-    let original = fs::read(&metadata)?;
-    let saved: serde_json::Value = serde_json::from_slice(&original)?;
-    assert!(saved.get("cmake_prefixes").is_none());
-    assert!(saved.get("pkg_config_dirs").is_none());
-    let index = root.join(OBJECTS);
-    let objects = fs::read(&index)?;
-    fs::write(&index, "[[\"/tmp\"]]")?;
-    assert!(super::environment(&group, &requests).is_err());
-    fs::write(index, objects)?;
-    assert_eq!(super::environment(&group, &requests)?, environment);
-    fs::write(&marker, "foreign")?;
-    assert!(install().is_err());
-    assert_eq!(original, fs::read(&metadata)?);
-    assert!(
-        read(&parent, &group)
-            .unwrap_err()
-            .to_string()
-            .contains("another package group")
-    );
-    fs::write(&marker, expected)?;
-    assert!(read(&parent, &group)?.is_some());
-    fs::write(root.join("changed"), "modified")?;
-    assert!(super::environment(&group, &requests).is_err());
-    assert!(!installed(&group)?);
-    // A failed replacement keeps both the old receipt and the old prefix.
-    assert!(
-        materialize(
-            &parent,
-            &parent.join("store"),
-            &group,
-            &outputs,
-            &client,
-            |_| Ok(&b"bad signature"[..]),
-        )
-        .is_err()
-    );
-    assert_eq!(original, fs::read(&metadata)?);
-    assert!(root.join("changed").is_file());
-    install()?;
-    assert!(snapshot()?.objects.iter().all(|d| !d.is_candidate()));
-    assert!(root.join(gc::RECORD).is_file());
-    let repaired = super::environment(&group, &requests)?;
-    assert_ne!(repaired.pkg_config_dirs, environment.pkg_config_dirs);
-    assert!(root.join("changed").is_file());
-    let pc = repaired.pkg_config_dirs[0].join("demo.pc");
-    fs::set_permissions(pc.parent().unwrap(), fs::Permissions::from_mode(0o700))?;
-    fs::remove_file(&pc)?;
-    assert!(super::environment(&group, &requests).is_err());
-    install()?;
-    let receipt: Receipt = serde_json::from_slice(&fs::read(&metadata)?)?;
-    // A missing marker allows a fresh installation, but never authorizes
-    // reusing or deleting the old directory. A dangling symlink is foreign.
-    let lost = receipt.root.join(".mise-package");
-    fs::remove_file(&lost)?;
-    std::os::unix::fs::symlink("missing", &lost)?;
-    assert!(install().is_err());
-    assert!(lost.is_symlink());
-    fs::remove_file(&lost)?;
-    assert!(!installed(&group)?);
-    assert!(super::environment(&group, &requests).is_err());
-    install()?;
-    let fresh: Receipt = serde_json::from_slice(&fs::read(&metadata)?)?;
-    assert_ne!(fresh.root, receipt.root);
-    assert!(receipt.root.is_dir());
-    assert!(!lost.exists());
-    assert!(super::environment(&group, &requests).is_ok());
-    crate::file::remove_all(&fresh.root)?;
-    assert!(super::environment(&group, &requests).is_err());
-    install()?;
-    assert!(super::environment(&group, &requests).is_ok());
+    check(&fixture, &parent, &registry, &inventory)?;
+    allow_cleanup(&parent)
+}
 
-    // Never follow or replace a receipt symlink, malformed JSON or a
-    // receipt for another group, even when a replacement could be fetched.
-    let backup = parent.join("backup");
-    fs::rename(&metadata, &backup)?;
-    std::os::unix::fs::symlink(&backup, &metadata)?;
-    assert!(install().is_err());
-    assert!(metadata.is_symlink());
-    fs::remove_file(&metadata)?;
-    fs::write(&metadata, "broken")?;
-    fs::set_permissions(&metadata, fs::Permissions::from_mode(0o600))?;
-    assert!(install().is_err());
-    assert_eq!(fs::read_to_string(&metadata)?, "broken");
-    let mut foreign: Receipt = serde_json::from_slice(&fs::read(&backup)?)?;
-    foreign.group = single;
-    fs::write(&metadata, serde_json::to_vec(&foreign)?)?;
-    assert!(install().is_err());
-    assert_eq!(fs::read(&metadata)?, serde_json::to_vec(&foreign)?);
-    for entry in walkdir::WalkDir::new(parent) {
-        let entry = entry?;
-        if entry.file_type().is_dir() {
-            fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o700))?;
-        }
-    }
+fn with_environment(
+    check: impl FnOnce(&SignedGroup, &Path, &Registry, &Inventory<'_>) -> Result<()>,
+) -> Result<()> {
+    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    with_group(|fixture, parent, registry, inventory| {
+        let _lock = ENV.lock().unwrap();
+        let mut env = mise_util::testing::EnvVarGuard::new();
+        env.set("MISE_NIX_ROOT", parent)
+            .set("MISE_NIXPKGS_NAR_HASH", &fixture.sri)
+            .set("MISE_NIXPKGS_NAR", parent.join("absent.nar"));
+        check(fixture, parent, registry, inventory)
+    })
+}
+
+#[test]
+fn signed_group_refuses_bad_signature_before_publication() -> Result<()> {
+    let temp = private_directory()?;
+    let parent = temp.path().canonicalize()?;
+    SignedGroup::new()?.check_bad_signature(&parent)?;
+    allow_cleanup(&parent)
+}
+
+#[test]
+fn signed_group_warm_replay_preserves_both_receipts() -> Result<()> {
+    with_group(SignedGroup::check_warm_replay)
+}
+
+#[test]
+fn private_discovery_checks_every_output_and_task_paths() -> Result<()> {
+    with_environment(|fixture, parent, _, _| fixture.check_discovery(parent).map(drop))
+}
+
+#[test]
+fn damaged_group_preserves_evidence_and_repairs_in_a_fresh_prefix() -> Result<()> {
+    with_environment(|fixture, parent, registry, inventory| {
+        let active = environment(&fixture.group, &fixture.requests)?;
+        fixture.check_damaged_group(parent, &active, registry, inventory)
+    })
+}
+
+#[test]
+fn missing_package_file_needs_a_fresh_prefix() -> Result<()> {
+    with_environment(|fixture, parent, _, _| {
+        let active = environment(&fixture.group, &fixture.requests)?;
+        let pc = active.pkg_config_dirs[0].join("demo.pc");
+        fs::set_permissions(pc.parent().unwrap(), fs::Permissions::from_mode(0o700))?;
+        fs::remove_file(&pc)?;
+        assert!(environment(&fixture.group, &fixture.requests).is_err());
+        fixture.install(parent)?;
+        let repaired = environment(&fixture.group, &fixture.requests)?;
+        assert_ne!(active.pkg_config_dirs, repaired.pkg_config_dirs);
+        Ok(())
+    })
+}
+
+#[test]
+fn lost_marker_never_authorizes_removal() -> Result<()> {
+    with_environment(|fixture, parent, _, _| fixture.check_lost_prefix(parent))
+}
+
+#[test]
+fn missing_published_directory_can_be_repaired() -> Result<()> {
+    with_environment(|fixture, parent, _, _| {
+        let path = receipt_path(parent, &fixture.group)?;
+        let old: Receipt = serde_json::from_reader(File::open(&path)?)?;
+        let journal = path.with_extension("registering");
+        interrupted(&old.root, &journal)?;
+        file::remove_all(&old.root)?;
+        assert!(environment(&fixture.group, &fixture.requests).is_err());
+        fixture.install(parent)?;
+        assert!(!journal.exists());
+        assert!(environment(&fixture.group, &fixture.requests).is_ok());
+        let new: Receipt = serde_json::from_reader(File::open(path)?)?;
+        assert!(!same_name(&old.root, &new.root));
+        Ok(())
+    })
+}
+
+#[test]
+fn repair_excludes_the_prior_short_name_even_if_case_differs() -> Result<()> {
+    let parent = private_directory()?;
+    let old = parent.path().join("pAbC");
+    let mut names = ["pAbC", "pabc", "pXYZ"].into_iter();
+    let new = reserve_group(Some(&old), || {
+        tempfile::Builder::new()
+            .prefix(names.next().unwrap())
+            .rand_bytes(0)
+            .tempdir_in(parent.path())
+    })?;
+    assert_eq!(new.path(), parent.path().join("pXYZ"));
+    assert!(!old.exists());
     Ok(())
+}
+
+#[test]
+fn foreign_receipts_are_not_overwritten() -> Result<()> {
+    with_group(|fixture, parent, _, _| fixture.check_foreign_receipts(parent))
+}
+
+impl SignedGroup {
+    fn check_discovery(&self, parent: &Path) -> Result<PackageEnvironment> {
+        // A signed install remains usable without the source archive. Explicit
+        // source replay still has to verify the archive independently.
+        drop(NixRoot::prepare()?);
+        assert!(resolve(&self.requests, Some(&self.group), None).is_err());
+        let active = environment(&self.group, &self.requests)?;
+        assert_eq!(active, read(parent, &self.group)?.unwrap());
+        let mut wrong = self.requests.clone();
+        wrong[0].version = "other".into();
+        assert!(environment(&self.group, &wrong).is_err());
+        assert!(read(parent, &self.single)?.is_none());
+        check_requests(&self.single, &self.requests)?;
+        assert!(environment(&self.single, &self.requests).is_err());
+        for field in [
+            "source_nar_hash",
+            "system",
+            "attr",
+            "output",
+            "version",
+            "drv_path",
+            "store_path",
+        ] {
+            let mut data = serde_json::to_value(&self.group)?;
+            data["outputs"][0][field] =
+                format!("{}x", data["outputs"][0][field].as_str().unwrap()).into();
+            let forged: NixGroup = serde_json::from_value(data)?;
+            assert!(environment(&forged, &self.requests).is_err(), "{field}");
+        }
+        // Even a receipt copied to the expected filename must match the group.
+        fs::copy(
+            receipt_path(parent, &self.group)?,
+            receipt_path(parent, &self.single)?,
+        )?;
+        assert!(
+            environment(&self.single, &self.requests)
+                .unwrap_err()
+                .to_string()
+                .contains("wrong Nix package receipt")
+        );
+
+        assert_eq!(active.pkg_config_dirs.len(), 1);
+        assert!(active.pkg_config_dirs[0].join("demo.pc").is_file());
+        check_task_cmake(&active)?;
+        Ok(active)
+    }
+
+    fn check_damaged_group(
+        &self,
+        parent: &Path,
+        environment: &PackageEnvironment,
+        registry: &Registry,
+        inventory: &Inventory<'_>,
+    ) -> Result<()> {
+        let root = environment.pkg_config_dirs[0]
+            .strip_prefix(parent)?
+            .components()
+            .next()
+            .unwrap();
+        let root = parent.join(root);
+        let marker = root.join(".mise-package");
+        let expected = fs::read(&marker)?;
+        let metadata = receipt_path(parent, &self.group)?;
+        let original = fs::read(&metadata)?;
+        let saved: serde_json::Value = serde_json::from_slice(&original)?;
+        assert!(saved.get("cmake_prefixes").is_none());
+        assert!(saved.get("pkg_config_dirs").is_none());
+        let index = root.join(OBJECTS);
+        let objects = fs::read(&index)?;
+        fs::write(&index, "[[\"/tmp\"]]")?;
+        assert!(super::environment(&self.group, &self.requests).is_err());
+        fs::write(index, objects)?;
+        assert_eq!(
+            super::environment(&self.group, &self.requests)?,
+            *environment
+        );
+        fs::write(&marker, "foreign")?;
+        assert!(self.install(parent).is_err());
+        assert_eq!(original, fs::read(&metadata)?);
+        assert!(
+            read(parent, &self.group)
+                .unwrap_err()
+                .to_string()
+                .contains("another package group")
+        );
+        fs::write(&marker, expected)?;
+        assert!(read(parent, &self.group)?.is_some());
+        fs::write(root.join("changed"), "modified")?;
+        assert!(super::environment(&self.group, &self.requests).is_err());
+        assert!(!installed(&self.group)?);
+        // A failed replacement keeps both the old receipt and the old prefix.
+        assert!(
+            materialize(
+                parent,
+                &parent.join("store"),
+                &self.group,
+                &self.outputs,
+                &self.client,
+                |_| Ok(&b"bad signature"[..]),
+            )
+            .is_err()
+        );
+        assert_eq!(original, fs::read(&metadata)?);
+        assert!(root.join("changed").is_file());
+        self.install(parent)?;
+        assert!(
+            registry
+                .plan(inventory, 1, 0)?
+                .objects
+                .iter()
+                .all(|d| !d.is_candidate())
+        );
+        assert!(root.join(gc::RECORD).is_file());
+        let repaired = super::environment(&self.group, &self.requests)?;
+        assert_ne!(repaired.pkg_config_dirs, environment.pkg_config_dirs);
+        assert!(root.join("changed").is_file());
+        Ok(())
+    }
+
+    fn check_lost_prefix(&self, parent: &Path) -> Result<()> {
+        let metadata = receipt_path(parent, &self.group)?;
+        let receipt: Receipt = serde_json::from_slice(&fs::read(&metadata)?)?;
+        // A missing marker allows a fresh installation, but never authorizes
+        // reusing or deleting the old directory. A dangling symlink is foreign.
+        let lost = receipt.root.join(".mise-package");
+        fs::remove_file(&lost)?;
+        std::os::unix::fs::symlink("missing", &lost)?;
+        assert!(self.install(parent).is_err());
+        assert!(lost.is_symlink());
+        fs::remove_file(&lost)?;
+        assert!(!installed(&self.group)?);
+        assert!(super::environment(&self.group, &self.requests).is_err());
+        let journal = metadata.with_extension("registering");
+        interrupted(&receipt.root, &journal)?;
+        self.install(parent)?;
+        assert!(!journal.exists());
+        assert!(receipt.root.join(gc::RECORD).is_file());
+        let fresh: Receipt = serde_json::from_slice(&fs::read(&metadata)?)?;
+        assert_ne!(fresh.root, receipt.root);
+        assert!(receipt.root.is_dir());
+        assert!(!lost.exists());
+        assert!(super::environment(&self.group, &self.requests).is_ok());
+        Ok(())
+    }
+
+    fn check_foreign_receipts(&self, parent: &Path) -> Result<()> {
+        let metadata = receipt_path(parent, &self.group)?;
+        // Never follow or replace a receipt symlink, malformed JSON or a
+        // receipt for another group, even when a replacement could be fetched.
+        let backup = parent.join("backup");
+        fs::rename(&metadata, &backup)?;
+        std::os::unix::fs::symlink(&backup, &metadata)?;
+        assert!(self.install(parent).is_err());
+        assert!(metadata.is_symlink());
+        fs::remove_file(&metadata)?;
+        fs::write(&metadata, "broken")?;
+        fs::set_permissions(&metadata, fs::Permissions::from_mode(0o600))?;
+        assert!(self.install(parent).is_err());
+        assert_eq!(fs::read_to_string(&metadata)?, "broken");
+        let mut foreign: Receipt = serde_json::from_slice(&fs::read(&backup)?)?;
+        foreign.group = self.single.clone();
+        fs::write(&metadata, serde_json::to_vec(&foreign)?)?;
+        assert!(self.install(parent).is_err());
+        assert_eq!(fs::read(&metadata)?, serde_json::to_vec(&foreign)?);
+        Ok(())
+    }
 }
 
 fn check_task_cmake(package: &PackageEnvironment) -> Result<()> {

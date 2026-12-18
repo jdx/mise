@@ -1276,6 +1276,11 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
         // A tool version that no longer parses is skipped like a config that no
         // longer parses, so one broken project does not stop the whole prune.
         let project = projects.around(&cf);
+        let keep_templated = |short: &str, needed: &mut NeededVersions| {
+            for ba in crate::config::templated_backends(config, &project, &cf, short) {
+                keep_every_installation(&ba, &path, needed);
+            }
+        };
         let mut requests = match requests {
             Ok(requests) => {
                 crate::config::route_project_tool_aliases(config, &project, &cf, requests)
@@ -1287,7 +1292,7 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
                 Ok(requests) => {
                     crate::config::report_tracked_config_error(&path, &err);
                     for short in cf.templated_tool_backends() {
-                        keep_every_installation(&short, &path, &mut needed);
+                        keep_templated(&short, &mut needed);
                     }
                     crate::config::route_project_tool_aliases(config, &project, &cf, requests)
                 }
@@ -1304,11 +1309,11 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
             }
             if current.keep_all {
                 for short in cf.templated_tool_backends() {
-                    keep_every_installation(&short, &path, &mut needed);
+                    keep_templated(&short, &mut needed);
                 }
             }
             for short in &current.keep_tools {
-                keep_every_installation(short, &path, &mut needed);
+                keep_templated(short, &mut needed);
             }
         }
         let files = [(path.clone(), cf.clone())].into_iter().collect();
@@ -1326,7 +1331,7 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
             requests.add_version(tvr, &cf.source());
         }
         for short in &task_templated {
-            keep_every_installation(short, &path, &mut needed);
+            keep_templated(short, &mut needed);
         }
         let mut ts = Toolset::from(requests);
         ts.resolve_with_opts(config, &opts).await?;
@@ -1725,17 +1730,16 @@ async fn is_version_satisfied(
 
 /// Keep every installed version of a tool for `source`, for a config whose
 /// templated versions of it cannot be told apart.
-fn keep_every_installation(short: &str, source: &Path, needed: &mut NeededVersions) {
-    let ba = crate::args::BackendArg::from(short);
-    if let Some(backend) = backend::get(&ba) {
+fn keep_every_installation(ba: &BackendArg, source: &Path, needed: &mut NeededVersions) {
+    if let Some(backend) = backend::get(ba) {
         for v in backend.list_installed_versions() {
             needed
-                .entry((ba.short.clone(), v))
+                .entry((backend.ba().install_short().to_owned(), v))
                 .or_default()
                 .insert(source.to_path_buf());
         }
     }
-    for (_, dir) in crate::install_layout::resolver::installs_of(&ba) {
+    for (_, dir) in crate::install_layout::resolver::installs_of(ba) {
         if let Some(dir) = crate::install_layout::resolver::dir_name_of(&dir) {
             needed
                 .entry((String::new(), dir))
@@ -1744,12 +1748,12 @@ fn keep_every_installation(short: &str, source: &Path, needed: &mut NeededVersio
         }
     }
     if ba.backend_type() == crate::backend::backend_type::BackendType::Pipx
-        && let Err(err) = keep_environment_pythons(&ba, source, needed)
+        && let Err(err) = keep_environment_pythons(ba, source, needed)
     {
         // The environments stay, but which Python they run on is unknown, so
         // keep every Python rather than risk removing the one in use.
         warn!("{err:#}; keeping every Python installation");
-        keep_every_installation("python", source, needed);
+        keep_every_installation(&BackendArg::from("python"), source, needed);
     }
 }
 
@@ -2284,7 +2288,7 @@ async fn collect_needed_versions(
                     .or_default()
                     .insert(source.to_path_buf());
             } else {
-                keep_every_installation(&tv.ba().short, source, needed);
+                keep_every_installation(tv.ba(), source, needed);
             }
         }
         // Offline can't resolve `sub-N:latest` to a concrete version
@@ -2296,7 +2300,7 @@ async fn collect_needed_versions(
             && orig_version == "latest"
             && let Ok(backend) = tv.backend()
         {
-            let short = tv.ba().short.to_string();
+            let short = tv.ba().install_short().to_owned();
             for v in backend.list_installed_versions() {
                 needed
                     .entry((short.clone(), v))

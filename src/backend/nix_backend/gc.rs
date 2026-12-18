@@ -8,7 +8,7 @@ use mise_pkg::nix::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -106,95 +106,62 @@ pub(crate) fn replay<'a>(infos: &'a Infos, key: &str) -> io::Result<&'a [u8]> {
         .ok_or_else(|| io::Error::other("missing verified Nix metadata"))
 }
 
+// persist_noclobber can fall back to link + unlink. A crash in between
+// would leave a two-link journal that cannot safely be read on retry.
+// Require the same atomic no-replace operation as the store registry.
+pub(crate) fn publish_new(mut pending: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    rename_new(pending.path(), path)?;
+    pending.disable_cleanup(true);
+    Ok(())
+}
+
+fn rename_new(source: &Path, path: &Path) -> Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, source, CWD, path, RenameFlags::NOREPLACE)
+        .map_err(io::Error::from)
+        .wrap_err_with(|| {
+            format!(
+                "cannot publish {} with atomic no-replace rename",
+                path.display()
+            )
+        })
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
     prefix: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group: Option<Reservation>,
     owners: BTreeMap<String, String>,
     infos: Infos,
 }
 
-// Call only while holding the prefix reservation. The callback's last step
-// must be atomic publication. An error must mean no publication.
-pub(crate) fn publish(
-    registry: &Registry,
-    installs: &[LeasedInstall<'_>],
-    infos: &Infos,
-    prefix: &Path,
-    publish: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    ensure!(!installs.is_empty(), "empty Nix installation");
-    let mut record = Record {
-        prefix: prefix.to_owned(),
-        owners: BTreeMap::new(),
-        infos: Infos::new(),
-    };
-    for install in installs {
-        for entry in install.objects() {
-            let key = mise_pkg::narinfo_path(&entry.object.store_path)
-                .ok_or_else(|| eyre!("invalid Nix path"))?;
-            let info = infos
-                .get(&key)
-                .ok_or_else(|| eyre!("missing Nix metadata"))?;
-            record.infos.entry(key).or_insert_with(|| info.clone());
-        }
-    }
-    let register = || -> Result<()> {
-        for install in installs {
-            let object = install.root();
-            ensure!(
-                !record.owners.contains_key(&object.store_path),
-                "duplicate Nix installation"
-            );
-            let id = match registry.record_installation(object) {
-                Ok(id) => id,
-                Err(err) => {
-                    err.cancel().wrap_err_with(|| {
-                        format!("failed to cancel Nix registration after {err}")
-                    })?;
-                    return Err(err.into());
-                }
-            };
-            record.owners.insert(object.store_path.clone(), id);
-        }
-        let pending = tempfile::NamedTempFile::new_in(prefix)?;
-        serde_json::to_writer(&pending, &record)?;
-        ensure!(
-            pending.as_file().metadata()?.len() <= MAX_RECORD,
-            "Nix registration too large"
-        );
-        pending.as_file().sync_all()?;
-        pending.persist_noclobber(prefix.join(RECORD))?;
-        sync_dir(prefix)?;
-        publish()
-    };
-    if let Err(err) = register() {
-        for install in installs {
-            let object = install.root();
-            if let Some(id) = record.owners.get(&object.store_path) {
-                registry
-                    .retire_installation(object, id)
-                    .wrap_err_with(|| format!("failed to cancel Nix receipt after {err}"))?;
-            }
-        }
-        return Err(err);
-    }
-    Ok(())
+// A short prefix name can be reused. Bind a group journal to the exact
+// reservation and keep the proof until its directory removal is durable.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reservation {
+    journal: PathBuf,
+    device: u64,
+    inode: u64,
+    state: Phase,
 }
 
-// Read only after checking the independent prefix ownership proof. Authenticate
-// the full original metadata locally, without consulting the network or lockfile.
-pub(crate) struct Retirement {
-    registry: Registry,
-    roots: Vec<(Object, String)>,
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum Phase {
+    Registered,
+    Retired,
+    Detached,
+    Absent,
 }
 
-impl Retirement {
-    pub(crate) fn load(prefix: &Path, client: &Client) -> Result<Option<Self>> {
+impl Record {
+    fn read(path: &Path) -> Result<Option<Self>> {
         let file = match File::options()
             .read(true)
             .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(prefix.join(RECORD))
+            .open(path)
         {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -210,32 +177,419 @@ impl Retirement {
             "unsafe Nix GC receipt"
         );
         let record: Record = serde_json::from_reader(file.take(MAX_RECORD + 1))?;
+        ensure!(!record.owners.is_empty(), "empty Nix GC receipt");
+        Ok(Some(record))
+    }
+
+    fn save(&self, path: &Path, first: bool) -> Result<()> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| eyre!("missing receipt parent"))?;
+        let pending = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer(&pending, self)?;
         ensure!(
-            record.prefix == prefix && !record.owners.is_empty(),
+            pending.as_file().metadata()?.len() <= MAX_RECORD,
+            "Nix registration too large"
+        );
+        pending.as_file().sync_all()?;
+        // Only this writer owns the prefix and group reservation. Never
+        // replace a receipt left by a different installation.
+        if first {
+            publish_new(pending, path)?;
+        } else {
+            pending.persist(path)?;
+        }
+        sync_dir(parent)
+    }
+}
+
+// Call only while holding the prefix reservation. The callback's last step
+// must be atomic publication. An error must mean no publication.
+pub(crate) fn publish(
+    registry: &Registry,
+    installs: &[LeasedInstall<'_>],
+    infos: &Infos,
+    prefix: &Path,
+    group_journal: Option<&Path>,
+    publish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    ensure!(!installs.is_empty(), "empty Nix installation");
+    let group = if let Some(path) = group_journal {
+        let meta = prefix.symlink_metadata()?;
+        Some(Reservation {
+            journal: path.to_owned(),
+            device: meta.dev(),
+            inode: meta.ino(),
+            state: Phase::Registered,
+        })
+    } else {
+        None
+    };
+    let mut record = Record {
+        group,
+        prefix: prefix.to_owned(),
+        owners: BTreeMap::new(),
+        infos: Infos::new(),
+    };
+    for install in installs {
+        for entry in install.objects() {
+            let key = mise_pkg::narinfo_path(&entry.object.store_path)
+                .ok_or_else(|| eyre!("invalid Nix path"))?;
+            let info = infos
+                .get(&key)
+                .ok_or_else(|| eyre!("missing Nix metadata"))?;
+            record.infos.entry(key).or_insert_with(|| info.clone());
+        }
+    }
+    let receipt = prefix.join(RECORD);
+    // Tools already have a durable link from their slot. Groups use a
+    // stable journal under the group writer lock until every ID is recorded.
+    let journal = group_journal.unwrap_or(&receipt);
+    sync_dir(prefix)?;
+    sync_dir(
+        prefix
+            .parent()
+            .ok_or_else(|| eyre!("missing prefix parent"))?,
+    )?;
+    let mut saved = false;
+    let register = || -> Result<()> {
+        for install in installs {
+            let object = install.root();
+            ensure!(
+                !record.owners.contains_key(&object.store_path),
+                "duplicate Nix installation"
+            );
+            if let Err(err) = registry.record_installation_with(object, |id| {
+                record
+                    .owners
+                    .insert(object.store_path.clone(), id.to_owned());
+                record
+                    .save(journal, !saved)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                saved = true;
+                Ok(())
+            }) {
+                err.cancel()
+                    .wrap_err_with(|| format!("failed to cancel Nix registration after {err}"))?;
+                return Err(err.into());
+            }
+        }
+        if group_journal.is_some() {
+            // Keep the journal until the group receipt or the removal
+            // of the unpublished prefix is durable.
+            // A saved copy from an older, repaired generation must never
+            // serve as a pending journal authorizing prefix deletion.
+            record.group = None;
+            record.save(&receipt, true)?;
+        }
+        publish()
+    };
+    if let Err(err) = register() {
+        let roots = installs.iter().filter_map(|install| {
+            let object = install.root();
+            record.owners.get(&object.store_path).map(|id| (object, id))
+        });
+        retire_all(registry, roots)
+            .wrap_err_with(|| format!("incomplete Nix registration rollback after {err}"))?;
+        // Retired IDs do not prove the prefix is gone. Leave the group
+        // journal for recovery under the writer lock, even after rollback.
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub(crate) fn clear_journal(path: &Path) -> Result<()> {
+    fs::remove_file(path)?;
+    sync_dir(
+        path.parent()
+            .ok_or_else(|| eyre!("missing journal parent"))?,
+    )
+}
+
+// A failed retirement must never prevent another owner from being retired.
+// The full journal remains valid across retries of already-retired IDs.
+fn retire_all<'a>(
+    registry: &Registry,
+    roots: impl Iterator<Item = (&'a Object, &'a String)>,
+) -> Result<()> {
+    let mut errors = Vec::new();
+    for (object, id) in roots {
+        if let Err(err) = registry.retire_installation(object, id) {
+            errors.push(format!("{}: {err}", object.store_path));
+        }
+    }
+    ensure!(
+        errors.is_empty(),
+        "could not retire Nix receipts: {}",
+        errors.join(", ")
+    );
+    Ok(())
+}
+
+// Read only after checking the independent prefix ownership proof. Authenticate
+// the full original metadata locally, without consulting the network or lockfile.
+pub(crate) struct Retirement {
+    store: PathBuf,
+    roots: Vec<(Object, String)>,
+}
+
+impl Retirement {
+    pub(crate) fn load(prefix: &Path, client: &Client) -> Result<Option<Self>> {
+        let Some(record) = Record::read(&prefix.join(RECORD))? else {
+            return Ok(None);
+        };
+        ensure!(
+            record.prefix == prefix && record.group.is_none(),
             "wrong Nix GC receipt"
         );
-        let parent = prefix
+        let attempt = Self::from_record(&record, client)?;
+        // Validate every generation before allowing destructive uninstall.
+        attempt.check_owners()?;
+        Ok(Some(attempt))
+    }
+
+    fn check_owners(&self) -> Result<()> {
+        let registry = Registry::open(&self.store)?;
+        for (object, id) in &self.roots {
+            registry.check_installation(object, id)?;
+        }
+        Ok(())
+    }
+
+    fn from_record(record: &Record, client: &Client) -> Result<Self> {
+        let parent = record
+            .prefix
             .parent()
             .ok_or_else(|| eyre!("missing Nix prefix parent"))?;
-        let registry = Registry::open(&parent.join("store"))?;
+        // Authenticate the journal even when the store is unavailable.
+        // A completed publication or removal needs no registry access.
+        let store = parent.join("store");
         let mut roots = Vec::new();
-        for (path, id) in record.owners {
+        for (path, id) in &record.owners {
             let object = client
-                .resolve(&path, |key| replay(&record.infos, key))?
+                .resolve(path, |key| replay(&record.infos, key))?
                 .into_iter()
                 .next()
                 .ok_or_else(|| eyre!("empty Nix closure"))?;
-            roots.push((object, id));
+            roots.push((object, id.clone()));
         }
-        Ok(Some(Self { registry, roots }))
+        Ok(Self { store, roots })
     }
 
     // Only after durable unpublication. Keep the local marker for retries
     // until every matching generation has retired successfully.
-    pub(crate) fn finish(self) -> Result<()> {
-        for (root, id) in self.roots {
-            self.registry.retire_installation(&root, &id)?;
+    pub(crate) fn finish(&self) -> Result<()> {
+        retire_all(
+            &Registry::open(&self.store)?,
+            self.roots.iter().map(|(root, id)| (root, id)),
+        )
+    }
+}
+
+// The group writer lock must span the publication check, retirement,
+// directory cleanup and removal of this journal.
+pub(crate) struct GroupJournal {
+    record: Record,
+    reservation: Reservation,
+    retirement: Retirement,
+}
+
+impl GroupJournal {
+    fn read(path: &Path) -> Result<Option<(Record, Reservation)>> {
+        let Some(mut record) = Record::read(path)? else {
+            return Ok(None);
+        };
+        let reservation = record
+            .group
+            .take()
+            .ok_or_else(|| eyre!("missing Nix group reservation"))?;
+        ensure!(
+            reservation.journal == path && record.prefix.parent() == path.parent(),
+            "wrong Nix group journal"
+        );
+        Ok(Some((record, reservation)))
+    }
+
+    // Allocation can only exclude a name. It never needs to authenticate
+    // a different group's owners or take its writer lock.
+    pub(crate) fn pending_prefix(path: &Path) -> Result<Option<PathBuf>> {
+        Ok(Self::read(path)?.and_then(|(record, reservation)| {
+            matches!(reservation.state, Phase::Registered | Phase::Retired).then_some(record.prefix)
+        }))
+    }
+
+    pub(crate) fn open(path: &Path, client: &Client) -> Result<Option<Self>> {
+        let Some((record, reservation)) = Self::read(path)? else {
+            return Ok(None);
+        };
+        let retirement = Retirement::from_record(&record, client)?;
+        Ok(Some(Self {
+            record,
+            reservation,
+            retirement,
+        }))
+    }
+
+    pub(crate) fn prefix(&self) -> &Path {
+        &self.record.prefix
+    }
+
+    pub(crate) fn retired(&self) -> bool {
+        self.reservation.state != Phase::Registered
+    }
+
+    pub(crate) fn detached(&self) -> bool {
+        self.reservation.state == Phase::Detached
+    }
+
+    pub(crate) fn absent(&self) -> bool {
+        self.reservation.state == Phase::Absent
+    }
+
+    pub(crate) fn reserved(&self, meta: &fs::Metadata) -> bool {
+        meta.is_dir()
+            && (self.reservation.device, self.reservation.inode) == (meta.dev(), meta.ino())
+    }
+
+    pub(crate) fn check_directory(&self, meta: &fs::Metadata) -> Result<()> {
+        ensure!(self.reserved(meta), "Nix package reservation changed");
+        Ok(())
+    }
+
+    // A receipt can outlive its prefix. Only discard the journal when the
+    // original directory retains a separate copy of every registration or
+    // the published directory is durably gone and its IDs have been retired.
+    pub(crate) fn recover_published<'a>(
+        self,
+        parent: &Path,
+        selected: impl Iterator<Item = &'a str>,
+    ) -> Result<()> {
+        let paths = selected.collect::<std::collections::BTreeSet<_>>();
+        ensure!(
+            self.record.owners.keys().map(String::as_str).eq(paths),
+            "wrong published Nix package owners"
+        );
+        let root = self.prefix();
+        match root.symlink_metadata() {
+            Ok(meta) => {
+                self.check_directory(&meta)?;
+                private(root)?;
+                let local = Record::read(&root.join(RECORD))?
+                    .ok_or_else(|| eyre!("missing published Nix registration"))?;
+                ensure!(
+                    !self.retired()
+                        && local.group.is_none()
+                        && local.prefix == root
+                        && local.owners == self.record.owners
+                        && local.infos == self.record.infos,
+                    "published Nix registration changed"
+                );
+                self.check_directory(&root.symlink_metadata()?)?;
+                return Ok(());
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
+        self.retire_missing(parent)
+    }
+
+    // The name may be occupied by a different directory. Only the
+    // original device and inode matter for absence. Never follow a link
+    // or drop registrations when the reservation moved to a sibling.
+    fn check_missing(&self, parent: &Path) -> Result<()> {
+        for entry in parent.read_dir()? {
+            ensure!(
+                !self.reserved(&entry?.metadata()?),
+                "Nix package reservation moved"
+            );
+        }
+        match self.prefix().symlink_metadata() {
+            Ok(meta) => ensure!(
+                meta.is_dir() && !self.reserved(&meta),
+                "Nix package reservation reappeared"
+            ),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn retire_missing(mut self, parent: &Path) -> Result<()> {
+        if self.detached() || self.absent() {
+            return Ok(());
+        }
+        self.check_missing(parent)?;
+        if !self.retired() {
+            self.retirement.check_owners()?;
+        }
+        sync_dir(parent)?;
+        self.check_missing(parent)?;
+        if !self.retired() {
+            self.retirement.finish()?;
+        }
+        self.persist(Phase::Absent)
+    }
+
+    fn persist(&mut self, state: Phase) -> Result<()> {
+        self.reservation.state = state;
+        self.record.group = Some(self.reservation.clone());
+        self.record.save(&self.reservation.journal, false)
+    }
+
+    fn sync_parent(&self) -> Result<()> {
+        sync_dir(
+            self.prefix()
+                .parent()
+                .ok_or_else(|| eyre!("missing Nix group parent"))?,
+        )
+    }
+
+    pub(crate) fn retire(&mut self) -> Result<()> {
+        if self.retired() {
+            // A preceding rename may be visible but not durable yet.
+            return self.sync_parent();
+        }
+        self.retirement.finish()?;
+        self.persist(Phase::Retired)
+    }
+
+    // The short name can be reused immediately after rename. From here on
+    // recovery must only inspect the private name under this group lock.
+    pub(crate) fn detach(&mut self, target: &Path, renamed: bool) -> Result<()> {
+        self.retire()?;
+        if !renamed {
+            self.check_directory(&self.prefix().symlink_metadata()?)?;
+            rename_new(self.prefix(), target)?;
+        }
+        self.check_directory(&target.symlink_metadata()?)?;
+        if !self.detached() {
+            self.sync_parent()?;
+            self.persist(Phase::Detached)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_publication_preserves_existing_names_and_rejects_extra_links() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("group.registering");
+        let pending = tempfile::NamedTempFile::new_in(dir.path())?;
+        fs::write(pending.path(), b"original")?;
+        let source = pending.path().to_owned();
+        publish_new(pending, &path)?;
+        assert!(!source.exists());
+        assert_eq!(path.symlink_metadata()?.nlink(), 1);
+        assert!(publish_new(tempfile::NamedTempFile::new_in(dir.path())?, &path).is_err());
+        assert_eq!(fs::read(&path)?, b"original");
+        fs::hard_link(&path, dir.path().join("alias"))?;
+        let error = Record::read(&path).err().unwrap();
+        assert!(error.to_string().contains("unsafe Nix GC receipt"));
+        assert_eq!(path.symlink_metadata()?.nlink(), 2);
         Ok(())
     }
 }
