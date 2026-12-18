@@ -175,9 +175,10 @@ pub(super) struct PrOptions {
     /// The `[upgrade_prs]` group the pull request is for, which its commit
     /// names, so a run of the group retires only its own.
     pub group: Option<String>,
-    /// A [`RebaseRequest`] for this branch was checked: the run replaces
-    /// commits mise did not make.
-    pub rebase: bool,
+    /// The pull request whose [`RebaseRequest`] for this branch was checked:
+    /// the run replaces commits mise did not make, as long as that pull
+    /// request is still the branch's open one.
+    pub rebase: Option<u64>,
     /// Set once the pull request is published, even if the run fails
     /// afterwards, as when the checkout cannot be put back.
     pub published: std::rc::Rc<std::cell::Cell<bool>>,
@@ -964,7 +965,7 @@ where
         Some(tip) => !git.made_by_mise(tip, &target.branch)?,
         None => false,
     };
-    if foreign && !opts.rebase {
+    if foreign && opts.rebase.is_none() {
         let undo = match opts.rebasable() {
             true => "delete the branch or tick the rebase box in its pull request",
             false => "delete the branch",
@@ -1398,7 +1399,16 @@ where
 
     repo.check_base(&target.branch, &target.base).await?;
     git.check_head(&start.head)?;
-    if foreign {
+    if foreign && let Some(number) = opts.rebase {
+        // The box was checked on this pull request: replace the commits on
+        // its branch only while it is still the branch's open one.
+        let open = repo.open_pull(&target.branch, &target.base).await?;
+        if open.as_ref().map(|pr| pr.number) != Some(number) {
+            bail!(
+                "pull request #{number} is no longer the open pull request of {}, so the commits mise did not make there were left alone",
+                target.branch
+            );
+        }
         info!(
             "replacing the commits mise did not make on {}, as its rebase box asks",
             target.branch

@@ -496,9 +496,9 @@ struct Context<'a> {
     all_tools: Vec<String>,
     /// The first group to take a tool, which also moves `[skills]`.
     skills_group: Option<String>,
-    /// With `--pr-rebase`, the branch of the pull request to redo: the only
+    /// With `--pr-rebase`, the pull request to redo: its branch is the only
     /// one this run updates.
-    rebase: Option<String>,
+    rebase: Option<&'a super::upgrade_pr::RebaseRequest>,
     /// Set once the pull request to redo is published.
     rebased: std::rc::Rc<std::cell::Cell<bool>>,
 }
@@ -591,7 +591,7 @@ async fn run_groups(
         dir: display_dir(&root, &cwd),
         all_tools: vec![],
         skills_group: None,
-        rebase: request.map(|request| request.branch.clone()),
+        rebase: request,
         rebased: rebased.clone(),
     };
     let claims = if here
@@ -842,8 +842,8 @@ async fn run_group(
     let mut failed = vec![];
     let mut left_alone = false;
     // A rebase updates its own pull request and no other.
-    let wanted = |branch: &str| ctx.rebase.as_deref().is_none_or(|rebase| rebase == branch);
-    if let Some(rebase) = &ctx.rebase
+    let wanted = |branch: &str| ctx.rebase.is_none_or(|rebase| rebase.branch == branch);
+    if let Some(rebase) = ctx.rebase.map(|rebase| &rebase.branch)
         && !live.contains(rebase)
         && !super::upgrade_pr::remote_branches(rebase)?.contains(rebase)
     {
@@ -1024,7 +1024,10 @@ async fn publish_job(
 ) -> Result<Outcome> {
     let tools = !job.tools.is_empty();
     let updates = update_ids(&job.packages);
-    let rebase = ctx.rebase.as_ref() == Some(&job.branch);
+    let rebase = ctx
+        .rebase
+        .filter(|rebase| rebase.branch == job.branch)
+        .map(|rebase| rebase.number);
     let opts = super::upgrade_pr::PrOptions {
         branch: Some(job.branch),
         base: ctx.args.base.clone(),
@@ -1042,8 +1045,8 @@ async fn publish_job(
         rebase,
         // Only the requested pull request answers the request.
         published: match rebase {
-            true => ctx.rebased.clone(),
-            false => Default::default(),
+            Some(_) => ctx.rebased.clone(),
+            None => Default::default(),
         },
     };
     if !tools {

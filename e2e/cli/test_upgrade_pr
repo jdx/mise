@@ -268,6 +268,7 @@ assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '- [ ] <!-- mise rebase --
 assert_fail_contains "mise upgrade --bump --pr --pr-rebase 1" "does not have its rebase box ticked"
 assert_fail "mise upgrade --bump --pr --pr-rebase 1 --pr-base main"
 assert_fail "mise upgrade --bump --pr --pr-rebase 1 --dry-run"
+assert_fail_contains "mise --dry-run upgrade --bump --pr --pr-rebase 1" "cannot be combined with a dry run"
 tick() {
   python3 - "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/pulls/$1" <<'TICK'
 import json, sys, urllib.request
@@ -304,6 +305,25 @@ git switch -q main
 git branch -q -D someone
 assert_contains "mise upgrade --bump --pr 2>&1" "tick the rebase box"
 assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "someone's commit"
+# A ticked box answers its own pull request only: when it is no longer the
+# branch's open one by the time the run pushes, the commits are left alone.
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[tasks.close]
+run = "python3 \"$PWD/../close.py\""
+EOF
+cat >../close.py <<EOF
+import json, sys, urllib.request
+url = "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/pulls/1"
+state = sys.argv[1] if len(sys.argv) > 1 else "closed"
+req = urllib.request.Request(url, json.dumps({"state": state}).encode(), method="PATCH")
+urllib.request.urlopen(req)
+EOF
+tick 1
+assert_fail_contains "mise upgrade --bump --pr --pr-verify close --pr-rebase 1" "pull request #1 is no longer the open pull request of mise/upgrade"
+assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "someone's commit"
+assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '- [ ] <!-- mise rebase -->'
+python3 ../close.py open
+rm "$MISE_CONFIG_DIR/config.toml"
 # ...and a ticked box replaces those commits with mise's, from the latest main.
 # The new description has the box unticked.
 tick 1

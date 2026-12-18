@@ -376,6 +376,11 @@ impl Upgrade {
         self.dry_run || self.dry_run_code
     }
 
+    /// `mise --dry-run upgrade` previews as `mise upgrade --dry-run` does.
+    pub(super) fn inherit_root_dry_run(&mut self, dry_run: bool) {
+        self.dry_run |= dry_run;
+    }
+
     /// An `auto_update` launch shows only the install itself, not the lookups.
     fn show_resolution_progress(&self) -> bool {
         !self.is_dry_run() && !self.raw && !self.for_auto_update
@@ -587,6 +592,11 @@ impl Upgrade {
     }
 
     pub(crate) async fn run(mut self) -> Result<()> {
+        // A preview would untick the box without redoing anything. The flag
+        // conflict misses `mise --dry-run upgrade` and `--dry-run-code`.
+        if self.pr_rebase.is_some() && self.is_dry_run() {
+            eyre::bail!("--pr-rebase cannot be combined with a dry run");
+        }
         if self.pr {
             let declared = match self.upgrade_prs_json.take() {
                 Some(json) => Some(super::upgrade_groups::inherited(&json)?),
@@ -679,7 +689,7 @@ impl Upgrade {
                 updates: vec![],
                 unplanned: false,
                 group: None,
-                rebase: request.is_some(),
+                rebase: request.map(|request| request.number),
                 published: published.clone(),
             };
             return super::upgrade_pr::run(opts, Box::pin(self.run_tools()))
