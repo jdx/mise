@@ -182,11 +182,15 @@ fn globs(group: &str, key: &str, patterns: &[String]) -> Result<GlobSet> {
 /// group that matches it. A group that takes all of a provider's packages
 /// before any other group took one gets [`Selection::All`], which lets the
 /// provider update its lockfile as a whole. A group's mistakes are its own:
-/// the groups after it are still matched.
+/// the groups after it are still matched, but never to the packages the
+/// broken group would have taken. Where those cannot be told, the later
+/// groups take none of that provider's packages.
 fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims> {
     let mut taken_tools = BTreeSet::new();
     let mut taken: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     let mut taken_whole = BTreeSet::new();
+    // Providers whose share an earlier, broken group left unknown.
+    let mut unknown: BTreeMap<&str, &str> = BTreeMap::new();
     let mut result = vec![];
     for (name, group) in groups {
         let mut claims = Claims::default();
@@ -209,14 +213,32 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
             }
         }
         for (provider, patterns) in &group.providers {
-            if let Some(err) = universe.failure(provider, &group.exclude_paths, group.bump) {
-                errors.push(format!("listing the {provider} packages failed: {err}"));
+            if let Some(earlier) = unknown.get(provider.as_str()) {
+                errors.push(format!(
+                    "group {earlier} failed before it could tell which {provider} packages are its own, so no later group takes any"
+                ));
                 continue;
             }
-            let set = match globs(name, provider, patterns) {
+            let set = globs(name, provider, patterns);
+            if let Some(err) = universe.failure(provider, &group.exclude_paths, group.bump) {
+                errors.push(format!("listing the {provider} packages failed: {err}"));
+                // What it matches without a bump is a later group's no more.
+                match (&set, universe.names(provider, &group.exclude_paths, false)) {
+                    (Ok(set), Some(names)) => taken
+                        .entry(provider.as_str())
+                        .or_default()
+                        .extend(names.iter().filter(|n| set.is_match(n.as_str())).cloned()),
+                    _ => {
+                        unknown.insert(provider.as_str(), name);
+                    }
+                }
+                continue;
+            }
+            let set = match set {
                 Ok(set) => set,
                 Err(err) => {
                     errors.push(format!("{err:#}"));
+                    unknown.insert(provider.as_str(), name);
                     continue;
                 }
             };
@@ -1173,7 +1195,35 @@ mod tests {
         let claims = claim(&[("bump", &bump), ("refresh", &refresh)], &universe);
         assert!(claims[0].error.as_deref().unwrap().contains("bump plan"));
         assert_eq!(claims[1].error, None);
-        assert_eq!(claims[1].providers["cargo"], Selection::All);
+        // serde stays the failed group's, so the catch-all does not take it.
+        assert_eq!(
+            claims[1].providers["cargo"],
+            only(&["aube", "aube-lock", "tokio"])
+        );
+    }
+
+    #[test]
+    fn a_group_whose_share_is_unknown_leaves_the_provider_to_no_one() {
+        let mut universe = universe();
+        universe.providers.remove("cargo");
+        universe
+            .failed
+            .insert(Universe::key("cargo", &[]), "crates.io is down".into());
+        universe
+            .bumpable
+            .insert("cargo".into(), BTreeSet::from(["serde".to_string()]));
+        let refresh = group(r#"cargo = ["serde"]"#);
+        let bump = group(
+            r#"
+            cargo = ["*"]
+            bump = true
+            "#,
+        );
+        let claims = claim(&[("refresh", &refresh), ("bump", &bump)], &universe);
+        assert!(claims[0].error.as_deref().unwrap().contains("crates.io"));
+        let err = claims[1].error.as_deref().unwrap();
+        assert!(err.contains("group refresh failed"), "{err}");
+        assert!(claims[1].providers.is_empty());
     }
 
     #[test]
