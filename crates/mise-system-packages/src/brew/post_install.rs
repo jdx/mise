@@ -39,6 +39,20 @@ impl std::fmt::Display for NoMatch {
 
 impl std::error::Error for NoMatch {}
 
+/// What `pkill` (nothing), macOS `killall`, psmisc `killall` and BusyBox
+/// `killall` print when no process matched.
+fn is_no_match_diagnostic(stderr: &str) -> bool {
+    let stderr = stderr.trim().to_ascii_lowercase();
+    stderr.is_empty()
+        || [
+            "no matching process",
+            "no process found",
+            "no process killed",
+        ]
+        .iter()
+        .any(|phrase| stderr.contains(phrase))
+}
+
 fn unsupported<T>(what: impl Into<String>) -> Result<T> {
     Err(Unsupported(what.into()).into())
 }
@@ -480,11 +494,7 @@ impl Context<'_> {
                             warn!("{command}: {stderr}");
                         }
                         Ok(())
-                    } else if output.status.code() == Some(1)
-                        && (stderr.is_empty()
-                            || stderr.to_ascii_lowercase().contains("no matching process"))
-                    {
-                        // pkill prints nothing when nothing matches; killall says so
+                    } else if output.status.code() == Some(1) && is_no_match_diagnostic(stderr) {
                         Err(NoMatch.into())
                     } else {
                         bail!("{command} exited with {}: {stderr}", output.status)
@@ -1089,6 +1099,24 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn recognizes_no_match_diagnostics_but_not_other_failures() {
+        for ok in [
+            "",
+            "No matching processes belonging to you were found",
+            "gpg-agent: no process found",
+            "gpg-agent: no process killed",
+        ] {
+            assert!(is_no_match_diagnostic(ok), "{ok}");
+        }
+        for bad in [
+            "kill gpg-agent(123): Operation not permitted",
+            "gpg-agent: Operation not permitted",
+        ] {
+            assert!(!is_no_match_diagnostic(bad), "{bad}");
+        }
     }
 
     #[test]
