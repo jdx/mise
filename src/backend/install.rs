@@ -716,7 +716,7 @@ async fn keep_receipt_off_path<B: Backend + ?Sized>(
     let bins_dir = install_path.join(MISE_BINS_DIR);
     // What mise's own records are called; any other hidden entry may be a file a
     // program reads beside itself.
-    let own = |name: &std::ffi::OsStr| name.to_string_lossy().starts_with(".mise");
+    let own = install_tree::is_own_name;
     let top_level = || -> Option<Vec<std::fs::DirEntry>> {
         Some(
             std::fs::read_dir(&install_path)
@@ -745,8 +745,14 @@ async fn keep_receipt_off_path<B: Backend + ?Sized>(
         {
             for entry in &entries {
                 let link = bins_dir.join(entry.file_name());
-                if std::fs::symlink_metadata(&link).is_err() {
-                    let _ = super::mise_bins::link(&entry.path(), &link);
+                if std::fs::symlink_metadata(&link).is_err()
+                    && let Err(err) = super::mise_bins::link(&entry.path(), &link)
+                {
+                    warn!(
+                        "{}: could not link {} into {MISE_BINS_DIR}: {err:#}",
+                        tv.style(),
+                        entry.file_name().to_string_lossy()
+                    );
                 }
             }
         }

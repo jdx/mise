@@ -480,11 +480,17 @@ impl Walk<'_> {
             let relative = path.strip_prefix(self.root)?;
             let meta = std::fs::symlink_metadata(&path)?;
             let file_type = meta.file_type();
+            // mise's generated `.mise-bins` and its marker, only when both are what
+            // mise makes: anything else is the artifact's and is recorded.
             if dir == self.root
-                && entry.file_name() == crate::backend::MISE_BINS_DIR
+                && (entry.file_name() == crate::backend::MISE_BINS_DIR
+                    || entry.file_name() == GENERATED_BINS)
                 && self.rule == Rule::Unix
                 && generated_bins_marked(self.root)
-                && only_links_to_root_files(&path, self.root)
+                && only_links_to_root_files(
+                    &self.root.join(crate::backend::MISE_BINS_DIR),
+                    self.root,
+                )
             {
                 continue;
             }
@@ -613,8 +619,7 @@ pub(crate) const GENERATED_BINS_TOKEN: &str = "mise: .mise-bins made for the ide
 /// `.mise-bins` holds links on PATH, so it counts too. A backend that comes to
 /// record digests ([`crate::backend::Backend::records_install_tree`]) adds the
 /// state files its install writes here.
-const MISE_RECORDS: [&str; 6] = [
-    GENERATED_BINS,
+const MISE_RECORDS: [&str; 5] = [
     crate::install_layout::record::RECEIPT_FILE,
     crate::backend::release_dates::MARKER,
     crate::toolset::install_state::CHECKSUM_FILE,
@@ -638,6 +643,14 @@ fn is_packslip_instance(
         && root
             .join(crate::backend::packslip::STATEMENT_FILE)
             .is_file()
+}
+
+/// Whether `name` at the top of an install is one of mise's own files: a record
+/// or the generated links. Nothing else counts as one, whatever it is called.
+pub(crate) fn is_own_name(name: &std::ffi::OsStr) -> bool {
+    name == crate::backend::MISE_BINS_DIR
+        || name == GENERATED_BINS
+        || MISE_RECORDS.iter().any(|record| name == *record)
 }
 
 /// Whether the install's marker file holds mise's text. Only a regular file is
@@ -664,7 +677,7 @@ fn only_links_to_root_files(dir: &Path, root: &Path) -> bool {
             entries
                 .flatten()
                 .map(|entry| entry.file_name())
-                .filter(|name| !visible_only || !name.to_string_lossy().starts_with(".mise"))
+                .filter(|name| !visible_only || !is_own_name(name))
                 .collect::<std::collections::BTreeSet<_>>()
         })
     };
@@ -896,6 +909,18 @@ mod tests {
         // A dangling link is not a link to a recorded file.
         symlink(root.join("gone"), bins.join("tool")).unwrap();
         assert_ne!(before, digest(root).unwrap());
+    }
+
+    #[test]
+    fn a_file_named_like_the_marker_is_recorded_without_generated_bins() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join("tool"), "#!/bin/sh\n", 0o755);
+        let before = digest(root).unwrap();
+        write(&root.join(GENERATED_BINS), GENERATED_BINS_TOKEN, 0o644);
+        assert_ne!(before, digest(root).unwrap());
+        write(&root.join(".mise-data"), "x", 0o644);
+        assert!(!is_own_name(std::ffi::OsStr::new(".mise-data")));
     }
 
     #[test]
