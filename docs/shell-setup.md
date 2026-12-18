@@ -67,21 +67,22 @@ set -Ux MISE_FISH_AUTO_ACTIVATE 0
 
 ## PowerShell {#powershell}
 
-`$PROFILE` is the profile of the current PowerShell host. This creates it if it
-does not exist and adds the activation line once:
+`$PROFILE.CurrentUserAllHosts` is the profile of the current user that every
+PowerShell host loads (the console, VS Code, the ISE). This creates it if it does
+not exist and adds the activation line once:
 
 ```powershell
-if (-not (Test-Path $PROFILE)) {
-    New-Item -ItemType File -Path $PROFILE -Force | Out-Null
+if (-not (Test-Path $PROFILE.CurrentUserAllHosts)) {
+    New-Item -ItemType File -Path $PROFILE.CurrentUserAllHosts -Force | Out-Null
 }
 $activation = '(&mise activate pwsh) | Out-String | Invoke-Expression'
-if (-not (Select-String -Path $PROFILE -SimpleMatch $activation -Quiet)) {
-    Add-Content $PROFILE $activation
+if (-not (Select-String -Path $PROFILE.CurrentUserAllHosts -SimpleMatch $activation -Quiet)) {
+    Add-Content $PROFILE.CurrentUserAllHosts $activation
 }
 ```
 
-Terminals, editors and PowerShell versions can each use a different profile;
-see [PowerShell profiles](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_profiles).
+Windows PowerShell 5.1 and PowerShell 7 keep separate profile directories, so run
+this in each; see [PowerShell profiles](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_profiles).
 
 mise updates the environment when you change directories only in PowerShell 7
 and newer. Windows PowerShell 5.1 updates it at the next prompt and prints a
@@ -251,7 +252,7 @@ mise completion nu --install
 mise completion powershell --install
 # writes ~/.config/powershell/completions/mise.ps1
 # (on Windows, %LOCALAPPDATA%\PowerShell\completions\mise.ps1)
-# and prints the line to add to $PROFILE
+# and prints the line to add to $PROFILE.CurrentUserAllHosts
 ```
 
 :::
