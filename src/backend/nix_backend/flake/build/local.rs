@@ -226,7 +226,14 @@ impl Local<'_> {
                         "dependency {drv} is missing from the signed cache. For build inputs, review the builder before using --build-dependency. Signed outputs require all references in the signed cache."
                     ));
                 }
-                io::Error::other(error)
+                // Downloads (fixed-output derivations) and sources have no
+                // approval here yet. Say which one instead of "entity not found".
+                match output::describe_miss(closure, key) {
+                    Some(what) => io::Error::other(format!(
+                        "{what} is missing from the signed cache, and a local build cannot fetch it"
+                    )),
+                    None => io::Error::other(error),
+                }
             })
         };
         let recorded = match (&mut vendor, self.go) {

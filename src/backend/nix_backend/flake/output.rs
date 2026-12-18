@@ -4,7 +4,9 @@ use super::super::{gc, install::HttpStatus, roots};
 use super::runtime::{Lease, Runtime, private_dir};
 use eyre::{Result, ensure};
 use mise_pkg::nix::{Client, Report};
-use mise_pkg_nix_build::{AppProgram, ClosurePlan, ResolvedInstallable, SubstitutionReceipt};
+use mise_pkg_nix_build::{
+    AppProgram, ClosurePlan, FlakeClosure, ResolvedInstallable, SubstitutionReceipt,
+};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -93,18 +95,43 @@ pub(super) fn signed_output(root: &Path, logical: &str) -> Result<Runtime> {
 // Only a definite narinfo 404 is a miss. An archive failure, a local
 // NotFound or an unavailable server must never authorize fallback.
 pub(super) fn cache_error(key: &str, err: io::Error) -> io::Error {
-    if key.ends_with(".narinfo")
-        && err
-            .get_ref()
-            .and_then(|cause| cause.downcast_ref::<HttpStatus>())
-            .is_some_and(|status| status.0 == reqwest::StatusCode::NOT_FOUND)
-    {
+    if is_miss(key, &err) {
         return io::ErrorKind::NotFound.into();
     }
     if err.kind() == io::ErrorKind::NotFound {
         return io::Error::other(err);
     }
     err
+}
+
+/// A definite narinfo 404 from the signed cache.
+pub(super) fn is_miss(key: &str, err: &io::Error) -> bool {
+    key.ends_with(".narinfo")
+        && err
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<HttpStatus>())
+            .is_some_and(|status| status.0 == reqwest::StatusCode::NOT_FOUND)
+}
+
+/// Name the store path behind a narinfo key, and what produces it, so a
+/// cache miss says which input is missing instead of a bare hash.
+pub(super) fn describe_miss(closure: &FlakeClosure, key: &str) -> Option<String> {
+    let matches = |path: &str| mise_pkg::narinfo_path(path).as_deref() == Some(key);
+    for (drv, input) in &closure.derivations {
+        if let Some(path) = input.outputs.values().find(|path| matches(path)) {
+            let fixed = input.json["outputs"]
+                .as_object()
+                .is_some_and(|outputs| outputs.values().any(|o| o.get("hash").is_some()));
+            let kind = if fixed { "download" } else { "build" };
+            return Some(format!("{path} ({kind} {drv})"));
+        }
+    }
+    closure
+        .sources
+        .iter()
+        .chain(closure.generated_sources.keys())
+        .find(|path| matches(path))
+        .map(|path| format!("{path} (source)"))
 }
 
 #[derive(Clone, Copy, PartialEq)]
