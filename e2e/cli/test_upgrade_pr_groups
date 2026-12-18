@@ -453,6 +453,43 @@ assert_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-mix--mix/plu
 assert "git -C \"$REMOTE\" show mise/upgrade-mix:mix.extra" "plug 1.0"
 assert_empty "git status --porcelain"
 
+# A group with bump and one without can each take a tool: the second updates
+# it within its requirement, and the first only changes the requirement, so a
+# new major version gets a pull request of its own.
+cat >mise.toml <<'TOML'
+[tools]
+dummy = "1.0.0"
+
+[upgrade_prs.groups.major]
+tools = ["dummy"]
+bump = true
+
+[upgrade_prs.groups.refresh]
+tools = ["*"]
+TOML
+mise lock
+sed 's/^dummy = "1.0.0"$/dummy = "1"/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+git add -A
+git commit -qm "a refresh group and a major group"
+git push -q -f "$REMOTE" HEAD:main
+mise upgrade --pr --group major --group refresh
+assert "git -C \"$REMOTE\" diff --name-only main mise/upgrade-refresh" "mise.lock"
+assert_contains "git -C \"$REMOTE\" show mise/upgrade-refresh:mise.lock" 'version = "1.1.0"'
+assert "git -C \"$REMOTE\" diff --name-only main mise/upgrade-major" "mise.lock
+mise.toml"
+assert_contains "git -C \"$REMOTE\" show mise/upgrade-major:mise.toml" 'dummy = "2"'
+assert_contains "git -C \"$REMOTE\" show mise/upgrade-major:mise.lock" 'version = "2.0.0"'
+assert_empty "git status --porcelain"
+# Once the requirement names the latest major, a newer version within it is
+# the refresh group's alone: the major group has nothing to update.
+git fetch -q origin mise/upgrade-major
+git reset -q --hard FETCH_HEAD
+git push -q -f "$REMOTE" HEAD:main
+major=$(git -C "$REMOTE" rev-parse mise/upgrade-major)
+assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --group major 2>&1" "changed no config or lockfile"
+assert "git -C \"$REMOTE\" rev-parse mise/upgrade-major" "$major"
+
 # A group's dir must be in this repository: its pull request goes to it.
 git init -q other
 cat >>mise.toml <<'TOML'

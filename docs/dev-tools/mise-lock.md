@@ -531,6 +531,12 @@ minimum_release_age = "0s"
 [upgrade_prs.groups.tools]
 tools = ["*"]
 
+# A new major Node.js, such as node = "24" becoming "26", in a pull request of
+# its own; the tools group above keeps updating it within "24" meanwhile.
+[upgrade_prs.groups.node-major]
+tools = ["node"]
+bump = true
+
 # Every crate no group above took. A breaking update gets its own pull request.
 [upgrade_prs.groups.cargo]
 cargo = ["*"]
@@ -558,11 +564,19 @@ mise upgrade --pr --dry-run --json
 ```
 
 - **First match wins.** Groups are matched in the order they are written, and a
-  tool or package belongs to the first group whose globs match it, so a
+  package belongs to the first group whose globs match it, as does a tool
+  among the groups of its kind (see the next point), so a
   catch-all group such as `cargo = ["*"]` gets only what the groups before it
   left. `exclude_tools` leaves tools to a later group. `--group` picks which
   groups run, but every group still claims its packages, so `--group cargo`
   does not take the `aube` crates.
+- **A tool in two groups.** Tools are matched twice: once for the groups with
+  `bump` or `pin`, and once for those without. A tool can so belong to a group
+  that updates it within its requirement and to one that raises the
+  requirement itself, each with its own pull request. The group with `bump`
+  then proposes only a new requirement, and has nothing to update while the
+  requirement already names the latest version; without a group that takes
+  the tool without `bump`, it does both.
 - **One branch each.** A group's pull request is on `mise/upgrade-<group>`
   (`branch_prefix` changes the `mise/upgrade-` part), and each group runs from
   the checkout as it was, so the rules above apply to each: later runs update

@@ -291,6 +291,12 @@ pub(crate) struct Upgrade {
     #[usage(skip)]
     fail_unchecked: bool,
 
+    /// Tools an `[upgrade_prs]` group that bumps shares with one that does
+    /// not: it upgrades them only when their requirement changes, and leaves
+    /// an update within it to the other group.
+    #[usage(skip)]
+    requirement_only: Vec<ToolArg>,
+
     /// The `[upgrade_prs]` table a parent run hands to the run it starts in a
     /// group's `dir`, so that run keeps the group as the parent read it
     #[usage(long, hide = true, requires = "pr", value_name = "JSON")]
@@ -345,6 +351,9 @@ pub(super) struct GroupUpgrade {
     pub exclude: Vec<ToolArg>,
     pub bump: bool,
     pub pin: bool,
+    /// The tools an earlier group without bump also takes, which this one
+    /// upgrades only when it changes their requirement.
+    pub requirement_only: Vec<ToolArg>,
     pub minimum_release_age: Option<String>,
     /// Whether the group also moves `[skills]`.
     pub skills: bool,
@@ -553,6 +562,7 @@ impl Upgrade {
             exclude: group.exclude,
             bump: group.bump,
             pin: group.pin,
+            requirement_only: group.requirement_only,
             minimum_release_age: group.minimum_release_age,
             skip_skills: !group.skills,
             jobs: group.jobs,
@@ -948,6 +958,14 @@ impl Upgrade {
             }
         }
         let mut outdated = std::mem::take(&mut checked.outdated);
+        // A newer version within the requirement is another group's update.
+        outdated.retain(|o| {
+            o.bump.is_some()
+                || !self
+                    .requirement_only
+                    .iter()
+                    .any(|tool| backend_args_match(tool.ba.as_ref(), o.tool_version.ba()))
+        });
         let pin = self.pin || Settings::get().pin;
         // Naming a tool without a version (`mise upgrade node --bump --pin`) pins
         // just that tool; a named version is handled as an explicit bump.
