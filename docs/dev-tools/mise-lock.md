@@ -492,7 +492,15 @@ GitHub starts no `pull_request` workflow while a pull request has merge
 conflicts, so ticking the box of a conflicting pull request does nothing. Every
 run of the workflow builds each pull request it updates from the latest base, so
 the next scheduled run resolves the conflict; to resolve it sooner, run the
-workflow by hand from the Actions tab.
+workflow by hand from the Actions tab. Neither replaces commits someone else
+pushed to the branch, since only a rebase does that. For such a pull request,
+tick its box, then run the workflow's command yourself with `--pr-rebase` and
+the pull request's number, from a checkout of the latest base. With
+`[upgrade_prs]`:
+
+```sh
+mise upgrade --pr --pr-rebase 123
+```
 
 The workflow takes the `pull_request` event rather than `pull_request_target`,
 which GitHub blocks in public repositories by default. On a `pull_request`
