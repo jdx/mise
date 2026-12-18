@@ -15,7 +15,7 @@ groups that split `mise upgrade --pr` into one pull request each.
 - `upgrade_prs.groups.<key>.exclude_tools` (`string[]`): globs of tools this group leaves to a later group.
 - `upgrade_prs.groups.<key>.bump` (`boolean`): upgrade past the configured ranges and write the new versions, as `mise upgrade --bump` and `mise deps upgrade --bump` do. Default: `false`.
 - `upgrade_prs.groups.<key>.pin` (`boolean`): write the exact version each tool resolves to, as `mise upgrade --bump --pin` does; implies bump for tools. Default: `false`.
-- `upgrade_prs.groups.<key>.breaking` (`"together" | "separate"`): "separate" opens a pull request of its own, on the <group `branch>--<provider>-<package>` branch, for each package update its provider calls breaking; tools are never split. Default: `"together"`.
+- `upgrade_prs.groups.<key>.breaking` (`"together" | "separate"`): "separate" opens a pull request of its own, on the <group `branch>--<provider>/<package>` branch, for each package update its provider calls breaking; tools are never split. Default: `"together"`.
 - `upgrade_prs.groups.<key>.dir` (`string`): the directory, relative to the project of the config that declares [upgrade_prs], whose config and dependencies this group upgrades; its tools are those that config declares.
 - `upgrade_prs.groups.<key>.minimum_release_age` (`string`): only upgrade to releases older than this duration (7d) or published before this date; overrides upgrade_prs.minimum_release_age.
 - `upgrade_prs.groups.<key>.age_exclude` (`string[]`): packages exempt from minimum_release_age: crates, GitHub Actions repositories or Docker images.

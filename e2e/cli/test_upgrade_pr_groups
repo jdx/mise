@@ -299,13 +299,13 @@ git add -A
 git commit -qm "add mix"
 git push -q "$REMOTE" HEAD:main
 assert "mise upgrade --pr --dry-run --json --group mix | jq -r '.[] | .branch + \" \" + (.packages | map(.name) | join(\",\"))'" "mise/upgrade-mix ecto
-mise/upgrade-mix--mix-plug plug"
+mise/upgrade-mix--mix/plug plug"
 mise upgrade --pr --group mix >../out
 assert "git -C $REMOTE show mise/upgrade-mix:mix.exs" "ecto 3.0
 plug 1.0"
-assert "git -C $REMOTE show mise/upgrade-mix--mix-plug:mix.exs" "ecto 1.0
+assert "git -C $REMOTE show mise/upgrade-mix--mix/plug:mix.exs" "ecto 1.0
 plug 2.0"
-assert "git -C $REMOTE log -1 --format=%s mise/upgrade-mix--mix-plug" "Update plug"
+assert "git -C $REMOTE log -1 --format=%s mise/upgrade-mix--mix/plug" "Update plug"
 assert_empty "git status --porcelain"
 
 # Once plug's update is no longer breaking, the group's pull request takes it,

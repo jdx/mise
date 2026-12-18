@@ -13021,7 +13021,7 @@
                 "default": false
               },
               "breaking": {
-                "description": "\"separate\" opens a pull request of its own, on the <group branch>--<provider>-<package> branch, for each package update its provider calls breaking; tools are never split",
+                "description": "\"separate\" opens a pull request of its own, on the <group branch>--<provider>/<package> branch, for each package update its provider calls breaking; tools are never split",
                 "oneOf": [
                   {
                     "type": "string",

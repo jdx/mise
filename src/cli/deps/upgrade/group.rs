@@ -102,6 +102,16 @@ pub(in crate::cli) async fn package_names(
     })
 }
 
+/// Of `package_names`, the cargo or npm requirements a bump knows how to
+/// raise; None for another provider.
+pub(in crate::cli) async fn bumpable_names(provider: &str) -> Result<Option<BTreeSet<String>>> {
+    if !matches!(provider, "cargo" | "npm") {
+        return Ok(None);
+    }
+    let upgrades = discover(Some(provider), None).await?;
+    Ok(Some(upgrades.locks[0].requirement_names()?))
+}
+
 /// The modules go.mod requires, in `require` lines and blocks.
 fn go_modules(go_mod: &str) -> BTreeSet<String> {
     let mut names = BTreeSet::new();

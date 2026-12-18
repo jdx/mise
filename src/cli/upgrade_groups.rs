@@ -11,7 +11,7 @@
 //!
 //! A group with `breaking = "separate"` opens a pull request of its own for
 //! each package update its provider calls breaking, on the group's branch
-//! followed by `--`, the provider and the package. No group's branch has a
+//! followed by `--`, the provider, `/` and the package. No group's branch has a
 //! `--` in the group name, so these branches are the group's alone. Tools are
 //! never split: which tool version is a breaking one is the backend's business.
 //!
@@ -107,14 +107,26 @@ struct Universe {
     providers: BTreeMap<String, Option<BTreeSet<String>>>,
     /// The docker images a group sees past its `exclude_paths`, by those paths.
     excluding: BTreeMap<(String, Vec<String>), BTreeSet<String>>,
+    /// The cargo and npm requirements a bump can raise, which are all a group
+    /// with `bump` takes: it leaves the others to a group that refreshes them.
+    bumpable: BTreeMap<String, BTreeSet<String>>,
     /// Providers whose names could not be listed, with why. The groups that
     /// name one fail, and the others still run.
     failed: BTreeMap<String, String>,
 }
 
 impl Universe {
-    /// The names of `provider`'s packages a group with `exclude_paths` sees.
-    fn names(&self, provider: &str, exclude_paths: &[String]) -> Option<&BTreeSet<String>> {
+    /// The names of `provider`'s packages a group with `exclude_paths`, and
+    /// `bump` or not, can take.
+    fn names(
+        &self,
+        provider: &str,
+        exclude_paths: &[String],
+        bump: bool,
+    ) -> Option<&BTreeSet<String>> {
+        if bump && let Some(names) = self.bumpable.get(provider) {
+            return Some(names);
+        }
         if let Some(names) = self
             .excluding
             .get(&(provider.to_string(), exclude_paths.to_vec()))
@@ -178,7 +190,7 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                     continue;
                 }
             };
-            match universe.names(provider, &group.exclude_paths) {
+            match universe.names(provider, &group.exclude_paths, group.bump) {
                 Some(names) => {
                     let earlier = taken.entry(provider.as_str()).or_default();
                     let untouched = earlier.is_empty();
@@ -247,13 +259,25 @@ fn branch_part(name: &str) -> String {
     part
 }
 
-/// The branch of a group's breaking update of `provider`'s `package`.
+/// `name` as a part of a branch name that no other name makes: a name that
+/// `branch_part` has to change also gets a short hash of itself.
+fn branch_key(name: &str) -> String {
+    let part = branch_part(name);
+    if part == name {
+        return part;
+    }
+    let hash = &mise_util::hash::hash_sha256_to_str(name)[..8];
+    if part.is_empty() {
+        hash.to_string()
+    } else {
+        format!("{part}-{hash}")
+    }
+}
+
+/// The branch of a group's breaking update of `provider`'s `package`. It
+/// depends on nothing but the two names, so it stays the same from run to run.
 fn split_branch(branch: &str, provider: &str, package: &str) -> String {
-    format!(
-        "{branch}--{}-{}",
-        branch_part(provider),
-        branch_part(package)
-    )
+    format!("{branch}--{}/{}", branch_key(provider), branch_key(package))
 }
 
 /// Whether git takes `name` as a branch name, by the rules of
@@ -288,20 +312,13 @@ struct Split {
     together: IndexMap<String, Vec<String>>,
 }
 
-/// Splits a group's planned `packages` by `breaking`. Two packages whose
-/// names make the same branch tell theirs apart by a hash of the name.
+/// Splits a group's planned `packages` by `breaking`.
 fn split_breaking(branch: &str, breaking: Breaking, packages: &[Package]) -> Split {
     let mut split = Split::default();
-    let mut owners: BTreeMap<String, (String, String)> = BTreeMap::new();
     for package in packages {
         let pair = (package.provider.clone(), package.name.clone());
         if breaking == Breaking::Separate && package.breaking {
-            let mut key = split_branch(branch, &pair.0, &pair.1);
-            if owners.get(&key).is_some_and(|owner| *owner != pair) {
-                let hash = mise_util::hash::hash_sha256_to_str(&format!("{}:{}", pair.0, pair.1));
-                key = format!("{key}-{}", &hash[..8]);
-            }
-            owners.entry(key.clone()).or_insert_with(|| pair.clone());
+            let key = split_branch(branch, &pair.0, &pair.1);
             let entry = split.separate.entry(key).or_default();
             if !entry.contains(&pair) {
                 entry.push(pair);
@@ -556,6 +573,20 @@ async fn universe(groups: &[(&str, &UpgradePrGroup)]) -> Result<(Universe, Vec<S
             }
         };
         universe.providers.insert(provider.to_string(), names);
+        if uses.iter().any(|group| group.bump) {
+            match deps_upgrade::group::bumpable_names(provider).await {
+                Ok(Some(names)) => {
+                    universe.bumpable.insert(provider.to_string(), names);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    universe
+                        .failed
+                        .insert(provider.to_string(), format!("{err:#}"));
+                    continue;
+                }
+            }
+        }
         if provider != "docker" {
             continue;
         }
@@ -948,6 +979,11 @@ mod tests {
                 ("docker".into(), vec!["benchmarks".into()]),
                 BTreeSet::from(["node".to_string()]),
             )]),
+            // aube-lock's requirement is a range a bump cannot raise.
+            bumpable: BTreeMap::from([(
+                "cargo".into(),
+                BTreeSet::from(["aube", "serde", "tokio"].map(String::from)),
+            )]),
             failed: BTreeMap::new(),
         }
     }
@@ -1102,15 +1138,17 @@ mod tests {
         ];
         let Split { separate, together } =
             split_breaking("mise/upgrade-deps", Breaking::Separate, &packages);
-        assert_eq!(
-            separate.keys().collect_vec(),
-            [
-                "mise/upgrade-deps--cargo-tokio",
-                "mise/upgrade-deps--npm-types-node"
-            ]
+        let types_node = split_branch("mise/upgrade-deps", "npm", "@types/node");
+        assert!(
+            types_node.starts_with("mise/upgrade-deps--npm/types-node-"),
+            "{types_node}"
         );
         assert_eq!(
-            separate["mise/upgrade-deps--npm-types-node"],
+            separate.keys().collect_vec(),
+            ["mise/upgrade-deps--cargo/tokio", types_node.as_str()]
+        );
+        assert_eq!(
+            separate[&types_node],
             [("npm".to_string(), "@types/node".to_string())]
         );
         assert_eq!(together["cargo"], ["serde"]);
@@ -1131,14 +1169,43 @@ mod tests {
         assert_eq!(together["npm"], ["foo"]);
         let branches = separate.keys().collect_vec();
         assert_eq!(branches.len(), 3);
-        assert_eq!(branches[0], "mise/upgrade-deps--cargo-foo");
-        assert_eq!(branches[1], "mise/upgrade-deps--npm-scope-bar");
-        // A second name that makes the same branch gets one of its own.
+        assert_eq!(branches[0], "mise/upgrade-deps--cargo/foo");
+        // A name branch_part changes gets a hash of itself, so it cannot take
+        // the branch of a name it does not change.
         assert!(
-            branches[2].starts_with("mise/upgrade-deps--npm-scope-bar-"),
+            branches[1].starts_with("mise/upgrade-deps--npm/scope-bar-"),
             "{}",
-            branches[2]
+            branches[1]
         );
+        assert_eq!(branches[2], "mise/upgrade-deps--npm/scope-bar");
+    }
+
+    #[test]
+    fn a_breaking_branch_depends_only_on_its_provider_and_package() {
+        // `foo` updating `bar-baz` and `foo-bar` updating `baz`.
+        assert_ne!(
+            split_branch("mise/upgrade-deps", "foo", "bar-baz"),
+            split_branch("mise/upgrade-deps", "foo-bar", "baz")
+        );
+        assert!(valid_branch(&split_branch(
+            "mise/upgrade-deps",
+            "docker",
+            "ghcr.io/jdx/mise"
+        )));
+    }
+
+    #[test]
+    fn a_bump_group_leaves_what_it_cannot_raise_to_a_later_group() {
+        let bump = group(
+            r#"
+            cargo = ["*"]
+            bump = true
+            "#,
+        );
+        let refresh = group(r#"cargo = ["*"]"#);
+        let claims = claim(&[("bump", &bump), ("refresh", &refresh)], &universe());
+        assert_eq!(claims[0].providers["cargo"], Selection::All);
+        assert_eq!(claims[1].providers["cargo"], only(&["aube-lock"]));
     }
 
     #[test]
@@ -1152,7 +1219,7 @@ mod tests {
         for name in ["a--b", "a..b", "a-", "-a", "a.", "a/b", ""] {
             assert!(!pattern.is_match(name), "{name}");
         }
-        // `deps` and `deps-api` split `api-client` and `client` apart.
+        // `deps` and `deps-api` keep `api-client` and `client` apart.
         assert_ne!(
             split_branch("mise/upgrade-deps", "npm", "api-client"),
             split_branch("mise/upgrade-deps-api", "npm", "client")
@@ -1161,7 +1228,7 @@ mod tests {
 
     #[test]
     fn branches_are_checked_as_git_checks_them() {
-        assert!(valid_branch("mise/upgrade-deps--npm-types-node"));
+        assert!(valid_branch("mise/upgrade-deps--npm/types-node"));
         for name in [
             "mise/upgrade-a.lock",
             "mise/upgrade-a.",

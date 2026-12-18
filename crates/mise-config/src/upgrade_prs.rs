@@ -55,7 +55,7 @@ pub struct UpgradePrGroup {
     /// write the exact version each tool resolves to, as `mise upgrade --bump --pin` does; implies bump for tools
     #[serde(default)]
     pub pin: bool,
-    /// "separate" opens a pull request of its own, on the <group branch>--<provider>-<package> branch, for each package update its provider calls breaking; tools are never split
+    /// "separate" opens a pull request of its own, on the <group branch>--<provider>/<package> branch, for each package update its provider calls breaking; tools are never split
     #[serde(default)]
     pub breaking: Breaking,
     /// the directory, relative to the project of the config that declares [upgrade_prs], whose config and dependencies this group upgrades; its tools are those that config declares

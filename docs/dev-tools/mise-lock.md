@@ -505,7 +505,9 @@ mise upgrade --pr --dry-run --json
   of them needs `bump`, or the `cargo`, `bundler` or `go` provider.
 - **Breaking updates.** With `breaking = "separate"`, each package update its
   provider calls breaking, such as a new major Cargo or npm requirement, gets a
-  pull request of its own on `mise/upgrade-<group>--<provider>-<package>`.
+  pull request of its own on `mise/upgrade-<group>--<provider>/<package>`.
+  A name a branch cannot hold as it is, such as `@types/node`, is written
+  with `-` and a short hash of the name: `npm/types-node-<hash>`.
   Tools are never split: which tool version breaks anything is the backend's
   business, not a version-number rule. Each run of the group also checks the
   pull requests on its `--` branches that its plan no longer has: the update
