@@ -1901,8 +1901,11 @@ async fn read_tree(
         mode: String,
         sha: String,
     }
+    // only a full commit SHA names one tree for good; a branch or tag moves
+    let cacheable =
+        matches!(commit.len(), 40 | 64) && commit.bytes().all(|b| b.is_ascii_hexdigit());
     let key = (repo.to_string(), commit.to_string(), dir.to_string());
-    if let Some(tree) = TREES.lock().unwrap().get(&key) {
+    if cacheable && let Some(tree) = TREES.lock().unwrap().get(&key) {
         return Ok(tree.clone());
     }
     let url = format!(
@@ -1923,7 +1926,9 @@ async fn read_tree(
             .map(|e| (e.path, e.mode, e.sha))
             .collect(),
     );
-    TREES.lock().unwrap().insert(key, tree.clone());
+    if cacheable {
+        TREES.lock().unwrap().insert(key, tree.clone());
+    }
     Ok(tree)
 }
 
