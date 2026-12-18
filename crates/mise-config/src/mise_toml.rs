@@ -28,6 +28,7 @@ use crate::skills::SkillDecl;
 use crate::task::{TaskConfig, TaskDecls, TaskTemplateDecls};
 use crate::tool_config::ToolConfig;
 use crate::tools::{ToolSpec, ToolsDecl};
+use crate::upgrade_prs::UpgradePrsConfig;
 use crate::watch_files::WatchFile;
 use crate::wrappers::CommandWrapper;
 
@@ -174,6 +175,10 @@ pub struct MiseTomlDecl<T = ToolSpec, S = toml::Table> {
     #[serde(default)]
     #[schemars(schema_with = "refs::watch_files")]
     pub watch_files: Vec<WatchFile>,
+    /// groups that split `mise upgrade --pr` into one pull request each
+    #[serde(default)]
+    #[schemars(transform = crate::experimental::UPGRADE_PRS.labels())]
+    pub upgrade_prs: Option<UpgradePrsConfig>,
     // `[_]` holds the user's own data, which mise never reads.
     #[serde(default, rename = "_")]
     #[schemars(schema_with = "custom")]

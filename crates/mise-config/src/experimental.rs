@@ -80,6 +80,8 @@ experimental! {
     TASK_MATRIX = "task matrix runs", revisit "2027.12.0";
     /// A task's `pass_through_env`.
     TASK_PASS_THROUGH_ENV = "task environment pass-through", revisit "2027.6.0";
+    /// `[upgrade_prs]`.
+    UPGRADE_PRS = "upgrade pull request groups", revisit "2027.12.0";
 }
 
 /// The experimental features with no constant above, since the config schema has no key of

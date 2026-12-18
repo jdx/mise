@@ -119,11 +119,19 @@ const BODY_MARKER: &str = "<!-- mise upgrade --pr -->";
 /// What mise says when it closes a pull request nothing is left in.
 /// Posted on a pull request mise closes; `{commit}` is the commit it checked.
 const CLOSE_COMMENT: &str = "Every file this pull request changes is already the same on {base} at {commit}, so mise closed it. A later run opens a new pull request when there is something to update.";
+/// Posted on a pull request that a run of its group no longer plans.
+const RETIRE_COMMENT: &str = "mise no longer plans this update on a branch of its own: it is no longer a breaking update, another pull request of the group or another group now takes it, or there is nothing left to update. A later run opens a new pull request when there is something to update.";
 /// The commit trailer that marks a commit as mise's, naming its branch. A
 /// branch whose tip lacks it has someone else's work on it.
 const TRAILER: &str = "Mise-Upgrade-Branch";
 /// Names the tree of the commit, so an amended commit is not taken for mise's.
 const TREE_TRAILER: &str = "Mise-Upgrade-Tree";
+/// Names the `[upgrade_prs]` group a commit is for.
+const GROUP_TRAILER: &str = "Mise-Upgrade-Group";
+/// Names a package update a group's commit makes, as `package -> version`.
+const UPDATE_TRAILER: &str = "Mise-Upgrade-Update";
+/// Ends an update trailer whose update is breaking.
+const BREAKING_MARK: &str = " (breaking)";
 
 /// What `--pr` and the flags that go with it ask for.
 #[derive(Debug, Default)]
@@ -139,6 +147,24 @@ pub(super) struct PrOptions {
     /// dependency updates own go into the pull request.
     pub tools: bool,
     pub upgrades: deps_upgrade::Upgrades,
+    /// The run no longer plans this branch's update: a branch without an
+    /// open pull request is left as it is.
+    pub unplanned: bool,
+    /// With `unplanned`, the update went elsewhere, so the pull request closes
+    /// when it has nothing to update even if the update has not landed, as
+    /// long as mise's commit for `group` is still all it has.
+    pub retire: bool,
+    /// With `retire`, the updates (see `update_id`) the group's other pull
+    /// requests published in this run: one closes before it lands only if
+    /// they hold every breaking update its commit names (or every update, if
+    /// it names none breaking).
+    pub carries: Vec<String>,
+    /// The package updates (see `update_id`), and whether each is breaking,
+    /// that a group's commit names, for a later run to compare with `carries`.
+    pub updates: Vec<(String, bool)>,
+    /// The `[upgrade_prs]` group the pull request is for, which its commit
+    /// names, so a run of the group retires only its own.
+    pub group: Option<String>,
 }
 
 /// One tool whose resolved versions the upgrade changed.
@@ -378,7 +404,19 @@ fn tool_name(tv: &ToolVersion) -> String {
 }
 
 /// Runs the upgrade `run` performs, then turns what it changed into a pull request.
-pub(super) async fn run<F>(opts: PrOptions, run: F) -> Result<()>
+/// What a run did with its branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Outcome {
+    /// The branch has what the run planned, and its pull request is open,
+    /// with the update ids (see `update_id`) its commit names.
+    Published(Vec<String>),
+    /// There was nothing to publish.
+    Done,
+    /// The branch has commits mise did not make, so the run left it alone.
+    LeftAlone,
+}
+
+pub(super) async fn run<F>(opts: PrOptions, run: F) -> Result<Outcome>
 where
     F: std::future::Future<Output = Result<()>>,
 {
@@ -531,7 +569,18 @@ where
     };
 
     let target = Target { branch, base };
-    let result = publish(&opts, &git, &repo, &target, &start, run).await;
+    let left_alone = std::cell::Cell::new(false);
+    let named = std::cell::RefCell::new(vec![]);
+    let result = publish(
+        &opts,
+        &git,
+        &repo,
+        &target,
+        &start,
+        (&left_alone, &named),
+        run,
+    )
+    .await;
     // A failed resolver must not leave a new push URL for the next git command.
     let config_result = start.git_configs.restore();
     // A failed config restore says nothing about which checkout is active.
@@ -581,7 +630,29 @@ where
             Ok(_) => eyre!(restoring),
         });
     }
-    result.map(|_| ())
+    result.map(|pr| match (left_alone.get(), pr) {
+        (true, _) => Outcome::LeftAlone,
+        (false, Some(_)) => Outcome::Published(named.take()),
+        (false, None) => Outcome::Done,
+    })
+}
+
+/// The branches on the remote whose names start with `prefix`.
+pub(super) fn remote_branches(prefix: &str) -> Result<Vec<String>> {
+    let root = crate::git::Git::get_root()?;
+    let git = GitRepo::new(root, false)?;
+    let repo = GithubRepo::from_remote_url(&git.remote_url(REMOTE)?)?;
+    let mut cmd = git.remote_cmd(&repo)?;
+    let pattern = format!("refs/heads/{prefix}*");
+    cmd.args(["ls-remote", "--quiet", "--heads", REMOTE, &pattern]);
+    let out = git.read(cmd, None)?;
+    Ok(out
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .filter_map(|(_, name)| name.strip_prefix("refs/heads/"))
+        .filter(|name| name.starts_with(prefix))
+        .map(str::to_string)
+        .collect())
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -743,11 +814,24 @@ async fn publish<F>(
     repo: &GithubRepo,
     target: &Target,
     start: &Start,
+    (left_alone, named): (&std::cell::Cell<bool>, &std::cell::RefCell<Vec<String>>),
     run: F,
 ) -> Result<Option<PullRequest>>
 where
     F: std::future::Future<Output = Result<()>>,
 {
+    // A branch the run no longer plans matters only while its pull request
+    // is open: a closed one's branch stays, and need not be fetched again.
+    if opts.unplanned
+        && repo
+            .open_pull(&target.branch, &target.base)
+            .await?
+            .filter(PullRequest::is_mise)
+            .is_none()
+    {
+        debug!("{} has no open pull request to close", target.branch);
+        return Ok(None);
+    }
     // Someone else's commits on the branch are theirs: leave them, and the
     // pull request, alone rather than force-push over them.
     let tip = match git.remote_tip(repo, &target.branch)? {
@@ -761,8 +845,39 @@ where
             "{} has commits mise did not make, so it was left alone; keep what you need from it, then delete the branch to let mise update it again",
             target.branch
         );
+        left_alone.set(true);
         return Ok(None);
     }
+    // A branch of the same name that a run for another group made is that
+    // run's: leave it, and its pull request, alone. So is a group's branch to
+    // a plain `--pr` run. A group takes over mise's commit from a plain run,
+    // as when it replaces a script of `--pr-branch` runs.
+    let owner = match &tip {
+        Some(tip) => git.group_of(tip)?,
+        None => None,
+    };
+    if let Some(owner) = &owner
+        && Some(owner) != opts.group.as_ref()
+    {
+        let ours = match &opts.group {
+            Some(group) => format!("upgrade group {group}"),
+            None => "a mise upgrade --pr run without groups".to_string(),
+        };
+        warn!(
+            "{} holds the commit of upgrade group {owner}, not of {ours}, so it was left alone",
+            target.branch
+        );
+        left_alone.set(true);
+        return Ok(None);
+    }
+    // Only the group's own commit is retired before it lands, and only when
+    // another pull request of the group published the update it makes.
+    let retire = match &tip {
+        Some(tip) if opts.retire && owner.is_some() => {
+            carries_its_update(&git.message(tip)?, &opts.carries)
+        }
+        _ => false,
+    };
     // What mise's commit changed, read now: fetching the base into a shallow
     // checkout can cut off the commit's parent.
     let tip_files = match &tip {
@@ -893,13 +1008,14 @@ where
                 None => String::new(),
             };
             let landed = !base.is_empty() && git.landed(&tip_files, tip, &base)?;
-            if !landed {
+            let close = landed || retire;
+            if !close {
                 info!(
                     "{} still has updates that are not on {}, so its pull request stays open",
                     target.branch, target.base
                 );
             }
-            let pull = match landed {
+            let pull = match close {
                 true => repo
                     .open_pull(&target.branch, &target.base)
                     .await?
@@ -935,9 +1051,12 @@ where
                 // failed look, since a later run only finds open ones.
                 match unchanged(git) {
                     Ok(true) => {
-                        let body = CLOSE_COMMENT
-                            .replace("{base}", &target.base)
-                            .replace("{commit}", &base);
+                        let body = match landed {
+                            true => CLOSE_COMMENT
+                                .replace("{base}", &target.base)
+                                .replace("{commit}", &base),
+                            false => RETIRE_COMMENT.to_string(),
+                        };
                         repo.comment(pull.number, &body).await?;
                     }
                     Ok(false) => {
@@ -992,7 +1111,22 @@ where
         .flat_map(|planned| planned.changes.iter().cloned())
         .collect_vec();
     let body = pr_body(&tools, &changes, &advisories, &files, opts.command());
-    let message = commit_message(&title, &tools, &changes);
+    let mut message = commit_message(&title, &tools, &changes);
+    if let Some(group) = &opts.group {
+        let updates = group_updates(opts);
+        *named.borrow_mut() = updates.iter().map(|(id, _)| id.clone()).collect();
+        let updates = updates
+            .iter()
+            .map(|(update, breaking)| {
+                let breaking = if *breaking { BREAKING_MARK } else { "" };
+                format!("{UPDATE_TRAILER}: {update}{breaking}\n")
+            })
+            .collect::<String>();
+        message = format!(
+            "{}\n\n{updates}{GROUP_TRAILER}: {group}\n",
+            message.trim_end()
+        );
+    }
     // Committed before verification, so nothing the task writes can get in.
     git.check_head(&start.head)?;
     let commit = git.commit_paths(
@@ -1055,7 +1189,9 @@ where
         verify
             .args(["run", "--force", "--task-cache", "off", task])
             .envs(crate::env::mise_env_for_child());
-        if !opts.upgrades.is_empty() {
+        // A dependency update's task, and one an [upgrade_prs] group names,
+        // which the project picked rather than the operator, get no token.
+        if !opts.upgrades.is_empty() || opts.group.is_some() {
             // The child reloads config and task env after it starts. Mark the
             // names as inherited secrets so task preparation strips them again.
             let tokens = deps_upgrade::github_token_vars();
@@ -1691,13 +1827,106 @@ fn has_trailers(message: &str, branch: &str, tree: &str) -> bool {
     lines.contains(&branch.as_str()) && lines.contains(&tree.as_str())
 }
 
+/// How a group's commit names a package update in its update trailers: a
+/// JSON array of the provider, the file, the package and the versions it
+/// moves from and to, as `["mix","mix.exs","plug","1.0","2.0"]`, which no
+/// other update writes the same way. JSON escapes what a trailer line cannot
+/// hold.
+pub(super) fn update_id(
+    provider: &str,
+    path: Option<&str>,
+    name: &str,
+    from: Option<&str>,
+    to: &str,
+) -> String {
+    serde_json::json!([provider, path, name, from, to]).to_string()
+}
+
+/// The updates a group's commit names: the ones it planned, but for a
+/// structured provider that applied, the changes it applied, which may differ
+/// from the plan once the group's tool upgrade changed what it plans with.
+fn group_updates(opts: &PrOptions) -> Vec<(String, bool)> {
+    let applied = opts
+        .upgrades
+        .custom
+        .iter()
+        .filter_map(|provider| Some((provider.name(), provider.applied()?)))
+        .collect_vec();
+    let provider_of = |id: &str| {
+        serde_json::from_str::<Vec<serde_json::Value>>(id)
+            .ok()
+            .and_then(|parts| parts.first()?.as_str().map(str::to_string))
+    };
+    opts.updates
+        .iter()
+        .filter(|(id, _)| {
+            provider_of(id).is_none_or(|p| !applied.iter().any(|(name, _)| *name == p))
+        })
+        .cloned()
+        .chain(applied.iter().flat_map(|(provider, changes)| {
+            changes.iter().map(|c| {
+                (
+                    update_id(provider, Some(&c.path), &c.name, Some(&c.from), &c.to),
+                    c.breaking,
+                )
+            })
+        }))
+        .collect()
+}
+
+/// The lines of `message`'s last paragraph, where git reads trailers: a line
+/// in the body that looks like one is not.
+fn trailer_block(message: &str) -> impl Iterator<Item = &str> {
+    let message = message.trim_end();
+    let start = message.rfind("\n\n").map_or(0, |i| i + 2);
+    message[start..].lines().map(str::trim_end)
+}
+
+/// Whether `carried` holds what mise's commit `message` is for: every
+/// breaking update its update trailers name, or, with none breaking, every
+/// update they name, each as many times as it names it. A companion update of
+/// the same package is not enough.
+fn carries_its_update(message: &str, carried: &[String]) -> bool {
+    let named = trailer_block(message)
+        .filter_map(|line| line.strip_prefix(UPDATE_TRAILER)?.strip_prefix(": "))
+        .map(|update| match update.strip_suffix(BREAKING_MARK) {
+            Some(update) => (update, true),
+            None => (update, false),
+        })
+        .collect_vec();
+    let breaking = named.iter().any(|(_, breaking)| *breaking);
+    let needed = named
+        .iter()
+        .filter(|(_, b)| *b || !breaking)
+        .map(|(update, _)| *update)
+        .collect_vec();
+    let mut carried = carried.iter().map(String::as_str).counts();
+    !needed.is_empty()
+        && needed.iter().all(|update| match carried.get_mut(update) {
+            Some(count) if *count > 0 => {
+                *count -= 1;
+                true
+            }
+            _ => false,
+        })
+}
+
+/// The group `message` names in mise's group trailer.
+fn group_trailer(message: &str) -> Option<&str> {
+    let prefix = format!("{GROUP_TRAILER}: ");
+    trailer_block(message).find_map(|line| line.strip_prefix(&prefix))
+}
+
 /// The message of the commit mise makes: the title and changes, then the
 /// trailers that let a later run tell its own commit from someone else's.
+/// A group trailer already at the end of `message` joins them.
 fn with_trailers(message: &str, branch: &str, tree: &str) -> String {
-    format!(
-        "{}\n\n{TRAILER}: {branch}\n{TREE_TRAILER}: {tree}\n",
-        message.trim_end()
-    )
+    let message = message.trim_end();
+    let separator = match message.lines().last() {
+        Some(last) if last.starts_with(&format!("{GROUP_TRAILER}: ")) => "\n",
+        _ => "\n\n",
+    };
+    format!("{message}{separator}{TRAILER}: {branch}\n{TREE_TRAILER}: {tree}\n")
 }
 
 impl GithubRepo {
@@ -2260,6 +2489,16 @@ impl GitRepo {
     /// Whether `tip` is a commit mise made for `branch`: one parent, and the
     /// trailers naming the branch and the commit's own tree, which an
     /// amended commit no longer matches.
+    /// The message of the commit `tip`.
+    fn message(&self, tip: &str) -> Result<String> {
+        self.git(&["show", "-s", "--format=%B", tip])
+    }
+
+    /// The `[upgrade_prs]` group mise's commit `tip` names, if any.
+    fn group_of(&self, tip: &str) -> Result<Option<String>> {
+        Ok(group_trailer(&self.message(tip)?).map(str::to_string))
+    }
+
     fn made_by_mise(&self, tip: &str, branch: &str) -> Result<bool> {
         let shown = self.git(&["show", "-s", "--format=%T %P%n%B", tip])?;
         let (first, message) = shown.split_once('\n').unwrap_or((&shown, ""));
@@ -2755,6 +2994,75 @@ mod tests {
             ),
             "Upgrade node to 22.3.0\n\n- node: 20.1.0 -> 22.3.0\n"
         );
+    }
+
+    #[test]
+    fn a_group_commit_names_its_group_with_the_other_trailers() {
+        let message = with_trailers(
+            "Update plug\n\n- plug: 1 -> 2\n\nMise-Upgrade-Update: plug 1 -> 2 (breaking)\nMise-Upgrade-Update: plug 1 -> 1.5\nMise-Upgrade-Group: mix\n",
+            "mise/upgrade-mix--mix/plug",
+            "abc",
+        );
+        assert_eq!(
+            message,
+            "Update plug\n\n- plug: 1 -> 2\n\nMise-Upgrade-Update: plug 1 -> 2 (breaking)\nMise-Upgrade-Update: plug 1 -> 1.5\nMise-Upgrade-Group: mix\nMise-Upgrade-Branch: mise/upgrade-mix--mix/plug\nMise-Upgrade-Tree: abc\n"
+        );
+        assert!(has_trailers(&message, "mise/upgrade-mix--mix/plug", "abc"));
+        assert_eq!(group_trailer(&message), Some("mix"));
+        assert_eq!(group_trailer("Update plug\n"), None);
+        // A line in the body is not a trailer.
+        assert_eq!(
+            group_trailer("Update plug\n\nMise-Upgrade-Group: mix\n\nMise-Upgrade-Tree: abc\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_split_retires_only_once_its_updates_are_published_elsewhere() {
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect_vec();
+        let split = "Update plug\n\nMise-Upgrade-Update: mix plug 1 -> 2 (breaking)\nMise-Upgrade-Update: mix plug 1 -> 1.5\nMise-Upgrade-Group: mix\n";
+        assert!(carries_its_update(split, &ids(&["mix plug 1 -> 2"])));
+        // The companion update alone does not carry the breaking one.
+        assert!(!carries_its_update(split, &ids(&["mix plug 1 -> 1.5"])));
+        assert!(!carries_its_update(split, &ids(&["mix plu 1 -> 2"])));
+        // Nor does the same update from another provider.
+        assert!(!carries_its_update(split, &ids(&["hex plug 1 -> 2"])));
+        assert!(!carries_its_update(split, &[]));
+        // Without a breaking update, every update has to be carried, each
+        // as many times as the commit names it.
+        let minor = "Update\n\nMise-Upgrade-Update: a 1 -> 2\nMise-Upgrade-Update: a 1 -> 2\nMise-Upgrade-Update: b -> 3\n";
+        assert!(carries_its_update(
+            minor,
+            &ids(&["a 1 -> 2", "a 1 -> 2", "b -> 3"])
+        ));
+        assert!(!carries_its_update(minor, &ids(&["a 1 -> 2", "b -> 3"])));
+        assert!(!carries_its_update("Update a\n", &ids(&["a 1 -> 2"])));
+        // Only the trailer block names updates.
+        let body = "Update\n\nMise-Upgrade-Update: a 1 -> 2\n\nMise-Upgrade-Group: mix\n";
+        assert!(!carries_its_update(body, &ids(&["a 1 -> 2"])));
+        assert_eq!(
+            update_id("mix", Some("mix.exs"), "plug", Some("1"), "2"),
+            r#"["mix","mix.exs","plug","1","2"]"#
+        );
+        assert_eq!(
+            update_id("cargo", None, "a\nMise-Upgrade-Group: x", None, "2"),
+            r#"["cargo",null,"a\nMise-Upgrade-Group: x",null,"2"]"#
+        );
+        // The same change in another file is another update.
+        let plug = |path: &str| update_id("mix", Some(path), "plug", Some("1"), "2");
+        let split = format!(
+            "Update plug\n\n{UPDATE_TRAILER}: {}\n{UPDATE_TRAILER}: {}\n",
+            plug("a.lock"),
+            plug("b.lock")
+        );
+        assert!(carries_its_update(
+            &split,
+            &[plug("a.lock"), plug("b.lock")]
+        ));
+        assert!(!carries_its_update(
+            &split,
+            &[plug("a.lock"), plug("c.lock")]
+        ));
     }
 
     #[test]

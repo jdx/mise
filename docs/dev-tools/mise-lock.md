@@ -303,7 +303,8 @@ the upgrade lives on the branch, and the versions upgraded from stay installed.
   request, because the tools share `mise.toml` and `mise.lock`: a pull request
   per tool would conflict with the others as soon as one merged. To keep a tool
   apart, name it and give it its own branch:
-  `mise upgrade --bump --pr --pr-branch mise/upgrade-node node`.
+  `mise upgrade --bump --pr --pr-branch mise/upgrade-node node`, or split the
+  pull request into [groups](#upgrade-pull-request-groups) in `mise.toml`.
 - **Later runs update it.** A run that finds an open pull request from the same
   branch to the same base force-pushes the branch and replaces the title and
   description instead of opening another. A pull request someone else opened
@@ -431,6 +432,137 @@ reopens it. To have CI run on its own, check out and run the command with a
 GitHub App token or a fine-grained personal access token with contents and
 pull request write access, passed to both `actions/checkout` (`token:`) and
 the `GITHUB_TOKEN` environment variable.
+
+#### Pull request groups <Badge type="warning" text="experimental" /> {#upgrade-pull-request-groups}
+
+With an `[upgrade_prs]` table in `mise.toml`, `mise upgrade --pr` opens one pull
+request per group instead of one for everything. Each group names the tools and
+the [dependency provider](/dev-tools/deps.html#upgrade) packages it takes, and how
+to upgrade them:
+
+```toml
+[upgrade_prs]
+minimum_release_age = "7d"
+
+# The aube tool and its crates move together, in one pull request.
+[upgrade_prs.groups.aube]
+tools = ["aube"]
+cargo = ["aube", "aube-*"]
+bump = true
+minimum_release_age = "0s"
+
+# Every other tool, within its configured range.
+[upgrade_prs.groups.tools]
+tools = ["*"]
+
+# Every crate no group above took. A breaking update gets its own pull request.
+[upgrade_prs.groups.cargo]
+cargo = ["*"]
+bump = true
+breaking = "separate"
+
+[upgrade_prs.groups.actions]
+github-actions = ["*"]
+
+# The tools that benchmarks/mise.toml declares.
+[upgrade_prs.groups.benchmarks]
+dir = "benchmarks"
+tools = ["*"]
+pin = true
+```
+
+`mise upgrade --pr` then runs every group, `--group` (repeatable) runs only the
+groups whose names match a glob, and `--dry-run --json` lists the pull request
+each group would open, with its branch, tools and packages, without changing
+anything:
+
+```sh
+mise upgrade --pr --group 'cargo*'
+mise upgrade --pr --dry-run --json
+```
+
+- **First match wins.** Groups are matched in the order they are written, and a
+  tool or package belongs to the first group whose globs match it, so a
+  catch-all group such as `cargo = ["*"]` gets only what the groups before it
+  left. `exclude_tools` leaves tools to a later group. `--group` picks which
+  groups run, but every group still claims its packages, so `--group cargo`
+  does not take the `aube` crates.
+- **One branch each.** A group's pull request is on `mise/upgrade-<group>`
+  (`branch_prefix` changes the `mise/upgrade-` part), and each group runs from
+  the checkout as it was, so the rules above apply to each: later runs update
+  the pull request, a group with nothing left to update closes its stale one,
+  and a branch with someone else's commits is left alone. A group name is
+  letters and digits with a single `.`, `_` or `-` between them.
+- **Providers.** Any key other than the ones below names a provider and lists
+  globs of package names. `cargo` and `npm` match the requirements in the
+  manifests, `go` the modules `go.mod` requires, `bundler` the gems in
+  `Gemfile.lock`, `docker` the image names, and `github-actions` and a
+  [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider with a
+  `plan` command the packages with an update. A `plan` provider plans again
+  when its update is applied, after the group's tool upgrade, and its commit
+  names what it applied then. It applies only the packages the group planned,
+  and with `breaking = "separate"`, only the changes still on the right side of
+  that line: one that turned breaking, or stopped being, waits for a later run. `uv` and a provider with a `run`
+  command update their files as a whole, so a group takes them with `["*"]`.
+  Without `bump`, the first group to take all of a provider's packages
+  refreshes the lockfile as `mise deps upgrade` does. A group that takes only
+  some of them updates just those with `cargo`, `bundler`, `go`,
+  `github-actions`, `docker` and a provider with a `plan` command; `npm`
+  refreshes its lockfile as a whole, so it needs `bump` for that. A group
+  with `bump` takes only the `cargo` requirements a bump can raise, and the
+  packages a `plan` command updates with a bump, leaving the rest to a later
+  group; it takes every `npm` requirement, raising those it can, since npm
+  cannot refresh the others apart. It cannot take a provider that updates its
+  files as a whole.
+- **Breaking updates.** With `breaking = "separate"`, each package update its
+  provider calls breaking, such as a new major Cargo or npm requirement, gets a
+  pull request of its own on `mise/upgrade-<group>--<provider>/<package>`.
+  A name a branch cannot hold as it is, such as `@types/node`, is written
+  with `-` and a short hash of the name: `npm/types-node-<hash>`.
+  Tools are never split: which tool version breaks anything is the backend's
+  business, not a version-number rule. Each run of the group also checks the
+  pull requests on its `--` branches that its plan no longer has: the update
+  landed, stopped being breaking, went to another group, or the group no longer
+  separates them. Either way, a pull request that holds anything besides
+  mise's commit for the group stays open. One whose update landed closes. Before
+  that, one closes only when another of the group's pull requests published its
+  breaking update (or, for a split with none, every update it makes) in the
+  same run, from and to the same versions; its files need not match the base. An
+  update the release age holds back, or that went to another group, stays open
+  until it lands, even next to a smaller update of the same package. A branch
+  whose commit mise made for another group is left alone, and a group takes
+  over mise's commit from a run without groups.
+- **Failures.** A group that fails is reported, the others still run, and the
+  command exits non-zero at the end.
+
+Each group takes these keys:
+
+| Key                      | What it does                                                                                                                                      |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tools`, `exclude_tools` | Globs of the tools the group upgrades, as named in `[tools]`                                                                                      |
+| `<provider>`             | Globs of that provider's packages, such as `cargo = ["serde*"]`                                                                                   |
+| `bump`                   | Upgrade past the configured ranges, as `--bump` does for tools and `mise deps upgrade --bump` for cargo, npm, docker and github-actions           |
+| `pin`                    | Write the exact version each tool resolves to; implies `bump` for tools                                                                           |
+| `breaking`               | `"together"` (the default) or `"separate"`                                                                                                        |
+| `dir`                    | Run the group in this directory, relative to the project of the config with `[upgrade_prs]`; its tools are those that directory's config declares |
+| `minimum_release_age`    | Overrides `upgrade_prs.minimum_release_age`                                                                                                       |
+| `age_exclude`            | Crates, actions or images exempt from the release age                                                                                             |
+| `exclude_paths`          | Files or directories the docker provider skips                                                                                                    |
+| `verify`                 | A task to run before opening the pull request, as `--pr-verify`, without the GitHub token                                                         |
+
+A group's `verify` task is the project's choice, not the operator's, so it runs
+without the GitHub token variables. It still runs in the checkout, with the Git
+credentials the checkout has. Run groups only for trusted projects, in a
+dedicated checkout that holds no write credential: in GitHub Actions, check out
+with `persist-credentials: false`, and mise authenticates its own push to
+github.com.
+
+The groups set what to upgrade, so `mise upgrade --pr` refuses `--bump`,
+`--deps`, tool names and the other flags a group sets while the config has
+`[upgrade_prs]`. `[skills]` move with the first group that takes a tool. The
+closest project config file with an `[upgrade_prs]` table is the one used,
+including for a group's `dir`, even when that directory has a table of its
+own; global config cannot declare groups.
 
 ### Pinning a locked version
 

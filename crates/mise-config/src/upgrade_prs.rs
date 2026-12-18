@@ -1,0 +1,124 @@
+//! `[upgrade_prs]`: groups that split `mise upgrade --pr` into one pull request each.
+
+use indexmap::IndexMap;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+// The doc comments on these types are their descriptions in schema/mise.json, which editors show
+// to users. Notes for Rust readers go in plain comments.
+
+/// What a group name may be: letters and digits, with a single `.`, `_` or `-`
+/// between them. It becomes part of a git branch name, and no group's branch
+/// has the `--` that starts a breaking update's branch after the group name.
+pub const GROUP_NAME_PATTERN: &str = "^[A-Za-z0-9]+([._-][A-Za-z0-9]+)*$";
+
+/// The branch prefix a group's branch gets when `branch_prefix` is not set.
+pub const DEFAULT_BRANCH_PREFIX: &str = "mise/upgrade-";
+
+/// groups that split `mise upgrade --pr` into one pull request each; a tool or package goes to the first group, in the order they are written, that matches it
+#[derive(Debug, Default, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpgradePrsConfig {
+    /// only upgrade to releases older than this duration (7d) or published before this date, in every group that does not set its own
+    pub minimum_release_age: Option<String>,
+    /// what each group's branch name starts with; the group's name follows it
+    #[schemars(extend("default" = DEFAULT_BRANCH_PREFIX))]
+    pub branch_prefix: Option<String>,
+    /// the groups, each opening its own pull request on the branch named after it
+    #[serde(default)]
+    #[schemars(extend("propertyNames" = {"pattern": GROUP_NAME_PATTERN}))]
+    pub groups: IndexMap<String, UpgradePrGroup>,
+}
+
+impl UpgradePrsConfig {
+    /// What each group's branch name starts with.
+    pub fn branch_prefix(&self) -> &str {
+        self.branch_prefix
+            .as_deref()
+            .unwrap_or(DEFAULT_BRANCH_PREFIX)
+    }
+}
+
+/// one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, github-actions, docker, or a [deps.<name>.upgrade] provider) and lists globs of the package names it takes
+// No deny_unknown_fields: the provider keys are the flattened map.
+#[derive(Debug, Default, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct UpgradePrGroup {
+    /// globs of the tools this group upgrades, as named in [tools]
+    #[serde(default)]
+    pub tools: Vec<String>,
+    /// globs of tools this group leaves to a later group
+    #[serde(default)]
+    pub exclude_tools: Vec<String>,
+    /// upgrade past the configured ranges and write the new versions, as `mise upgrade --bump` and `mise deps upgrade --bump` do
+    #[serde(default)]
+    pub bump: bool,
+    /// write the exact version each tool resolves to, as `mise upgrade --bump --pin` does; implies bump for tools
+    #[serde(default)]
+    pub pin: bool,
+    /// "separate" opens a pull request of its own, on the <group branch>--<provider>/<package> branch, for each package update its provider calls breaking; tools are never split
+    #[serde(default)]
+    pub breaking: Breaking,
+    /// the directory, relative to the project of the config that declares [upgrade_prs], whose config and dependencies this group upgrades; its tools are those that config declares
+    pub dir: Option<String>,
+    /// only upgrade to releases older than this duration (7d) or published before this date; overrides upgrade_prs.minimum_release_age
+    pub minimum_release_age: Option<String>,
+    /// packages exempt from minimum_release_age: crates, GitHub Actions repositories or Docker images
+    #[serde(default)]
+    pub age_exclude: Vec<String>,
+    /// project-relative files or directories the docker provider skips
+    #[serde(default)]
+    pub exclude_paths: Vec<String>,
+    /// a task to run after upgrading; the group opens no pull request if it fails
+    pub verify: Option<String>,
+    /// globs of package names, keyed by dependency provider
+    #[serde(flatten)]
+    pub providers: IndexMap<String, Vec<String>>,
+}
+
+/// whether a group's breaking package updates stay in its pull request or get one each
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Breaking {
+    /// breaking updates stay in the group's pull request
+    #[default]
+    Together,
+    /// each breaking update gets a pull request of its own
+    Separate,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_keys_are_globs() {
+        let config: UpgradePrsConfig = toml::from_str(
+            r#"
+            minimum_release_age = "7d"
+            [groups.aube]
+            cargo = ["aube", "aube-*"]
+            tools = ["aube"]
+            bump = true
+            [groups.cargo]
+            cargo = ["*"]
+            breaking = "separate"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.branch_prefix(), "mise/upgrade-");
+        let names: Vec<_> = config.groups.keys().collect();
+        assert_eq!(names, ["aube", "cargo"]);
+        let aube = &config.groups["aube"];
+        assert_eq!(aube.providers["cargo"], ["aube", "aube-*"]);
+        assert_eq!(aube.tools, ["aube"]);
+        assert!(aube.bump);
+        assert!(!aube.providers.contains_key("bump"));
+        assert_eq!(config.groups["cargo"].breaking, Breaking::Separate);
+    }
+
+    #[test]
+    fn a_provider_key_takes_a_list() {
+        assert!(toml::from_str::<UpgradePrGroup>("cargo = \"*\"").is_err());
+        assert!(toml::from_str::<UpgradePrGroup>("breaking = \"apart\"").is_err());
+    }
+}
