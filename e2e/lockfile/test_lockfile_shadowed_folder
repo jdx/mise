@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+
+export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1 MISE_OFFLINE=1
+mkdir -p .mise/conf.d/ci
+cat >.mise/config.toml <<'TOML'
+[tools]
+dummy = "1.0.0"
+TOML
+cat >.mise/conf.d/ci/mise.toml <<'TOML'
+[tasks.check]
+tools = { dummy = "2.0.0" }
+run = "touch ran"
+TOML
+
+# A metadata-only overlay still inherits the folder command and its tool.
+printf '[tasks.check]\ndescription = "overlay"\n' >>.mise/config.toml
+cat >.mise/mise.lock <<'TOML'
+lockfile_version = 5
+[[tools.dummy]]
+backend = "asdf:dummy"
+version = "1.0.0"
+specifiers = ["1.0.0"]
+[[tools.dummy]]
+backend = "asdf:dummy"
+version = "2.0.0"
+specifiers = ["2.0.0"]
+TOML
+assert_succeed "mise install"
+assert_contains "cat .mise/mise.lock" 'version = "2.0.0"'
+
+# A command in config.toml replaces the command in conf.d.
+cat >.mise/config.toml <<'TOML'
+[tools]
+dummy = "1.0.0"
+[tasks.check]
+run = "touch ran"
+TOML
+assert_succeed "mise install"
+assert_not_contains "cat .mise/mise.lock" 'version = "2.0.0"'
+assert_succeed "mise lock --check"
+assert_fail "test -e ran"

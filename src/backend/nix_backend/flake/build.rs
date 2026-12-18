@@ -2,7 +2,9 @@
 use super::super::roots::NixRoot;
 use super::{Config, Settings, SettingsExt, Target, evaluate};
 use super::{output, runtime};
-use eyre::{Result, WrapErr, ensure, eyre};
+#[cfg(target_os = "linux")]
+use eyre::ensure;
+use eyre::{Result, WrapErr, eyre};
 use mise_pkg::nix::Client;
 use mise_pkg_nix_build::{LocalFlake, ResolvedInstallable};
 use std::io::{self, Read};

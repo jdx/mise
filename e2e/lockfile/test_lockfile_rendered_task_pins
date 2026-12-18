@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+
+export MISE_LOCKFILE=1 MISE_OFFLINE=1 MISE_EXPERIMENTAL=1
+
+cat >mise.toml <<'TOML'
+[vars]
+tool_version = "2.0.0"
+
+[tools]
+dummy = "1.0.0"
+
+[tasks.check]
+tools = { dummy = { version = "{{vars.tool_version}}" } }
+run = "touch task-ran"
+TOML
+
+assert_succeed "mise lock"
+assert_contains "cat mise.lock" 'version = "2.0.0"'
+assert_succeed "mise install"
+assert_contains "cat mise.lock" 'version = "2.0.0"'
+assert_succeed "mise lock --check"
+
+# Isolate the install merge from experimental package discovery, which
+# loads the project's trusted tasks independently of the lockfile.
+cat >mise.toml <<'TOML'
+[tools]
+dummy = "1.0.0"
+
+[tasks.check]
+tools = { dummy = "{{exec(command='touch rendered; echo 2.0.0')}}" }
+run = "touch task-ran"
+TOML
+assert_succeed "MISE_EXPERIMENTAL=0 mise install"
+assert_succeed "mise install dummy"
+assert_contains "cat mise.lock" 'version = "2.0.0"'
+assert_fail "test -e rendered"
+assert_fail "test -e task-ran"

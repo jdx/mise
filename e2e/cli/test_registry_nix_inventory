@@ -20,3 +20,48 @@ mise ls --current >/dev/null
 cd "$(mktemp -d)" || exit 1
 assert_contains "mise prune --dry-run 2>&1" "1.7.1"
 assert_not_contains "mise prune --dry-run 2>&1" "1.8.2"
+
+# A separately tracked project names the same backend through an alias.
+# Prune must use that project's target even if this directory disagrees.
+mkdir -p "$MISE_INSTALLS_DIR/nix-jq/1.8.1/"{bin,.mise-nix}
+mkdir -p "$MISE_INSTALLS_DIR/nix-jq/1.6.0/"{bin,.mise-nix}
+mkdir -p project elsewhere
+cat >project/mise.toml <<'TOML'
+[tool_alias]
+myjq = "jq"
+[tools]
+myjq = "1.8.1"
+TOML
+assert "mise trust project/mise.toml"
+assert "mise ls -C project --current"
+assert_not_contains "mise prune --dry-run 2>&1" "1.8.1"
+assert_contains "mise prune --dry-run 2>&1" "1.6.0"
+printf '[tool_alias]\nmyjq = "fd"\n' >elsewhere/mise.toml
+assert "mise trust elsewhere/mise.toml"
+assert_not_contains "mise prune -C elsewhere --dry-run 2>&1" "1.8.1"
+assert_contains "mise prune -C elsewhere --dry-run 2>&1" "1.7.1"
+
+# No lock or sub-1-latest link can narrow this offline request. Every
+# Nix version must survive, while the unrelated Aqua install stays prunable.
+printf '[tools]\njq = "sub-1:latest"\n' >project/mise.toml
+assert "mise trust project/mise.toml"
+assert_not_contains "mise prune --dry-run 2>&1" "1.6.0"
+assert_not_contains "mise prune --dry-run 2>&1" "1.8.1"
+assert_contains "mise prune --dry-run 2>&1" "1.7.1"
+
+# The all-version fallback for a templated task also uses the project's alias.
+cat >project/mise.toml <<'TOML'
+[tool_alias]
+myjq = "jq"
+[tasks.check]
+tools = { myjq = "{{env.JQ_VERSION}}" }
+run = "jq --version"
+TOML
+assert "mise trust project/mise.toml"
+assert_not_contains "mise prune -C elsewhere --dry-run 2>&1" "1.6.0"
+assert_contains "mise prune -C elsewhere --dry-run 2>&1" "1.7.1"
+
+# Identical version strings do not make the two installations interchangeable.
+mkdir -p "$MISE_INSTALLS_DIR/jq/1.8.1/bin"
+assert_contains "mise prune -C elsewhere --dry-run 2>&1" "isolated-installs/jq/1.8.1"
+assert_not_contains "mise prune -C elsewhere --dry-run 2>&1" "isolated-installs/nix-jq/1.8.1"

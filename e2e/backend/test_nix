@@ -291,3 +291,23 @@ assert_directory_not_exists "$slot"
 assert_contains "cat batch.json" "1.8.2"
 assert_not_contains "cat batch.json" "1.8.1"
 assert "jq '.entries | (keys == [\"blocked\"]) and (.blocked.remove_after > now)' '$receipts'" "true"
+
+# Replacing a routed local copy must never fall through to the shared
+# version once the local slot is removed. The cache miss is intentional.
+export MISE_NIX_PREFER=1 MISE_SHARED_INSTALL_DIRS="$PWD/shared-installs"
+shared="$MISE_SHARED_INSTALL_DIRS/nix-jq/1.8.2"
+mkdir -p "$slot/bin" "$shared/bin"
+for destination in "$slot" "$shared"; do
+  cp record "$destination/.mise-nix-record"
+done
+mkdir -m 700 "$managed/ef" "$managed/gh"
+ln -s "$managed/ef" "$slot/.mise-nix"
+ln -s "$managed/gh" "$shared/.mise-nix"
+printf %s "$(cd "$slot" && pwd -P)" >"$managed/ef/.owner"
+printf %s "$(cd "$shared" && pwd -P)" >"$managed/gh/.owner"
+printf '[tools]\njq = "1.8.2"\n' >mise.toml
+assert "mise where jq@1.8.2" "$slot"
+assert_fail_contains "mise install --force jq@1.8.2" "offline"
+assert_directory_not_exists "$managed/ef"
+assert_directory_exists "$managed/gh"
+assert_succeed "cmp record '$shared/.mise-nix-record'"

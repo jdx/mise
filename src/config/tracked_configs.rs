@@ -533,6 +533,35 @@ fn aliased_tool_request(
     version: &str,
     source: ToolSource,
 ) -> Result<crate::toolset::ToolRequest> {
+    let backend = aliased_backend(tool, full, written, version);
+    crate::toolset::ToolRequest::new(Arc::new(backend), version, source)
+}
+
+/// A template with no usable snapshot has no version to resolve. Keep the
+/// project's candidate backends, just as for concrete tracked requests.
+pub(crate) fn templated_backends(
+    config: &Arc<Config>,
+    tracked: &ConfigMap,
+    cf: &Arc<dyn ConfigFile>,
+    short: &str,
+) -> Vec<BackendArg> {
+    let layers = project_config_layers(config, tracked, cf);
+    let aliases = project_tool_aliases(config, &layers);
+    match aliases.get(short) {
+        Some(targets) => targets
+            .iter()
+            .map(|target| aliased_backend(short, target, None, ""))
+            .collect(),
+        None => vec![BackendArg::from(short)],
+    }
+}
+
+fn aliased_backend(
+    tool: &str,
+    full: &str,
+    written: Option<&crate::toolset::ToolVersionOptions>,
+    version: &str,
+) -> BackendArg {
     // A bare registry name (`llama.cpp`) stands for the backend the registry gives it.
     // It is looked up in the registry itself: `BackendArg::full` would first consult the aliases
     // of the directory prune runs from.
@@ -553,6 +582,7 @@ fn aliased_tool_request(
         tool.to_string(),
         Some(target.map_or_else(|| name.to_string(), |t| t.to_string())),
     );
+    backend.set_tracked_alias(&name);
     let mut options = backend.explicit_opts().cloned().unwrap_or_default();
     if let Some(inline) = inline {
         options.apply_overrides(&crate::toolset::parse_tool_options(inline));
@@ -563,7 +593,7 @@ fn aliased_tool_request(
     if !options.is_empty() {
         backend.set_opts(Some(options));
     }
-    crate::toolset::ToolRequest::new(Arc::new(backend), version, source)
+    backend
 }
 
 /// `requests`, the `[tools]` of the tracked config `cf`, with each tool its project names through

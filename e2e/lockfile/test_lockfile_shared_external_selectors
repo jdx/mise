@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+
+export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1 MISE_OFFLINE=1
+
+# An included task shares a row with the project.
+cat >mise.toml <<'TOML'
+[tools]
+dummy = "2.0.0"
+[task_config]
+includes = ["tasks.toml"]
+TOML
+cat >tasks.toml <<'TOML'
+[check]
+tools = { dummy = "2" }
+run = "touch ran"
+TOML
+
+cat >mise.lock <<'TOML'
+lockfile_version = 5
+
+[[tools.dummy]]
+version = "2.0.0"
+backend = "asdf:dummy"
+specifiers = ["2", "2.0.0"]
+TOML
+assert_succeed "mise lock --check"
+assert_succeed "mise install"
+assert_contains "cat mise.lock" '"2",'
+assert_succeed "mise lock --check"
+
+# The same selector in a default file task must survive too.
+printf '[tools]\ndummy = "2.0.0"\n' >mise.toml
+mkdir -p .mise/tasks
+printf '#!/usr/bin/env bash\n#MISE tools={dummy="2"}\ntouch ran\n' >.mise/tasks/check
+chmod +x .mise/tasks/check
+assert_succeed "mise install"
+assert_contains "cat mise.lock" '"2",'
+assert_succeed "mise lock --check"
+assert_fail "test -e ran"
+
+# An install merge must not render a task include just to learn which
+# selectors belong to it. A named install skips separate task discovery.
+cat >>mise.toml <<'TOML'
+[task_config]
+includes = ["{{exec(command='touch rendered; echo tasks.toml')}}"]
+TOML
+assert_succeed "MISE_EXPERIMENTAL=0 mise install dummy"
+assert_contains "cat mise.lock" '"2",'
+assert_fail "test -e rendered"

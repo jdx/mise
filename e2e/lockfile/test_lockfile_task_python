@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1 MISE_OFFLINE=1 MISE_PYPI_UVX=0
+
+# Simulate the already installed project interpreter without fetching it.
+mkdir -p "$MISE_DATA_DIR/installs/python/3.13.1/bin"
+cat >mise.toml <<'TOML'
+[tools]
+python = "3.13.1"
+dummy = "1.0.0"
+
+[tasks.lint]
+run = "touch ran"
+tools = { "pipx:yamllint" = { version = "1.38.0", python = "3.13" } }
+
+[tasks.format]
+run = "touch ran"
+tools = { "pipx:black" = { version = "25.9.0", python = "3.12" } }
+TOML
+cat >mise.lock <<'TOML'
+lockfile_version = 5
+
+[[tools.dummy]]
+version = "1.0.0"
+backend = "asdf:dummy"
+specifiers = ["1.0.0"]
+
+[[tools.python]]
+version = "3.13.1"
+backend = "core:python"
+specifiers = ["3.13", "3.13.1"]
+[tools.python."platforms.linux-x64"]
+url = "https://example.invalid/python-3.13.1.tar.gz"
+checksum = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+
+[[tools.python]]
+version = "3.12.1"
+backend = "core:python"
+specifiers = ["3.12"]
+[tools.python."platforms.linux-x64"]
+url = "https://example.invalid/python-3.12.1.tar.gz"
+checksum = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+
+[[tools."pipx:yamllint"]]
+version = "1.38.0"
+backend = "pipx:yamllint"
+specifiers = ["1.38.0"]
+options = { python = "3.13" }
+
+[[tools."pipx:black"]]
+version = "25.9.0"
+backend = "pipx:black"
+specifiers = ["25.9.0"]
+options = { python = "3.12" }
+TOML
+assert_succeed "mise lock --check --platform linux-x64"
+assert_succeed "mise install dummy"
+assert_contains "cat mise.lock" '"3.13",'
+assert_contains "cat mise.lock" 'version = "3.12.1"'
+assert_succeed "mise lock --check --platform linux-x64"
+assert_fail "test -e ran"
+
+# During an install merge, recover a rendered selector from the tool's row
+# without running the task template. Also keep the literal request in a
+# filtered lock that has no row for the task tool itself.
+sed '/^\[tasks.format\]/,$d' mise.toml >next
+mv next mise.toml
+cat >>mise.toml <<'TOML'
+[tasks.format]
+run = "touch ran"
+tools = { "pipx:black" = { version = "25.9.0", python = "{{exec(command='touch rendered; echo 3.12')}}" } }
+TOML
+awk '/^\[\[tools\./ { skip = /pipx:yamllint/ } !skip' mise.lock >next
+mv next mise.lock
+assert_succeed "mise install dummy"
+assert_contains "cat mise.lock" '"3.13",'
+assert_contains "cat mise.lock" 'version = "3.12.1"'
+assert_fail "test -e rendered"
+
+# Neither task tool has a row. Its version and other options do not
+# determine the literal Python selector.
+awk '/^\[\[tools\./ { skip = /pipx:black/ } !skip' mise.lock >next
+mv next mise.lock
+cat >mise.toml <<'TOML'
+[tools]
+python = "3.13.1"
+dummy = "1.0.0"
+
+[tasks.lint]
+run = "touch ran"
+tools = { "pipx:yamllint" = { version = "{{exec(command='touch rendered; echo 1.38.0')}}", python = "3.13" } }
+
+[tasks.format]
+run = "touch ran"
+tools = { "pipx:black" = { version = "25.9.0", extras = "{{exec(command='touch rendered; echo extra')}}", python = "3.12" } }
+TOML
+assert_succeed "mise install dummy"
+assert_contains "cat mise.lock" '"3.13",'
+assert_contains "cat mise.lock" 'version = "3.12.1"'
+assert_fail "test -e rendered"
+
+# No owner row can supply a dynamic interpreter selector.
+sed "s/python = \"3.12\"/python = \"{{exec(command='touch rendered; echo 3.12')}}\"/" mise.toml >next
+mv next mise.toml
+assert_succeed "mise install dummy"
+assert_not_contains "cat mise.lock" 'version = "3.12.1"'
+assert_contains "cat mise.lock" '"3.13",'
+assert_fail "test -e rendered"
+
+# Removing the task declarations releases only their Python selectors.
+printf '[tools]\npython = "3.13.1"\ndummy = "1.0.0"\n' >mise.toml
+assert_succeed "mise install dummy"
+assert_not_contains "cat mise.lock" '"3.13",'
+assert_not_contains "cat mise.lock" 'version = "3.12.1"'
+assert_contains "cat mise.lock" 'specifiers = ["3.13.1"]'
