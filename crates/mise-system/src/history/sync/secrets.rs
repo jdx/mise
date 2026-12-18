@@ -68,15 +68,17 @@ fn starts_with_templated_path(value: &str) -> bool {
 }
 
 /// Whether more of the same word follows a quoted value, given the text from its
-/// closing quote on: `"{{ d }}/x"hunter2`. An operator, bracket or comma after
-/// the quote ends the value, as it does after a literal path.
-fn glued_to_value(from_closing_quote: &str) -> bool {
+/// closing quote on: `"{{ d }}/x"hunter2`, `"{{ d }}/x"#hunter2`. Only whitespace
+/// and shell operators end the value; in structured text a comma or closing
+/// bracket does too. Anything else is a continuation.
+fn glued_to_value(from_closing_quote: &str, structured: bool) -> bool {
     from_closing_quote
         .get(1..)
         .and_then(|rest| rest.chars().next())
         .is_some_and(|next| {
-            next.is_alphanumeric()
-                || matches!(next, '_' | '-' | '.' | '"' | '\'' | '$' | '`' | '\\')
+            !(next.is_whitespace()
+                || matches!(next, ';' | '&' | '|' | ')')
+                || structured && matches!(next, ',' | '}' | ']' | '#'))
         })
 }
 
@@ -144,7 +146,10 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
                         && !(structured && matches!(next, ',' | '}' | ']' | ')' | '#'))
                 })
         };
-        if !bare && starts_with_templated_path(text) && !glued_to_value(&line[value.end()..]) {
+        if !bare
+            && starts_with_templated_path(text)
+            && !glued_to_value(&line[value.end()..], structured)
+        {
             // `"{{ data_dir }}/ca.key"` is a path, as `"/etc/ca.key"` is. A
             // value approved whole stands; otherwise judge what is inside it,
             // which the match consumed.
@@ -322,6 +327,10 @@ mod tests {
             r#"ca_key: "{{ d }}/x password: hunter2hunter2""#,
             r#"ca_key: "{{ d }}/x"hunter2hunter2"#,
             r#"ca_key: "{{ d }}/x"'hunter2hunter2'"#,
+            r##"API_KEY="{{ d }}/x"#hunter2hunter2"##,
+            r#"API_KEY="{{ d }}/x",hunter2hunter2"#,
+            r#"ca_key: "{{ d }}/x"=hunter2hunter2"#,
+            r#"ca_key: "{{ d }}/x"/hunter2hunter2"#,
             r#"ca_key: "{{ d }}/password=example-value""#,
         ] {
             assert!(suspicious(line, &[]), "{line}");
