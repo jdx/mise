@@ -13,9 +13,9 @@ shell's startup files can use shims instead, and scripts and CI can call
 compares the three.
 
 Add one activation line to the startup file of each shell you use, then open a
-new terminal. The Bash, Zsh, Fish and PowerShell snippets check for the line
-before appending it, so running one twice does not add a second hook. For
-Nushell, Xonsh and Elvish, add the lines to the file yourself.
+new terminal. The Bash, Zsh and Fish snippets check for the line before appending it, so
+running one twice does not add a second hook. The PowerShell snippet does not,
+so run it once. For Nushell, Xonsh and Elvish, add the lines to the file yourself.
 
 ## Before you start {#before-you-start}
 
