@@ -18,25 +18,11 @@ pub(in crate::cli::deps::upgrade) struct Selection {
     pub bump: bool,
     pub packages: Vec<String>,
     pub json: bool,
-    /// The changes, as file, package, from and to, that a pull request group
-    /// planned and names: apply runs only if the planner proposes exactly
-    /// these again.
-    pub expected: Option<BTreeSet<(String, String, String, String)>>,
-}
-
-/// A change as `Selection::expected` holds it.
-fn key(path: &Path, name: &str, from: &str, to: &str) -> (String, String, String, String) {
-    (
-        path.to_string_lossy().into_owned(),
-        name.to_string(),
-        from.to_string(),
-        to.to_string(),
-    )
 }
 
 /// A change a structured provider plans, as a pull request group splits them.
 #[derive(Debug, Clone)]
-pub(in crate::cli::deps::upgrade) struct Planned {
+pub(in crate::cli) struct Planned {
     /// The file it is in, relative to the project.
     pub path: String,
     pub name: String,
@@ -148,19 +134,6 @@ impl Runner<'_> {
     ) -> Result<bool> {
         let options = &provider.selection;
         let request = self.plan(provider, plan)?;
-        if let Some(expected) = &options.expected {
-            let planned = request
-                .changes
-                .iter()
-                .map(|c| key(&c.path, &c.name, &c.from, &c.to))
-                .collect::<BTreeSet<_>>();
-            if &planned != expected {
-                bail!(
-                    "{} now plans other changes than the upgrade group planned, so nothing was applied; run it again",
-                    provider.name
-                );
-            }
-        }
         if options.json {
             miseprintln!("{}", serde_json::to_string(&request.changes)?);
         } else {
@@ -174,21 +147,25 @@ impl Runner<'_> {
                 );
             }
         }
-        if dry_run || request.changes.is_empty() {
+        if dry_run {
+            return Ok(false);
+        }
+        if request.changes.is_empty() {
+            provider.record_applied(vec![]);
             return Ok(false);
         }
         self.invoke(apply, &request, Stdio::inherit())?;
         // Apply has to make every change it was given: one it left, which
-        // the planner proposes again as it was, would be in the pull request
-        // description and the commit's update trailers without being in it.
+        // the planner proposes again from where it was, to any version,
+        // would be in the commit's update trailers without being in it.
         let left = self
             .plan(provider, plan)?
             .changes
             .into_iter()
             .filter(|again| {
                 request.changes.iter().any(|change| {
-                    (&change.path, &change.name, &change.from, &change.to)
-                        == (&again.path, &again.name, &again.from, &again.to)
+                    (&change.path, &change.name, &change.from)
+                        == (&again.path, &again.name, &again.from)
                 })
             })
             .map(|change| format!("{} {} -> {}", change.name, change.from, change.to))
@@ -200,6 +177,19 @@ impl Runner<'_> {
                 left.join(", ")
             );
         }
+        provider.record_applied(
+            request
+                .changes
+                .into_iter()
+                .map(|change| Planned {
+                    path: change.path.to_string_lossy().into_owned(),
+                    name: change.name,
+                    from: change.from,
+                    to: change.to,
+                    breaking: change.breaking,
+                })
+                .collect(),
+        );
         Ok(true)
     }
 

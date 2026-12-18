@@ -303,7 +303,7 @@ for name in ecto plug; do
   [ "$name" = plug ] && [ -n "${PLUG_SKIP:-}" ] && continue
   case "$input" in
     *"\"name\":\"$name\""*)
-      to=$( [ "$name" = ecto ] && echo 3.0 || echo "${PLUG_TO:-2.0}")
+      to=$(printf %s "$input" | sed -n 's/.*"name":"'"$name"'","from":"[^"]*","to":"\([^"]*\)".*/\1/p')
       sed "s/^$name 1.0$/$name $to/" mix.exs >mix.exs.new
       mv mix.exs.new mix.exs
       ;;
@@ -351,10 +351,19 @@ assert_fail_contains "PLUG_SKIP=1 PLUG_BREAKING=false mise upgrade --pr --group 
 assert_not_contains "cat \"$API_LOG\"" "no longer plans this update"
 assert_empty "git status --porcelain"
 
-# A planner that plans otherwise by the time the update is applied fails the
-# group instead of applying what the pull request would not name.
-assert_fail_contains "PLAN_DRIFT=\"$PWD/../drift\" PLAN_DRIFT_AFTER=1 PLUG_BREAKING=false mise upgrade --pr --group mix 2>&1" "mix now plans other changes than the upgrade group planned"
+# A planner that plans otherwise by the time the update is applied, as after
+# a tool upgrade, applies what it plans then, and the commit names that.
+# plug's own pull request stays open: nothing published its update.
+PLAN_DRIFT="$PWD/../drift" PLAN_DRIFT_AFTER=1 PLUG_BREAKING=false mise upgrade --pr --group mix
+assert "git -C \"$REMOTE\" show mise/upgrade-mix:mix.exs" "ecto 3.0
+plug 3.0"
+assert_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-mix" 'Mise-Upgrade-Update: ["mix","mix.exs","plug","1.0","3.0"]'
+assert_not_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-mix" '"plug","1.0","2.0"'
 assert_not_contains "cat \"$API_LOG\"" "no longer plans this update"
+# An apply that leaves a change undone fails even when the planner now
+# proposes another version for it.
+rm "$PWD/../drift"
+assert_fail_contains "PLUG_SKIP=1 PLAN_DRIFT=\"$PWD/../drift\" PLAN_DRIFT_AFTER=2 PLUG_BREAKING=false mise upgrade --pr --group mix 2>&1" "applied its update without making plug 1.0 -> 3.0"
 assert_empty "git status --porcelain"
 
 # Once plug's update is no longer breaking, the group's pull request takes it,

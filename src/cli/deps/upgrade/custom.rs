@@ -22,7 +22,13 @@ pub(in crate::cli) struct Provider {
     cutoff: Option<Timestamp>,
     action: Action,
     pub(super) selection: Selection,
+    /// The changes a structured provider's apply made, once it has run;
+    /// shared with the copy `refreshed` makes.
+    applied: Applied,
 }
+
+/// See `Provider::applied`.
+pub(super) type Applied = std::sync::Arc<std::sync::Mutex<Option<Vec<Planned>>>>;
 
 #[derive(Debug)]
 enum Action {
@@ -135,6 +141,7 @@ pub(super) async fn discover(
             cutoff,
             action,
             selection: Selection::default(),
+            applied: Applied::default(),
         });
     }
     Ok(providers)
@@ -175,6 +182,7 @@ impl Provider {
         }
         Ok(Self {
             selection: self.selection.clone(),
+            applied: self.applied.clone(),
             ..next
         })
     }
@@ -186,6 +194,22 @@ impl Provider {
             && [&lock.manifest, &lock.lockfile]
                 .into_iter()
                 .all(|path| dunce::canonicalize(path).is_ok_and(|path| self.files.contains(&path)))
+    }
+
+    pub(in crate::cli) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The changes this structured provider's apply made, or None before
+    /// it ran.
+    pub(in crate::cli) fn applied(&self) -> Option<Vec<Planned>> {
+        self.applied.lock().ok()?.clone()
+    }
+
+    pub(super) fn record_applied(&self, changes: Vec<Planned>) {
+        if let Ok(mut applied) = self.applied.lock() {
+            *applied = Some(changes);
+        }
     }
 
     pub(super) fn refresh(&self) -> Option<&DepsCommand> {

@@ -385,18 +385,12 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
         custom.selection = custom::Selection {
             bump: req.bump,
             packages: only.unwrap_or_default(),
-            ..Default::default()
+            json: false,
         };
         let (env, remove) = planning_env().await?;
-        let planned = custom.planned(&env, &remove)?.unwrap_or_default();
-        // What the pull request names is what it applies, or nothing.
-        custom.selection.expected = Some(
-            planned
-                .iter()
-                .map(|c| (c.path.clone(), c.name.clone(), c.from.clone(), c.to.clone()))
-                .collect(),
-        );
-        let packages = planned
+        let packages = custom
+            .planned(&env, &remove)?
+            .unwrap_or_default()
             .into_iter()
             .map(|change| Package {
                 provider: provider.to_string(),

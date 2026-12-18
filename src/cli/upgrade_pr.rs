@@ -405,10 +405,11 @@ fn tool_name(tv: &ToolVersion) -> String {
 
 /// Runs the upgrade `run` performs, then turns what it changed into a pull request.
 /// What a run did with its branch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Outcome {
-    /// The branch has what the run planned, and its pull request is open.
-    Published,
+    /// The branch has what the run planned, and its pull request is open,
+    /// with the update ids (see `update_id`) its commit names.
+    Published(Vec<String>),
     /// There was nothing to publish.
     Done,
     /// The branch has commits mise did not make, so the run left it alone.
@@ -569,7 +570,17 @@ where
 
     let target = Target { branch, base };
     let left_alone = std::cell::Cell::new(false);
-    let result = publish(&opts, &git, &repo, &target, &start, &left_alone, run).await;
+    let named = std::cell::RefCell::new(vec![]);
+    let result = publish(
+        &opts,
+        &git,
+        &repo,
+        &target,
+        &start,
+        (&left_alone, &named),
+        run,
+    )
+    .await;
     // A failed resolver must not leave a new push URL for the next git command.
     let config_result = start.git_configs.restore();
     // A failed config restore says nothing about which checkout is active.
@@ -621,7 +632,7 @@ where
     }
     result.map(|pr| match (left_alone.get(), pr) {
         (true, _) => Outcome::LeftAlone,
-        (false, Some(_)) => Outcome::Published,
+        (false, Some(_)) => Outcome::Published(named.take()),
         (false, None) => Outcome::Done,
     })
 }
@@ -803,7 +814,7 @@ async fn publish<F>(
     repo: &GithubRepo,
     target: &Target,
     start: &Start,
-    left_alone: &std::cell::Cell<bool>,
+    (left_alone, named): (&std::cell::Cell<bool>, &std::cell::RefCell<Vec<String>>),
     run: F,
 ) -> Result<Option<PullRequest>>
 where
@@ -1102,8 +1113,9 @@ where
     let body = pr_body(&tools, &changes, &advisories, &files, opts.command());
     let mut message = commit_message(&title, &tools, &changes);
     if let Some(group) = &opts.group {
-        let updates = opts
-            .updates
+        let updates = group_updates(opts);
+        *named.borrow_mut() = updates.iter().map(|(id, _)| id.clone()).collect();
+        let updates = updates
             .iter()
             .map(|(update, breaking)| {
                 let breaking = if *breaking { BREAKING_MARK } else { "" };
@@ -1828,6 +1840,38 @@ pub(super) fn update_id(
     to: &str,
 ) -> String {
     serde_json::json!([provider, path, name, from, to]).to_string()
+}
+
+/// The updates a group's commit names: the ones it planned, but for a
+/// structured provider that applied, the changes it applied, which may differ
+/// from the plan once the group's tool upgrade changed what it plans with.
+fn group_updates(opts: &PrOptions) -> Vec<(String, bool)> {
+    let applied = opts
+        .upgrades
+        .custom
+        .iter()
+        .filter_map(|provider| Some((provider.name(), provider.applied()?)))
+        .collect_vec();
+    let provider_of = |id: &str| {
+        serde_json::from_str::<Vec<serde_json::Value>>(id)
+            .ok()
+            .and_then(|parts| parts.first()?.as_str().map(str::to_string))
+    };
+    opts.updates
+        .iter()
+        .filter(|(id, _)| {
+            provider_of(id).is_none_or(|p| !applied.iter().any(|(name, _)| *name == p))
+        })
+        .cloned()
+        .chain(applied.iter().flat_map(|(provider, changes)| {
+            changes.iter().map(|c| {
+                (
+                    update_id(provider, Some(&c.path), &c.name, Some(&c.from), &c.to),
+                    c.breaking,
+                )
+            })
+        }))
+        .collect()
 }
 
 /// The lines of `message`'s last paragraph, where git reads trailers: a line

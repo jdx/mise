@@ -695,8 +695,9 @@ Without `--dry-run`, mise sends the same request to `apply` with only the
 selected proposals in `changes`. Apply those changes and refresh the
 lockfile. Exit nonzero on failure. Mise skips `apply` for an empty
 selection. After `apply`, mise plans again: a change the planner proposes
-again exactly as before is one `apply` did not make, and the update fails, so
-plan from the files as they are. A combined `mise upgrade --deps` requests a refresh with
+again from the same file, package and current version, to any version, is one
+`apply` did not make, and the update fails, so plan from the files as they
+are. A combined `mise upgrade --deps` requests a refresh with
 `bump` set to false, including in PR mode.
 
 ### Share a provider as a plugin

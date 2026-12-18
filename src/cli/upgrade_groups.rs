@@ -761,11 +761,8 @@ async fn run_group(
     let mut left_alone = false;
     for job in jobs {
         let job_branch = job.branch.clone();
-        let updates = update_ids(&job.packages);
         match publish(ctx, name, group, job, false, false, vec![]).await {
-            Ok(Outcome::Published) => {
-                published.extend(updates.into_iter().map(|(update, _)| update));
-            }
+            Ok(Outcome::Published(updates)) => published.extend(updates),
             Ok(Outcome::Done) => {}
             // Its update is on no branch, so nothing it replaces retires.
             Ok(Outcome::LeftAlone) => left_alone = true,
