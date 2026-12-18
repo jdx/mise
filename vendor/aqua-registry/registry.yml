@@ -52595,6 +52595,29 @@ packages:
           signer_workflow: graelo/pumas/.github/workflows/release.yml
   - type: github_release
     repo_owner: grafana-cold-storage
+    repo_name: grafanactl
+    aliases:
+      - name: grafana/grafanactl
+    description: The Grafana CLI. Command-line tool designed to simplify interaction with Grafana resources
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: "true"
+        asset: grafanactl_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          darwin: Darwin
+          linux: Linux
+          windows: Windows
+        checksum:
+          type: github_release
+          asset: grafanactl_checksums.txt
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
+  - type: github_release
+    repo_owner: grafana-cold-storage
     repo_name: grizzly
     aliases:
       - name: grafana/grizzly
@@ -52748,27 +52771,6 @@ packages:
       - darwin
       - linux
       - amd64
-  - type: github_release
-    repo_owner: grafana
-    repo_name: grafanactl
-    description: The Grafana CLI. Command-line tool designed to simplify interaction with Grafana resources
-    version_constraint: "false"
-    version_overrides:
-      - version_constraint: "true"
-        asset: grafanactl_{{.OS}}_{{.Arch}}.{{.Format}}
-        format: tar.gz
-        replacements:
-          amd64: x86_64
-          darwin: Darwin
-          linux: Linux
-          windows: Windows
-        checksum:
-          type: github_release
-          asset: grafanactl_checksums.txt
-          algorithm: sha256
-        overrides:
-          - goos: windows
-            format: zip
   - type: github_release
     repo_owner: grafana
     repo_name: jsonnet-language-server
@@ -89323,6 +89325,48 @@ packages:
             format: zip
             asset: kl_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
   - type: github_release
+    repo_owner: robosled
+    repo_name: robosled
+    description: Memory-aware queue for coding agents' tests and builds on macOS and Linux
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 0.14.0")
+        asset: coreslot_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        files:
+          - name: robosled
+            src: coreslot
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        supported_envs:
+          - linux
+          - darwin
+      - version_constraint: semver("<= 0.19.0")
+        asset: coreslot_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        files:
+          - name: robosled
+            src: coreslot
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        supported_envs:
+          - linux
+          - darwin/arm64
+      - version_constraint: "true"
+        asset: robosled_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        supported_envs:
+          - linux
+          - darwin/arm64
+  - type: github_release
     repo_owner: robscott
     repo_name: kube-capacity
     asset: kube-capacity_{{.Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
@@ -93964,6 +94008,47 @@ packages:
       type: github_release
       asset: checksums.txt
       algorithm: sha256
+  - type: github_release
+    repo_owner: shuntman
+    repo_name: shuntman
+    description: Self-hosted GitHub Actions runners for private repos on your own Macs and Linux machines
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 0.8.0")
+        files:
+          - name: shuntman
+            src: pool
+        asset: local-ci-pool_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        supported_envs:
+          - darwin
+      - version_constraint: semver("<= 0.9.0")
+        files:
+          - name: shuntman
+            src: pool
+        asset: local-ci-pool_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        supported_envs:
+          - linux
+          - darwin
+      - version_constraint: "true"
+        asset: shuntman_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        supported_envs:
+          - linux
+          - darwin
   - type: github_release
     repo_owner: shyiko
     repo_name: kubesec
@@ -110005,6 +110090,42 @@ packages:
         overrides:
           - goos: windows
             format: zip
+  - type: http
+    repo_owner: valkey-io
+    repo_name: valkey
+    description: A high-performance data structure server
+    version_source: github_tag
+    supported_envs:
+      - linux/amd64
+      - linux/arm64
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: 'Version matches "^[0-9]+[.][0-9]+[.][0-9]+$" && semver(">= 7.2.5") && !(Version in ["7.2.8", "8.0.2", "8.0.8"])'
+        url: https://download.valkey.io/releases/valkey-{{.Version}}-jammy-{{.Arch}}.tar.gz
+        replacements:
+          amd64: x86_64
+        checksum:
+          type: http
+          url: https://download.valkey.io/releases/valkey-{{.Version}}-jammy-{{.Arch}}.tar.gz.sha256
+          algorithm: sha256
+          file_format: regexp
+          pattern:
+            checksum: ^([A-Fa-f0-9]{64})
+        files:
+          - name: valkey-server
+            src: valkey-{{.Version}}-jammy-{{.Arch}}/bin/valkey-server
+          - name: valkey-cli
+            src: valkey-{{.Version}}-jammy-{{.Arch}}/bin/valkey-cli
+          - name: valkey-benchmark
+            src: valkey-{{.Version}}-jammy-{{.Arch}}/bin/valkey-benchmark
+          - name: valkey-check-aof
+            src: valkey-{{.Version}}-jammy-{{.Arch}}/bin/valkey-check-aof
+          - name: valkey-check-rdb
+            src: valkey-{{.Version}}-jammy-{{.Arch}}/bin/valkey-check-rdb
+          - name: valkey-sentinel
+            src: valkey-{{.Version}}-jammy-{{.Arch}}/bin/valkey-sentinel
+      - version_constraint: "true"
+        no_asset: true
   - type: github_release
     repo_owner: variadico
     repo_name: noti
