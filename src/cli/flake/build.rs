@@ -16,9 +16,8 @@ use eyre::Result;
     )
 )]
 pub(super) struct Build {
-    /// Local directory with an optional #name (defaults to the nearest flake)
-    #[usage(value_name = "FLAKE")]
-    reference: Option<String>,
+    #[usage(flatten)]
+    source: super::Source,
 
     /// Select one output instead of the package’s default output
     #[usage(long, value_name = "NAME")]
@@ -52,7 +51,7 @@ impl Build {
         let config = crate::config::Config::get().await?;
         let path = crate::backend::nix_flake::build(
             config,
-            self.reference.unwrap_or_default(),
+            self.source.into(),
             self.output,
             self.build_local,
             self.public_go_module,

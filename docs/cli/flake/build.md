@@ -19,6 +19,7 @@ a trusted flake on Linux or macOS. No hooks or result links are used.
 - **`[FLAKE]`** — Local directory with an optional #name (defaults to the nearest flake)
 
 ## Flags
+- **`--build-import <DRV^OUTPUT>`** — Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
 - **`--output <NAME>`** — Select one output instead of the package’s default output
 - **`--build-local`** — On Linux, allow the trusted package builder to run in Bubblewrap if the signed cache lacks this output. Approve missing build inputs separately. An initial build requires an online lookup. Repeat with MISE_OFFLINE=1 and --build-local to verify and reuse the pinned output without a network.
 - **`--public-go-module <MODULE@VERSION>`** — With --build-local, allow this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input. Repeat for each public module and repeat the approvals offline. Never supply private names. No redirects or fallback to Go or Git.

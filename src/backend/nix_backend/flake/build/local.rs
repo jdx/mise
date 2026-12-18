@@ -41,7 +41,13 @@ impl Local<'_> {
             self.go.map(|go| &go.versions),
             self.dependencies,
         ))?);
-        Entry::lock(self.data, self.project, root, key.into(), offline)
+        Entry::lock(
+            self.data,
+            self.project,
+            root,
+            key.into(),
+            offline.then_some(OFFLINE_MISS),
+        )
     }
 
     pub(super) fn realize<R: Read>(

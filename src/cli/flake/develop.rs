@@ -11,22 +11,25 @@ use eyre::Result;
 /// command's environment or exit before the command runs, even with status 0.
 ///
 /// Linux uses Bubblewrap. By default the whole checkout is read-only, including
-/// untracked files and Git metadata. Use --snapshot to give the command and any
-/// requested hook a fresh writable copy of the evaluated flake source. Changes
-/// disappear on exit. This option does not enable the hook.
+/// untracked files and Git metadata. macOS uses Seatbelt with no live checkout
+/// or stdin. Use an executable name on the shell PATH on macOS. Output is
+/// buffered until exit. The shell and its inputs must support relocation.
+///
+/// On either platform, use --snapshot to give setup and the command a fresh
+/// writable copy of the evaluated flake source. Changes disappear on exit.
+/// This option does not enable the hook.
 ///
 /// Git snapshots use tracked files with local edits, excluding .git and
 /// untracked files. A path: source can include both. The working directory must
 /// exist in the snapshot. The limit is 16,384 files, directories and links combined.
-/// Above 512 entries, Bubblewrap needs --tmp-overlay support and a private
+/// On Linux above 512 entries, Bubblewrap needs --tmp-overlay support and a private
 /// tmpfs at /run/user/UID with enough space to leave half its capacity free.
 /// Links must resolve within the snapshot. Killing mise can leave a private
 /// input copy in that directory.
 /// If the snapshot cannot be used, mise stops without mounting the checkout.
 ///
-/// macOS uses Seatbelt with no live checkout
-/// or stdin. Use an executable name on the shell PATH. Output is buffered until
-/// exit. The shell and its inputs must support relocation.
+/// On macOS, all snapshot links must resolve within the selected files and
+/// names must be preserved by the scratch volume. Leave room for the copy.
 ///
 /// On macOS, mise prints the private scratch directory to stderr by default
 /// before setup. If a run is interrupted, first confirm that mise and all its
@@ -39,7 +42,7 @@ use eyre::Result;
     example("mise flake develop .#ci -- jq --version", help = "Use the ci shell"),
     example(
         "mise flake develop --snapshot -- make test",
-        help = "Run tests with disposable project files on Linux"
+        help = "Run tests with disposable project files"
     ),
     example(
         "mise flake develop --shell-hook .#ci -- cc --version",
@@ -47,15 +50,14 @@ use eyre::Result;
     )
 )]
 pub(super) struct Develop {
-    /// Local directory with an optional #name (defaults to the nearest flake)
-    #[usage(value_name = "FLAKE")]
-    reference: Option<String>,
+    #[usage(flatten)]
+    source: super::Source,
 
     /// Run the trusted shellHook before this command (Linux only)
     #[usage(long)]
     shell_hook: bool,
 
-    /// Run in a writable copy of the flake source and discard changes on exit (Linux only)
+    /// Run in a writable copy of the flake source and discard changes on exit
     #[usage(long)]
     snapshot: bool,
 
@@ -71,7 +73,7 @@ impl Develop {
         super::exit_status(
             crate::backend::nix_flake::develop(
                 config,
-                self.reference.unwrap_or_default(),
+                self.source.into(),
                 self.command,
                 crate::backend::nix_flake::DevelopOptions {
                     shell_hook: self.shell_hook,
@@ -111,12 +113,18 @@ fn develop_options_require_flags_before_the_command() {
         "tool",
         "--shell-hook",
         "--snapshot",
+        "--build-import",
     ]);
     assert!(!default.shell_hook);
     assert!(!default.snapshot);
-    assert_eq!(default.command, ["tool", "--shell-hook", "--snapshot"]);
+    assert!(default.source.build_import.is_empty());
+    assert_eq!(
+        default.command,
+        ["tool", "--shell-hook", "--snapshot", "--build-import"]
+    );
 
     let copy = parse(&["mise", "flake", "develop", "--snapshot", "--", "tool"]);
+    assert!(copy.source.build_import.is_empty());
     assert!(copy.snapshot);
     assert!(!copy.shell_hook);
 
@@ -132,6 +140,6 @@ fn develop_options_require_flags_before_the_command() {
     ]);
     assert!(explicit.shell_hook);
     assert!(explicit.snapshot);
-    assert_eq!(explicit.reference.as_deref(), Some(".#ci"));
+    assert_eq!(explicit.source.reference.as_deref(), Some(".#ci"));
     assert_eq!(explicit.command, ["tool"]);
 }

@@ -25,7 +25,7 @@ mod workers;
 /// Run an explicitly selected app. Resolve and discovery never call this function.
 pub async fn run(
     config: Arc<Config>,
-    reference: String,
+    request: super::Request,
     args: Vec<String>,
     sandbox: bool,
 ) -> Result<ExitStatus> {
@@ -35,7 +35,7 @@ pub async fn run(
     );
     evaluate(
         config,
-        reference,
+        request,
         Target::App,
         move |resolved, _, project, _| {
             let root = roots::NixRoot::for_project(&project.root)?;

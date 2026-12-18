@@ -56,16 +56,16 @@ impl Entry {
         project: &Path,
         root: &Path,
         digest: [u8; 32],
-        offline: bool,
+        offline_miss: Option<&str>,
     ) -> Result<Self> {
         let data = data.canonicalize()?;
         let pins = data.join("nix-local-pins");
-        if offline
+        if let Some(message) = offline_miss
             && pins
                 .symlink_metadata()
                 .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
         {
-            eyre::bail!(OFFLINE_MISS);
+            eyre::bail!("{message}");
         }
         let meta = data.metadata()?;
         ensure!(

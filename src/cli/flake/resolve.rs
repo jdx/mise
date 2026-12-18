@@ -3,7 +3,7 @@ use eyre::Result;
 /// [experimental] Resolve a package, app or development shell to its Nix store paths
 ///
 /// Evaluates the local flake and its locked inputs for this host. Prints
-/// logical output paths without building them or running shell hooks.
+/// logical output paths without building the selected package or running shell hooks.
 /// Requires a trusted project on Linux or macOS. Verified public GitHub
 /// inputs and pinned nixpkgs release archives are cached outside the
 /// project for subsequent offline use.
@@ -19,9 +19,8 @@ use eyre::Result;
     )
 )]
 pub(super) struct Resolve {
-    /// Local directory with an optional #name (defaults to the nearest flake)
-    #[usage(value_name = "FLAKE")]
-    reference: Option<String>,
+    #[usage(flatten)]
+    source: super::Source,
 
     /// Select a development shell using the nix develop search order
     #[usage(long)]
@@ -30,6 +29,13 @@ pub(super) struct Resolve {
     /// Show the logical program path for a flake app without running it
     #[usage(long, conflicts = ["dev_shell"])]
     app: bool,
+
+    /// Allow one pinned shallow Git tree for this whole root. Repeat up to
+    /// 32 times with root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI
+    /// from an independently verified source. Any code in the evaluation
+    /// can read each approved tree. Repeat approvals for offline use.
+    #[usage(long, value_name = "PIN")]
+    allow_shallow_git: Vec<String>,
 
     /// Include the selected attribute, system, derivation and all outputs in JSON
     #[usage(long)]
@@ -48,7 +54,7 @@ impl Resolve {
         } else {
             Target::Package
         };
-        let result = resolve(config, self.reference.unwrap_or_default(), target).await?;
+        let result = resolve(config, self.source.into(), target, self.allow_shallow_git).await?;
         if self.json {
             miseprintln!("{}", serde_json::to_string_pretty(&result)?);
         } else if let Some(program) = result.program {

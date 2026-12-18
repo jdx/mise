@@ -4690,6 +4690,9 @@ mise exits. On supported Linux filesystems, repeated builds verify and
 reuse a signed copy. Changes to a retained copy stop the build. Requires
 a trusted flake on Linux or macOS. No hooks or result links are used.
 """#
+        flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
+            arg <DRV^OUTPUT>
+        }
         flag --output help="Select one output instead of the package’s default output" {
             arg <NAME>
         }
@@ -4718,30 +4721,36 @@ Review it first. It can read project files and stdin, change the
 command's environment or exit before the command runs, even with status 0.
 
 Linux uses Bubblewrap. By default the whole checkout is read-only, including
-untracked files and Git metadata. Use --snapshot to give the command and any
-requested hook a fresh writable copy of the evaluated flake source. Changes
-disappear on exit. This option does not enable the hook.
+untracked files and Git metadata. macOS uses Seatbelt with no live checkout
+or stdin. Use an executable name on the shell PATH on macOS. Output is
+buffered until exit. The shell and its inputs must support relocation.
+
+On either platform, use --snapshot to give setup and the command a fresh
+writable copy of the evaluated flake source. Changes disappear on exit.
+This option does not enable the hook.
 
 Git snapshots use tracked files with local edits, excluding .git and
 untracked files. A path: source can include both. The working directory must
 exist in the snapshot. The limit is 16,384 files, directories and links combined.
-Above 512 entries, Bubblewrap needs --tmp-overlay support and a private
+On Linux above 512 entries, Bubblewrap needs --tmp-overlay support and a private
 tmpfs at /run/user/UID with enough space to leave half its capacity free.
 Links must resolve within the snapshot. Killing mise can leave a private
 input copy in that directory.
 If the snapshot cannot be used, mise stops without mounting the checkout.
 
-macOS uses Seatbelt with no live checkout
-or stdin. Use an executable name on the shell PATH. Output is buffered until
-exit. The shell and its inputs must support relocation.
+On macOS, all snapshot links must resolve within the selected files and
+names must be preserved by the scratch volume. Leave room for the copy.
 
 On macOS, mise prints the private scratch directory to stderr by default
 before setup. If a run is interrupted, first confirm that mise and all its
 children have stopped. Remove only the directory printed for that run.
 If you cannot identify it, leave it in place.
 """#
+        flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
+            arg <DRV^OUTPUT>
+        }
         flag --shell-hook help="Run the trusted shellHook before this command (Linux only)"
-        flag --snapshot help="Run in a writable copy of the flake source and discard changes on exit (Linux only)"
+        flag --snapshot help="Run in a writable copy of the flake source and discard changes on exit"
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[FLAKE]" help="Local directory with an optional #name (defaults to the nearest flake)" required=#false
         arg "<-- COMMAND>…" help="Executable and its arguments" var=#true {
@@ -4749,7 +4758,7 @@ If you cannot identify it, leave it in place.
         }
         example "mise flake develop -- cc --version" help="Use the default shell"
         example "mise flake develop .#ci -- jq --version" help="Use the ci shell"
-        example "mise flake develop --snapshot -- make test" help="Run tests with disposable project files on Linux"
+        example "mise flake develop --snapshot -- make test" help="Run tests with disposable project files"
         example "mise flake develop --shell-hook .#ci -- cc --version" help="Run the reviewed ci hook first on Linux"
     }
     cmd resolve help="[experimental] Resolve a package, app or development shell to its Nix store paths" effect=read {
@@ -4757,14 +4766,20 @@ If you cannot identify it, leave it in place.
 [experimental] Resolve a package, app or development shell to its Nix store paths
 
 Evaluates the local flake and its locked inputs for this host. Prints
-logical output paths without building them or running shell hooks.
+logical output paths without building the selected package or running shell hooks.
 Requires a trusted project on Linux or macOS. Verified public GitHub
 inputs and pinned nixpkgs release archives are cached outside the
 project for subsequent offline use.
 Neither flake.lock nor mise.lock is written.
 """#
+        flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
+            arg <DRV^OUTPUT>
+        }
         flag --dev-shell help="Select a development shell using the nix develop search order"
         flag --app help="Show the logical program path for a flake app without running it" conflicts=--dev-shell
+        flag --allow-shallow-git help="Allow one pinned shallow Git tree for this whole root. Repeat up to 32 times with root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI from an independently verified source. Any code in the evaluation can read each approved tree. Repeat approvals for offline use." var=#true {
+            arg <PIN>
+        }
         flag --json help="Include the selected attribute, system, derivation and all outputs in JSON"
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[FLAKE]" help="Local directory with an optional #name (defaults to the nearest flake)" required=#false
@@ -4778,7 +4793,7 @@ Neither flake.lock nor mise.lock is written.
 
 Selects an app for this host. The first run needs its output and runtime
 dependencies in cache.nixos.org. Subsequent runs verify the stored objects
-and signed receipt offline. No builders or shell hooks run. By default,
+and signed receipt offline. No shell hooks run. By default,
 the app runs with your permissions in the current working directory.
 
 On Linux, --sandbox uses Bubblewrap to present the original /nix/store
@@ -4786,6 +4801,9 @@ paths inside a private filesystem. The app has no checkout, host
 environment or network access. It inherits standard input and output.
 A sandbox error stops the command without retrying it on the host.
 """#
+        flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
+            arg <DRV^OUTPUT>
+        }
         flag --sandbox help="Run in a temporary directory with the original store paths (Linux only)"
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[FLAKE]" help="Local directory with an optional #name (defaults to the nearest flake)" required=#false

@@ -101,15 +101,11 @@ else
   assert_fail_contains "mise flake run --sandbox" "sandboxed Nix apps require Linux"
 fi
 assert_fail_contains "MISE_SAFE=1 mise flake develop . -- true" "safe mode"
-if [[ $MISE_PLATFORM == linux-* ]]; then
-  assert_fail_contains "MISE_SAFE=1 mise flake develop --snapshot -- true" "safe mode"
-  assert_fail_contains "mise flake develop --snapshot -- true" "missing signed development shell receipt"
-  # src exists on disk but has no tracked contents. Never silently mount the live checkout.
-  assert_fail_contains "cd src && mise flake develop --snapshot .#ci -- true" "working directory is missing from the flake snapshot"
-  assert_fail "mise flake develop --snapshot --"
-else
-  assert_fail_contains "mise flake develop --snapshot -- true" "--snapshot requires Linux"
-fi
+assert_fail_contains "MISE_SAFE=1 mise flake develop --snapshot -- true" "safe mode"
+assert_fail_contains "mise flake develop --snapshot -- true" "missing signed development shell receipt"
+# src exists on disk but has no tracked contents. Never silently mount the live checkout.
+assert_fail_contains "cd src && mise flake develop --snapshot .#ci -- true" "working directory is missing from the flake snapshot"
+assert_fail "mise flake develop --snapshot --"
 assert_fail_contains "MISE_EXPERIMENTAL=0 mise flake develop . -- true" "experimental"
 assert_fail "mise flake develop .#missing -- true"
 assert_fail_contains "mise flake develop . -- true" "missing signed development shell receipt"

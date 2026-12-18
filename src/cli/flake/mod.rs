@@ -21,6 +21,30 @@ enum Command {
     Run(run::Run),
 }
 
+#[derive(Debug, usage_rs::Args)]
+struct Source {
+    /// Local directory with an optional #name (defaults to the nearest flake)
+    #[usage(value_name = "FLAKE")]
+    reference: Option<String>,
+
+    /// Allow one generated input during evaluation on Linux. Review the
+    /// generator first. If the cache returns 404 its builder can run in
+    /// Bubblewrap. Repeat for each /nix/store/...drv^output and supply the
+    /// same approvals for offline reuse.
+    #[usage(long, value_name = "DRV^OUTPUT")]
+    build_import: Vec<String>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl From<Source> for crate::backend::nix_flake::Request {
+    fn from(source: Source) -> Self {
+        Self {
+            reference: source.reference.unwrap_or_default(),
+            build_import: source.build_import,
+        }
+    }
+}
+
 impl Flake {
     pub(super) async fn run(self) -> Result<()> {
         match self.command {

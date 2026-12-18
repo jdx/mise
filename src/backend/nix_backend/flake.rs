@@ -1,16 +1,21 @@
 //! Explicit resolution of a local flake. The project is its own source of
 //! truth. Only verified external inputs go into the shared cache.
 mod build;
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod builder_fixture;
 mod cache;
 mod develop;
 #[cfg(target_os = "linux")]
 mod generation;
+#[cfg(target_os = "linux")]
+mod imports;
 mod inputs;
 mod output;
 mod project;
 mod revision;
 mod run;
 mod runtime;
+mod shallow;
 
 pub use build::build;
 pub use develop::{DevelopOptions, develop};
@@ -33,7 +38,13 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-/// Upstream identities from evaluation. No output has been built or installed.
+/// Command-line selection and the only allowed generated inputs.
+pub struct Request {
+    pub reference: String,
+    pub build_import: Vec<String>,
+}
+
+/// Logical identities from evaluation. The selection itself is not built.
 #[derive(Debug, serde::Serialize)]
 pub struct Resolution {
     pub attribute: String,
@@ -52,6 +63,24 @@ pub enum Target {
     App,
 }
 
+fn valid_import(input: &str) -> bool {
+    let Some((drv, output)) = input.split_once('^') else {
+        return false;
+    };
+    let valid = |name: &str| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"+-._?=".contains(&c))
+    };
+    mise_pkg::narinfo_path(drv).is_some()
+        && drv
+            .split_once('-')
+            .and_then(|(_, name)| name.strip_suffix(".drv"))
+            .is_some_and(valid)
+        && valid(output)
+}
+
 fn system() -> Result<&'static str> {
     match (std::env::consts::ARCH, std::env::consts::OS) {
         ("x86_64", "linux") => Ok("x86_64-linux"),
@@ -62,27 +91,50 @@ fn system() -> Result<&'static str> {
     }
 }
 
-/// Evaluate a trusted local flake on the blocking pool. This never writes
-/// either project lockfile, initializes a store, or invokes project code.
-pub async fn resolve(config: Arc<Config>, reference: String, target: Target) -> Result<Resolution> {
-    evaluate(config, reference, target, |resolved, system, _, _| {
-        let plan = resolved.closure;
-        Ok(Resolution {
-            program: resolved.program,
-            outputs: plan.outputs().clone(),
-            attribute: plan.attribute,
-            system: system.to_string(),
-            drv_path: plan.drv_path,
-            derivations: plan.derivations.len(),
-        })
-    })
+/// Evaluate a trusted local flake. Builders can only run for explicitly
+/// approved generated imports. No project lockfiles are written.
+pub async fn resolve(
+    config: Arc<Config>,
+    request: Request,
+    target: Target,
+    allow_shallow_git: Vec<String>,
+) -> Result<Resolution> {
+    evaluate_with_trees(
+        config,
+        request,
+        target,
+        allow_shallow_git,
+        |resolved, system, _, _| {
+            let plan = resolved.closure;
+            Ok(Resolution {
+                program: resolved.program,
+                outputs: plan.outputs().clone(),
+                attribute: plan.attribute,
+                system: system.to_string(),
+                drv_path: plan.drv_path,
+                derivations: plan.derivations.len(),
+            })
+        },
+    )
     .await
 }
 
 async fn evaluate<T: Send + 'static>(
     config: Arc<Config>,
-    reference: String,
+    request: Request,
     target: Target,
+    finish: impl FnOnce(ResolvedInstallable, &str, &project::Project, &LocalFlake) -> Result<T>
+    + Send
+    + 'static,
+) -> Result<T> {
+    evaluate_with_trees(config, request, target, Vec::new(), finish).await
+}
+
+async fn evaluate_with_trees<T: Send + 'static>(
+    config: Arc<Config>,
+    request: Request,
+    target: Target,
+    allow_shallow_git: Vec<String>,
     finish: impl FnOnce(ResolvedInstallable, &str, &project::Project, &LocalFlake) -> Result<T>
     + Send
     + 'static,
@@ -93,6 +145,19 @@ async fn evaluate<T: Send + 'static>(
         "flake resolution is disabled in safe mode"
     );
     tokio::task::spawn_blocking(move || {
+        let Request {
+            reference,
+            build_import,
+        } = request;
+        ensure!(
+            build_import.is_empty() || cfg!(target_os = "linux"),
+            "--build-import requires Linux"
+        );
+        ensure!(
+            build_import.len() <= 8 && build_import.iter().all(|input| valid_import(input)),
+            "--build-import requires up to eight exact /nix/store/...drv^output selections"
+        );
+        let grants = shallow::Grants::parse(&allow_shallow_git)?;
         let (path, output) = reference.split_once('#').unwrap_or((&reference, ""));
         let explicit = path.strip_prefix("path:");
         let path = explicit.unwrap_or(path);
@@ -130,6 +195,9 @@ async fn evaluate<T: Send + 'static>(
                 .wrap_err("checking the flake's Git revision")?,
             None => root,
         };
+        if let Some(grants) = &grants {
+            grants.check_root(&root)?;
+        }
         let cache_dir = dirs::CACHE.join("nix-inputs");
         ensure!(
             super::roots::outside_project(&project.root, &cache_dir)?,
@@ -143,7 +211,37 @@ async fn evaluate<T: Send + 'static>(
             Target::App => Installable::App((!output.is_empty()).then_some(output)),
             Target::DevShell => Installable::DevShell((!output.is_empty()).then_some(output)),
         };
-        let resolved = root.resolve_installable(&inputs, system, selection)?;
+        let resolved = if let Some(grants) = grants {
+            let offline = Settings::get().offline();
+            root.resolve_with_sources_trusted(
+                &inputs,
+                system,
+                selection,
+                grants.policy(&cache),
+                grants.transport(offline),
+                |producer, _| {
+                    #[cfg(target_os = "linux")]
+                    {
+                        imports::realize(&project.root, &root, &build_import, producer)
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    Err(mise_pkg_nix_build::BuildError::Unsupported(format!(
+                        "generated input {} requires Linux",
+                        producer.drv_path
+                    )))
+                },
+            )?
+            .resolved
+        } else {
+            #[cfg(target_os = "linux")]
+            let resolved =
+                root.resolve_with_imports_trusted(&inputs, system, selection, &[], |producer| {
+                    imports::realize(&project.root, &root, &build_import, producer)
+                })?;
+            #[cfg(not(target_os = "linux"))]
+            let resolved = root.resolve_installable(&inputs, system, selection)?;
+            resolved
+        };
         if !resolved.ignored_nix_config.is_empty() {
             warn!(
                 "Ignored untrusted flake settings {}",

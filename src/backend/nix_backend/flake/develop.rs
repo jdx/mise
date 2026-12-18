@@ -1,7 +1,6 @@
 //! Explicit, trusted development commands on Linux and macOS. Discovery and resolution
 //! only evaluate the selected derivation and never invoke stdenv.
 use super::super::roots::NixRoot;
-#[cfg(target_os = "linux")]
 use super::project::Project;
 use super::runtime::{self, Runtime};
 use super::{Config, Settings, SettingsExt, Target, evaluate};
@@ -26,17 +25,13 @@ pub struct DevelopOptions {
 /// Run argv in the selected pure shell. Only Linux mounts the checkout.
 pub async fn develop(
     config: Arc<Config>,
-    reference: String,
+    request: super::Request,
     args: Vec<String>,
     options: DevelopOptions,
 ) -> Result<ExitStatus> {
     ensure!(
         !options.shell_hook || cfg!(target_os = "linux"),
         "--shell-hook requires Linux"
-    );
-    ensure!(
-        !options.snapshot || cfg!(target_os = "linux"),
-        "--snapshot requires Linux"
     );
     ensure!(
         args.first()
@@ -50,21 +45,22 @@ pub async fn develop(
     );
     evaluate(
         config,
-        reference,
+        request,
         Target::DevShell,
         move |resolved, _, project, snapshot| {
-            #[cfg(target_os = "linux")]
-            let cwd = std::env::current_dir()?.canonicalize()?;
+            let cwd = if cfg!(target_os = "linux") || options.snapshot {
+                std::env::current_dir()?.canonicalize()?
+            } else {
+                // A detached macOS command has no dependency on the host cwd.
+                project.root.clone()
+            };
             let root = NixRoot::for_project(&project.root)?;
             Session {
                 resolved: &resolved,
-                #[cfg(target_os = "linux")]
                 project,
                 snapshot,
                 root: root.path(),
-                #[cfg(target_os = "linux")]
                 cwd: &cwd,
-                #[cfg(target_os = "linux")]
                 options,
             }
             .run(
@@ -80,17 +76,13 @@ pub async fn develop(
 
 struct Session<'a> {
     resolved: &'a ResolvedInstallable,
-    #[cfg(target_os = "linux")]
     project: &'a Project,
     snapshot: &'a LocalFlake,
     root: &'a Path,
-    #[cfg(target_os = "linux")]
     cwd: &'a Path,
-    #[cfg(target_os = "linux")]
     options: DevelopOptions,
 }
 
-#[cfg(target_os = "linux")]
 fn check_snapshot_size(source: &mise_pkg_store::source::LargeSource<'_>) -> Result<()> {
     let limit = mise_pkg_nix_build::DevShellPlan::MAX_SNAPSHOT_ENTRIES;
     // The archive starts with the root directory. Only its contents are copied.
@@ -111,12 +103,10 @@ impl Session<'_> {
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<ExitStatus> {
         let closure = &self.resolved.closure;
-        #[cfg(target_os = "linux")]
         let relative = self
             .cwd
             .strip_prefix(&self.project.root)
             .unwrap_or(&self.project.flake_dir);
-        #[cfg(target_os = "linux")]
         let workspace = if self.options.snapshot {
             // Reuse exactly the evaluated files. Reject predictable errors before
             // staging inputs or publishing a persistent running marker.
@@ -166,7 +156,12 @@ impl Session<'_> {
             (None, false) => plan.status_trusted_in(args, &self.project.root, relative),
         };
         #[cfg(target_os = "macos")]
-        let result = darwin::run(&plan, self.root, args);
+        let result = darwin::run(
+            &plan,
+            self.root,
+            args,
+            workspace.as_ref().map(|source| (source, relative)),
+        );
         #[cfg(target_os = "linux")]
         let result = result.or_else(|err| {
             if let Some(cleanup) = err.snapshot_cleanup()

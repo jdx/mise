@@ -4,7 +4,7 @@ use eyre::Result;
 ///
 /// Selects an app for this host. The first run needs its output and runtime
 /// dependencies in cache.nixos.org. Subsequent runs verify the stored objects
-/// and signed receipt offline. No builders or shell hooks run. By default,
+/// and signed receipt offline. No shell hooks run. By default,
 /// the app runs with your permissions in the current working directory.
 ///
 /// On Linux, --sandbox uses Bubblewrap to present the original /nix/store
@@ -18,9 +18,8 @@ use eyre::Result;
     example("mise flake run .#demo -- --version", help = "Run a named app")
 )]
 pub(super) struct Run {
-    /// Local directory with an optional #name (defaults to the nearest flake)
-    #[usage(value_name = "FLAKE")]
-    reference: Option<String>,
+    #[usage(flatten)]
+    source: super::Source,
 
     /// Run in a temporary directory with the original store paths (Linux only)
     #[usage(long)]
@@ -35,13 +34,9 @@ impl Run {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) async fn run(self) -> Result<()> {
         let config = crate::config::Config::get().await?;
-        let status = crate::backend::nix_flake::run(
-            config,
-            self.reference.unwrap_or_default(),
-            self.args,
-            self.sandbox,
-        )
-        .await?;
+        let status =
+            crate::backend::nix_flake::run(config, self.source.into(), self.args, self.sandbox)
+                .await?;
         super::exit_status(status)
     }
 

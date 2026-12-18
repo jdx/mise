@@ -30,7 +30,7 @@ pub(super) type Local<'a> = &'a LocalFlake;
 /// Return the published local object, never its logical /nix/store identity.
 pub async fn build(
     config: Arc<Config>,
-    reference: String,
+    request: super::Request,
     output: Option<String>,
     build_local: bool,
     public_go_module: Vec<String>,
@@ -52,7 +52,7 @@ pub async fn build(
         .collect::<std::collections::BTreeSet<_>>();
     evaluate(
         config,
-        reference,
+        request,
         Target::Package,
         move |resolved, _, project, flake| {
             let name = select(&resolved, output.as_deref())?;
