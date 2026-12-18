@@ -110,8 +110,9 @@ struct Universe {
     /// The docker images a group sees past its `exclude_paths`, by those
     /// paths: a file one group skips is read only for the groups that do not.
     excluding: BTreeMap<(String, Vec<String>), BTreeSet<String>>,
-    /// The cargo and npm requirements a bump can raise, which are all a group
-    /// with `bump` takes: it leaves the others to a group that refreshes them.
+    /// The cargo requirements a bump can raise, and the packages a `plan`
+    /// command updates with a bump, which are all a group with `bump` takes:
+    /// it leaves the others to a group that refreshes them.
     bumpable: BTreeMap<String, BTreeSet<String>>,
     /// Providers whose names could not be listed, with why, by the
     /// `exclude_paths` of the listing for docker. The groups that name one
@@ -276,10 +277,17 @@ fn branch_part(name: &str) -> String {
 }
 
 /// `name` as a part of a branch name that no other name makes: a name that
-/// `branch_part` has to change also gets a short hash of itself.
+/// `branch_part` has to change, or that already ends the way such a part
+/// does, also gets a short hash of itself.
 fn branch_key(name: &str) -> String {
     let part = branch_part(name);
-    if part == name {
+    let bytes = name.as_bytes();
+    let looks_hashed = bytes.len() > 9
+        && bytes[bytes.len() - 9] == b'-'
+        && bytes[bytes.len() - 8..]
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b));
+    if part == name && !looks_hashed {
         return part;
     }
     let hash = &mise_util::hash::hash_sha256_to_str(name)[..8];
@@ -1247,6 +1255,14 @@ mod tests {
             "docker",
             "ghcr.io/jdx/mise"
         )));
+        // A name that already reads like a hashed one is hashed too.
+        let hashed = split_branch("mise/upgrade-deps", "npm", "@scope/bar");
+        let suffix = hashed.rsplit('/').next().unwrap();
+        assert_ne!(
+            hashed,
+            split_branch("mise/upgrade-deps", "npm", suffix),
+            "{suffix}"
+        );
     }
 
     #[test]

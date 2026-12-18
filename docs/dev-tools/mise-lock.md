@@ -503,9 +503,11 @@ mise upgrade --pr --dry-run --json
   Without `bump`, the first group to take all of a provider's packages
   refreshes the lockfile as `mise deps upgrade` does; a group that takes some
   of them needs `bump`, or the `cargo`, `bundler` or `go` provider. A group
-  with `bump` takes only the `cargo` and `npm` requirements a bump can raise,
-  and the packages a `plan` command updates with a bump, leaving the rest to
-  a later group; it cannot take a provider that updates its files as a whole.
+  with `bump` takes only the `cargo` requirements a bump can raise, and the
+  packages a `plan` command updates with a bump, leaving the rest to a later
+  group; it takes every `npm` requirement, raising those it can, since npm
+  cannot refresh the others apart. It cannot take a provider that updates its
+  files as a whole.
 - **Breaking updates.** With `breaking = "separate"`, each package update its
   provider calls breaking, such as a new major Cargo or npm requirement, gets a
   pull request of its own on `mise/upgrade-<group>--<provider>/<package>`.

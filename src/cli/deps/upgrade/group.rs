@@ -97,8 +97,10 @@ pub(in crate::cli) async fn package_names(
 }
 
 /// The names a group with `bump` takes `provider`'s packages by, where they
-/// differ from `package_names`: the cargo and npm requirements a bump knows
-/// how to raise, and the packages a `plan` command updates with a bump.
+/// differ from `package_names`: the cargo requirements a bump knows how to
+/// raise, and the packages a `plan` command updates with a bump. A group with
+/// `bump` takes every npm requirement, since npm cannot refresh the ones a
+/// bump leaves for a later group.
 pub(in crate::cli) async fn bumpable_names(provider: &str) -> Result<Option<BTreeSet<String>>> {
     if matches!(provider, "github-actions" | "docker") {
         return Ok(None);
@@ -108,7 +110,7 @@ pub(in crate::cli) async fn bumpable_names(provider: &str) -> Result<Option<BTre
         return planned_names(custom, true).await;
     }
     Ok(match provider {
-        "cargo" | "npm" => Some(upgrades.locks[0].requirement_names()?),
+        "cargo" => Some(upgrades.locks[0].requirement_names()?),
         _ => None,
     })
 }
