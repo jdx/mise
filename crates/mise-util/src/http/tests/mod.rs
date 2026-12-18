@@ -75,24 +75,33 @@ impl Drop for SettingsGuard {
         crate::testing::reset_settings(None);
     }
 }
-/// Points the store at `root` with the pin lock wait `wait` until dropped,
-/// even when the test panics, so a later test doesn't keep either. Hold it
-/// after the settings guard, which serializes the tests that set them.
+/// Points the store at `root`, with the pin lock wait `wait` and no stuck pin
+/// lock remembered. On drop, even when the test panics, all of that and the
+/// clock the pin lock's shortcut is read against go back to normal, so a later
+/// test doesn't inherit them. Hold it after the settings guard, which
+/// serializes the tests that set them.
 struct CasOverrides;
 impl CasOverrides {
     fn new(root: &std::path::Path, wait: Duration) -> Self {
         *cas::TEST_ROOT.lock().unwrap() = Some(root.to_path_buf());
         *cas::TEST_PIN_LOCK_WAIT.lock().unwrap() = Some(wait);
+        cas::forget_stuck_pin_lock();
         CasOverrides
     }
 }
 impl Drop for CasOverrides {
     fn drop(&mut self) {
-        let poisoned = std::sync::PoisonError::into_inner;
-        *cas::TEST_PIN_LOCK_WAIT.lock().unwrap_or_else(poisoned) = None;
+        use std::sync::PoisonError;
+        *cas::TEST_PIN_LOCK_WAIT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        *cas::TEST_PIN_NOW
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         *cas::TEST_ROOT
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        cas::forget_stuck_pin_lock();
     }
 }
 fn set_test_http_retries(retries: i64) -> SettingsGuard {
@@ -1218,40 +1227,26 @@ fn test_trying_a_stuck_pin_lock_once_does_not_extend_the_shortcut() {
         .lock()
         .unwrap();
 
+    // The shortcut is timed by a clock the test sets; only the waits take real
+    // time.
+    let set_now = |now| *cas::TEST_PIN_NOW.lock().unwrap() = Some(now);
+    let found_stuck = std::time::Instant::now();
+
     // Found stuck by a download that waited it out, then tried once halfway
-    // through the shortcut. A busy machine can make the first find an earlier
-    // shortcut still running, or the second arrive after the shortcut and wait
-    // it out too (which rightly starts a new one), so the setup is repeated
-    // after a pause until it took place as described.
-    let timed = |url: &str| {
-        let started = std::time::Instant::now();
-        keep_pinned(dir.path(), url, &pin);
-        started.elapsed()
-    };
-    let mut attempts = 0;
-    let stuck_at = loop {
-        attempts += 1;
-        assert!(attempts <= 5, "the shortcut never ran as set up");
-        if timed("https://first.example.com/artifact") < wait {
-            std::thread::sleep(wait);
-            continue;
-        }
-        let stuck_at = std::time::Instant::now();
-        std::thread::sleep(wait / 2);
-        if timed("https://second.example.com/artifact") >= wait {
-            std::thread::sleep(wait);
-            continue;
-        }
-        break stuck_at;
-    };
+    // through the shortcut.
+    set_now(found_stuck);
+    keep_pinned(dir.path(), "https://first.example.com/artifact", &pin);
+    set_now(found_stuck + wait / 2);
+    keep_pinned(dir.path(), "https://second.example.com/artifact", &pin);
 
     // Past the shortcut counted from when the lock was found stuck, though not
     // from the single try, the next download waits the lock out instead of
-    // trying it once. The lock stays held, so nothing here depends on when a
-    // thread wakes: this download takes at least the wait, and a single try
-    // returns well before it.
-    std::thread::sleep((wait + wait / 5).saturating_sub(stuck_at.elapsed()));
-    let took = timed("https://third.example.com/artifact");
+    // trying it once: it takes at least the wait, and a single try returns
+    // well before it.
+    set_now(found_stuck + wait + wait / 5);
+    let started = std::time::Instant::now();
+    keep_pinned(dir.path(), "https://third.example.com/artifact", &pin);
+    let took = started.elapsed();
     assert!(
         took >= wait,
         "the download tried the lock once, in {took:?}"

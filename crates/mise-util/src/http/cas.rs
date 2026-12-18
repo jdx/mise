@@ -466,6 +466,30 @@ fn pin_lock_wait() -> std::time::Duration {
     PIN_LOCK_WAIT
 }
 
+/// A time for a test to set in place of the clock that [`PIN_TURN`] is read
+/// against, so it decides when the shortcut after a stuck lock has run out.
+/// Waiting for the lock itself still takes real time.
+#[cfg(test)]
+pub(super) static TEST_PIN_NOW: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
+/// Forget that the pin lock was found stuck, so a test starts with the full
+/// wait whatever an earlier one left.
+#[cfg(test)]
+pub(super) fn forget_stuck_pin_lock() {
+    *PIN_TURN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+fn pin_now() -> std::time::Instant {
+    #[cfg(test)]
+    if let Some(now) = *TEST_PIN_NOW.lock().unwrap() {
+        return now;
+    }
+    std::time::Instant::now()
+}
+
 /// Record `keep.url`, with the file name it gave, among the URLs the pin
 /// `algo:hex` was kept from, replacing that URL's earlier record. Locked across
 /// the read and the write, or two downloads of the same file from different
@@ -476,7 +500,7 @@ fn record_pin(root: &Path, algo: &str, hex: &str, blake3: String, keep: &Keep<'_
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut wait = pin_lock_wait();
-    if gave_up.is_some_and(|at| at.elapsed() < wait) {
+    if gave_up.is_some_and(|at| pin_now().saturating_duration_since(at) < wait) {
         wait = std::time::Duration::ZERO;
     }
     let started = std::time::Instant::now();
@@ -489,7 +513,7 @@ fn record_pin(root: &Path, algo: &str, hex: &str, blake3: String, keep: &Keep<'_
             // Only a turn that sat out the whole wait marks the lock stuck; one
             // that tried once would keep the shortcut going past its time.
             if !wait.is_zero() {
-                *gave_up = Some(std::time::Instant::now());
+                *gave_up = Some(pin_now());
             }
             eyre::bail!("another process held the pin index for {wait:?}");
         }
