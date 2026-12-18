@@ -49,6 +49,8 @@ make it unreadable by older clients such as npm 6.
 
   Needs a clean working tree and a GitHub token, as `mise upgrade --pr` does. Experimental.
 - **`--pr-branch <BRANCH>`** — Branch to push the update to [default: mise/deps-&lt;provider>, or mise/deps without a provider]
+
+  A custom provider whose name has a slash needs one.
 - **`--pr-base <BRANCH>`** — Branch the pull request targets [default: the current branch]
 - **`--pr-verify <TASK>`** — Run this task after updating, and open no pull request if it fails
 - **`--pr-title <TITLE>`** — Title of the pull request and its commit [default: Update &lt;provider> dependencies]

@@ -145,10 +145,13 @@ _.path = ["./bin"]
 
 [deps.hex.upgrade]
 files = ["mix.lock"]
-run = '[ -n "$NOOP" ] || echo bumped >mix.lock && if [ -n "$EDIT_README" ]; then echo changed >>"$MISE_DEPS_ROOT/README.md"; fi && if [ -n "$NEW_LOCK" ]; then mkdir -p "$MISE_DEPS_ROOT/sub" && echo new >"$MISE_DEPS_ROOT/sub/mise.lock"; fi'
+run = '[ -n "$NOOP" ] || echo bumped >mix.lock && if [ -n "$EDIT_README" ]; then echo changed >>"$MISE_DEPS_ROOT/README.md"; fi && if [ -n "$HIDE_README" ]; then git -C "$MISE_DEPS_ROOT" update-index --assume-unchanged README.md && echo hidden >>"$MISE_DEPS_ROOT/README.md"; fi && if [ -n "$NEW_LOCK" ]; then mkdir -p "$MISE_DEPS_ROOT/sub" && echo new >"$MISE_DEPS_ROOT/sub/mise.lock"; fi'
 
 [tasks.edit-readme]
 run = "echo verified >>README.md"
+
+[tasks.hide-readme]
+run = "git update-index --assume-unchanged README.md && echo verified >>README.md"
 TOML
 echo readme >README.md
 cat >.github/workflows/ci.yaml <<'YAML'
@@ -210,6 +213,16 @@ git update-index --assume-unchanged README.md
 assert_fail_contains "mise deps upgrade hex --pr" "assume-unchanged"
 assert "cat mix.lock" "start"
 git update-index --no-assume-unchanged README.md
+
+# A flag the update or the verify task sets is cleared again, and the change
+# it hid is put back.
+assert_fail_contains "HIDE_README=1 mise deps upgrade hex --pr" "assume-unchanged"
+assert "cat README.md" "readme"
+assert_contains "git ls-files -v README.md" "H README.md"
+assert_fail_contains "mise deps upgrade hex --pr --pr-verify hide-readme" "assume-unchanged"
+assert "cat README.md" "readme"
+assert_contains "git ls-files -v README.md" "H README.md"
+assert_empty "git status --porcelain"
 
 # So does one the verify task makes.
 assert_fail_contains "mise deps upgrade hex --pr --pr-verify edit-readme" "README.md changed during verification"

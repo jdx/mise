@@ -121,6 +121,8 @@ pub(super) struct DepsUpgrade {
     pr: bool,
 
     /// Branch to push the update to [default: mise/deps-<provider>, or mise/deps without a provider]
+    ///
+    /// A custom provider whose name has a slash needs one.
     #[usage(long, requires = "pr", value_name = "BRANCH")]
     pr_branch: Option<String>,
 
@@ -184,12 +186,18 @@ impl DepsUpgrade {
         let Some(pr) = pr else {
             return update(&upgrades, dry_run).await;
         };
+        let branch = match (pr.branch, &provider) {
+            (Some(branch), _) => branch,
+            // A slash would nest one provider's branch in another's, and
+            // replacing it could name another provider's branch.
+            (None, Some(name)) if name.contains('/') => {
+                bail!("pass --pr-branch for the {name} provider, whose name has a slash")
+            }
+            (None, Some(name)) => format!("mise/deps-{name}"),
+            (None, None) => "mise/deps".into(),
+        };
         let opts = crate::cli::upgrade_pr::PrOptions {
-            branch: Some(pr.branch.unwrap_or_else(|| match &provider {
-                // A slash would nest one provider's branch in another's.
-                Some(name) => format!("mise/deps-{}", name.replace('/', "-")),
-                None => "mise/deps".into(),
-            })),
+            branch: Some(branch),
             base: pr.base,
             verify: pr.verify,
             title: Some(
