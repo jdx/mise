@@ -4,6 +4,7 @@ use super::runtime::Lease;
 use crate::cmd::RunningPidGuard;
 use eyre::Result;
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+use std::collections::HashSet;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, ExitStatus};
@@ -56,27 +57,57 @@ fn wait(lease: &Lease, spawn: impl FnOnce() -> Result<Child>) -> Result<ExitStat
     Ok(status)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Process {
     pid: u32,
     parent: u32,
     group: u32,
     session: u32,
+    /// Clock ticks after boot. Distinguishes a reused PID.
+    start: u64,
 }
 
 impl Process {
     fn read(pid: u32) -> Option<Self> {
-        let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+        Self::try_read(pid).ok().flatten()
+    }
+
+    // An exited process reads as None. Any other failure, such as running
+    // out of descriptors, must not look like an empty process table.
+    fn try_read(pid: u32) -> std::io::Result<Option<Self>> {
+        let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(nix::libc::ESRCH) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(Self::parse(pid, &stat))
+    }
+
+    fn parse(pid: u32, stat: &[u8]) -> Option<Self> {
         // comm may contain arbitrary bytes, spaces and closing parentheses.
         let tail = &stat[stat.iter().rposition(|&c| c == b')')? + 1..];
         let mut fields = std::str::from_utf8(tail).ok()?.split_ascii_whitespace();
         fields.next()?; // state
+        let parent = fields.next()?.parse().ok()?;
+        let group = fields.next()?.parse().ok()?;
+        let session = fields.next()?.parse().ok()?;
+        // Skip tty_nr through itrealvalue to reach starttime.
         Some(Self {
             pid,
-            parent: fields.next()?.parse().ok()?,
-            group: fields.next()?.parse().ok()?,
-            session: fields.next()?.parse().ok()?,
+            parent,
+            group,
+            session,
+            start: fields.nth(15)?.parse().ok()?,
         })
+    }
+
+    fn key(self) -> (u32, u64) {
+        (self.pid, self.start)
     }
 
     // NSpid lists IDs from the procfs mount's namespace down to the
@@ -104,38 +135,105 @@ impl Process {
 struct Delivery {
     spare: Option<std::fs::File>,
     pinned: Option<[OwnedFd; 2]>,
-    pending: Vec<OwnedFd>,
+    sent: Option<Sent>,
+}
+
+// The wrapper has its SIGINT. Its foreground commands may still need theirs.
+struct Sent {
+    init: Process,
+    app: Process,
+    /// Clock ticks after boot, read just before interrupting the wrapper.
+    tick: u64,
+    /// Members seen before the wrapper's interrupt, even within that tick.
+    earlier: HashSet<(u32, u64)>,
+    delivered: HashSet<(u32, u64)>,
+}
+
+impl Sent {
+    fn member(&self, p: &Process) -> bool {
+        p.session == self.init.pid
+            && p.group == self.app.group
+            && p.pid != self.init.pid
+            && p.pid != self.app.pid
+    }
+
+    // A command running when the wrapper got SIGINT must get its own, as
+    // from a terminal. Commands a trap starts afterwards keep running.
+    fn due(&self, p: &Process) -> bool {
+        self.member(p)
+            && !self.delivered.contains(&p.key())
+            && (p.start < self.tick || self.earlier.contains(&p.key()))
+    }
 }
 
 impl Delivery {
     fn new() -> Self {
         Self {
-            // Once the app, init and a command are pinned, rechecking
-            // /proc still needs one slot. Reserve it before the wait.
+            // With the app and init pinned, delivery holds one command
+            // descriptor and rereads /proc. Reserve a slot before the wait.
             spare: std::fs::File::open("/dev/null").ok(),
             pinned: None,
-            pending: Vec::new(),
+            sent: None,
         }
     }
 
-    fn send_pending(&mut self) -> bool {
-        self.pending.retain(|fd| {
-            !matches!(
-                pidfd_send_signal(fd, Signal::INT),
-                Ok(()) | Err(rustix::io::Errno::SRCH)
-            )
-        });
-        self.pending.is_empty()
+    // Rescan after the wrapper's interrupt, so a command it started after
+    // the first scan is not missed. Pin one command at a time to stay within
+    // a fixed descriptor limit. Retries only reach commands still due.
+    fn reconcile(&mut self, deadline: Instant) -> bool {
+        let Some(sent) = &mut self.sent else {
+            return false;
+        };
+        let Some(table) = processes(deadline) else {
+            return false;
+        };
+        let mut complete = true;
+        for p in table {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            if !sent.due(&p) {
+                continue;
+            }
+            let delivered = p.pin().map(|fd| pidfd_send_signal(&fd, Signal::INT));
+            match delivered {
+                Some(Ok(()) | Err(rustix::io::Errno::SRCH)) => {
+                    sent.delivered.insert(p.key());
+                }
+                // Gone or replaced since the scan: nothing left to signal.
+                None if matches!(Process::try_read(p.pid), Ok(current) if current != Some(p)) => {}
+                _ => complete = false,
+            }
+        }
+        complete
     }
+}
+
+// Ticks since boot on the same clock as starttime in /proc/<pid>/stat.
+fn boot_tick() -> Option<u64> {
+    use nix::libc;
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: now is a valid, writable timespec.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) } != 0 {
+        return None;
+    }
+    // SAFETY: sysconf has no memory-safety preconditions.
+    let hz = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
+    let secs = u64::try_from(now.tv_sec).ok()?;
+    let nanos = u64::try_from(now.tv_nsec).ok()?;
+    Some(secs * hz + nanos * hz / 1_000_000_000)
 }
 
 // Read proc stat even on kernels built without CONFIG_PROC_CHILDREN.
 // Bubblewrap's --new-session init is the only session leader directly below
 // our unreaped monitor. The app and foreground commands share a private group.
 fn interrupt(monitor: u32, delivery: &mut Delivery, deadline: Instant) -> bool {
-    if delivery.pinned.is_some() {
+    if delivery.sent.is_some() {
         // Never interrupt the wrapper twice on a partial send.
-        return delivery.send_pending();
+        return delivery.reconcile(deadline);
     }
     drop(delivery.spare.take());
     let Some(processes) = processes(deadline) else {
@@ -163,32 +261,32 @@ fn interrupt(monitor: u32, delivery: &mut Delivery, deadline: Instant) -> bool {
         return false;
     };
 
-    // A shell may defer its trap until a synchronous command exits.
-    // If any pin fails, retry the scan before signalling anyone.
+    // Keep both pins to confirm exit. A shell may defer its trap until a
+    // synchronous command exits, so its commands are signalled next.
     let Some(app_fd) = app.pin() else {
         return false;
     };
     let Some(init_fd) = init.pin() else {
         return false;
     };
-    let Some(commands) = processes
+    let mut sent = Sent {
+        init: *init,
+        app: *app,
+        tick: 0,
+        earlier: HashSet::new(),
+        delivered: HashSet::new(),
+    };
+    sent.earlier = processes
         .iter()
-        .filter(|p| {
-            p.session == init.pid && p.group == app.group && p.pid != init.pid && p.pid != app.pid
-        })
-        .map(|p| {
-            if Instant::now() < deadline {
-                p.pin()
-            } else {
-                None
-            }
-        })
-        .collect::<Option<Vec<_>>>()
-    else {
+        .filter(|p| sent.member(p))
+        .map(|p| p.key())
+        .collect();
+    let Some(tick) = boot_tick() else {
         return false;
     };
-    // Revalidate the chain back to the unreaped monitor after collecting
-    // commands. Signal only pinned processes, never a numeric group.
+    sent.tick = tick;
+    // Revalidate the chain back to the unreaped monitor. Signal only
+    // pinned processes, never a numeric group.
     if Process::read(app.pid).as_ref() != Some(app)
         || Process::read(init.pid).as_ref() != Some(init)
         || pidfd_send_signal(&app_fd, Signal::INT).is_err()
@@ -196,8 +294,8 @@ fn interrupt(monitor: u32, delivery: &mut Delivery, deadline: Instant) -> bool {
         return false;
     }
     delivery.pinned = Some([init_fd, app_fd]);
-    delivery.pending = commands;
-    delivery.send_pending()
+    delivery.sent = Some(sent);
+    delivery.reconcile(deadline)
 }
 
 // For an unsandboxed app the dedicated subreaper remains unreaped.
@@ -220,12 +318,17 @@ pub(super) fn kill_foreground_children(monitor: u32, deadline: Instant) {
 
 fn processes(deadline: Instant) -> Option<Vec<Process>> {
     let mut entries = Vec::new();
-    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+    for entry in std::fs::read_dir("/proc").ok()? {
         if Instant::now() >= deadline {
             return None;
         }
-        if let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) {
-            entries.extend(Process::read(pid));
+        if let Some(pid) = entry
+            .ok()?
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse().ok())
+        {
+            entries.extend(Process::try_read(pid).ok()?);
         }
     }
     Some(entries)
@@ -293,6 +396,43 @@ mod tests {
     }
 
     #[test]
+    fn only_commands_present_at_the_interrupt_are_due() {
+        let me = Process::read(std::process::id()).unwrap();
+        assert!(me.start > 0 && me.start <= boot_tick().unwrap());
+        assert_eq!(Process::read(std::process::id()), Some(me));
+        let member = |pid, start| Process {
+            pid,
+            parent: 1,
+            group: 20,
+            session: 10,
+            start,
+        };
+        let mut sent = Sent {
+            init: member(10, 1),
+            app: member(20, 1),
+            tick: 100,
+            earlier: HashSet::from([(31, 100)]),
+            delivered: HashSet::new(),
+        };
+        // Started before the wrapper's interrupt, even if the first scan missed it.
+        assert!(sent.due(&member(30, 99)));
+        // A trap's cleanup command, started in or after that tick.
+        assert!(!sent.due(&member(32, 100)));
+        // Seen by the first scan, within the same tick.
+        assert!(sent.due(&member(31, 100)));
+        // Other groups, the wrapper itself and init are never due.
+        assert!(!sent.due(&Process {
+            group: 21,
+            ..member(33, 1)
+        }));
+        assert!(!sent.due(&member(20, 1)) && !sent.due(&member(10, 1)));
+        // A retry never signals a command twice, but a reused PID is new.
+        sent.delivered.insert((30, 99));
+        assert!(!sent.due(&member(30, 99)));
+        assert!(sent.due(&member(30, 98)));
+    }
+
+    #[test]
     fn stale_process_group_cannot_authorize_delivery() {
         let mut process = Process::read(std::process::id()).unwrap();
         assert!(process.pin().is_some());
@@ -352,7 +492,7 @@ mod tests {
                 module_path!(),
                 "::interrupt_with_adopted_worker_or_three_free_descriptors"
             );
-            for mode in ["adopted", "limited", "wrapper", "retry"] {
+            for mode in ["adopted", "limited", "wrapper", "retry", "crowded"] {
                 let status = Command::new(std::env::current_exe()?)
                     .args(["--exact", name.split_once("::").unwrap().1, "--nocapture"])
                     .env(CASE, mode)
@@ -390,8 +530,12 @@ mod tests {
                 "/bin/sh",
                 "-c",
                 r#"
-                    if [ "$1" = wrapper ] || [ "$1" = retry ]; then
+                    if [ "$1" = wrapper ] || [ "$1" = retry ] || [ "$1" = crowded ]; then
                         trap 'exit 42' INT
+                        if [ "$1" = crowded ]; then
+                            exec 3<&0
+                            read -r line <&3 &
+                        fi
                         /bin/sh -c 'trap "printf C; exit 0" INT; printf R; read -r line'
                         exit 43
                     fi
@@ -429,9 +573,10 @@ mod tests {
         }
         let deadline = Instant::now() + Duration::from_secs(2);
         if case == "retry" {
-            // Even with the reserve, only three slots are available.
+            // Even with the reserve, only three slots are available: the
+            // wrapper is signalled, but rescanning for its command fails.
             assert!(!interrupt(child.id(), &mut delivery, deadline));
-            assert!(delivery.pinned.is_none());
+            assert!(delivery.pinned.is_some());
             files.pop();
         }
         let delivered = interrupt(child.id(), &mut delivery, deadline);
@@ -446,7 +591,7 @@ mod tests {
         let status = child.wait()?;
         assert!(delivered, "{case}");
         assert!(completed, "{case}: wrapper did not finish before EOF");
-        if matches!(case.as_str(), "wrapper" | "retry") {
+        if matches!(case.as_str(), "wrapper" | "retry" | "crowded") {
             let mut signals = String::new();
             output.read_to_string(&mut signals)?;
             assert_eq!(signals, "C", "foreground command must trap SIGINT once");

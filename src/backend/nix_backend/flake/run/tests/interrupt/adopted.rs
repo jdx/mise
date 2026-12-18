@@ -1,4 +1,6 @@
 use super::*;
+use crate::backend::nix_backend::flake::run::supervisor::handshake;
+use std::sync::atomic::Ordering;
 
 #[test]
 fn adopted_worker_interrupts() -> Result<()> {
@@ -55,6 +57,9 @@ pub(super) fn exercise(root: &Path, mode: &str) -> Result<()> {
         .arg(std::env::current_exe()?)
         .arg(name.split_once("::").unwrap().1)
         .arg(mode);
+    if mode == "after-exit" {
+        handshake::HOLD.store(true, Ordering::SeqCst);
+    }
     let start = Instant::now();
     let result = thread::scope(|scope| {
         scope.spawn(|| {
@@ -63,14 +68,12 @@ pub(super) fn exercise(root: &Path, mode: &str) -> Result<()> {
                 thread::sleep(Duration::from_millis(1));
             }
             if mode == "after-exit" {
-                let pid = fs::read_to_string(root.join("launcher")).unwrap();
-                let stat = format!("/proc/{}/stat", pid.trim());
-                while Path::new(&stat).exists() {
+                // Interrupt only after the waiter has read the launcher's
+                // status. The hold keeps the normal 100 ms wait open.
+                while !handshake::REPORTED.load(Ordering::SeqCst) {
                     assert!(start.elapsed() < Duration::from_secs(3));
                     thread::sleep(Duration::from_millis(1));
                 }
-                // Give the parent time to consume the reported status.
-                thread::sleep(Duration::from_millis(30));
             }
             interrupt_parent();
             CmdLineRunner::kill_all(SIGINT);

@@ -151,7 +151,7 @@ fn run_foreground(
                         "Deferring cleanup of {} until the last flake worker exits",
                         dir.path.display()
                     );
-                    return Ok(status);
+                    return launched(status);
                 }
                 Err(error) => warn!("Could not start flake cleanup helper: {error}"),
             }
@@ -160,14 +160,23 @@ fn run_foreground(
             "Could not confirm flake worker exit ({err}), keeping {} and its running marker",
             dir.path.display()
         );
-        return Ok(status);
+        // The supervisor can report a failed spawn and then die before its
+        // completion byte. That keeps the files, but the error still applies.
+        return launched(status);
     }
     dir.retained = false;
     running.finish()?;
     #[cfg(target_os = "linux")]
+    child.wait()?;
+    launched(status)
+}
+
+// On Linux the supervisor reports a failed spawn as a negative errno in
+// place of the app's wait status, which is never negative.
+fn launched(status: ExitStatus) -> Result<ExitStatus> {
+    #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::ExitStatusExt;
-        child.wait()?;
         if status.into_raw() < 0 {
             return Err(io::Error::from_raw_os_error(-status.into_raw()).into());
         }

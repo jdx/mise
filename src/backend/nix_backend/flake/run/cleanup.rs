@@ -148,9 +148,15 @@ fn reap() -> Result<()> {
     };
     check()?;
     // Anchor recursive deletion to the original directory even during a
-    // concurrent rename. Only remove the now empty prefix by name.
+    // concurrent rename. Only remove the now empty prefix by name. A worker
+    // can leave a socket or FIFO here, which remove_all would skip.
     for entry in fs::read_dir("/proc/self/fd/1")? {
-        crate::file::remove_all(entry?.path())?;
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            crate::file::remove_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
     }
     check()?;
     fs::remove_dir(prefix)?;
@@ -230,19 +236,29 @@ mod tests {
     #[test]
     fn handoff_requires_last_writer_and_original_objects() -> Result<()> {
         for mode in ["normal", "lost", "crash", "prefix", "marker", "forged"] {
-            let root = tempfile::Builder::new()
+            let tmp = tempfile::Builder::new()
                 .permissions(fs::Permissions::from_mode(0o700))
                 .tempdir()?;
-            let runtime = Runtime::open(root.path(), "test")?;
-            let mut dir = Prefix::new(root.path(), &runtime.lease)?;
+            // The helper binds the resolved paths it sees through /proc.
+            // Resolve a symlinked TMPDIR once, as the lock handoff test does.
+            let root = tmp.path().canonicalize()?;
+            let runtime = Runtime::open(&root, "test")?;
+            let mut dir = Prefix::new(&root, &runtime.lease)?;
             let running = runtime.lease.before_launch()?;
             let marker = running.handoff()?.0.to_path_buf();
             let path = dir.path.clone();
-            let outside = root.path().join("untouched");
+            let outside = root.as_path().join("untouched");
             fs::write(&outside, "test")?;
             fs::create_dir(path.join("r"))?;
             symlink(&outside, path.join("r/link"))?;
             fs::set_permissions(path.join("r"), fs::Permissions::from_mode(0o555))?;
+            // Special files directly in the prefix need an unlink too.
+            {
+                use nix::sys::stat::{Mode, SFlag, mknod};
+                for (name, kind) in [("fifo", SFlag::S_IFIFO), ("socket", SFlag::S_IFSOCK)] {
+                    mknod(&path.join(name), kind, Mode::S_IRWXU, 0)?;
+                }
+            }
             dir.retained = true;
             let (reader, first) = io::pipe()?;
             let mut last = first.try_clone()?;
@@ -262,7 +278,7 @@ mod tests {
                 }
                 command.spawn()?
             } else {
-                let guard = roots::NixRoot::test_guard(root.path(), root.path())?;
+                let guard = roots::NixRoot::test_guard(root.as_path(), root.as_path())?;
                 defer(reader, pin(&path)?, &path, &running, &guard)?
             };
             drop(running);
@@ -274,12 +290,12 @@ mod tests {
             match mode {
                 "crash" => helper.kill()?,
                 "prefix" => {
-                    fs::rename(&path, root.path().join("original"))?;
+                    fs::rename(&path, root.as_path().join("original"))?;
                     fs::DirBuilder::new().mode(0o700).create(&path)?;
                     fs::write(path.join("replacement"), "test")?;
                 }
                 "marker" => {
-                    fs::rename(&marker, root.path().join("original"))?;
+                    fs::rename(&marker, root.as_path().join("original"))?;
                     fs::write(&marker, "replacement")?;
                 }
                 _ => {}
@@ -289,13 +305,13 @@ mod tests {
             }
             drop(last);
             assert_eq!(helper.wait()?.success(), mode == "normal", "{mode}");
-            File::open(root.path())?.try_lock()?;
+            File::open(root.as_path())?.try_lock()?;
             assert_eq!(marker.exists(), mode != "normal");
             assert_eq!(path.exists(), mode != "normal");
             assert_eq!(fs::read(&outside)?, b"test");
             if mode == "prefix" {
                 assert!(path.join("replacement").exists());
-                assert!(root.path().join("original/r/link").exists());
+                assert!(root.as_path().join("original/r/link").exists());
             }
             if mode == "marker" {
                 assert_eq!(fs::read(&marker)?, b"replacement");

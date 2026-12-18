@@ -404,3 +404,20 @@ fn replay_keeps_store_leased_until_command_or_build_finishes() -> Result<()> {
     crate::file::remove_all(root)?;
     Ok(())
 }
+
+// A launch error reported before the supervisor's completion byte must not
+// reach the CLI as an exit status, even when the files are kept.
+#[cfg(target_os = "linux")]
+#[test]
+fn launch_errors_are_not_exit_statuses() {
+    use std::os::unix::process::ExitStatusExt;
+    let err = launched(ExitStatus::from_raw(-nix::libc::ENOENT)).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<io::Error>().map(io::Error::kind),
+        Some(io::ErrorKind::NotFound)
+    );
+    assert_eq!(
+        launched(ExitStatus::from_raw(42 << 8)).unwrap().code(),
+        Some(42)
+    );
+}

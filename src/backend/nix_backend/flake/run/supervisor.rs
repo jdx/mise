@@ -114,17 +114,45 @@ impl Workers {
                     (&self.reader).read_exact(&mut raw)?;
                     let status = ExitStatus::from_raw(i32::from_ne_bytes(raw));
                     reported = Some((status, Instant::now() + Duration::from_millis(100)));
+                    handshake::reported();
                 }
                 let Some((status, until)) = reported else {
                     return Ok(None);
                 };
                 let complete = super::workers::closed(self.reader.as_raw_fd(), 0)?;
-                Ok(
-                    (complete || (Instant::now() >= until && !mise_util::cancel::is_cancelled()))
-                        .then_some(status),
-                )
+                let elapsed = Instant::now() >= until && !handshake::held();
+                Ok((complete || (elapsed && !mise_util::cancel::is_cancelled())).then_some(status))
             },
             super::sandbox::kill_foreground_children,
         )
     }
+}
+
+/// Test handshake for an interrupt inside the normal 100 ms wait. Each
+/// interrupt case runs in its own disposable process.
+#[cfg(test)]
+pub(super) mod handshake {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Set by a test to keep the waiter from completing normally.
+    pub(in super::super) static HOLD: AtomicBool = AtomicBool::new(false);
+    /// Set once the waiter has read the launcher's status.
+    pub(in super::super) static REPORTED: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn held() -> bool {
+        HOLD.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn reported() {
+        REPORTED.store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg(not(test))]
+mod handshake {
+    pub(super) fn held() -> bool {
+        false
+    }
+
+    pub(super) fn reported() {}
 }
