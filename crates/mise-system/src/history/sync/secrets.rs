@@ -57,6 +57,16 @@ fn ends_value(rest: &str) -> bool {
     rest.chars().next().is_none_or(char::is_whitespace)
 }
 
+/// Whether a quoted value opens with a template expression followed directly by
+/// `/`, which makes it a path. A value that merely starts with an expression
+/// (`"{{ user }}:secret"`) is not.
+fn starts_with_templated_path(value: &str) -> bool {
+    value
+        .strip_prefix("{{")
+        .and_then(|rest| rest.split_once("}}"))
+        .is_some_and(|(_, after)| after.starts_with('/'))
+}
+
 /// What `scan` found in a line.
 enum Scan {
     Flagged,
@@ -89,6 +99,10 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
             continue;
         }
         let text = value.as_str();
+        if found.name("bare").is_none() && starts_with_templated_path(text) {
+            // `"{{ data_dir }}/ca.key"` is a path, as `"/etc/ca.key"` is
+            continue;
+        }
         if found.name("bare").is_some() && text.chars().count() < 8 {
             // too short to be a secret on its own, as before the pattern spanned `;`
             continue;
@@ -282,12 +296,16 @@ mod tests {
             "secret = 'abcdefgh'",
             "DB_PASSWORD=\"correct horse battery staple\"",
             "token: 'two words here'",
+            r#"password: "{{ user }}:hunter2hunter2""#,
+            r#"ca_key: "{{ a }}x/abcdefgh""#,
         ] {
             assert!(suspicious(line, &[]), "{line}");
         }
         for line in [
             "keybind = ctrl+shift+c=copy_to_clipboard",
             "export EDITOR=nvim",
+            r#"  ca_key: "{{ data_dir }}/ca.key""#,
+            "ssl_key: '{{ data_dir }}/ca.key'",
             "export GITHUB_TOKEN=$(gh auth token)",
             "export API_KEY=$API_KEY_FILE",
             "export API_KEY=",
