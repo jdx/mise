@@ -250,7 +250,8 @@ pub(crate) struct Upgrade {
     /// All upgrades go into one pull request. A later run force-pushes the same
     /// branch and rewrites the open pull request instead of opening another.
     /// A run that changes nothing closes the pull request mise opened once
-    /// every file its commit changed is the same on the base branch. A branch
+    /// every file its commit changed is the same on the base branch, unless
+    /// the pull request also carries commits the base lacks. A branch
     /// whose tip is not mise's own commit, such as a fix someone pushed or an
     /// amended commit with changed files, is left alone until it is deleted.
     /// An amend that changes only the message is replaced.

@@ -112,7 +112,8 @@ pub(super) struct DepsUpgrade {
     ///
     /// A later run force-pushes the branch and updates the pull request. A run
     /// that changes nothing closes the pull request mise opened once every
-    /// file its commit changed is the same on the base branch. A branch whose tip
+    /// file its commit changed is the same on the base branch, unless the pull
+    /// request also carries commits the base lacks. A branch whose tip
     /// is not mise's own commit, such as an amend with changed files, is left
     /// alone until it is deleted. An amend that changes only the message is
     /// replaced.

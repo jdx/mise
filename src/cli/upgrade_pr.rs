@@ -2264,11 +2264,15 @@ impl GitRepo {
         if files.is_empty() {
             return Ok(true);
         }
+        // Without a diff driver or text conversion from the checkout's
+        // config or attributes, which could call different contents equal.
         let mut cmd = self.cmd();
         cmd.args([
             "--literal-pathspecs",
             "diff",
             "--quiet",
+            "--no-ext-diff",
+            "--no-textconv",
             "--no-renames",
             base,
             tip,
