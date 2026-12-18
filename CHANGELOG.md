@@ -1,5 +1,40 @@
 # Changelog
 
+## [2026.12.12](https://github.com/jdx/mise/releases/tag/v2026.12.12) - 2026-12-18
+
+### 🚀 Features
+
+- **(deps)** update GitHub Actions with arbitre by @jdx in [#17059](https://github.com/jdx/mise/pull/17059)
+- **(doctor)** report installed tools that differ from mise.lock by @jdx in [#17010](https://github.com/jdx/mise/pull/17010)
+- **(lock)** record windows install trees for every backend by @jdx in [#17029](https://github.com/jdx/mise/pull/17029)
+- **(skills)** bump [skills] versions with --bump by @jdx in [#17052](https://github.com/jdx/mise/pull/17052)
+
+### 🐛 Bug Fixes
+
+- **(dotfiles)** keep the recorded executable bit when saving on Windows by @jdx in [#17028](https://github.com/jdx/mise/pull/17028)
+- **(dotfiles)** ignore stale permissions in ancestor manifests when adopting by @jdx in [#17027](https://github.com/jdx/mise/pull/17027)
+- **(github)** ask api.github.com when a firewall blocks mise-versions with an HTML 403 by @jdx in [#17037](https://github.com/jdx/mise/pull/17037)
+- **(lock)** confirm tree digests on tool@version installs by @jdx in [#17031](https://github.com/jdx/mise/pull/17031)
+- **(lock)** refresh an http tool's lockfile entry when its url changes by @jdx in [#17045](https://github.com/jdx/mise/pull/17045)
+- **(vfox)** use a UTF-8 code page on Windows so plugins can open non-ASCII paths by @jdx in [#17058](https://github.com/jdx/mise/pull/17058)
+
+### 🎨 Styling
+
+- format the arbitre deprecation test by @jdx in [#17036](https://github.com/jdx/mise/pull/17036)
+
+### 🧪 Testing
+
+- **(upgrade)** use hk in the registry-options bump e2e test by @jdx in [#17033](https://github.com/jdx/mise/pull/17033)
+
+### 📦 Aqua Registry Updates
+
+#### New Packages (4)
+
+- [`grafana-cold-storage/grafanactl`](https://github.com/grafana-cold-storage/grafanactl)
+- [`robosled/robosled`](https://github.com/robosled/robosled)
+- [`shuntman/shuntman`](https://github.com/shuntman/shuntman)
+- [`valkey-io/valkey`](https://github.com/valkey-io/valkey)
+
 ## [2026.12.11](https://github.com/jdx/mise/releases/tag/v2026.12.11) - 2026-12-17
 
 ### 🚀 Features
