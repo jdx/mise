@@ -931,18 +931,29 @@ where
                 );
                 repo.set_state(pull.number, "closed").await?;
                 // GitHub cannot make the close depend on the branch tips, so
-                // look again: a commit pushed meanwhile reopens it.
-                if unchanged(git)? {
-                    let body = CLOSE_COMMENT
-                        .replace("{base}", &target.base)
-                        .replace("{commit}", &base);
-                    repo.comment(pull.number, &body).await?;
-                } else {
-                    warn!(
-                        "{} changed while its pull request was being closed, so #{} was reopened",
-                        target.branch, pull.number
-                    );
-                    repo.set_state(pull.number, "open").await?;
+                // look again: a commit pushed meanwhile reopens it. So does a
+                // failed look, since a later run only finds open ones.
+                match unchanged(git) {
+                    Ok(true) => {
+                        let body = CLOSE_COMMENT
+                            .replace("{base}", &target.base)
+                            .replace("{commit}", &base);
+                        repo.comment(pull.number, &body).await?;
+                    }
+                    Ok(false) => {
+                        warn!(
+                            "{} changed while its pull request was being closed, so #{} was reopened",
+                            target.branch, pull.number
+                        );
+                        repo.set_state(pull.number, "open").await?;
+                    }
+                    Err(err) => {
+                        repo.set_state(pull.number, "open").await?;
+                        return Err(err.wrap_err(format!(
+                            "could not check {} after closing #{}, so it was reopened",
+                            target.branch, pull.number
+                        )));
+                    }
                 }
             }
         }
