@@ -196,10 +196,12 @@ fn remove_abandoned(mut pending: gc::GroupJournal, receipt: &Path) -> Result<()>
     directory.try_lock()?;
     pending.check_directory(&directory.metadata()?)?;
     pending.check_directory(&root.symlink_metadata()?)?;
-    let marked = has_group_marker(root, receipt)?;
     // A reservation that never registered anything may hold a partial
-    // payload without its marker. Its journal still pins the directory.
+    // payload and a missing or half-written marker. Its journal pins the
+    // directory, so the marker is not needed as evidence. A registered
+    // reservation's marker was synced before the first registration.
     let unregistered = pending.unregistered();
+    let marked = !unregistered && has_group_marker(root, receipt)?;
     ensure!(
         marked || unregistered || (pending.detached() && root.read_dir()?.next().is_none()),
         "missing pending Nix package group marker"

@@ -711,6 +711,12 @@ fn next_install_retires_a_reservation_that_never_registered() -> Result<()> {
         gc::reserve_group(&abandoned, &journal)?;
         fs::create_dir(abandoned.join("0"))?;
         fs::write(abandoned.join("0/partial"), b"payload")?;
+        // The marker write itself was cut short.
+        let receipt = case.receipt.as_os_str().as_encoded_bytes();
+        fs::write(
+            abandoned.join(".mise-package"),
+            &receipt[..receipt.len() / 2],
+        )?;
         // The journal keeps the name reserved and the group pending.
         assert!(pending_name(&abandoned)?);
         assert!(!ready(case.parent, &case.fixture.group)?);
