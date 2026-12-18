@@ -63,12 +63,15 @@ fn ends_value(rest: &str) -> bool {
 /// backticks inside an expression open string literals, so a `}}` or the outer
 /// quote in one does not end anything. A value that merely starts with an
 /// expression (`"{{ user }}:secret"`) is not a path. A backslash or a block or
-/// comment tag makes the closing quote uncertain, so those are not exempt.
-fn templated_path_end(from_value: &str, quote: char) -> Option<usize> {
+/// comment tag makes the closing quote uncertain, so those are not exempt. The
+/// flag says a literal of 8 or more characters that is not a path sits in an
+/// expression: it may be the secret, so only approving the whole value clears it.
+fn templated_path_end(from_value: &str, quote: char) -> Option<(usize, bool)> {
     if !from_value.starts_with("{{") {
         return None;
     }
     let mut first_expression_end = None;
+    let mut long_literal = false;
     let mut at = 0;
     while let Some(rest) = from_value.get(at..).filter(|rest| !rest.is_empty()) {
         if rest.starts_with("{{") {
@@ -83,9 +86,7 @@ fn templated_path_end(from_value: &str, quote: char) -> Option<usize> {
                     Some(open) if c == open => {
                         // a long literal that is not a path may be the secret itself
                         let body = &from_value[literal_start..at];
-                        if body.chars().count() >= 8 && !body.starts_with(['/', '~']) {
-                            return None;
-                        }
+                        long_literal |= body.chars().count() >= 8 && !body.starts_with(['/', '~']);
                         literal = None;
                     }
                     // the outer quote inside another kind of literal: where the value
@@ -110,7 +111,9 @@ fn templated_path_end(from_value: &str, quote: char) -> Option<usize> {
         let c = rest.chars().next()?;
         if c == quote {
             let path_start = first_expression_end?;
-            return from_value[path_start..].starts_with('/').then_some(at);
+            return from_value[path_start..]
+                .starts_with('/')
+                .then_some((at, long_literal));
         }
         if c == '\\' || rest.starts_with("{%") || rest.starts_with("{#") {
             return None;
@@ -204,15 +207,15 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
             None
         } else {
             templated_path_end(&line[value.start()..], quote)
-                .map(|close| value.start()..value.start() + close)
-                .filter(|path| !glued_to_value(&line[path.end..], structured))
+                .map(|(close, long)| (value.start()..value.start() + close, long))
+                .filter(|(path, _)| !glued_to_value(&line[path.end..], structured))
         };
-        if let Some(path) = templated {
+        if let Some((path, long_literal)) = templated {
             // `"{{ data_dir }}/ca.key"` is a path, as `"/etc/ca.key"` is. A
             // value approved whole stands; otherwise judge what is inside it,
             // which the match may have cut short.
             let inside = &line[path.clone()];
-            if approved(inside) || !suspicious(inside, allowed) {
+            if approved(inside) || (!long_literal && !suspicious(inside, allowed)) {
                 // judged whole, token formats inside included
                 covered.push(path);
             } else {
@@ -447,6 +450,14 @@ mod tests {
         assert!(suspicious(line, &[]));
         let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789".to_string();
         assert!(!suspicious(line, &[token]));
+    }
+
+    #[test]
+    fn an_approved_template_with_a_long_literal_is_accepted() {
+        let value = r#"{{ d }}/{{ p | default(value="production") }}/ca.key"#;
+        let line = format!(r#"ca_key: "{value}""#);
+        assert!(suspicious(&line, &[]));
+        assert!(!suspicious(&line, &[value.to_string()]));
     }
 
     #[test]
