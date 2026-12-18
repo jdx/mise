@@ -74,17 +74,28 @@ fn templated_path_end(from_value: &str, quote: char) -> Option<usize> {
         if rest.starts_with("{{") {
             at += 2;
             let mut literal: Option<char> = None;
+            let mut literal_start = 0;
             loop {
                 let rest = from_value.get(at..)?;
                 let c = rest.chars().next()?;
                 match literal {
                     _ if c == '\\' => return None,
-                    Some(open) if c == open => literal = None,
+                    Some(open) if c == open => {
+                        // a long literal that is not a path may be the secret itself
+                        let body = &from_value[literal_start..at];
+                        if body.chars().count() >= 8 && !body.starts_with(['/', '~']) {
+                            return None;
+                        }
+                        literal = None;
+                    }
                     // the outer quote inside another kind of literal: where the value
                     // ends is a matter of which parser reads the line
                     Some(_) if c == quote => return None,
                     Some(_) => {}
-                    None if matches!(c, '"' | '\'' | '`') => literal = Some(c),
+                    None if matches!(c, '"' | '\'' | '`') => {
+                        literal = Some(c);
+                        literal_start = at + 1;
+                    }
                     None if rest.starts_with("}}") => {
                         at += 2;
                         break;
@@ -380,6 +391,7 @@ mod tests {
             r#"ca_key: "{{ d }}/x"=hunter2hunter2"#,
             r#"password: "{{ d }}/{{ e | f(a="b") }}"hunter2hunter2"#,
             r#"password: "{{ d | f(a=`x" hunter2hunter2 `) }}/y""#,
+            r#"password: "{{ d | default(value="hunter2hunter2") }}/y""#,
             r#"password: "{{ d | f(a=`}}`) }}:hunter2hunter2""#,
             r#"API_KEY="{{ d }}/x\" hunter2hunter2"#,
             r#"password: '{{ "}}" }}/x'hunter2hunter2"#,
