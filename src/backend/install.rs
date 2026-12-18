@@ -736,7 +736,8 @@ async fn keep_receipt_off_path<B: Backend + ?Sized>(
     // A later install of the same directory (an always-run postinstall): link the
     // commands the hook added. The directory stays as it is otherwise, so a shell
     // that already holds it on PATH keeps its commands.
-    if bins_dir.exists() {
+    // Anything already named so, a dangling link included, is not ours to touch.
+    if std::fs::symlink_metadata(&bins_dir).is_ok() {
         if install_tree::generated_bins_marked(&install_path)
             && let Some(entries) = top_level()
             // Only while the install is still nothing but executables: a script the
@@ -806,6 +807,11 @@ async fn keep_receipt_off_path<B: Backend + ?Sized>(
             .is_ok();
     if !marked {
         let _ = std::fs::remove_file(&marker);
-        let _ = file::remove_all(&bins_dir);
+        if let Err(err) = file::remove_all(&bins_dir) {
+            warn!(
+                "{}: could not remove the partial {MISE_BINS_DIR}: {err:#}",
+                tv.style()
+            );
+        }
     }
 }

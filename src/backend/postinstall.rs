@@ -196,8 +196,12 @@ pub(super) async fn run_postinstall_hook<B: Backend + ?Sized>(
     retain_path_entries(&tv_exact, &mut bin_paths);
     // A later install's hook finds a command it adds at the root: the links in
     // mise's generated `.mise-bins` are made after it runs.
-    if crate::install_tree::generated_bins_marked(&tv_exact.install_path()) {
-        bin_paths = vec![tv_exact.runtime_path()];
+    // Only for a directory mise made: the marker alone could come from the artifact.
+    let install_path = tv_exact.install_path();
+    if crate::install_tree::generated_bins_marked(&install_path)
+        && install_path.join(crate::backend::MISE_BINS_DIR).is_dir()
+    {
+        bin_paths.insert(0, tv_exact.runtime_path());
     }
     let mut path_env = PathEnv::new();
     for p in bin_paths {
