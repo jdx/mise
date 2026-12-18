@@ -122,10 +122,10 @@ fn github_listing_symlinks_and_submodules_are_retyped_by_mode() {
     retype_by_mode(
         ".github",
         [
-            (".github/ci.yml", "100644"),
-            (".github/link", "120000"),
-            (".github/sub", "160000"),
-            ("link", "120000"),
+            (".github/ci.yml".to_string(), "100644"),
+            (".github/link".to_string(), "120000"),
+            (".github/sub".to_string(), "160000"),
+            ("link".to_string(), "120000"),
         ]
         .into_iter(),
         &mut dir,
