@@ -645,11 +645,11 @@ fn is_packslip_instance(
             .is_file()
 }
 
-/// Whether the install has the `.mise-bins` mise generated: its marker, and a
-/// link for each top-level entry.
+/// Whether the install has the `.mise-bins` mise generated: its marker, and only
+/// links to top-level files (a later hook may have added files they do not cover).
 pub(crate) fn generated_bins_in(root: &Path) -> bool {
     generated_bins_marked(root)
-        && only_links_to_root_files(&root.join(crate::backend::MISE_BINS_DIR), root)
+        && every_entry_links_to_root(&root.join(crate::backend::MISE_BINS_DIR), root)
 }
 
 /// Whether `name` at the top of an install is one of mise's own files: a record
@@ -680,9 +680,6 @@ pub(crate) fn generated_bins_marked(root: &Path) -> bool {
 /// top-level file of the same name, which the digest records itself. Any other
 /// entry could put something unrecorded on PATH, so it is recorded too.
 fn only_links_to_root_files(dir: &Path, root: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
     // One link for each top-level entry that is not one of mise's own records
     // (the rule `keep_receipt_off_path` links by), no more and no fewer: mise makes
     // the directory only for an install of nothing but executables, and a link
@@ -700,7 +697,18 @@ fn only_links_to_root_files(dir: &Path, root: &Path) -> bool {
         (Ok(linked), Ok(top)) if !linked.is_empty() && linked == top => {}
         _ => return false,
     }
-    entries.flatten().all(|entry| {
+    every_entry_links_to_root(dir, root)
+}
+
+/// Whether the directory is not empty and each of its entries is a link to the
+/// top-level file of the same name. It need not cover every top-level file.
+fn every_entry_links_to_root(dir: &Path, root: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut any = false;
+    let all = entries.flatten().all(|entry| {
+        any = true;
         let path = entry.path();
         let Ok(target) = std::fs::read_link(&path) else {
             return false;
@@ -714,7 +722,8 @@ fn only_links_to_root_files(dir: &Path, root: &Path) -> bool {
         matches!((std::fs::canonicalize(&target), std::fs::canonicalize(&want)), (Ok(t), Ok(w)) if t == w)
             && std::fs::symlink_metadata(&want)
                 .is_ok_and(|meta| meta.file_type().is_file() || meta.file_type().is_symlink())
-    })
+    });
+    any && all
 }
 
 /// Whether `name`, at the top of an install, is one of mise's records of it.
