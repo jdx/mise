@@ -651,6 +651,14 @@ pub(crate) fn is_own_name(name: &std::ffi::OsStr) -> bool {
     name == crate::backend::MISE_BINS_DIR
         || name == GENERATED_BINS
         || MISE_RECORDS.iter().any(|record| name == *record)
+        // What a packslip install writes beside its files.
+        || [
+            crate::backend::packslip::STATEMENT_FILE,
+            crate::backend::packslip::SELECTED_ARTIFACT_FILE,
+            crate::backend::packslip::INSTANCE_FILE,
+        ]
+        .iter()
+        .any(|record| name == *record)
 }
 
 /// Whether the install's marker file holds mise's text. Only a regular file is
@@ -921,6 +929,13 @@ mod tests {
         assert_ne!(before, digest(root).unwrap());
         write(&root.join(".mise-data"), "x", 0o644);
         assert!(!is_own_name(std::ffi::OsStr::new(".mise-data")));
+        for packslip in [
+            crate::backend::packslip::STATEMENT_FILE,
+            crate::backend::packslip::SELECTED_ARTIFACT_FILE,
+            crate::backend::packslip::INSTANCE_FILE,
+        ] {
+            assert!(is_own_name(std::ffi::OsStr::new(packslip)), "{packslip}");
+        }
     }
 
     #[test]
