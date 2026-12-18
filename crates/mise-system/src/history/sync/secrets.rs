@@ -62,14 +62,12 @@ fn ends_value(rest: &str) -> bool {
 
 /// Where a quoted value that opens with a template expression followed directly
 /// by `/` ends: the offset of its closing `quote` in `from_value`. The value is
-/// read as plain text and `{{ ... }}` expressions, wherever they sit. Quotes or
-/// backticks inside an expression open string literals, so a `}}` or the outer
-/// quote in one does not end anything. A value that merely starts with an
-/// expression (`"{{ user }}:secret"`) is not a path. A backslash or a block or
-/// comment tag makes the closing quote uncertain, so those are not exempt. The
-/// flag says a literal of 8 or more characters that is not a path sits in an
-/// expression: it may be the secret, so only approving the whole value clears it.
-fn templated_path_end(from_value: &str, quote: char) -> Option<(usize, bool)> {
+/// plain text and `{{ ... }}` expressions, wherever they sit, and the
+/// expressions hold no string literals: a literal can carry the secret itself or
+/// hide where the value ends, so it is left to `history.allow_secret_values`. A
+/// value that merely starts with an expression (`"{{ user }}:secret"`) is not a
+/// path, and neither is one with a backslash or a block or comment tag.
+fn templated_path_end(from_value: &str, quote: char) -> Option<usize> {
     if !from_value.starts_with("{{") {
         return None;
     }
@@ -81,54 +79,30 @@ fn templated_path_end(from_value: &str, quote: char) -> Option<(usize, bool)> {
     }
     let from_value = &from_value[..limit];
     let mut first_expression_end = None;
-    let mut long_literal = false;
+    let mut in_expression = false;
     let mut at = 0;
     while let Some(rest) = from_value.get(at..).filter(|rest| !rest.is_empty()) {
-        if rest.starts_with("{{") {
-            at += 2;
-            let mut literal: Option<char> = None;
-            let mut literal_start = 0;
-            loop {
-                let rest = from_value.get(at..)?;
-                let c = rest.chars().next()?;
-                match literal {
-                    _ if c == '\\' || rest.starts_with("{%") || rest.starts_with("{#") => {
-                        return None;
-                    }
-                    Some(open) if c == open => {
-                        // a long literal that is not a path may be the secret itself
-                        let body = &from_value[literal_start..at];
-                        long_literal |= body.chars().count() >= 8 && !body.starts_with(['/', '~']);
-                        literal = None;
-                    }
-                    // the outer quote inside another kind of literal: where the value
-                    // ends is a matter of which parser reads the line
-                    Some(_) if c == quote => return None,
-                    Some(_) => {}
-                    None if matches!(c, '"' | '\'' | '`') => {
-                        literal = Some(c);
-                        literal_start = at + 1;
-                    }
-                    None if rest.starts_with("}}") => {
-                        at += 2;
-                        break;
-                    }
-                    None => {}
-                }
-                at += c.len_utf8();
+        let c = rest.chars().next()?;
+        if c == '\\' || matches!(c, '"' | '\'' | '`') && (in_expression || c == quote) {
+            if !in_expression && c == quote {
+                let path_start = first_expression_end?;
+                return from_value[path_start..].starts_with('/').then_some(at);
             }
-            first_expression_end.get_or_insert(at);
+            return None;
+        }
+        if rest.starts_with("{%") || rest.starts_with("{#") {
+            return None;
+        }
+        if !in_expression && rest.starts_with("{{") {
+            in_expression = true;
+            at += 2;
             continue;
         }
-        let c = rest.chars().next()?;
-        if c == quote {
-            let path_start = first_expression_end?;
-            return from_value[path_start..]
-                .starts_with('/')
-                .then_some((at, long_literal));
-        }
-        if c == '\\' || rest.starts_with("{%") || rest.starts_with("{#") {
-            return None;
+        if in_expression && rest.starts_with("}}") {
+            in_expression = false;
+            at += 2;
+            first_expression_end.get_or_insert(at);
+            continue;
         }
         at += c.len_utf8();
     }
@@ -198,6 +172,7 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
         // shell separator (`KEY=value;next`), but in structured text a `;` is
         // part of the value, so the capture is incomplete.
         let bare = found.name("bare").is_some();
+        let quote = line[..value.start()].chars().next_back().unwrap_or('"');
         let continues = if bare {
             let rest = &line[value.end()..];
             let tail = rest.trim_start();
@@ -214,25 +189,39 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
                         && !(structured && matches!(next, ',' | '}' | ']' | ')' | '#'))
                 })
         };
-        let quote = line[..value.start()].chars().next_back().unwrap_or('"');
+        // A templated value approved whole stands, however its inside reads.
+        let rest = &line[value.start()..];
+        if !bare
+            && allowed.iter().any(|whole| {
+                whole.starts_with("{{")
+                    && rest.strip_prefix(whole.as_str()).is_some_and(|after| {
+                        after.starts_with(quote) && !glued_to_value(after, structured)
+                    })
+            })
+        {
+            let whole = allowed
+                .iter()
+                .find(|whole| whole.starts_with("{{") && rest.starts_with(whole.as_str()));
+            if let Some(whole) = whole {
+                covered.push(value.start()..value.start() + whole.len());
+            }
+            continue;
+        }
         let templated = if bare {
             None
         } else {
-            templated_path_end(&line[value.start()..], quote)
-                .map(|(close, long)| (value.start()..value.start() + close, long))
-                .filter(|(path, _)| !glued_to_value(&line[path.end..], structured))
+            templated_path_end(rest, quote)
+                .map(|close| value.start()..value.start() + close)
+                .filter(|path| !glued_to_value(&line[path.end..], structured))
         };
-        if let Some((path, long_literal)) = templated {
-            // `"{{ data_dir }}/ca.key"` is a path, as `"/etc/ca.key"` is. A
-            // value approved whole stands; otherwise judge what is inside it,
-            // which the match may have cut short.
-            let inside = &line[path.clone()];
-            if approved(inside) || (!long_literal && !suspicious(inside, allowed)) {
-                // judged whole, token formats inside included
-                covered.push(path);
-            } else {
+        if let Some(path) = templated {
+            // `"{{ data_dir }}/ca.key"` is a path, as `"/etc/ca.key"` is. The
+            // match may have been cut short, so judge what is inside it.
+            if suspicious(&line[path.clone()], allowed) {
                 return Scan::Flagged;
             }
+            // judged whole, token formats inside included
+            covered.push(path);
             continue;
         }
         if bare && structured {
@@ -409,6 +398,8 @@ mod tests {
             r#"password: "{{ d | default(value="hunter2hunter2") }}/y""#,
             r##"password: "{{ d | f(a="{# hunter2 #}") }}/y""##,
             r#"password: "{{ d | f(a="{% hunter2 %}") }}/y""#,
+            r#"ca_key: "{{ 'hunter2' ~ 'hunter2' }}/x""#,
+            r#"ca_key: "{{ d | f(a='/hunter2hunter2') }}/x""#,
             r#"password: "{{ d | f(a=`}}`) }}:hunter2hunter2""#,
             r#"API_KEY="{{ d }}/x\" hunter2hunter2"#,
             r#"password: '{{ "}}" }}/x'hunter2hunter2"#,
@@ -421,9 +412,7 @@ mod tests {
             "keybind = ctrl+shift+c=copy_to_clipboard",
             "export EDITOR=nvim",
             r#"  ca_key: "{{ data_dir }}/ca.key""#,
-            r#"CA_KEY="{{ env.HOME | default(value="/tmp") }}/ca.key""#,
-            r#"CA_KEY="{{ d }}/{{ e | default(value="x") }}/ca.key""#,
-            r#"CA_KEY="{{ d | default(value=`a}}b`) }}/ca.key""#,
+            r#"CA_KEY="{{ d }}/{{ e | upper }}/ca.key""#,
             "ssl_key: '{{ data_dir }}/ca.key'",
             r#"export CA_KEY="{{ d }}/ca.key"&& run"#,
             r#"export CA_KEY="{{ d }}/ca.key">/dev/null"#,
@@ -467,11 +456,18 @@ mod tests {
     }
 
     #[test]
-    fn an_approved_template_with_a_long_literal_is_accepted() {
-        let value = r#"{{ d }}/{{ p | default(value="production") }}/ca.key"#;
-        let line = format!(r#"ca_key: "{value}""#);
-        assert!(suspicious(&line, &[]));
-        assert!(!suspicious(&line, &[value.to_string()]));
+    fn an_approved_template_with_literals_is_accepted() {
+        for value in [
+            r#"{{ d }}/{{ p | default(value="production") }}/ca.key"#,
+            r#"{{ d }}/{{ p | default(value="{# harmless #}") }}/ca.key"#,
+            r#"{{ d | f(a=`x}}y`) }}/ca.key"#,
+        ] {
+            let line = format!(r#"ca_key: "{value}""#);
+            assert!(suspicious(&line, &[]), "{line}");
+            assert!(!suspicious(&line, &[value.to_string()]), "{line}");
+            let glued = format!(r#"ca_key: "{value}"hunter2hunter2"#);
+            assert!(suspicious(&glued, &[value.to_string()]), "{glued}");
+        }
     }
 
     #[test]
