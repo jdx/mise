@@ -191,6 +191,19 @@ fn both_managed_roots_exclude_readers_and_uncertain_launches() -> Result<()> {
 }
 
 #[test]
+fn an_interrupted_tool_removal_does_not_block_cleanup() -> Result<()> {
+    let f = Fixture::new()?;
+    // Uninstall stopped after removing the owner marker but before the prefix.
+    let residue = f.short.join("a".repeat(super::super::ID_LEN));
+    fs::DirBuilder::new().mode(0o700).create(&residue)?;
+    assert_eq!(f.lock()?.managed[0].preview(&f.client, 1)?, 1);
+    // Any remaining entry still needs an ownership proof.
+    fs::write(residue.join("payload"), b"data")?;
+    assert!(f.lock().is_err());
+    Ok(())
+}
+
+#[test]
 fn refuses_foreign_roots_and_never_bootstraps() -> Result<()> {
     let f = Fixture::new()?;
     fs::write(f.short.join(".mise-data"), b"/foreign")?;

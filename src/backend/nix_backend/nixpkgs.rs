@@ -38,6 +38,10 @@ pub(crate) fn can_replay(hash: &str) -> Result<bool> {
 }
 
 impl Source {
+    // The local pair replaces the built-in pin for every nixpkgs evaluation:
+    // explicit MISE_NIX_INDEX=nixpkgs, automatic fallback after a hosted
+    // outage or miss, and lock replay. It comes from the user's environment
+    // and its hash is checked against the archive, never against PINS.
     fn configured() -> Result<Self> {
         ensure!(
             !Settings::safe_mode(),

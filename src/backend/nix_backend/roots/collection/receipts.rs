@@ -78,6 +78,12 @@ pub(super) fn scan(
 
         private(&path)?;
         if id(name, super::super::ID_LEN) {
+            // Uninstall removes the owner proof last, then the directory. An
+            // interruption between the two leaves an empty directory with no
+            // payload, owner or receipt, which counts the same as no prefix.
+            if path.read_dir()?.next().is_none() {
+                continue;
+            }
             let build = path.join(".mise-flake-build");
             if present(&build)? {
                 marker(&build)?;
