@@ -76,10 +76,13 @@ if (-not (Test-Path $PROFILE.CurrentUserAllHosts)) {
     New-Item -ItemType File -Path $PROFILE.CurrentUserAllHosts -Force | Out-Null
 }
 $activation = '(&mise activate pwsh) | Out-String | Invoke-Expression'
-if (-not (Select-String -Path $PROFILE.CurrentUserAllHosts -SimpleMatch $activation -Quiet)) {
+if (-not (Select-String -Path $PROFILE.CurrentUserAllHosts -Pattern '^\s*\(&mise activate pwsh\)' -Quiet)) {
     Add-Content $PROFILE.CurrentUserAllHosts "`n$activation"
 }
 ```
+
+If you added the activation line to `$PROFILE` earlier, remove it from there so
+mise is not activated twice.
 
 Windows PowerShell 5.1 and PowerShell 7 keep separate profile directories, so run
 this in each; see [PowerShell profiles](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_profiles).
