@@ -513,7 +513,16 @@ impl Context<'_> {
         }
         if let Some(message) = step.get("failure_message").and_then(Value::as_str) {
             warn!("{}", self.expand(message)?);
-        } else if !must_succeed && let Some(err) = &last_error {
+        } else if !must_succeed
+            && let Some(err) = &last_error
+            // killall and pkill exit nonzero when nothing matches, which is the
+            // normal case; only a command that could not run is worth a warning
+            && !matches!(
+                err.downcast_ref::<mise_util::errors::ProcessError>(),
+                Some(mise_util::errors::ProcessError::ScriptFailed(_, Some(status), _))
+                    if status.code().is_some()
+            )
+        {
             warn!(
                 "brew:{}: `terminate_process` {command} failed: {err:#}",
                 self.name
