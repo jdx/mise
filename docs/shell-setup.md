@@ -77,7 +77,7 @@ if (-not (Test-Path $PROFILE.CurrentUserAllHosts)) {
 }
 $activation = '(&mise activate pwsh) | Out-String | Invoke-Expression'
 if (-not (Select-String -Path $PROFILE.CurrentUserAllHosts -SimpleMatch $activation -Quiet)) {
-    Add-Content $PROFILE.CurrentUserAllHosts $activation
+    Add-Content $PROFILE.CurrentUserAllHosts "`n$activation"
 }
 ```
 

@@ -166,7 +166,7 @@ echo '~/.local/bin/mise activate fish | source' >> ~/.config/fish/config.fish
 
 ```powershell [PowerShell]
 if (-not (Test-Path $PROFILE.CurrentUserAllHosts)) { New-Item -ItemType File -Path $PROFILE.CurrentUserAllHosts -Force | Out-Null }
-Add-Content $PROFILE.CurrentUserAllHosts '(&mise activate pwsh) | Out-String | Invoke-Expression'
+Add-Content $PROFILE.CurrentUserAllHosts "`n(&mise activate pwsh) | Out-String | Invoke-Expression"
 ```
 
 :::
