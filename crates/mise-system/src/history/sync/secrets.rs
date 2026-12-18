@@ -80,6 +80,9 @@ fn templated_path_end(from_value: &str, quote: char) -> Option<usize> {
                 match literal {
                     _ if c == '\\' => return None,
                     Some(open) if c == open => literal = None,
+                    // the outer quote inside another kind of literal: where the value
+                    // ends is a matter of which parser reads the line
+                    Some(_) if c == quote => return None,
                     Some(_) => {}
                     None if matches!(c, '"' | '\'' | '`') => literal = Some(c),
                     None if rest.starts_with("}}") => {
@@ -376,6 +379,7 @@ mod tests {
             r#"API_KEY="{{ d }}/x",hunter2hunter2"#,
             r#"ca_key: "{{ d }}/x"=hunter2hunter2"#,
             r#"password: "{{ d }}/{{ e | f(a="b") }}"hunter2hunter2"#,
+            r#"password: "{{ d | f(a=`x" hunter2hunter2 `) }}/y""#,
             r#"password: "{{ d | f(a=`}}`) }}:hunter2hunter2""#,
             r#"API_KEY="{{ d }}/x\" hunter2hunter2"#,
             r#"password: '{{ "}}" }}/x'hunter2hunter2"#,
@@ -390,7 +394,7 @@ mod tests {
             r#"  ca_key: "{{ data_dir }}/ca.key""#,
             r#"CA_KEY="{{ env.HOME | default(value="/tmp") }}/ca.key""#,
             r#"CA_KEY="{{ d }}/{{ e | default(value="x") }}/ca.key""#,
-            r#"CA_KEY="{{ d | default(value=`a"b`) }}/ca.key""#,
+            r#"CA_KEY="{{ d | default(value=`a}}b`) }}/ca.key""#,
             "ssl_key: '{{ data_dir }}/ca.key'",
             r#"export CA_KEY="{{ d }}/ca.key"&& run"#,
             r#"export CA_KEY="{{ d }}/ca.key">/dev/null"#,
