@@ -419,6 +419,24 @@ mkdir -p "$fixtures/broken/.mise/tasks"
   assert_fail_contains "MISE_EXPERIMENTAL=0 mise install --locked" "Error parsing task file"
 )
 
+# A broken root task include cannot hide a package script in a child
+# that inherits its whole config from the workspace.
+mkdir -p "$fixtures/broken-monorepo/"{.mise/tasks,app/.mise/tasks,worker}
+(
+  cd "$fixtures/broken-monorepo"
+  cat >mise.toml <<'TOML'
+monorepo_root = true
+[monorepo]
+config_roots = ["app", "worker"]
+TOML
+  echo '[invalid' >.mise/tasks/broken.toml
+  printf '#!/usr/bin/env bash\necho check\n' >app/.mise/tasks/check
+  chmod +x app/.mise/tasks/check
+  assert_succeed "mise install --monorepo --locked"
+  printf '#!/usr/bin/env bash\n#MISE packages = { test-lib = "*" }\necho check\n' >app/.mise/tasks/check
+  assert_fail_contains "mise install --monorepo --locked" "Error parsing task file"
+)
+
 # A local template selects a lock beside the child declaring the task.
 mkdir -p "$fixtures/inherited-template/child"
 (

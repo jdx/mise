@@ -47,6 +47,13 @@ assert_succeed "mise install --locked"
 assert_contains "mise x -- env" "PKG_CONFIG_PATH="
 assert_contains "mise run check" "inherited-check"
 
+# Inspecting an inherited task from a different project must use the
+# declaring project's lock, even when the child has its own packages.
+mkdir nested
+printf '[packages]\ntest-lib = "*"\n' >nested/mise.toml
+assert_contains "mise --cd nested pkg ls --task check" "conda:test-lib@1.0"
+assert_contains "mise --cd nested pkg why --task check test-lib" "Locked in"
+
 # A real task from another project cannot borrow this owner's trust.
 cp mise.dev.lock valid.lock
 awk '/^\[/ { copy = /task:sibling/ } copy { sub(/task:sibling/, "task:foreign"); print }' valid.lock >>mise.dev.lock

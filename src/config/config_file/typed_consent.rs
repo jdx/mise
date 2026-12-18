@@ -318,9 +318,15 @@ fn owned_by_user(path: &Path) -> bool {
     let (Ok(link), Ok(target)) = (path.symlink_metadata(), path.metadata()) else {
         return false;
     };
-    link.uid() == uid.as_raw()
-        && target.uid() == uid.as_raw()
-        && !writable_by_others(target.mode(), target.gid(), private_group(uid))
+    link.uid() == uid.as_raw() && metadata_owned_by_user(&target)
+}
+
+/// Check the opened file or directory itself without resolving its name again.
+#[cfg(unix)]
+pub(crate) fn metadata_owned_by_user(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let uid = nix::unistd::geteuid();
+    meta.uid() == uid.as_raw() && !writable_by_others(meta.mode(), meta.gid(), private_group(uid))
 }
 
 /// Whether a file or directory with permission bits `mode` and group `gid` may be written by an

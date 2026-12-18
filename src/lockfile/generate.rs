@@ -348,6 +348,11 @@ pub fn is_current(
             return Ok(false);
         }
         let backend = tv.backend()?;
+        // The signed catalog can supersede either a pin or an unsupported
+        // target. Let the async resolver check it before reusing either.
+        if backend.get_type() == BackendType::Nix {
+            return Ok(false);
+        }
         let stored_backend = ba.stored_full();
         let specifier = tv.request.version();
         let mut covered: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
@@ -1441,8 +1446,11 @@ pub async fn generate(
             .and_then(|info| reused_resolution(info, &tv.version))
             .filter(|info| conda_deps_reusable(previous, &platform.to_key(), info))
             .filter(|info| {
+                // As in is_current, resolve Nix through the selected catalog.
+                // Online hosted requests must refresh even a warm shard.
                 tv.backend().is_ok_and(|backend| {
-                    names_configured_url(backend.as_ref(), &tv, &platform, info)
+                    backend.get_type() != BackendType::Nix
+                        && names_configured_url(backend.as_ref(), &tv, &platform, info)
                         && !needs_install_tree(backend.as_ref(), &tv, &platform, info)
                 })
             });

@@ -118,7 +118,7 @@ async fn base_task_variant(view: &Arc<Config>, edited: &Task) -> Result<Option<T
             owner.config_root()
         }
     };
-    let tasks = crate::config::load_tasks_in_dir(view, &root, &view.config_files).await?;
+    let tasks = view.base_package_tasks_in_dir(&root).await?;
     let mut task = tasks
         .into_iter()
         .find(|t| t.name == edited.name && t.config_source == edited.config_source);

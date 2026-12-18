@@ -1,5 +1,5 @@
 use super::{NativeLock, Scope, ensure_enabled};
-use crate::config::Config;
+use crate::config::{Config, SettingsExt};
 use crate::lock_file::LockFile;
 use crate::lockfile::Lockfile;
 use crate::platform::Platform;
@@ -32,6 +32,8 @@ pub struct Change {
 #[derive(Default)]
 pub struct Plan {
     pub changes: Vec<Change>,
+    // Only a full local lock has a complete view of the project's tasks.
+    retired: Option<(std::path::PathBuf, super::NativeLocks)>,
 }
 
 fn distinct_targets<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Result<()> {
@@ -56,9 +58,55 @@ impl Plan {
         mode: Mode,
         before_date: Option<jiff::Timestamp>,
     ) -> Result<Self> {
-        distinct_targets(scopes.iter().map(|scope| scope.path.as_path()))?;
+        Self::default()
+            .resolve_scopes(config, scopes, mode, before_date, Default::default())
+            .await
+    }
+
+    /// Only the current project's own inherited local lock is in scope.
+    /// Shared monorepos and partial lock commands may omit whole projects.
+    pub async fn prepare_lock(
+        config: &Config,
+        scopes: Vec<Scope>,
+        before_date: Option<jiff::Timestamp>,
+    ) -> Result<Self> {
         let mut views = super::LockViews::default();
-        let mut changes = Vec::new();
+        let mut plan = Self::default();
+        if scopes.iter().any(|s| s.local && !s.global)
+            && crate::config::Settings::get().lockfile_auto_prune
+            && !crate::config::Settings::safe_mode()
+            && config.monorepo_lockfile_root().is_none()
+            && let Some(project) = Scope::project_for_lock(config, false, true)?
+            && scopes
+                .iter()
+                .any(|s| s.local && !s.global && s.path == project.path && s.id == project.id)
+        {
+            let active = scopes
+                .iter()
+                .filter(|s| s.path == project.path)
+                .map(|s| s.id.as_str())
+                .collect();
+            if let Some((view, retired)) =
+                Lockfile::inherited_local_relock(config, &project.path, &active)?
+            {
+                views.0.insert(project.path.clone(), view);
+                plan.retired = Some((project.path, retired));
+            }
+        }
+        plan.resolve_scopes(config, scopes, Mode::Sync, before_date, views)
+            .await
+    }
+
+    async fn resolve_scopes(
+        mut self,
+        config: &Config,
+        scopes: Vec<Scope>,
+        mode: Mode,
+        before_date: Option<jiff::Timestamp>,
+        mut views: super::LockViews,
+    ) -> Result<Self> {
+        distinct_targets(scopes.iter().map(|scope| scope.path.as_path()))?;
+        let changes = &mut self.changes;
         for scope in scopes {
             ensure_enabled()?;
             let file = views.read(config, &scope.path)?;
@@ -114,7 +162,7 @@ impl Plan {
                 records,
             });
         }
-        Ok(Self { changes })
+        Ok(self)
     }
 
     pub async fn install(&self) -> Result<()> {
@@ -152,6 +200,25 @@ impl Plan {
     /// Update the migrated lock in memory, before publishing any tool changes.
     pub fn apply_to(&self, path: &Path, file: &mut Lockfile) -> Result<bool> {
         let mut changed = false;
+        if let Some((target, retired)) = &self.retired
+            && target == path
+        {
+            for (platform, stale) in retired {
+                let groups = file
+                    .native_packages_mut()
+                    .get_mut(platform)
+                    .ok_or_else(|| eyre::eyre!("native package lock changed concurrently"))?;
+                for (id, expected) in stale {
+                    ensure!(
+                        groups.get(id) == Some(expected),
+                        "native package lock changed concurrently in {}",
+                        path.display()
+                    );
+                    groups.remove(id);
+                }
+                changed = true;
+            }
+        }
         for change in self
             .changes
             .iter()

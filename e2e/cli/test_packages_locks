@@ -104,6 +104,27 @@ assert_succeed "env MISE_ENV=prod mise --cd envs lock --local"
 assert_contains "cat envs/mise.prod.local.lock" "app/project"
 assert_not_contains "cat envs/mise.prod.local.lock" "example"
 
+# Drop removed project groups when the shared lock is first written.
+mkdir -p migration/removed migration/retained
+printf '[packages]\ntest-lib = "*"\n' >migration/removed/mise.toml
+printf '[packages]\nexample = "*"\n' >migration/retained/mise.toml
+assert_succeed "mise --cd migration/removed lock"
+assert_succeed "mise --cd migration/retained lock"
+assert_contains "cat migration/removed/mise.lock" "lockfile_version = 7"
+assert_contains "cat migration/removed/mise.lock" "test-lib"
+: >migration/removed/mise.toml
+cat >migration/mise.toml <<'TOML'
+monorepo_root = true
+[monorepo]
+lockfile = true
+config_roots = ["removed", "retained"]
+TOML
+assert_fail "test -f migration/mise.lock"
+assert_succeed "mise --cd migration lock"
+assert_contains "cat migration/mise.lock" "retained/project"
+assert_not_contains "cat migration/mise.lock" "removed/project"
+assert_succeed "mise --cd migration lock --check"
+
 mkdir -p mono/.mise/conf.d mono/packages/api
 : >mono/packages/api/mise.toml
 cat >mono/mise.toml <<'TOML'

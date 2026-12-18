@@ -5,7 +5,7 @@ detect_platform
 if [[ $MISE_PLATFORM != linux-x64 ]]; then
   exit 0
 fi
-export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1
+export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1 MISE_NIX_INDEX=embedded
 MISE_NIX_ROOT=$(mktemp -d "$(dirname "$HOME")/n.XXXXXXXX")
 export MISE_NIX_ROOT
 # The test harness removes its sandbox. Restore write access to the
@@ -46,3 +46,14 @@ assert_contains "ls '$MISE_NIX_ROOT/store'" "jq-1.8.2-bin"
 mise install --locked
 assert "mise x -- jq -n '6 * 7'" "42"
 assert_contains "mise implode --dry-run 2>&1" "Leaving the custom Nix store"
+
+# After removal a postuninstall hook can reinstall this exact version.
+cat >mise.toml <<'TOML'
+[tools]
+"nix:jq" = { version = "1.8.2", postuninstall = 'mise install --locked >reinstalled.log 2>&1 && touch reinstalled' }
+TOML
+mise install --force --locked
+mise uninstall nix:jq@1.8.2
+assert_succeed "test -f reinstalled"
+assert_contains "mise x -- jq --version" "jq-1.8.2"
+assert "find '$MISE_NIX_ROOT' -maxdepth 1 -type d -name '??' | wc -l" "1"
