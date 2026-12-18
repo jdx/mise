@@ -518,8 +518,8 @@ mise upgrade --pr --dry-run --json
   pull requests on its `--` branches that its plan no longer has: the update
   landed, stopped being breaking, went to another group, or the group no longer
   separates them. One whose update landed closes. Before that, one closes
-  only when another of the group's pull requests now carries the same update
-  (the same version, or the breaking one) and published, and it holds only
+  only when another of the group's pull requests now carries its breaking update (or,
+  for a split with none, the same version of every update it makes) and published, and it holds only
   mise's commit for the group; an update the release age holds back, or that
   went to another group, stays open until it lands, even next to a smaller
   update of the same package. A branch whose commit mise made for another group is left alone, and

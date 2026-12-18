@@ -889,7 +889,7 @@ async fn publish_job(
     let updates = job
         .packages
         .iter()
-        .filter_map(|package| Some((package.name.clone(), package.to.clone()?)))
+        .filter_map(|package| Some((package.name.clone(), package.to.clone()?, package.breaking)))
         .collect();
     let opts = super::upgrade_pr::PrOptions {
         branch: Some(job.branch),

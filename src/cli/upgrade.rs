@@ -855,6 +855,23 @@ impl Upgrade {
             )
             .await
         };
+        if self.fail_unchecked {
+            // A tool that did not resolve has no version to check, so the
+            // outdated check leaves it out: count it as one it could not check.
+            // A lazy tool left unresolved on purpose still has its version.
+            let picked = |tools: Option<&[ToolArg]>, ba: &BackendArg| {
+                tools.is_some_and(|tools| tools.iter().any(|t| t.ba.as_ref() == ba))
+            };
+            for (ba, tvl) in &ts.versions {
+                if !picked(exclude_tools, ba)
+                    && (filter_tools.is_none() || picked(filter_tools, ba))
+                    && tvl.os_supported_requests().next().is_some()
+                    && tvl.os_supported_versions().next().is_none()
+                {
+                    checked.unchecked.push(ba.short.clone());
+                }
+            }
+        }
         let mut outdated = std::mem::take(&mut checked.outdated);
         let pin = self.pin || Settings::get().pin;
         // Naming a tool without a version (`mise upgrade node --bump --pin`) pins

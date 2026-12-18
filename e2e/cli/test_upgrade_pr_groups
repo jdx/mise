@@ -261,6 +261,14 @@ assert_contains "grep '\"PATCH\"' \"$API_LOG\" | grep '\"closed\"'" '/pulls/2'
 assert_not_contains "grep '\"PATCH\"' \"$API_LOG\" | grep '\"closed\"'" '/pulls/4'
 assert_empty "git status --porcelain"
 
+# A tool that does not resolve fails its group instead of being left out.
+sed 's/^dummy = "1.0.0"$/dummy = "prefix:99"/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+git commit -qam "ask for a dummy that does not exist"
+assert_fail_contains "mise upgrade --pr --group tools 2>&1" "could not check dummy for updates"
+git reset -q --hard HEAD~1
+assert_empty "git status --porcelain"
+
 # A provider with a plan command says which updates are breaking. With
 # breaking = "separate", each of those gets a pull request of its own.
 cat >plan.sh <<'SH'
@@ -312,7 +320,7 @@ plug 1.0"
 assert "git -C \"$REMOTE\" show mise/upgrade-mix--mix/plug:mix.exs" "ecto 1.0
 plug 2.0"
 assert "git -C \"$REMOTE\" log -1 --format=%s mise/upgrade-mix--mix/plug" "Update plug"
-assert_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-mix--mix/plug" "Mise-Upgrade-Update: plug -> 2.0
+assert_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-mix--mix/plug" "Mise-Upgrade-Update: plug -> 2.0 (breaking)
 Mise-Upgrade-Group: mix
 Mise-Upgrade-Branch: mise/upgrade-mix--mix/plug"
 assert_empty "git status --porcelain"
