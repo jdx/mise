@@ -165,17 +165,19 @@ echo '~/.local/bin/mise activate fish | source' >> ~/.config/fish/config.fish
 ```
 
 ```powershell [PowerShell]
-if (-not (Test-Path $PROFILE)) { New-Item -ItemType File -Path $PROFILE -Force | Out-Null }
-Add-Content $PROFILE '(&mise activate pwsh) | Out-String | Invoke-Expression'
+if (-not (Test-Path $PROFILE.CurrentUserAllHosts)) { New-Item -ItemType File -Path $PROFILE.CurrentUserAllHosts -Force | Out-Null }
+Add-Content $PROFILE.CurrentUserAllHosts "`n(&mise activate pwsh) | Out-String | Invoke-Expression"
 ```
 
 :::
 
 If a package manager installed mise, write `mise` in place of
 `~/.local/bin/mise`. With Homebrew, fish activates mise without this step.
+In PowerShell, define any custom `prompt` function before the activation line,
+including across profile files, or it replaces mise's prompt wrapper.
 [Shell setup](/shell-setup.html) covers Nushell, Xonsh, Elvish, Git Bash and
-cmd.exe, and has versions of these lines that do not add a duplicate when run
-twice.
+cmd.exe, and has versions of the Bash, Zsh and Fish lines that do not add a
+duplicate when run twice.
 
 Open a new terminal, then compare a directory inside the project with one
 outside it:

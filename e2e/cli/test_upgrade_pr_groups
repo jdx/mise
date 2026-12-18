@@ -1,0 +1,427 @@
+#!/usr/bin/env bash
+
+# With [upgrade_prs] in mise.toml, `mise upgrade --pr` opens one pull request
+# per group, each on its own branch: the tools a group takes, and the packages
+# of the dependency providers it names. A group that fails is reported and the
+# others still run, and a group with nothing left to update closes its stale
+# pull request. A stand-in for GitHub answers on loopback: the API, and git's
+# smart HTTP protocol for a local bare repository. The dummy backend offers
+# 1.0.0, 1.1.0, and 2.0.0.
+
+export MISE_LOCKFILE=1 MISE_EXPERIMENTAL=1
+export MISE_GITHUB_TOKEN=test-token GITHUB_TOKEN=test-token
+unset GITHUB_API_TOKEN MISE_GITHUB_ENTERPRISE_TOKEN
+API_LOG="$PWD/api.log"
+touch "$API_LOG"
+
+git init -q --bare -b main git/acme/app.git
+git -C git/acme/app.git config http.receivepack true
+REMOTE="$PWD/git/acme/app.git"
+
+start_http_server --handler - "$API_LOG" "$PWD/git" <<'PY'
+import http.server
+import json
+import os
+import subprocess
+import sys
+import urllib.parse
+
+LOG = sys.argv[1]
+GIT_ROOT = sys.argv[2]
+PULLS = []
+API = "/api/v3/repos/acme/app/pulls"
+ISSUES = "/api/v3/repos/acme/app/issues/"
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def send(self, status, body):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def record(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(length)) if length else None
+        with open(LOG, "a") as f:
+            f.write(json.dumps({"method": self.command, "path": self.path, "body": body}) + "\n")
+        return body
+
+    def git(self):
+        path, _, query = self.path.partition("?")
+        length = int(self.headers.get("Content-Length") or 0)
+        env = dict(
+            os.environ,
+            GIT_PROJECT_ROOT=GIT_ROOT,
+            GIT_HTTP_EXPORT_ALL="1",
+            REQUEST_METHOD=self.command,
+            PATH_INFO=path,
+            QUERY_STRING=query,
+            CONTENT_TYPE=self.headers.get("Content-Type", ""),
+            CONTENT_LENGTH=str(length),
+            HTTP_CONTENT_ENCODING=self.headers.get("Content-Encoding", ""),
+            GIT_PROTOCOL=self.headers.get("Git-Protocol", ""),
+            REMOTE_ADDR="127.0.0.1",
+        )
+        out = subprocess.run(
+            ["git", "http-backend"],
+            input=self.rfile.read(length),
+            env=env,
+            capture_output=True,
+        ).stdout
+        sep = b"\r\n\r\n" if b"\r\n\r\n" in out else b"\n\n"
+        head, _, data = out.partition(sep)
+        status, headers = 200, []
+        for line in head.decode().splitlines():
+            name, _, value = line.partition(":")
+            if name.lower() == "status":
+                status = int(value.split()[0])
+            else:
+                headers.append((name, value.strip()))
+        self.send_response(status)
+        for name, value in headers:
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path.startswith("/acme/app.git/"):
+            return self.git()
+        self.record()
+        if self.path.startswith(API + "?"):
+            query = urllib.parse.parse_qs(self.path.partition("?")[2])
+            head = query["head"][0].partition(":")[2]
+            base = query.get("base", [None])[0]
+            return self.send(
+                200,
+                [
+                    p
+                    for p in PULLS
+                    if p["state"] == "open"
+                    and p["head"] == head
+                    and base in (None, p["base"]["ref"])
+                ],
+            )
+        if self.path.startswith(API + "/"):
+            pull = PULLS[int(self.path.rsplit("/", 1)[1]) - 1]
+            base = pull["base"]["ref"] if isinstance(pull["base"], dict) else pull["base"]
+            count = subprocess.run(
+                ["git", "-C", f"{GIT_ROOT}/acme/app.git", "rev-list", "--count", f"refs/heads/{base}..refs/heads/{pull['head']}"],
+                capture_output=True, text=True,
+            ).stdout.strip()
+            return self.send(200, dict(pull, commits=int(count or 0)))
+        self.send(404, {"message": "Not Found"})
+
+    def do_POST(self):
+        if self.path.startswith("/acme/app.git/"):
+            return self.git()
+        body = self.record()
+        if self.path.startswith(ISSUES) and self.path.endswith("/comments"):
+            return self.send(201, {"body": body["body"]})
+        if self.path != API:
+            return self.send(404, {"message": "Not Found"})
+        number = len(PULLS) + 1
+        pull = dict(body, number=number, state="open", base={"ref": body["base"]})
+        pull["html_url"] = f"https://github.example/acme/app/pull/{number}"
+        PULLS.append(pull)
+        self.send(201, pull)
+
+    def do_PATCH(self):
+        body = self.record()
+        number = int(self.path.rsplit("/", 1)[1])
+        PULLS[number - 1].update(body)
+        self.send(200, PULLS[number - 1])
+PY
+
+mkdir project
+cd project || exit 1
+git init -q -b main
+git config user.email test@example.com
+git config user.name Test
+git remote add origin "http://127.0.0.1:$HTTP_PORT/acme/app.git"
+
+cat >mise.toml <<'TOML'
+[tools]
+dummy = "1.0.0"
+
+[deps.hex.upgrade]
+files = ["mix.lock"]
+run = '[ -z "$FAIL_HEX" ] || exit 1; echo bumped >mix.lock'
+
+[deps.elm.upgrade]
+files = ["elm.lock"]
+run = '[ -n "$NOOP_ELM" ] || echo bumped >elm.lock'
+
+[tasks.token]
+run = 'echo "${GITHUB_TOKEN:-none} ${MISE_GITHUB_TOKEN:-none}" >"$MISE_PROJECT_ROOT/../token.out"'
+
+[upgrade_prs.groups.tools]
+tools = ["*"]
+bump = true
+verify = "token"
+
+[upgrade_prs.groups.hex]
+hex = ["*"]
+
+[upgrade_prs.groups.elm]
+elm = ["*"]
+
+[upgrade_prs.groups.sub]
+dir = "sub"
+tools = ["*"]
+bump = true
+TOML
+mkdir sub
+# A closer [upgrade_prs] does not change the group the root's run hands to sub.
+cat >sub/mise.toml <<'TOML'
+[tools]
+dummy = "1.0.0"
+
+[upgrade_prs]
+branch_prefix = "elsewhere/"
+
+[upgrade_prs.groups.other]
+tools = ["*"]
+TOML
+echo start >mix.lock
+echo start >elm.lock
+mise trust -q
+mise trust -q sub
+mise install dummy@1.0.0
+mise lock
+(cd sub && mise lock)
+git add -A
+git commit -qm init
+git push -q "$REMOTE" HEAD:main
+
+# Groups are experimental, and set for themselves what plain flags would.
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise upgrade --pr" "experimental"
+assert_fail_contains "mise upgrade --pr --bump" "--bump cannot be combined with --pr"
+assert_fail_contains "mise upgrade --pr --group nope" '--group "nope" matches no group'
+assert_fail_contains "mise upgrade --pr --json" "--json requires --dry-run"
+assert_fail_contains "mise upgrade --pr --monorepo" "--monorepo cannot be combined with --pr"
+
+# A dry run lists each group's pull request, here and in sub, and changes nothing.
+assert "mise upgrade --pr --dry-run --json | jq -r '.[] | .branch + \" \" + .dir + \" \" + (.tools | join(\",\")) + (.packages | map(\" \" + .provider) | join(\"\"))'" "mise/upgrade-tools . dummy
+mise/upgrade-hex .  hex
+mise/upgrade-elm .  elm
+mise/upgrade-sub sub dummy"
+assert_contains "mise upgrade --pr --dry-run --group hex" "mise/upgrade-hex (group hex, in .)"
+assert_not_contains "cat \"$API_LOG\"" '"POST"'
+assert_empty "git status --porcelain"
+
+# Each group with something to update gets its own branch and pull request,
+# with only its own files; elm has nothing to update, so it opens none.
+NOOP_ELM=1 mise upgrade --pr >../out
+assert "grep pull/ ../out" "https://github.example/acme/app/pull/1
+https://github.example/acme/app/pull/2
+https://github.example/acme/app/pull/3"
+assert "git -C \"$REMOTE\" diff --name-only main mise/upgrade-tools" "mise.lock
+mise.toml"
+assert_contains "git -C \"$REMOTE\" show mise/upgrade-tools:mise.toml" 'dummy = "2.0.0"'
+assert "git -C \"$REMOTE\" log -1 --format=%s mise/upgrade-tools" "Upgrade dummy to 2.0.0"
+# The project picked the verify task, so it gets no token, even for tools.
+assert "cat ../token.out" "none none"
+assert "git -C \"$REMOTE\" diff --name-only main mise/upgrade-hex" "mix.lock"
+assert "git -C \"$REMOTE\" log -1 --format=%s mise/upgrade-hex" "Update hex dependencies"
+assert_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-hex" "Mise-Upgrade-Branch: mise/upgrade-hex"
+assert "git -C \"$REMOTE\" diff --name-only main mise/upgrade-sub" "sub/mise.lock
+sub/mise.toml"
+assert_contains "git -C \"$REMOTE\" show mise/upgrade-sub:sub/mise.toml" 'dummy = "2.0.0"'
+assert_fail "git -C \"$REMOTE\" rev-parse --verify -q refs/heads/mise/upgrade-elm"
+assert_contains "cat mise.toml" 'dummy = "1.0.0"'
+assert_contains "cat sub/mise.toml" 'dummy = "1.0.0"'
+assert "cat mix.lock" "start"
+assert_empty "git status --porcelain"
+
+# --group runs only the groups it matches; the next run updates their pull
+# requests instead of opening more.
+assert "mise upgrade --pr --group 'h*'" "https://github.example/acme/app/pull/2"
+assert "grep -c '\"POST\"' \"$API_LOG\"" "3"
+
+# A group that fails is reported, and the groups after it still run.
+assert_fail_contains "FAIL_HEX=1 mise upgrade --pr --group hex --group elm" "1 of 2 upgrade groups failed: hex"
+assert "git -C \"$REMOTE\" diff --name-only main mise/upgrade-elm" "elm.lock"
+assert_contains "grep '\"POST\"' \"$API_LOG\" | tail -1" '"head": "mise/upgrade-elm"'
+assert_empty "git status --porcelain"
+
+# Once the base has a group's update, that group's next run closes its pull
+# request; the others stay open.
+git -C "$REMOTE" show mise/upgrade-hex:mix.lock >mix.lock
+git commit -qam "take the hex update"
+git push -q "$REMOTE" HEAD:main
+assert_contains "NOOP_ELM=1 mise upgrade --pr --group hex --group elm 2>&1" "closing pull request #2"
+assert_contains "grep '\"PATCH\"' \"$API_LOG\" | grep '\"closed\"'" '/pulls/2'
+assert_not_contains "grep '\"PATCH\"' \"$API_LOG\" | grep '\"closed\"'" '/pulls/4'
+assert_empty "git status --porcelain"
+
+# A tool that does not resolve fails its group instead of being left out.
+sed 's/^dummy = "1.0.0"$/dummy = "prefix:99"/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+git commit -qam "ask for a dummy that does not exist"
+assert_fail_contains "mise upgrade --pr --group tools 2>&1" "could not check dummy for updates"
+git reset -q --hard HEAD~1
+# So does one of its requests, when another resolved.
+sed 's/^dummy = "1.0.0"$/dummy = ["1.0.0", "prefix:99"]/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+git commit -qam "ask for a second dummy that does not exist"
+assert_fail_contains "mise upgrade --pr --group tools 2>&1" "could not check dummy for updates"
+git reset -q --hard HEAD~1
+assert_empty "git status --porcelain"
+
+# A provider with a plan command says which updates are breaking. With
+# breaking = "separate", each of those gets a pull request of its own.
+cat >plan.sh <<'SH'
+set -eu
+cat >/dev/null
+out=""
+add() { out="${out:+$out,}$1"; }
+if grep -q '^ecto 1.0$' mix.exs; then
+  add '{"name":"ecto","path":"mix.exs","from":"1.0","to":"3.0","published_at":"2025-01-01T00:00:00Z"}'
+fi
+# With PLAN_DRIFT set, each plan counts itself there, and from the call after
+# PLAN_DRIFT_AFTER on it plans a later plug, or with DRIFT_BREAKING, a
+# breaking plug and a new package.
+if [ -n "${PLAN_DRIFT:-}" ]; then
+  echo x >>"$PLAN_DRIFT"
+  if [ "$(wc -l <"$PLAN_DRIFT")" -gt "$PLAN_DRIFT_AFTER" ]; then
+    if [ -n "${DRIFT_BREAKING:-}" ]; then
+      PLUG_BREAKING=true
+      add '{"name":"cowboy","path":"mix.exs","from":"1.0","to":"2.0","published_at":"2025-01-01T00:00:00Z"}'
+    else
+      PLUG_TO=3.0
+    fi
+  fi
+fi
+if grep -q '^plug 1.0$' mix.exs; then
+  add '{"name":"plug","path":"mix.exs","from":"1.0","to":"'"${PLUG_TO:-2.0}"'","breaking":'"${PLUG_BREAKING:-true}"',"published_at":"2025-01-01T00:00:00Z"}'
+fi
+if [ -f mix.extra ] && grep -q '^plug 1.0$' mix.extra; then
+  add '{"name":"plug","path":"mix.extra","from":"1.0","to":"2.0","published_at":"2025-01-01T00:00:00Z"}'
+fi
+echo "[$out]"
+SH
+cat >apply.sh <<'SH'
+set -eu
+input=$(cat)
+for name in ecto plug; do
+  [ "$name" = plug ] && [ -n "${PLUG_SKIP:-}" ] && continue
+  case "$input" in
+    *"\"name\":\"$name\""*)
+      to=$(printf %s "$input" | sed -n 's/.*"name":"'"$name"'","from":"[^"]*","to":"\([^"]*\)".*/\1/p')
+      sed "s/^$name 1.0$/$name $to/" mix.exs >mix.exs.new
+      mv mix.exs.new mix.exs
+      ;;
+  esac
+done
+case "$input" in
+  *'"path":"mix.extra","name":"plug"'*)
+    sed 's/^plug 1.0$/plug 2.0/' mix.extra >mix.extra.new
+    mv mix.extra.new mix.extra
+    ;;
+esac
+SH
+printf 'ecto 1.0\nplug 1.0\n' >mix.exs
+cat >>mise.toml <<'TOML'
+
+[deps.mix.upgrade]
+files = ["mix.exs"]
+plan = 'sh "{{ config_root }}/plan.sh"'
+apply = 'sh "$MISE_DEPS_ROOT/apply.sh"'
+
+[upgrade_prs.groups.mix]
+mix = ["*"]
+breaking = "separate"
+TOML
+git add -A
+git commit -qm "add mix"
+git push -q "$REMOTE" HEAD:main
+assert "mise upgrade --pr --dry-run --json --group mix | jq -r '.[] | .branch + \" \" + (.packages | map(.name) | join(\",\"))'" "mise/upgrade-mix ecto
+mise/upgrade-mix--mix/plug plug"
+mise upgrade --pr --group mix >../out
+assert "git -C \"$REMOTE\" show mise/upgrade-mix:mix.exs" "ecto 3.0
+plug 1.0"
+assert "git -C \"$REMOTE\" show mise/upgrade-mix--mix/plug:mix.exs" "ecto 1.0
+plug 2.0"
+assert "git -C \"$REMOTE\" log -1 --format=%s mise/upgrade-mix--mix/plug" "Update plug"
+assert_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-mix--mix/plug" 'Mise-Upgrade-Update: ["mix","mix.exs","plug","1.0","2.0"] (breaking)
+Mise-Upgrade-Group: mix
+Mise-Upgrade-Branch: mise/upgrade-mix--mix/plug'
+assert_empty "git status --porcelain"
+
+# While plug's breaking update is held back, a minor one goes to the group's
+# pull request, and plug's own stays open: nothing carries its update yet.
+assert_not_contains "PLUG_TO=1.5 PLUG_BREAKING=false mise upgrade --pr --group mix 2>&1" "closing pull request #6"
+assert "git -C \"$REMOTE\" show mise/upgrade-mix:mix.exs" "ecto 3.0
+plug 1.5"
+assert_not_contains "cat \"$API_LOG\"" "no longer plans this update"
+
+# An apply that leaves a planned change undone fails the group, so plug's own
+# pull request stays open.
+assert_fail_contains "PLUG_SKIP=1 PLUG_BREAKING=false mise upgrade --pr --group mix 2>&1" "applied its update without making plug 1.0 -> 2.0"
+assert_not_contains "cat \"$API_LOG\"" "no longer plans this update"
+assert_empty "git status --porcelain"
+
+# A planner that plans otherwise by the time the update is applied, as after
+# a tool upgrade, applies what it plans then, and the commit names that.
+# plug's own pull request stays open: nothing published its update.
+PLAN_DRIFT="$PWD/../drift" PLAN_DRIFT_AFTER=1 PLUG_BREAKING=false mise upgrade --pr --group mix
+assert "git -C \"$REMOTE\" show mise/upgrade-mix:mix.exs" "ecto 3.0
+plug 3.0"
+assert_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-mix" 'Mise-Upgrade-Update: ["mix","mix.exs","plug","1.0","3.0"]'
+assert_not_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-mix" '"plug","1.0","2.0"'
+assert_not_contains "cat \"$API_LOG\"" "no longer plans this update"
+# An apply that leaves a change undone fails even when the planner now
+# proposes another version for it.
+rm "$PWD/../drift"
+assert_fail_contains "PLUG_SKIP=1 PLAN_DRIFT=\"$PWD/../drift\" PLAN_DRIFT_AFTER=2 PLUG_BREAKING=false mise upgrade --pr --group mix 2>&1" "applied its update without making plug 1.0 -> 3.0"
+assert_empty "git status --porcelain"
+# The group's pull request applies only the packages the group planned, and
+# no update that is breaking by then: that one waits for its own branch.
+rm "$PWD/../drift"
+assert_contains "DRIFT_BREAKING=1 PLAN_DRIFT=\"$PWD/../drift\" PLAN_DRIFT_AFTER=1 PLUG_BREAKING=false mise upgrade --pr --group mix 2>&1" "plug 1.0 -> 2.0 is breaking now, so it waits for a later run on its own branch"
+assert "git -C \"$REMOTE\" show mise/upgrade-mix:mix.exs" "ecto 3.0
+plug 1.0"
+assert_not_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-mix" '"plug"'
+assert_not_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-mix" '"cowboy"'
+assert_not_contains "cat \"$API_LOG\"" "no longer plans this update"
+assert_empty "git status --porcelain"
+
+# Once plug's update is no longer breaking, the group's pull request takes it,
+# and plug's own closes though it never landed.
+assert_contains "PLUG_BREAKING=false mise upgrade --pr --group mix 2>&1" "closing pull request #6"
+assert "git -C \"$REMOTE\" show mise/upgrade-mix:mix.exs" "ecto 3.0
+plug 2.0"
+assert_contains "cat \"$API_LOG\"" "no longer plans this update"
+assert_empty "git status --porcelain"
+
+# A package with a breaking change in one file and a compatible one in another
+# moves to its own pull request with both.
+printf 'plug 1.0\n' >mix.extra
+sed 's/^files = \["mix.exs"\]$/files = ["mix.exs", "mix.extra"]/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+git add -A
+git commit -qm "add mix.extra"
+mise upgrade --pr --group mix
+assert "git -C \"$REMOTE\" show mise/upgrade-mix--mix/plug:mix.extra" "plug 2.0"
+assert "git -C \"$REMOTE\" show mise/upgrade-mix--mix/plug:mix.exs" "ecto 1.0
+plug 2.0"
+assert_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-mix--mix/plug" 'Mise-Upgrade-Update: ["mix","mix.extra","plug","1.0","2.0"]'
+assert "git -C \"$REMOTE\" show mise/upgrade-mix:mix.extra" "plug 1.0"
+assert_empty "git status --porcelain"
+
+# A group's dir must be in this repository: its pull request goes to it.
+git init -q other
+cat >>mise.toml <<'TOML'
+
+[upgrade_prs.groups.nested]
+dir = "other"
+tools = ["*"]
+TOML
+assert_fail_contains "mise upgrade --pr --dry-run --group nested" "a group's dir must be in the repository its pull requests go to"

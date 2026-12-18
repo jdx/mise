@@ -260,6 +260,17 @@ fn resolve_before_date_with_excludes(
 /// tool that project config may have declared applies only when it does not shorten the
 /// user's own wait. Only a tool that global or system config declares, and no project
 /// requests, is known to have the user's own options.
+/// Whether a project's `minimum_release_age` value, such as an `[upgrade_prs]`
+/// group's, may take effect: safe mode does not let a project shorten the
+/// operator's wait.
+pub fn project_minimum_release_age_applies(age: &str) -> bool {
+    !Settings::safe_mode()
+        || is_at_least_as_strict(
+            age,
+            &crate::config::settings::operator_minimum_release_age(),
+        )
+}
+
 fn tool_option_applies(ba: &BackendArg, age: &str) -> bool {
     if !Settings::safe_mode()
         || (crate::config::is_safe_mode_global_tool(ba)
