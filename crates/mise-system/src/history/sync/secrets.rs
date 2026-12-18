@@ -58,36 +58,52 @@ fn ends_value(rest: &str) -> bool {
 }
 
 /// Where a quoted value that opens with a template expression followed directly
-/// by `/` ends: the offset of its closing `quote` in `from_value`. Quotes inside
-/// the expression are string literals, so a `}}` in one does not end it. A value
-/// that merely starts with an expression (`"{{ user }}:secret"`) is not a path,
-/// and a backslash anywhere makes the closing quote uncertain, so neither is
-/// exempt.
+/// by `/` ends: the offset of its closing `quote` in `from_value`. The value is
+/// read as plain text and `{{ ... }}` expressions, wherever they sit. Quotes or
+/// backticks inside an expression open string literals, so a `}}` or the outer
+/// quote in one does not end anything. A value that merely starts with an
+/// expression (`"{{ user }}:secret"`) is not a path. A backslash or a block or
+/// comment tag makes the closing quote uncertain, so those are not exempt.
 fn templated_path_end(from_value: &str, quote: char) -> Option<usize> {
-    let mut chars = from_value.strip_prefix("{{")?.char_indices();
-    let mut literal: Option<char> = None;
-    let mut expression_end = None;
-    for (at, c) in chars.by_ref() {
-        match literal {
-            _ if c == '\\' => return None,
-            Some(open) if c == open => literal = None,
-            Some(_) => {}
-            None if c == '"' || c == '\'' => literal = Some(c),
-            None if c == '}' => {
-                expression_end = Some(at);
-                break;
-            }
-            None => {}
-        }
+    if !from_value.starts_with("{{") {
+        return None;
     }
-    // `at` is where the first `}` of `}}` sits, after the two opening braces
-    let after = from_value
-        .get(2 + expression_end? + 1..)?
-        .strip_prefix('}')?;
-    after.starts_with('/').then_some(())?;
-    let start = from_value.len() - after.len();
-    let close = after.find(quote)?;
-    (!after[..close].contains('\\')).then_some(start + close)
+    let mut first_expression_end = None;
+    let mut at = 0;
+    while let Some(rest) = from_value.get(at..).filter(|rest| !rest.is_empty()) {
+        if rest.starts_with("{{") {
+            at += 2;
+            let mut literal: Option<char> = None;
+            loop {
+                let rest = from_value.get(at..)?;
+                let c = rest.chars().next()?;
+                match literal {
+                    _ if c == '\\' => return None,
+                    Some(open) if c == open => literal = None,
+                    Some(_) => {}
+                    None if matches!(c, '"' | '\'' | '`') => literal = Some(c),
+                    None if rest.starts_with("}}") => {
+                        at += 2;
+                        break;
+                    }
+                    None => {}
+                }
+                at += c.len_utf8();
+            }
+            first_expression_end.get_or_insert(at);
+            continue;
+        }
+        let c = rest.chars().next()?;
+        if c == quote {
+            let path_start = first_expression_end?;
+            return from_value[path_start..].starts_with('/').then_some(at);
+        }
+        if c == '\\' || rest.starts_with("{%") || rest.starts_with("{#") {
+            return None;
+        }
+        at += c.len_utf8();
+    }
+    None
 }
 
 /// Whether more of the same word follows a quoted value, given the text from its
@@ -359,6 +375,8 @@ mod tests {
             r##"API_KEY="{{ d }}/x"#hunter2hunter2"##,
             r#"API_KEY="{{ d }}/x",hunter2hunter2"#,
             r#"ca_key: "{{ d }}/x"=hunter2hunter2"#,
+            r#"password: "{{ d }}/{{ e | f(a="b") }}"hunter2hunter2"#,
+            r#"password: "{{ d | f(a=`}}`) }}:hunter2hunter2""#,
             r#"API_KEY="{{ d }}/x\" hunter2hunter2"#,
             r#"password: '{{ "}}" }}/x'hunter2hunter2"#,
             r#"ca_key: "{{ d }}/x"/hunter2hunter2"#,
@@ -371,6 +389,8 @@ mod tests {
             "export EDITOR=nvim",
             r#"  ca_key: "{{ data_dir }}/ca.key""#,
             r#"CA_KEY="{{ env.HOME | default(value="/tmp") }}/ca.key""#,
+            r#"CA_KEY="{{ d }}/{{ e | default(value="x") }}/ca.key""#,
+            r#"CA_KEY="{{ d | default(value=`a"b`) }}/ca.key""#,
             "ssl_key: '{{ data_dir }}/ca.key'",
             r#"export CA_KEY="{{ d }}/ca.key"&& run"#,
             r#"export CA_KEY="{{ d }}/ca.key">/dev/null"#,
