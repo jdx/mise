@@ -173,6 +173,8 @@ Add-Content $PROFILE.CurrentUserAllHosts '(&mise activate pwsh) | Out-String | I
 
 If a package manager installed mise, write `mise` in place of
 `~/.local/bin/mise`. With Homebrew, fish activates mise without this step.
+In PowerShell, define any custom `prompt` function before the activation line,
+including across profile files, or it replaces mise's prompt wrapper.
 [Shell setup](/shell-setup.html) covers Nushell, Xonsh, Elvish, Git Bash and
 cmd.exe, and has versions of these lines that do not add a duplicate when run
 twice.
