@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+
+# A flake-only project: no mise.toml. Develop, run and build its default and
+# named outputs from the real signed cache, then again offline. Nothing is
+# written to the checkout and nothing runs on entering it.
+detect_platform
+if [[ $MISE_PLATFORM != linux-x64 ]]; then
+  exit 0
+fi
+require_cmd bwrap
+export MISE_EXPERIMENTAL=1
+# Libraries relocate into the root, so it must be shorter than glibc's store
+# path. The harness directory is too long.
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+export MISE_NIX_ROOT
+trap 'chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+mkdir project empty
+cd project
+# shellcheck source=e2e/fixtures/nix_flake_workflow.sh
+source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+
+use_flake() {
+  assert_contains "mise flake develop -- jq --version" "jq-"
+  assert_contains "mise flake develop '.#ci' -- hello" "Hello, world!"
+  assert_contains "mise flake run -- --version" "hello"
+  assert_contains "mise flake run '.#jq' -- --version" "jq-"
+  assert_succeed 'test -x "$(mise flake build)/bin/hello"'
+  assert_succeed "test -x \"\$(mise flake build '.#tool')/bin/jq\""
+}
+
+use_flake
+# A shell input that only a local build can provide is named in the error.
+assert_fail_contains "mise flake develop '.#local' -- proj" "proj"
+assert_fail_contains "mise flake develop '.#local' -- proj" "missing from the signed cache"
+
+# The checkout is untouched: no config, lock, result link, cache or hook.
+assert "git status --porcelain --ignored --untracked-files=all" ""
+assert_fail "test -e mise.toml"
+assert_fail "test -e mise.lock"
+assert_fail "test -e hook-ran"
+# Entering the directory changes nothing compared with an empty one.
+assert "mise hook-env -s bash --force | grep -v __MISE_" "$(cd ../empty && mise hook-env -s bash --force | grep -v __MISE_)"
+
+# Warm runs need no network. Any connection attempt fails at the proxy.
+export MISE_OFFLINE=1 HTTPS_PROXY=http://127.0.0.1:1 HTTP_PROXY=http://127.0.0.1:1 NO_PROXY=''
+use_flake
+assert "git status --porcelain --ignored --untracked-files=all" ""
