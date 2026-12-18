@@ -17,7 +17,7 @@ cargo-insta = "latest"
 git-cliff = "latest"
 gh = "latest"
 hk = { version = "latest", minimum_release_age = "0s" }
-jactionlint = "latest"
+arbitre = "latest"
 jq = "latest"
 lua-language-server = "latest"
 stylua = "latest"
