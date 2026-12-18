@@ -67,7 +67,7 @@ fn missing_or_corrupt_rollback_state_never_reinitializes() {
     let state = tmp.path();
     open(state, true).unwrap();
     let root = state.join(INDEX);
-    let namespace = root.join("c03203fe018f50acc8ad27ee840707732bebb7a48acd6b248e6832aa6d63d6e6");
+    let namespace = root.join("a55dc89a3f9014a8c32357f7850cee8485690f535fe73db71e2ca09ad20b8d48");
     let checkpoint = namespace.join("checkpoint");
     fs::write(&checkpoint, b"broken").unwrap();
     assert!(open(state, true).is_err());

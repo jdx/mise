@@ -19,10 +19,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod tests;
 
 const ORIGIN: &str = "https://nix.jdx.dev";
-// jdx/mise-pkg catalog/signing-key.hex and confirmed journal entry at
-// c201e2091ed7d6e8b23efa550c66a100f7b9f90f. Neither comes from the feed.
-const KEY: &str = "fac0ddea394980840d0a00e0ea3cccdfcd18fbe20fc757172648d78bbedc1c53";
-const FLOOR: &str = "2:af005a45c426eaee48da643bb5a19c0ff30df4bfde7079dd3e174e46ddf6d540";
+// KEY is jdx/mise-pkg catalog/signing-key.hex at
+// 4a0f46aca7944705c553a9e105e0f660e0447777 (the key rotation, mise-pkg#401).
+// FLOOR is the first checkpoint that key signed. Both are pinned here, so the
+// client never takes its trust root from the feed.
+const KEY: &str = "18e5c808134f37ef2e23cfb8f62009f4c146466f770c152244dcb4d1bb63298d";
+const FLOOR: &str = "1:4a7bd3cc860819c9b3f9be003b843ca19189f13af3ed904286cb761a06c1fad3";
 const INDEX: &str = "nix-index";
 const MARKER: &str = "nix-index.initialized";
 const LOCK: &str = "nix-index.lock";
