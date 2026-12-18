@@ -11,7 +11,9 @@ mod run;
 mod runtime;
 
 pub use build::build;
-pub use develop::develop;
+pub use develop::{DevelopOptions, develop};
+#[cfg(target_os = "linux")]
+pub use run::cleanup::maybe_reap_workers;
 pub use run::run;
 
 pub(super) fn fetch_pinned(lock: &str) -> Result<mise_pkg_nix_build::FetchedSources> {

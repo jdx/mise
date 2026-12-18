@@ -1,3 +1,6 @@
+mod interrupt;
+mod worker;
+
 use super::super::build;
 use super::*;
 use base64::prelude::*;
@@ -9,6 +12,13 @@ use std::os::unix::fs::PermissionsExt;
 
 #[cfg(target_os = "linux")]
 mod reuse;
+
+// Synthetic app fixtures use a single private directory for both locks.
+fn run_app(command: Command, dir: &mut Prefix) -> Result<ExitStatus> {
+    let root = dir.path.parent().unwrap();
+    let guard = roots::NixRoot::test_guard(root, root)?;
+    super::run_app(command, dir, &guard)
+}
 
 fn no_fetch(key: &str) -> io::Result<io::Empty> {
     panic!("unexpected download of {key}")
@@ -243,7 +253,7 @@ fn build_then_run_rechecks_program_and_ignores_modified_destination() -> Result<
     Ok(())
 }
 
-fn check_invocation(app: Staged, code: i32) -> Result<()> {
+fn check_invocation(mut app: Staged, code: i32) -> Result<()> {
     let prefix = app.dir.path.clone();
     fs::set_permissions(
         app.program.parent().unwrap(),
@@ -263,21 +273,33 @@ fn check_invocation(app: Staged, code: i32) -> Result<()> {
     // read-only subdirectory without changing the test process's cwd.
     assert!(command.get_current_dir().is_none());
     fs::set_permissions(&cwd, fs::Permissions::from_mode(0o555))?;
-    let result = command.env_clear().current_dir(&cwd).output();
+    use std::io::Read;
+    let (mut stdout, out) = io::pipe()?;
+    let (mut stderr, err) = io::pipe()?;
+    command
+        .env_clear()
+        .current_dir(&cwd)
+        .stdout(out)
+        .stderr(err);
+    let result = run_app(command, &mut app.dir);
     fs::set_permissions(&cwd, fs::Permissions::from_mode(0o700))?;
-    let output = result?;
+    let status = result?;
+    let mut output = Vec::new();
+    stdout.read_to_end(&mut output)?;
+    let mut errors = Vec::new();
+    stderr.read_to_end(&mut errors)?;
     drop(app);
     assert!(!prefix.try_exists()?);
-    assert_eq!(output.status.code(), Some(code));
-    assert_eq!(output.stdout, input.as_bytes());
-    assert_eq!(output.stderr, b"two words; $HOME\n");
+    assert_eq!(status.code(), Some(code));
+    assert_eq!(output, input.as_bytes());
+    assert_eq!(errors, b"two words; $HOME\n");
     assert_eq!(fs::read_dir(cwd)?.count(), 1);
     Ok(())
 }
 
 #[test]
 fn tracked_app_preserves_exit_status_and_arguments() -> Result<()> {
-    let mut command = Command::new("/bin/sh");
+    let mut command = workers::command("/bin/sh");
     command.args([
         "-c",
         r#"test "$1" = 'two words' && exit 42"#,
@@ -289,6 +311,10 @@ fn tracked_app_preserves_exit_status_and_arguments() -> Result<()> {
     let mut dir = Prefix::new(root.path(), &cache.lease)?;
     drop(cache);
     assert_eq!(run_app(command, &mut dir)?.code(), Some(42));
+    let path = dir.path.clone();
+    drop(dir);
+    assert!(!path.exists());
+    assert_eq!(fs::read_dir(root.path().join("runtime/store"))?.count(), 0);
     Ok(())
 }
 

@@ -7,22 +7,40 @@ use eyre::Result;
 /// and skips shellHook by default. The command gets a temporary home and no network.
 ///
 /// On Linux, --shell-hook runs the flake's shellHook as Bash code after setup.
-/// Review it first. It can read the mounted checkout and stdin, change the
+/// Review it first. It can read project files and stdin, change the
 /// command's environment or exit before the command runs, even with status 0.
 ///
-/// Linux uses Bubblewrap and exposes the whole checkout read-only, including
-/// untracked files and Git metadata. macOS uses Seatbelt with no live checkout
+/// Linux uses Bubblewrap. By default the whole checkout is read-only, including
+/// untracked files and Git metadata. Use --snapshot to give the command and any
+/// requested hook a fresh writable copy of the evaluated flake source. Changes
+/// disappear on exit. This option does not enable the hook.
+///
+/// Git snapshots use tracked files with local edits, excluding .git and
+/// untracked files. A path: source can include both. The working directory must
+/// exist in the snapshot. The limit is 16,384 files, directories and links combined.
+/// Above 512 entries, Bubblewrap needs --tmp-overlay support and a private
+/// tmpfs at /run/user/UID with enough space to leave half its capacity free.
+/// Links must resolve within the snapshot. Killing mise can leave a private
+/// input copy in that directory.
+/// If the snapshot cannot be used, mise stops without mounting the checkout.
+///
+/// macOS uses Seatbelt with no live checkout
 /// or stdin. Use an executable name on the shell PATH. Output is buffered until
 /// exit. The shell and its inputs must support relocation.
 ///
-/// On macOS, an interrupted run can leave a private directory under the Nix root
-/// (normally ~/.mpkg). Remove only that run's directory after confirming
-/// that mise and all its children have stopped.
+/// On macOS, mise prints the private scratch directory to stderr by default
+/// before setup. If a run is interrupted, first confirm that mise and all its
+/// children have stopped. Remove only the directory printed for that run.
+/// If you cannot identify it, leave it in place.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
     example("mise flake develop -- cc --version", help = "Use the default shell"),
     example("mise flake develop .#ci -- jq --version", help = "Use the ci shell"),
+    example(
+        "mise flake develop --snapshot -- make test",
+        help = "Run tests with disposable project files on Linux"
+    ),
     example(
         "mise flake develop --shell-hook .#ci -- cc --version",
         help = "Run the reviewed ci hook first on Linux"
@@ -36,6 +54,10 @@ pub(super) struct Develop {
     /// Run the trusted shellHook before this command (Linux only)
     #[usage(long)]
     shell_hook: bool,
+
+    /// Run in a writable copy of the flake source and discard changes on exit (Linux only)
+    #[usage(long)]
+    snapshot: bool,
 
     /// Executable and its arguments
     #[usage(double_dash = "required", required = true, value_name = "COMMAND")]
@@ -51,7 +73,10 @@ impl Develop {
                 config,
                 self.reference.unwrap_or_default(),
                 self.command,
-                self.shell_hook,
+                crate::backend::nix_flake::DevelopOptions {
+                    shell_hook: self.shell_hook,
+                    snapshot: self.snapshot,
+                },
             )
             .await?,
         )
@@ -64,7 +89,7 @@ impl Develop {
 }
 
 #[test]
-fn shell_hook_requires_a_flag_before_the_command() {
+fn develop_options_require_flags_before_the_command() {
     use crate::cli::{Cli, Commands};
 
     fn parse(args: &[&str]) -> Develop {
@@ -78,20 +103,35 @@ fn shell_hook_requires_a_flag_before_the_command() {
         develop
     }
 
-    let default = parse(&["mise", "flake", "develop", "--", "tool", "--shell-hook"]);
+    let default = parse(&[
+        "mise",
+        "flake",
+        "develop",
+        "--",
+        "tool",
+        "--shell-hook",
+        "--snapshot",
+    ]);
     assert!(!default.shell_hook);
-    assert_eq!(default.command, ["tool", "--shell-hook"]);
+    assert!(!default.snapshot);
+    assert_eq!(default.command, ["tool", "--shell-hook", "--snapshot"]);
+
+    let copy = parse(&["mise", "flake", "develop", "--snapshot", "--", "tool"]);
+    assert!(copy.snapshot);
+    assert!(!copy.shell_hook);
 
     let explicit = parse(&[
         "mise",
         "flake",
         "develop",
         "--shell-hook",
+        "--snapshot",
         ".#ci",
         "--",
         "tool",
     ]);
     assert!(explicit.shell_hook);
+    assert!(explicit.snapshot);
     assert_eq!(explicit.reference.as_deref(), Some(".#ci"));
     assert_eq!(explicit.command, ["tool"]);
 }

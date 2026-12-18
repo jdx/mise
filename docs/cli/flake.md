@@ -17,7 +17,7 @@ description: "[experimental] Inspect, build or run a local flake without install
 ## Subcommands
 
 - [`mise flake build [--output <NAME>] [--build-local] [FLAKE]`](/cli/flake/build.html)
-- [`mise flake develop [--shell-hook] [FLAKE] <-- COMMAND>…`](/cli/flake/develop.html)
+- [`mise flake develop [--shell-hook] [--snapshot] [FLAKE] <-- COMMAND>…`](/cli/flake/develop.html)
 - [`mise flake resolve [FLAGS] [FLAKE]`](/cli/flake/resolve.html)
 - [`mise flake run [--sandbox] [FLAKE] [-- ARGS]…`](/cli/flake/run.html)
 
