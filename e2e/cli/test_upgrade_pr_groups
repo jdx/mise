@@ -158,9 +158,13 @@ run = '[ -z "$FAIL_HEX" ] || exit 1; echo bumped >mix.lock'
 files = ["elm.lock"]
 run = '[ -n "$NOOP_ELM" ] || echo bumped >elm.lock'
 
+[tasks.token]
+run = 'echo "${GITHUB_TOKEN:-none} ${MISE_GITHUB_TOKEN:-none}" >"$MISE_PROJECT_ROOT/../token.out"'
+
 [upgrade_prs.groups.tools]
 tools = ["*"]
 bump = true
+verify = "token"
 
 [upgrade_prs.groups.hex]
 hex = ["*"]
@@ -222,6 +226,8 @@ assert "git -C \"$REMOTE\" diff --name-only main mise/upgrade-tools" "mise.lock
 mise.toml"
 assert_contains "git -C \"$REMOTE\" show mise/upgrade-tools:mise.toml" 'dummy = "2.0.0"'
 assert "git -C \"$REMOTE\" log -1 --format=%s mise/upgrade-tools" "Upgrade dummy to 2.0.0"
+# The project picked the verify task, so it gets no token, even for tools.
+assert "cat ../token.out" "none none"
 assert "git -C \"$REMOTE\" diff --name-only main mise/upgrade-hex" "mix.lock"
 assert "git -C \"$REMOTE\" log -1 --format=%s mise/upgrade-hex" "Update hex dependencies"
 assert_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-hex" "Mise-Upgrade-Branch: mise/upgrade-hex"

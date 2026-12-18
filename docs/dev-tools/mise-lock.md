@@ -517,8 +517,10 @@ mise upgrade --pr --dry-run --json
   business, not a version-number rule. Each run of the group also checks the
   pull requests on its `--` branches that its plan no longer has: the update
   landed, stopped being breaking, went to another group, or the group no longer
-  separates them. It closes those that hold only mise's commit and leaves the
-  rest open.
+  separates them. It closes those that hold only mise's commit for the group
+  and leaves the rest open, as it does while the group's other pull requests
+  fail or the release age holds the update back. A branch whose commit mise
+  made for another group, or for a run without groups, is left alone.
 - **Failures.** A group that fails is reported, the others still run, and the
   command exits non-zero at the end.
 
@@ -535,7 +537,7 @@ Each group takes these keys:
 | `minimum_release_age`    | Overrides `upgrade_prs.minimum_release_age`                                                                                                       |
 | `age_exclude`            | Crates, actions or images exempt from the release age                                                                                             |
 | `exclude_paths`          | Files or directories the docker provider skips                                                                                                    |
-| `verify`                 | A task to run before opening the pull request, as `--pr-verify`                                                                                   |
+| `verify`                 | A task to run before opening the pull request, as `--pr-verify`, without the GitHub token                                                         |
 
 The groups set what to upgrade, so `mise upgrade --pr` refuses `--bump`,
 `--deps`, tool names and the other flags a group sets while the config has

@@ -822,12 +822,27 @@ where
         left_alone.set(true);
         return Ok(None);
     }
-    // Only the group's own commit is retired before it lands: a branch of the
-    // same name that another run of mise made is that run's.
-    let retire = match (&tip, &opts.group) {
-        (Some(tip), Some(group)) if opts.retire => git.made_for_group(tip, group)?,
-        _ => false,
-    };
+    // A branch of the same name that a run for another group, or a plain
+    // `--pr` run, made is that run's: leave it, and its pull request, alone.
+    if let Some(tip) = &tip {
+        let owner = git.group_of(tip)?;
+        if owner != opts.group {
+            let name = |group: &Option<String>| match group {
+                Some(group) => format!("upgrade group {group}"),
+                None => "a mise upgrade --pr run without groups".to_string(),
+            };
+            warn!(
+                "{} holds the commit of {}, not of {}, so it was left alone",
+                target.branch,
+                name(&owner),
+                name(&opts.group)
+            );
+            left_alone.set(true);
+            return Ok(None);
+        }
+    }
+    // Only the group's own commit is retired before it lands.
+    let retire = opts.retire && tip.is_some() && opts.group.is_some();
     // What mise's commit changed, read now: fetching the base into a shallow
     // checkout can cut off the commit's parent.
     let tip_files = match &tip {
@@ -1127,7 +1142,9 @@ where
         verify
             .args(["run", "--force", "--task-cache", "off", task])
             .envs(crate::env::mise_env_for_child());
-        if !opts.upgrades.is_empty() {
+        // A dependency update's task, and one an [upgrade_prs] group names,
+        // which the project picked rather than the operator, get no token.
+        if !opts.upgrades.is_empty() || opts.group.is_some() {
             // The child reloads config and task env after it starts. Mark the
             // names as inherited secrets so task preparation strips them again.
             let tokens = deps_upgrade::github_token_vars();
@@ -1763,10 +1780,13 @@ fn has_trailers(message: &str, branch: &str, tree: &str) -> bool {
     lines.contains(&branch.as_str()) && lines.contains(&tree.as_str())
 }
 
-/// Whether `message` names `group` in mise's group trailer.
-fn has_group_trailer(message: &str, group: &str) -> bool {
-    let line = format!("{GROUP_TRAILER}: {group}");
-    message.lines().map(str::trim_end).any(|l| l == line)
+/// The group `message` names in mise's group trailer.
+fn group_trailer(message: &str) -> Option<&str> {
+    let prefix = format!("{GROUP_TRAILER}: ");
+    message
+        .lines()
+        .map(str::trim_end)
+        .find_map(|line| line.strip_prefix(&prefix))
 }
 
 /// The message of the commit mise makes: the title and changes, then the
@@ -2341,10 +2361,10 @@ impl GitRepo {
     /// Whether `tip` is a commit mise made for `branch`: one parent, and the
     /// trailers naming the branch and the commit's own tree, which an
     /// amended commit no longer matches.
-    /// Whether mise's commit `tip` names `group` as the group it is for.
-    fn made_for_group(&self, tip: &str, group: &str) -> Result<bool> {
+    /// The `[upgrade_prs]` group mise's commit `tip` names, if any.
+    fn group_of(&self, tip: &str) -> Result<Option<String>> {
         let message = self.git(&["show", "-s", "--format=%B", tip])?;
-        Ok(has_group_trailer(&message, group))
+        Ok(group_trailer(&message).map(str::to_string))
     }
 
     fn made_by_mise(&self, tip: &str, branch: &str) -> Result<bool> {
@@ -2856,9 +2876,8 @@ mod tests {
             "Update plug\n\n- plug: 1 -> 2\n\nMise-Upgrade-Group: mix\nMise-Upgrade-Branch: mise/upgrade-mix--mix/plug\nMise-Upgrade-Tree: abc\n"
         );
         assert!(has_trailers(&message, "mise/upgrade-mix--mix/plug", "abc"));
-        assert!(has_group_trailer(&message, "mix"));
-        assert!(!has_group_trailer(&message, "mi"));
-        assert!(!has_group_trailer("Update plug\n", "mix"));
+        assert_eq!(group_trailer(&message), Some("mix"));
+        assert_eq!(group_trailer("Update plug\n"), None);
     }
 
     #[test]
