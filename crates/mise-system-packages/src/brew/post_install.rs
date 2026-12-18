@@ -438,7 +438,69 @@ impl Context<'_> {
             "set_permissions" => self.set_permissions(step)?,
             "write" => self.write(step)?,
             "run" => self.run(step)?,
+            "terminate_process" => self.terminate_process(step)?,
             other => return unsupported(format!("`{other}` is not implemented")),
+        }
+        Ok(())
+    }
+
+    /// Like brew's `run_terminate_process`: `killall <name>`, or `pkill -f
+    /// <name>` for `match: "full"`, retried once a second for `attempts`
+    /// tries. Unless `must_succeed`, running out of attempts only warns.
+    fn terminate_process(&self, step: &Value) -> Result<()> {
+        let name = step
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| eyre!("`terminate_process` needs a `name`"))?;
+        let name = self.expand(name)?;
+        let (command, args) = match step.get("match").and_then(Value::as_str) {
+            None | Some("name") => ("/usr/bin/killall", vec![name]),
+            Some("full") => ("/usr/bin/pkill", vec!["-f".to_string(), name]),
+            Some(other) => bail!("unknown `match` {other:?}"),
+        };
+        let attempts = match step.get("attempts") {
+            None => 1,
+            Some(v) => v
+                .as_u64()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| eyre!("`attempts` must be a positive integer"))?,
+        };
+        let sudo = flag(step, "sudo");
+        let must_succeed = flag(step, "must_succeed");
+        for notice in step
+            .get("notices")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let notice = notice.as_str().ok_or_else(|| eyre!("non-string notice"))?;
+            miseprintln!("{}", self.expand(notice)?);
+        }
+        let mut last_error = None;
+        for attempt in 0..attempts {
+            let result = if sudo {
+                mise_ui::sudo::run(command, &args, &[])
+            } else {
+                let mut runner = mise_util::cmd::CmdLineRunner::new(command);
+                for arg in &args {
+                    runner = runner.arg(arg);
+                }
+                runner.raw(true).execute()
+            };
+            match result {
+                Ok(()) => return Ok(()),
+                Err(err) => last_error = Some(err),
+            }
+            if attempt + 1 < attempts {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
+        if let Some(message) = step.get("failure_message").and_then(Value::as_str) {
+            warn!("{}", self.expand(message)?);
+        }
+        if must_succeed {
+            return Err(last_error.unwrap_or_else(|| eyre!("failed to terminate process")));
         }
         Ok(())
     }
@@ -943,6 +1005,31 @@ mod tests {
         assert!(c.spec(&json!({"path": "relative"})).is_err());
         let err = c.expand("{{bash_completion}}").unwrap_err();
         assert!(err.downcast_ref::<Unsupported>().is_some());
+    }
+
+    #[test]
+    fn terminate_process_validates_and_is_nonfatal_by_default() {
+        let c = ctx(Path::new("/p/Cellar/demo@4/4.0.3"));
+        let name = "mise-no-such-process-for-test";
+        for bad in [
+            json!({"type": "terminate_process"}),
+            json!({"type": "terminate_process", "name": ""}),
+            json!({"type": "terminate_process", "name": name, "match": "prefix"}),
+            json!({"type": "terminate_process", "name": name, "attempts": 0}),
+        ] {
+            let err = c.terminate_process(&bad).unwrap_err();
+            assert!(err.downcast_ref::<Unsupported>().is_none(), "{bad}");
+        }
+        // nothing matches, so the command fails; that is only a warning
+        c.terminate_process(&json!({"type": "terminate_process", "name": name}))
+            .unwrap();
+        #[cfg(unix)]
+        assert!(
+            c.terminate_process(
+                &json!({"type": "terminate_process", "name": name, "must_succeed": true})
+            )
+            .is_err()
+        );
     }
 
     #[test]
