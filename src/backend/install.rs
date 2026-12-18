@@ -737,15 +737,16 @@ async fn keep_receipt_off_path<B: Backend + ?Sized>(
     // commands the hook added. The directory stays as it is otherwise, so a shell
     // that already holds it on PATH keeps its commands.
     if bins_dir.exists() {
-        if install_tree::generated_bins_marked(&install_path) {
-            for entry in top_level().into_iter().flatten() {
-                let path = entry.path();
+        if install_tree::generated_bins_marked(&install_path)
+            && let Some(entries) = top_level()
+            // Only while the install is still nothing but executables: a script the
+            // hook added next to a resource file would not find it from `.mise-bins`.
+            && only_executables(&entries)
+        {
+            for entry in &entries {
                 let link = bins_dir.join(entry.file_name());
-                if path.is_file()
-                    && file::is_executable(&path)
-                    && std::fs::symlink_metadata(&link).is_err()
-                {
-                    let _ = super::mise_bins::link(&path, &link);
+                if std::fs::symlink_metadata(&link).is_err() {
+                    let _ = super::mise_bins::link(&entry.path(), &link);
                 }
             }
         }

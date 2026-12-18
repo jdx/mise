@@ -29,14 +29,21 @@ jq-extra"
 cat >mise.toml <<'TOML'
 [tools.jq]
 version = "1.7.1"
-postinstall = { run = 'cp "$MISE_TOOL_INSTALL_PATH/jq" "$MISE_TOOL_INSTALL_PATH/jq-again"; echo x >"$MISE_TOOL_INSTALL_PATH/data.txt"', when = "always" }
+postinstall = { run = 'cp "$MISE_TOOL_INSTALL_PATH/jq" "$MISE_TOOL_INSTALL_PATH/jq-again"', when = "always" }
 TOML
 assert "mise install jq"
-bin_dir="$(mise bin-paths jq)"
-assert "ls -A1 '$bin_dir'" "jq
+assert "ls -A1 '$(mise bin-paths jq)'" "jq
 jq-again
 jq-extra"
-# a resource file the hook leaves does not take the commands off PATH
+
+# once the hook leaves a resource file, new commands are not linked (a script
+# would look for the file beside itself) and the existing links stay
+cat >mise.toml <<'TOML'
+[tools.jq]
+version = "1.7.1"
+postinstall = { run = 'cp "$MISE_TOOL_INSTALL_PATH/jq" "$MISE_TOOL_INSTALL_PATH/jq-third"; echo x >"$MISE_TOOL_INSTALL_PATH/data.txt"', when = "always" }
+TOML
+assert "mise install jq"
 assert "ls -A1 '$(mise bin-paths jq)'" "jq
 jq-again
 jq-extra"
