@@ -441,8 +441,18 @@ fn keep_file(path: &Path, keep: Keep<'_>, move_in: bool) -> Result<Option<PathBu
 /// lock that is stuck.
 const PIN_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The threads of this process take turns at the pin index here before any of
+/// them polls its file lock, so [`PIN_LOCK_WAIT`] is spent waiting only on
+/// other processes. Were each thread to poll, the wait would run out for the
+/// last of many: polls 10ms apart let about one through per poll, and a slow
+/// Windows runner's read and replace take longer still. Its value is when a
+/// turn last gave up on a stuck lock, so the turns queued behind that one try
+/// the lock once instead of each sitting out the whole wait again.
+static PIN_TURN: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
 /// A shorter wait for a test that holds the lock on purpose, so it doesn't sit
-/// out the whole of [`PIN_LOCK_WAIT`].
+/// out the whole of [`PIN_LOCK_WAIT`], or that shows waiting on this process's
+/// own threads doesn't spend it.
 #[cfg(test)]
 pub(super) static TEST_PIN_LOCK_WAIT: std::sync::Mutex<Option<std::time::Duration>> =
     std::sync::Mutex::new(None);
@@ -461,16 +471,23 @@ fn pin_lock_wait() -> std::time::Duration {
 /// URLs would each write their own list and one URL would be lost.
 fn record_pin(root: &Path, algo: &str, hex: &str, blake3: String, keep: &Keep<'_>) -> Result<()> {
     let lock_path = root.join("pins.lock");
+    let mut gave_up = PIN_TURN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut wait = pin_lock_wait();
+    if gave_up.is_some_and(|at| at.elapsed() < wait) {
+        wait = std::time::Duration::ZERO;
+    }
     let started = std::time::Instant::now();
-    let wait = pin_lock_wait();
     let _lock = loop {
         if let Some(lock) = crate::lock_file::LockFile::at(&lock_path).try_lock()? {
+            *gave_up = None;
             break lock;
         }
-        eyre::ensure!(
-            started.elapsed() < wait,
-            "the pin index stayed locked for {wait:?}"
-        );
+        if started.elapsed() >= wait {
+            *gave_up = Some(std::time::Instant::now());
+            eyre::bail!("another process held the pin index for {wait:?}");
+        }
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
     let path = pin_path(root, algo, hex);

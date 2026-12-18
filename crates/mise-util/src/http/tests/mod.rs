@@ -851,11 +851,16 @@ async fn test_download_reuses_pinned_file_without_a_request() {
 
 /// Downloads of the same file from different URLs, kept at the same time,
 /// each add their URL to the pin entry; none is lost to another's write.
+///
+/// The wait for the pin lock is short, as a slow Windows runner makes the real
+/// one: threads of one process take turns without spending it, so it runs out
+/// only on a lock another process holds.
 #[test]
 fn test_concurrent_pinned_keeps_record_every_url() {
     let _settings = set_test_http_retries(0);
     let cache = tempfile::tempdir().unwrap();
     *cas::TEST_ROOT.lock().unwrap() = Some(cache.path().to_path_buf());
+    *cas::TEST_PIN_LOCK_WAIT.lock().unwrap() = Some(Duration::from_millis(50));
     let dir = tempfile::tempdir().unwrap();
     let hello = dir.path().join("hello");
     std::fs::write(&hello, b"hello").unwrap();
@@ -900,6 +905,7 @@ fn test_concurrent_pinned_keeps_record_every_url() {
         assert!(cas::lookup_pin(&pin, url).is_some(), "{url} was lost");
     }
 
+    *cas::TEST_PIN_LOCK_WAIT.lock().unwrap() = None;
     *cas::TEST_ROOT.lock().unwrap() = None;
 }
 
