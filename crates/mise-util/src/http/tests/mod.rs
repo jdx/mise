@@ -75,6 +75,26 @@ impl Drop for SettingsGuard {
         crate::testing::reset_settings(None);
     }
 }
+/// Points the store at `root` with the pin lock wait `wait` until dropped,
+/// even when the test panics, so a later test doesn't keep either. Hold it
+/// after the settings guard, which serializes the tests that set them.
+struct CasOverrides;
+impl CasOverrides {
+    fn new(root: &std::path::Path, wait: Duration) -> Self {
+        *cas::TEST_ROOT.lock().unwrap() = Some(root.to_path_buf());
+        *cas::TEST_PIN_LOCK_WAIT.lock().unwrap() = Some(wait);
+        CasOverrides
+    }
+}
+impl Drop for CasOverrides {
+    fn drop(&mut self) {
+        let poisoned = std::sync::PoisonError::into_inner;
+        *cas::TEST_PIN_LOCK_WAIT.lock().unwrap_or_else(poisoned) = None;
+        *cas::TEST_ROOT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
 fn set_test_http_retries(retries: i64) -> SettingsGuard {
     let lock = crate::testing::lock_ignoring_poison(&crate::testing::SETTINGS_LOCK);
     let mut settings = mise_settings::SettingsPartial::empty();
@@ -859,8 +879,7 @@ async fn test_download_reuses_pinned_file_without_a_request() {
 fn test_concurrent_pinned_keeps_record_every_url() {
     let _settings = set_test_http_retries(0);
     let cache = tempfile::tempdir().unwrap();
-    *cas::TEST_ROOT.lock().unwrap() = Some(cache.path().to_path_buf());
-    *cas::TEST_PIN_LOCK_WAIT.lock().unwrap() = Some(Duration::from_millis(50));
+    let _cas = CasOverrides::new(cache.path(), Duration::from_millis(50));
     let dir = tempfile::tempdir().unwrap();
     let hello = dir.path().join("hello");
     std::fs::write(&hello, b"hello").unwrap();
@@ -904,9 +923,6 @@ fn test_concurrent_pinned_keeps_record_every_url() {
     for url in &urls {
         assert!(cas::lookup_pin(&pin, url).is_some(), "{url} was lost");
     }
-
-    *cas::TEST_PIN_LOCK_WAIT.lock().unwrap() = None;
-    *cas::TEST_ROOT.lock().unwrap() = None;
 }
 
 /// The pin index keeps no part of a URL's login or token on disk, and still
@@ -1082,8 +1098,7 @@ fn test_an_unreadable_pin_entry_keeps_its_urls() {
 fn test_a_stuck_pin_lock_keeps_the_download() {
     let _settings = set_test_http_retries(0);
     let cache = tempfile::tempdir().unwrap();
-    *cas::TEST_ROOT.lock().unwrap() = Some(cache.path().to_path_buf());
-    *cas::TEST_PIN_LOCK_WAIT.lock().unwrap() = Some(Duration::from_millis(100));
+    let _cas = CasOverrides::new(cache.path(), Duration::from_millis(100));
     let held = crate::lock_file::LockFile::at(&cache.path().join("pins.lock"))
         .lock()
         .unwrap();
@@ -1117,9 +1132,6 @@ fn test_a_stuck_pin_lock_keeps_the_download() {
     assert!(kept, "the download was not kept");
     assert!(cas::lookup_pin(&pin, url).is_none());
     drop(held);
-
-    *cas::TEST_PIN_LOCK_WAIT.lock().unwrap() = None;
-    *cas::TEST_ROOT.lock().unwrap() = None;
 }
 
 /// Keep a copy of `hello` (the bytes "hello") under `pin` as a download of `url`.
@@ -1157,9 +1169,8 @@ fn hello_pin(dir: &std::path::Path) -> String {
 fn test_downloads_queued_behind_a_stuck_pin_lock_give_up_together() {
     let _settings = set_test_http_retries(0);
     let cache = tempfile::tempdir().unwrap();
-    *cas::TEST_ROOT.lock().unwrap() = Some(cache.path().to_path_buf());
     let wait = Duration::from_millis(100);
-    *cas::TEST_PIN_LOCK_WAIT.lock().unwrap() = Some(wait);
+    let _cas = CasOverrides::new(cache.path(), wait);
     let dir = tempfile::tempdir().unwrap();
     let pin = hello_pin(dir.path());
     let held = crate::lock_file::LockFile::at(&cache.path().join("pins.lock"))
@@ -1190,22 +1201,17 @@ fn test_downloads_queued_behind_a_stuck_pin_lock_give_up_together() {
         cas::lookup_pin(&pin, url).is_some(),
         "{url} was not recorded"
     );
-
-    *cas::TEST_PIN_LOCK_WAIT.lock().unwrap() = None;
-    *cas::TEST_ROOT.lock().unwrap() = None;
 }
 
 /// A download that tried a stuck pin lock only once doesn't extend the time
 /// in which others only try once: a wait after the lock was found stuck, the
-/// next download waits for the lock again, and records its URL when the lock
-/// is freed during that wait.
+/// next download waits for the lock again.
 #[test]
 fn test_trying_a_stuck_pin_lock_once_does_not_extend_the_shortcut() {
     let _settings = set_test_http_retries(0);
     let cache = tempfile::tempdir().unwrap();
-    *cas::TEST_ROOT.lock().unwrap() = Some(cache.path().to_path_buf());
     let wait = Duration::from_millis(100);
-    *cas::TEST_PIN_LOCK_WAIT.lock().unwrap() = Some(wait);
+    let _cas = CasOverrides::new(cache.path(), wait);
     let dir = tempfile::tempdir().unwrap();
     let pin = hello_pin(dir.path());
     let held = crate::lock_file::LockFile::at(&cache.path().join("pins.lock"))
@@ -1240,23 +1246,17 @@ fn test_trying_a_stuck_pin_lock_once_does_not_extend_the_shortcut() {
     };
 
     // Past the shortcut counted from when the lock was found stuck, though not
-    // from the single try. The lock is freed early in this download's wait for
-    // it, but after a single try would have found it held.
+    // from the single try, the next download waits the lock out instead of
+    // trying it once. The lock stays held, so nothing here depends on when a
+    // thread wakes: this download takes at least the wait, and a single try
+    // returns well before it.
     std::thread::sleep((wait + wait / 5).saturating_sub(stuck_at.elapsed()));
-    let url = "https://third.example.com/artifact";
-    std::thread::scope(|scope| {
-        let (dir, pin) = (dir.path(), &pin);
-        scope.spawn(move || keep_pinned(dir, url, pin));
-        std::thread::sleep(wait / 4);
-        drop(held);
-    });
+    let took = timed("https://third.example.com/artifact");
     assert!(
-        cas::lookup_pin(&pin, url).is_some(),
-        "{url} was not recorded"
+        took >= wait,
+        "the download tried the lock once, in {took:?}"
     );
-
-    *cas::TEST_PIN_LOCK_WAIT.lock().unwrap() = None;
-    *cas::TEST_ROOT.lock().unwrap() = None;
+    drop(held);
 }
 
 fn stored_blob(cache: &std::path::Path) -> PathBuf {
