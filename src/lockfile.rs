@@ -1,6 +1,8 @@
 pub mod generate;
 mod graph;
+mod native_packages;
 pub mod skills;
+pub mod transaction;
 pub mod write;
 
 pub use graph::sidecar_root;
@@ -293,9 +295,9 @@ impl LockfileEntries {
             .map(|value| value.try_into())
             .transpose()?
             .unwrap_or(0);
-        if lockfile_version > SKILLS_LOCKFILE_VERSION {
+        if lockfile_version > NATIVE_PACKAGES_LOCKFILE_VERSION {
             bail!(
-                "unsupported lockfile version {lockfile_version}; this mise supports up to version {SKILLS_LOCKFILE_VERSION}"
+                "unsupported lockfile version {lockfile_version}; this mise supports up to version {NATIVE_PACKAGES_LOCKFILE_VERSION}"
             );
         }
         let tools_table = table
@@ -829,8 +831,10 @@ const PACKAGE_PINS_LOCKFILE_VERSION: u32 = 5;
 /// A lockfile that records declared skills is written as this revision, so that
 /// an older mise, which would drop them when it rewrites the file, refuses it
 /// instead. It is not a newer format: in memory such a lockfile is
-/// [`CURRENT_LOCKFILE_VERSION`], and one with no skills is written as that.
+/// [`CURRENT_LOCKFILE_VERSION`], just like one with native packages.
 const SKILLS_LOCKFILE_VERSION: u32 = 6;
+/// Like skills, native packages need a revision older writers refuse to rewrite.
+const NATIVE_PACKAGES_LOCKFILE_VERSION: u32 = 7;
 // Keep the dates format bumps entered mise here. An older format gets a
 // warning six calendar months after the first newer format was introduced.
 const LOCKFILE_VERSION_DATES: &[(u32, jiff::civil::Date)] = &[
@@ -1199,6 +1203,9 @@ pub struct Lockfile {
     /// What each skill `[skills]` declares is locked to, by name.
     #[serde(skip)]
     skills: skills::LockedSkills,
+    /// Native dependency groups by platform and project or task scope.
+    #[serde(skip)]
+    native_packages: crate::packages::NativeLocks,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1364,6 +1371,7 @@ impl Default for Lockfile {
             entry_lockfile_versions: BTreeMap::new(),
             tool_stubs: BTreeSet::new(),
             skills: BTreeMap::new(),
+            native_packages: BTreeMap::new(),
         }
     }
 }
@@ -3317,8 +3325,10 @@ impl Lockfile {
             .is_symlink()
             .then(|| fs::canonicalize(path))
             .transpose()?;
-        let link = path;
-        let path = target.as_deref().unwrap_or(path);
+        Self::read_from(path, target.as_deref().unwrap_or(path))
+    }
+
+    fn read_from(link: &Path, path: &Path) -> Result<Self> {
         let content = file::read_config_to_string(path)?;
         let generated_header_url = existing_lockfile_doc_url(&content);
         // Named by the link, not its target: the link decides whether to quote.
@@ -3455,6 +3465,16 @@ impl Lockfile {
 
         if let Some(locked) = table.remove("skills") {
             lockfile.skills = skills::parse(locked)?;
+        }
+
+        if let Some(locked) = table.remove("native-packages") {
+            if lockfile_version < NATIVE_PACKAGES_LOCKFILE_VERSION {
+                bail!(
+                    "native packages require lockfile revision {NATIVE_PACKAGES_LOCKFILE_VERSION}"
+                );
+            }
+            lockfile.native_packages = locked.try_into().wrap_err("invalid [native-packages]")?;
+            native_packages::validate(&lockfile.native_packages)?;
         }
 
         if let Some(tool_stubs) = table.remove("tool-stubs") {
@@ -3620,7 +3640,9 @@ impl Lockfile {
         }
 
         if self.lockfile_version > 0 {
-            let version = if write_skills {
+            let version = if !self.native_packages.is_empty() {
+                NATIVE_PACKAGES_LOCKFILE_VERSION
+            } else if write_skills {
                 SKILLS_LOCKFILE_VERSION
             } else {
                 self.lockfile_version
@@ -3637,6 +3659,20 @@ impl Lockfile {
 
         if write_skills {
             lockfile.insert("skills".to_string(), toml::Value::try_from(&self.skills)?);
+        }
+
+        if !self.native_packages.is_empty() {
+            if self.lockfile_version < CURRENT_LOCKFILE_VERSION {
+                bail!("locking native packages requires `mise lock --upgrade`");
+            }
+            native_packages::validate(&self.native_packages)?;
+            let value = toml::Value::try_from(&self.native_packages)?;
+            if let Some((field, param)) = find_credential_query(&value, "native-packages".into()) {
+                bail!(
+                    "refusing to record {field} in mise.lock because URL parameter `{param}` looks like a credential"
+                );
+            }
+            lockfile.insert("native-packages".into(), value);
         }
 
         // Write conda-packages section first (before tools for nicer ordering)
@@ -4568,6 +4604,16 @@ pub struct PreparedWrite {
 
 pub struct GraphCleanup(graph::SidecarWrites);
 impl GraphCleanup {
+    /// The transaction already committed. Failure to remove an obsolete
+    /// graph must not tell callers that publication failed.
+    pub fn prune_after_commit(self) {
+        if let Err(err) = self.0.prune() {
+            warn!(
+                "lockfile committed but could not prune dependency graphs in {}: {err:#}",
+                display_path(&self.0.root)
+            );
+        }
+    }
     pub fn prune(self) -> Result<()> {
         self.0.prune()
     }
@@ -4576,6 +4622,40 @@ impl PreparedWrite {
     pub fn mutation_paths(&self) -> impl Iterator<Item = &PathBuf> {
         self.sidecars.files.iter().map(|(path, _)| path)
     }
+    /// A migration may relocate graphs that were not in the initial set
+    /// of staged writes. Save each destination before this write touches it.
+    pub fn publish_in_transaction(
+        self,
+        rollback: &mut Vec<transaction::PreparedLockfileRollback>,
+    ) -> Result<GraphCleanup> {
+        let snapshots = self
+            .mutation_paths()
+            .map(|path| {
+                if symlink_below(&self.sidecars.dir, path).is_some() {
+                    bail!(
+                        "refusing to snapshot a linked dependency graph at {}",
+                        display_path(path)
+                    );
+                }
+                let content = match fs::symlink_metadata(path) {
+                    Ok(meta) if meta.is_file() => Some(fs::read(path)?),
+                    Ok(_) => bail!(
+                        "expected a regular dependency graph at {}",
+                        display_path(path)
+                    ),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(err) => return Err(err.into()),
+                };
+                Ok(transaction::LockfileSnapshot {
+                    path: path.clone(),
+                    content,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        rollback.extend(transaction::prepare_lockfile_rollback(&snapshots)?);
+        self.publish_deferred()
+    }
+
     pub fn publish_deferred(self) -> Result<GraphCleanup> {
         // Detect a deployment switch during preparation before publishing any
         // sidecars. This is a recheck, not a lock against external symlink edits.
@@ -5114,7 +5194,14 @@ impl LockfileUpdateMode {
 }
 
 pub fn migrate_monorepo_lockfiles(config: &Config, allow_format_upgrade: bool) -> Result<()> {
-    migrate_monorepo_lockfiles_inner(config, allow_format_upgrade, true, None, None)
+    migrate_monorepo_lockfiles_inner(config, allow_format_upgrade, None, None, None, false)?
+        .finish()
+}
+
+/// The install's native plan publishes its own migrations. Leave mixed
+/// files intact when no native writer selected them.
+pub fn migrate_tool_lockfiles(config: &Config) -> Result<()> {
+    migrate_monorepo_lockfiles_inner(config, false, None, None, None, true)?.finish()
 }
 
 pub fn monorepo_lockfile_migration_paths(config: &Config) -> Vec<(PathBuf, PathBuf)> {
@@ -5124,6 +5211,16 @@ pub fn monorepo_lockfile_migration_paths(config: &Config) -> Vec<(PathBuf, PathB
     monorepo_legacy_lockfile_paths(config)
         .into_iter()
         .filter_map(|source| {
+            // Safe mode and inactive environments cannot vouch for native
+            // entries. Keep the entire source until its owners are loaded.
+            let inactive = extract_env_from_config_path(&source.with_extension("toml"))
+                .is_some_and(|name| !env::MISE_ENV_WITH_AUTO.contains(&name));
+            if (Settings::safe_mode() || inactive)
+                && source.exists()
+                && Lockfile::read(&source).is_ok_and(|lock| !lock.native_packages.is_empty())
+            {
+                return None;
+            }
             let filename = source.file_name()?;
             let target = crate::config::monorepo_lockfile_dir(&monorepo_root).join(filename);
             (source != target).then_some((source, target))
@@ -5131,35 +5228,111 @@ pub fn monorepo_lockfile_migration_paths(config: &Config) -> Vec<(PathBuf, PathB
         .collect()
 }
 
+/// Keep legacy lockfiles and their graphs readable until all targets and
+/// the native package edit have been published successfully.
+#[derive(Default)]
+#[must_use]
+pub struct MigrationCleanup {
+    sources: Vec<(PathBuf, Option<PathBuf>, PathBuf)>,
+    graphs: Vec<GraphCleanup>,
+    migrated: usize,
+}
+
+impl MigrationCleanup {
+    pub fn finish(self) -> Result<()> {
+        let count = self.sources.len() + self.migrated;
+        self.clean()?;
+        if count > 0 {
+            miseprintln!(
+                "migrated {count} subproject lockfile(s) into the shared monorepo lockfile"
+            );
+        }
+        Ok(())
+    }
+
+    /// Move sources out of discovery while target rollback is still possible.
+    /// Renaming within the same directory preserves links and permissions.
+    /// Leave sidecar pruning until after the final config edit succeeds.
+    pub fn retire_sources(&self, edit: impl FnOnce() -> Result<()>) -> Result<()> {
+        let mut moved = Vec::new();
+        let result = (|| {
+            for (source, _, _) in &self.sources {
+                if !source.is_file() {
+                    bail!("expected migration source file at {}", display_path(source));
+                }
+                let backup = tempfile::tempdir_in(source.parent().unwrap_or(Path::new(".")))?;
+                fs::rename(source, backup.path().join("lock"))?;
+                moved.push((source, backup));
+            }
+            edit()
+        })();
+        if let Err(mut err) = result {
+            for (source, backup) in moved.into_iter().rev() {
+                if let Err(restore) = fs::rename(backup.path().join("lock"), source) {
+                    err = err.wrap_err(format!(
+                        "failed to restore {}: {restore}, original saved in {}",
+                        display_path(source),
+                        display_path(backup.keep())
+                    ));
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn clean(self) -> Result<()> {
+        for (source, sidecars, target) in self.sources {
+            if let Err(err) = remove_migrated_sidecars(&source, sidecars.clone(), &target) {
+                warn!(
+                    "lockfile committed but could not remove obsolete dependency graphs at {}: {err:#}",
+                    display_path(sidecars.as_deref().unwrap_or(&source))
+                );
+            }
+        }
+        for graph in self.graphs {
+            graph.prune_after_commit();
+        }
+        Ok(())
+    }
+}
+
 pub fn migrate_monorepo_lockfiles_already_locked(
     config: &Config,
     allow_format_upgrade: bool,
     migration_paths: &[(PathBuf, PathBuf)],
     generated_targets: Option<&BTreeSet<PathBuf>>,
-) -> Result<()> {
+    targets: &transaction::PublicationTargets,
+    rollback: &mut Vec<transaction::PreparedLockfileRollback>,
+) -> Result<MigrationCleanup> {
     migrate_monorepo_lockfiles_inner(
         config,
         allow_format_upgrade,
-        false,
+        Some((targets, rollback)),
         Some(migration_paths),
         generated_targets,
+        false,
     )
 }
 
 fn migrate_monorepo_lockfiles_inner(
     config: &Config,
     allow_format_upgrade: bool,
-    acquire_target_locks: bool,
+    mut prelocked: Option<(
+        &transaction::PublicationTargets,
+        &mut Vec<transaction::PreparedLockfileRollback>,
+    )>,
     migration_paths: Option<&[(PathBuf, PathBuf)]>,
     generated_targets: Option<&BTreeSet<PathBuf>>,
-) -> Result<()> {
+    preserve_native: bool,
+) -> Result<MigrationCleanup> {
     if !Settings::get().lockfile_enabled() {
-        return Ok(());
+        return Ok(MigrationCleanup::default());
     }
-    let Some(monorepo_root) = config.monorepo_lockfile_root() else {
-        return Ok(());
+    if config.monorepo_lockfile_root().is_none() {
+        return Ok(MigrationCleanup::default());
     };
-    let mut migrated = 0usize;
+    let mut cleanup = MigrationCleanup::default();
 
     let discovered_paths;
     let migration_paths = match migration_paths {
@@ -5173,32 +5346,47 @@ fn migrate_monorepo_lockfiles_inner(
         if !source.exists() {
             continue;
         }
+        if transaction::write_target(source)? == transaction::write_target(target)? {
+            bail!(
+                "cannot migrate {} onto the same file at {}",
+                display_path(source),
+                display_path(target)
+            );
+        }
         // Read before the source lockfile is removed.
         let source_sidecars = migrated_sidecar_dir(source);
         if generated_targets.is_some_and(|targets| targets.contains(target)) {
-            fs::remove_file(source)?;
-            remove_migrated_sidecars(source, source_sidecars.clone(), target)?;
-            migrated += 1;
+            cleanup
+                .sources
+                .push((source.clone(), source_sidecars, target.clone()));
             continue;
         }
         let mut migration_locks = Vec::new();
-        if acquire_target_locks {
-            for path in BTreeSet::from([source, target]) {
+        let local_targets;
+        let targets = if let Some((targets, _)) = &prelocked {
+            *targets
+        } else {
+            local_targets = transaction::PublicationTargets::capture([source, target])?;
+            for path in local_targets.lock_paths() {
                 migration_locks.push(
-                    crate::lock_file::LockFile::new(path)
+                    crate::lock_file::LockFile::new(&path)
                         .with_callback(|l| debug!("waiting for lock on {}", display_path(l)))
                         .lock()?,
                 );
             }
-        }
+            local_targets.verify()?;
+            &local_targets
+        };
         let target_existed = target.exists();
-        let mut root_lockfile =
-            Lockfile::read(target).unwrap_or_else(|err| handle_lockfile_read_error(err, target));
         let subproject_lockfile = match Lockfile::read(source) {
             Ok(lockfile) => lockfile,
             Err(err) if is_not_found_report(&err) => continue,
             Err(err) => return Err(err),
         };
+        if preserve_native && !subproject_lockfile.native_packages.is_empty() {
+            continue;
+        }
+        let mut root_lockfile = Lockfile::read(target)?;
         if !target_existed {
             root_lockfile.lockfile_version = subproject_lockfile.lockfile_version;
         } else if root_lockfile.lockfile_version != subproject_lockfile.lockfile_version
@@ -5221,28 +5409,28 @@ fn migrate_monorepo_lockfiles_inner(
         }
         // Stub references are relative to their lockfile, so rebase them.
         let stubs = live_tool_stub_paths(&subproject_lockfile, source);
-        merge_lockfile_preserving_root(&mut root_lockfile, subproject_lockfile);
+        merge_legacy_lockfile(&mut root_lockfile, subproject_lockfile, source, config)?;
         for stub in stubs {
             root_lockfile.add_tool_stub(target, &stub)?;
         }
-        root_lockfile.save(target)?;
-        if let Err(err) = fs::remove_file(source)
-            && err.kind() != ErrorKind::NotFound
-        {
-            return Err(err.into());
+        if let Some(write) = targets.prepare_write(&root_lockfile, target)? {
+            cleanup.graphs.push(match &mut prelocked {
+                Some((_, rollback)) => write.publish_in_transaction(rollback)?,
+                None => write.publish_deferred()?,
+            });
         }
-        remove_migrated_sidecars(source, source_sidecars.clone(), target)?;
-        migrated += 1;
+        cleanup
+            .sources
+            .push((source.clone(), source_sidecars, target.clone()));
+        if prelocked.is_none() {
+            // Nontransactional callers release these two locks each iteration.
+            let count = cleanup.migrated + 1;
+            cleanup.retire_sources(|| Ok(()))?;
+            std::mem::take(&mut cleanup).clean()?;
+            cleanup.migrated = count;
+        }
     }
-
-    if migrated > 0 {
-        miseprintln!(
-            "migrated {migrated} subproject lockfile(s) into {} (monorepo uses a single root lockfile)",
-            display_path(crate::config::monorepo_lockfile_dir(&monorepo_root))
-        );
-    }
-
-    Ok(())
+    Ok(cleanup)
 }
 
 /// Remove legacy graphs only after publication, retaining any dangling pointers.
@@ -5342,6 +5530,7 @@ fn discover_monorepo_legacy_lockfile_paths(config: &Config) -> IndexSet<PathBuf>
         }
     };
 
+    let mut inherited = IndexSet::new();
     for config_root in config_roots {
         if config_root == monorepo_root {
             continue;
@@ -5353,11 +5542,26 @@ fn discover_monorepo_legacy_lockfile_paths(config: &Config) -> IndexSet<PathBuf>
         }
         for config_path in crate::config::config_paths_in_dir(&config_root) {
             if let Some(source) = legacy_lockfile_path_for_config(&config_path, &monorepo_root) {
+                if source.parent() != Some(config_root.as_path()) {
+                    inherited.extend(native_packages::inherited_local_paths(
+                        config,
+                        &config_path,
+                        &monorepo_root,
+                    ));
+                }
                 source_lockfiles.insert(source);
             }
         }
     }
 
+    // Config subdirectories are not scanned for arbitrary lockfile variants.
+    // Include only package locks actually created from an inherited overlay.
+    retain_sources_inside_monorepo(&mut inherited, &monorepo_root);
+    source_lockfiles.extend(inherited.into_iter().filter(|path| {
+        path.is_file()
+            && !path.is_symlink()
+            && Lockfile::read(path).is_ok_and(|lock| !lock.native_packages.is_empty())
+    }));
     retain_sources_inside_monorepo(&mut source_lockfiles, &monorepo_root);
     source_lockfiles
 }
@@ -5475,6 +5679,44 @@ fn merge_lockfile_for_lookup(root: &mut Lockfile, other: Lockfile) {
     }
     root.lockfile_version = root.lockfile_version.max(other.lockfile_version);
     merge_lockfile_preserving_root(root, other);
+}
+
+fn merge_legacy_lockfile(
+    root: &mut Lockfile,
+    mut legacy: Lockfile,
+    source: &Path,
+    config: &Config,
+) -> Result<()> {
+    // A trusted shared lock must not lend trust to a legacy project's
+    // package sources. Leave both files intact until the owner is trusted.
+    if !legacy.native_packages.is_empty()
+        && !lockfile_is_trusted(config, source)
+        && !(legacy.tools.is_empty()
+            && legacy.conda_packages.is_empty()
+            && legacy.package_pins.is_empty()
+            && legacy.package_pin_conflicts.is_empty()
+            && legacy.tool_stubs.is_empty()
+            && legacy.skills.is_empty()
+            && native_packages::trusted_inherited_local(
+                config,
+                config,
+                source,
+                &legacy.native_packages,
+            ))
+    {
+        bail!(
+            "cannot migrate native packages from untrusted lockfile {}",
+            display_path(source)
+        );
+    }
+    native_packages::merge_legacy(
+        &mut root.native_packages,
+        std::mem::take(&mut legacy.native_packages),
+        source,
+        config.monorepo_lockfile_root().as_deref(),
+    )?;
+    merge_lockfile_preserving_root(root, legacy);
+    Ok(())
 }
 
 fn merge_lockfile_preserving_root(root: &mut Lockfile, other: Lockfile) {
@@ -5752,12 +5994,9 @@ pub(crate) async fn update_lockfiles(
         let is_monorepo_root_lockfile = config.monorepo_lockfile_root().is_some_and(|root| {
             lockfile_path.parent() == Some(crate::config::monorepo_lockfile_dir(&root).as_path())
         });
-        let _lock = crate::lock_file::LockFile::new(&lockfile_path)
-            .with_callback(|l| debug!("waiting for lock on {}", display_path(l)))
-            .lock()?;
+        let guard = transaction::GuardedLockfile::lock(&lockfile_path, None)?;
 
-        let mut existing_lockfile = Lockfile::read(&lockfile_path)
-            .unwrap_or_else(|err| handle_lockfile_read_error(err, &lockfile_path));
+        let mut existing_lockfile = guard.read()?;
 
         // Collect all tools from all contributing configs. This starts from the
         // resolved toolset, then overlays newly installed versions because a
@@ -6097,7 +6336,7 @@ pub(crate) async fn update_lockfiles(
         existing_lockfile.cleanup_unreferenced_conda_packages();
 
         // Merge-mode auto-lock publishes new sidecars but never deletes old ones.
-        if let Some(prepared) = existing_lockfile.prepare_write(&lockfile_path)? {
+        if let Some(prepared) = guard.prepare_write(&existing_lockfile)? {
             let _cleanup = prepared.publish_deferred()?;
         }
     }
@@ -6891,11 +7130,8 @@ pub(crate) async fn auto_lock_new_versions(
             continue;
         }
 
-        let _lock = crate::lock_file::LockFile::new(&lockfile_path)
-            .with_callback(|l| debug!("waiting for lock on {}", display_path(l)))
-            .lock()?;
-        let mut lockfile = Lockfile::read(&lockfile_path)
-            .unwrap_or_else(|err| handle_lockfile_read_error(err, &lockfile_path));
+        let guard = transaction::GuardedLockfile::lock(&lockfile_path, None)?;
+        let mut lockfile = guard.read()?;
 
         let existing_keys;
         let pre_install_keys = if deferred_retry_only {
@@ -7079,7 +7315,7 @@ pub(crate) async fn auto_lock_new_versions(
             .map_err(|e| write::in_lockfile(e, &lockfile_path))?;
 
         // Merge-mode auto-lock must not garbage-collect sidecars.
-        if let Some(prepared) = lockfile.prepare_write(&lockfile_path)? {
+        if let Some(prepared) = guard.prepare_write(&lockfile)? {
             let _cleanup = prepared.publish_deferred()?;
         }
 
@@ -8220,6 +8456,7 @@ impl Lockfile {
         }
         self.tools.retain(|_, entries| !entries.is_empty());
         self.conda_packages.clear();
+        self.native_packages.clear();
     }
 }
 
@@ -8575,20 +8812,78 @@ fn read_lockfile_for(config: &Config, path: &Path) -> Arc<Lockfile> {
 /// lockfiles that migrate into it. Each is reduced to what it may decide
 /// unless its own config is trusted ([`Lockfile::drop_what_needs_trust`]).
 pub fn read_lockfile_as_trusted(config: &Config, path: &Path) -> Result<Lockfile> {
-    let read = |path: &Path| -> Result<Lockfile> {
-        let mut lockfile = Lockfile::read(path)?;
-        if !lockfile_is_trusted(config, path) {
-            lockfile.drop_what_needs_trust(path);
+    read_lockfile_with_task_view(config, config, path, None)
+}
+
+/// An inherited task resolves packages against its owner's config hierarchy.
+/// Only the calling view holds the resolved task map. Keep all trust and
+/// lock location checks in the owner's view.
+pub(crate) fn read_lockfile_with_task_view(
+    config: &Config,
+    task_view: &Config,
+    path: &Path,
+    activation_project: Option<&str>,
+) -> Result<Lockfile> {
+    let read = |source: &Path| -> Result<Lockfile> {
+        let mut lockfile = Lockfile::read(source)?;
+        if !lockfile_is_trusted(config, source) {
+            // Project activation doesn't discover tasks. Check only its own
+            // group, which is still unprefixed in legacy child locks. Full
+            // reads and writes always validate every group together.
+            if let Some(id) = activation_project {
+                let wanted = if source == path { id } else { "project" };
+                for groups in lockfile.native_packages.values_mut() {
+                    groups.retain(|key, _| key == wanted);
+                }
+            }
+            // A child inheriting local packages owns a local package lock
+            // without a matching local config beside it. Only the native
+            // entries can inherit trust from the contributing configs.
+            let native = native_packages::trusted_inherited_local(
+                config,
+                task_view,
+                source,
+                &lockfile.native_packages,
+            )
+            .then(|| std::mem::take(&mut lockfile.native_packages));
+            lockfile.drop_what_needs_trust(source);
+            if let Some(native) = native {
+                lockfile.native_packages = native;
+            }
         }
         Ok(lockfile)
     };
-    let mut lockfile = read(path)?;
-    for (source, target) in monorepo_lockfile_migration_paths(config) {
-        if target == path && source.exists() {
-            merge_lockfile_preserving_root(&mut lockfile, read(&source)?);
+    // Publication and rollback both move sources. A partial refresh can
+    // miss a restored child, so retry the entire view on a membership change.
+    let sources = || -> Result<Vec<PathBuf>> {
+        let mut paths = Vec::new();
+        for (source, target) in monorepo_lockfile_migration_paths(config) {
+            if target == path && source.try_exists()? {
+                paths.push(source);
+            }
         }
+        Ok(paths)
+    };
+    let mut before = sources()?;
+    for _ in 0..3 {
+        let mut lockfile = read(path)?;
+        let children = before
+            .iter()
+            .map(|source| read(source))
+            .collect::<Result<Vec<_>>>()?;
+        let after = sources()?;
+        if before == after {
+            for (source, child) in before.iter().zip(children) {
+                merge_legacy_lockfile(&mut lockfile, child, source, config)?;
+            }
+            return Ok(lockfile);
+        }
+        before = after;
     }
-    Ok(lockfile)
+    bail!(
+        "lockfile migration changed while reading {}, retry the command",
+        display_path(path)
+    )
 }
 
 /// Read the lockfile at `lockfile_path`, merged with a legacy monorepo
@@ -10211,3 +10506,65 @@ fn format(mut doc: DocumentMut) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod migration_cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn rollback_restores_relocated_sidecars() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let target = root.path().join("mise.lock");
+        let existing = root.path().join("existing.lock");
+        let new = root.path().join("new.lock");
+        fs::write(&existing, "original")?;
+        let mut sidecars = graph::SidecarWrites::keeping(&target, []);
+        sidecars.files.push((existing.clone(), "updated".into()));
+        sidecars.files.push((new.clone(), "added".into()));
+        let write = PreparedWrite {
+            target,
+            tmp: None,
+            source_symlink: None,
+            sidecars,
+        };
+        let result = transaction::publish_or_restore(Vec::new(), |rollback| {
+            let _cleanup = write.publish_in_transaction(rollback)?;
+            assert_eq!(fs::read_to_string(&new)?, "added");
+            bail!("config changed")
+        });
+        assert_eq!(result.unwrap_err().to_string(), "config changed");
+        assert_eq!(fs::read_to_string(existing)?, "original");
+        assert!(!new.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_retirement_or_edit_restores_legacy_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("one.lock");
+        let second = dir.path().join("two.lock");
+        let target = dir.path().join("mise.lock");
+        fs::write(&first, "original").unwrap();
+        let cleanup = MigrationCleanup {
+            sources: vec![
+                (first.clone(), None, target.clone()),
+                (second.clone(), None, target),
+            ],
+            ..Default::default()
+        };
+        assert!(
+            cleanup
+                .retire_sources(|| panic!("edit must not run"))
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&first).unwrap(), "original");
+        fs::write(&second, "other").unwrap();
+        let result = cleanup.retire_sources(|| {
+            assert!(!first.exists() && !second.exists());
+            bail!("failed edit")
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&first).unwrap(), "original");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "other");
+    }
+}

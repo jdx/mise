@@ -866,6 +866,26 @@ export const commands: { [key: string]: Command } = {
   outdated: {
     hide: false,
   },
+  packages: {
+    hide: false,
+    subcommands: {
+      add: {
+        hide: false,
+      },
+      ls: {
+        hide: false,
+      },
+      remove: {
+        hide: false,
+      },
+      upgrade: {
+        hide: false,
+      },
+      why: {
+        hide: false,
+      },
+    },
+  },
   packslip: {
     hide: false,
     subcommands: {

@@ -173,7 +173,7 @@ async fn rebuild_shims_and_runtime_symlinks_for_changes(
     if Settings::get().generate_lockfiles() {
         return Ok(());
     }
-    lockfile::migrate_monorepo_lockfiles(config, false)?;
+    lockfile::migrate_tool_lockfiles(config)?;
     // Snapshot the lockfiles' platform keys BEFORE update_lockfiles writes
     // current-platform entries — auto-lock uses this to tell a curated lockfile
     // (existing entries are authoritative) from a fresh one (expand to common).

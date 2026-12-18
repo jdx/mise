@@ -419,6 +419,26 @@ fn list_task_include_files(
     )
 }
 
+/// Inspect only local files selected by discovery, without rendering any tasks.
+pub(crate) fn local_task_packages_for_dir(dir: &Path, files: &ConfigMap) -> Result<bool> {
+    let (roots, bounds) = task_includes_and_bounds_for_dir(dir, files)?;
+    let excludes = task_excludes_for_dir(dir, files)?;
+    for root in roots {
+        for path in list_task_include_files(
+            &root,
+            &excludes,
+            bounds.as_deref(),
+            TASK_DIR_ENTRY_LIMIT,
+            |_| true,
+        )? {
+            if crate::task::file_may_declare_packages(&path, &file::read_config_to_string(&path)?) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub(super) async fn load_tasks_includes(
     config: &Arc<Config>,
     root: &Path,
@@ -472,6 +492,9 @@ pub(super) async fn load_tasks_includes(
         let path = script.path;
         let mut task =
             Task::from_path_unrendered_with_cf(&path, &root, &config_root, monorepo_cf.cloned())?;
+        if templates.skip_filtered_task(&task) {
+            continue;
+        }
         if let Err(err) = resolve_task_template(&mut task, templates) {
             if monorepo_cf.is_some() {
                 warn!(

@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# shellcheck source=e2e/cli/package_channel
+source "${TEST_ROOT}/cli/package_channel"
+
+# With no project installation, the first edit creates only the combined
+# task group. Removing the last task root must prepare the project prefix.
+for kind in inline included; do
+  mkdir "$kind"
+  printf '[packages]\nexample = "*"\n' >"$kind/mise.toml"
+  if [[ $kind == included ]]; then
+    printf '[task_config]\nincludes = ["tasks.toml"]\n' >>"$kind/mise.toml"
+    file="$kind/tasks.toml"
+    echo '[check]' >"$file"
+  else
+    file="$kind/mise.toml"
+    echo '[tasks.check]' >>"$file"
+  fi
+  cat >>"$file" <<'TOML'
+run = 'test -f "$PKG_CONFIG_PATH/example.pc" && test ! -f "$PKG_CONFIG_PATH/test-lib.pc" && echo fallback-ready'
+TOML
+  assert_succeed "mise --cd $kind pkg add --task check test-lib"
+  assert_contains "cat $kind/mise.lock" "task:check"
+  cp "$kind/mise.lock" before.lock
+  cp "$file" before.toml
+  assert_succeed "mise --cd $kind pkg rm --task check test-lib --dry-run"
+  assert_succeed "cmp $kind/mise.lock before.lock"
+  assert_succeed "cmp $file before.toml"
+  assert_succeed "mise --cd $kind pkg rm --task check test-lib"
+  assert_contains "mise --cd $kind run check" "fallback-ready"
+  assert_succeed "mise --cd $kind lock --check"
+  assert_not_contains "cat $kind/mise.lock" "task:check"
+done

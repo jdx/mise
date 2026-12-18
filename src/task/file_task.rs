@@ -366,6 +366,37 @@ pub(crate) fn file_declares_secrets(path: &Path, body: &str) -> bool {
     }
 }
 
+/// After task loading fails, a malformed package declaration must still
+/// block installation. Check decoded keys when possible, including escapes.
+pub(crate) fn file_may_declare_packages(path: &Path, body: &str) -> bool {
+    fn ambiguous(text: &str) -> bool {
+        text.contains("packages")
+            || text.contains("\\u")
+            || text.contains("\\U")
+            || text.contains("\\x")
+    }
+    let body = file::strip_utf8_bom(body);
+    if path.extension().is_some_and(|e| e == "toml") {
+        return toml::de::DeTable::parse(body).map_or_else(
+            |_| ambiguous(body),
+            |root| {
+                root.get_ref().values().any(|value| match value.get_ref() {
+                    toml::de::DeValue::Table(table) => {
+                        table.keys().any(|key| key.get_ref() == "packages")
+                    }
+                    _ => false,
+                })
+            },
+        );
+    }
+    scan_mise_header_entries(body).iter().any(|entry| {
+        entry.parse_toml().map_or_else(
+            |_| ambiguous(&entry.toml),
+            |value| value.get("packages").is_some(),
+        )
+    })
+}
+
 /// [`file_declares_secrets`] for a file read only through its `#MISE` headers, whatever its name.
 pub(crate) fn header_declares_secrets(body: &str) -> bool {
     scan_mise_header_entries(file::strip_utf8_bom(body))
@@ -449,6 +480,7 @@ impl Task {
         // byte-order mark would hide a `#MISE` written on line 1 -- which is where a task with
         // an executable extension rather than a shebang puts it.
         let body = file::read_config_to_string(path)?;
+        task.declaration_hash = Some(blake3::hash(body.as_bytes()));
         let info = parse_mise_header_toml(file::strip_utf8_bom(&body))?
             .into_iter()
             .filter_map(|toml| toml.as_table().cloned())
@@ -1003,6 +1035,7 @@ echo "hello world"
 #MISE silent=true
 #MISE output="prefix"
 #MISE tools={node={prefix="20"}, python="3.11"}
+#MISE packages={"conda:zlib"=">=1.3"}
 #MISE matrix={node=["20", "22"]}
 #MISE enable_tools=["shellcheck"]
 #MISE confirm="Are you sure?"
@@ -1079,6 +1112,10 @@ echo "test"
         assert_eq!(task.output, Some(TaskOutput::Prefix));
         assert_eq!(task.matrix["node"], ["20", "22"]);
         assert_eq!(task.enable_tools, Some(vec!["shellcheck".to_string()]));
+        assert_eq!(
+            task.packages,
+            indexmap::IndexMap::from([("conda:zlib".to_string(), ">=1.3".to_string())])
+        );
         assert!(!task.tools.is_empty());
         assert_eq!(
             task.tools.get("node"),

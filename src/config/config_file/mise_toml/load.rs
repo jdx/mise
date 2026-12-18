@@ -347,7 +347,10 @@ impl MiseToml {
         rf.update_context_env(env::PRISTINE_ENV.clone());
         rf.path = path.to_path_buf();
         let project_root = rf.project_root().map(|p| p.to_path_buf());
+        // A cached task can outlive the config bytes read by a later lock run.
+        let declaration_hash = (!rf.tasks.0.is_empty()).then(|| blake3::hash(body.as_bytes()));
         for task in rf.tasks.0.values_mut() {
+            task.declaration_hash = declaration_hash;
             task.config_source.clone_from(&rf.path);
             task.config_root = project_root.clone();
             task.record_late_secret_env(path)?;

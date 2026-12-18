@@ -8,8 +8,8 @@ use crate::file::{self, display_path};
 ///
 /// Updates only the fields given and leaves the rest of the task, and the
 /// rest of the file, as they are. A list field such as `--depends` replaces
-/// the whole list; `--env-var` and `--tools` add or replace single entries of
-/// the task's `env` and `tools` tables. `--unset` removes a field, which is
+/// the whole list. `--env-var`, `--tools` and `--packages` add or replace individual
+/// entries in their respective tables. `--unset` removes a field, which is
 /// also how a flag such as `hide` goes back to false. A command given after
 /// `--` replaces the task's `run`.
 ///
@@ -62,6 +62,9 @@ pub(super) struct TasksSet {
 
 impl TasksSet {
     pub(super) async fn run(self) -> Result<()> {
+        if !self.fields.packages.is_empty() {
+            crate::packages::ensure_enabled()?;
+        }
         if self.run.is_empty() && self.fields.is_empty() && self.unset.is_empty() {
             bail!("nothing to change; pass a field flag, --unset, or a command after --");
         }
@@ -106,14 +109,18 @@ impl TasksSet {
             );
         };
         for (key, value) in self.fields.toml_entries(&self.run)? {
-            let merge =
-                matches!(key, "env" | "tools") && task.get(key).is_some_and(Item::is_table_like);
+            let merge = matches!(key, "env" | "tools" | "packages")
+                && task.get(key).is_some_and(Item::is_table_like);
             match value {
                 Value::InlineTable(entries) if merge => {
                     let existing = task.get_mut(key).unwrap();
                     let table = existing.as_table_like_mut().unwrap();
                     for (name, value) in entries {
-                        table.insert(&name, Item::Value(value));
+                        if key == "packages" {
+                            write::insert_package(table, &name, value)?;
+                        } else {
+                            table.insert(&name, Item::Value(value));
+                        }
                     }
                     if let Some(inline) = existing.as_inline_table_mut() {
                         // Otherwise the old last entry's trailing space ends up before a comma.

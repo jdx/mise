@@ -455,12 +455,14 @@ impl CondaBackend {
     }
 
     /// The conda platform of the running host
-    fn current_conda_platform() -> Result<CondaPlatform> {
+    pub(crate) fn current_conda_platform() -> Result<CondaPlatform> {
         CondaPlatform::current()
             .ok_or_else(|| eyre::eyre!("conda backend does not support this platform"))
     }
 
-    fn detect_virtual_packages(platform: CondaPlatform) -> Result<Vec<GenericVirtualPackage>> {
+    pub(crate) fn detect_virtual_packages(
+        platform: CondaPlatform,
+    ) -> Result<Vec<GenericVirtualPackage>> {
         VirtualPackages::detect_for_platform(
             platform,
             &VirtualPackageOverrides::from_env(),
@@ -495,7 +497,7 @@ impl CondaBackend {
     /// When the channel released `record`: when it first listed it, or else the
     /// build start the builder recorded. A record with neither, or with a
     /// non-positive one, has no release date.
-    fn record_released_at(record: &PackageRecord) -> Option<jiff::Timestamp> {
+    pub(crate) fn record_released_at(record: &PackageRecord) -> Option<jiff::Timestamp> {
         record
             .indexed_timestamp
             .or(record.timestamp)
@@ -551,9 +553,18 @@ impl CondaBackend {
         platform: CondaPlatform,
         opts: CondaOptions<'_>,
     ) -> Result<Vec<RepoDataRecord>> {
-        let channel = opts.channel()?;
-        let gateway = Self::create_gateway()?;
+        let repodata = Self::query_channel(specs, platform, opts.channel()?).await?;
+        Ok(Self::flatten_repodata(&repodata))
+    }
 
+    // Native package groups check conflicting archive identities before
+    // deduplication. Keep the raw records available to that verifier.
+    pub(crate) async fn query_channel(
+        specs: &[MatchSpec],
+        platform: CondaPlatform,
+        channel: Channel,
+    ) -> Result<Vec<RepoData>> {
+        let gateway = Self::create_gateway()?;
         let repodata: Vec<RepoData> = gateway
             .gateway
             .query([channel], [platform, CondaPlatform::NoArch], specs.to_vec())
@@ -561,7 +572,7 @@ impl CondaBackend {
             .await
             .map_err(|e| eyre::eyre!("failed to fetch repodata: {}", gateway.failure(e)))?
             .to_vec();
-        Ok(Self::flatten_repodata(&repodata))
+        Ok(repodata)
     }
 
     /// The records `mise lock` locks: those `fetch` returns, solved for `specs` on
@@ -715,7 +726,7 @@ impl CondaBackend {
     /// install extracts its own copy, never this path (see
     /// [`Self::download_to`]). The login and a default port are no part of the
     /// key, so the same package keeps one cache entry.
-    fn archive_cache_path(url: &str) -> PathBuf {
+    pub(crate) fn archive_cache_path(url: &str) -> PathBuf {
         let source = lock_url(url);
         let source = url::Url::parse(&source)
             .map(|u| u.to_string())
@@ -996,14 +1007,31 @@ impl CondaBackend {
         checksum: Option<&str>,
         private_dir: &Path,
     ) -> Result<PathBuf> {
+        Self::download_to_with_limit(url, dest, checksum, private_dir, None).await
+    }
+
+    pub(crate) async fn download_to_with_limit(
+        url: &str,
+        dest: &Path,
+        checksum: Option<&str>,
+        private_dir: &Path,
+        limit: Option<u64>,
+    ) -> Result<PathBuf> {
+        let within_limit = |path: &Path| {
+            limit.is_none_or(|max| {
+                path.symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() <= max)
+            })
+        };
         let private = Self::private_archive_path(dest, private_dir);
         // Every cache write here replaces the file, so a hard link keeps the
         // checked bytes.
-        if Self::take_verified_copy(dest, &private, checksum, true) {
+        if within_limit(dest) && Self::take_verified_copy(dest, &private, checksum, true) {
             return Ok(private);
         }
         // An older mise may write its flat archive in place, so it is copied.
         if let Some(flat) = Self::flat_cached_archive_path(dest)
+            && within_limit(&flat)
             && Self::take_verified_copy(&flat, &private, checksum, false)
         {
             Self::cache_archive(&private, dest);
@@ -1013,8 +1041,13 @@ impl CondaBackend {
         if let Some(parent) = private.parent() {
             file::create_dir_all(parent)?;
         }
-        HTTP.download_file_pinned(url, &private, checksum, None)
-            .await?;
+        if let Some(limit) = limit {
+            HTTP.download_file_limited(url, &private, limit, None)
+                .await?;
+        } else {
+            HTTP.download_file_pinned(url, &private, checksum, None)
+                .await?;
+        }
         let verified = Self::verify_checksum(&private, checksum);
         if !matches!(verified, Ok(true)) {
             let _ = file::remove_all(&private);
@@ -1041,7 +1074,7 @@ impl CondaBackend {
     }
 
     /// Download a package by URL with optional checksum (for locked installs).
-    async fn download_url_with_checksum(
+    pub(crate) async fn download_url_with_checksum(
         (url_str, checksum, private_dir): (String, Option<String>, PathBuf),
     ) -> Result<PathBuf> {
         let dest = Self::archive_cache_path(&url_str);
@@ -4803,6 +4836,34 @@ mod tests {
                 .and_then(|n| n.to_str()),
             Some("pkg-1.0-0.tar.bz2")
         );
+    }
+
+    #[tokio::test]
+    async fn native_archive_limit_applies_to_download_and_cached_copies() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", "/oversize.conda")
+            .with_body("large")
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let flat = dir.path().join("oversize.conda");
+        let dest = dir.path().join("cache/oversize.conda");
+        std::fs::create_dir(dest.parent().unwrap()).unwrap();
+        std::fs::write(&flat, "large").unwrap();
+        std::fs::copy(&flat, &dest).unwrap();
+        let url = format!("{}/oversize.conda", server.url());
+        let checksum = sha256_of(&flat);
+        let result = CondaBackend::download_to_with_limit(
+            &url,
+            &dest,
+            Some(&checksum),
+            &dir.path().join("private"),
+            Some(4),
+        )
+        .await;
+        assert!(result.is_err());
+        mock.assert_async().await;
     }
 
     /// An archive an older mise cached by file name is used only when the

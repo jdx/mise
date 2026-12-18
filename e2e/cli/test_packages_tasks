@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+export MISE_EXPERIMENTAL=1 MISE_OFFLINE=1 MISE_LOCKFILE=1
+cat >mise.toml <<'TOML'
+monorepo_root = true
+[monorepo]
+config_roots = ["app"]
+lockfile = true
+TOML
+
+mkdir app
+cat >app/mise.toml <<'TOML'
+[tasks."test:unit"]
+run = 'echo visible' # keep
+packages = { sqlite = "*" }
+
+[tasks.other]
+run = 'echo other'
+TOML
+
+cp app/mise.toml before.toml
+sed '/^packages = /d' before.toml >after.toml
+assert_contains "cd app && mise pkg rm --task //app:test:unit sqlite --dry-run" "Would resolve app/task://app:test:unit"
+assert_succeed "cmp app/mise.toml before.toml"
+assert_contains "cd app && mise pkg rm --task //app:test:unit sqlite" "Resolved app/task://app:test:unit"
+assert_succeed "cmp app/mise.toml after.toml"
+assert_contains "cd app && mise run //app:test:unit" "visible"

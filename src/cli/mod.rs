@@ -92,6 +92,7 @@ mod lsp;
 mod mcp;
 mod oci;
 mod outdated;
+mod packages;
 mod packslip;
 mod patrons;
 mod plugins;
@@ -381,6 +382,7 @@ pub(crate) enum Commands {
     Lsp(lsp::Lsp),
     Mcp(mcp::Mcp),
     Oci(oci::Oci),
+    Packages(packages::Packages),
     Packslip(packslip::Packslip),
     Outdated(outdated::Outdated),
     Patrons(patrons::Patrons),
@@ -435,6 +437,7 @@ impl Commands {
             Self::Implode(cmd) => cmd.is_dry_run(),
             Self::Install(cmd) => cmd.is_dry_run(),
             Self::Lock(cmd) => cmd.dry_run,
+            Self::Packages(cmd) => cmd.is_dry_run(),
             Self::Prune(cmd) => cmd.is_dry_run(),
             Self::Run(cmd) => cmd.dry_run,
             Self::Uninstall(cmd) => cmd.is_dry_run(),
@@ -595,6 +598,7 @@ impl Commands {
             Self::Lsp(cmd) => Box::pin(cmd.run()),
             Self::Mcp(cmd) => Box::pin(cmd.run()),
             Self::Oci(cmd) => Box::pin(cmd.run()),
+            Self::Packages(cmd) => Box::pin(cmd.run()),
             Self::Packslip(cmd) => Box::pin(cmd.run()),
             Self::Outdated(cmd) => Box::pin(cmd.run()),
             Self::Patrons(cmd) => Box::pin(cmd.run()),

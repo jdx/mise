@@ -8,7 +8,7 @@ use crate::toolset::env_cache::CachedEnv;
 use eyre::{Result, eyre};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::iter::once;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::{PreparedTaskContext, TaskExecutor, task_env_path};
@@ -42,6 +42,7 @@ impl TaskExecutor {
         &self,
         config: &Arc<Config>,
         task: &Task,
+        package_prefix: Option<&Path>,
         otel_span_cx: Option<&opentelemetry::trace::SpanContext>,
     ) -> Result<PreparedTaskContext> {
         let mut tools = self.tool.clone();
@@ -270,10 +271,30 @@ impl TaskExecutor {
         let mut mise_env_keys = env_keys.mise;
         mise_env_keys.extend(nested_mise_diff_exclude_keys.iter().cloned());
         let rendered_defaults = env_keys.rendered_defaults;
-        let env_for_diff = self.env_for_nested_mise_diff(&env, &nested_mise_diff_exclude_keys);
-        if let Ok(serialized) =
-            EnvDiff::from_final_env(&crate::env::PRISTINE_ENV, &env_for_diff).serialize()
+
+        // Overlay the private child copy after both env resolution paths.
+        // A nested mise inherits task env, including any search paths the
+        // task set itself, but must undo our additions to those paths.
+        let mut pristine = std::borrow::Cow::Borrowed(&*crate::env::PRISTINE_ENV);
+        for (key, value) in
+            crate::packages::activation::paths_for_child(package_prefix, &mut env, &mut env_remove)?
         {
+            if nested_mise_diff_exclude_keys.contains(&key)
+                && let Some(original) = env.get(&key)
+            {
+                // The diff stores originals in plaintext. Leave a redacted
+                // task path untouched so nested commands still inherit it.
+                if config.redact(original) != *original {
+                    continue;
+                }
+                nested_mise_diff_exclude_keys.remove(&key);
+                pristine.to_mut().insert(key.clone(), original.clone());
+            }
+            mise_env_keys.insert(key.clone());
+            env.insert(key, value);
+        }
+        let env_for_diff = self.env_for_nested_mise_diff(&env, &nested_mise_diff_exclude_keys);
+        if let Ok(serialized) = EnvDiff::from_final_env(&pristine, &env_for_diff).serialize() {
             env.insert("__MISE_DIFF".into(), serialized);
         }
 

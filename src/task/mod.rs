@@ -78,8 +78,8 @@ pub mod workspace;
 pub(crate) use decl::TaskTomlBoolPresence;
 use file_task::name_from_path;
 pub(crate) use file_task::{
-    file_declares_secrets, file_has_decoded_template, header_declares_secrets,
-    header_has_decoded_template,
+    file_declares_secrets, file_has_decoded_template, file_may_declare_packages,
+    header_declares_secrets, header_has_decoded_template,
 };
 pub use matching::{
     GetMatchingExt, TaskMapEntry, build_task_ref_map, extract_monorepo_path, resolve_task_pattern,
@@ -233,6 +233,8 @@ pub struct Task {
     pub secrets: Option<crate::secrets::TaskSecrets>,
     /// The `git::` or `oci::` include this task was loaded through, if any.
     pub(crate) remote_include: Option<String>,
+    /// The config that supplied the effective remote include list.
+    pub(crate) remote_include_config: Option<PathBuf>,
     /// The task's own env values that use `{{ secrets.X }}`, recorded when the config is
     /// loaded. They are not rendered with the rest of the env: the executor renders them just
     /// before spawn. Env that arrives later (dependency and run-entry env) is never recorded,
@@ -302,6 +304,15 @@ pub struct Task {
     /// Orthogonal to `quiet`/`silent` verbosity; see [`TaskOutput`].
     pub output: Option<TaskOutput>,
     pub tools: IndexMap<String, TaskToolValue>,
+    pub packages: IndexMap<String, String>,
+    /// Leading entries supplied by the workspace default, before explicit requirements.
+    pub(crate) default_package_count: usize,
+    /// The local TOML overlay that contributes packages to a file task.
+    pub(crate) package_overlay_path: Option<PathBuf>,
+    /// Named environment contributing package requirements through an overlay.
+    pub(crate) package_environment: Option<String>,
+    /// The package lock owner before fetching replaced a TOML task with a script.
+    pub(crate) remote_package_owner: Option<PathBuf>,
     /// The project tools the task runs with, besides its own `tools`; `None` for all of them.
     /// See `task_tool_scope`.
     pub enable_tools: Option<Vec<String>>,
@@ -345,6 +356,8 @@ pub struct Task {
     /// run `exec()` from a task directory that loaded without trust on the strength of its
     /// template-free contents.
     pub(crate) file_from_discovery: bool,
+    /// Digest of the script or included TOML bytes used for task discovery.
+    pub(crate) declaration_hash: Option<blake3::Hash>,
     /// The package directory of a script inferred from a workspace manifest such as
     /// `package.json`. Its tools come from that directory's config hierarchy, which holds the
     /// package's idiomatic version files (`.nvmrc`, ...), wherever the script runs from.
@@ -447,6 +460,13 @@ impl Task {
     /// inferred from a manifest such as `package.json`.
     pub fn is_file_task(&self) -> bool {
         self.file_from_discovery
+    }
+
+    /// The local declaration read by discovery, independent of any remote
+    /// command a TOML task may reference.
+    pub fn declaration_snapshot(&self) -> Option<(&PathBuf, blake3::Hash)> {
+        self.declaration_hash
+            .map(|hash| (&self.config_source, hash))
     }
 
     pub fn config_sources(&self) -> Vec<&Path> {
@@ -743,6 +763,7 @@ impl Default for Task {
             daemons: None,
             secrets: None,
             remote_include: None,
+            remote_include_config: None,
             late_secret_env: vec![],
             depends_post: vec![],
             wait_for: vec![],
@@ -780,12 +801,18 @@ impl Default for Task {
             args: vec![],
             file: None,
             file_from_discovery: false,
+            declaration_hash: None,
             package_root: None,
             is_toml_include: false,
             name_from_file: false,
             config_precedence: usize::MAX,
             quiet: false,
             tools: Default::default(),
+            packages: Default::default(),
+            default_package_count: 0,
+            package_overlay_path: None,
+            package_environment: None,
+            remote_package_owner: None,
             enable_tools: None,
             matrix: Default::default(),
             matrix_cell: None,

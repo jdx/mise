@@ -60,6 +60,8 @@ task runner tasks.
 - `tasks.<name>.tools.dotnet.runtime` (`string`): install a shared runtime instead of the sdk; the version is the runtime version. Choices: `"dotnet"`, `"aspnetcore"`, `"windowsdesktop"`.
 - `tasks.<name>.tools.dotnet-core` (`string | table`): the core dotnet tool.
 - `tasks.<name>.tools.dotnet-core.runtime` (`string`): install a shared runtime instead of the sdk; the version is the runtime version. Choices: `"dotnet"`, `"aspnetcore"`, `"windowsdesktop"`.
+- `tasks.<name>.packages` (`table`, experimental): native packages needed by this task, keyed by name or `provider:name` with provider-specific version requirements.
+- `tasks.<name>.packages.<key>` (`string`)
 - `tasks.<name>.enable_tools` (`string[]`): run the task with only these of the project's tools, on its `PATH` and in its cache key; the task's own `tools` are always included.
 - `tasks.<name>.matrix` (`table`, experimental): run the task once per combination of these tool versions, e.g. `{ node = ["20", "22"] }`.
 - `tasks.<name>.matrix.<key>` (`string[]`)
@@ -558,6 +560,23 @@ runtime = "aspnetcore"
 [tasks.build.tools.dotnet-core]
 version = "9"
 runtime = "aspnetcore"
+```
+
+### `tasks.<name>.packages`
+
+```toml
+[tasks.build]
+run = "make"
+
+[tasks.build.packages]
+zlib = "*"
+```
+
+### `tasks.<name>.packages.<key>`
+
+```toml
+[tasks.build.packages]
+"conda:zlib" = ">=1.2"
 ```
 
 ### `tasks.<name>.matrix`
