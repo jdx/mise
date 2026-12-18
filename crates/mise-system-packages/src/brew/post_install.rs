@@ -42,15 +42,19 @@ impl std::error::Error for NoMatch {}
 /// What `pkill` (nothing), macOS `killall`, psmisc `killall` and BusyBox
 /// `killall` print when no process matched.
 fn is_no_match_diagnostic(stderr: &str) -> bool {
-    let stderr = stderr.trim().to_ascii_lowercase();
-    stderr.is_empty()
-        || [
-            "no matching process",
-            "no process found",
-            "no process killed",
-        ]
-        .iter()
-        .any(|phrase| stderr.contains(phrase))
+    // every line must be a no-match line: psmisc killall can print a
+    // permission error and then "no process found"
+    stderr.lines().map(str::trim).all(|line| {
+        let line = line.to_ascii_lowercase();
+        line.is_empty()
+            || [
+                "no matching process",
+                "no process found",
+                "no process killed",
+            ]
+            .iter()
+            .any(|phrase| line.contains(phrase))
+    })
 }
 
 fn unsupported<T>(what: impl Into<String>) -> Result<T> {
@@ -484,6 +488,9 @@ impl Context<'_> {
                     let output = std::process::Command::new(command)
                         .args(args)
                         .stdin(std::process::Stdio::null())
+                        // the diagnostics are matched in English
+                        .env("LC_ALL", "C")
+                        .env_remove("LANGUAGE")
                         .output()
                         .wrap_err_with(|| format!("failed to run {command}"))?;
                     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1108,12 +1115,14 @@ mod tests {
             "No matching processes belonging to you were found",
             "gpg-agent: no process found",
             "gpg-agent: no process killed",
+            "no process found\n",
         ] {
             assert!(is_no_match_diagnostic(ok), "{ok}");
         }
         for bad in [
             "kill gpg-agent(123): Operation not permitted",
             "gpg-agent: Operation not permitted",
+            "kill gpg-agent(123): Operation not permitted\ngpg-agent: no process found",
         ] {
             assert!(!is_no_match_diagnostic(bad), "{bad}");
         }
