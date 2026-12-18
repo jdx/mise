@@ -152,6 +152,9 @@ run = "echo verified >>README.md"
 
 [tasks.hide-readme]
 run = "git update-index --assume-unchanged README.md && echo verified >>README.md"
+
+[tasks.skip-readme]
+run = "git update-index --skip-worktree README.md && echo verified >>README.md"
 TOML
 echo readme >README.md
 cat >.github/workflows/ci.yaml <<'YAML'
@@ -220,6 +223,9 @@ assert_fail_contains "HIDE_README=1 mise deps upgrade hex --pr" "assume-unchange
 assert "cat README.md" "readme"
 assert_contains "git ls-files -v README.md" "H README.md"
 assert_fail_contains "mise deps upgrade hex --pr --pr-verify hide-readme" "assume-unchanged"
+assert "cat README.md" "readme"
+assert_contains "git ls-files -v README.md" "H README.md"
+assert_fail_contains "mise deps upgrade hex --pr --pr-verify skip-readme" "skip-worktree"
 assert "cat README.md" "readme"
 assert_contains "git ls-files -v README.md" "H README.md"
 assert_empty "git status --porcelain"

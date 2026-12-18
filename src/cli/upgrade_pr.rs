@@ -2265,16 +2265,12 @@ impl GitRepo {
         // the run and would hide that file's change from the cleanup.
         let flagged = self.flagged()?;
         if !flagged.is_empty() {
-            let mut clear = self.cmd();
-            clear
-                .args([
-                    "update-index",
-                    "--no-assume-unchanged",
-                    "--no-skip-worktree",
-                    "--",
-                ])
-                .args(&flagged);
-            self.read(clear, None)?;
+            // One call each: given both, git applies only the first.
+            for flag in ["--no-assume-unchanged", "--no-skip-worktree"] {
+                let mut clear = self.cmd();
+                clear.args(["update-index", flag, "--"]).args(&flagged);
+                self.read(clear, None)?;
+            }
         }
         // Drops anything staged; a staged new file becomes untracked.
         self.git(&["reset", "--quiet"])?;
