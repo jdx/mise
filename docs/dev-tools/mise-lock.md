@@ -441,7 +441,7 @@ jobs:
         env:
           MISE_EXPERIMENTAL: 1
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REBASE: ${{ github.event.pull_request.head.ref }}
+          REBASE: ${{ github.event.pull_request.number }}
 ```
 
 The repository must allow GitHub Actions to create pull requests (Settings →
@@ -472,12 +472,21 @@ Ticking it edits the description, which starts the generated workflow within
 seconds. The workflow runs only for a box someone ticked (not a bot), in a
 pull request from this repository on mise's branch. It checks out the pull
 request's base branch, not the pull request, and runs
-`mise upgrade --pr --pr-rebase <branch>`. mise checks the box again, then redoes
-that pull request from the latest base: with `[upgrade_prs]`, it runs only the
-group the branch belongs to. Commits someone else pushed to the branch, which a
-run otherwise leaves alone, are replaced. Rewriting the description unticks the
-box; a run that pushes nothing, or fails, unticks it too, so ticking it again
-retries.
+`mise upgrade --pr --pr-rebase <number>` with the pull request's number.
+
+Before it plans anything, mise checks that the pull request is open, on a
+branch of this repository, opened by mise, with its box ticked, and that the
+checkout has the latest commit of its base, which the redone pull request
+starts from. It then redoes that pull request and no other: with
+`[upgrade_prs]`, it plans the group the branch belongs to, but publishes only
+that branch. Commits someone else pushed to the branch, which a run otherwise
+leaves alone, are replaced, so keep any you need on another branch before
+ticking the box. When nothing is left to update, they stay as they are.
+
+Publishing rewrites the description, which unticks the box. A run that
+publishes nothing, or fails after the check, unticks it, so ticking it again
+retries. A run stopped before it finished can leave the box ticked: untick it,
+then tick it again.
 
 The workflow takes the `pull_request` event rather than `pull_request_target`,
 which GitHub blocks in public repositories by default. On a `pull_request`

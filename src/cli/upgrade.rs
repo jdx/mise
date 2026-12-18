@@ -300,16 +300,18 @@ pub(crate) struct Upgrade {
     #[usage(long, requires = "pr", value_name = "BRANCH")]
     pr_branch: Option<String>,
 
-    /// With --pr, redo the pull request on this branch from the latest base branch
+    /// With --pr, redo this pull request from the latest commit of its base branch
     ///
     /// This is what ticking the rebase box in an upgrade pull request's
     /// description asks for; the workflow `mise generate github-action
-    /// --upgrade-pr` writes runs it. The branch must have an open pull request
-    /// mise opened, with that box ticked. Commits someone else pushed to the
-    /// branch are replaced, and the box is unticked again. With
-    /// `[upgrade_prs]`, only the group the branch belongs to runs.
-    #[usage(long, requires = "pr", conflicts = ["group", "pr_branch"], value_name = "BRANCH")]
-    pr_rebase: Option<String>,
+    /// --upgrade-pr` writes runs it. The pull request must be open, on a branch
+    /// of this repository, opened by mise, with that box ticked, and the
+    /// checkout must have the latest commit of its base. Commits someone else
+    /// pushed to its branch are replaced, and the box is unticked again. With
+    /// `[upgrade_prs]`, only that pull request of the group its branch belongs
+    /// to is updated; without, its branch must be the one --pr-branch names.
+    #[usage(long, requires = "pr", conflicts = ["group", "pr_base"], value_name = "NUMBER")]
+    pr_rebase: Option<u64>,
 
     /// Branch the pull request targets [default: the current branch]
     #[usage(long, requires = "pr", value_name = "BRANCH")]
@@ -608,6 +610,39 @@ impl Upgrade {
                 );
             }
         }
+        // Checked before anything is planned, and unticked however the run ends.
+        let request = match self.pr_rebase.take() {
+            Some(number) => Some(super::upgrade_pr::RebaseRequest::check(number).await?),
+            None => None,
+        };
+        let result = self.run_plain(request.as_ref()).await;
+        if let Some(request) = &request {
+            request.finish(matches!(result, Ok(true))).await;
+        }
+        result.map(drop)
+    }
+
+    /// Runs the upgrade, or with --pr, publishes it without `[upgrade_prs]`.
+    /// Returns whether it published a pull request.
+    async fn run_plain(
+        mut self,
+        request: Option<&super::upgrade_pr::RebaseRequest>,
+    ) -> Result<bool> {
+        if let Some(request) = request {
+            let branch = self
+                .pr_branch
+                .as_deref()
+                .unwrap_or(super::upgrade_pr::DEFAULT_BRANCH);
+            if request.branch != branch {
+                eyre::bail!(
+                    "pull request #{} is on {}, not {branch}, the branch this run updates; pass --pr-branch {} to rebase it",
+                    request.number,
+                    request.branch,
+                    request.branch
+                );
+            }
+            self.pr_base = Some(request.base.clone());
+        }
         let upgrades = if self.deps {
             self.no_global = true;
             deps_upgrade::discover(None, self.minimum_release_age.as_deref()).await?
@@ -619,9 +654,8 @@ impl Upgrade {
             // goes back to the versions it had, so those stay installed.
             self.no_global = true;
             self.no_prune = true;
-            let rebase = self.pr_rebase.is_some();
             let opts = super::upgrade_pr::PrOptions {
-                branch: self.pr_rebase.take().or_else(|| self.pr_branch.take()),
+                branch: self.pr_branch.take(),
                 base: self.pr_base.take(),
                 verify: self.pr_verify.take(),
                 title: self.pr_title.take(),
@@ -634,11 +668,11 @@ impl Upgrade {
                 updates: vec![],
                 unplanned: false,
                 group: None,
-                rebase,
+                rebase: request.is_some(),
             };
             return super::upgrade_pr::run(opts, Box::pin(self.run_tools()))
                 .await
-                .map(drop);
+                .map(|outcome| matches!(outcome, super::upgrade_pr::Outcome::Published(_)));
         }
         let deps = self.deps;
         let dry_run = self.is_dry_run();
@@ -646,7 +680,7 @@ impl Upgrade {
         if deps {
             deps_upgrade::update(&upgrades, dry_run).await?;
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(super) async fn run_tools(mut self) -> Result<()> {

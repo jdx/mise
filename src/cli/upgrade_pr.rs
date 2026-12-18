@@ -175,8 +175,8 @@ pub(super) struct PrOptions {
     /// The `[upgrade_prs]` group the pull request is for, which its commit
     /// names, so a run of the group retires only its own.
     pub group: Option<String>,
-    /// `--pr-rebase` names this branch: its open pull request must have its
-    /// rebase box ticked, and the run replaces commits mise did not make.
+    /// A [`RebaseRequest`] for this branch was checked: the run replaces
+    /// commits mise did not make.
     pub rebase: bool,
 }
 
@@ -466,18 +466,6 @@ where
             repo.host
         );
     }
-    if opts.rebase {
-        let ticked = repo
-            .open_pull(&branch, &base)
-            .await?
-            .filter(PullRequest::is_mise)
-            .is_some_and(|pull| pull.body.as_deref().is_some_and(rebase_ticked));
-        if !ticked {
-            bail!(
-                "{branch} has no open pull request to {base} that mise opened with its rebase box ticked, so it was left alone"
-            );
-        }
-    }
     let head = git.head()?;
     let status_before = git.changed_paths()?;
     let dirty = status_before
@@ -606,16 +594,6 @@ where
         run,
     )
     .await;
-    // A run that pushed rewrote the description, which unticked the box. One
-    // that did not, or failed, unticks it, so ticking it again retries.
-    if opts.rebase
-        && let Err(err) = repo.untick_rebase(&target.branch, &target.base).await
-    {
-        warn!(
-            "could not untick the rebase box of {}: {err:#}",
-            target.branch
-        );
-    }
     // A failed resolver must not leave a new push URL for the next git command.
     let config_result = start.git_configs.restore();
     // A failed config restore says nothing about which checkout is active.
@@ -670,6 +648,107 @@ where
         (false, Some(_)) => Outcome::Published(named.take()),
         (false, None) => Outcome::Done,
     })
+}
+
+/// A rebase someone asked for by ticking the box of pull request `number`.
+pub(super) struct RebaseRequest {
+    pub number: u64,
+    /// The pull request's branch, which the rebase replaces.
+    pub branch: String,
+    /// The branch it targets, which the rebase starts from.
+    pub base: String,
+    repo: GithubRepo,
+}
+
+impl RebaseRequest {
+    /// Checks, before anything is planned or pushed, that pull request
+    /// `number` is open, comes from this repository, was opened by mise and
+    /// has its rebase box ticked, and that the checkout has the latest commit
+    /// of its base: the redone pull request is built on the checkout.
+    pub(super) async fn check(number: u64) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Ref {
+            #[serde(rename = "ref")]
+            name: String,
+            repo: Option<RefRepo>,
+        }
+        #[derive(Deserialize)]
+        struct RefRepo {
+            full_name: String,
+        }
+        #[derive(Deserialize)]
+        struct Pull {
+            state: String,
+            body: Option<String>,
+            head: Ref,
+            base: Ref,
+        }
+        let root = crate::git::Git::get_root()
+            .wrap_err("`mise upgrade --pr-rebase` runs in a git repository")?;
+        let git = GitRepo::new(root, false)?;
+        let repo = GithubRepo::from_remote_url(&git.remote_url(REMOTE)?)?;
+        git.check_push_urls(&repo)?;
+        if crate::github::resolve_token_for_api_url(&repo.api_url).is_none() {
+            bail!(
+                "--pr-rebase needs a GitHub token for {}; set GITHUB_TOKEN or see https://mise.jdx.dev/dev-tools/github-tokens.html",
+                repo.host
+            );
+        }
+        let pull: Pull = repo
+            .request(Method::GET, repo.url(&format!("pulls/{number}"))?, None)
+            .await?;
+        let ours = format!("{}/{}", repo.owner, repo.name);
+        let refuse = |why: &str| eyre!("pull request #{number} {why}, so it was not rebased");
+        if pull.state != "open" {
+            return Err(refuse("is not open"));
+        }
+        if !pull
+            .head
+            .repo
+            .as_ref()
+            .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&ours))
+        {
+            return Err(refuse(&format!("does not come from a branch of {ours}")));
+        }
+        let body = pull.body.unwrap_or_default();
+        if !body.contains(BODY_MARKER) {
+            return Err(refuse("was not opened by mise"));
+        }
+        if !rebase_ticked(&body) {
+            return Err(refuse("does not have its rebase box ticked"));
+        }
+        let (branch, base) = (pull.head.name, pull.base.name);
+        let tip = git
+            .remote_tip(&repo, &base)?
+            .ok_or_else(|| refuse(&format!("targets {base}, which is not on the remote")))?;
+        let tip = git.fetch_tip(&repo, &base, &tip)?;
+        if !git.contains(&tip)? {
+            bail!(
+                "this checkout does not have the latest {base} ({tip}), which the rebase of #{number} starts from; check out {base} and pull first"
+            );
+        }
+        Ok(Self {
+            number,
+            branch,
+            base,
+            repo,
+        })
+    }
+
+    /// Unticks the box once the run is over, so ticking it again retries. A
+    /// run that published rewrote the description, which unticked it already;
+    /// looking again could untick a request made since.
+    pub(super) async fn finish(&self, published: bool) {
+        if published {
+            return;
+        }
+        if let Err(err) = self.repo.untick_rebase(self.number).await {
+            warn!(
+                "could not untick the rebase box of pull request #{}; untick it before ticking it again: {err:#}",
+                self.number
+            );
+        }
+    }
 }
 
 /// The branches on the remote whose names start with `prefix`.
@@ -878,12 +957,7 @@ where
         Some(tip) => !git.made_by_mise(tip, &target.branch)?,
         None => false,
     };
-    if foreign && opts.rebase {
-        info!(
-            "{} has commits mise did not make; replacing them, as its rebase box asks",
-            target.branch
-        );
-    } else if foreign {
+    if foreign && !opts.rebase {
         let undo = match opts.rebasable() {
             true => "delete the branch or tick the rebase box in its pull request",
             false => "delete the branch",
@@ -1044,6 +1118,14 @@ where
         bail!("workspace membership changed during the upgrade, so no pull request was opened");
     }
     check_owned("during the dependency update")?;
+    if files.is_empty() && foreign {
+        // A rebase with nothing to commit has nothing to replace them with.
+        warn!(
+            "nothing is left to update from {}, so the commits on {} were left as they are; close its pull request if it is no longer needed",
+            target.base, target.branch
+        );
+        return Ok(None);
+    }
     if files.is_empty() {
         // The pull request is stale only when everything mise's commit
         // changed is already on the base it targets: a narrower run, or one
@@ -1054,8 +1136,7 @@ where
                 Some(sha) => git.fetch_tip(repo, &target.base, &sha)?,
                 None => String::new(),
             };
-            // Someone else's commits are not known to have landed.
-            let landed = !foreign && !base.is_empty() && git.landed(&tip_files, tip, &base)?;
+            let landed = !base.is_empty() && git.landed(&tip_files, tip, &base)?;
             let close = landed || retire;
             if !close {
                 info!(
@@ -1310,6 +1391,12 @@ where
 
     repo.check_base(&target.branch, &target.base).await?;
     git.check_head(&start.head)?;
+    if foreign {
+        info!(
+            "replacing the commits mise did not make on {}, as its rebase box asks",
+            target.branch
+        );
+    }
     git.push(repo, &commit, &target.branch, tip.as_deref())?;
     repo.open_or_update(&target.branch, &target.base, &title, &body)
         .await
@@ -2146,20 +2233,17 @@ impl GithubRepo {
         Ok(pull.commits)
     }
 
-    /// Unticks the rebase box of `branch`'s open pull request, if mise wrote
-    /// its description and the box is ticked.
-    async fn untick_rebase(&self, branch: &str, base: &str) -> Result<()> {
-        let Some(pull) = self
-            .open_pull(branch, base)
-            .await?
-            .filter(PullRequest::is_mise)
-        else {
+    /// Unticks the rebase box of pull request `number`, if mise wrote its
+    /// description and the box is ticked.
+    async fn untick_rebase(&self, number: u64) -> Result<()> {
+        let url = self.url(&format!("pulls/{number}"))?;
+        let pull: PullRequest = self.request(Method::GET, url.clone(), None).await?;
+        if !pull.is_mise() {
             return Ok(());
-        };
+        }
         let Some(body) = pull.body.as_deref().filter(|body| rebase_ticked(body)) else {
             return Ok(());
         };
-        let url = self.url(&format!("pulls/{}", pull.number))?;
         let _: serde_json::Value = self
             .request(
                 Method::PATCH,
@@ -2620,6 +2704,18 @@ impl GitRepo {
 
     /// Whether `files`, which mise's commit `tip` changed, are already the
     /// same in `base`.
+    /// Whether HEAD has `commit` in its history.
+    fn contains(&self, commit: &str) -> Result<bool> {
+        let mut cmd = self.cmd();
+        cmd.args(["merge-base", "--is-ancestor", commit, "HEAD"]);
+        let shown = format!("{cmd:?}");
+        match cmd.output()?.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => bail!("{shown} failed"),
+        }
+    }
+
     fn landed(&self, files: &[String], tip: &str, base: &str) -> Result<bool> {
         if files.is_empty() {
             return Ok(true);

@@ -264,7 +264,7 @@ jobs:
         env:
           MISE_EXPERIMENTAL: 1
           GITHUB_TOKEN: ${{{{ secrets.{secret} }}}}
-          REBASE: ${{{{ github.event.pull_request.head.ref }}}}{daily_env}
+          REBASE: ${{{{ github.event.pull_request.number }}}}{daily_env}
 "#
         ))
     }

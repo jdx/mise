@@ -35,6 +35,7 @@ assert_contains "mise generate github-action --upgrade-pr" "types: [edited]"
 assert_contains "mise generate github-action --upgrade-pr" "github.event.pull_request.head.ref == 'mise/upgrade'"
 assert_contains "mise generate github-action --upgrade-pr" "contains(github.event.pull_request.body, '- [x] <!-- mise rebase -->')"
 assert_contains "mise generate github-action --upgrade-pr" 'set -- --pr-rebase "$REBASE"'
+assert_contains "mise generate github-action --upgrade-pr" 'REBASE: ${{ github.event.pull_request.number }}'
 assert_contains "mise generate github-action --upgrade-pr" 'ref: ${{ github.event.pull_request.base.ref }}'
 assert_contains "mise generate github-action --upgrade-pr" 'GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}'
 

@@ -9659,14 +9659,14 @@ Lists each pull request's group, branch, directory, tools and packages.
     flag --pr-branch help="Branch to push the upgrade to [default: mise/upgrade]" requires=--pr {
         arg <BRANCH>
     }
-    flag --pr-rebase help="With --pr, redo the pull request on this branch from the latest base branch" requires=--pr {
+    flag --pr-rebase help="With --pr, redo this pull request from the latest commit of its base branch" requires=--pr {
         long_help #"""
-With --pr, redo the pull request on this branch from the latest base branch
+With --pr, redo this pull request from the latest commit of its base branch
 
-This is what ticking the rebase box in an upgrade pull request's description asks for; the workflow `mise generate github-action --upgrade-pr` writes runs it. The branch must have an open pull request mise opened, with that box ticked. Commits someone else pushed to the branch are replaced, and the box is unticked again. With `[upgrade_prs]`, only the group the branch belongs to runs.
+This is what ticking the rebase box in an upgrade pull request's description asks for; the workflow `mise generate github-action --upgrade-pr` writes runs it. The pull request must be open, on a branch of this repository, opened by mise, with that box ticked, and the checkout must have the latest commit of its base. Commits someone else pushed to its branch are replaced, and the box is unticked again. With `[upgrade_prs]`, only that pull request of the group its branch belongs to is updated; without, its branch must be the one --pr-branch names.
 """#
-        conflicts "--group" "--pr-branch"
-        arg <BRANCH>
+        conflicts "--group" "--pr-base"
+        arg <NUMBER>
     }
     flag --pr-base help="Branch the pull request targets [default: the current branch]" requires=--pr {
         arg <BRANCH>

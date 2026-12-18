@@ -114,7 +114,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 ["git", "-C", f"{GIT_ROOT}/acme/app.git", "rev-list", "--count", f"refs/heads/{base}..refs/heads/{pull['head']}"],
                 capture_output=True, text=True,
             ).stdout.strip()
-            return self.send(200, dict(pull, commits=int(count or 0)))
+            shown = dict(pull, commits=int(count or 0))
+            shown["head"] = {"ref": pull["head"], "repo": {"full_name": "acme/app"}}
+            shown["base"] = {"ref": base}
+            return self.send(200, shown)
         self.send(404, {"message": "Not Found"})
 
     def do_POST(self):
@@ -260,10 +263,10 @@ assert_contains "grep '\"PATCH\"' $API_LOG" '"title": "chore(deps): upgrade tool
 assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "chore(deps): upgrade tools"
 
 # The description has a rebase box, and --pr-rebase runs only once someone
-# ticks it.
+# ticks it, before anything is upgraded.
 assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '- [ ] <!-- mise rebase --> Tick to have mise redo this pull request from the latest `main`'
-assert_fail_contains "mise upgrade --bump --pr --pr-rebase mise/upgrade" "rebase box ticked"
-assert_fail "mise upgrade --bump --pr --pr-rebase mise/upgrade --pr-branch mise/upgrade"
+assert_fail_contains "mise upgrade --bump --pr --pr-rebase 1" "does not have its rebase box ticked"
+assert_fail "mise upgrade --bump --pr --pr-rebase 1 --pr-base main"
 tick() {
   python3 - "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/pulls/$1" <<'TICK'
 import json, sys, urllib.request
@@ -274,6 +277,17 @@ req = urllib.request.Request(url, json.dumps({"body": body}).encode(), method="P
 urllib.request.urlopen(req)
 TICK
 }
+# The redone pull request starts from the checkout, which must have the
+# latest commit of its base. Each refusal after the check unticks the box.
+ahead=$(git commit-tree "$(git write-tree)" -p HEAD -m "ahead of the checkout")
+git push -q "$REMOTE" "$ahead:refs/heads/main"
+tick 1
+assert_fail_contains "mise upgrade --bump --pr --pr-rebase 1" "does not have the latest main"
+assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '- [x] <!-- mise rebase -->'
+git push -q -f "$REMOTE" HEAD:main
+# Only the branch this run updates can be rebased.
+assert_fail_contains "mise upgrade --bump --pr --pr-rebase 1 --pr-branch mise/other" "pull request #1 is on mise/upgrade, not mise/other"
+assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '- [ ] <!-- mise rebase -->'
 # Someone pushes to the branch: a run leaves it alone...
 git fetch -q origin mise/upgrade
 git switch -q -c someone FETCH_HEAD
@@ -285,20 +299,23 @@ git switch -q main
 git branch -q -D someone
 assert_contains "mise upgrade --bump --pr 2>&1" "tick the rebase box"
 assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "someone's commit"
-# ...and a ticked box replaces those commits with mise's, from the latest main,
-# and unticks it.
+# ...and a ticked box replaces those commits with mise's, from the latest main.
+# The new description has the box unticked.
 tick 1
-assert_contains "MISE_LOG_LEVEL=info mise upgrade --bump --pr --pr-rebase mise/upgrade 2>&1" "replacing them, as its rebase box asks"
+assert_contains "MISE_LOG_LEVEL=info mise upgrade --bump --pr --pr-rebase 1 2>&1" "replacing the commits mise did not make on mise/upgrade"
 assert_fail "git -C $REMOTE cat-file -e mise/upgrade:someone.txt"
 assert "git -C $REMOTE rev-parse mise/upgrade^" "$(git rev-parse HEAD)"
 assert_contains "git -C $REMOTE show mise/upgrade:mise.toml" 'dummy = "2.0.0"'
+assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '"title": '
 assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '- [ ] <!-- mise rebase -->'
 # A rebase that fails unticks the box too, so ticking it again retries.
 tick 1
-assert_fail_contains "mise upgrade --bump --pr --pr-verify fail --pr-rebase mise/upgrade" "no pull request was opened"
-assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '"body": "'
+assert_fail_contains "mise upgrade --bump --pr --pr-verify fail --pr-rebase 1" "no pull request was opened"
+assert_not_contains "grep '\"PATCH\"' $API_LOG | tail -1" '"title": '
 assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '- [ ] <!-- mise rebase -->'
 assert_not_contains "grep '\"PATCH\"' $API_LOG | tail -1" '- [x] <!-- mise rebase -->'
+# The rest of this test has no main on the remote.
+git -C "$REMOTE" update-ref -d refs/heads/main
 
 # Nothing to upgrade: no pull request.
 rm notes.txt
