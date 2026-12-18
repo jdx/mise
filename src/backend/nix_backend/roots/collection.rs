@@ -1,0 +1,299 @@
+//! Locked cleanup of regular stores. A prefix is evidence to keep an
+//! object. No prefix, slot, receipt or flake cache is a deletion target.
+use super::{
+    NixRoot, check_locked_directory, open_directory, owned_by_mise, private, short_root,
+    validate_root,
+};
+use crate::config::Settings;
+use crate::dirs;
+use eyre::{Result, WrapErr, ensure};
+use mise_pkg::nix::{
+    Client, Object,
+    gc::{Entry, Inventory, Registry, Root, RootKind},
+};
+use std::fs::{self, File};
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+pub(in crate::backend::nix_backend) mod automatic;
+mod receipts;
+#[cfg(test)]
+mod tests;
+
+const GRACE: u64 = 7 * 24 * 60 * 60;
+const BATCH: usize = 32;
+
+impl NixRoot {
+    /// Only for dedicated managed roots. External consumers must participate
+    /// in the same registry from before lookup through their last use.
+    pub fn prune_store(dry_run: bool) -> Result<()> {
+        Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
+        ensure!(
+            std::env::var_os("MISE_NIX_ROOT").is_none(),
+            "cannot collect a custom MISE_NIX_ROOT"
+        );
+        let client = Client::default();
+        let stores = Stores::lock(&dirs::DATA, &short_root()?, &client, check_volume)?;
+        if stores.managed.is_empty() {
+            info!("No managed Nix store found");
+        }
+        for store in &stores.managed {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+            let path = store.path.display();
+            if dry_run {
+                let count = store
+                    .preview(&client, now)
+                    .wrap_err_with(|| format!("cannot verify Nix inventory at {path}"))?;
+                info!("{path} [dryrun] {count} unowned Nix objects before grace and batch limits");
+            } else {
+                let count = store
+                    .reclaim(&client, now)
+                    .wrap_err_with(|| format!("cannot complete Nix cleanup at {path}"))?;
+                info!(
+                    "{path} removed {count} Nix objects (seven-day grace, up to {BATCH} per run)"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+fn present(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn exclusive(path: &Path) -> Result<File> {
+    let file = open_directory(path)?;
+    file.try_lock()
+        .wrap_err_with(|| format!("cannot lock {} for Nix cleanup", path.display()))?;
+    check_locked_directory(&file, path)?;
+    Ok(file)
+}
+
+#[derive(Default)]
+struct Stores {
+    managed: Vec<Store>,
+    _data: Option<File>,
+}
+
+impl Stores {
+    // Match publication and implode order. Lock and validate BOTH possible
+    // locations before starting. Never bootstrap a registry or follow a link
+    // supplied by the data directory to discover another cleanup target.
+    fn lock(
+        data: &Path,
+        short: &Path,
+        client: &Client,
+        volume: fn(&Path, &File) -> Result<()>,
+    ) -> Result<Self> {
+        if !present(data)? {
+            return Ok(Self::default());
+        }
+        let data = data.canonicalize()?;
+        let guard = exclusive(&data)?;
+        let meta = guard.metadata()?;
+        ensure!(
+            meta.uid() == nix::unistd::geteuid().as_raw() && meta.mode() & 0o022 == 0,
+            "insecure mise data directory"
+        );
+        let mut managed = Vec::new();
+        let catalog = data.join("nix");
+        if catalog.is_symlink() {
+            ensure!(
+                catalog.read_link()? == short && present(short)?,
+                "unexpected Nix store link"
+            );
+        } else if present(&catalog)? {
+            managed.extend(Store::open(&data, &catalog, client, volume)?);
+        }
+        if present(short)? {
+            managed.extend(Store::open(&data, short, client, volume)?);
+        }
+        Ok(Self {
+            managed,
+            _data: Some(guard),
+        })
+    }
+}
+
+struct Store {
+    path: PathBuf,
+    registry: Registry,
+    receipts: Vec<Object>,
+    _runtime: Option<File>,
+    _parent: File,
+}
+
+impl Store {
+    fn open(
+        data: &Path,
+        path: &Path,
+        client: &Client,
+        volume: fn(&Path, &File) -> Result<()>,
+    ) -> Result<Option<Self>> {
+        validate_root(path)?;
+        let parent = exclusive(path)?;
+        if !Self::validate(data, path, volume, &parent)? {
+            lock_runtime(path)?;
+            return Ok(None);
+        }
+        Self::locked(path, client, parent, None).map(Some)
+    }
+
+    fn validate(
+        data: &Path,
+        path: &Path,
+        volume: fn(&Path, &File) -> Result<()>,
+        parent: &File,
+    ) -> Result<bool> {
+        ensure!(
+            !data.starts_with(path) && owned_by_mise(path, data),
+            "unowned Nix root at {}",
+            path.display()
+        );
+        let owner = path.join(".mise-data").symlink_metadata()?;
+        ensure!(
+            owner.nlink() == 1 && owner.uid() == nix::unistd::geteuid().as_raw(),
+            "invalid Nix root marker"
+        );
+        let store = path.join("store");
+        let marker = path.join(".mise-gc-v1");
+        if !present(&marker)? && !present(&store)? {
+            return Ok(false);
+        }
+        volume(path, parent)?;
+        let meta = marker
+            .symlink_metadata()
+            .wrap_err_with(|| format!("cannot verify {}", marker.display()))?;
+        ensure!(
+            meta.is_file()
+                && meta.nlink() == 1
+                && meta.len() == 0
+                && meta.uid() == nix::unistd::geteuid().as_raw(),
+            "invalid Nix GC marker"
+        );
+        Ok(true)
+    }
+
+    fn locked(
+        path: &Path,
+        client: &Client,
+        parent: File,
+        deadline: Option<Instant>,
+    ) -> Result<Self> {
+        let runtime = lock_runtime(path)?;
+        let store = path.join("store");
+        let registry = Registry::open(&store)
+            .wrap_err_with(|| format!("cannot open Nix registry at {}", store.display()))?;
+        let receipts = receipts::scan(path, client, deadline)
+            .wrap_err_with(|| format!("cannot verify Nix owners at {}", path.display()))?;
+        Ok(Self {
+            path: path.to_owned(),
+            registry,
+            receipts,
+            _runtime: runtime,
+            _parent: parent,
+        })
+    }
+
+    fn roots(&self) -> Vec<Root<'_>> {
+        self.receipts
+            .iter()
+            .map(|object| Root {
+                kind: RootKind::Receipt,
+                store_path: &object.store_path,
+                nar_hash: &object.nar_hash,
+            })
+            .collect()
+    }
+
+    // with_candidates advances grace. A dry run must leave no history, so
+    // report a conservative upper bound using the read-only plan instead.
+    fn preview(&self, client: &Client, now: u64) -> Result<usize> {
+        let registry = &self.registry;
+        let objects = registry.objects(client)?;
+        let entries: Vec<_> = objects
+            .iter()
+            .map(|object| Entry {
+                object,
+                unreferenced_since: None,
+            })
+            .collect();
+        let inventory = Inventory {
+            entries: &entries,
+            roots: &self.roots(),
+            complete: true,
+        };
+        Ok(registry
+            .plan(&inventory, now, 0)?
+            .candidate_order()
+            .ordered
+            .len())
+    }
+
+    fn reclaim(&self, client: &Client, now: u64) -> Result<usize> {
+        self.reclaim_batch(client, now, BATCH)
+    }
+
+    fn reclaim_batch(&self, client: &Client, now: u64, limit: usize) -> Result<usize> {
+        let registry = &self.registry;
+        // Host locks still exclude every prefix change. The registry freshly
+        // authenticates inventory, pins, applications and leases under its
+        // own exclusive lock. Never pass a preview to the writer.
+        Ok(registry
+            .reclaim(client, now, GRACE, limit, || Ok(self.roots()))?
+            .objects)
+    }
+}
+
+fn check_volume(path: &Path, parent: &File) -> Result<()> {
+    let volume = nix::sys::statfs::fstatfs(parent)?;
+    #[cfg(target_os = "linux")]
+    let supported = {
+        use nix::sys::statfs::{EXT4_SUPER_MAGIC, XFS_SUPER_MAGIC};
+        let mounts = fs::read("/proc/self/mountinfo")?;
+        let visible = crate::linux_mounts::visible(&mounts);
+        ensure!(
+            !visible.is_empty() && visible.iter().all(|m| !m.mount_point.starts_with(path)),
+            "cannot collect a mounted Nix root or cross a nested mount"
+        );
+        matches!(volume.filesystem_type(), EXT4_SUPER_MAGIC | XFS_SUPER_MAGIC)
+    };
+    #[cfg(target_os = "macos")]
+    let supported = volume.filesystem_type_name() == "apfs"
+        && path.join("store").symlink_metadata()?.dev() == parent.metadata()?.dev();
+    ensure!(
+        supported,
+        "Nix cleanup requires persistent inode numbers on ext4, XFS or APFS"
+    );
+    Ok(())
+}
+
+// A workload may outlive its supervisor. Only the launcher can clear its
+// marker after confirmed exit. Never rely on a PID, elapsed time or Drop.
+fn lock_runtime(root: &Path) -> Result<Option<File>> {
+    let runtime = root.join("runtime");
+    if !present(&runtime)? {
+        return Ok(None);
+    }
+    private(&runtime)?;
+    let path = runtime.join("store");
+    private(&path)?;
+    let guard = exclusive(&path)?;
+    for entry in fs::read_dir(path)? {
+        ensure!(
+            !entry?
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(b".mise-running-"),
+            "unfinished Nix workload, skipping cleanup"
+        );
+    }
+    Ok(Some(guard))
+}

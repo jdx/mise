@@ -1,4 +1,9 @@
+use super::publication::{
+    journal_path, materialize, pending_journal, pending_name, recover_group, reserve_group,
+    same_name,
+};
 use super::*;
+use crate::{backend::nix_backend::gc, lock_file::LockFile};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use ed25519_dalek::{Signer, SigningKey};
 use mise_pkg::nix::{
@@ -7,6 +12,7 @@ use mise_pkg::nix::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
 
 mod recovery;
 
@@ -440,6 +446,7 @@ impl SignedGroup {
         let index = root.join(OBJECTS);
         let objects = fs::read(&index)?;
         fs::write(&index, "[[\"/tmp\"]]")?;
+        assert!(collection_receipt(parent, &metadata).is_err());
         assert!(super::environment(&self.group, &self.requests).is_err());
         fs::write(index, objects)?;
         assert_eq!(

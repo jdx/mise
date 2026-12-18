@@ -18,6 +18,8 @@ mod conda;
 mod fingerprint;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod nix;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use nix::collection_receipt;
 mod plan;
 mod provider;
 pub use provider::{Group, matches_name, package_key};

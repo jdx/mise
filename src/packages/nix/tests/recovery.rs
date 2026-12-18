@@ -8,6 +8,16 @@ fn with_recovery(
         assert!(read(parent, &fixture.group)?.is_some());
         let path = receipt_path(parent, &fixture.group)?;
         let published: Receipt = serde_json::from_reader(File::open(&path)?)?;
+        let (prefix, selected) = collection_receipt(parent, &path)?;
+        assert_eq!(prefix, published.root);
+        assert_eq!(
+            selected,
+            inventory
+                .entries
+                .iter()
+                .map(|e| e.object.store_path.clone())
+                .collect()
+        );
         let case = Recovery {
             fixture,
             parent,

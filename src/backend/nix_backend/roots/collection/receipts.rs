@@ -1,0 +1,111 @@
+//! Inspect only the managed prefix namespace under the exclusive parent
+//! lock. Do not follow ownership markers into slots, projects or symlinks.
+use super::super::super::gc;
+use super::{present, private};
+use eyre::{Result, ensure, eyre};
+use mise_pkg::nix::{Client, Object};
+use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::time::Instant;
+
+fn marker(path: &Path) -> Result<()> {
+    let meta = path.symlink_metadata()?;
+    ensure!(
+        meta.is_file()
+            && meta.nlink() == 1
+            && meta.len() > 0
+            && meta.uid() == nix::unistd::geteuid().as_raw(),
+        "unsafe Nix marker at {}",
+        path.display()
+    );
+    Ok(())
+}
+
+pub(super) fn id(name: &str, len: usize) -> bool {
+    name.len() == len && name.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+pub(super) fn scan(
+    parent: &Path,
+    client: &Client,
+    deadline: Option<Instant>,
+) -> Result<Vec<Object>> {
+    let mut prefixes = BTreeMap::new();
+    let mut groups = BTreeMap::new();
+    for entry in parent.read_dir()? {
+        ensure!(
+            deadline.is_none_or(|limit| Instant::now() < limit),
+            "Nix receipt scan exceeded automatic cleanup budget"
+        );
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_str().ok_or_else(|| eyre!("unknown Nix entry"))?;
+        match name {
+            super::automatic::MARKER => {
+                marker(&path)?;
+                continue;
+            }
+            ".mise-data" | ".mise-gc.lock" | ".mise-gc-v1" | "store" | "runtime" => continue,
+            _ if name.ends_with(".registering") => {
+                eyre::bail!("finish Nix package recovery before cleanup")
+            }
+            _ if name.starts_with("package-") && name.ends_with(".json") => {
+                let (root, paths) = crate::packages::collection_receipt(parent, &path)?;
+                ensure!(
+                    groups.insert(root, paths).is_none(),
+                    "conflicting Nix groups"
+                );
+                continue;
+            }
+            _ if entry.file_type()?.is_file()
+                && (name.strip_suffix(".json").is_some_and(|s| id(s, 64))
+                    || (name.starts_with("package-") && name.ends_with(".lock"))) =>
+            {
+                continue;
+            }
+            _ => {}
+        }
+
+        private(&path)?;
+        if id(name, super::super::ID_LEN) {
+            let build = path.join(".mise-flake-build");
+            if present(&build)? {
+                marker(&build)?;
+                ensure!(
+                    !present(&path.join(".owner"))? && !present(&path.join(gc::RECORD))?,
+                    "ambiguous Nix build prefix"
+                );
+                continue;
+            }
+            marker(&path.join(".owner"))?;
+        } else {
+            ensure!(
+                name.strip_prefix('p').is_some_and(|s| id(s, 3)),
+                "unrecognized Nix reservation at {}",
+                path.display()
+            );
+            marker(&path.join(".mise-package"))?;
+        }
+        let receipt = gc::Retirement::load(&path, client)?
+            .ok_or_else(|| eyre!("missing Nix GC receipt at {}", path.display()))?;
+        prefixes.insert(path, receipt.objects().collect::<Vec<_>>());
+    }
+    for (root, paths) in groups {
+        let objects = prefixes
+            .get(&root)
+            .ok_or_else(|| eyre!("missing Nix package prefix"))?;
+        ensure!(
+            objects
+                .iter()
+                .map(|o| o.store_path.clone())
+                .collect::<BTreeSet<_>>()
+                == paths,
+            "Nix package selection disagrees with GC receipt"
+        );
+    }
+    // Repaired groups can leave an older prefix with independent readers.
+    // Never retire it or omit its owners just because the group now moved.
+    Ok(prefixes.into_values().flatten().collect())
+}

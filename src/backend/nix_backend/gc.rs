@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 pub(crate) const RECORD: &str = ".mise-gc.json";
@@ -26,6 +26,10 @@ pub(crate) fn sync_dir(path: &Path) -> Result<()> {
 }
 
 pub(crate) fn registry(store: &Path) -> Result<Registry> {
+    registry_with(store, super::roots::automatic::enroll)
+}
+
+pub(super) fn registry_with(store: &Path, on_create: impl FnOnce(&Path)) -> Result<Registry> {
     let parent = store
         .parent()
         .ok_or_else(|| eyre!("missing Nix store parent"))?;
@@ -56,9 +60,19 @@ pub(crate) fn registry(store: &Path) -> Result<Registry> {
             Ok(Registry::open(store)?)
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // Registry initialization also accepts preexisting trees. Only
+            // the winner of a fresh mkdir can attest exclusive ownership.
+            let fresh = match fs::DirBuilder::new().mode(0o700).create(store) {
+                Ok(()) => true,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+                Err(e) => return Err(e.into()),
+            };
             let registry = Registry::initialize(store)?;
             File::create_new(marker)?.sync_all()?;
             sync_dir(parent)?;
+            if fresh {
+                on_create(parent);
+            }
             Ok(registry)
         }
         Err(e) => Err(e.into()),
@@ -176,7 +190,8 @@ impl Record {
                 && meta.mode() & 0o077 == 0,
             "unsafe Nix GC receipt"
         );
-        let record: Record = serde_json::from_reader(file.take(MAX_RECORD + 1))?;
+        let record: Record =
+            serde_json::from_reader(io::BufReader::new(file.take(MAX_RECORD + 1)))?;
         ensure!(!record.owners.is_empty(), "empty Nix GC receipt");
         Ok(Some(record))
     }
@@ -354,6 +369,12 @@ impl Retirement {
             registry.check_installation(object, id)?;
         }
         Ok(())
+    }
+
+    // A still-present prefix is independent evidence of use, even if an
+    // interrupted retirement already moved the corresponding registry ID.
+    pub(super) fn objects(self) -> impl Iterator<Item = Object> {
+        self.roots.into_iter().map(|(object, _)| object)
     }
 
     fn from_record(record: &Record, client: &Client) -> Result<Self> {
