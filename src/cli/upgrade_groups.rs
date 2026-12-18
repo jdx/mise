@@ -1512,7 +1512,7 @@ mod tests {
             "-mise",
             "mise/.upgrade",
             "mise upgrade",
-            "mise/upgrade-@{u}",
+            "mise/upgrade-a@{b}",
         ] {
             assert!(!valid_branch(name), "{name}");
         }
