@@ -16,6 +16,9 @@ use crate::history::shadow::HistoryRepo;
 /// Larger files are not shell or app config; scanning them is not worth the time.
 const MAX_SCANNED_BYTES: u64 = 1 << 20;
 
+/// How far a templated path value is read: more is not a path.
+const MAX_PATH_BYTES: usize = 1024;
+
 /// Provider token formats, which are specific enough to flag anywhere.
 static TOKEN_FORMATS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -70,6 +73,13 @@ fn templated_path_end(from_value: &str, quote: char) -> Option<(usize, bool)> {
     if !from_value.starts_with("{{") {
         return None;
     }
+    // A path is short; reading further would make a line of many unterminated
+    // expressions quadratic.
+    let mut limit = from_value.len().min(MAX_PATH_BYTES);
+    while !from_value.is_char_boundary(limit) {
+        limit -= 1;
+    }
+    let from_value = &from_value[..limit];
     let mut first_expression_end = None;
     let mut long_literal = false;
     let mut at = 0;
@@ -82,7 +92,9 @@ fn templated_path_end(from_value: &str, quote: char) -> Option<(usize, bool)> {
                 let rest = from_value.get(at..)?;
                 let c = rest.chars().next()?;
                 match literal {
-                    _ if c == '\\' => return None,
+                    _ if c == '\\' || rest.starts_with("{%") || rest.starts_with("{#") => {
+                        return None;
+                    }
                     Some(open) if c == open => {
                         // a long literal that is not a path may be the secret itself
                         let body = &from_value[literal_start..at];
@@ -395,6 +407,8 @@ mod tests {
             r#"password: "{{ d }}/{{ e | f(a="b") }}"hunter2hunter2"#,
             r#"password: "{{ d | f(a=`x" hunter2hunter2 `) }}/y""#,
             r#"password: "{{ d | default(value="hunter2hunter2") }}/y""#,
+            r##"password: "{{ d | f(a="{# hunter2 #}") }}/y""##,
+            r#"password: "{{ d | f(a="{% hunter2 %}") }}/y""#,
             r#"password: "{{ d | f(a=`}}`) }}:hunter2hunter2""#,
             r#"API_KEY="{{ d }}/x\" hunter2hunter2"#,
             r#"password: '{{ "}}" }}/x'hunter2hunter2"#,
