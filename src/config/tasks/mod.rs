@@ -58,6 +58,75 @@ pub(super) mod trust;
 pub(crate) struct TaskPackagesDiscovered;
 
 impl Config {
+    /// Apply only declaration layers to inline tasks of this lockfile's writers.
+    /// Full task discovery would load includes and render unrelated templates.
+    pub(crate) fn inline_task_tools_for_lock(
+        &self,
+        writers: &[PathBuf],
+    ) -> Vec<(String, crate::task::TaskToolValue)> {
+        let definitions = std::cell::LazyCell::new(|| {
+            let graph = find_monorepo_config(&self.config_files)
+                .filter(|config| !config.task_defaults.is_empty())
+                .and_then(|_| self.workspace_project_graph_for_task_loading().ok());
+            collect_task_definitions(&self.config_files, graph.as_deref())
+        });
+        // Writers arrive lowest precedence first. Use the same command and
+        // metadata overlay rules as discovery, separately for each project.
+        let mut roots = BTreeMap::<_, Vec<Task>>::new();
+        for file in writers
+            .iter()
+            .rev()
+            .filter_map(|path| self.config_files.get(path))
+        {
+            let root = file.config_root();
+            // A conf.d folder has its own root for templates and defaults,
+            // but its tasks compete with the enclosing project's commands.
+            let project = config_file::config_root::project_by_name(file.get_path());
+            for task in file.tasks() {
+                let mut task = task.clone();
+                task.config_root.get_or_insert_with(|| root.clone());
+                // A missing named template must not hide the task's own tools.
+                let _ = definitions::apply_named_template(&mut task, &definitions);
+                definitions::apply_workspace_task_default(&mut task, &definitions);
+                roots.entry(project.clone()).or_default().push(task);
+            }
+        }
+        roots
+            .into_values()
+            .flat_map(|tasks| merge_file_and_config_tasks(Vec::new(), tasks))
+            .flat_map(|task| task.tools)
+            .collect()
+    }
+
+    /// An install merge cannot distinguish obsolete selectors from live file
+    /// task selectors on a shared row. Inspect literal declarations and default
+    /// directory names only. Never expand includes or read script bodies.
+    pub(crate) fn may_have_file_tasks_for_lock(&self, writers: &[PathBuf]) -> bool {
+        let defaults = default_task_includes();
+        writers.is_empty()
+            || writers.iter().any(|path| {
+                let Some(file) = self.config_files.get(path) else {
+                    return true;
+                };
+                let root = file.config_root();
+                let global = is_global_config(path);
+                // Includes can cascade from an ancestor writing a different lock.
+                // Global task includes never supply project tasks.
+                self.config_files.values().any(|source| {
+                    source
+                        .task_config()
+                        .includes
+                        .as_ref()
+                        .is_some_and(|paths| !paths.is_empty())
+                        && global == is_global_config(source.get_path())
+                        && (global || root.starts_with(source.config_root()))
+                }) || defaults
+                    .iter()
+                    .any(|dir| root.join(dir).try_exists().unwrap_or(true))
+                    || (global && dirs::CONFIG.join("tasks").try_exists().unwrap_or(true))
+            })
+    }
+
     pub async fn tasks(&self) -> Result<Arc<BTreeMap<String, Task>>> {
         self.tasks_with_context(None).await
     }

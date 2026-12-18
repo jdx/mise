@@ -2870,6 +2870,29 @@ fn test_preserve_absent_tool_entries_for_monorepo_upsert() {
 }
 
 #[test]
+fn project_bindings_refresh_only_matching_versions_and_options() {
+    let row = |version: &str, selector: &str| {
+        let mut tool = basic_tool(version, "core:python");
+        tool.specifiers.insert(selector.to_owned());
+        tool
+    };
+    let bindings =
+        extra_bindings::ProjectBindings::capture(&[row("3.14.8", "3.14"), row("3.14.8", "latest")]);
+    let mut variant = row("3.14.8", "compiled");
+    variant.options.insert("compile".into(), "true".into());
+    let mut merged = [row("3.14.8", "old"), variant, row("3.13.5", "3.13")];
+
+    bindings.refresh(&mut merged);
+
+    assert_eq!(
+        merged[0].specifiers,
+        BTreeSet::from(["3.14".into(), "latest".into()])
+    );
+    assert_eq!(merged[1].specifiers, BTreeSet::from(["compiled".into()]));
+    assert_eq!(merged[2].specifiers, BTreeSet::from(["3.13".into()]));
+}
+
+#[test]
 fn test_preserve_selected_python_entries_keeps_only_unlocked_selections() {
     let python = |version: &str, specifier: &str| {
         let mut tool = basic_tool(version, "core:python");
@@ -2887,7 +2910,7 @@ fn test_preserve_selected_python_entries_keeps_only_unlocked_selections() {
     ];
     let mut merged = vec![python("3.15.1", "latest"), python("3.13.6", "3.13")];
 
-    preserve_selected_python_entries(
+    preserve_extra_bindings(
         &mut merged,
         Some(&existing),
         &HashSet::from([
@@ -2918,7 +2941,7 @@ fn test_preserve_selected_python_entries_ignores_entries_with_other_options() {
     let existing = vec![project.clone(), private.clone()];
     let mut merged = vec![project];
 
-    preserve_selected_python_entries(
+    preserve_extra_bindings(
         &mut merged,
         Some(&existing),
         &HashSet::from([("3.12".to_string(), BTreeMap::new())]),
@@ -2936,7 +2959,7 @@ fn test_preserve_selected_python_entries_matches_settings_derived_options() {
     private.options = options.clone();
     let mut merged = Vec::new();
 
-    preserve_selected_python_entries(
+    preserve_extra_bindings(
         &mut merged,
         Some(&vec![private]),
         &HashSet::from([("3.12".to_string(), options)]),
@@ -2993,7 +3016,7 @@ fn test_prune_verified_provenance_baselines_drops_resolved_baseline() {
         verified_github_tool("0.12.0", &platform),
         verified_github_tool("0.11.0", &platform),
     ];
-    let pruned = prune_verified_provenance_baselines(&mut tools, &requested, &platform);
+    let pruned = prune_verified_provenance_baselines(&mut tools, &requested, &platform, None);
     assert_eq!(pruned, vec!["0.11.0".to_string()]);
     assert_eq!(lockfile_tool_versions(&tools), vec!["0.12.0"]);
 
@@ -3003,9 +3026,34 @@ fn test_prune_verified_provenance_baselines_drops_resolved_baseline() {
         verified_github_tool("0.10.0", &platform),
         verified_github_tool("0.11.0", &platform),
     ];
-    let pruned = prune_verified_provenance_baselines(&mut tools, &requested, &platform);
+    let pruned = prune_verified_provenance_baselines(&mut tools, &requested, &platform, None);
     assert_eq!(pruned, vec!["0.11.0".to_string(), "0.10.0".to_string()]);
     assert_eq!(lockfile_tool_versions(&tools), vec!["0.12.0"]);
+}
+
+#[test]
+fn test_prune_verified_provenance_baselines_keeps_live_task_pin() {
+    let platform = Platform::current().to_key();
+    let requested = BTreeSet::from(["0.12.0".to_string()]);
+    let mut task = verified_github_tool("0.11.0", &platform);
+    task.specifiers.insert("0.11".to_string());
+    let mut tools = vec![verified_github_tool("0.12.0", &platform), task.clone()];
+    let bindings = HashSet::from([("0.11".to_string(), task.options.clone())]);
+
+    let pruned =
+        prune_verified_provenance_baselines(&mut tools, &requested, &platform, Some(&bindings));
+    assert!(pruned.is_empty());
+    assert_eq!(tools[1], task);
+
+    // The same selector with different options no longer needs this row.
+    let other = HashSet::from([(
+        "0.11".to_string(),
+        BTreeMap::from([("flavor".into(), "musl".into())]),
+    )]);
+    assert_eq!(
+        prune_verified_provenance_baselines(&mut tools, &requested, &platform, Some(&other)),
+        vec!["0.11.0"]
+    );
 }
 
 #[test]
@@ -3019,7 +3067,9 @@ fn test_prune_verified_provenance_baselines_keeps_entries_still_needed() {
         basic_tool("0.12.0", "github:owner/repo"),
         verified_github_tool("0.11.0", &platform),
     ];
-    assert!(prune_verified_provenance_baselines(&mut tools, &requested, &platform).is_empty());
+    assert!(
+        prune_verified_provenance_baselines(&mut tools, &requested, &platform, None).is_empty()
+    );
     assert_eq!(lockfile_tool_versions(&tools), vec!["0.12.0", "0.11.0"]);
 
     // Verified on another platform only: this platform's check is still pending.
@@ -3027,7 +3077,9 @@ fn test_prune_verified_provenance_baselines_keeps_entries_still_needed() {
         verified_github_tool("0.12.0", "other-platform"),
         verified_github_tool("0.11.0", &platform),
     ];
-    assert!(prune_verified_provenance_baselines(&mut tools, &requested, &platform).is_empty());
+    assert!(
+        prune_verified_provenance_baselines(&mut tools, &requested, &platform, None).is_empty()
+    );
     assert_eq!(lockfile_tool_versions(&tools), vec!["0.12.0", "0.11.0"]);
 
     // Recorded provenance is authoritative regardless of the legacy bit.
@@ -3039,7 +3091,7 @@ fn test_prune_verified_provenance_baselines_keeps_entries_still_needed() {
         .provenance_verified = None;
     let mut tools = vec![detected_only, verified_github_tool("0.11.0", &platform)];
     assert_eq!(
-        prune_verified_provenance_baselines(&mut tools, &requested, &platform),
+        prune_verified_provenance_baselines(&mut tools, &requested, &platform, None),
         vec!["0.11.0"]
     );
     assert_eq!(lockfile_tool_versions(&tools), vec!["0.12.0"]);
@@ -3055,7 +3107,9 @@ fn test_prune_verified_provenance_baselines_keeps_entries_still_needed() {
         musl_variant,
         verified_github_tool("0.11.0", &platform),
     ];
-    assert!(prune_verified_provenance_baselines(&mut tools, &requested, &platform).is_empty());
+    assert!(
+        prune_verified_provenance_baselines(&mut tools, &requested, &platform, None).is_empty()
+    );
     assert_eq!(
         lockfile_tool_versions(&tools),
         vec!["0.12.0", "0.12.0", "0.11.0"]
@@ -3072,7 +3126,7 @@ fn test_prune_verified_provenance_baselines_keeps_entries_still_needed() {
         verified_github_tool("0.11.0", &platform),
     ];
     assert_eq!(
-        prune_verified_provenance_baselines(&mut tools, &requested, &platform),
+        prune_verified_provenance_baselines(&mut tools, &requested, &platform, None),
         vec!["0.11.0".to_string()]
     );
     assert_eq!(lockfile_tool_versions(&tools), vec!["0.12.0", "0.12.0"]);
@@ -3083,7 +3137,7 @@ fn test_prune_verified_provenance_baselines_keeps_entries_still_needed() {
         verified_github_tool("0.12.0", &platform),
         verified_github_tool("0.11.0", &platform),
     ];
-    assert!(prune_verified_provenance_baselines(&mut tools, &both, &platform).is_empty());
+    assert!(prune_verified_provenance_baselines(&mut tools, &both, &platform, None).is_empty());
     assert_eq!(lockfile_tool_versions(&tools), vec!["0.12.0", "0.11.0"]);
 
     // A downgrade never has a baseline: the newer, unrequested entry is not ours to drop.
@@ -3092,7 +3146,9 @@ fn test_prune_verified_provenance_baselines_keeps_entries_still_needed() {
         verified_github_tool("0.12.0", &platform),
         verified_github_tool("0.11.0", &platform),
     ];
-    assert!(prune_verified_provenance_baselines(&mut tools, &downgrade, &platform).is_empty());
+    assert!(
+        prune_verified_provenance_baselines(&mut tools, &downgrade, &platform, None).is_empty()
+    );
     assert_eq!(lockfile_tool_versions(&tools), vec!["0.12.0", "0.11.0"]);
 
     // A prior version without provenance was never a baseline.
@@ -3100,7 +3156,9 @@ fn test_prune_verified_provenance_baselines_keeps_entries_still_needed() {
         verified_github_tool("0.12.0", &platform),
         basic_tool("0.11.0", "github:owner/repo"),
     ];
-    assert!(prune_verified_provenance_baselines(&mut tools, &requested, &platform).is_empty());
+    assert!(
+        prune_verified_provenance_baselines(&mut tools, &requested, &platform, None).is_empty()
+    );
     assert_eq!(lockfile_tool_versions(&tools), vec!["0.12.0", "0.11.0"]);
 
     // Provenance baselines only exist for github backends.
@@ -3111,7 +3169,9 @@ fn test_prune_verified_provenance_baselines_keeps_entries_still_needed() {
     for tool in &mut tools {
         tool.backend = Some("aqua:owner/repo".to_string());
     }
-    assert!(prune_verified_provenance_baselines(&mut tools, &requested, &platform).is_empty());
+    assert!(
+        prune_verified_provenance_baselines(&mut tools, &requested, &platform, None).is_empty()
+    );
     assert_eq!(lockfile_tool_versions(&tools), vec!["0.12.0", "0.11.0"]);
 }
 #[test]
