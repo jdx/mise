@@ -1916,9 +1916,15 @@ impl GitRepo {
             }
             let (status, path) = entry.split_at(3);
             paths.insert(PathBuf::from(path), status.starts_with("??"));
-            // A rename lists where it came from next.
+            // A rename or copy lists where it came from next. A renamed
+            // file is gone from where it was, which is a change too.
             if status.starts_with('R') || status.starts_with('C') {
-                entries.next();
+                let from = entries.next();
+                if status.starts_with('R')
+                    && let Some(from) = from.filter(|from| !from.is_empty())
+                {
+                    paths.insert(PathBuf::from(from), false);
+                }
             }
         }
         Ok(paths)
@@ -2044,7 +2050,7 @@ impl GitRepo {
         let flagged = self.flagged()?.into_iter().take(5).collect_vec();
         if !flagged.is_empty() {
             bail!(
-                "{command} needs every file in the index without the assume-unchanged or skip-worktree flag, which hides changes from git status; clear it with `git update-index --no-assume-unchanged --no-skip-worktree` on:\n{}",
+                "{command} needs every file in the index without the assume-unchanged or skip-worktree flag, which hides changes from git status; clear it with `git update-index --no-assume-unchanged` and then `git update-index --no-skip-worktree` on:\n{}",
                 flagged.iter().map(|p| format!("  {p}")).join("\n")
             );
         }
