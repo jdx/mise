@@ -28,7 +28,11 @@ impl AurManager {
     }
 }
 
-fn install_args(pkgs: &[PackageRequest], opts: &InstallOpts) -> Vec<String> {
+fn install_args(
+    pkgs: &[PackageRequest],
+    opts: &InstallOpts,
+    sudo_flags: Option<&str>,
+) -> Vec<String> {
     let mut args = vec![
         "-S".to_string(),
         "--aur".to_string(),
@@ -36,6 +40,10 @@ fn install_args(pkgs: &[PackageRequest], opts: &InstallOpts) -> Vec<String> {
     ];
     if opts.update {
         args.push("--refresh".to_string());
+    }
+    // before `--`, which ends option parsing: what follows it is a package name
+    if let Some(flags) = sudo_flags {
+        args.extend(["--sudoflags".to_string(), flags.to_string()]);
     }
     args.push("--".to_string());
     args.extend(pkgs.iter().map(|pkg| pkg.name.clone()));
@@ -189,7 +197,7 @@ impl SystemPackageManager for AurManager {
         let helper = self
             .helper()
             .ok_or_else(|| eyre::eyre!(self.unavailable_reason()))?;
-        let args = install_args(pkgs, opts);
+        let args = install_args(pkgs, opts, mise_ui::sudo::helper_sudo_flags());
         let command = std::iter::once(helper.to_string())
             .chain(args.iter().cloned())
             .collect::<Vec<_>>();
@@ -204,11 +212,6 @@ impl SystemPackageManager for AurManager {
         let mut runner = CmdLineRunner::new(helper);
         for arg in &args {
             runner = runner.arg(arg);
-        }
-        // the helper owns its sudo calls: with `prompt = false` they run under `-n`, so a
-        // password requirement fails at once instead of waiting on the terminal
-        if mise_util::env::prompts_disabled() {
-            runner = runner.arg("--sudoflags").arg("-n");
         }
         runner.raw(true).execute()
     }
@@ -260,7 +263,7 @@ mod tests {
             req("google-chrome", None),
             req("visual-studio-code-bin", None),
         ];
-        let args = install_args(&pkgs, &InstallOpts::default());
+        let args = install_args(&pkgs, &InstallOpts::default(), None);
         assert_eq!(
             args,
             vec![
@@ -270,6 +273,24 @@ mod tests {
                 "--",
                 "google-chrome",
                 "visual-studio-code-bin"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_install_args_put_sudo_flags_before_the_separator() {
+        let pkgs = vec![req("google-chrome", None)];
+        let args = install_args(&pkgs, &InstallOpts::default(), Some("-n"));
+        assert_eq!(
+            args,
+            vec![
+                "-S",
+                "--aur",
+                "--noconfirm",
+                "--sudoflags",
+                "-n",
+                "--",
+                "google-chrome"
             ]
         );
     }

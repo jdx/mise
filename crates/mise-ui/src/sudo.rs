@@ -82,6 +82,14 @@ fn askpass_configured() -> bool {
     std::env::var_os("SUDO_ASKPASS").is_some_and(|helper| !helper.is_empty())
 }
 
+/// The sudo flags a helper that runs `sudo` itself (an AUR helper) must be given so that,
+/// with `prompt = false`, a password requirement fails at once. Nothing when prompts are
+/// allowed, or when `SUDO_ASKPASS` is configured, which the helper's sudo already ignores
+/// without `-A` and which is left as it was.
+pub fn helper_sudo_flags() -> Option<&'static str> {
+    (mise_util::env::prompts_disabled() && !askpass_configured()).then_some("-n")
+}
+
 fn is_sudo(elevator: &str) -> bool {
     std::path::Path::new(elevator)
         .file_name()
@@ -654,7 +662,8 @@ pub fn run_with_input_output(program: &str, args: &[String], input: &[u8]) -> Re
     log::info!("$ {}", argv.join(" "));
     // without prompts, keep the elevator's stderr to tell its refusal apart
     // from the helper failing; English messages make that refusal matchable
-    let refusal_possible = prompts_disabled() && !runs_unelevated();
+    let refusal_possible =
+        (prompts_disabled() || mise_util::env::prompts_disabled()) && !runs_unelevated();
     let mut command = Command::new(&argv[0]);
     command
         .args(&argv[1..])
