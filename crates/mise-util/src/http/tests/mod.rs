@@ -1212,20 +1212,42 @@ fn test_trying_a_stuck_pin_lock_once_does_not_extend_the_shortcut() {
         .lock()
         .unwrap();
 
-    // Found stuck, then tried once halfway through the shortcut.
-    keep_pinned(dir.path(), "https://first.example.com/artifact", &pin);
-    let stuck_at = std::time::Instant::now();
-    std::thread::sleep(wait / 2);
-    keep_pinned(dir.path(), "https://second.example.com/artifact", &pin);
+    // Found stuck by a download that waited it out, then tried once halfway
+    // through the shortcut. A busy machine can make the first find an earlier
+    // shortcut still running, or the second arrive after the shortcut and wait
+    // it out too (which rightly starts a new one), so the setup is repeated
+    // after a pause until it took place as described.
+    let timed = |url: &str| {
+        let started = std::time::Instant::now();
+        keep_pinned(dir.path(), url, &pin);
+        started.elapsed()
+    };
+    let mut attempts = 0;
+    let stuck_at = loop {
+        attempts += 1;
+        assert!(attempts <= 5, "the shortcut never ran as set up");
+        if timed("https://first.example.com/artifact") < wait {
+            std::thread::sleep(wait);
+            continue;
+        }
+        let stuck_at = std::time::Instant::now();
+        std::thread::sleep(wait / 2);
+        if timed("https://second.example.com/artifact") >= wait {
+            std::thread::sleep(wait);
+            continue;
+        }
+        break stuck_at;
+    };
 
     // Past the shortcut counted from when the lock was found stuck, though not
-    // from the single try. The lock is freed while this download waits for it.
+    // from the single try. The lock is freed early in this download's wait for
+    // it, but after a single try would have found it held.
     std::thread::sleep((wait + wait / 5).saturating_sub(stuck_at.elapsed()));
     let url = "https://third.example.com/artifact";
     std::thread::scope(|scope| {
         let (dir, pin) = (dir.path(), &pin);
         scope.spawn(move || keep_pinned(dir, url, pin));
-        std::thread::sleep(wait / 2);
+        std::thread::sleep(wait / 4);
         drop(held);
     });
     assert!(
