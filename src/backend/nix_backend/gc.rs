@@ -192,7 +192,12 @@ impl Record {
         );
         let record: Record =
             serde_json::from_reader(io::BufReader::new(file.take(MAX_RECORD + 1)))?;
-        ensure!(!record.owners.is_empty(), "empty Nix GC receipt");
+        // Only a group journal written before payload may name no owners.
+        // A prefix's own GC receipt always records what it uses.
+        ensure!(
+            !record.owners.is_empty() || record.group.is_some(),
+            "empty Nix GC receipt"
+        );
         Ok(Some(record))
     }
 
@@ -216,6 +221,27 @@ impl Record {
         }
         sync_dir(parent)
     }
+}
+
+// Under the group writer lock, before any payload exists. The journal
+// names the reserved directory by device and inode, so an interrupted
+// install can be retired by the next writer without guessing. It also keeps
+// the short name reserved and blocks store collection until recovery.
+pub(crate) fn reserve_group(prefix: &Path, journal: &Path) -> Result<()> {
+    let meta = prefix.symlink_metadata()?;
+    ensure!(meta.is_dir(), "invalid Nix group reservation");
+    Record {
+        group: Some(Reservation {
+            journal: journal.to_owned(),
+            device: meta.dev(),
+            inode: meta.ino(),
+            state: Phase::Registered,
+        }),
+        prefix: prefix.to_owned(),
+        owners: BTreeMap::new(),
+        infos: Infos::new(),
+    }
+    .save(journal, true)
 }
 
 // Call only while holding the prefix reservation. The callback's last step
@@ -266,7 +292,8 @@ pub(crate) fn publish(
             .parent()
             .ok_or_else(|| eyre!("missing prefix parent"))?,
     )?;
-    let mut saved = false;
+    // reserve_group already created a group's journal.
+    let mut saved = group_journal.is_some();
     let register = || -> Result<()> {
         for install in installs {
             let object = install.root();
@@ -393,6 +420,9 @@ impl Retirement {
     }
 
     fn check_owners(&self) -> Result<()> {
+        if self.roots.is_empty() {
+            return Ok(());
+        }
         let registry = Registry::open(&self.store)?;
         for (object, id) in &self.roots {
             registry.check_installation(object, id)?;
@@ -429,6 +459,10 @@ impl Retirement {
     // Only after durable unpublication. Keep the local marker for retries
     // until every matching generation has retired successfully.
     pub(crate) fn finish(&self) -> Result<()> {
+        // A reservation that never registered anything needs no registry.
+        if self.roots.is_empty() {
+            return Ok(());
+        }
         retire_all(
             &Registry::open(&self.store)?,
             self.roots.iter().map(|(root, id)| (root, id)),
@@ -494,6 +528,11 @@ impl GroupJournal {
 
     pub(crate) fn absent(&self) -> bool {
         self.reservation.state == Phase::Absent
+    }
+
+    // Reserved before payload, interrupted before the first registration.
+    pub(crate) fn unregistered(&self) -> bool {
+        self.record.owners.is_empty()
     }
 
     pub(crate) fn reserved(&self, meta: &fs::Metadata) -> bool {

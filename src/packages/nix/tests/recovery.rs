@@ -698,3 +698,27 @@ fn reused_unpublished_prefix_does_not_block_reinstall() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn next_install_retires_a_reservation_that_never_registered() -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    with_recovery(|case, _, _| {
+        // A replacement install reserved a prefix and started relocating
+        // payload, then stopped before writing its marker or any registration.
+        let abandoned = case.parent.join("pzz1");
+        fs::DirBuilder::new().mode(0o700).create(&abandoned)?;
+        let journal = journal_path(&case.receipt, &abandoned)?;
+        gc::reserve_group(&abandoned, &journal)?;
+        fs::create_dir(abandoned.join("0"))?;
+        fs::write(abandoned.join("0/partial"), b"payload")?;
+        // The journal keeps the name reserved and the group pending.
+        assert!(pending_name(&abandoned)?);
+        assert!(!ready(case.parent, &case.fixture.group)?);
+        case.retry()?;
+        assert!(!abandoned.exists());
+        assert!(!journal.exists());
+        assert!(case.root.join(".mise-package").is_file());
+        assert!(ready(case.parent, &case.fixture.group)?);
+        Ok(())
+    })
+}

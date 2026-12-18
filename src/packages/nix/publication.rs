@@ -197,8 +197,11 @@ fn remove_abandoned(mut pending: gc::GroupJournal, receipt: &Path) -> Result<()>
     pending.check_directory(&directory.metadata()?)?;
     pending.check_directory(&root.symlink_metadata()?)?;
     let marked = has_group_marker(root, receipt)?;
+    // A reservation that never registered anything may hold a partial
+    // payload without its marker. Its journal still pins the directory.
+    let unregistered = pending.unregistered();
     ensure!(
-        marked || (pending.detached() && root.read_dir()?.next().is_none()),
+        marked || unregistered || (pending.detached() && root.read_dir()?.next().is_none()),
         "missing pending Nix package group marker"
     );
     pending.detach(&cleanup, renamed)?;
@@ -219,6 +222,9 @@ fn remove_abandoned(mut pending: gc::GroupJournal, receipt: &Path) -> Result<()>
         }
         gc::sync_dir(&root)?;
         fs::remove_file(root.join(".mise-package"))?;
+    } else if unregistered {
+        file::remove_all(&root)?;
+        return Ok(());
     }
     fs::remove_dir(root)?;
     Ok(())
@@ -269,6 +275,7 @@ pub(super) fn materialize<R: Read>(
     }
     let journal = journal_path(&receipt_path, root.path())?;
     let reservation = File::open(root.path())?;
+    gc::reserve_group(root.path(), &journal)?;
     let publish = || -> Result<()> {
         let installed = nixpkgs::install_group(outputs, client, store, root.path(), |key| {
             gc::replay(&infos, key)
