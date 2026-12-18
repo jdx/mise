@@ -291,10 +291,16 @@ assert_empty "git status --porcelain"
 assert_contains "NOOP=1 mise deps upgrade hex --pr 2>&1" "stays open"
 assert_not_contains "cat $API_LOG" '"state": "closed"'
 
-# Once the checkout has everything a pull request updated, the next run
-# closes it, with a comment saying why.
+# Having the update in the checkout is not enough: it has to be on the base
+# the pull request targets.
 git -C "$REMOTE" show mise/deps-hex:mix.lock >mix.lock
 git commit -qam "already updated"
+assert_contains "mise deps upgrade hex --pr 2>&1" "not on main"
+assert_not_contains "cat $API_LOG" '"state": "closed"'
+
+# Once the base has everything a pull request updated, the next run closes
+# it, with a comment saying why.
+git push -q "$REMOTE" HEAD:main
 assert_contains "mise deps upgrade hex --pr 2>&1" "closing pull request #2"
 assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '"state": "closed"'
 assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '/pulls/2'
@@ -342,5 +348,6 @@ assert_fake_npm_registry_used mise mise-upgrade-fixture
 git -C "$REMOTE" show mise/deps-npm:bump/package.json >bump/package.json
 git -C "$REMOTE" show mise/deps-npm:bump/aube-lock.yaml >bump/aube-lock.yaml
 git commit -qam "bumped"
+git push -q "$REMOTE" HEAD:main
 assert_contains "mise --cd bump deps upgrade npm --bump --minimum-release-age 2021-06-01 --pr 2>&1" "closing pull request #3"
 assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '/pulls/3'

@@ -539,7 +539,7 @@ files.
 
 As with `mise upgrade --pr`, the checkout is left as it was, a later run
 force-pushes the branch and updates the open pull request or closes it once
-everything its commit changed is already in the checkout, a branch with your
+everything its commit changed is already on the base branch, a branch with your
 own commits on it is left alone until you delete it,
 and `--pr-base`, `--pr-title` and `--pr-verify` work the same way. The command
 needs a clean working tree and a GitHub token.

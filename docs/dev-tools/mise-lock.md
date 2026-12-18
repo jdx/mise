@@ -309,8 +309,8 @@ the upgrade lives on the branch, and the versions upgraded from stay installed.
   description instead of opening another. A pull request someone else opened
   from the branch keeps its title and description.
 - **Stale ones close.** When a run changes nothing and every file mise's
-  commit on the branch changed is already the same in the checkout, mise closes
-  the pull request it opened and comments why. A narrower run, such as one
+  commit on the branch changed is already the same on the base branch, mise
+  closes the pull request it opened and comments why. A narrower run, such as one
   that names a single tool, leaves a pull request with other updates open.
 - **Your commits stay.** mise marks its commit with `Mise-Upgrade-Branch` and
   `Mise-Upgrade-Tree` trailers. If the branch tip is not that commit, for

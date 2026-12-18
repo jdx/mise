@@ -118,7 +118,7 @@ const REMOTE: &str = "origin";
 const BODY_MARKER: &str = "<!-- mise upgrade --pr -->";
 /// What mise says when it closes a pull request nothing is left in.
 /// Posted on a pull request mise closes; `{commit}` is the commit it checked.
-const CLOSE_COMMENT: &str = "Every file this pull request changes is already the same in {commit}, so mise closed it. A later run opens a new pull request when there is something to update.";
+const CLOSE_COMMENT: &str = "Every file this pull request changes is already the same on {base} at {commit}, so mise closed it. A later run opens a new pull request when there is something to update.";
 /// The commit trailer that marks a commit as mise's, naming its branch. A
 /// branch whose tip lacks it has someone else's work on it.
 const TRAILER: &str = "Mise-Upgrade-Branch";
@@ -878,17 +878,42 @@ where
     check_owned("during the dependency update")?;
     if files.is_empty() {
         // The pull request is stale only when everything mise's commit
-        // changed is already in what this run started from: a narrower run,
-        // or one with a later release-age cutoff, changes nothing either.
+        // changed is already on the base it targets: a narrower run, or one
+        // with a later release-age cutoff, changes nothing either, and the
+        // checkout may be ahead of the base.
         if let Some(tip) = &tip {
-            if !git.landed(tip)? {
+            let base = match git.remote_tip(repo, &target.base)? {
+                Some(_) => git.fetch_tip(repo, &target.base)?,
+                None => String::new(),
+            };
+            if base.is_empty() || !git.landed(tip, &base)? {
                 info!(
-                    "{} still has updates that are not in {}, so its pull request stays open",
-                    target.branch, start.head.commit
+                    "{} still has updates that are not on {}, so its pull request stays open",
+                    target.branch, target.base
                 );
-            } else if git.remote_tip(repo, &target.branch)?.as_ref() == Some(tip) {
-                repo.close_stale(&target.branch, &target.base, &start.head.commit)
-                    .await?;
+            } else if git.remote_tip(repo, &target.branch)?.as_ref() == Some(tip)
+                && let Some(pull) = repo.open_pull(&target.branch, &target.base).await?
+                && pull.is_mise()
+            {
+                info!(
+                    "closing pull request #{}, which has nothing left to update",
+                    pull.number
+                );
+                repo.set_state(pull.number, "closed").await?;
+                // GitHub cannot make the close depend on the branch tip, so
+                // look again: a commit pushed meanwhile reopens it.
+                if git.remote_tip(repo, &target.branch)?.as_ref() == Some(tip) {
+                    let body = CLOSE_COMMENT
+                        .replace("{base}", &target.base)
+                        .replace("{commit}", &base);
+                    repo.comment(pull.number, &body).await?;
+                } else {
+                    warn!(
+                        "{} changed while its pull request was being closed, so #{} was reopened",
+                        target.branch, pull.number
+                    );
+                    repo.set_state(pull.number, "open").await?;
+                }
             }
         }
         if !opts.tools {
@@ -1754,32 +1779,20 @@ impl GithubRepo {
         Ok(open.into_iter().next())
     }
 
-    /// Closes the pull request mise opened from `branch` to `base`, when
-    /// there is one, saying why. A pull request someone else opened from
-    /// the branch stays open.
-    async fn close_stale(&self, branch: &str, base: &str, commit: &str) -> Result<()> {
-        let Some(pull) = self.open_pull(branch, base).await? else {
-            return Ok(());
-        };
-        if !pull.is_mise() {
-            return Ok(());
-        }
-        info!(
-            "closing pull request #{}, which has nothing left to update",
-            pull.number
-        );
-        // Closed first: the comment says it is closed.
-        let url = self.url(&format!("pulls/{}", pull.number))?;
+    /// Closes or reopens pull request `number`.
+    async fn set_state(&self, number: u64, state: &str) -> Result<()> {
+        let url = self.url(&format!("pulls/{number}"))?;
         let _: serde_json::Value = self
-            .request(Method::PATCH, url, Some(json!({ "state": "closed" })))
+            .request(Method::PATCH, url, Some(json!({ "state": state })))
             .await?;
-        let comment = self.url(&format!("issues/{}/comments", pull.number))?;
+        Ok(())
+    }
+
+    /// Comments on pull request `number`.
+    async fn comment(&self, number: u64, body: &str) -> Result<()> {
+        let url = self.url(&format!("issues/{number}/comments"))?;
         let _: serde_json::Value = self
-            .request(
-                Method::POST,
-                comment,
-                Some(json!({ "body": CLOSE_COMMENT.replace("{commit}", commit) })),
-            )
+            .request(Method::POST, url, Some(json!({ "body": body })))
             .await?;
         Ok(())
     }
@@ -2160,14 +2173,15 @@ impl GitRepo {
     fn made_by_mise(&self, tip: &str, branch: &str) -> Result<bool> {
         let shown = self.git(&["show", "-s", "--format=%T %P%n%B", tip])?;
         let (first, message) = shown.split_once('\n').unwrap_or((&shown, ""));
-        let mut ids = first.split(' ');
+        // A root commit has no parent to count.
+        let mut ids = first.split_whitespace();
         let tree = ids.next().unwrap_or_default();
         Ok(ids.count() == 1 && has_trailers(message, branch, tree))
     }
 
     /// Whether every file mise's commit `tip` changed is already the same
-    /// in HEAD.
-    fn landed(&self, tip: &str) -> Result<bool> {
+    /// in `base`.
+    fn landed(&self, tip: &str, base: &str) -> Result<bool> {
         let changed = self.git(&[
             "diff",
             "--name-only",
@@ -2186,7 +2200,7 @@ impl GitRepo {
             "diff",
             "--quiet",
             "--no-renames",
-            "HEAD",
+            base,
             tip,
             "--",
         ])
