@@ -286,13 +286,17 @@ fn lock_runtime(root: &Path) -> Result<Option<File>> {
     let path = runtime.join("store");
     private(&path)?;
     let guard = exclusive(&path)?;
-    for entry in fs::read_dir(path)? {
+    for entry in fs::read_dir(&path)? {
+        let marker = entry?.path();
+        // Liveness is not provable here, so only a person can clear a
+        // marker that an interrupted launcher left behind.
         ensure!(
-            !entry?
+            !marker
                 .file_name()
-                .as_encoded_bytes()
-                .starts_with(b".mise-running-"),
-            "unfinished Nix workload, skipping cleanup"
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b".mise-running-")),
+            "unfinished Nix workload, skipping cleanup. If no `mise flake` command or \
+             process it started is still running, remove {} and retry",
+            marker.display()
         );
     }
     Ok(Some(guard))

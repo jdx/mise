@@ -213,6 +213,8 @@ impl Recovery<'_> {
         // Receipt rename won, but the parent sync or journal cleanup failed.
         // Retrying must preserve the live registration and require no transport.
         interrupted(&self.root, &self.journal)?;
+        // The group stays usable, but install must still run the writer.
+        assert!(!ready(self.parent, &self.fixture.group)?);
         let alias = self.parent.join("journal-alias");
         fs::hard_link(&self.journal, &alias)?;
         assert!(self.retry().is_err());
@@ -223,6 +225,7 @@ impl Recovery<'_> {
         self.retry()?;
         assert!(!self.store.exists());
         assert!(!self.journal.exists());
+        assert!(ready(self.parent, &self.fixture.group)?);
         fs::rename(&self.unavailable, &self.store)?;
         let retained = Registry::open(&self.store)?.plan(inventory, 1, 0)?;
         assert!(retained.objects.iter().all(|d| !d.is_candidate()));

@@ -333,11 +333,18 @@ pub(super) fn installed(group: &NixGroup) -> Result<bool> {
         let Some(root) = NixRoot::existing()? else {
             return Ok(false);
         };
-        Ok(matches!(
-            inspect(root.path(), group)?,
-            Installation::Ready(_)
-        ))
+        ready(root.path(), group)
     })
+}
+
+// A registration journal left after the receipt was published keeps the
+// group usable but blocks store cleanup. Report it as not installed so the
+// next install runs the writer, which finishes that recovery.
+fn ready(parent: &Path, group: &NixGroup) -> Result<bool> {
+    if publication::pending_journal(&receipt_path(parent, group)?)?.is_some() {
+        return Ok(false);
+    }
+    Ok(matches!(inspect(parent, group)?, Installation::Ready(_)))
 }
 
 // Activation has no evaluator or cache client. Match the active requests

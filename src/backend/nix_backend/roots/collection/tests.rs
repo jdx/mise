@@ -167,7 +167,9 @@ fn both_managed_roots_exclude_readers_and_uncertain_launches() -> Result<()> {
     drop(reader);
     let marker = runtime.join(".mise-running-unknown");
     fs::write(&marker, b"")?;
-    assert!(f.lock().is_err());
+    let blocked = format!("{:?}", f.lock().err().expect("marker must block cleanup"));
+    // The error names the marker so a person can clear a stale one.
+    assert!(blocked.contains(&marker.display().to_string()));
     assert!(marker.exists());
     fs::remove_file(marker)?;
     let locked = f.lock()?;
