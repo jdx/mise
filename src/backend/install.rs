@@ -495,6 +495,10 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
             ctx.pr
                 .set_message("running custom postinstall hook".to_string());
             backend.run_postinstall_hook(&ctx, &tv, script).await?;
+            // A command the hook added joins the links mise generated earlier.
+            if install_tree::generated_bins_marked(&tv.install_path()) {
+                keep_receipt_off_path(&ctx, backend, &tv).await;
+            }
             ctx.pr.finish_with_icon(
                 "postinstall complete".to_string(),
                 crate::ui::progress_report::ProgressIcon::Skipped,
