@@ -39,13 +39,13 @@ use eyre::Result;
 #[usage(
     verbatim_doc_comment,
     example("mise flake develop -- cc --version", help = "Use the default shell"),
-    example("mise flake develop .#ci -- jq --version", help = "Use the ci shell"),
+    example("mise flake develop '.#ci' -- jq --version", help = "Use the ci shell"),
     example(
         "mise flake develop --snapshot -- make test",
         help = "Run tests with disposable project files"
     ),
     example(
-        "mise flake develop --shell-hook .#ci -- cc --version",
+        "mise flake develop --shell-hook '.#ci' -- cc --version",
         help = "Run the reviewed ci hook first on Linux"
     )
 )]

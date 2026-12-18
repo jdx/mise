@@ -11,7 +11,7 @@ use eyre::Result;
     verbatim_doc_comment,
     example("mise flake build", help = "Get the default package"),
     example(
-        "mise flake build .#zlib --output dev",
+        "mise flake build '.#zlib' --output dev",
         help = "Get the development output"
     )
 )]

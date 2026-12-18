@@ -7295,7 +7295,7 @@ mise flake build
 Get the development output
 .PP
 .RS 4
-mise flake build .#zlib \-\-output dev
+mise flake build '.#zlib' \-\-output dev
 .RE
 .SH "MISE FLAKE DEVELOP"
 [experimental] Run a command inside a trusted local flake development shell
@@ -7375,7 +7375,7 @@ mise flake develop \-\- cc \-\-version
 Use the ci shell
 .PP
 .RS 4
-mise flake develop .#ci \-\- jq \-\-version
+mise flake develop '.#ci' \-\- jq \-\-version
 .RE
 .PP
 Run tests with disposable project files
@@ -7387,7 +7387,7 @@ mise flake develop \-\-snapshot \-\- make test
 Run the reviewed ci hook first on Linux
 .PP
 .RS 4
-mise flake develop \-\-shell\-hook .#ci \-\- cc \-\-version
+mise flake develop \-\-shell\-hook '.#ci' \-\- cc \-\-version
 .RE
 .SH "MISE FLAKE RESOLVE"
 [experimental] Resolve a package, app or development shell to its Nix store paths
@@ -7434,7 +7434,7 @@ Local directory with an optional #name (defaults to the nearest flake)
 Inspect an app
 .PP
 .RS 4
-mise flake resolve .#demo \-\-app
+mise flake resolve '.#demo' \-\-app
 .RE
 .PP
 Resolve the default package
@@ -7446,7 +7446,7 @@ mise flake resolve
 Inspect a named development shell
 .PP
 .RS 4
-mise flake resolve .#ci \-\-dev\-shell \-\-json
+mise flake resolve '.#ci' \-\-dev\-shell \-\-json
 .RE
 .SH "MISE FLAKE RUN"
 [experimental] Run a trusted local flake app
@@ -7526,7 +7526,7 @@ mise flake run \-\- \-\-version
 Run a named app
 .PP
 .RS 4
-mise flake run .#demo \-\- \-\-version
+mise flake run '.#demo' \-\- \-\-version
 .RE
 .SH "MISE FMT"
 Format mise TOML configuration

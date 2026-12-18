@@ -67,7 +67,7 @@ mise flake develop -- cc --version
 Use the ci shell
 
 ```
-mise flake develop .#ci -- jq --version
+mise flake develop '.#ci' -- jq --version
 ```
 
 Run tests with disposable project files
@@ -79,7 +79,7 @@ mise flake develop --snapshot -- make test
 Run the reviewed ci hook first on Linux
 
 ```
-mise flake develop --shell-hook .#ci -- cc --version
+mise flake develop --shell-hook '.#ci' -- cc --version
 ```
 
 <!-- generated reference navigation -->

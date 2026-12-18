@@ -35,7 +35,7 @@ Neither flake.lock nor mise.lock is written.
 Inspect an app
 
 ```
-mise flake resolve .#demo --app
+mise flake resolve '.#demo' --app
 ```
 
 Resolve the default package
@@ -47,7 +47,7 @@ mise flake resolve
 Inspect a named development shell
 
 ```
-mise flake resolve .#ci --dev-shell --json
+mise flake resolve '.#ci' --dev-shell --json
 ```
 
 <!-- generated reference navigation -->
