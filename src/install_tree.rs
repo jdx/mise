@@ -655,7 +655,8 @@ fn only_links_to_root_files(dir: &Path, root: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
     };
-    // One link for each visible top-level entry, no more and no fewer: mise makes
+    // One link for each top-level entry that is not one of mise's own records
+    // (the rule `keep_receipt_off_path` links by), no more and no fewer: mise makes
     // the directory only for an install of nothing but executables, and a link
     // gone from it would take a command off PATH without the digest noticing.
     let names = |dir: &Path, visible_only: bool| {
@@ -663,7 +664,7 @@ fn only_links_to_root_files(dir: &Path, root: &Path) -> bool {
             entries
                 .flatten()
                 .map(|entry| entry.file_name())
-                .filter(|name| !visible_only || !name.to_string_lossy().starts_with('.'))
+                .filter(|name| !visible_only || !name.to_string_lossy().starts_with(".mise"))
                 .collect::<std::collections::BTreeSet<_>>()
         })
     };
@@ -895,6 +896,21 @@ mod tests {
         // A dangling link is not a link to a recorded file.
         symlink(root.join("gone"), bins.join("tool")).unwrap();
         assert_ne!(before, digest(root).unwrap());
+    }
+
+    #[test]
+    fn generated_bins_link_hidden_executables_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join("tool"), "#!/bin/sh\n", 0o755);
+        write(&root.join(".helper"), "#!/bin/sh\n", 0o755);
+        let before = digest(root).unwrap();
+        let bins = root.join(".mise-bins");
+        std::fs::create_dir_all(&bins).unwrap();
+        symlink(root.join("tool"), bins.join("tool")).unwrap();
+        symlink(root.join(".helper"), bins.join(".helper")).unwrap();
+        write(&root.join(GENERATED_BINS), GENERATED_BINS_TOKEN, 0o644);
+        assert_eq!(before, digest(root).unwrap());
     }
 
     #[test]
