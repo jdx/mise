@@ -2283,3 +2283,44 @@ async fn test_registry_max_version_caps_a_shorthand_restored_from_install_state(
         Some("2.7.2")
     );
 }
+
+#[tokio::test]
+async fn test_registry_bounds_do_not_shrink_the_published_catalog() {
+    let _settings = crate::test::SettingsGuard::lock();
+    let mut partial = SettingsPartial::empty();
+    partial.use_versions_host = Some(false);
+    Settings::reset(Some(partial));
+    let config = Config::get().await.unwrap();
+    let listed = |version: &str| VersionInfo {
+        version: version.to_string(),
+        ..Default::default()
+    };
+    let backend = LatestBackend::new("jactionlint")
+        .with_stable_result(None)
+        .with_remote_versions(vec![listed("2.7.2"), listed("3.0.0")]);
+    async fn versions(backend: &LatestBackend, config: &Arc<Config>) -> Vec<String> {
+        let listed = backend
+            .list_remote_versions_with_info(config)
+            .await
+            .unwrap();
+        listed.into_iter().map(|v| v.version).collect()
+    }
+    // What `mise ls-remote --strict-metadata` prints is what mise-versions
+    // publishes, and clients of an explicit backend read it as the backend's
+    // own list: nothing the registry bounds is left out of it.
+    set_strict_metadata(true);
+    let published = versions(&backend, &config).await;
+    set_strict_metadata(false);
+    assert_eq!(published, ["2.7.2", "3.0.0"]);
+    // The shorthand's own view is bounded, and so is `latest` from that list.
+    assert_eq!(versions(&backend, &config).await, ["2.7.2"]);
+    assert_eq!(
+        backend
+            .latest_version(&config, None, None)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("2.7.2")
+    );
+    Settings::reset(None);
+}

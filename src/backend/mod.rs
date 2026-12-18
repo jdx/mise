@@ -2898,9 +2898,16 @@ pub trait Backend: Debug + Send + Sync {
     }
 
     /// `versions` without the ones the registry does not let this backend serve.
+    ///
+    /// Not with `--strict-metadata`, which builds the list mise-versions
+    /// publishes: clients with an explicit backend or an override read that
+    /// list as the backend's own, so it keeps every release the backend lists.
+    /// A client with the shorthand applies the registry's bounds when it reads
+    /// the list.
     fn retain_registry_served_versions(&self, mut versions: Vec<VersionInfo>) -> Vec<VersionInfo> {
         let ba = self.ba();
-        let bounded = !ba.has_env_backend_override()
+        let bounded = !strict_metadata()
+            && !ba.has_env_backend_override()
             && ba
                 .registry_tool()
                 .is_some_and(|tool| tool.has_version_bounds());
