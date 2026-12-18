@@ -545,7 +545,7 @@ where
             }
             let module = GitRepo::new(root, true)?;
             module.check_head(&head)?;
-            if !module.changed_paths()?.is_empty() {
+            if !module.changed_paths()?.is_empty() || !module.flagged()?.is_empty() {
                 module.restore(&BTreeMap::new())?;
             }
             Ok(())
@@ -826,13 +826,13 @@ where
             .collect())
     };
     // Without a tool upgrade, nothing but the update's own files belongs in
-    // it. Look at every tracked file, not only the ones a commit would take,
-    // and at the ones the checkout's index hides too.
+    // it. Look at every tracked file, not only the ones a commit would take.
+    // A flag set during the run would hide a change from git status.
     let check_owned = |when: &str| -> Result<()> {
+        git.check_unflagged(opts.command())?;
         if opts.tools {
             return Ok(());
         }
-        git.check_unflagged(opts.command())?;
         let changed = git
             .changed_paths()?
             .into_iter()
@@ -2041,16 +2041,7 @@ impl GitRepo {
     /// Fails when the index marks a file assume-unchanged or skip-worktree,
     /// which hides its changes from git status.
     fn check_unflagged(&self, command: &str) -> Result<()> {
-        let mut list = self.cmd();
-        list.args(["ls-files", "-v", "-z"]);
-        let files = self.read(list, None)?;
-        let flagged = files
-            .split_terminator('\0')
-            .filter_map(|entry| entry.split_once(' '))
-            .filter(|(tag, _)| tag.chars().any(|c| c.is_ascii_lowercase() || c == 'S'))
-            .map(|(_, path)| path)
-            .take(5)
-            .collect_vec();
+        let flagged = self.flagged()?.into_iter().take(5).collect_vec();
         if !flagged.is_empty() {
             bail!(
                 "{command} needs every file in the index without the assume-unchanged or skip-worktree flag, which hides changes from git status; clear it with `git update-index --no-assume-unchanged --no-skip-worktree` on:\n{}",
@@ -2060,10 +2051,38 @@ impl GitRepo {
         Ok(())
     }
 
+    /// The files the index marks assume-unchanged or skip-worktree.
+    fn flagged(&self) -> Result<Vec<String>> {
+        let mut list = self.cmd();
+        list.args(["ls-files", "-v", "-z"]);
+        let files = self.read(list, None)?;
+        Ok(files
+            .split_terminator('\0')
+            .filter_map(|entry| entry.split_once(' '))
+            .filter(|(tag, _)| tag.chars().any(|c| c.is_ascii_lowercase() || c == 'S'))
+            .map(|(_, path)| path.to_string())
+            .collect())
+    }
+
     /// Puts the index and every tracked file back as HEAD has them, and
     /// removes the untracked files that were not there in `before`. The
     /// checkout had no tracked changes to begin with, so its index was HEAD's.
     fn restore(&self, before: &BTreeMap<PathBuf, bool>) -> Result<()> {
+        // The checkout started with no flagged files, so a flag was set during
+        // the run and would hide that file's change from the cleanup.
+        let flagged = self.flagged()?;
+        if !flagged.is_empty() {
+            let mut clear = self.cmd();
+            clear
+                .args([
+                    "update-index",
+                    "--no-assume-unchanged",
+                    "--no-skip-worktree",
+                    "--",
+                ])
+                .args(&flagged);
+            self.read(clear, None)?;
+        }
         // Drops anything staged; a staged new file becomes untracked.
         self.git(&["reset", "--quiet"])?;
         let tracked = self

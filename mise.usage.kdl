@@ -6765,6 +6765,11 @@ Needs a clean working tree and a GitHub token, as `mise upgrade --pr` does. Expe
             conflicts "--dry-run" "--json"
         }
         flag --pr-branch help="Branch to push the update to [default: mise/deps-<provider>, or mise/deps without a provider]" requires=--pr {
+            long_help #"""
+Branch to push the update to [default: mise/deps-<provider>, or mise/deps without a provider]
+
+A custom provider whose name has a slash needs one.
+"""#
             arg <BRANCH>
         }
         flag --pr-base help="Branch the pull request targets [default: the current branch]" requires=--pr {
