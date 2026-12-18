@@ -259,6 +259,47 @@ assert_contains "grep '\"PATCH\"' $API_LOG" '/api/v3/repos/acme/app/pulls/1'
 assert_contains "grep '\"PATCH\"' $API_LOG" '"title": "chore(deps): upgrade tools"'
 assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "chore(deps): upgrade tools"
 
+# The description has a rebase box, and --pr-rebase runs only once someone
+# ticks it.
+assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '- [ ] <!-- mise rebase --> Tick to have mise redo this pull request from the latest `main`'
+assert_fail_contains "mise upgrade --bump --pr --pr-rebase mise/upgrade" "rebase box ticked"
+assert_fail "mise upgrade --bump --pr --pr-rebase mise/upgrade --pr-branch mise/upgrade"
+tick() {
+  python3 - "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/pulls/$1" <<'TICK'
+import json, sys, urllib.request
+url = sys.argv[1]
+body = json.load(urllib.request.urlopen(url))["body"]
+body = body.replace("- [ ] <!-- mise rebase -->", "- [x] <!-- mise rebase -->")
+req = urllib.request.Request(url, json.dumps({"body": body}).encode(), method="PATCH")
+urllib.request.urlopen(req)
+TICK
+}
+# Someone pushes to the branch: a run leaves it alone...
+git fetch -q origin mise/upgrade
+git switch -q -c someone FETCH_HEAD
+echo mine >someone.txt
+git add someone.txt
+git commit -qm "someone's commit"
+git push -q origin HEAD:mise/upgrade
+git switch -q main
+git branch -q -D someone
+assert_contains "mise upgrade --bump --pr 2>&1" "tick the rebase box"
+assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "someone's commit"
+# ...and a ticked box replaces those commits with mise's, from the latest main,
+# and unticks it.
+tick 1
+assert_contains "MISE_LOG_LEVEL=info mise upgrade --bump --pr --pr-rebase mise/upgrade 2>&1" "replacing them, as its rebase box asks"
+assert_fail "git -C $REMOTE cat-file -e mise/upgrade:someone.txt"
+assert "git -C $REMOTE rev-parse mise/upgrade^" "$(git rev-parse HEAD)"
+assert_contains "git -C $REMOTE show mise/upgrade:mise.toml" 'dummy = "2.0.0"'
+assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '- [ ] <!-- mise rebase -->'
+# A rebase that fails unticks the box too, so ticking it again retries.
+tick 1
+assert_fail_contains "mise upgrade --bump --pr --pr-verify fail --pr-rebase mise/upgrade" "no pull request was opened"
+assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '"body": "'
+assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '- [ ] <!-- mise rebase -->'
+assert_not_contains "grep '\"PATCH\"' $API_LOG | tail -1" '- [x] <!-- mise rebase -->'
+
 # Nothing to upgrade: no pull request.
 rm notes.txt
 git checkout -q -b up-to-date

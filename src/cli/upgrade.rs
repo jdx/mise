@@ -300,6 +300,17 @@ pub(crate) struct Upgrade {
     #[usage(long, requires = "pr", value_name = "BRANCH")]
     pr_branch: Option<String>,
 
+    /// With --pr, redo the pull request on this branch from the latest base branch
+    ///
+    /// This is what ticking the rebase box in an upgrade pull request's
+    /// description asks for; the workflow `mise generate github-action
+    /// --upgrade-pr` writes runs it. The branch must have an open pull request
+    /// mise opened, with that box ticked. Commits someone else pushed to the
+    /// branch are replaced, and the box is unticked again. With
+    /// `[upgrade_prs]`, only the group the branch belongs to runs.
+    #[usage(long, requires = "pr", conflicts = ["group", "pr_branch"], value_name = "BRANCH")]
+    pr_rebase: Option<String>,
+
     /// Branch the pull request targets [default: the current branch]
     #[usage(long, requires = "pr", value_name = "BRANCH")]
     pr_base: Option<String>,
@@ -578,6 +589,7 @@ impl Upgrade {
                 self.check_group_flags()?;
                 let args = super::upgrade_groups::Args {
                     groups: std::mem::take(&mut self.group),
+                    rebase: self.pr_rebase.take(),
                     base: self.pr_base.take(),
                     dry_run: self.dry_run,
                     json: self.json,
@@ -607,8 +619,9 @@ impl Upgrade {
             // goes back to the versions it had, so those stay installed.
             self.no_global = true;
             self.no_prune = true;
+            let rebase = self.pr_rebase.is_some();
             let opts = super::upgrade_pr::PrOptions {
-                branch: self.pr_branch.take(),
+                branch: self.pr_rebase.take().or_else(|| self.pr_branch.take()),
                 base: self.pr_base.take(),
                 verify: self.pr_verify.take(),
                 title: self.pr_title.take(),
@@ -621,6 +634,7 @@ impl Upgrade {
                 updates: vec![],
                 unplanned: false,
                 group: None,
+                rebase,
             };
             return super::upgrade_pr::run(opts, Box::pin(self.run_tools()))
                 .await

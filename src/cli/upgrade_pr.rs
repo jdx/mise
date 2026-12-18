@@ -96,6 +96,12 @@ impl PrOptions {
         Ok(files)
     }
 
+    /// Whether the description gets a rebase box: `mise upgrade --pr` runs,
+    /// which the generated workflow repeats with `--pr-rebase`.
+    fn rebasable(&self) -> bool {
+        self.tools || self.group.is_some()
+    }
+
     /// The command the messages name.
     fn command(&self) -> &'static str {
         if self.tools {
@@ -116,6 +122,10 @@ pub(super) const DEFAULT_BRANCH: &str = "mise/upgrade";
 const REMOTE: &str = "origin";
 /// Marks a pull request description as written by `mise upgrade --pr`.
 const BODY_MARKER: &str = "<!-- mise upgrade --pr -->";
+/// Marks the rebase box in a pull request description. The workflow
+/// `mise generate github-action --upgrade-pr` writes runs `--pr-rebase` when
+/// someone ticks it.
+pub(super) const REBASE_MARKER: &str = "<!-- mise rebase -->";
 /// What mise says when it closes a pull request nothing is left in.
 /// Posted on a pull request mise closes; `{commit}` is the commit it checked.
 const CLOSE_COMMENT: &str = "Every file this pull request changes is already the same on {base} at {commit}, so mise closed it. A later run opens a new pull request when there is something to update.";
@@ -165,6 +175,9 @@ pub(super) struct PrOptions {
     /// The `[upgrade_prs]` group the pull request is for, which its commit
     /// names, so a run of the group retires only its own.
     pub group: Option<String>,
+    /// `--pr-rebase` names this branch: its open pull request must have its
+    /// rebase box ticked, and the run replaces commits mise did not make.
+    pub rebase: bool,
 }
 
 /// One tool whose resolved versions the upgrade changed.
@@ -453,6 +466,18 @@ where
             repo.host
         );
     }
+    if opts.rebase {
+        let ticked = repo
+            .open_pull(&branch, &base)
+            .await?
+            .filter(PullRequest::is_mise)
+            .is_some_and(|pull| pull.body.as_deref().is_some_and(rebase_ticked));
+        if !ticked {
+            bail!(
+                "{branch} has no open pull request to {base} that mise opened with its rebase box ticked, so it was left alone"
+            );
+        }
+    }
     let head = git.head()?;
     let status_before = git.changed_paths()?;
     let dirty = status_before
@@ -581,6 +606,16 @@ where
         run,
     )
     .await;
+    // A run that pushed rewrote the description, which unticked the box. One
+    // that did not, or failed, unticks it, so ticking it again retries.
+    if opts.rebase
+        && let Err(err) = repo.untick_rebase(&target.branch, &target.base).await
+    {
+        warn!(
+            "could not untick the rebase box of {}: {err:#}",
+            target.branch
+        );
+    }
     // A failed resolver must not leave a new push URL for the next git command.
     let config_result = start.git_configs.restore();
     // A failed config restore says nothing about which checkout is active.
@@ -838,11 +873,23 @@ where
         Some(sha) => Some(git.fetch_tip(repo, &target.branch, &sha)?),
         None => None,
     };
-    if let Some(tip) = &tip
-        && !git.made_by_mise(tip, &target.branch)?
-    {
+    // A ticked rebase box asks for them to be replaced.
+    let foreign = match &tip {
+        Some(tip) => !git.made_by_mise(tip, &target.branch)?,
+        None => false,
+    };
+    if foreign && opts.rebase {
+        info!(
+            "{} has commits mise did not make; replacing them, as its rebase box asks",
+            target.branch
+        );
+    } else if foreign {
+        let undo = match opts.rebasable() {
+            true => "delete the branch or tick the rebase box in its pull request",
+            false => "delete the branch",
+        };
         warn!(
-            "{} has commits mise did not make, so it was left alone; keep what you need from it, then delete the branch to let mise update it again",
+            "{} has commits mise did not make, so it was left alone; keep what you need from it, then {undo} to let mise update it again",
             target.branch
         );
         left_alone.set(true);
@@ -881,8 +928,8 @@ where
     // What mise's commit changed, read now: fetching the base into a shallow
     // checkout can cut off the commit's parent.
     let tip_files = match &tip {
-        Some(tip) => git.changed_by(tip)?,
-        None => vec![],
+        Some(tip) if !foreign => git.changed_by(tip)?,
+        _ => vec![],
     };
     run.await?;
     // A project manifest can itself be a mise config (for example, a
@@ -1007,7 +1054,8 @@ where
                 Some(sha) => git.fetch_tip(repo, &target.base, &sha)?,
                 None => String::new(),
             };
-            let landed = !base.is_empty() && git.landed(&tip_files, tip, &base)?;
+            // Someone else's commits are not known to have landed.
+            let landed = !foreign && !base.is_empty() && git.landed(&tip_files, tip, &base)?;
             let close = landed || retire;
             if !close {
                 info!(
@@ -1110,7 +1158,14 @@ where
         .iter()
         .flat_map(|planned| planned.changes.iter().cloned())
         .collect_vec();
-    let body = pr_body(&tools, &changes, &advisories, &files, opts.command());
+    let body = pr_body(
+        &tools,
+        &changes,
+        &advisories,
+        &files,
+        opts.command(),
+        opts.rebasable().then_some(target.base.as_str()),
+    );
     let mut message = commit_message(&title, &tools, &changes);
     if let Some(group) = &opts.group {
         let updates = group_updates(opts);
@@ -1725,6 +1780,7 @@ pub(super) fn pr_body(
     advisories: &[FixedAdvisory],
     files: &[PathBuf],
     command: &str,
+    rebase_base: Option<&str>,
 ) -> String {
     let mut body = String::new();
     if !tools.is_empty() {
@@ -1786,9 +1842,39 @@ pub(super) fn pr_body(
     }
     let _ = write!(
         body,
-        "\nOpened by {command}. A later run replaces this branch and description.\n\n{BODY_MARKER}\n"
+        "\nOpened by {command}. A later run replaces this branch and description.\n\n"
     );
+    if let Some(base) = rebase_base {
+        let _ = write!(
+            body,
+            "- [ ] {REBASE_MARKER} Tick to have mise redo this pull request from the latest `{base}`, replacing any commits pushed to its branch (needs the workflow `mise generate github-action --upgrade-pr` writes)\n\n"
+        );
+    }
+    let _ = writeln!(body, "{BODY_MARKER}");
     body
+}
+
+/// Whether `body` has its rebase box ticked.
+pub(super) fn rebase_ticked(body: &str) -> bool {
+    body.lines().any(|line| {
+        let line = line.trim_start();
+        (line.starts_with("- [x] ") || line.starts_with("- [X] ")) && line.contains(REBASE_MARKER)
+    })
+}
+
+/// `body` with its rebase box unticked.
+fn untick_rebase(body: &str) -> String {
+    body.split_inclusive('\n')
+        .map(|line| {
+            let trimmed = line.trim_start();
+            if rebase_ticked(trimmed) {
+                let indent = &line[..line.len() - trimmed.len()];
+                format!("{indent}- [ ] {}", &trimmed["- [x] ".len()..])
+            } else {
+                line.to_string()
+            }
+        })
+        .collect()
 }
 
 /// A GitHub repository, as named by a git remote URL.
@@ -2058,6 +2144,30 @@ impl GithubRepo {
         let url = self.url(&format!("pulls/{number}"))?;
         let pull: Commits = self.request(Method::GET, url, None).await?;
         Ok(pull.commits)
+    }
+
+    /// Unticks the rebase box of `branch`'s open pull request, if mise wrote
+    /// its description and the box is ticked.
+    async fn untick_rebase(&self, branch: &str, base: &str) -> Result<()> {
+        let Some(pull) = self
+            .open_pull(branch, base)
+            .await?
+            .filter(PullRequest::is_mise)
+        else {
+            return Ok(());
+        };
+        let Some(body) = pull.body.as_deref().filter(|body| rebase_ticked(body)) else {
+            return Ok(());
+        };
+        let url = self.url(&format!("pulls/{}", pull.number))?;
+        let _: serde_json::Value = self
+            .request(
+                Method::PATCH,
+                url,
+                Some(json!({ "body": untick_rebase(body) })),
+            )
+            .await?;
+        Ok(())
     }
 
     /// Closes or reopens pull request `number`.
@@ -2974,6 +3084,7 @@ mod tests {
             }],
             &[PathBuf::from("mise.toml"), PathBuf::from("mise.lock")],
             "`mise upgrade --pr`",
+            Some("main"),
         );
         assert!(
             body.contains("| node | 20.1.0 | 22.3.0 | [22.3.0](https://example.com/v22.3.0) |")
@@ -2982,6 +3093,23 @@ mod tests {
         assert!(body.contains("- [GHSA-1](https://osv.dev/GHSA-1) in node@20.1.0: bad"));
         assert!(body.contains("- `mise.lock`"));
         assert!(body.ends_with(&format!("{BODY_MARKER}\n")));
+        assert!(body.contains(&format!("- [ ] {REBASE_MARKER} Tick to have mise redo")));
+        assert!(body.contains("from the latest `main`"));
+        assert!(!rebase_ticked(&body));
+    }
+
+    #[test]
+    fn rebase_box_is_read_and_unticked() {
+        let body = format!("table\n\n- [x] {REBASE_MARKER} Tick\n\n{BODY_MARKER}\n");
+        assert!(rebase_ticked(&body));
+        assert!(rebase_ticked(&body.replace("[x]", "[X]")));
+        let unticked = untick_rebase(&body);
+        assert_eq!(unticked, body.replace("[x]", "[ ]"));
+        assert!(!rebase_ticked(&unticked));
+        // Another ticked box, or the marker quoted elsewhere, is not the box.
+        assert!(!rebase_ticked(&format!("- [x] other\n`{REBASE_MARKER}`\n")));
+        let crlf = format!("- [x] {REBASE_MARKER} Tick\r\n{BODY_MARKER}\r\n");
+        assert_eq!(untick_rebase(&crlf), crlf.replace("[x]", "[ ]"));
     }
 
     #[test]
@@ -3100,10 +3228,12 @@ mod tests {
             &[],
             &[PathBuf::from(".github/workflows/ci.yml")],
             "`mise deps upgrade --pr`",
+            None,
         );
         assert!(body.starts_with("| Dependency | From | To | File |"));
         assert!(body.contains("| actions/checkout | abc | def | `.github/workflows/ci.yml` |"));
         assert!(body.contains("Opened by `mise deps upgrade --pr`."));
+        assert!(!body.contains(REBASE_MARKER));
         assert_eq!(
             commit_message("Update GitHub Actions", &[], &changes),
             "Update GitHub Actions\n\n- actions/checkout: abc -> def\n"

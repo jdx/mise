@@ -50,6 +50,13 @@ pub(super) struct Declared {
     inherited: bool,
 }
 
+impl Declared {
+    /// What every group's branch name starts with.
+    pub(super) fn branch_prefix(&self) -> &str {
+        self.config.branch_prefix()
+    }
+}
+
 /// The closest project config's `[upgrade_prs]`, if any has one. Groups are
 /// a repository's pull requests, so global config has none.
 pub(super) fn declared(config: &Config) -> Option<Declared> {
@@ -85,6 +92,9 @@ pub(super) fn inherited(json: &str) -> Result<Declared> {
 pub(super) struct Args {
     /// Globs of the groups to run; every group when empty.
     pub groups: Vec<String>,
+    /// `--pr-rebase`: the branch whose pull request to redo. Only the group
+    /// it belongs to runs.
+    pub rebase: Option<String>,
     pub base: Option<String>,
     pub dry_run: bool,
     pub json: bool,
@@ -512,7 +522,10 @@ pub(super) async fn run(args: Args, declared: Declared) -> Result<()> {
             );
         }
     }
-    let selected = select(config.groups.keys(), &args.groups)?;
+    let selected = match &args.rebase {
+        Some(branch) => vec![owning_group(&config, branch)?],
+        None => select(config.groups.keys(), &args.groups)?,
+    };
     // Planning runs programs the project picks, such as arbitre, in a dry
     // run too, and those must not read the token from this process.
     #[cfg(target_os = "linux")]
@@ -628,6 +641,28 @@ fn select<'a>(
     }
     let set = set.build()?;
     Ok(names.filter(|name| set.is_match(name)).cloned().collect())
+}
+
+/// The group `branch` belongs to: its own branch, or one of its breaking
+/// updates' (`<group branch>--...`). No group name has `--` in it, so at most
+/// one group matches.
+fn owning_group(config: &UpgradePrsConfig, branch: &str) -> Result<String> {
+    config
+        .groups
+        .keys()
+        .find(|name| {
+            let own = group_branch(config, name);
+            branch
+                .strip_prefix(&own)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with("--"))
+        })
+        .cloned()
+        .ok_or_else(|| {
+            eyre!(
+                "--pr-rebase {branch}: no [upgrade_prs] group has this branch; the groups are {}",
+                config.groups.keys().join(", ")
+            )
+        })
 }
 
 /// What groups here can take, and every tool the config here resolves.
@@ -934,6 +969,7 @@ async fn publish_job(
 ) -> Result<Outcome> {
     let tools = !job.tools.is_empty();
     let updates = update_ids(&job.packages);
+    let rebase = ctx.args.rebase.as_ref() == Some(&job.branch);
     let opts = super::upgrade_pr::PrOptions {
         branch: Some(job.branch),
         base: ctx.args.base.clone(),
@@ -948,6 +984,7 @@ async fn publish_job(
         carries,
         updates,
         group: Some(name.to_string()),
+        rebase,
     };
     if !tools {
         return super::upgrade_pr::run(opts, async { Ok(()) }).await;
@@ -1032,9 +1069,14 @@ fn run_child(
     let mut cmd = Command::new(&*crate::env::MISE_BIN);
     cmd.arg("--cd")
         .arg(dir)
-        .args(["upgrade", "--pr", "--group", name, "--upgrade-prs-json"])
+        .args(["upgrade", "--pr", "--upgrade-prs-json"])
         .arg(table)
         .envs(crate::env::mise_env_for_child());
+    // The branch picks the group; --pr-rebase cannot be given with --group.
+    match &args.rebase {
+        Some(branch) => cmd.args(["--pr-rebase", branch]),
+        None => cmd.args(["--group", name]),
+    };
     if let Some(base) = &args.base {
         cmd.args(["--pr-base", base]);
     }
@@ -1499,6 +1541,27 @@ mod tests {
             split_branch("mise/upgrade-deps", "npm", "api-client"),
             split_branch("mise/upgrade-deps-api", "npm", "client")
         );
+    }
+
+    #[test]
+    fn a_rebased_branch_runs_the_group_it_belongs_to() {
+        let config = UpgradePrsConfig {
+            groups: IndexMap::from([
+                ("deps".to_string(), UpgradePrGroup::default()),
+                ("deps-api".to_string(), UpgradePrGroup::default()),
+            ]),
+            ..Default::default()
+        };
+        let owner = |branch: &str| owning_group(&config, branch).ok();
+        assert_eq!(owner("mise/upgrade-deps").as_deref(), Some("deps"));
+        assert_eq!(owner("mise/upgrade-deps-api").as_deref(), Some("deps-api"));
+        let split = split_branch("mise/upgrade-deps-api", "npm", "client");
+        assert_eq!(owner(&split).as_deref(), Some("deps-api"));
+        let split = split_branch("mise/upgrade-deps", "npm", "api-client");
+        assert_eq!(owner(&split).as_deref(), Some("deps"));
+        assert_eq!(owner("mise/upgrade-dep"), None);
+        assert_eq!(owner("mise/upgrade"), None);
+        assert_eq!(owner("main"), None);
     }
 
     #[test]

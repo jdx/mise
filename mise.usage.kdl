@@ -4853,7 +4853,11 @@ committing the workflow.
 With --upgrade-pr, the workflow instead runs `mise upgrade --bump --pr` every
 Monday and on manual dispatch, which keeps one pull request open with the
 newest versions of the project's tools; --task then names a task that must
-pass before the pull request is opened or updated. See
+pass before the pull request is opened or updated. When mise.toml has
+`[upgrade_prs]` groups, it runs `mise upgrade --pr`, which opens one pull
+request per group, and --daily-group runs some groups on the other days too.
+It also runs when someone ticks the rebase box in one of the pull requests,
+and redoes that pull request from the latest base branch. See
 https://mise.jdx.dev/dev-tools/mise-lock.html#upgrade-pull-requests
 """#
         flag "-t --task" help="The task to run when the workflow is triggered [default: ci]" {
@@ -4875,6 +4879,17 @@ Include project dependency updates in the upgrade pull request
 
 The npm provider updates the first existing lockfile. It checks aube-lock.yaml, pnpm-lock.yaml, bun.lock, yarn.lock, npm-shrinkwrap.json and package-lock.json, in that order.
 """#
+        }
+        flag --token-secret help="The repository secret holding the token mise opens pull requests with [default: GITHUB_TOKEN]" requires=--upgrade-pr {
+            long_help #"""
+The repository secret holding the token mise opens pull requests with [default: GITHUB_TOKEN]
+
+GitHub starts no workflows for pull requests opened with the workflow's own GITHUB_TOKEN, so CI does not run on them. A GitHub App token or a fine-grained personal access token with contents and pull request write access does start it.
+"""#
+            arg <SECRET>
+        }
+        flag --daily-group help="Also run the `[upgrade_prs]` groups whose names match this glob on the other days of the week (repeatable)" var=#true requires=--upgrade-pr {
+            arg <GLOB>
         }
         flag "-h --help" help="Print help" action=help builtin=#true
         example "mise generate github-action" help="Print a workflow that runs the ci task"
@@ -9642,6 +9657,15 @@ Lists each pull request's group, branch, directory, tools and packages.
         arg <JSON>
     }
     flag --pr-branch help="Branch to push the upgrade to [default: mise/upgrade]" requires=--pr {
+        arg <BRANCH>
+    }
+    flag --pr-rebase help="With --pr, redo the pull request on this branch from the latest base branch" requires=--pr {
+        long_help #"""
+With --pr, redo the pull request on this branch from the latest base branch
+
+This is what ticking the rebase box in an upgrade pull request's description asks for; the workflow `mise generate github-action --upgrade-pr` writes runs it. The branch must have an open pull request mise opened, with that box ticked. Commits someone else pushed to the branch are replaced, and the box is unticked again. With `[upgrade_prs]`, only the group the branch belongs to runs.
+"""#
+        conflicts "--group" "--pr-branch"
         arg <BRANCH>
     }
     flag --pr-base help="Branch the pull request targets [default: the current branch]" requires=--pr {

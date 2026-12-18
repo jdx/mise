@@ -217,6 +217,7 @@ impl DepsUpgrade {
             updates: vec![],
             unplanned: false,
             group: None,
+            rebase: false,
         };
         crate::cli::upgrade_pr::run(opts, async { Ok(()) })
             .await

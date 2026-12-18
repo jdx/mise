@@ -1,7 +1,17 @@
+use eyre::bail;
 use xx::file;
 
+use crate::config::Config;
 use crate::file::display_path;
 use crate::git::Git;
+
+use super::super::upgrade_groups;
+use super::super::upgrade_pr::{DEFAULT_BRANCH, REBASE_MARKER};
+
+/// The weekly schedule of an upgrade workflow, which runs every group.
+const WEEKLY: &str = "0 6 * * 1";
+/// The other days', which run the `--daily-group` groups.
+const DAILY: &str = "0 6 * * 0,2-6";
 
 /// Generate a GitHub Actions workflow that runs a mise task
 ///
@@ -14,7 +24,11 @@ use crate::git::Git;
 /// With --upgrade-pr, the workflow instead runs `mise upgrade --bump --pr` every
 /// Monday and on manual dispatch, which keeps one pull request open with the
 /// newest versions of the project's tools; --task then names a task that must
-/// pass before the pull request is opened or updated. See
+/// pass before the pull request is opened or updated. When mise.toml has
+/// `[upgrade_prs]` groups, it runs `mise upgrade --pr`, which opens one pull
+/// request per group, and --daily-group runs some groups on the other days too.
+/// It also runs when someone ticks the rebase box in one of the pull requests,
+/// and redoes that pull request from the latest base branch. See
 /// https://mise.jdx.dev/dev-tools/mise-lock.html#upgrade-pull-requests
 #[derive(Debug, usage_rs::Args)]
 #[usage(
@@ -58,6 +72,17 @@ pub(super) struct GithubAction {
     /// npm-shrinkwrap.json and package-lock.json, in that order.
     #[usage(long, requires = "upgrade_pr")]
     deps: bool,
+    /// The repository secret holding the token mise opens pull requests with [default: GITHUB_TOKEN]
+    ///
+    /// GitHub starts no workflows for pull requests opened with the
+    /// workflow's own GITHUB_TOKEN, so CI does not run on them. A GitHub App
+    /// token or a fine-grained personal access token with contents and pull
+    /// request write access does start it.
+    #[usage(long, requires = "upgrade_pr", value_name = "SECRET")]
+    token_secret: Option<String>,
+    /// Also run the `[upgrade_prs]` groups whose names match this glob on the other days of the week (repeatable)
+    #[usage(long, requires = "upgrade_pr", value_name = "GLOB")]
+    daily_group: Vec<String>,
 }
 
 impl GithubAction {
@@ -71,7 +96,9 @@ impl GithubAction {
 
     pub(super) async fn run(self) -> eyre::Result<()> {
         let output = if self.upgrade_pr {
-            self.generate_upgrade_pr()
+            let config = Config::get().await?;
+            let declared = upgrade_groups::declared(&config);
+            self.generate_upgrade_pr(declared.as_ref().map(|d| d.branch_prefix()))?
         } else {
             self.generate()?
         };
@@ -117,59 +144,128 @@ jobs:
         ))
     }
 
-    /// A workflow that runs `mise upgrade --bump --pr` once a week. Pull
-    /// requests opened with the workflow's own `GITHUB_TOKEN` do not start other
-    /// workflows, which the docs explain how to change. The command is a block
-    /// scalar, so a task name YAML would read otherwise (`test: unit`) stays text.
-    fn generate_upgrade_pr(&self) -> String {
+    /// A workflow that runs `mise upgrade --pr` once a week, and for a pull
+    /// request whose rebase box someone ticked. Pull requests opened with the
+    /// workflow's own `GITHUB_TOKEN` do not start other workflows, so
+    /// --token-secret names another. The command is a block scalar, so a task
+    /// name YAML would read otherwise (`test: unit`) stays text. `prefix` is
+    /// the `[upgrade_prs]` groups' branch prefix, when mise.toml has groups.
+    fn generate_upgrade_pr(&self, prefix: Option<&str>) -> eyre::Result<String> {
         let name = self.name();
-        // mise authenticates the push to github.com with its Git credential
-        // helper. Avoid leaving a write credential in the checkout for resolvers.
-        // Replace the step shell so only mise holds the token while resolvers
-        // run. mise shields its own process environment on Linux.
-        let (checkout, command) = if self.deps {
-            (
-                "\n        with:\n          persist-credentials: false",
-                "exec mise upgrade --bump --deps",
-            )
-        } else {
-            ("", "mise upgrade --bump")
+        if prefix.is_some() && (self.deps || self.task.is_some()) {
+            bail!(
+                "mise.toml has [upgrade_prs], whose groups say which dependencies they update and set their own verify task; drop --deps and --task"
+            );
+        }
+        if prefix.is_none() && !self.daily_group.is_empty() {
+            bail!("--daily-group needs [upgrade_prs] groups in mise.toml");
+        }
+        let command = match prefix {
+            Some(_) => "mise upgrade",
+            None if self.deps => "mise upgrade --bump --deps",
+            None => "mise upgrade --bump",
         };
         let verify = self
             .task
             .as_ref()
             .map(|task| format!(" --pr-verify {}", shell_escape::unix::escape(task.into())))
             .unwrap_or_default();
-        format!(
+        // mise authenticates the push to github.com with its Git credential
+        // helper and the token below. A credential the checkout keeps would
+        // be used for the push instead, and resolvers could read it.
+        let checkout = if self.deps || prefix.is_some() || self.token_secret.is_some() {
+            "\n          persist-credentials: false"
+        } else {
+            ""
+        };
+        let secret = self.token_secret.as_deref().unwrap_or("GITHUB_TOKEN");
+        let mut chars = secret.chars();
+        if !chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            bail!(
+                "--token-secret {secret:?}: a secret name has only letters, digits and _, and does not start with a digit"
+            );
+        }
+        // The pull request's branch decides whether mise opened it: the one
+        // branch of a run without groups, or a group's.
+        let branch_check = match prefix {
+            Some(prefix) => format!(
+                "startsWith(github.event.pull_request.head.ref, '{}')",
+                prefix.replace('\'', "''")
+            ),
+            None => format!("github.event.pull_request.head.ref == '{DEFAULT_BRANCH}'"),
+        };
+        let ticked = format!("- [x] {REBASE_MARKER}");
+        let (daily_cron, daily_env, daily_args) = if self.daily_group.is_empty() {
+            (String::new(), String::new(), String::new())
+        } else {
+            let groups = self
+                .daily_group
+                .iter()
+                .map(|glob| format!("--group {}", shell_escape::unix::escape(glob.into())))
+                .collect::<Vec<_>>()
+                .join(" ");
+            (
+                format!("\n    - cron: \"{DAILY}\""),
+                "\n          SCHEDULE: ${{ github.event.schedule }}".to_string(),
+                format!(
+                    "\n          elif [ \"$SCHEDULE\" = \"{DAILY}\" ]; then\n            set -- {groups}"
+                ),
+            )
+        };
+        Ok(format!(
             r#"name: {name}
 
 on:
   workflow_dispatch:
   schedule:
-    - cron: "0 6 * * 1"
+    - cron: "{WEEKLY}"{daily_cron}
+  # Someone ticked the rebase box in an upgrade pull request's description.
+  pull_request:
+    types: [edited]
 
 permissions: {{}}
 
 concurrency:
-  group: ${{{{ github.workflow }}}}
+  group: ${{{{ github.workflow }}}}-${{{{ github.event.pull_request.number || 'schedule' }}}}
   cancel-in-progress: false
 
 jobs:
   {name}:
+    # A description edit runs only when it ticked the rebase box of a pull
+    # request mise opened from this repository. mise checks the box again.
+    if: >-
+      github.event_name != 'pull_request' || (
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        {branch_check} &&
+        github.event.sender.type != 'Bot' &&
+        github.event.changes.body &&
+        contains(github.event.pull_request.body, '{ticked}') &&
+        !contains(github.event.changes.body.from, '{ticked}'))
     permissions:
       contents: write
       pull-requests: write
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1{checkout}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A rebase starts from the pull request's base branch.
+          ref: ${{{{ github.event.pull_request.base.ref }}}}{checkout}
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
       - run: |
-          {command} --pr{verify}
+          if [ -n "$REBASE" ]; then
+            set -- --pr-rebase "$REBASE"{daily_args}
+          fi
+          exec {command} --pr{verify} "$@"
         env:
           MISE_EXPERIMENTAL: 1
-          GITHUB_TOKEN: ${{{{ secrets.GITHUB_TOKEN }}}}
+          GITHUB_TOKEN: ${{{{ secrets.{secret} }}}}
+          REBASE: ${{{{ github.event.pull_request.head.ref }}}}{daily_env}
 "#
-        )
+        ))
     }
 }
