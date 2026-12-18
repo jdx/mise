@@ -856,17 +856,22 @@ impl Upgrade {
             .await
         };
         if self.fail_unchecked {
-            // A tool that did not resolve has no version to check, so the
-            // outdated check leaves it out: count it as one it could not check.
-            // A lazy tool left unresolved on purpose still has its version.
+            // A request that did not resolve has no version to check, so the
+            // outdated check leaves it out: count its tool as one it could not
+            // check. Resolution stops at a tool's first failed request, so the
+            // requests past its versions are the ones that failed. A lazy tool
+            // left unresolved on purpose still has its version.
             let picked = |tools: Option<&[ToolArg]>, ba: &BackendArg| {
                 tools.is_some_and(|tools| tools.iter().any(|t| t.ba.as_ref() == ba))
             };
             for (ba, tvl) in &ts.versions {
                 if !picked(exclude_tools, ba)
                     && (filter_tools.is_none() || picked(filter_tools, ba))
-                    && tvl.os_supported_requests().next().is_some()
-                    && tvl.os_supported_versions().next().is_none()
+                    && tvl
+                        .requests
+                        .iter()
+                        .skip(tvl.versions.len())
+                        .any(ToolRequest::is_os_supported)
                 {
                     checked.unchecked.push(ba.short.clone());
                 }

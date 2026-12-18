@@ -267,6 +267,12 @@ mv mise.toml.new mise.toml
 git commit -qam "ask for a dummy that does not exist"
 assert_fail_contains "mise upgrade --pr --group tools 2>&1" "could not check dummy for updates"
 git reset -q --hard HEAD~1
+# So does one of its requests, when another resolved.
+sed 's/^dummy = "1.0.0"$/dummy = ["1.0.0", "prefix:99"]/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+git commit -qam "ask for a second dummy that does not exist"
+assert_fail_contains "mise upgrade --pr --group tools 2>&1" "could not check dummy for updates"
+git reset -q --hard HEAD~1
 assert_empty "git status --porcelain"
 
 # A provider with a plan command says which updates are breaking. With

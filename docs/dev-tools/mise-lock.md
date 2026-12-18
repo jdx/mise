@@ -519,10 +519,11 @@ mise upgrade --pr --dry-run --json
   business, not a version-number rule. Each run of the group also checks the
   pull requests on its `--` branches that its plan no longer has: the update
   landed, stopped being breaking, went to another group, or the group no longer
-  separates them. One whose update landed closes. Before that, one closes
-  only when another of the group's pull requests published its breaking update
-  (or, for a split with none, every update it makes) in the same run, from and
-  to the same versions, and it holds only mise's commit for the group. An
+  separates them. Either way, a pull request that holds anything besides
+  mise's commit for the group stays open. One whose update landed closes. Before
+  that, one closes only when another of the group's pull requests published its
+  breaking update (or, for a split with none, every update it makes) in the
+  same run, from and to the same versions; its files need not match the base. An
   update the release age holds back, or that went to another group, stays open
   until it lands, even next to a smaller update of the same package. A branch
   whose commit mise made for another group is left alone, and a group takes
@@ -544,6 +545,13 @@ Each group takes these keys:
 | `age_exclude`            | Crates, actions or images exempt from the release age                                                                                             |
 | `exclude_paths`          | Files or directories the docker provider skips                                                                                                    |
 | `verify`                 | A task to run before opening the pull request, as `--pr-verify`, without the GitHub token                                                         |
+
+A group's `verify` task is the project's choice, not the operator's, so it runs
+without the GitHub token variables. It still runs in the checkout, with the Git
+credentials the checkout has. Run groups only for trusted projects, in a
+dedicated checkout that holds no write credential: in GitHub Actions, check out
+with `persist-credentials: false`, and mise authenticates its own push to
+github.com.
 
 The groups set what to upgrade, so `mise upgrade --pr` refuses `--bump`,
 `--deps`, tool names and the other flags a group sets while the config has
