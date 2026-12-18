@@ -34,6 +34,10 @@ pub(in crate::cli) struct Request {
     pub age_exclude: Vec<String>,
     pub exclude_paths: Vec<PathBuf>,
     pub dry_run: bool,
+    /// For a group that separates breaking updates: when a structured
+    /// provider applies, it makes only the changes whose `breaking` is this,
+    /// since a change it calls otherwise by then belongs on another branch.
+    pub breaking: Option<bool>,
 }
 
 /// A package a group updates, as `mise upgrade --pr --dry-run --json` lists it.
@@ -81,6 +85,7 @@ pub(in crate::cli) async fn package_names(
         age_exclude: vec![],
         exclude_paths: exclude_paths.to_vec(),
         dry_run: true,
+        breaking: None,
     };
     if matches!(provider, "github-actions" | "docker") {
         return Ok(Some(ci::names(&options(&everything)).await?));
@@ -386,11 +391,17 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
             bump: req.bump,
             packages: only.unwrap_or_default(),
             json: false,
+            breaking: req.breaking,
         };
         let (env, remove) = planning_env().await?;
-        let packages = custom
-            .planned(&env, &remove)?
-            .unwrap_or_default()
+        let planned = custom.planned(&env, &remove)?.unwrap_or_default();
+        // The pull request plans again when it applies, after the group's
+        // tool upgrade, and takes only the packages planned here: one that
+        // appears by then is a later run's, for whichever group claims it.
+        if custom.selection.packages.is_empty() {
+            custom.selection.packages = planned.iter().map(|c| c.name.clone()).unique().collect();
+        }
+        let packages = planned
             .into_iter()
             .map(|change| Package {
                 provider: provider.to_string(),

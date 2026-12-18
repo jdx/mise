@@ -819,7 +819,11 @@ async fn plan_group(
     claims: &Claims,
     branch: &str,
 ) -> Result<Vec<Job>> {
-    let request = |provider: &str, selection: Selection| Request {
+    // A group that separates breaking updates keeps them apart when it
+    // applies, too: its own pull request takes no breaking change, and a
+    // split only a breaking one.
+    let separate = group.breaking == Breaking::Separate;
+    let request = |provider: &str, selection: Selection, breaking: bool| Request {
         provider: provider.to_string(),
         selection,
         bump: group.bump,
@@ -830,6 +834,7 @@ async fn plan_group(
         age_exclude: group.age_exclude.clone(),
         exclude_paths: group.exclude_paths.iter().map(PathBuf::from).collect(),
         dry_run: ctx.args.dry_run,
+        breaking: separate.then_some(breaking),
     };
     let mut main = Job {
         branch: branch.to_string(),
@@ -840,7 +845,7 @@ async fn plan_group(
     };
     let mut splits: IndexMap<String, Job> = IndexMap::new();
     for (provider, selection) in &claims.providers {
-        let plan = deps_upgrade::group::plan(&request(provider, selection.clone()))
+        let plan = deps_upgrade::group::plan(&request(provider, selection.clone(), false))
             .await
             .wrap_err_with(|| format!("planning {provider}"))?;
         let Split { separate, together } = split_breaking(branch, group.breaking, &plan.packages);
@@ -851,7 +856,8 @@ async fn plan_group(
         }
         // Plan again without the breaking updates, then each on its own.
         let rest = together.get(provider.as_str()).cloned().unwrap_or_default();
-        let plan = deps_upgrade::group::plan(&request(provider, Selection::Only(rest))).await?;
+        let plan =
+            deps_upgrade::group::plan(&request(provider, Selection::Only(rest), false)).await?;
         main.packages.extend(plan.packages);
         main.upgrades.extend(plan.upgrades)?;
         for (split, packages) in separate {
@@ -872,6 +878,7 @@ async fn plan_group(
                 let plan = deps_upgrade::group::plan(&request(
                     &provider,
                     Selection::Only(vec![package.clone()]),
+                    true,
                 ))
                 .await?;
                 job.packages.extend(plan.packages);

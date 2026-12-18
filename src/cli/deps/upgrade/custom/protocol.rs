@@ -18,6 +18,8 @@ pub(in crate::cli::deps::upgrade) struct Selection {
     pub bump: bool,
     pub packages: Vec<String>,
     pub json: bool,
+    /// When it applies, only the changes whose `breaking` is this.
+    pub breaking: Option<bool>,
 }
 
 /// A change a structured provider plans, as a pull request group splits them.
@@ -133,7 +135,27 @@ impl Runner<'_> {
         dry_run: bool,
     ) -> Result<bool> {
         let options = &provider.selection;
-        let request = self.plan(provider, plan)?;
+        let mut request = self.plan(provider, plan)?;
+        if !dry_run && let Some(breaking) = options.breaking {
+            let (keep, defer): (Vec<_>, Vec<_>) = std::mem::take(&mut request.changes)
+                .into_iter()
+                .partition(|change| change.breaking == breaking);
+            for change in defer {
+                info!(
+                    "{}: {} {} -> {} is {} now, so it waits for a later run on its own branch",
+                    provider.name,
+                    change.name,
+                    change.from,
+                    change.to,
+                    if change.breaking {
+                        "breaking"
+                    } else {
+                        "no longer breaking"
+                    }
+                );
+            }
+            request.changes = keep;
+        }
         if options.json {
             miseprintln!("{}", serde_json::to_string(&request.changes)?);
         } else {

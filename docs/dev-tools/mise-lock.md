@@ -500,7 +500,9 @@ mise upgrade --pr --dry-run --json
   [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider with a
   `plan` command the packages with an update. A `plan` provider plans again
   when its update is applied, after the group's tool upgrade, and its commit
-  names what it applied then. `uv` and a provider with a `run`
+  names what it applied then. It applies only the packages the group planned,
+  and with `breaking = "separate"`, only the changes still on the right side of
+  that line: one that turned breaking, or stopped being, waits for a later run. `uv` and a provider with a `run`
   command update their files as a whole, so a group takes them with `["*"]`.
   Without `bump`, the first group to take all of a provider's packages
   refreshes the lockfile as `mise deps upgrade` does. A group that takes only
