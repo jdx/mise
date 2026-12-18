@@ -99,14 +99,6 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
             continue;
         }
         let text = value.as_str();
-        if found.name("bare").is_none() && starts_with_templated_path(text) {
-            // `"{{ data_dir }}/ca.key"` is a path, as `"/etc/ca.key"` is. The
-            // match consumed the quoted span, so judge what is inside it too.
-            if suspicious(text, allowed) {
-                return Scan::Flagged;
-            }
-            continue;
-        }
         if found.name("bare").is_some() && text.chars().count() < 8 {
             // too short to be a secret on its own, as before the pattern spanned `;`
             continue;
@@ -139,6 +131,17 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
                         && !(structured && matches!(next, ',' | '}' | ']' | ')' | '#'))
                 })
         };
+        if !bare && starts_with_templated_path(text) {
+            // `"{{ data_dir }}/ca.key"` is a path, as `"/etc/ca.key"` is. A
+            // value approved whole stands; otherwise judge what is inside it,
+            // which the match consumed.
+            if approved(text) && !continues {
+                covered.push(value.range());
+            } else if suspicious(text, allowed) {
+                return Scan::Flagged;
+            }
+            continue;
+        }
         if bare && structured {
             // a plain scalar may hold spaces and `;` and runs to the end of the
             // line or a ` #` comment; approving it takes the whole scalar
@@ -303,6 +306,7 @@ mod tests {
             r#"password: "{{ user }}:hunter2hunter2""#,
             r#"ca_key: "{{ a }}x/abcdefgh""#,
             r#"ca_key: "{{ d }}/x password: hunter2hunter2""#,
+            r#"ca_key: "{{ d }}/password=example-value""#,
         ] {
             assert!(suspicious(line, &[]), "{line}");
         }
@@ -338,6 +342,16 @@ mod tests {
             .unwrap();
         repo.commit_tree(&tree, parent.into_iter().collect(), "save")
             .unwrap()
+    }
+
+    #[test]
+    fn an_approved_templated_path_is_not_scanned_inside() {
+        let line = r#"ca_key: "{{ data_dir }}/password=example-value""#;
+        assert!(suspicious(line, &[]));
+        assert!(!suspicious(
+            line,
+            &["{{ data_dir }}/password=example-value".to_string()]
+        ));
     }
 
     #[test]
