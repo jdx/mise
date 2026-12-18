@@ -156,7 +156,7 @@ impl Group {
 }
 
 impl NativeLock {
-    fn requests(&self) -> Result<Vec<PackageRequest>> {
+    pub(super) fn requests(&self) -> Result<Vec<PackageRequest>> {
         let (provider, requests) = requests(&self.roots)?;
         ensure!(
             provider == self.group.provider(),

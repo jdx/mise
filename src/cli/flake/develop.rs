@@ -61,6 +61,11 @@ pub(super) struct Develop {
     #[usage(long)]
     snapshot: bool,
 
+    /// Mount the installed, locked Nix [packages] from this flake's mise.toml
+    /// read-only for pkg-config and CMake (Linux only, no snapshot or hook)
+    #[usage(long)]
+    with_packages: bool,
+
     /// Executable and its arguments
     #[usage(double_dash = "required", required = true, value_name = "COMMAND")]
     command: Vec<String>,
@@ -76,6 +81,7 @@ impl Develop {
                 self.source.into(),
                 self.command,
                 crate::backend::nix_flake::DevelopOptions {
+                    with_packages: self.with_packages,
                     shell_hook: self.shell_hook,
                     snapshot: self.snapshot,
                 },
@@ -152,4 +158,20 @@ fn develop_options_require_flags_before_the_command() {
     assert!(explicit.snapshot);
     assert_eq!(explicit.source.reference.as_deref(), Some(".#ci"));
     assert_eq!(explicit.command, ["tool"]);
+
+    let mixed = parse(&[
+        "mise",
+        "flake",
+        "develop",
+        "--with-packages",
+        "--build-import",
+        "/nix/store/00000000000000000000000000000000-generator.drv^dev",
+        "--",
+        "tool",
+    ]);
+    assert!(mixed.with_packages);
+    assert_eq!(mixed.source.build_import.len(), 1);
+    let plain = parse(&["mise", "flake", "develop", "--", "tool", "--with-packages"]);
+    assert!(!plain.with_packages);
+    assert_eq!(plain.command, ["tool", "--with-packages"]);
 }

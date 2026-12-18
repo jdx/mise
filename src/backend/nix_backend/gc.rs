@@ -341,6 +341,35 @@ fn retire_all<'a>(
     Ok(())
 }
 
+// The lock and checked group receipt supply the exact independent roots.
+// A GC record supplies only untrusted narinfos and generation identifiers.
+#[cfg(target_os = "linux")]
+pub(crate) fn replay_group(
+    prefix: &Path,
+    roots: &[&str],
+    client: &Client,
+) -> Result<mise_pkg_store::VerifiedGroup> {
+    let record = Record::read(&prefix.join(RECORD))?
+        .ok_or_else(|| eyre!("missing Nix package group registration"))?;
+    ensure!(
+        record.group.is_none()
+            && record.prefix == prefix
+            && record.owners.len() == roots.len()
+            && roots.iter().all(|path| record.owners.contains_key(*path)),
+        "wrong Nix package group registration"
+    );
+    let store = prefix
+        .parent()
+        .ok_or_else(|| eyre!("missing group parent"))?
+        .join("store");
+    let group = client.replay_group(roots, &store, record.infos)?;
+    let registry = Registry::open(&store)?;
+    for root in group.roots() {
+        registry.check_installation(&root.object, &record.owners[&root.object.store_path])?;
+    }
+    Ok(group)
+}
+
 // Read only after checking the independent prefix ownership proof. Authenticate
 // the full original metadata locally, without consulting the network or lockfile.
 pub(crate) struct Retirement {

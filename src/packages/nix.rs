@@ -239,6 +239,11 @@ fn inspect(parent: &Path, group: &NixGroup) -> Result<Installation> {
     let Some((receipt, meta)) = read_receipt(parent, group)? else {
         return Ok(Installation::Absent);
     };
+    inspect_receipt(parent, receipt, meta)
+}
+
+fn inspect_receipt(parent: &Path, receipt: Receipt, meta: fs::Metadata) -> Result<Installation> {
+    let group = &receipt.group;
     let path = receipt_path(parent, group)?;
     let root = receipt.root;
     if root
@@ -375,6 +380,47 @@ fn check_requests(group: &NixGroup, requests: &[PackageRequest]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn develop(
+    parent: &Path,
+    group: &NixGroup,
+    requests: &[PackageRequest],
+    client: &mise_pkg::nix::Client,
+) -> Result<mise_pkg_nix_build::DevShellLibraries> {
+    check_requests(group, requests)?;
+    let (receipt, meta) = read_receipt(parent, group)?
+        .ok_or_else(|| eyre!("missing installed Nix packages. Run `mise install`"))?;
+    // The caller holds NixRoot. Lease the exact generation before hashing.
+    // Repair publishes a new generation and preserves existing readers.
+    let prefix = receipt.root.clone();
+    let lease = File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(&prefix)?;
+    lease.try_lock_shared()?;
+    let Installation::Ready(_) = inspect_receipt(parent, receipt, meta)? else {
+        eyre::bail!("modified Nix package group. Run `mise install` to repair it");
+    };
+    let leased = lease.metadata()?;
+    let current = prefix.symlink_metadata()?;
+    ensure!(
+        leased.mode() & 0o077 == 0
+            && leased.uid() == nix::unistd::geteuid().as_raw()
+            && leased.dev() == current.dev()
+            && leased.ino() == current.ino(),
+        "changed or non-private Nix package group"
+    );
+    let roots: Vec<_> = group
+        .outputs
+        .iter()
+        .map(|out| out.store_path.as_str())
+        .collect();
+    let verified = crate::backend::nix_backend::gc::replay_group(&prefix, &roots, client)?;
+    Ok(mise_pkg_nix_build::DevShellLibraries::from_store(
+        verified, lease,
+    )?)
+}
+
 pub(super) fn environment(
     group: &NixGroup,
     requests: &[PackageRequest],
@@ -411,3 +457,5 @@ pub(super) fn install(group: &NixGroup, outputs: &[Output]) -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+pub(crate) use tests::install_shell_group;

@@ -20,6 +20,8 @@ mod fingerprint;
 mod nix;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use nix::collection_receipt;
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+pub(crate) use nix::install_shell_group;
 mod plan;
 mod provider;
 pub use provider::{Group, matches_name, package_key};
@@ -367,6 +369,53 @@ impl Scope {
                 )
             })
     }
+}
+
+/// An explicit flake invocation must not inherit another project's packages,
+/// overlays, global defaults or any task group.
+#[cfg(target_os = "linux")]
+pub(crate) fn develop_libraries(
+    config: &Config,
+    project: &Path,
+    store: &Path,
+    client: &mise_pkg::nix::Client,
+) -> Result<mise_pkg_nix_build::DevShellLibraries> {
+    ensure_enabled()?;
+    let file = project.join("mise.toml");
+    let mut declarations = config
+        .config_files
+        .iter()
+        .filter(|(path, cf)| !crate::config::is_global_config(path) && !cf.packages().is_empty());
+    ensure!(
+        config.project_root.as_deref() == Some(project)
+            && declarations.next().is_some_and(|(path, _)| path == &file)
+            && declarations.next().is_none()
+            && file.symlink_metadata()?.is_file()
+            && crate::config::config_file::is_path_trusted(&file),
+        "--with-packages requires a single trusted project [packages] in {}",
+        file.display()
+    );
+    let scope = Scope::project(config)?.ok_or_else(|| eyre!("missing project packages"))?;
+    ensure!(
+        scope.id == "project"
+            && scope.path == project.join("mise.lock")
+            && scope
+                .path
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_file()),
+        "--with-packages requires a project mise.lock alongside flake.nix"
+    );
+    let lock = crate::lockfile::read_lockfile_with_task_view(
+        config,
+        config,
+        &scope.path,
+        Some(&scope.id),
+    )?;
+    let pin = scope.matching(&lock)?;
+    let Group::Nix(group) = &pin.group else {
+        eyre::bail!("--with-packages requires Nix packages");
+    };
+    nix::develop(store, group, &pin.requests()?, client)
 }
 
 pub(crate) fn environment(

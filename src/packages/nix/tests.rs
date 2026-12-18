@@ -76,6 +76,8 @@ fn interrupted(root: &Path, journal: &Path) -> Result<()> {
 }
 
 struct SignedGroup {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    nar: Vec<u8>,
     group: NixGroup,
     single: NixGroup,
     requests: [PackageRequest; 1],
@@ -116,6 +118,8 @@ impl SignedGroup {
         assert!(select(&source, &requests, Some(&changed)).is_err());
         let (client, cache) = signed_cache(&group)?;
         Ok(Self {
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            nar,
             group,
             single: changed,
             requests,
@@ -302,6 +306,28 @@ fn signed_group_refuses_bad_signature_before_publication() -> Result<()> {
 #[test]
 fn signed_group_warm_replay_preserves_both_receipts() -> Result<()> {
     with_group(SignedGroup::check_warm_replay)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn develop_rechecks_the_original_store_beside_a_valid_relocation() -> Result<()> {
+    with_environment(|fixture, parent, _, _| {
+        let libraries =
+            |client: &Client| develop(parent, &fixture.group, &fixture.requests, client);
+        assert!(libraries(&Client::default()).is_err());
+        drop(libraries(&fixture.client)?);
+        let name = fixture.group.outputs[0]
+            .store_path
+            .strip_prefix("/nix/store/")
+            .unwrap();
+        let file = parent.join("store").join(name).join("include/zlib.h");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644))?;
+        fs::write(&file, b"tampered")?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444))?;
+        assert!(read(parent, &fixture.group)?.is_some());
+        assert!(libraries(&fixture.client).is_err());
+        Ok(())
+    })
 }
 
 #[test]
@@ -621,4 +647,21 @@ fn discovery_rechecks_selected_outputs_and_rejects_escaping_links() -> Result<()
     std::os::unix::fs::symlink(dir.path().parent().unwrap(), selected.join("include"))?;
     assert!(discover(&root, 1).is_err());
     Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn install_shell_group(
+    parent: &Path,
+) -> Result<(crate::packages::NativeLock, String, Client)> {
+    let fixture = SignedGroup::new()?;
+    fs::write(parent.join("source.nar"), &fixture.nar)?;
+    fixture.install(parent)?;
+    Ok((
+        crate::packages::NativeLock {
+            roots: [("nix:demo".into(), "edge".into())].into(),
+            group: crate::packages::Group::Nix(fixture.group),
+        },
+        fixture.sri,
+        fixture.client,
+    ))
 }

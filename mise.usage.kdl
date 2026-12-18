@@ -4766,6 +4766,7 @@ If you cannot identify it, leave it in place.
         }
         flag --shell-hook help="Run the trusted shellHook before this command (Linux only)"
         flag --snapshot help="Run in a writable copy of the flake source and discard changes on exit"
+        flag --with-packages help="Mount the installed, locked Nix [packages] from this flake's mise.toml read-only for pkg-config and CMake (Linux only, no snapshot or hook)"
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[FLAKE]" help="Local directory with an optional #name (defaults to the nearest flake)" required=#false
         arg "<-- COMMAND>…" help="Executable and its arguments" var=#true {

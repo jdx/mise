@@ -15,11 +15,12 @@ use std::sync::Arc;
 #[cfg(target_os = "macos")]
 mod darwin;
 
-/// Per-invocation opt-ins. Neither is persisted in the shell receipt.
+/// Per-invocation opt-ins. None are persisted in the shell receipt.
 #[derive(Clone, Copy, Default)]
 pub struct DevelopOptions {
     pub shell_hook: bool,
     pub snapshot: bool,
+    pub with_packages: bool,
 }
 
 /// Run argv in the selected pure shell. Only Linux mounts the checkout.
@@ -43,8 +44,13 @@ pub async fn develop(
         !args[0].contains('/'),
         "use an executable name on the development shell PATH on macOS"
     );
+    ensure!(
+        !options.with_packages
+            || (cfg!(target_os = "linux") && !options.shell_hook && !options.snapshot),
+        "--with-packages requires Linux and cannot be combined with --shell-hook or --snapshot"
+    );
     evaluate(
-        config,
+        config.clone(),
         request,
         Target::DevShell,
         move |resolved, _, project, snapshot| {
@@ -55,7 +61,25 @@ pub async fn develop(
                 project.root.clone()
             };
             let root = NixRoot::for_project(&project.root)?;
+            let client = Client::default();
+            #[cfg(target_os = "linux")]
+            let libraries = if options.with_packages {
+                ensure!(
+                    project.flake_dir.as_os_str().is_empty(),
+                    "--with-packages requires a top-level flake"
+                );
+                Some(crate::packages::develop_libraries(
+                    &config,
+                    &project.root,
+                    root.path(),
+                    &client,
+                )?)
+            } else {
+                None
+            };
             Session {
+                #[cfg(target_os = "linux")]
+                libraries: libraries.as_ref(),
                 resolved: &resolved,
                 project,
                 snapshot,
@@ -65,7 +89,7 @@ pub async fn develop(
             }
             .run(
                 &args,
-                &Client::default(),
+                &client,
                 Settings::get().offline(),
                 runtime::transport(),
             )
@@ -75,6 +99,8 @@ pub async fn develop(
 }
 
 struct Session<'a> {
+    #[cfg(target_os = "linux")]
+    libraries: Option<&'a mise_pkg_nix_build::DevShellLibraries>,
     resolved: &'a ResolvedInstallable,
     project: &'a Project,
     snapshot: &'a LocalFlake,
@@ -153,7 +179,12 @@ impl Session<'_> {
             }
             (Some(source), false) => plan.status_trusted_in_snapshot(args, source, relative),
             (None, true) => plan.status_trusted_in_with_hook(args, &self.project.root, relative),
-            (None, false) => plan.status_trusted_in(args, &self.project.root, relative),
+            (None, false) => match self.libraries {
+                Some(group) => {
+                    plan.status_trusted_in_with_libraries(args, &self.project.root, relative, group)
+                }
+                None => plan.status_trusted_in(args, &self.project.root, relative),
+            },
         };
         #[cfg(target_os = "macos")]
         let result = darwin::run(
