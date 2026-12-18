@@ -1795,11 +1795,13 @@ pub async fn list_repo_dir(api_url: &str, repo: &str, commit: &str, path: &str) 
         // directory is part of the tree a lock digests, so GitHub lists it.
         let mirrored = match mirrored {
             Err(err) if is_github_dir(path) && crate::versions_host::is_mirror_refusal(&err) => {
-                // The repository is public, since mise-versions refused this
-                // listing itself; its files come from raw.githubusercontent.com
-                // as the rest of the tree's do, not through the contents API.
+                // Without credentials the repository can only be public (a
+                // private one would not have listed), so its files come from
+                // raw.githubusercontent.com as the rest of the tree's do. With
+                // credentials it may be private, which only the contents API
+                // can read.
                 let mut dir = repo_dir_from_api(&url, api_url, repo, path).await?;
-                dir.private = false;
+                dir.private = has_github_api_credentials();
                 return Ok(dir);
             }
             other => other,
