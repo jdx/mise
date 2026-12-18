@@ -302,6 +302,9 @@ fi
 if grep -q '^plug 1.0$' mix.exs; then
   add '{"name":"plug","path":"mix.exs","from":"1.0","to":"'"${PLUG_TO:-2.0}"'","breaking":'"${PLUG_BREAKING:-true}"',"published_at":"2025-01-01T00:00:00Z"}'
 fi
+if [ -f mix.extra ] && grep -q '^plug 1.0$' mix.extra; then
+  add '{"name":"plug","path":"mix.extra","from":"1.0","to":"2.0","published_at":"2025-01-01T00:00:00Z"}'
+fi
 echo "[$out]"
 SH
 cat >apply.sh <<'SH'
@@ -317,6 +320,12 @@ for name in ecto plug; do
       ;;
   esac
 done
+case "$input" in
+  *'"path":"mix.extra","name":"plug"'*)
+    sed 's/^plug 1.0$/plug 2.0/' mix.extra >mix.extra.new
+    mv mix.extra.new mix.extra
+    ;;
+esac
 SH
 printf 'ecto 1.0\nplug 1.0\n' >mix.exs
 cat >>mise.toml <<'TOML'
@@ -390,6 +399,21 @@ assert_contains "PLUG_BREAKING=false mise upgrade --pr --group mix 2>&1" "closin
 assert "git -C \"$REMOTE\" show mise/upgrade-mix:mix.exs" "ecto 3.0
 plug 2.0"
 assert_contains "cat \"$API_LOG\"" "no longer plans this update"
+assert_empty "git status --porcelain"
+
+# A package with a breaking change in one file and a compatible one in another
+# moves to its own pull request with both.
+printf 'plug 1.0\n' >mix.extra
+sed 's/^files = \["mix.exs"\]$/files = ["mix.exs", "mix.extra"]/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+git add -A
+git commit -qm "add mix.extra"
+mise upgrade --pr --group mix
+assert "git -C \"$REMOTE\" show mise/upgrade-mix--mix/plug:mix.extra" "plug 2.0"
+assert "git -C \"$REMOTE\" show mise/upgrade-mix--mix/plug:mix.exs" "ecto 1.0
+plug 2.0"
+assert_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-mix--mix/plug" 'Mise-Upgrade-Update: ["mix","mix.extra","plug","1.0","2.0"]'
+assert "git -C \"$REMOTE\" show mise/upgrade-mix:mix.extra" "plug 1.0"
 assert_empty "git status --porcelain"
 
 # A group's dir must be in this repository: its pull request goes to it.

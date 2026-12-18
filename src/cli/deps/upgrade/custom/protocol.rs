@@ -137,9 +137,17 @@ impl Runner<'_> {
         let options = &provider.selection;
         let mut request = self.plan(provider, plan)?;
         if !dry_run && let Some(breaking) = options.breaking {
+            // As the group splits them: a package with a breaking change in
+            // any file moves as a whole, its other changes with it.
+            let breaking_packages = request
+                .changes
+                .iter()
+                .filter(|change| change.breaking)
+                .map(|change| change.name.clone())
+                .collect::<BTreeSet<_>>();
             let (keep, defer): (Vec<_>, Vec<_>) = std::mem::take(&mut request.changes)
                 .into_iter()
-                .partition(|change| change.breaking == breaking);
+                .partition(|change| breaking_packages.contains(&change.name) == breaking);
             for change in defer {
                 info!(
                     "{}: {} {} -> {} is {} now, so it waits for a later run on its own branch",
@@ -147,10 +155,10 @@ impl Runner<'_> {
                     change.name,
                     change.from,
                     change.to,
-                    if change.breaking {
-                        "breaking"
-                    } else {
+                    if breaking {
                         "no longer breaking"
+                    } else {
+                        "breaking"
                     }
                 );
             }
