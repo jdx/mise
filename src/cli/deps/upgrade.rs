@@ -114,7 +114,8 @@ pub(super) struct DepsUpgrade {
     /// that changes nothing closes the pull request mise opened once every
     /// file its commit changed is the same on the base branch. A branch whose tip
     /// is not mise's own commit, such as an amend with changed files, is left
-    /// alone until it is deleted.
+    /// alone until it is deleted. An amend that changes only the message is
+    /// replaced.
     ///
     /// Needs a clean working tree and a GitHub token, as `mise upgrade --pr`
     /// does. Experimental.
