@@ -83,11 +83,11 @@ fn askpass_configured() -> bool {
 }
 
 /// The sudo flags a helper that runs `sudo` itself (an AUR helper) must be given so that,
-/// with `prompt = false`, a password requirement fails at once. Nothing when prompts are
-/// allowed, or when `SUDO_ASKPASS` is configured, which the helper's sudo already ignores
-/// without `-A` and which is left as it was.
+/// with `prompt = false`, it never waits on the terminal: `-A` when `SUDO_ASKPASS` can
+/// answer, `-n` otherwise, so a password requirement fails at once. Nothing when prompts
+/// are allowed.
 pub fn helper_sudo_flags() -> Option<&'static str> {
-    (mise_util::env::prompts_disabled() && !askpass_configured()).then_some("-n")
+    mise_util::env::prompts_disabled().then_some(if askpass_configured() { "-A" } else { "-n" })
 }
 
 fn is_sudo(elevator: &str) -> bool {
