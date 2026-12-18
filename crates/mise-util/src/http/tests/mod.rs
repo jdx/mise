@@ -1171,6 +1171,31 @@ fn hello_pin(dir: &std::path::Path) -> String {
     )
 }
 
+/// Keeping a download the store already holds marks the stored file as just
+/// used, so another process's eviction leaves it while the install that kept
+/// it still has to place it.
+#[test]
+fn test_keeping_a_stored_download_marks_it_used() {
+    let _settings = set_test_http_retries(0);
+    let cache = tempfile::tempdir().unwrap();
+    let _cas = CasOverrides::new(cache.path(), Duration::from_secs(5));
+    let dir = tempfile::tempdir().unwrap();
+    let pin = hello_pin(dir.path());
+    keep_pinned(dir.path(), "https://first.example.com/artifact", &pin);
+    let blob = stored_blob(cache.path());
+    let an_hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&blob)
+        .unwrap()
+        .set_modified(an_hour_ago)
+        .unwrap();
+
+    keep_pinned(dir.path(), "https://second.example.com/artifact", &pin);
+    let used = std::fs::metadata(&blob).unwrap().modified().unwrap();
+    assert!(used > an_hour_ago + Duration::from_secs(60));
+}
+
 /// Downloads queued behind one that gave up on a stuck pin lock try it once
 /// instead of each sitting out the whole wait, and once the lock is free a
 /// URL is recorded again.

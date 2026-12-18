@@ -263,11 +263,16 @@ impl Hit {
             }
             return None;
         }
-        // Marks the blob as recently used for eviction.
-        if let Ok(f) = std::fs::File::options().write(true).open(&self.blob) {
-            let _ = f.set_modified(SystemTime::now());
-        }
+        mark_used(&self.blob);
         Some(self.blob.clone())
+    }
+}
+
+/// Mark `blob` as recently used, so [`evict`] leaves it to the install about to
+/// place it.
+fn mark_used(blob: &Path) {
+    if let Ok(f) = std::fs::File::options().write(true).open(blob) {
+        let _ = f.set_modified(SystemTime::now());
     }
 }
 
@@ -384,6 +389,9 @@ fn keep_file(path: &Path, keep: Keep<'_>, move_in: bool) -> Result<Option<PathBu
     });
     let blob = match existing {
         Some(blob) => {
+            // The caller places it after recording the pin, which may wait its
+            // turn, so another process's eviction must not take it meanwhile.
+            mark_used(&blob);
             if move_in {
                 let _ = file::remove_file(path);
             }
