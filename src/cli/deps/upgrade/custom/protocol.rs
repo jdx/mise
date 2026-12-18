@@ -23,6 +23,8 @@ pub(in crate::cli::deps::upgrade) struct Selection {
 /// A change a structured provider plans, as a pull request group splits them.
 #[derive(Debug, Clone)]
 pub(in crate::cli::deps::upgrade) struct Planned {
+    /// The file it is in, relative to the project.
+    pub path: String,
     pub name: String,
     pub from: String,
     pub to: String,
@@ -149,6 +151,28 @@ impl Runner<'_> {
             return Ok(false);
         }
         self.invoke(apply, &request, Stdio::inherit())?;
+        // Apply has to make every change it was given: one it left, which
+        // the planner proposes again as it was, would be in the pull request
+        // description and the commit's update trailers without being in it.
+        let left = self
+            .plan(provider, plan)?
+            .changes
+            .into_iter()
+            .filter(|again| {
+                request.changes.iter().any(|change| {
+                    (&change.path, &change.name, &change.from, &change.to)
+                        == (&again.path, &again.name, &again.from, &again.to)
+                })
+            })
+            .map(|change| format!("{} {} -> {}", change.name, change.from, change.to))
+            .collect::<Vec<_>>();
+        if !left.is_empty() {
+            bail!(
+                "{} applied its update without making {}",
+                provider.name,
+                left.join(", ")
+            );
+        }
         Ok(true)
     }
 
@@ -160,6 +184,7 @@ impl Runner<'_> {
             .changes
             .into_iter()
             .map(|change| Planned {
+                path: change.path.to_string_lossy().into_owned(),
                 name: change.name,
                 from: change.from,
                 to: change.to,

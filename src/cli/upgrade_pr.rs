@@ -1815,24 +1815,19 @@ fn has_trailers(message: &str, branch: &str, tree: &str) -> bool {
     lines.contains(&branch.as_str()) && lines.contains(&tree.as_str())
 }
 
-/// How a group's commit names a package update in its update trailers:
-/// `mix plug 1.0 -> 2.0`, the provider first, or `mix plug -> 2.0` without a
-/// version to move from. None for one that a trailer line cannot hold, or
-/// whose provider is not one word.
+/// How a group's commit names a package update in its update trailers: a
+/// JSON array of the provider, the file, the package and the versions it
+/// moves from and to, as `["mix","mix.exs","plug","1.0","2.0"]`, which no
+/// other update writes the same way. JSON escapes what a trailer line cannot
+/// hold.
 pub(super) fn update_id(
     provider: &str,
+    path: Option<&str>,
     name: &str,
     from: Option<&str>,
     to: &str,
-) -> Option<String> {
-    if provider.is_empty() || provider.chars().any(char::is_whitespace) {
-        return None;
-    }
-    let id = match from {
-        Some(from) => format!("{provider} {name} {from} -> {to}"),
-        None => format!("{provider} {name} -> {to}"),
-    };
-    (!id.chars().any(char::is_control)).then_some(id)
+) -> String {
+    serde_json::json!([provider, path, name, from, to]).to_string()
 }
 
 /// The lines of `message`'s last paragraph, where git reads trailers: a line
@@ -3002,18 +2997,28 @@ mod tests {
         let body = "Update\n\nMise-Upgrade-Update: a 1 -> 2\n\nMise-Upgrade-Group: mix\n";
         assert!(!carries_its_update(body, &ids(&["a 1 -> 2"])));
         assert_eq!(
-            update_id("cargo", "a", Some("1"), "2").as_deref(),
-            Some("cargo a 1 -> 2")
+            update_id("mix", Some("mix.exs"), "plug", Some("1"), "2"),
+            r#"["mix","mix.exs","plug","1","2"]"#
         );
         assert_eq!(
-            update_id("cargo", "a", None, "2").as_deref(),
-            Some("cargo a -> 2")
+            update_id("cargo", None, "a\nMise-Upgrade-Group: x", None, "2"),
+            r#"["cargo",null,"a\nMise-Upgrade-Group: x",null,"2"]"#
         );
-        assert_eq!(
-            update_id("cargo", "a\nMise-Upgrade-Group: x", None, "2"),
-            None
+        // The same change in another file is another update.
+        let plug = |path: &str| update_id("mix", Some(path), "plug", Some("1"), "2");
+        let split = format!(
+            "Update plug\n\n{UPDATE_TRAILER}: {}\n{UPDATE_TRAILER}: {}\n",
+            plug("a.lock"),
+            plug("b.lock")
         );
-        assert_eq!(update_id("my deps", "a", None, "2"), None);
+        assert!(carries_its_update(
+            &split,
+            &[plug("a.lock"), plug("b.lock")]
+        ));
+        assert!(!carries_its_update(
+            &split,
+            &[plug("a.lock"), plug("c.lock")]
+        ));
     }
 
     #[test]

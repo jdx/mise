@@ -42,6 +42,10 @@ pub(in crate::cli) struct Package {
     pub provider: String,
     /// The package, or `*` for a lockfile refreshed as a whole.
     pub name: String,
+    /// The file the planner changes it in, relative to the project, where it
+    /// plans ahead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     /// What the planner moves it from and to, where it plans ahead.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
@@ -333,6 +337,7 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
             .into_iter()
             .map(|(change, breaking)| Package {
                 provider: provider.to_string(),
+                path: Some(change.path.to_string_lossy().into_owned()),
                 name: change.name,
                 from: Some(change.from),
                 to: Some(change.to),
@@ -389,6 +394,7 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
             .into_iter()
             .map(|change| Package {
                 provider: provider.to_string(),
+                path: Some(change.path),
                 name: change.name,
                 from: Some(change.from),
                 to: Some(change.to),
@@ -432,6 +438,7 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
             .iter()
             .map(|change| Package {
                 provider: provider.to_string(),
+                path: Some(change.path.to_string_lossy().into_owned()),
                 name: change.name.clone(),
                 from: Some(change.from.clone()),
                 to: Some(change.to.clone()),
@@ -469,6 +476,7 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
                 .into_iter()
                 .map(|name| Package {
                     provider: provider.to_string(),
+                    path: None,
                     name,
                     from: None,
                     to: None,
@@ -490,6 +498,7 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
 fn whole(provider: &str) -> Package {
     Package {
         provider: provider.to_string(),
+        path: None,
         name: "*".into(),
         from: None,
         to: None,

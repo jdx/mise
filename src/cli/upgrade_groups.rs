@@ -375,10 +375,11 @@ fn update_ids(packages: &[Package]) -> Vec<(String, bool)> {
         .filter_map(|package| {
             let id = super::upgrade_pr::update_id(
                 &package.provider,
+                package.path.as_deref(),
                 &package.name,
                 package.from.as_deref(),
                 package.to.as_deref()?,
-            )?;
+            );
             Some((id, package.breaking))
         })
         .collect()
@@ -1379,6 +1380,7 @@ mod tests {
     fn package(provider: &str, name: &str, breaking: bool) -> Package {
         Package {
             provider: provider.into(),
+            path: None,
             name: name.into(),
             from: Some("1".into()),
             to: Some("2".into()),
