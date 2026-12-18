@@ -88,6 +88,13 @@ fn is_sudo(elevator: &str) -> bool {
         .is_some_and(|name| name == "sudo")
 }
 
+/// Whether someone can answer a password prompt on the terminal. `prompt = false` says
+/// nobody does, whatever the terminal looks like, so sudo then takes the unattended path:
+/// `sudo -A` when `SUDO_ASKPASS` is set, `sudo -n` otherwise.
+fn attended() -> bool {
+    console::user_attended_stderr() && !mise_util::env::prompts_disabled()
+}
+
 static NO_PROMPT_INSPECTION: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -106,8 +113,7 @@ pub fn set_inspection_without_prompt(on: bool) {
 /// command then runs as `sudo -n` (or doas/run0 with their no-prompt flag),
 /// because a rule may allow `sudo -n true` without allowing mise's helper.
 pub fn prompts_disabled() -> bool {
-    mise_util::env::prompts_disabled()
-        || NO_PROMPT_INSPECTION.load(std::sync::atomic::Ordering::Relaxed)
+    NO_PROMPT_INSPECTION.load(std::sync::atomic::Ordering::Relaxed)
         || NO_PROMPT_SCOPES.load(std::sync::atomic::Ordering::Relaxed) > 0
 }
 
@@ -292,7 +298,7 @@ fn answers_from_askpass() -> bool {
     let elevator = elevator();
     is_sudo(&elevator)
         && mise_util::file::which(&elevator).is_some()
-        && !console::user_attended_stderr()
+        && !attended()
         && askpass_configured()
 }
 
@@ -304,12 +310,7 @@ pub fn argv(program: &str, args: &[String]) -> Vec<String> {
 
 pub fn argv_with_env(program: &str, args: &[String], envs: &[(String, String)]) -> Vec<String> {
     if !runs_unelevated() && Settings::get().system_packages.sudo {
-        build_argv(
-            program,
-            args,
-            envs,
-            !console::user_attended_stderr() || prompts_disabled(),
-        )
+        build_argv(program, args, envs, !attended() || prompts_disabled())
     } else {
         std::iter::once(program.to_string())
             .chain(args.iter().cloned())
@@ -399,7 +400,7 @@ pub fn subprocess_mode() -> &'static str {
     {
         // the brew cask shim only knows how to call sudo
         "deny"
-    } else if console::user_attended_stderr() {
+    } else if attended() {
         "interactive"
     } else if askpass_configured() {
         "askpass"
@@ -517,7 +518,7 @@ pub fn output(program: &str, args: &[String], envs: &[(String, String)]) -> Resu
     ensure_elevation_available(&manual_cmd)?;
     let interactive = !runs_unelevated()
         && Settings::get().system_packages.sudo
-        && console::user_attended_stderr()
+        && attended()
         && !prompts_disabled();
     if interactive && is_sudo(&argv[0]) {
         let _progress_pause = pause_progress_for_child();
@@ -721,10 +722,7 @@ fn attempt<T>(manual_cmd: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
 /// so a password requirement surfaces as the command failing. Say how to retry.
 fn manual_hint(manual_cmd: &str) -> Option<String> {
     let elevator = elevator();
-    if runs_unelevated()
-        || console::user_attended_stderr()
-        || noninteractive_flag(&elevator).is_none()
-    {
+    if runs_unelevated() || attended() || noninteractive_flag(&elevator).is_none() {
         return None;
     }
     Some(format!(
@@ -810,7 +808,7 @@ fn check_elevation(elevator: &str, manual_hint: &str, root_hint: &str) -> Result
     if mise_util::file::which(elevator).is_none() {
         bail!("{elevator} not found. {root_hint}");
     }
-    if !console::user_attended_stderr() {
+    if !attended() {
         let ok = if is_sudo(elevator) {
             // `-A` is added to the command itself; the helper answers there
             askpass_configured()
