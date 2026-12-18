@@ -78,11 +78,12 @@ if (-not (Test-Path $PROFILE.CurrentUserAllHosts)) {
 Add-Content $PROFILE.CurrentUserAllHosts "`n(&mise activate pwsh) | Out-String | Invoke-Expression"
 ```
 
-Run this once: it appends the line every time, so check the profile before
-running it again.
+Run this once: it appends the line every time. If `$PROFILE.CurrentUserAllHosts`
+already has the activation line, skip it.
 
-If you added the activation line to `$PROFILE` earlier, remove it from there so
-mise is not activated twice.
+If an earlier version of these instructions added the line to `$PROFILE`, run
+`$PROFILE` in each host where you did that (the console, VS Code) and remove the
+line from each file it prints, so mise is not activated twice.
 
 Windows PowerShell 5.1 and PowerShell 7 keep separate profile directories, so run
 this in each; see [PowerShell profiles](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_profiles).
