@@ -400,15 +400,28 @@ on:
   workflow_dispatch:
   schedule:
     - cron: "0 6 * * 1"
+  # Someone ticked the rebase box in an upgrade pull request's description.
+  pull_request:
+    types: [edited]
 
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || 'schedule' }}
   cancel-in-progress: false
 
 jobs:
   mise-upgrade:
+    # A description edit runs only when it ticked the rebase box of a pull
+    # request mise opened from this repository. mise checks the box again.
+    if: >-
+      github.event_name != 'pull_request' || (
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.head.ref == 'mise/upgrade' &&
+        github.event.sender.type != 'Bot' &&
+        github.event.changes.body &&
+        contains(github.event.pull_request.body, '- [x] <!-- mise rebase -->') &&
+        !contains(github.event.changes.body.from, '- [x] <!-- mise rebase -->'))
     permissions:
       contents: write
       pull-requests: write
@@ -416,22 +429,85 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A rebase starts from the pull request's base branch.
+          ref: ${{ github.event.pull_request.base.ref }}
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
       - run: |
-          mise upgrade --bump --pr --pr-verify test
+          if [ -n "$REBASE" ]; then
+            set -- --pr-rebase "$REBASE"
+          fi
+          exec mise upgrade --bump --pr --pr-verify test "$@"
         env:
           MISE_EXPERIMENTAL: 1
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REBASE: ${{ github.event.pull_request.number }}
 ```
 
 The repository must allow GitHub Actions to create pull requests (Settings →
 Actions → General → Workflow permissions). GitHub does not start workflows for
 pushes and pull requests made with the workflow's own `GITHUB_TOKEN`, so CI
 does not run on the pull request until someone pushes to it or closes and
-reopens it. To have CI run on its own, check out and run the command with a
-GitHub App token or a fine-grained personal access token with contents and
-pull request write access, passed to both `actions/checkout` (`token:`) and
-the `GITHUB_TOKEN` environment variable.
+reopens it. To have CI run on its own, store a GitHub App token or a
+fine-grained personal access token with contents and pull request write access
+as a repository secret, and name it with `--token-secret`:
+
+```sh
+mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN --write
+```
+
+The workflow then passes that secret to mise as `GITHUB_TOKEN`, and checks out
+with `persist-credentials: false`, so the push uses the secret rather than the
+workflow's own token.
+
+#### Rebasing a pull request {#rebasing-upgrade-pull-requests}
+
+The description of each pull request `mise upgrade --pr` opens ends with a box:
+
+```md
+- [ ] Tick to have mise redo this pull request from the latest `main`, replacing any commits pushed to its branch
+```
+
+Ticking it edits the description, which starts the generated workflow within
+seconds. The workflow runs only for a box someone ticked (not a bot), in a
+pull request from this repository on mise's branch. It checks out the pull
+request's base branch, not the pull request, and runs
+`mise upgrade --pr --pr-rebase <number>` with the pull request's number.
+
+Before it plans anything, mise checks that the pull request is open, on a
+branch of this repository, opened by mise, with its box ticked, and that the
+checkout is at the latest commit of its base, which the redone pull request
+starts from. It then redoes that pull request and no other: with
+`[upgrade_prs]`, it plans the group the branch belongs to, but publishes only
+that branch. Commits someone else pushed to the branch, which a run otherwise
+leaves alone, are replaced, so keep any you need on another branch before
+ticking the box. When nothing is left to update, they stay as they are.
+
+Publishing rewrites the description, which unticks the box. A run that
+publishes nothing, or fails after the check, unticks it, so ticking it again
+retries. A run stopped before it finished can leave the box ticked: untick it,
+then tick it again.
+
+GitHub starts no `pull_request` workflow while a pull request has merge
+conflicts, so ticking the box of a conflicting pull request does nothing. Every
+run of the workflow builds each pull request it updates from the latest base, so
+the next scheduled run resolves the conflict; to resolve it sooner, run the
+workflow by hand from the Actions tab. Neither replaces commits someone else
+pushed to the branch, since only a rebase does that. For such a pull request,
+tick its box, then run the workflow's command yourself with `--pr-rebase` and
+the pull request's number, from a checkout of the latest base. With
+`[upgrade_prs]`:
+
+```sh
+mise upgrade --pr --pr-rebase 123
+```
+
+The workflow takes the `pull_request` event rather than `pull_request_target`,
+which GitHub blocks in public repositories by default. On a `pull_request`
+event the workflow file comes from the pull request, but only someone who can
+push branches to the repository can put one there, and they can already run
+workflows. A fork's pull request fails the workflow's check, since its branch
+is not in this repository, and would get no secrets anyway.
 
 #### Pull request groups <Badge type="warning" text="experimental" /> {#upgrade-pull-request-groups}
 
@@ -491,7 +567,8 @@ mise upgrade --pr --dry-run --json
   (`branch_prefix` changes the `mise/upgrade-` part), and each group runs from
   the checkout as it was, so the rules above apply to each: later runs update
   the pull request, a group with nothing left to update closes its stale one,
-  and a branch with someone else's commits is left alone. A group name is
+  and a branch with someone else's commits is left alone until someone ticks
+  its [rebase box](#rebasing-upgrade-pull-requests). A group name is
   letters and digits with a single `.`, `_` or `-` between them.
 - **Providers.** Any key other than the ones below names a provider and lists
   globs of package names. `cargo` and `npm` match the requirements in the
@@ -563,6 +640,16 @@ The groups set what to upgrade, so `mise upgrade --pr` refuses `--bump`,
 closest project config file with an `[upgrade_prs]` table is the one used,
 including for a group's `dir`, even when that directory has a table of its
 own; global config cannot declare groups.
+
+With `[upgrade_prs]` in `mise.toml`, `mise generate github-action --upgrade-pr`
+writes a workflow that runs `mise upgrade --pr` every Monday, with no `--bump`,
+`--deps` or `--task`, since the groups set those. `--daily-group` (repeatable)
+runs the groups it matches on the other days too, for groups that should not
+wait a week:
+
+```sh
+mise generate github-action --upgrade-pr --daily-group 'cargo-aube' --token-secret UPGRADE_TOKEN --write
+```
 
 ### Pinning a locked version
 

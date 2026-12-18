@@ -115,7 +115,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 ["git", "-C", f"{GIT_ROOT}/acme/app.git", "rev-list", "--count", f"refs/heads/{base}..refs/heads/{pull['head']}"],
                 capture_output=True, text=True,
             ).stdout.strip()
-            return self.send(200, dict(pull, commits=int(count or 0)))
+            shown = dict(pull, commits=int(count or 0))
+            shown["head"] = {"ref": pull["head"], "repo": {"full_name": "acme/app"}}
+            shown["base"] = {"ref": base}
+            return self.send(200, shown)
         self.send(404, {"message": "Not Found"})
 
     def do_POST(self):
@@ -245,6 +248,30 @@ assert_empty "git status --porcelain"
 assert "mise upgrade --pr --group 'h*'" "https://github.example/acme/app/pull/2"
 assert "grep -c '\"POST\"' \"$API_LOG\"" "3"
 
+# A ticked rebase box runs only the group its branch belongs to, here or in
+# its dir, and unticks the box.
+tick() {
+  python3 - "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/pulls/$1" <<'TICK'
+import json, sys, urllib.request
+url = sys.argv[1]
+body = json.load(urllib.request.urlopen(url))["body"]
+body = body.replace("- [ ] <!-- mise rebase -->", "- [x] <!-- mise rebase -->")
+req = urllib.request.Request(url, json.dumps({"body": body}).encode(), method="PATCH")
+urllib.request.urlopen(req)
+TICK
+}
+assert_fail "mise upgrade --pr --pr-rebase 2 --group hex"
+assert_fail_contains "mise upgrade --pr --pr-rebase 2" "does not have its rebase box ticked"
+tick 2
+assert "mise upgrade --pr --pr-rebase 2" "https://github.example/acme/app/pull/2"
+assert_contains "grep '\"PATCH\"' \"$API_LOG\" | tail -1" '- [ ] <!-- mise rebase -->'
+tick 3
+assert_contains "mise upgrade --pr --pr-rebase 3" "https://github.example/acme/app/pull/3"
+assert_contains "grep '\"PATCH\"' \"$API_LOG\" | tail -1" '"/api/v3/repos/acme/app/pulls/3"'
+assert_contains "grep '\"PATCH\"' \"$API_LOG\" | tail -1" '- [ ] <!-- mise rebase -->'
+assert "grep -c '\"POST\"' \"$API_LOG\"" "3"
+assert_empty "git status --porcelain"
+
 # A group that fails is reported, and the groups after it still run.
 assert_fail_contains "FAIL_HEX=1 mise upgrade --pr --group hex --group elm" "1 of 2 upgrade groups failed: hex"
 assert "git -C \"$REMOTE\" diff --name-only main mise/upgrade-elm" "elm.lock"
@@ -353,6 +380,16 @@ assert "git -C \"$REMOTE\" log -1 --format=%s mise/upgrade-mix--mix/plug" "Updat
 assert_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-mix--mix/plug" 'Mise-Upgrade-Update: ["mix","mix.exs","plug","1.0","2.0"] (breaking)
 Mise-Upgrade-Group: mix
 Mise-Upgrade-Branch: mise/upgrade-mix--mix/plug'
+assert_empty "git status --porcelain"
+# Rebasing plug's pull request updates that one alone: the group's own pull
+# request stays as it was.
+main_tip=$(git -C "$REMOTE" rev-parse mise/upgrade-mix)
+tick 6
+logged=$(wc -l <"$API_LOG")
+assert_contains "mise upgrade --pr --pr-rebase 6" "https://github.example/acme/app/pull/6"
+assert "git -C \"$REMOTE\" rev-parse mise/upgrade-mix" "$main_tip"
+assert "tail -n +$((logged + 1)) \"$API_LOG\" | grep -c '\"PATCH\"'" "1"
+assert_contains "tail -n +$((logged + 1)) \"$API_LOG\" | grep '\"PATCH\"'" '/pulls/6'
 assert_empty "git status --porcelain"
 
 # While plug's breaking update is held back, a minor one goes to the group's

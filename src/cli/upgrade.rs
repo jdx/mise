@@ -300,6 +300,24 @@ pub(crate) struct Upgrade {
     #[usage(long, requires = "pr", value_name = "BRANCH")]
     pr_branch: Option<String>,
 
+    /// With --pr, redo this pull request from the latest commit of its base branch
+    ///
+    /// This is what ticking the rebase box in an upgrade pull request's
+    /// description asks for; the workflow `mise generate github-action
+    /// --upgrade-pr` writes runs it. The pull request must be open, on a branch
+    /// of this repository, opened by mise, with that box ticked, and the
+    /// checkout must be at the latest commit of its base. Commits someone else
+    /// pushed to its branch are replaced, and the box is unticked again. With
+    /// `[upgrade_prs]`, only that pull request of the group its branch belongs
+    /// to is updated; without, its branch must be the one --pr-branch names.
+    #[usage(long, requires = "pr", conflicts = ["group", "pr_base", "dry_run"], value_name = "NUMBER")]
+    pr_rebase: Option<u64>,
+
+    /// A file the run in a group's `dir` writes once it has finished the
+    /// `--pr-rebase` request, so the parent run leaves the box to it
+    #[usage(long, hide = true, requires = "pr_rebase", value_name = "PATH")]
+    pr_rebase_report: Option<PathBuf>,
+
     /// Branch the pull request targets [default: the current branch]
     #[usage(long, requires = "pr", value_name = "BRANCH")]
     pr_base: Option<String>,
@@ -356,6 +374,11 @@ impl Upgrade {
 
     pub(super) fn is_dry_run(&self) -> bool {
         self.dry_run || self.dry_run_code
+    }
+
+    /// `mise --dry-run upgrade` previews as `mise upgrade --dry-run` does.
+    pub(super) fn inherit_root_dry_run(&mut self, dry_run: bool) {
+        self.dry_run |= dry_run;
     }
 
     /// An `auto_update` launch shows only the install itself, not the lookups.
@@ -569,6 +592,11 @@ impl Upgrade {
     }
 
     pub(crate) async fn run(mut self) -> Result<()> {
+        // A preview would untick the box without redoing anything. The flag
+        // conflict misses `mise --dry-run upgrade` and `--dry-run-code`.
+        if self.pr_rebase.is_some() && self.is_dry_run() {
+            eyre::bail!("--pr-rebase cannot be combined with a dry run");
+        }
         if self.pr {
             let declared = match self.upgrade_prs_json.take() {
                 Some(json) => Some(super::upgrade_groups::inherited(&json)?),
@@ -578,6 +606,8 @@ impl Upgrade {
                 self.check_group_flags()?;
                 let args = super::upgrade_groups::Args {
                     groups: std::mem::take(&mut self.group),
+                    rebase: self.pr_rebase.take(),
+                    rebase_report: self.pr_rebase_report.take(),
                     base: self.pr_base.take(),
                     dry_run: self.dry_run,
                     json: self.json,
@@ -595,6 +625,44 @@ impl Upgrade {
                     "--pr cannot be combined with --dry-run unless mise.toml has [upgrade_prs]"
                 );
             }
+        }
+        // Checked before anything is planned, and unticked however the run ends.
+        let request = match self.pr_rebase.take() {
+            Some(number) => {
+                Settings::get().ensure_experimental("mise upgrade --pr")?;
+                Some(super::upgrade_pr::RebaseRequest::check(number).await?)
+            }
+            None => None,
+        };
+        let published = std::rc::Rc::new(std::cell::Cell::new(false));
+        let result = self.run_plain(request.as_ref(), &published).await;
+        if let Some(request) = &request {
+            request.finish(published.get()).await;
+        }
+        result
+    }
+
+    /// Runs the upgrade, or with --pr, publishes it without `[upgrade_prs]`,
+    /// setting `published` once the pull request is.
+    async fn run_plain(
+        mut self,
+        request: Option<&super::upgrade_pr::RebaseRequest>,
+        published: &std::rc::Rc<std::cell::Cell<bool>>,
+    ) -> Result<()> {
+        if let Some(request) = request {
+            let branch = self
+                .pr_branch
+                .as_deref()
+                .unwrap_or(super::upgrade_pr::DEFAULT_BRANCH);
+            if request.branch != branch {
+                eyre::bail!(
+                    "pull request #{} is on {}, not {branch}, the branch this run updates; pass --pr-branch {} to rebase it",
+                    request.number,
+                    request.branch,
+                    request.branch
+                );
+            }
+            self.pr_base = Some(request.base.clone());
         }
         let upgrades = if self.deps {
             self.no_global = true;
@@ -621,6 +689,8 @@ impl Upgrade {
                 updates: vec![],
                 unplanned: false,
                 group: None,
+                rebase: request.map(|request| request.number),
+                published: published.clone(),
             };
             return super::upgrade_pr::run(opts, Box::pin(self.run_tools()))
                 .await

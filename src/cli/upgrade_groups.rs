@@ -50,6 +50,13 @@ pub(super) struct Declared {
     inherited: bool,
 }
 
+impl Declared {
+    /// What every group's branch name starts with.
+    pub(super) fn branch_prefix(&self) -> &str {
+        self.config.branch_prefix()
+    }
+}
+
 /// The closest project config's `[upgrade_prs]`, if any has one. Groups are
 /// a repository's pull requests, so global config has none.
 pub(super) fn declared(config: &Config) -> Option<Declared> {
@@ -85,6 +92,12 @@ pub(super) fn inherited(json: &str) -> Result<Declared> {
 pub(super) struct Args {
     /// Globs of the groups to run; every group when empty.
     pub groups: Vec<String>,
+    /// `--pr-rebase`: the pull request to redo. Only the group its branch
+    /// belongs to runs, and only that pull request is updated.
+    pub rebase: Option<u64>,
+    /// Handed down by the run that started this one in a group's `dir`: the
+    /// file to write once this run has finished the request.
+    pub rebase_report: Option<PathBuf>,
     pub base: Option<String>,
     pub dry_run: bool,
     pub json: bool,
@@ -483,11 +496,53 @@ struct Context<'a> {
     all_tools: Vec<String>,
     /// The first group to take a tool, which also moves `[skills]`.
     skills_group: Option<String>,
+    /// With `--pr-rebase`, the pull request to redo: its branch is the only
+    /// one this run updates.
+    rebase: Option<&'a super::upgrade_pr::RebaseRequest>,
+    /// Set once the pull request to redo is published.
+    rebased: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 /// Runs `mise upgrade --pr` once per group of `declared`.
 pub(super) async fn run(args: Args, declared: Declared) -> Result<()> {
     Settings::get().ensure_experimental(mise_config::experimental::UPGRADE_PRS.what)?;
+    // Checked before anything is planned, and unticked however the run ends.
+    let request = match args.rebase {
+        Some(number) => Some(super::upgrade_pr::RebaseRequest::check(number).await?),
+        None => None,
+    };
+    // Set once a run in a group's dir reports that it finished the request,
+    // even if it failed. One that stopped before that leaves it to this run.
+    let delegated = std::cell::Cell::new(false);
+    // Set once the requested pull request is published, even if the run
+    // fails afterwards.
+    let rebased = std::rc::Rc::new(std::cell::Cell::new(false));
+    let report = args.rebase_report.clone();
+    let result = run_groups(args, declared, request.as_ref(), &delegated, &rebased).await;
+    if let Some(request) = &request
+        && !delegated.get()
+    {
+        request.finish(rebased.get()).await;
+        if let Some(report) = &report
+            && let Err(err) = std::fs::write(report, "finished")
+        {
+            warn!("could not tell the parent run the rebase request was finished: {err}");
+        }
+    }
+    result
+}
+
+/// Runs the selected groups.
+async fn run_groups(
+    mut args: Args,
+    declared: Declared,
+    request: Option<&super::upgrade_pr::RebaseRequest>,
+    delegated: &std::cell::Cell<bool>,
+    rebased: &std::rc::Rc<std::cell::Cell<bool>>,
+) -> Result<()> {
+    if let Some(request) = request {
+        args.base = Some(request.base.clone());
+    }
     let Declared {
         root,
         config,
@@ -512,7 +567,10 @@ pub(super) async fn run(args: Args, declared: Declared) -> Result<()> {
             );
         }
     }
-    let selected = select(config.groups.keys(), &args.groups)?;
+    let selected = match request {
+        Some(request) => vec![owning_group(&config, &request.branch)?],
+        None => select(config.groups.keys(), &args.groups)?,
+    };
     // Planning runs programs the project picks, such as arbitre, in a dry
     // run too, and those must not read the token from this process.
     #[cfg(target_os = "linux")]
@@ -533,6 +591,8 @@ pub(super) async fn run(args: Args, declared: Declared) -> Result<()> {
         dir: display_dir(&root, &cwd),
         all_tools: vec![],
         skills_group: None,
+        rebase: request,
+        rebased: rebased.clone(),
     };
     let claims = if here
         .iter()
@@ -574,7 +634,7 @@ pub(super) async fn run(args: Args, declared: Declared) -> Result<()> {
                 dir.display()
             ))
         } else {
-            run_child(&args, &root, &config, name, &dir)
+            run_child(&args, &root, &config, name, &dir, delegated)
         };
         match result {
             // A dry run shows each group as it is planned, as a group in
@@ -628,6 +688,28 @@ fn select<'a>(
     }
     let set = set.build()?;
     Ok(names.filter(|name| set.is_match(name)).cloned().collect())
+}
+
+/// The group `branch` belongs to: its own branch, or one of its breaking
+/// updates' (`<group branch>--...`). No group name has `--` in it, so at most
+/// one group matches.
+fn owning_group(config: &UpgradePrsConfig, branch: &str) -> Result<String> {
+    config
+        .groups
+        .keys()
+        .find(|name| {
+            let own = group_branch(config, name);
+            branch
+                .strip_prefix(&own)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with("--"))
+        })
+        .cloned()
+        .ok_or_else(|| {
+            eyre!(
+                "{branch} is the branch of no [upgrade_prs] group; the groups are {}",
+                config.groups.keys().join(", ")
+            )
+        })
 }
 
 /// What groups here can take, and every tool the config here resolves.
@@ -759,7 +841,15 @@ async fn run_group(
     let mut published = vec![];
     let mut failed = vec![];
     let mut left_alone = false;
-    for job in jobs {
+    // A rebase updates its own pull request and no other.
+    let wanted = |branch: &str| ctx.rebase.is_none_or(|rebase| rebase.branch == branch);
+    if let Some(rebase) = ctx.rebase.map(|rebase| &rebase.branch)
+        && !live.contains(rebase)
+        && !super::upgrade_pr::remote_branches(rebase)?.contains(rebase)
+    {
+        info!("upgrade group {name} has nothing on {rebase} to redo");
+    }
+    for job in jobs.into_iter().filter(|job| wanted(&job.branch)) {
         let job_branch = job.branch.clone();
         match publish(ctx, name, group, job, false, false, vec![]).await {
             Ok(Outcome::Published(updates)) => published.extend(updates),
@@ -780,7 +870,7 @@ async fn run_group(
     let retire = failed.is_empty() && !left_alone;
     let prefix = format!("{branch}--");
     for stale in super::upgrade_pr::remote_branches(&prefix)? {
-        if live.contains(&stale) {
+        if live.contains(&stale) || !wanted(&stale) {
             continue;
         }
         let job = Job {
@@ -934,6 +1024,10 @@ async fn publish_job(
 ) -> Result<Outcome> {
     let tools = !job.tools.is_empty();
     let updates = update_ids(&job.packages);
+    let rebase = ctx
+        .rebase
+        .filter(|rebase| rebase.branch == job.branch)
+        .map(|rebase| rebase.number);
     let opts = super::upgrade_pr::PrOptions {
         branch: Some(job.branch),
         base: ctx.args.base.clone(),
@@ -948,6 +1042,12 @@ async fn publish_job(
         carries,
         updates,
         group: Some(name.to_string()),
+        rebase,
+        // Only the requested pull request answers the request.
+        published: match rebase {
+            Some(_) => ctx.rebased.clone(),
+            None => Default::default(),
+        },
     };
     if !tools {
         return super::upgrade_pr::run(opts, async { Ok(()) }).await;
@@ -993,6 +1093,7 @@ fn run_child(
     config: &UpgradePrsConfig,
     name: &str,
     dir: &Path,
+    delegated: &std::cell::Cell<bool>,
 ) -> Result<Vec<Report>> {
     // The child publishes from the checkout it runs in, which must be this
     // one: a dir in another repository, or a submodule, is not this run's.
@@ -1032,11 +1133,30 @@ fn run_child(
     let mut cmd = Command::new(&*crate::env::MISE_BIN);
     cmd.arg("--cd")
         .arg(dir)
-        .args(["upgrade", "--pr", "--group", name, "--upgrade-prs-json"])
+        .args(["upgrade", "--pr", "--upgrade-prs-json"])
         .arg(table)
         .envs(crate::env::mise_env_for_child());
-    if let Some(base) = &args.base {
-        cmd.args(["--pr-base", base]);
+    // The pull request names the group and its base; --pr-rebase cannot be
+    // given with --group or --pr-base.
+    // The child writes this once it has finished the request.
+    let report_dir = match args.rebase {
+        Some(_) => Some(tempfile::tempdir()?),
+        None => None,
+    };
+    let report = report_dir.as_ref().map(|dir| dir.path().join("rebase"));
+    match args.rebase {
+        Some(number) => {
+            cmd.args(["--pr-rebase", &number.to_string()]);
+            if let Some(report) = &report {
+                cmd.arg("--pr-rebase-report").arg(report);
+            }
+        }
+        None => {
+            cmd.args(["--group", name]);
+            if let Some(base) = &args.base {
+                cmd.args(["--pr-base", base]);
+            }
+        }
     }
     if args.dry_run {
         cmd.arg("--dry-run");
@@ -1051,9 +1171,12 @@ fn run_child(
         cmd.env("MISE_NO_HOOKS", "1");
     }
     if !args.json {
-        let status = cmd
-            .status()
-            .wrap_err_with(|| format!("running the {name} group in {}", dir.display()))?;
+        let status = cmd.status();
+        if report.as_ref().is_some_and(|report| report.exists()) {
+            delegated.set(true);
+        }
+        let status =
+            status.wrap_err_with(|| format!("running the {name} group in {}", dir.display()))?;
         if !status.success() {
             bail!("the {name} group failed in {}", dir.display());
         }
@@ -1499,6 +1622,27 @@ mod tests {
             split_branch("mise/upgrade-deps", "npm", "api-client"),
             split_branch("mise/upgrade-deps-api", "npm", "client")
         );
+    }
+
+    #[test]
+    fn a_rebased_branch_runs_the_group_it_belongs_to() {
+        let config = UpgradePrsConfig {
+            groups: IndexMap::from([
+                ("deps".to_string(), UpgradePrGroup::default()),
+                ("deps-api".to_string(), UpgradePrGroup::default()),
+            ]),
+            ..Default::default()
+        };
+        let owner = |branch: &str| owning_group(&config, branch).ok();
+        assert_eq!(owner("mise/upgrade-deps").as_deref(), Some("deps"));
+        assert_eq!(owner("mise/upgrade-deps-api").as_deref(), Some("deps-api"));
+        let split = split_branch("mise/upgrade-deps-api", "npm", "client");
+        assert_eq!(owner(&split).as_deref(), Some("deps-api"));
+        let split = split_branch("mise/upgrade-deps", "npm", "api-client");
+        assert_eq!(owner(&split).as_deref(), Some("deps"));
+        assert_eq!(owner("mise/upgrade-dep"), None);
+        assert_eq!(owner("mise/upgrade"), None);
+        assert_eq!(owner("main"), None);
     }
 
     #[test]

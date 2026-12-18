@@ -7405,7 +7405,11 @@ committing the workflow.
 With \-\-upgrade\-pr, the workflow instead runs `mise upgrade \-\-bump \-\-pr` every
 Monday and on manual dispatch, which keeps one pull request open with the
 newest versions of the project's tools; \-\-task then names a task that must
-pass before the pull request is opened or updated. See
+pass before the pull request is opened or updated. When mise.toml has
+`[upgrade_prs]` groups, it runs `mise upgrade \-\-pr`, which opens one pull
+request per group, and \-\-daily\-group runs some groups on the other days too.
+It also runs when someone ticks the rebase box in one of the pull requests,
+and redoes that pull request from the latest base branch. See
 https://mise.jdx.dev/dev\-tools/mise\-lock.html#upgrade\-pull\-requests
 .PP
 \fBUsage:\fR mise generate github\-action [OPTIONS]
@@ -7431,6 +7435,14 @@ Generate a scheduled workflow that opens a pull request upgrading the project's 
 Include project dependency updates in the upgrade pull request
 
 The npm provider updates the first existing lockfile. It checks aube\-lock.yaml, pnpm\-lock.yaml, bun.lock, yarn.lock, npm\-shrinkwrap.json and package\-lock.json, in that order.
+.TP
+\fB\-\-token\-secret\fR \fI<SECRET>\fR
+The repository secret holding the token mise opens pull requests with [default: GITHUB_TOKEN]
+
+GitHub starts no workflows for pull requests opened with the workflow's own GITHUB_TOKEN, so CI does not run on them. A GitHub App token or a fine\-grained personal access token with contents and pull request write access does start it.
+.TP
+\fB\-\-daily\-group\fR \fI<GLOB>\fR
+Also run the `[upgrade_prs]` groups whose names match this glob on the other days of the week (repeatable)
 .TP
 \fB\-h, \-\-help\fR
 Print help
@@ -13586,6 +13598,14 @@ The `[upgrade_prs]` table a parent run hands to the run it starts in a group's `
 .TP
 \fB\-\-pr\-branch\fR \fI<BRANCH>\fR
 Branch to push the upgrade to [default: mise/upgrade]
+.TP
+\fB\-\-pr\-rebase\fR \fI<NUMBER>\fR
+With \-\-pr, redo this pull request from the latest commit of its base branch
+
+This is what ticking the rebase box in an upgrade pull request's description asks for; the workflow `mise generate github\-action \-\-upgrade\-pr` writes runs it. The pull request must be open, on a branch of this repository, opened by mise, with that box ticked, and the checkout must be at the latest commit of its base. Commits someone else pushed to its branch are replaced, and the box is unticked again. With `[upgrade_prs]`, only that pull request of the group its branch belongs to is updated; without, its branch must be the one \-\-pr\-branch names.
+.TP
+\fB\-\-pr\-rebase\-report\fR \fI<PATH>\fR
+A file the run in a group's `dir` writes once it has finished the `\-\-pr\-rebase` request, so the parent run leaves the box to it
 .TP
 \fB\-\-pr\-base\fR \fI<BRANCH>\fR
 Branch the pull request targets [default: the current branch]
