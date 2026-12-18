@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# A tool whose executable sits at the top of its install directory must not put
+# the receipt on PATH, where shells list it as a command (jdx/mise#17152).
+export MISE_EXPERIMENTAL=1
+export MISE_INSTALL_LAYOUT=identity
+
+cat >mise.toml <<'TOML'
+[tools]
+jq = "1.8.1"
+TOML
+
+assert "mise install jq"
+bin_dir="$(mise bin-paths jq)"
+assert "ls -A1 '$bin_dir'" "jq"
+assert_contains "mise x -- jq --version" "jq-1.8.1"

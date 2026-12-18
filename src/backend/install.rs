@@ -1,7 +1,7 @@
 //! Installing and uninstalling a tool version: the default install flow, install directories,
 //! install locks, progress weights and provenance checks.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::Backend;
 use crate::config::{Settings, SettingsExt};
@@ -607,6 +607,9 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
     backend.record_install_tree(&ctx, &mut tv);
 
     let install_path = tv.install_path();
+    if allocated.is_some() {
+        keep_receipt_off_path(&ctx, backend, &tv).await;
+    }
     // Identity layout: the receipt (it marks the install complete), the version
     // link for the requesting tool and the unlocked selection. A failure after
     // the receipt is written withdraws the install, as below.
@@ -685,4 +688,55 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
     ctx.pr
         .finish_with_message(selection_note.unwrap_or("installed").to_string());
     Ok(tv)
+}
+
+/// Identity layout: a tool whose executables sit at the top of the install
+/// directory would put the receipt (`.mise-install.toml`) on `PATH` with them,
+/// where shells list it as a command. Give such an install a `.mise-bins`
+/// directory that links only its executables. The link directory is kept only
+/// when the backend puts it on `PATH`; a backend that does not read
+/// `.mise-bins` for this install keeps its own layout.
+async fn keep_receipt_off_path<B: Backend + ?Sized>(
+    ctx: &InstallContext,
+    backend: &B,
+    tv: &ToolVersion,
+) {
+    use crate::backend::MISE_BINS_DIR;
+    let install_path = tv.install_path();
+    let bins_dir = install_path.join(MISE_BINS_DIR);
+    if bins_dir.exists() {
+        return;
+    }
+    let runtime_path = tv.runtime_path();
+    let on_root = |paths: &[PathBuf]| paths.len() == 1 && paths[0] == runtime_path;
+    match backend.list_bin_paths(&ctx.config, tv).await {
+        Ok(paths) if on_root(&paths) => {}
+        _ => return,
+    }
+    let Ok(entries) = std::fs::read_dir(&install_path) else {
+        return;
+    };
+    let executables = entries
+        .flatten()
+        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+        .filter(|entry| {
+            let path = entry.path();
+            path.is_file() && file::is_executable(&path)
+        })
+        .collect::<Vec<_>>();
+    if executables.is_empty() {
+        return;
+    }
+    let linked = file::create_dir_all(&bins_dir).is_ok()
+        && executables.iter().all(|entry| {
+            super::mise_bins::link(&entry.path(), &bins_dir.join(entry.file_name())).is_ok()
+        });
+    let used = linked
+        && backend
+            .list_bin_paths(&ctx.config, tv)
+            .await
+            .is_ok_and(|paths| paths == [runtime_path.join(MISE_BINS_DIR)]);
+    if !used {
+        let _ = file::remove_all(&bins_dir);
+    }
 }
