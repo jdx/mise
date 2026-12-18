@@ -663,8 +663,8 @@ pub(super) struct RebaseRequest {
 impl RebaseRequest {
     /// Checks, before anything is planned or pushed, that pull request
     /// `number` is open, comes from this repository, was opened by mise and
-    /// has its rebase box ticked, and that the checkout has the latest commit
-    /// of its base: the redone pull request is built on the checkout.
+    /// has its rebase box ticked, and that the checkout is at the latest
+    /// commit of its base: the redone pull request is built on the checkout.
     pub(super) async fn check(number: u64) -> Result<Self> {
         #[derive(Deserialize)]
         struct Ref {
@@ -722,9 +722,9 @@ impl RebaseRequest {
             .remote_tip(&repo, &base)?
             .ok_or_else(|| refuse(&format!("targets {base}, which is not on the remote")))?;
         let tip = git.fetch_tip(&repo, &base, &tip)?;
-        if !git.contains(&tip)? {
+        if git.head()?.commit != tip {
             bail!(
-                "this checkout does not have the latest {base} ({tip}), which the rebase of #{number} starts from; check out {base} and pull first"
+                "this checkout is not at the latest {base} ({tip}), which the rebase of #{number} starts from; check out {base} and pull first"
             );
         }
         Ok(Self {
@@ -2704,18 +2704,6 @@ impl GitRepo {
 
     /// Whether `files`, which mise's commit `tip` changed, are already the
     /// same in `base`.
-    /// Whether HEAD has `commit` in its history.
-    fn contains(&self, commit: &str) -> Result<bool> {
-        let mut cmd = self.cmd();
-        cmd.args(["merge-base", "--is-ancestor", commit, "HEAD"]);
-        let shown = format!("{cmd:?}");
-        match cmd.output()?.status.code() {
-            Some(0) => Ok(true),
-            Some(1) => Ok(false),
-            _ => bail!("{shown} failed"),
-        }
-    }
-
     fn landed(&self, files: &[String], tip: &str, base: &str) -> Result<bool> {
         if files.is_empty() {
             return Ok(true);

@@ -267,6 +267,7 @@ assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "chore(deps): upgrade to
 assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '- [ ] <!-- mise rebase --> Tick to have mise redo this pull request from the latest `main`'
 assert_fail_contains "mise upgrade --bump --pr --pr-rebase 1" "does not have its rebase box ticked"
 assert_fail "mise upgrade --bump --pr --pr-rebase 1 --pr-base main"
+assert_fail "mise upgrade --bump --pr --pr-rebase 1 --dry-run"
 tick() {
   python3 - "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/pulls/$1" <<'TICK'
 import json, sys, urllib.request
@@ -277,14 +278,18 @@ req = urllib.request.Request(url, json.dumps({"body": body}).encode(), method="P
 urllib.request.urlopen(req)
 TICK
 }
-# The redone pull request starts from the checkout, which must have the
-# latest commit of its base. Each refusal after the check unticks the box.
+# The redone pull request starts from the checkout, which must be at the
+# latest commit of its base, neither behind it nor ahead. Each refusal after
+# the check unticks the box.
 ahead=$(git commit-tree "$(git write-tree)" -p HEAD -m "ahead of the checkout")
 git push -q "$REMOTE" "$ahead:refs/heads/main"
 tick 1
-assert_fail_contains "mise upgrade --bump --pr --pr-rebase 1" "does not have the latest main"
+assert_fail_contains "mise upgrade --bump --pr --pr-rebase 1" "is not at the latest main"
 assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '- [x] <!-- mise rebase -->'
 git push -q -f "$REMOTE" HEAD:main
+git commit -q --allow-empty -m "not on the remote"
+assert_fail_contains "mise upgrade --bump --pr --pr-rebase 1" "is not at the latest main"
+git reset -q --hard HEAD~1
 # Only the branch this run updates can be rebased.
 assert_fail_contains "mise upgrade --bump --pr --pr-rebase 1 --pr-branch mise/other" "pull request #1 is on mise/upgrade, not mise/other"
 assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '- [ ] <!-- mise rebase -->'

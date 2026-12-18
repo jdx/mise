@@ -476,7 +476,7 @@ request's base branch, not the pull request, and runs
 
 Before it plans anything, mise checks that the pull request is open, on a
 branch of this repository, opened by mise, with its box ticked, and that the
-checkout has the latest commit of its base, which the redone pull request
+checkout is at the latest commit of its base, which the redone pull request
 starts from. It then redoes that pull request and no other: with
 `[upgrade_prs]`, it plans the group the branch belongs to, but publishes only
 that branch. Commits someone else pushed to the branch, which a run otherwise

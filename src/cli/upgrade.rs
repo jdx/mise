@@ -306,11 +306,11 @@ pub(crate) struct Upgrade {
     /// description asks for; the workflow `mise generate github-action
     /// --upgrade-pr` writes runs it. The pull request must be open, on a branch
     /// of this repository, opened by mise, with that box ticked, and the
-    /// checkout must have the latest commit of its base. Commits someone else
+    /// checkout must be at the latest commit of its base. Commits someone else
     /// pushed to its branch are replaced, and the box is unticked again. With
     /// `[upgrade_prs]`, only that pull request of the group its branch belongs
     /// to is updated; without, its branch must be the one --pr-branch names.
-    #[usage(long, requires = "pr", conflicts = ["group", "pr_base"], value_name = "NUMBER")]
+    #[usage(long, requires = "pr", conflicts = ["group", "pr_base", "dry_run"], value_name = "NUMBER")]
     pr_rebase: Option<u64>,
 
     /// Branch the pull request targets [default: the current branch]
@@ -612,7 +612,10 @@ impl Upgrade {
         }
         // Checked before anything is planned, and unticked however the run ends.
         let request = match self.pr_rebase.take() {
-            Some(number) => Some(super::upgrade_pr::RebaseRequest::check(number).await?),
+            Some(number) => {
+                Settings::get().ensure_experimental("mise upgrade --pr")?;
+                Some(super::upgrade_pr::RebaseRequest::check(number).await?)
+            }
             None => None,
         };
         let result = self.run_plain(request.as_ref()).await;

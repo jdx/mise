@@ -508,29 +508,26 @@ pub(super) async fn run(args: Args, declared: Declared) -> Result<()> {
         Some(number) => Some(super::upgrade_pr::RebaseRequest::check(number).await?),
         None => None,
     };
-    let result = run_groups(args, declared, request.as_ref()).await;
-    if let Some(request) = &request {
-        // A run in a group's dir checked and finishes the request itself.
-        let handled = matches!(result, Ok(Rebase::Published | Rebase::Delegated));
-        request.finish(handled).await;
+    // A run in a group's dir checks and finishes the request itself, even
+    // when it fails.
+    let delegated = std::cell::Cell::new(false);
+    let result = run_groups(args, declared, request.as_ref(), &delegated).await;
+    if let Some(request) = &request
+        && !delegated.get()
+    {
+        request.finish(matches!(result, Ok(true))).await;
     }
     result.map(drop)
 }
 
-/// What became of a `--pr-rebase` request.
-enum Rebase {
-    /// There was none, or its pull request was not published.
-    NotPublished,
-    Published,
-    /// A run in the group's dir took it over.
-    Delegated,
-}
-
+/// Runs the selected groups. Returns whether the pull request of a
+/// `--pr-rebase` request was published here.
 async fn run_groups(
     mut args: Args,
     declared: Declared,
     request: Option<&super::upgrade_pr::RebaseRequest>,
-) -> Result<Rebase> {
+    delegated: &std::cell::Cell<bool>,
+) -> Result<bool> {
     if let Some(request) = request {
         args.base = Some(request.base.clone());
     }
@@ -607,7 +604,6 @@ async fn run_groups(
 
     let mut reports = vec![];
     let mut failed = vec![];
-    let mut delegated = false;
     for name in &selected {
         let group = &config.groups[name];
         let dir = dir_of(group);
@@ -626,7 +622,7 @@ async fn run_groups(
                 dir.display()
             ))
         } else {
-            delegated |= request.is_some();
+            delegated.set(request.is_some());
             run_child(&args, &root, &config, name, &dir)
         };
         match result {
@@ -655,11 +651,7 @@ async fn run_groups(
             failed.join(", ")
         );
     }
-    Ok(match (delegated, ctx.rebased.get()) {
-        (true, _) => Rebase::Delegated,
-        (false, true) => Rebase::Published,
-        (false, false) => Rebase::NotPublished,
-    })
+    Ok(ctx.rebased.get())
 }
 
 /// The groups whose names match any of `patterns`, in the order they are
