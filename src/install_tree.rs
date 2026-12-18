@@ -655,6 +655,22 @@ fn only_links_to_root_files(dir: &Path, root: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
     };
+    // One link for each visible top-level entry, no more and no fewer: mise makes
+    // the directory only for an install of nothing but executables, and a link
+    // gone from it would take a command off PATH without the digest noticing.
+    let names = |dir: &Path, visible_only: bool| {
+        std::fs::read_dir(dir).map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name())
+                .filter(|name| !visible_only || !name.to_string_lossy().starts_with('.'))
+                .collect::<std::collections::BTreeSet<_>>()
+        })
+    };
+    match (names(dir, false), names(root, true)) {
+        (Ok(linked), Ok(top)) if !linked.is_empty() && linked == top => {}
+        _ => return false,
+    }
     entries.flatten().all(|entry| {
         let path = entry.path();
         let Ok(target) = std::fs::read_link(&path) else {
@@ -847,21 +863,53 @@ mod tests {
     #[test]
     fn generated_bins_are_left_out() {
         let dir = tempfile::tempdir().unwrap();
-        write(&dir.path().join("tool"), "#!/bin/sh\n", 0o755);
-        let before = digest(dir.path()).unwrap();
+        let root = dir.path();
+        write(&root.join("tool"), "#!/bin/sh\n", 0o755);
+        let before = digest(root).unwrap();
+        let bins = root.join(".mise-bins");
+        let marker = root.join(GENERATED_BINS);
         // `.mise-bins` made for the identity layout, with its marker.
-        std::fs::create_dir_all(dir.path().join(".mise-bins")).unwrap();
-        symlink(dir.path().join("tool"), dir.path().join(".mise-bins/tool")).unwrap();
-        assert_ne!(before, digest(dir.path()).unwrap());
+        std::fs::create_dir_all(&bins).unwrap();
+        symlink(root.join("tool"), bins.join("tool")).unwrap();
+        assert_ne!(before, digest(root).unwrap());
         // A same-named file from an artifact hides nothing.
-        write(&dir.path().join(GENERATED_BINS), "x", 0o644);
-        assert_ne!(before, digest(dir.path()).unwrap());
-        write(
-            &dir.path().join(GENERATED_BINS),
-            GENERATED_BINS_TOKEN,
-            0o644,
-        );
-        assert_eq!(before, digest(dir.path()).unwrap());
+        write(&marker, "x", 0o644);
+        assert_ne!(before, digest(root).unwrap());
+        // Nor does a link carrying the text.
+        std::fs::remove_file(&marker).unwrap();
+        write(&root.join("marker-text"), GENERATED_BINS_TOKEN, 0o644);
+        symlink("marker-text", &marker).unwrap();
+        assert_ne!(before, digest(root).unwrap());
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::remove_file(root.join("marker-text")).unwrap();
+        write(&marker, GENERATED_BINS_TOKEN, 0o644);
+        assert_eq!(before, digest(root).unwrap());
+        // An entry that is not a link to a top-level file counts.
+        write(&bins.join("extra"), "x", 0o755);
+        assert_ne!(before, digest(root).unwrap());
+        std::fs::remove_file(bins.join("extra")).unwrap();
+        assert_eq!(before, digest(root).unwrap());
+        // A link gone from the directory is noticed.
+        std::fs::remove_file(bins.join("tool")).unwrap();
+        assert_ne!(before, digest(root).unwrap());
+        // A dangling link is not a link to a recorded file.
+        symlink(root.join("gone"), bins.join("tool")).unwrap();
+        assert_ne!(before, digest(root).unwrap());
+    }
+
+    #[test]
+    fn generated_bins_may_link_a_top_level_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join("tool-real"), "#!/bin/sh\n", 0o755);
+        symlink("tool-real", root.join("tool")).unwrap();
+        let before = digest(root).unwrap();
+        let bins = root.join(".mise-bins");
+        std::fs::create_dir_all(&bins).unwrap();
+        symlink(root.join("tool"), bins.join("tool")).unwrap();
+        symlink(root.join("tool-real"), bins.join("tool-real")).unwrap();
+        write(&root.join(GENERATED_BINS), GENERATED_BINS_TOKEN, 0o644);
+        assert_eq!(before, digest(root).unwrap());
     }
 
     #[test]
