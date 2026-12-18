@@ -313,6 +313,11 @@ pub(crate) struct Upgrade {
     #[usage(long, requires = "pr", conflicts = ["group", "pr_base", "dry_run"], value_name = "NUMBER")]
     pr_rebase: Option<u64>,
 
+    /// A file the run in a group's `dir` writes once it has finished the
+    /// `--pr-rebase` request, so the parent run leaves the box to it
+    #[usage(long, hide = true, requires = "pr_rebase", value_name = "PATH")]
+    pr_rebase_report: Option<PathBuf>,
+
     /// Branch the pull request targets [default: the current branch]
     #[usage(long, requires = "pr", value_name = "BRANCH")]
     pr_base: Option<String>,
@@ -592,6 +597,7 @@ impl Upgrade {
                 let args = super::upgrade_groups::Args {
                     groups: std::mem::take(&mut self.group),
                     rebase: self.pr_rebase.take(),
+                    rebase_report: self.pr_rebase_report.take(),
                     base: self.pr_base.take(),
                     dry_run: self.dry_run,
                     json: self.json,

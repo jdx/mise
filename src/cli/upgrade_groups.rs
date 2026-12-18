@@ -95,6 +95,9 @@ pub(super) struct Args {
     /// `--pr-rebase`: the pull request to redo. Only the group its branch
     /// belongs to runs, and only that pull request is updated.
     pub rebase: Option<u64>,
+    /// Handed down by the run that started this one in a group's `dir`: the
+    /// file to write once this run has finished the request.
+    pub rebase_report: Option<PathBuf>,
     pub base: Option<String>,
     pub dry_run: bool,
     pub json: bool,
@@ -508,17 +511,23 @@ pub(super) async fn run(args: Args, declared: Declared) -> Result<()> {
         Some(number) => Some(super::upgrade_pr::RebaseRequest::check(number).await?),
         None => None,
     };
-    // A run in a group's dir checks and finishes the request itself, even
-    // when it fails.
+    // Set once a run in a group's dir reports that it finished the request,
+    // even if it failed. One that stopped before that leaves it to this run.
     let delegated = std::cell::Cell::new(false);
     // Set once the requested pull request is published, even if the run
     // fails afterwards.
     let rebased = std::rc::Rc::new(std::cell::Cell::new(false));
+    let report = args.rebase_report.clone();
     let result = run_groups(args, declared, request.as_ref(), &delegated, &rebased).await;
     if let Some(request) = &request
         && !delegated.get()
     {
         request.finish(rebased.get()).await;
+        if let Some(report) = &report
+            && let Err(err) = std::fs::write(report, "finished")
+        {
+            warn!("could not tell the parent run the rebase request was finished: {err}");
+        }
     }
     result
 }
@@ -625,8 +634,7 @@ async fn run_groups(
                 dir.display()
             ))
         } else {
-            delegated.set(request.is_some());
-            run_child(&args, &root, &config, name, &dir)
+            run_child(&args, &root, &config, name, &dir, delegated)
         };
         match result {
             // A dry run shows each group as it is planned, as a group in
@@ -1082,6 +1090,7 @@ fn run_child(
     config: &UpgradePrsConfig,
     name: &str,
     dir: &Path,
+    delegated: &std::cell::Cell<bool>,
 ) -> Result<Vec<Report>> {
     // The child publishes from the checkout it runs in, which must be this
     // one: a dir in another repository, or a submodule, is not this run's.
@@ -1126,9 +1135,18 @@ fn run_child(
         .envs(crate::env::mise_env_for_child());
     // The pull request names the group and its base; --pr-rebase cannot be
     // given with --group or --pr-base.
+    // The child writes this once it has finished the request.
+    let report_dir = match args.rebase {
+        Some(_) => Some(tempfile::tempdir()?),
+        None => None,
+    };
+    let report = report_dir.as_ref().map(|dir| dir.path().join("rebase"));
     match args.rebase {
         Some(number) => {
             cmd.args(["--pr-rebase", &number.to_string()]);
+            if let Some(report) = &report {
+                cmd.arg("--pr-rebase-report").arg(report);
+            }
         }
         None => {
             cmd.args(["--group", name]);
@@ -1150,9 +1168,12 @@ fn run_child(
         cmd.env("MISE_NO_HOOKS", "1");
     }
     if !args.json {
-        let status = cmd
-            .status()
-            .wrap_err_with(|| format!("running the {name} group in {}", dir.display()))?;
+        let status = cmd.status();
+        if report.as_ref().is_some_and(|report| report.exists()) {
+            delegated.set(true);
+        }
+        let status =
+            status.wrap_err_with(|| format!("running the {name} group in {}", dir.display()))?;
         if !status.success() {
             bail!("the {name} group failed in {}", dir.display());
         }

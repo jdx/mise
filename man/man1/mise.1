@@ -13604,6 +13604,9 @@ With \-\-pr, redo this pull request from the latest commit of its base branch
 
 This is what ticking the rebase box in an upgrade pull request's description asks for; the workflow `mise generate github\-action \-\-upgrade\-pr` writes runs it. The pull request must be open, on a branch of this repository, opened by mise, with that box ticked, and the checkout must be at the latest commit of its base. Commits someone else pushed to its branch are replaced, and the box is unticked again. With `[upgrade_prs]`, only that pull request of the group its branch belongs to is updated; without, its branch must be the one \-\-pr\-branch names.
 .TP
+\fB\-\-pr\-rebase\-report\fR \fI<PATH>\fR
+A file the run in a group's `dir` writes once it has finished the `\-\-pr\-rebase` request, so the parent run leaves the box to it
+.TP
 \fB\-\-pr\-base\fR \fI<BRANCH>\fR
 Branch the pull request targets [default: the current branch]
 .TP

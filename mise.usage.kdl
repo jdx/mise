@@ -9668,6 +9668,9 @@ This is what ticking the rebase box in an upgrade pull request's description ask
         conflicts "--group" "--pr-base" "--dry-run"
         arg <NUMBER>
     }
+    flag --pr-rebase-report help="A file the run in a group's `dir` writes once it has finished the `--pr-rebase` request, so the parent run leaves the box to it" hide=#true requires=--pr-rebase {
+        arg <PATH>
+    }
     flag --pr-base help="Branch the pull request targets [default: the current branch]" requires=--pr {
         arg <BRANCH>
     }
