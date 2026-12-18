@@ -400,7 +400,10 @@ fn recover_group(
         return Ok(());
     };
     let root = pending.prefix();
-    ensure!(group_id(root, parent), "invalid pending group prefix");
+    ensure!(
+        group_id(root, parent) && journal_path(receipt, root)? == journal,
+        "invalid pending group prefix"
+    );
     if let Some((fresh, reservation)) = rollback {
         ensure!(fresh == root, "unexpected Nix rollback prefix");
         pending.check_directory(&reservation.metadata()?)?;
@@ -431,21 +434,67 @@ fn same_name(left: &Path, right: &Path) -> bool {
         .eq_ignore_ascii_case(right.as_os_str().as_encoded_bytes())
 }
 
-// Check after the exclusive mkdir, before using the name. A group
-// normally holds its directory until publication or durable detachment,
-// but an external removal can leave its journal as the only reservation.
+// Publish both keys in the same atomic rename. An interrupted write cannot
+// leave a group journal without its short-name reservation (or vice versa).
+fn journal_path(receipt: &Path, root: &Path) -> Result<PathBuf> {
+    let name = root
+        .file_name()
+        .ok_or_else(|| eyre!("missing Nix group name"))?;
+    Ok(receipt
+        .with_extension(name)
+        .with_added_extension("registering"))
+}
+
+fn journal_keys(path: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
+    if !path
+        .file_name()
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"package-"))
+        || !path.extension().is_some_and(|ext| ext == "registering")
+    {
+        return Ok(None);
+    }
+    let keyed = path.with_extension("");
+    let name = keyed
+        .extension()
+        .ok_or_else(|| eyre!("missing Nix group reservation"))?;
+    let root = path.with_file_name(name);
+    ensure!(
+        path.parent().is_some_and(|parent| group_id(&root, parent)),
+        "invalid Nix group reservation"
+    );
+    Ok(Some((keyed.with_extension("json"), root)))
+}
+
+// Called under this group's writer lock. Never guess between two records.
+fn pending_journal(receipt: &Path) -> Result<Option<PathBuf>> {
+    let mut found = None;
+    let parent = receipt
+        .parent()
+        .ok_or_else(|| eyre!("missing Nix group parent"))?;
+    for entry in parent.read_dir()? {
+        let path = entry?.path();
+        if let Some((owner, _)) = journal_keys(&path)?
+            && same_name(receipt, &owner)
+        {
+            ensure!(found.is_none(), "multiple pending Nix group registrations");
+            found = Some(path);
+        }
+    }
+    Ok(found)
+}
+
+// Check after exclusive mkdir. External removal can leave a journal as
+// the only reservation. Only a matching name needs a read, and a damaged
+// record cannot prove that its reservation has been released.
 fn pending_name(candidate: &Path) -> Result<bool> {
     let parent = candidate
         .parent()
         .ok_or_else(|| eyre!("missing Nix group parent"))?;
     for entry in parent.read_dir()? {
         let path = entry?.path();
-        if path
-            .file_name()
-            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"package-"))
-            && path.extension().is_some_and(|ext| ext == "registering")
-            && let Some(prefix) = gc::GroupJournal::pending_prefix(&path)?
+        if let Some((_, prefix)) = journal_keys(&path)?
             && same_name(candidate, &prefix)
+            && !matches!(gc::GroupJournal::pending_prefix(&path), Ok(None))
         {
             return Ok(true);
         }
@@ -547,8 +596,9 @@ fn materialize<R: Read>(
     );
     let receipt_path = receipt_path(parent, group)?;
     let _guard = LockFile::at(&receipt_path.with_extension("lock")).lock()?;
-    let journal = receipt_path.with_extension("registering");
-    recover_group(parent, group, client, &receipt_path, &journal, None)?;
+    if let Some(journal) = pending_journal(&receipt_path)? {
+        recover_group(parent, group, client, &receipt_path, &journal, None)?;
+    }
     let replace = match inspect(parent, group)? {
         // Retry a failed post-rename sync before allowing lock publication.
         Installation::Ready(_) => return gc::sync_dir(parent),
@@ -575,6 +625,7 @@ fn materialize<R: Read>(
             &mut fetch,
         )?);
     }
+    let journal = journal_path(&receipt_path, root.path())?;
     let reservation = File::open(root.path())?;
     let publish = || -> Result<()> {
         let installed = nixpkgs::install_group(outputs, client, store, root.path(), |key| {

@@ -13,7 +13,7 @@ fn with_recovery(
             parent,
             store: parent.join("store"),
             unavailable: parent.join("unavailable"),
-            journal: path.with_extension("registering"),
+            journal: journal_path(&path, &published.root)?,
             receipt: path,
             record: published.root.join(gc::RECORD),
             marker: published.root.join(".mise-package"),
@@ -125,7 +125,7 @@ fn check_missing_registration(
     let path = receipt_path(parent, group)?;
     let _guard = LockFile::at(&path.with_extension("lock")).lock()?;
     let published: Receipt = serde_json::from_reader(File::open(&path)?)?;
-    let journal = path.with_extension("registering");
+    let journal = journal_path(&path, &published.root)?;
     interrupted(&published.root, &journal)?;
     let saved = fs::read(&journal)?;
     let receipt = fs::read(&path)?;
@@ -427,7 +427,7 @@ impl Recovery<'_> {
         let root = &self.root;
         let path = receipt_path(parent, group)?;
         let _guard = LockFile::at(&path.with_extension("lock")).lock()?;
-        let journal = path.with_extension("registering");
+        let journal = journal_path(&path, root)?;
         let saved = fs::read(&journal)?;
         let receipt = fs::read(&path)?;
         let record = root.join(gc::RECORD);
@@ -520,6 +520,79 @@ impl Recovery<'_> {
         );
         Ok(())
     }
+}
+
+#[test]
+fn damaged_journal_only_blocks_its_group_and_short_name() -> Result<()> {
+    with_recovery(|case, registry, inventory| {
+        interrupted(&case.root, &case.journal)?;
+        let receipt = fs::read(&case.receipt)?;
+        fs::write(&case.journal, b"{")?;
+        file::remove_all(&case.root)?;
+        assert!(case.retry().is_err());
+        assert!(pending_name(&case.root)?);
+        let alias = case.root.file_name().unwrap().to_ascii_uppercase();
+        assert!(pending_name(&case.parent.join(alias))?);
+
+        let fixture = case.fixture;
+        let install_other = || {
+            materialize(
+                case.parent,
+                &case.store,
+                &fixture.single,
+                // `single` keeps only the second output of the fixture.
+                &fixture.outputs[1..],
+                &fixture.client,
+                |name| Ok(fixture.cache[name].as_slice()),
+            )
+        };
+        install_other()?;
+        let other = receipt_path(case.parent, &fixture.single)?;
+        let first: Receipt = serde_json::from_reader(File::open(&other)?)?;
+        assert!(!same_name(&first.root, &case.root));
+        fs::remove_file(first.root.join(".mise-package"))?;
+        install_other()?;
+        let repaired: Receipt = serde_json::from_reader(File::open(&other)?)?;
+        assert!(!same_name(&repaired.root, &first.root));
+        assert!(!same_name(&repaired.root, &case.root));
+        assert!(read(case.parent, &fixture.single)?.is_some());
+
+        assert!(case.retry().is_err());
+        assert_eq!(fs::read(&case.receipt)?, receipt);
+        assert_eq!(fs::read(&case.journal)?, b"{");
+        assert!(!case.root.exists());
+        assert!(
+            registry
+                .plan(inventory, 1, 0)?
+                .objects
+                .iter()
+                .all(|o| !o.is_candidate())
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn recovery_rejects_ambiguous_or_misnamed_journals() -> Result<()> {
+    with_recovery(|case, _, _| {
+        interrupted(&case.root, &case.journal)?;
+        let other = case.parent.join(if case.root.ends_with("p123") {
+            "p456"
+        } else {
+            "p123"
+        });
+        let wrong = journal_path(&case.receipt, &other)?;
+        interrupted(&case.root, &wrong)?;
+        assert!(pending_journal(&case.receipt).is_err());
+        assert!(case.retry().is_err());
+        assert!(case.journal.exists());
+        fs::remove_file(&case.journal)?;
+        assert!(case.retry().is_err());
+        assert!(wrong.exists());
+        assert!(case.root.exists());
+        assert!(case.record.exists());
+        Ok(())
+    })
 }
 
 #[test]

@@ -336,7 +336,7 @@ fn missing_published_directory_can_be_repaired() -> Result<()> {
     with_environment(|fixture, parent, _, _| {
         let path = receipt_path(parent, &fixture.group)?;
         let old: Receipt = serde_json::from_reader(File::open(&path)?)?;
-        let journal = path.with_extension("registering");
+        let journal = journal_path(&path, &old.root)?;
         interrupted(&old.root, &journal)?;
         file::remove_all(&old.root)?;
         assert!(environment(&fixture.group, &fixture.requests).is_err());
@@ -502,7 +502,7 @@ impl SignedGroup {
         fs::remove_file(&lost)?;
         assert!(!installed(&self.group)?);
         assert!(super::environment(&self.group, &self.requests).is_err());
-        let journal = metadata.with_extension("registering");
+        let journal = journal_path(&metadata, &receipt.root)?;
         interrupted(&receipt.root, &journal)?;
         self.install(parent)?;
         assert!(!journal.exists());
