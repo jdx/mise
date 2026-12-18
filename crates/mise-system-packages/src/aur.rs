@@ -205,6 +205,11 @@ impl SystemPackageManager for AurManager {
         for arg in &args {
             runner = runner.arg(arg);
         }
+        // the helper owns its sudo calls: with `prompt = false` they run under `-n`, so a
+        // password requirement fails at once instead of waiting on the terminal
+        if mise_util::env::prompts_disabled() {
+            runner = runner.arg("--sudoflags").arg("-n");
+        }
         runner.raw(true).execute()
     }
 

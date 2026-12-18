@@ -790,8 +790,8 @@ pub fn ensure_sudo_available(manual_cmd: &str) -> Result<()> {
         "sudo",
         &format!("Run manually:\n  {manual_cmd}"),
         &format!("Run as root:\n  {manual_cmd}"),
-        // the helper calls plain `sudo` itself, so nothing adds `-n` to it
-        false,
+        // the AUR helper is given `--sudoflags -n` under `prompt = false`
+        true,
     )
 }
 
