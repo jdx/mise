@@ -116,6 +116,14 @@ pub(super) const DEFAULT_BRANCH: &str = "mise/upgrade";
 const REMOTE: &str = "origin";
 /// Marks a pull request description as written by `mise upgrade --pr`.
 const BODY_MARKER: &str = "<!-- mise upgrade --pr -->";
+/// What mise says when it closes a pull request nothing is left in.
+/// Posted on a pull request mise closes; `{commit}` is the commit it checked.
+const CLOSE_COMMENT: &str = "Every file this pull request changes is already the same on {base} at {commit}, so mise closed it. A later run opens a new pull request when there is something to update.";
+/// The commit trailer that marks a commit as mise's, naming its branch. A
+/// branch whose tip lacks it has someone else's work on it.
+const TRAILER: &str = "Mise-Upgrade-Branch";
+/// Names the tree of the commit, so an amended commit is not taken for mise's.
+const TREE_TRAILER: &str = "Mise-Upgrade-Tree";
 
 /// What `--pr` and the flags that go with it ask for.
 #[derive(Debug, Default)]
@@ -740,6 +748,27 @@ async fn publish<F>(
 where
     F: std::future::Future<Output = Result<()>>,
 {
+    // Someone else's commits on the branch are theirs: leave them, and the
+    // pull request, alone rather than force-push over them.
+    let tip = match git.remote_tip(repo, &target.branch)? {
+        Some(sha) => Some(git.fetch_tip(repo, &target.branch, &sha)?),
+        None => None,
+    };
+    if let Some(tip) = &tip
+        && !git.made_by_mise(tip, &target.branch)?
+    {
+        warn!(
+            "{} has commits mise did not make, so it was left alone; keep what you need from it, then delete the branch to let mise update it again",
+            target.branch
+        );
+        return Ok(None);
+    }
+    // What mise's commit changed, read now: fetching the base into a shallow
+    // checkout can cut off the commit's parent.
+    let tip_files = match &tip {
+        Some(tip) => git.changed_by(tip)?,
+        None => vec![],
+    };
     run.await?;
     // A project manifest can itself be a mise config (for example, a
     // custom pyproject.toml). Keep the tool bump but reject subsequent
@@ -854,6 +883,80 @@ where
     }
     check_owned("during the dependency update")?;
     if files.is_empty() {
+        // The pull request is stale only when everything mise's commit
+        // changed is already on the base it targets: a narrower run, or one
+        // with a later release-age cutoff, changes nothing either, and the
+        // checkout may be ahead of the base.
+        if let Some(tip) = &tip {
+            let base = match git.remote_tip(repo, &target.base)? {
+                Some(sha) => git.fetch_tip(repo, &target.base, &sha)?,
+                None => String::new(),
+            };
+            let landed = !base.is_empty() && git.landed(&tip_files, tip, &base)?;
+            if !landed {
+                info!(
+                    "{} still has updates that are not on {}, so its pull request stays open",
+                    target.branch, target.base
+                );
+            }
+            let pull = match landed {
+                true => repo
+                    .open_pull(&target.branch, &target.base)
+                    .await?
+                    .filter(PullRequest::is_mise),
+                false => None,
+            };
+            // More than mise's commit means the pull request also carries
+            // commits from the checkout it was made in that the base lacks.
+            let pull = match pull {
+                Some(pull) if repo.commit_count(pull.number).await? != 1 => {
+                    info!(
+                        "pull request #{} has commits besides mise's that are not on {}, so it stays open",
+                        pull.number, target.base
+                    );
+                    None
+                }
+                pull => pull,
+            };
+            let unchanged = |git: &GitRepo| -> Result<bool> {
+                Ok(git.remote_tip(repo, &target.branch)?.as_ref() == Some(tip)
+                    && git.remote_tip(repo, &target.base)?.as_deref() == Some(base.as_str()))
+            };
+            if let Some(pull) = pull
+                && unchanged(git)?
+            {
+                info!(
+                    "closing pull request #{}, which has nothing left to update",
+                    pull.number
+                );
+                repo.set_state(pull.number, "closed").await?;
+                // GitHub cannot make the close depend on the branch tips, so
+                // look again: a commit pushed meanwhile reopens it. So does a
+                // failed look, since a later run only finds open ones.
+                match unchanged(git) {
+                    Ok(true) => {
+                        let body = CLOSE_COMMENT
+                            .replace("{base}", &target.base)
+                            .replace("{commit}", &base);
+                        repo.comment(pull.number, &body).await?;
+                    }
+                    Ok(false) => {
+                        warn!(
+                            "{} changed while its pull request was being closed, so #{} was reopened",
+                            target.branch, pull.number
+                        );
+                        repo.set_state(pull.number, "open").await?;
+                    }
+                    Err(err) => {
+                        repo.set_state(pull.number, "open").await?;
+                        return Err(err.wrap_err(format!(
+                            "could not check {} after closing #{}, so it was reopened",
+                            target.branch, pull.number
+                        )));
+                    }
+                }
+            }
+        }
         if !opts.tools {
             info!("the update changed nothing, so there is no pull request to open");
             return Ok(None);
@@ -896,6 +999,7 @@ where
         &start.head.commit,
         &files,
         &message,
+        &target.branch,
         !opts.upgrades.is_empty() && opts.verify.is_some(),
     )?;
 
@@ -1015,7 +1119,7 @@ where
 
     repo.check_base(&target.branch, &target.base).await?;
     git.check_head(&start.head)?;
-    git.push(repo, &commit, &target.branch)?;
+    git.push(repo, &commit, &target.branch, tip.as_deref())?;
     repo.open_or_update(&target.branch, &target.base, &title, &body)
         .await
         .map(Some)
@@ -1566,6 +1670,34 @@ pub(super) struct GithubRepo {
 struct PullRequest {
     number: u64,
     html_url: String,
+    #[serde(default)]
+    body: Option<String>,
+}
+
+impl PullRequest {
+    /// Whether mise wrote this pull request's description.
+    fn is_mise(&self) -> bool {
+        self.body
+            .as_deref()
+            .is_some_and(|b| b.contains(BODY_MARKER))
+    }
+}
+
+/// Whether `message` carries the trailers mise writes for `branch` and `tree`.
+fn has_trailers(message: &str, branch: &str, tree: &str) -> bool {
+    let branch = format!("{TRAILER}: {branch}");
+    let tree = format!("{TREE_TRAILER}: {tree}");
+    let lines = message.lines().map(str::trim_end).collect_vec();
+    lines.contains(&branch.as_str()) && lines.contains(&tree.as_str())
+}
+
+/// The message of the commit mise makes: the title and changes, then the
+/// trailers that let a later run tell its own commit from someone else's.
+fn with_trailers(message: &str, branch: &str, tree: &str) -> String {
+    format!(
+        "{}\n\n{TRAILER}: {branch}\n{TREE_TRAILER}: {tree}\n",
+        message.trim_end()
+    )
 }
 
 impl GithubRepo {
@@ -1677,6 +1809,46 @@ impl GithubRepo {
         Ok(response.json::<T>().await?)
     }
 
+    /// The open pull request from `branch` to `base`, if there is one.
+    async fn open_pull(&self, branch: &str, base: &str) -> Result<Option<PullRequest>> {
+        let mut url = self.url("pulls")?;
+        url.query_pairs_mut()
+            .append_pair("state", "open")
+            .append_pair("head", &format!("{}:{branch}", self.owner))
+            .append_pair("base", base);
+        let open: Vec<PullRequest> = self.request(Method::GET, url, None).await?;
+        Ok(open.into_iter().next())
+    }
+
+    /// How many commits pull request `number` has.
+    async fn commit_count(&self, number: u64) -> Result<u64> {
+        #[derive(Deserialize)]
+        struct Commits {
+            commits: u64,
+        }
+        let url = self.url(&format!("pulls/{number}"))?;
+        let pull: Commits = self.request(Method::GET, url, None).await?;
+        Ok(pull.commits)
+    }
+
+    /// Closes or reopens pull request `number`.
+    async fn set_state(&self, number: u64, state: &str) -> Result<()> {
+        let url = self.url(&format!("pulls/{number}"))?;
+        let _: serde_json::Value = self
+            .request(Method::PATCH, url, Some(json!({ "state": state })))
+            .await?;
+        Ok(())
+    }
+
+    /// Comments on pull request `number`.
+    async fn comment(&self, number: u64, body: &str) -> Result<()> {
+        let url = self.url(&format!("issues/{number}/comments"))?;
+        let _: serde_json::Value = self
+            .request(Method::POST, url, Some(json!({ "body": body })))
+            .await?;
+        Ok(())
+    }
+
     /// Updates the open pull request from `branch` to `base`, or opens one.
     /// Fails when `branch` is already the head of an open pull request
     /// against another base: pushing would change what that one shows.
@@ -1705,13 +1877,16 @@ impl GithubRepo {
         title: &str,
         body: &str,
     ) -> Result<PullRequest> {
-        let mut url = self.url("pulls")?;
-        url.query_pairs_mut()
-            .append_pair("state", "open")
-            .append_pair("head", &format!("{}:{branch}", self.owner))
-            .append_pair("base", base);
-        let open: Vec<PullRequest> = self.request(Method::GET, url, None).await?;
-        if let Some(existing) = open.first() {
+        if let Some(existing) = self.open_pull(branch, base).await? {
+            // A pull request someone else opened keeps its title and
+            // description, so mise never marks one as its own.
+            if !existing.is_mise() {
+                info!(
+                    "pull request #{} was not opened by mise, so its title and description were left as they are",
+                    existing.number
+                );
+                return Ok(existing);
+            }
             info!("updating pull request #{}", existing.number);
             let url = self.url(&format!("pulls/{}", existing.number))?;
             return self
@@ -1937,6 +2112,7 @@ impl GitRepo {
         head: &str,
         files: &[PathBuf],
         message: &str,
+        branch: &str,
         verify_tree: bool,
     ) -> Result<String> {
         let tmp = tempfile::tempdir()?;
@@ -1997,12 +2173,24 @@ impl GitRepo {
                 commit.env(key, value);
             }
         }
-        self.read(commit, Some(message))
+        self.read(commit, Some(&with_trailers(message, branch, &tree)))
     }
 
     fn check_push_urls(&self, repo: &GithubRepo) -> Result<()> {
         // `git push origin` force-pushes to every push URL, so each has to be the
         // repository the pull request is opened in.
+        // The fetch URL has to stay the same too: a fetched base decides
+        // whether to close a pull request there.
+        let fetch = self.git(&["remote", "get-url", REMOTE])?;
+        if !GithubRepo::from_remote_url(&fetch).is_ok_and(|fetched| fetched.same_repository(repo)) {
+            bail!(
+                "the {REMOTE} remote now fetches from {}, not {}/{} on {}, so no pull request was changed",
+                mise_util::redactions::redact_url_userinfo_in_arg(&fetch),
+                repo.owner,
+                repo.name,
+                repo.host
+            );
+        }
         for url in self.push_urls(REMOTE)? {
             if !GithubRepo::from_remote_url(&url).is_ok_and(|pushed| pushed.same_repository(repo)) {
                 bail!(
@@ -2017,8 +2205,8 @@ impl GitRepo {
         Ok(())
     }
 
-    /// Force-pushes `commit` to `branch`, which belongs to `mise upgrade --pr`.
-    fn push(&self, repo: &GithubRepo, commit: &str, branch: &str) -> Result<()> {
+    /// A git command that talks to the remote with mise's credentials.
+    fn remote_cmd(&self, repo: &GithubRepo) -> Result<Command> {
         // A package manager or verification task may have changed the remote.
         self.check_push_urls(repo)?;
         let mut cmd = self.cmd();
@@ -2032,9 +2220,107 @@ impl GitRepo {
             cmd.arg("-c")
                 .arg(crate::git::github_credential_config("github.com"));
         }
+        Ok(cmd)
+    }
+
+    /// Fetches `branch`, which the remote had at `expected`, and returns that
+    /// commit. A shallow checkout gets the commit's parent too, to see what
+    /// it changed.
+    fn fetch_tip(&self, repo: &GithubRepo, branch: &str, expected: &str) -> Result<String> {
+        let shallow = self.git(&["rev-parse", "--is-shallow-repository"])? == "true";
+        let mut cmd = self.remote_cmd(repo)?;
+        cmd.args(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules"]);
+        if shallow {
+            cmd.arg("--depth=2");
+        }
+        cmd.args([REMOTE, &format!("refs/heads/{branch}")]);
+        self.read(cmd, None)?;
+        // FETCH_HEAD is shared with any other fetch in the checkout, and the
+        // branch may have moved since it was listed.
+        let fetched = self.git(&["rev-parse", "--verify", "FETCH_HEAD^0"])?;
+        if fetched != expected {
+            bail!("{branch} changed while mise was reading it; run again");
+        }
+        Ok(fetched)
+    }
+
+    /// The files mise's commit `tip` changed.
+    fn changed_by(&self, tip: &str) -> Result<Vec<String>> {
+        let changed = self.git(&[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            &format!("{tip}^"),
+            tip,
+        ])?;
+        Ok(changed.split_terminator('\0').map(str::to_string).collect())
+    }
+
+    /// Whether `tip` is a commit mise made for `branch`: one parent, and the
+    /// trailers naming the branch and the commit's own tree, which an
+    /// amended commit no longer matches.
+    fn made_by_mise(&self, tip: &str, branch: &str) -> Result<bool> {
+        let shown = self.git(&["show", "-s", "--format=%T %P%n%B", tip])?;
+        let (first, message) = shown.split_once('\n').unwrap_or((&shown, ""));
+        // A root commit has no parent to count.
+        let mut ids = first.split_whitespace();
+        let tree = ids.next().unwrap_or_default();
+        Ok(ids.count() == 1 && has_trailers(message, branch, tree))
+    }
+
+    /// Whether `files`, which mise's commit `tip` changed, are already the
+    /// same in `base`.
+    fn landed(&self, files: &[String], tip: &str, base: &str) -> Result<bool> {
+        if files.is_empty() {
+            return Ok(true);
+        }
+        // Without a diff driver or text conversion from the checkout's
+        // config or attributes, which could call different contents equal.
+        let mut cmd = self.cmd();
+        cmd.args([
+            "--literal-pathspecs",
+            "diff",
+            "--quiet",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            base,
+            tip,
+            "--",
+        ])
+        .args(files);
+        let shown = format!("{cmd:?}");
+        match cmd.output()?.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => bail!("{shown} failed"),
+        }
+    }
+
+    /// The commit `branch` points at on the remote, if it exists there.
+    fn remote_tip(&self, repo: &GithubRepo, branch: &str) -> Result<Option<String>> {
+        let mut cmd = self.remote_cmd(repo)?;
+        let refname = format!("refs/heads/{branch}");
+        cmd.args(["ls-remote", "--quiet", REMOTE, &refname]);
+        let out = self.read(cmd, None)?;
+        Ok(out
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .find(|(_, name)| *name == refname)
+            .map(|(sha, _)| sha.to_string()))
+    }
+
+    /// Force-pushes `commit` to `branch`, which belongs to `mise upgrade --pr`,
+    /// as long as the remote branch is still at `tip` (or still missing).
+    fn push(&self, repo: &GithubRepo, commit: &str, branch: &str, tip: Option<&str>) -> Result<()> {
+        let mut cmd = self.remote_cmd(repo)?;
         cmd.args([
             "push",
-            "--force",
+            &format!(
+                "--force-with-lease=refs/heads/{branch}:{}",
+                tip.unwrap_or_default()
+            ),
             "--quiet",
             REMOTE,
             &format!("{commit}:refs/heads/{branch}"),
@@ -2469,6 +2755,23 @@ mod tests {
             ),
             "Upgrade node to 22.3.0\n\n- node: 20.1.0 -> 22.3.0\n"
         );
+    }
+
+    #[test]
+    fn the_trailers_name_the_branch_and_tree() {
+        let message = with_trailers(
+            "Update GitHub Actions\n\n- a: 1 -> 2\n",
+            "mise/deps-x",
+            "abc",
+        );
+        assert_eq!(
+            message,
+            "Update GitHub Actions\n\n- a: 1 -> 2\n\nMise-Upgrade-Branch: mise/deps-x\nMise-Upgrade-Tree: abc\n"
+        );
+        assert!(has_trailers(&message, "mise/deps-x", "abc"));
+        assert!(!has_trailers(&message, "mise/deps", "abc"));
+        assert!(!has_trailers(&message, "mise/deps-x", "def"));
+        assert!(!has_trailers("fix the build\n", "mise/deps-x", "abc"));
     }
 
     fn planned(name: &str, from: &str, to: &str) -> deps_upgrade::PlannedChange {

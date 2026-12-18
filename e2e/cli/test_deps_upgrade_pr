@@ -28,6 +28,7 @@ LOG = sys.argv[1]
 GIT_ROOT = sys.argv[2]
 PULLS = []
 API = "/api/v3/repos/acme/app/pulls"
+ISSUES = "/api/v3/repos/acme/app/issues/"
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -105,12 +106,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     and base in (None, p["base"]["ref"])
                 ],
             )
+        if self.path.startswith(API + "/"):
+            pull = PULLS[int(self.path.rsplit("/", 1)[1]) - 1]
+            base = pull["base"]["ref"] if isinstance(pull["base"], dict) else pull["base"]
+            count = subprocess.run(
+                ["git", "-C", f"{GIT_ROOT}/acme/app.git", "rev-list", "--count", f"refs/heads/{base}..refs/heads/{pull['head']}"],
+                capture_output=True, text=True,
+            ).stdout.strip()
+            return self.send(200, dict(pull, commits=int(count or 0)))
         self.send(404, {"message": "Not Found"})
 
     def do_POST(self):
         if self.path.startswith("/acme/app.git/"):
             return self.git()
         body = self.record()
+        if self.path.startswith(ISSUES) and self.path.endswith("/comments"):
+            return self.send(201, {"body": body["body"]})
         if self.path != API:
             return self.send(404, {"message": "Not Found"})
         number = len(PULLS) + 1
@@ -142,7 +153,7 @@ _.path = ["./bin"]
 
 [deps.hex.upgrade]
 files = ["mix.lock"]
-run = 'echo bumped >mix.lock && if [ -n "$EDIT_README" ]; then echo changed >>"$MISE_DEPS_ROOT/README.md"; fi && if [ -n "$HIDE_README" ]; then git -C "$MISE_DEPS_ROOT" update-index --assume-unchanged README.md && echo hidden >>"$MISE_DEPS_ROOT/README.md"; fi && if [ -n "$NEW_LOCK" ]; then mkdir -p "$MISE_DEPS_ROOT/sub" && echo new >"$MISE_DEPS_ROOT/sub/mise.lock"; fi'
+run = '[ -n "$NOOP" ] || echo bumped >mix.lock && if [ -n "$EDIT_README" ]; then echo changed >>"$MISE_DEPS_ROOT/README.md"; fi && if [ -n "$HIDE_README" ]; then git -C "$MISE_DEPS_ROOT" update-index --assume-unchanged README.md && echo hidden >>"$MISE_DEPS_ROOT/README.md"; fi && if [ -n "$NEW_LOCK" ]; then mkdir -p "$MISE_DEPS_ROOT/sub" && echo new >"$MISE_DEPS_ROOT/sub/mise.lock"; fi'
 
 [tasks.edit-readme]
 run = "echo verified >>README.md"
@@ -240,6 +251,8 @@ assert "git -C $REMOTE diff --name-only mise/deps-github-actions^ mise/deps-gith
 assert_contains "git -C $REMOTE show mise/deps-github-actions:.github/workflows/ci.yaml" "# v1.3"
 assert "git -C $REMOTE show mise/deps-github-actions:.github/workflows/actions.lock" "relocked"
 assert "git -C $REMOTE log -1 --format=%s mise/deps-github-actions" "Update GitHub Actions"
+assert_contains "git -C $REMOTE log -1 --format=%B mise/deps-github-actions" "Mise-Upgrade-Branch: mise/deps-github-actions"
+assert_contains "git -C $REMOTE log -1 --format=%B mise/deps-github-actions" "Mise-Upgrade-Tree: $(git -C "$REMOTE" rev-parse 'mise/deps-github-actions^{tree}')"
 assert_contains "git -C $REMOTE log -1 --format=%b mise/deps-github-actions" "- owner/test: v1.2 -> bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 assert_contains "cat .github/workflows/ci.yaml" "owner/test@v1.2"
 assert "cat .github/workflows/actions.lock" "old"
@@ -268,12 +281,52 @@ assert "git -C $REMOTE log -1 --format=%s mise/deps-hex" "Update hex dependencie
 assert "cat mix.lock" "start"
 assert_empty "git status --porcelain"
 
-# Nothing to update: no pull request.
+# Commits someone else pushed to an update branch are theirs: mise leaves the
+# branch and its pull request alone instead of force-pushing over them.
+git clone -q "$REMOTE" ../human
+git -C ../human switch -q mise/deps-github-actions
+git -C ../human -c user.name=Human -c user.email=human@example.com commit -q --allow-empty -m "fix the build"
+git -C ../human push -q origin mise/deps-github-actions
+human=$(git -C "$REMOTE" rev-parse mise/deps-github-actions)
+patches_before=$(grep -c '"PATCH"' "$API_LOG")
+assert_contains "mise deps upgrade github-actions --pr 2>&1" "commits mise did not make"
+assert "git -C $REMOTE rev-parse mise/deps-github-actions" "$human"
+assert "grep -c '\"PATCH\"' $API_LOG" "$patches_before"
+assert_empty "git status --porcelain"
+
+# A run that changes nothing leaves a pull request whose updates are not in
+# the checkout open: it may only have been narrower.
+assert_contains "NOOP=1 mise deps upgrade hex --pr 2>&1" "stays open"
+assert_not_contains "cat $API_LOG" '"state": "closed"'
+
+# Having the update in the checkout is not enough: it has to be on the base
+# the pull request targets.
 git -C "$REMOTE" show mise/deps-hex:mix.lock >mix.lock
 git commit -qam "already updated"
-lines_before=$(wc -l <"$API_LOG")
+assert_contains "mise deps upgrade hex --pr 2>&1" "not on main"
+assert_not_contains "cat $API_LOG" '"state": "closed"'
+
+# Once the base has everything a pull request updated, the next run closes
+# it, with a comment saying why.
+git push -q "$REMOTE" HEAD:main
+assert_contains "mise deps upgrade hex --pr 2>&1" "closing pull request #2"
+assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '"state": "closed"'
+assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '/pulls/2'
+assert_contains "tail -1 $API_LOG" '/issues/2/comments'
+assert_contains "tail -1 $API_LOG" "so mise closed it"
 assert_contains "mise deps upgrade hex --pr 2>&1" "changed nothing"
-assert "wc -l <$API_LOG" "$lines_before"
+assert_contains "tail -1 $API_LOG" '"GET"'
+
+# An amended commit keeps mise's message but not its tree, so it is not
+# taken for mise's and is left alone too.
+git -C ../human fetch -q origin
+git -C ../human switch -q mise/deps-hex
+echo amended >../human/mix.lock
+git -C ../human -c user.name=Human -c user.email=human@example.com commit -q -a --amend --no-edit
+git -C ../human push -q -f origin mise/deps-hex
+amended=$(git -C "$REMOTE" rev-parse mise/deps-hex)
+assert_contains "mise deps upgrade hex --pr 2>&1" "commits mise did not make"
+assert "git -C $REMOTE rev-parse mise/deps-hex" "$amended"
 
 # A bump raises the manifest requirement and refreshes the lockfile together,
 # so both go into the pull request.
@@ -297,3 +350,23 @@ assert_contains "grep '\"POST\"' $API_LOG" '| mise-upgrade-fixture | ^1.0.0 | ^2
 assert_contains "cat bump/package.json" '"mise-upgrade-fixture":"^1.0.0"'
 assert_empty "git status --porcelain"
 assert_fake_npm_registry_used mise mise-upgrade-fixture
+
+# Once the bump is in the checkout, the plan is empty, and the run closes the
+# pull request that carried it.
+git -C "$REMOTE" show mise/deps-npm:bump/package.json >bump/package.json
+git -C "$REMOTE" show mise/deps-npm:bump/aube-lock.yaml >bump/aube-lock.yaml
+git commit -qam "bumped"
+git push -q "$REMOTE" HEAD:main
+assert_contains "mise --cd bump deps upgrade npm --bump --minimum-release-age 2021-06-01 --pr 2>&1" "closing pull request #3"
+assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '/pulls/3'
+
+# A pull request made from a checkout ahead of its base also carries those
+# commits, so it stays open even once mise's own change is on the base.
+echo old >mix.lock
+echo ahead >>README.md
+git commit -qam "not on main"
+assert_contains "mise deps upgrade hex --pr --pr-branch mise/deps-ahead" "https://github.example/acme/app/pull/4"
+git fetch -q "$REMOTE" main
+git reset -q --hard FETCH_HEAD
+assert_contains "mise deps upgrade hex --pr --pr-branch mise/deps-ahead 2>&1" "commits besides mise's"
+assert_not_contains "grep '\"PATCH\"' $API_LOG" '/pulls/4'

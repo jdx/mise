@@ -110,7 +110,13 @@ pub(super) struct DepsUpgrade {
     /// it does not own are left out. The tools it runs do not see GitHub token
     /// variables. The checkout is left as it was.
     ///
-    /// Each run force-pushes the branch, replacing whatever is on it.
+    /// A later run force-pushes the branch and updates the pull request. A run
+    /// that changes nothing closes the pull request mise opened once every
+    /// file its commit changed is the same on the base branch, unless the pull
+    /// request also carries commits the base lacks. A branch whose tip
+    /// is not mise's own commit, such as an amend with changed files, is left
+    /// alone until it is deleted. An amend that changes only the message is
+    /// replaced.
     ///
     /// Needs a clean working tree and a GitHub token, as `mise upgrade --pr`
     /// does. Experimental.
@@ -299,8 +305,12 @@ impl DepsUpgrade {
             for change in &plan.changes {
                 miseprintln!("{change}");
             }
-            if plan.changes.is_empty() || self.dry_run {
+            if self.dry_run {
                 return Ok(None);
+            }
+            if plan.changes.is_empty() {
+                // A pull request run still looks for its stale pull request.
+                return Ok(self.pr.then(Upgrades::default));
             }
             let lock = upgrades.locks.remove(0);
             return Ok(Some(Upgrades {
