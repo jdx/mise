@@ -100,7 +100,11 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
         }
         let text = value.as_str();
         if found.name("bare").is_none() && starts_with_templated_path(text) {
-            // `"{{ data_dir }}/ca.key"` is a path, as `"/etc/ca.key"` is
+            // `"{{ data_dir }}/ca.key"` is a path, as `"/etc/ca.key"` is. The
+            // match consumed the quoted span, so judge what is inside it too.
+            if suspicious(text, allowed) {
+                return Scan::Flagged;
+            }
             continue;
         }
         if found.name("bare").is_some() && text.chars().count() < 8 {
@@ -298,6 +302,7 @@ mod tests {
             "token: 'two words here'",
             r#"password: "{{ user }}:hunter2hunter2""#,
             r#"ca_key: "{{ a }}x/abcdefgh""#,
+            r#"ca_key: "{{ d }}/x password: hunter2hunter2""#,
         ] {
             assert!(suspicious(line, &[]), "{line}");
         }
