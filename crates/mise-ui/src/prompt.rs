@@ -236,12 +236,16 @@ pub fn confirm_destructive<S: Into<String>>(message: S, command: &str) -> eyre::
 /// Like [`confirm`] for a caller that treats "no" as "skip this step": a question nobody
 /// could be asked (`prompt = false`) is an error that names `--yes`, not a silent skip.
 pub fn confirm_or_fail<S: Into<String>>(message: S, command: &str) -> eyre::Result<bool> {
+    // `MISE_YES` and the `yes` setting are an answer given in advance, used only when there
+    // is nobody to ask: an attended terminal is still asked, as before. Answering here,
+    // before `confirm`, keeps an approved step from counting as declined.
+    let can_ask = !prompts_disabled() && console::user_attended_stderr() && env::__USAGE.is_none();
+    if !can_ask && mise_settings::Settings::get().yes {
+        return Ok(true);
+    }
     match confirm(message)? {
         Confirmation::Yes => Ok(true),
         Confirmation::No | Confirmation::Unanswered => Ok(false),
-        // `MISE_YES` and the `yes` setting are an answer given in advance, used only when
-        // there is nobody to ask: an attended terminal is still asked, as before
-        Confirmation::Unavailable if mise_settings::Settings::get().yes => Ok(true),
         Confirmation::Unavailable => eyre::bail!(
             "{command} requires confirmation but there was nobody to ask; pass --yes to proceed non-interactively"
         ),
