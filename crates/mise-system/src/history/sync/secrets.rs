@@ -67,6 +67,19 @@ fn starts_with_templated_path(value: &str) -> bool {
         .is_some_and(|(_, after)| after.starts_with('/'))
 }
 
+/// Whether more of the same word follows a quoted value, given the text from its
+/// closing quote on: `"{{ d }}/x"hunter2`. An operator, bracket or comma after
+/// the quote ends the value, as it does after a literal path.
+fn glued_to_value(from_closing_quote: &str) -> bool {
+    from_closing_quote
+        .get(1..)
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|next| {
+            next.is_alphanumeric()
+                || matches!(next, '_' | '-' | '.' | '"' | '\'' | '$' | '`' | '\\')
+        })
+}
+
 /// What `scan` found in a line.
 enum Scan {
     Flagged,
@@ -131,7 +144,7 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
                         && !(structured && matches!(next, ',' | '}' | ']' | ')' | '#'))
                 })
         };
-        if !bare && !continues && starts_with_templated_path(text) {
+        if !bare && starts_with_templated_path(text) && !glued_to_value(&line[value.end()..]) {
             // `"{{ data_dir }}/ca.key"` is a path, as `"/etc/ca.key"` is. A
             // value approved whole stands; otherwise judge what is inside it,
             // which the match consumed.
@@ -308,6 +321,7 @@ mod tests {
             r#"ca_key: "{{ a }}x/abcdefgh""#,
             r#"ca_key: "{{ d }}/x password: hunter2hunter2""#,
             r#"ca_key: "{{ d }}/x"hunter2hunter2"#,
+            r#"ca_key: "{{ d }}/x"'hunter2hunter2'"#,
             r#"ca_key: "{{ d }}/password=example-value""#,
         ] {
             assert!(suspicious(line, &[]), "{line}");
@@ -317,6 +331,9 @@ mod tests {
             "export EDITOR=nvim",
             r#"  ca_key: "{{ data_dir }}/ca.key""#,
             "ssl_key: '{{ data_dir }}/ca.key'",
+            r#"export CA_KEY="{{ d }}/ca.key"&& run"#,
+            r#"x=$(f "ca_key={{ d }}/ca.key")"#,
+            r#"{"ca_key":"{{ d }}/ca.key"}"#,
             "export GITHUB_TOKEN=$(gh auth token)",
             "export API_KEY=$API_KEY_FILE",
             "export API_KEY=",
