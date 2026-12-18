@@ -121,6 +121,10 @@ fn expressions_closed(value: &str) -> bool {
                 chars.next();
                 in_expression = true;
             }
+            // a backslash in a literal escapes the next character
+            (true, Some(_)) if c == '\\' => {
+                chars.next();
+            }
             (true, Some(open)) if c == open => literal = None,
             (true, None) if matches!(c, '"' | '\'' | '`') => literal = Some(c),
             (true, None) if c == '}' && chars.peek() == Some(&'}') => {
@@ -489,6 +493,7 @@ mod tests {
             r#"{{ d }}/{{ p | default(value="production") }}/ca.key"#,
             r#"{{ d }}/{{ p | default(value="{# harmless #}") }}/ca.key"#,
             r#"{{ d | f(a=`x}}y`) }}/ca.key"#,
+            r#"{{ d | default(value="a\"b}}") }}/ca.key"#,
         ] {
             let line = format!(r#"ca_key: "{value}""#);
             assert!(suspicious(&line, &[]), "{line}");
