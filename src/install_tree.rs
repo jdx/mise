@@ -482,7 +482,9 @@ impl Walk<'_> {
             let file_type = meta.file_type();
             if dir == self.root
                 && entry.file_name() == crate::backend::MISE_BINS_DIR
-                && self.root.join(GENERATED_BINS).is_file()
+                && self.rule == Rule::Unix
+                && std::fs::read_to_string(self.root.join(GENERATED_BINS))
+                    .is_ok_and(|marker| marker == GENERATED_BINS_TOKEN)
             {
                 continue;
             }
@@ -601,6 +603,9 @@ fn ensure_case_distinct(records: &[Record]) -> Result<()> {
 /// Marks a `.mise-bins` that mise made for an identity-layout install, so that
 /// the digest leaves it out. Unpacking the artifact does not make one.
 pub(crate) const GENERATED_BINS: &str = ".mise-generated-bins";
+/// What mise writes in [`GENERATED_BINS`]. A file of that name with other
+/// contents came from the artifact and hides nothing.
+pub(crate) const GENERATED_BINS_TOKEN: &str = "mise: .mise-bins made for the identity layout\n";
 
 /// mise's own records of an install at the top of its directory, which an
 /// install writes and `mise lock` does not unpack. Each is named, rather than
@@ -816,7 +821,14 @@ mod tests {
         std::fs::create_dir_all(dir.path().join(".mise-bins")).unwrap();
         symlink(dir.path().join("tool"), dir.path().join(".mise-bins/tool")).unwrap();
         assert_ne!(before, digest(dir.path()).unwrap());
-        write(&dir.path().join(GENERATED_BINS), "", 0o644);
+        // A same-named file from an artifact hides nothing.
+        write(&dir.path().join(GENERATED_BINS), "x", 0o644);
+        assert_ne!(before, digest(dir.path()).unwrap());
+        write(
+            &dir.path().join(GENERATED_BINS),
+            GENERATED_BINS_TOKEN,
+            0o644,
+        );
         assert_eq!(before, digest(dir.path()).unwrap());
     }
 

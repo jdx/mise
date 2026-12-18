@@ -744,7 +744,13 @@ async fn keep_receipt_off_path<B: Backend + ?Sized>(
             .is_ok_and(|paths| paths == [runtime_path.join(MISE_BINS_DIR)]);
     // Marked, so the install-tree digest leaves this directory out: unpacking the
     // artifact for `mise lock` does not make it.
-    if !used || file::write(install_path.join(install_tree::GENERATED_BINS), "").is_err() {
+    if !used
+        || file::write(
+            install_path.join(install_tree::GENERATED_BINS),
+            install_tree::GENERATED_BINS_TOKEN,
+        )
+        .is_err()
+    {
         let _ = file::remove_all(&bins_dir);
     }
 }
