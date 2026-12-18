@@ -1877,9 +1877,12 @@ type TreeEntries = std::sync::Arc<Vec<(String, String, String)>>;
 /// The trees read so far, by repository, commit and directory, so the
 /// directories of a `.github` that are listed one after another share their
 /// parents rather than each reading them again.
-static TREES: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<(String, String, String), TreeEntries>>,
-> = std::sync::LazyLock::new(Default::default);
+static TREES: std::sync::LazyLock<TreeCache> = std::sync::LazyLock::new(Default::default);
+
+/// Repository, commit and directory of a tree.
+type TreeKey = (String, String, String);
+
+type TreeCache = std::sync::Mutex<std::collections::HashMap<TreeKey, TreeEntries>>;
 
 /// The tree of the directory `dir` (named `sha`) of `repo` at `commit`.
 async fn read_tree(
