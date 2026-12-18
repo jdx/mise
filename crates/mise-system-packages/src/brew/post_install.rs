@@ -47,13 +47,12 @@ fn is_no_match_diagnostic(stderr: &str) -> bool {
     stderr.lines().map(str::trim).all(|line| {
         let line = line.to_ascii_lowercase();
         line.is_empty()
-            || [
-                "no matching process",
-                "no process found",
-                "no process killed",
-            ]
-            .iter()
-            .any(|phrase| line.contains(phrase))
+            // macOS killall
+            || line.starts_with("no matching process")
+            // psmisc and BusyBox killall: "<name>: no process found"
+            || ["no process found", "no process killed"]
+                .iter()
+                .any(|msg| line == *msg || line.ends_with(&format!(": {msg}")))
     })
 }
 
@@ -1116,6 +1115,7 @@ mod tests {
             "gpg-agent: no process found",
             "gpg-agent: no process killed",
             "no process found\n",
+            "no process found: no process found",
         ] {
             assert!(is_no_match_diagnostic(ok), "{ok}");
         }
@@ -1123,6 +1123,7 @@ mod tests {
             "kill gpg-agent(123): Operation not permitted",
             "gpg-agent: Operation not permitted",
             "kill gpg-agent(123): Operation not permitted\ngpg-agent: no process found",
+            "no process found(123): Operation not permitted",
         ] {
             assert!(!is_no_match_diagnostic(bad), "{bad}");
         }
