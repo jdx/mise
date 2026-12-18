@@ -286,8 +286,8 @@ fn matches_options(entry: &LockfileTool, request: &ToolRequest) -> bool {
 }
 
 /// Tasks, tool stubs and the Python a pipx tool selects can have their own pins.
-/// Keep entries bound to their requests unless the merge locked the same
-/// selector with the same options itself.
+/// Restore unbound requests and repair partial platform data for the same
+/// variant. Never move a selector back from a newly locked version.
 pub(super) fn preserve_extra_bindings(
     merged_tools: &mut Vec<LockfileTool>,
     existing_tools: Option<&Vec<LockfileTool>>,
@@ -299,29 +299,41 @@ pub(super) fn preserve_extra_bindings(
     let binds = |tool: &LockfileTool, (specifier, options): &ExtraBinding| {
         tool.options == *options && tool.specifiers.contains(specifier)
     };
-    let unlocked: Vec<&ExtraBinding> = selected
+    let unlocked: HashSet<&ExtraBinding> = selected
         .iter()
         .filter(|request| !merged_tools.iter().any(|tool| binds(tool, request)))
         .collect();
-    for existing_tool in existing_tools {
-        let bound: Vec<&ExtraBinding> = unlocked
+    for existing in existing_tools {
+        let shared = merged_tools
+            .iter_mut()
+            .find(|other| other.version == existing.version && other.options == existing.options);
+        let bound: BTreeSet<_> = selected
             .iter()
-            .copied()
-            .filter(|request| binds(existing_tool, request))
+            .filter(|request| binds(existing, request))
+            .filter(|request| {
+                unlocked.contains(request)
+                    || shared.as_ref().is_some_and(|tool| binds(tool, request))
+            })
+            .map(|(specifier, _)| specifier.clone())
             .collect();
         if bound.is_empty() {
             continue;
         }
-        let mut tool = existing_tool.clone();
-        tool.specifiers
-            .retain(|specifier| bound.iter().any(|(selected, _)| selected == specifier));
-        if let Some(shared) = merged_tools
-            .iter_mut()
-            .find(|other| other.version == tool.version && other.options == tool.options)
-        {
-            // A project and a task can select the same row by different names.
-            shared.specifiers.extend(tool.specifiers);
+        if let Some(shared) = shared {
+            shared.specifiers.extend(bound);
+            // A refresh of another variant can strip a platform while leaving
+            // this selector bound. Keep any result for this variant authoritative.
+            for (platform, info) in &existing.platforms {
+                if !shared.unsupported_platforms.contains(platform) {
+                    shared
+                        .platforms
+                        .entry(platform.clone())
+                        .or_insert_with(|| info.clone());
+                }
+            }
         } else {
+            let mut tool = existing.clone();
+            tool.specifiers = bound;
             merged_tools.push(tool);
         }
     }

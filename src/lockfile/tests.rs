@@ -2893,6 +2893,48 @@ fn project_bindings_refresh_only_matching_versions_and_options() {
 }
 
 #[test]
+fn task_variant_repairs_only_missing_platforms() {
+    let artifact = |name: &str| PlatformInfo {
+        url: Some(format!("https://example.invalid/{name}")),
+        ..Default::default()
+    };
+    let mut task = basic_tool("1.0", "github:fixture/tool");
+    task.options.insert("asset_pattern".into(), "task-*".into());
+    task.specifiers.insert("1".into());
+    task.platforms.insert("linux-x64".into(), artifact("task"));
+    task.platforms.insert("macos-arm64".into(), artifact("mac"));
+    let selected = HashSet::from([("1".to_string(), task.options.clone())]);
+    let mut project = task.clone();
+    project
+        .options
+        .insert("asset_pattern".into(), "project-*".into());
+    project.platforms = BTreeMap::from([("linux-x64".into(), artifact("project"))]);
+    let existing = vec![task.clone()];
+    let (mut merged, _) = merge_tool_entries(
+        vec![project.clone()],
+        Some(&existing),
+        &BTreeMap::new(),
+        &[],
+        |_, _| None,
+    )
+    .unwrap();
+    preserve_extra_bindings(&mut merged, Some(&existing), &selected);
+    assert_eq!(merged.len(), 2);
+    assert!(merged.contains(&project));
+    assert!(merged.contains(&task));
+
+    let mut refreshed = task;
+    refreshed
+        .platforms
+        .insert("linux-x64".into(), artifact("fresh"));
+    refreshed.platforms.remove("macos-arm64");
+    refreshed.unsupported_platforms.insert("macos-arm64".into());
+    let mut merged = vec![refreshed.clone()];
+    preserve_extra_bindings(&mut merged, Some(&existing), &selected);
+    assert_eq!(merged, [refreshed]);
+}
+
+#[test]
 fn test_preserve_selected_python_entries_keeps_only_unlocked_selections() {
     let python = |version: &str, specifier: &str| {
         let mut tool = basic_tool(version, "core:python");

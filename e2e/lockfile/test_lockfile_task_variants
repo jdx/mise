@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# A project install refreshes only its own variant of the shared version.
+export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1 MISE_OFFLINE=1
+
+detect_platform
+other=macos-arm64
+if [[ $MISE_PLATFORM == "$other" ]]; then
+  other=linux-x64
+fi
+
+for name in project task; do
+  printf '%s\n' "$name" >"$name"
+done
+cat >mise.toml <<TOML
+[tasks.check]
+tools = { "http:fixture" = { version = "1.0.0", url = "file://$PWD/task", rename_exe = "task" } }
+run = "touch task-ran"
+TOML
+
+assert_succeed "mise lock --platform $MISE_PLATFORM,$other"
+assert "grep -cF '/task\"' mise.lock" "2"
+
+# The project has no prior entry, so only the host platform is fresh.
+cat >>mise.toml <<TOML
+
+[tools]
+"http:fixture" = { version = "1.0.0", url = "file://$PWD/project", rename_exe = "project" }
+TOML
+assert_succeed "mise install"
+assert "grep -cF 'platforms.$MISE_PLATFORM' mise.lock" "2"
+assert "grep -cF '/task\"' mise.lock" "2"
+assert_succeed "mise lock --check --platform $MISE_PLATFORM"
+assert_fail "test -e task-ran"
