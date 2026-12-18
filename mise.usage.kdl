@@ -9638,6 +9638,9 @@ With --pr --dry-run, print the `[upgrade_prs]` groups' pull requests as JSON
 Lists each pull request's group, branch, directory, tools and packages.
 """#
     }
+    flag --upgrade-prs-json help="The `[upgrade_prs]` table a parent run hands to the run it starts in a group's `dir`, so that run keeps the group as the parent read it" hide=#true requires=--pr {
+        arg <JSON>
+    }
     flag --pr-branch help="Branch to push the upgrade to [default: mise/upgrade]" requires=--pr {
         arg <BRANCH>
     }

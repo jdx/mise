@@ -491,44 +491,51 @@ mise upgrade --pr --dry-run --json
   (`branch_prefix` changes the `mise/upgrade-` part), and each group runs from
   the checkout as it was, so the rules above apply to each: later runs update
   the pull request, a group with nothing left to update closes its stale one,
-  and a branch with someone else's commits is left alone.
+  and a branch with someone else's commits is left alone. A group name is
+  letters and digits with a single `.`, `_` or `-` between them.
 - **Providers.** Any key other than the ones below names a provider and lists
   globs of package names. `cargo` and `npm` match the requirements in the
-  manifests, `docker` the image names, and `github-actions` the actions with an
-  update. Other providers (`bundler`, `go`, `uv`, and
-  [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) providers) update
-  their lockfile as a whole, so a group takes them with `["*"]`. Without
-  `bump`, the first group to take all of a provider's packages refreshes the
-  lockfile as `mise deps upgrade` does; a group that takes some of them needs
-  `bump`, or the `cargo`, `bundler` or `go` provider.
+  manifests, `go` the modules `go.mod` requires, `bundler` the gems in
+  `Gemfile.lock`, `docker` the image names, and `github-actions` and a
+  [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider with a
+  `plan` command the packages with an update. `uv` and a provider with a `run`
+  command update their files as a whole, so a group takes them with `["*"]`.
+  Without `bump`, the first group to take all of a provider's packages
+  refreshes the lockfile as `mise deps upgrade` does; a group that takes some
+  of them needs `bump`, or the `cargo`, `bundler` or `go` provider.
 - **Breaking updates.** With `breaking = "separate"`, each package update its
   provider calls breaking, such as a new major Cargo or npm requirement, gets a
-  pull request of its own on `mise/upgrade-<group>-<package>`. Tools are never
-  split: which tool version breaks anything is the backend's business, not a
-  version-number rule. Once a separated update lands or stops being breaking,
-  the next run closes its pull request.
+  pull request of its own on `mise/upgrade-<group>--<provider>-<package>`.
+  Tools are never split: which tool version breaks anything is the backend's
+  business, not a version-number rule. Each run of the group also checks the
+  pull requests on its `--` branches that its plan no longer has: the update
+  landed, stopped being breaking, went to another group, or the group no longer
+  separates them. It closes those that hold only mise's commit and leaves the
+  rest open.
 - **Failures.** A group that fails is reported, the others still run, and the
   command exits non-zero at the end.
 
 Each group takes these keys:
 
-| Key                      | What it does                                                                                                                            |
-| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `tools`, `exclude_tools` | Globs of the tools the group upgrades, as named in `[tools]`                                                                            |
-| `<provider>`             | Globs of that provider's packages, such as `cargo = ["serde*"]`                                                                         |
-| `bump`                   | Upgrade past the configured ranges, as `--bump` does for tools and `mise deps upgrade --bump` for cargo, npm, docker and github-actions |
-| `pin`                    | Write the exact version each tool resolves to; implies `bump` for tools                                                                 |
-| `breaking`               | `"together"` (the default) or `"separate"`                                                                                              |
-| `dir`                    | Run the group in this directory, relative to the config with `[upgrade_prs]`; its tools are those that directory's config declares      |
-| `minimum_release_age`    | Overrides `upgrade_prs.minimum_release_age`                                                                                             |
-| `age_exclude`            | Crates, actions or images exempt from the release age                                                                                   |
-| `exclude_paths`          | Files or directories the docker provider skips                                                                                          |
-| `verify`                 | A task to run before opening the pull request, as `--pr-verify`                                                                         |
+| Key                      | What it does                                                                                                                                      |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tools`, `exclude_tools` | Globs of the tools the group upgrades, as named in `[tools]`                                                                                      |
+| `<provider>`             | Globs of that provider's packages, such as `cargo = ["serde*"]`                                                                                   |
+| `bump`                   | Upgrade past the configured ranges, as `--bump` does for tools and `mise deps upgrade --bump` for cargo, npm, docker and github-actions           |
+| `pin`                    | Write the exact version each tool resolves to; implies `bump` for tools                                                                           |
+| `breaking`               | `"together"` (the default) or `"separate"`                                                                                                        |
+| `dir`                    | Run the group in this directory, relative to the project of the config with `[upgrade_prs]`; its tools are those that directory's config declares |
+| `minimum_release_age`    | Overrides `upgrade_prs.minimum_release_age`                                                                                                       |
+| `age_exclude`            | Crates, actions or images exempt from the release age                                                                                             |
+| `exclude_paths`          | Files or directories the docker provider skips                                                                                                    |
+| `verify`                 | A task to run before opening the pull request, as `--pr-verify`                                                                                   |
 
 The groups set what to upgrade, so `mise upgrade --pr` refuses `--bump`,
 `--deps`, tool names and the other flags a group sets while the config has
 `[upgrade_prs]`. `[skills]` move with the first group that takes a tool. The
-closest config file with an `[upgrade_prs]` table is the one used.
+closest project config file with an `[upgrade_prs]` table is the one used,
+including for a group's `dir`, even when that directory has a table of its
+own; global config cannot declare groups.
 
 ### Pinning a locked version
 

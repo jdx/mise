@@ -308,10 +308,22 @@ struct Requirements {
 impl ProjectLock {
     /// The packages a bump could raise, as `requirements` reads them.
     pub(super) fn requirement_names(&self) -> Result<BTreeSet<String>> {
-        Ok(self.requirements(&[])?.names)
+        Ok(self.requirements_matching(&[], true)?.names)
+    }
+
+    /// Every package the manifests require from a registry, whatever its
+    /// range: the ones a lockfile refresh can move.
+    pub(super) fn dependency_names(&self) -> Result<BTreeSet<String>> {
+        Ok(self.requirements_matching(&[], false)?.names)
     }
 
     fn requirements(&self, selected: &[String]) -> Result<Requirements> {
+        self.requirements_matching(selected, true)
+    }
+
+    /// The requirements in the manifests; with `bumpable`, only those whose
+    /// range a bump knows how to raise.
+    fn requirements_matching(&self, selected: &[String], bumpable: bool) -> Result<Requirements> {
         let cargo = self.provider == "cargo";
         let mut inputs = vec![];
         let mut names = BTreeSet::new();
@@ -338,7 +350,7 @@ impl ProjectLock {
             };
             deps.retain(|dep| {
                 valid_name(&dep.name, cargo)
-                    && simple_range(&dep.current).is_some()
+                    && (!bumpable || simple_range(&dep.current).is_some())
                     && (selected.is_empty() || selected.contains(&dep.name))
             });
             names.extend(deps.iter().map(|d| d.name.clone()));

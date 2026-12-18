@@ -13021,7 +13021,7 @@
                 "default": false
               },
               "breaking": {
-                "description": "\"separate\" opens a pull request of its own, on the <group>-<package> branch, for each package update its provider calls breaking; tools are never split",
+                "description": "\"separate\" opens a pull request of its own, on the <group branch>--<provider>-<package> branch, for each package update its provider calls breaking; tools are never split",
                 "oneOf": [
                   {
                     "type": "string",
@@ -13033,11 +13033,12 @@
                     "description": "each breaking update gets a pull request of its own",
                     "const": "separate"
                   }
-                ]
+                ],
+                "default": "together"
               },
               "dir": {
                 "type": "string",
-                "description": "the directory, relative to the config that declares [upgrade_prs], whose config and dependencies this group upgrades; its tools are those that config declares"
+                "description": "the directory, relative to the project of the config that declares [upgrade_prs], whose config and dependencies this group upgrades; its tools are those that config declares"
               },
               "minimum_release_age": {
                 "type": "string",
@@ -13070,7 +13071,7 @@
             }
           },
           "propertyNames": {
-            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+            "pattern": "^[A-Za-z0-9]+([._-][A-Za-z0-9]+)*$"
           }
         }
       }

@@ -286,6 +286,16 @@ pub(crate) struct Upgrade {
     #[usage(skip)]
     skip_skills: bool,
 
+    /// Fail when a tool could not be checked for updates, as an `[upgrade_prs]`
+    /// group does: its pull request would otherwise look up to date.
+    #[usage(skip)]
+    fail_unchecked: bool,
+
+    /// The `[upgrade_prs]` table a parent run hands to the run it starts in a
+    /// group's `dir`, so that run keeps the group as the parent read it
+    #[usage(long, hide = true, requires = "pr", value_name = "JSON")]
+    upgrade_prs_json: Option<String>,
+
     /// Branch to push the upgrade to [default: mise/upgrade]
     #[usage(long, requires = "pr", value_name = "BRANCH")]
     pr_branch: Option<String>,
@@ -519,6 +529,7 @@ impl Upgrade {
             pin: group.pin,
             minimum_release_age: group.minimum_release_age,
             skip_skills: !group.skills,
+            fail_unchecked: true,
             no_global: true,
             no_prune: true,
             ..Default::default()
@@ -539,6 +550,7 @@ impl Upgrade {
             (self.pr_branch.is_some(), "--pr-branch"),
             (self.pr_title.is_some(), "--pr-title"),
             (self.pr_verify.is_some(), "--pr-verify"),
+            (self.monorepo, "--monorepo"),
         ];
         if let Some((_, flag)) = set.iter().find(|(set, _)| *set) {
             eyre::bail!(
@@ -553,8 +565,11 @@ impl Upgrade {
 
     pub(crate) async fn run(mut self) -> Result<()> {
         if self.pr {
-            let config = Config::get().await?;
-            if let Some(declared) = super::upgrade_groups::declared(&config) {
+            let declared = match self.upgrade_prs_json.take() {
+                Some(json) => Some(super::upgrade_groups::inherited(&json)?),
+                None => super::upgrade_groups::declared(&*Config::get().await?),
+            };
+            if let Some(declared) = declared {
                 self.check_group_flags()?;
                 let args = super::upgrade_groups::Args {
                     groups: std::mem::take(&mut self.group),
@@ -594,6 +609,7 @@ impl Upgrade {
                 defer_lazy: self.defers_missing_lazy(),
                 tools: true,
                 upgrades,
+                retire: false,
             };
             return super::upgrade_pr::run(opts, Box::pin(self.run_tools())).await;
         }
@@ -1115,6 +1131,12 @@ impl Upgrade {
                 .await?;
         }
         checked.warn_unchecked();
+        if self.fail_unchecked && !checked.unchecked.is_empty() {
+            eyre::bail!(
+                "could not check {} for updates",
+                checked.unchecked.iter().unique().join(", ")
+            );
+        }
         if !skills.failed.is_empty() {
             eyre::bail!("could not upgrade skills: {}", skills.failed.join(", "));
         }

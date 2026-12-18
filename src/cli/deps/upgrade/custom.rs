@@ -5,7 +5,7 @@ mod protocol;
 pub(in crate::cli) use plugin::try_upgrade_hook;
 
 use mise_config::deps::DepsUpgradeDecl;
-pub(super) use protocol::Selection;
+pub(super) use protocol::{Planned, Selection};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
@@ -193,6 +193,37 @@ impl Provider {
             Action::Refresh(cmd) => Some(cmd),
             Action::Structured { .. } => None,
         }
+    }
+
+    /// What a structured provider would change for its selection, planned
+    /// from the project's files without writing them. None for a provider
+    /// with a `run` command, which only refreshes.
+    pub(super) fn planned(
+        &self,
+        env: &BTreeMap<String, String>,
+        remove: &BTreeSet<String>,
+    ) -> Result<Option<Vec<Planned>>> {
+        let Action::Structured { plan, .. } = &self.action else {
+            return Ok(None);
+        };
+        for path in &self.files {
+            check_file(&self.root, path)?;
+        }
+        let mut env = env.clone();
+        env.insert(
+            "MISE_DEPS_ROOT".into(),
+            self.root
+                .to_str()
+                .ok_or_else(|| eyre::eyre!("project path is not UTF-8"))?
+                .into(),
+        );
+        // The planner gets its own copy of the files, as it does for a run.
+        let runner = protocol::Runner {
+            work: &self.root,
+            env: &env,
+            remove,
+        };
+        runner.changes(self, plan).map(Some)
     }
 
     pub(super) fn run(

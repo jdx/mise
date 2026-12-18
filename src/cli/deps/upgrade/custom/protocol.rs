@@ -20,6 +20,15 @@ pub(in crate::cli::deps::upgrade) struct Selection {
     pub json: bool,
 }
 
+/// A change a structured provider plans, as a pull request group splits them.
+#[derive(Debug, Clone)]
+pub(in crate::cli::deps::upgrade) struct Planned {
+    pub name: String,
+    pub from: String,
+    pub to: String,
+    pub breaking: bool,
+}
+
 #[derive(Serialize)]
 struct Request<'a> {
     version: u8,
@@ -122,6 +131,45 @@ impl Runner<'_> {
         dry_run: bool,
     ) -> Result<bool> {
         let options = &provider.selection;
+        let request = self.plan(provider, plan)?;
+        if options.json {
+            miseprintln!("{}", serde_json::to_string(&request.changes)?);
+        } else {
+            for change in &request.changes {
+                miseprintln!(
+                    "{}: {} {} -> {}",
+                    change.path.display(),
+                    change.name,
+                    change.from,
+                    change.to
+                );
+            }
+        }
+        if dry_run || request.changes.is_empty() {
+            return Ok(false);
+        }
+        self.invoke(apply, &request, Stdio::inherit())?;
+        Ok(true)
+    }
+
+    /// The changes `provider`'s planner proposes for its selection, as mise
+    /// keeps them, without applying anything.
+    pub(super) fn changes(&self, provider: &Provider, plan: &DepsCommand) -> Result<Vec<Planned>> {
+        Ok(self
+            .plan(provider, plan)?
+            .changes
+            .into_iter()
+            .map(|change| Planned {
+                name: change.name,
+                from: change.from,
+                to: change.to,
+                breaking: change.breaking,
+            })
+            .collect())
+    }
+
+    fn plan<'a>(&self, provider: &'a Provider, plan: &DepsCommand) -> Result<Request<'a>> {
+        let options = &provider.selection;
         let mut request = Request {
             version: 1,
             provider: &provider.name,
@@ -170,23 +218,6 @@ impl Runner<'_> {
         let changes = serde_json::from_reader(output)
             .wrap_err_with(|| format!("invalid upgrade plan from {}", provider.name))?;
         request.select(changes)?;
-        if options.json {
-            miseprintln!("{}", serde_json::to_string(&request.changes)?);
-        } else {
-            for change in &request.changes {
-                miseprintln!(
-                    "{}: {} {} -> {}",
-                    change.path.display(),
-                    change.name,
-                    change.from,
-                    change.to
-                );
-            }
-        }
-        if dry_run || request.changes.is_empty() {
-            return Ok(false);
-        }
-        self.invoke(apply, &request, Stdio::inherit())?;
-        Ok(true)
+        Ok(request)
     }
 }

@@ -212,6 +212,7 @@ impl DepsUpgrade {
             defer_lazy: true,
             tools: false,
             upgrades,
+            retire: false,
         };
         crate::cli::upgrade_pr::run(opts, async { Ok(()) }).await
     }

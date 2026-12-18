@@ -119,6 +119,8 @@ const BODY_MARKER: &str = "<!-- mise upgrade --pr -->";
 /// What mise says when it closes a pull request nothing is left in.
 /// Posted on a pull request mise closes; `{commit}` is the commit it checked.
 const CLOSE_COMMENT: &str = "Every file this pull request changes is already the same on {base} at {commit}, so mise closed it. A later run opens a new pull request when there is something to update.";
+/// Posted on a pull request that a run of its group no longer plans.
+const RETIRE_COMMENT: &str = "mise no longer plans this update on a branch of its own: it is no longer a breaking update, another pull request of the group or another group now takes it, or there is nothing left to update. A later run opens a new pull request when there is something to update.";
 /// The commit trailer that marks a commit as mise's, naming its branch. A
 /// branch whose tip lacks it has someone else's work on it.
 const TRAILER: &str = "Mise-Upgrade-Branch";
@@ -139,6 +141,10 @@ pub(super) struct PrOptions {
     /// dependency updates own go into the pull request.
     pub tools: bool,
     pub upgrades: deps_upgrade::Upgrades,
+    /// The run no longer plans this branch's update, so its pull request
+    /// closes when it has nothing to update even if the update has not
+    /// landed, as long as mise's commit is still all it has.
+    pub retire: bool,
 }
 
 /// One tool whose resolved versions the upgrade changed.
@@ -911,13 +917,14 @@ where
                 None => String::new(),
             };
             let landed = !base.is_empty() && git.landed(&tip_files, tip, &base)?;
-            if !landed {
+            let close = landed || opts.retire;
+            if !close {
                 info!(
                     "{} still has updates that are not on {}, so its pull request stays open",
                     target.branch, target.base
                 );
             }
-            let pull = match landed {
+            let pull = match close {
                 true => repo
                     .open_pull(&target.branch, &target.base)
                     .await?
@@ -953,9 +960,12 @@ where
                 // failed look, since a later run only finds open ones.
                 match unchanged(git) {
                     Ok(true) => {
-                        let body = CLOSE_COMMENT
-                            .replace("{base}", &target.base)
-                            .replace("{commit}", &base);
+                        let body = match landed {
+                            true => CLOSE_COMMENT
+                                .replace("{base}", &target.base)
+                                .replace("{commit}", &base),
+                            false => RETIRE_COMMENT.to_string(),
+                        };
                         repo.comment(pull.number, &body).await?;
                     }
                     Ok(false) => {
