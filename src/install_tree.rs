@@ -485,6 +485,7 @@ impl Walk<'_> {
                 && self.rule == Rule::Unix
                 && std::fs::read_to_string(self.root.join(GENERATED_BINS))
                     .is_ok_and(|marker| marker == GENERATED_BINS_TOKEN)
+                && only_links_to_root_files(&path, self.root)
             {
                 continue;
             }
@@ -638,6 +639,29 @@ fn is_packslip_instance(
         && root
             .join(crate::backend::packslip::STATEMENT_FILE)
             .is_file()
+}
+
+/// Whether every entry of the generated `.mise-bins` at `dir` is a link to the
+/// top-level file of the same name, which the digest records itself. Any other
+/// entry could put something unrecorded on PATH, so it is recorded too.
+fn only_links_to_root_files(dir: &Path, root: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().all(|entry| {
+        let path = entry.path();
+        let Ok(target) = std::fs::read_link(&path) else {
+            return false;
+        };
+        let want = root.join(entry.file_name());
+        let target = if target.is_absolute() {
+            target
+        } else {
+            dir.join(target)
+        };
+        std::fs::canonicalize(&target).ok() == std::fs::canonicalize(&want).ok()
+            && std::fs::symlink_metadata(&want).is_ok_and(|meta| meta.file_type().is_file())
+    })
 }
 
 /// Whether `name`, at the top of an install, is one of mise's records of it.

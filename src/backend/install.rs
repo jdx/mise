@@ -713,8 +713,12 @@ async fn keep_receipt_off_path<B: Backend + ?Sized>(
     if bins_dir.exists() {
         return;
     }
-    let runtime_path = tv.runtime_path();
-    let on_root = |paths: &[PathBuf]| paths.len() == 1 && paths[0] == runtime_path;
+    // The install is already linked by now, so compare where paths lead.
+    let same = |a: &Path, b: &Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    };
+    let on_root = |paths: &[PathBuf]| paths.len() == 1 && same(&paths[0], &install_path);
     match backend.list_bin_paths(&ctx.config, tv).await {
         Ok(paths) if on_root(&paths) => {}
         _ => return,
@@ -741,7 +745,7 @@ async fn keep_receipt_off_path<B: Backend + ?Sized>(
         && backend
             .list_bin_paths(&ctx.config, tv)
             .await
-            .is_ok_and(|paths| paths == [runtime_path.join(MISE_BINS_DIR)]);
+            .is_ok_and(|paths| paths.len() == 1 && same(&paths[0], &bins_dir));
     // Marked, so the install-tree digest leaves this directory out: unpacking the
     // artifact for `mise lock` does not make it.
     if !used
