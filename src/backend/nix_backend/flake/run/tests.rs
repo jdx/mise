@@ -1,3 +1,6 @@
+mod interrupt;
+mod worker;
+
 use super::super::build;
 use super::*;
 use base64::prelude::*;
@@ -9,6 +12,13 @@ use std::os::unix::fs::PermissionsExt;
 
 #[cfg(target_os = "linux")]
 mod reuse;
+
+// Synthetic app fixtures use a single private directory for both locks.
+fn run_app(command: Command, dir: &mut Prefix) -> Result<ExitStatus> {
+    let root = dir.path.parent().unwrap();
+    let guard = roots::NixRoot::test_guard(root, root)?;
+    super::run_app(command, dir, &guard)
+}
 
 fn no_fetch(key: &str) -> io::Result<io::Empty> {
     panic!("unexpected download of {key}")
@@ -144,11 +154,13 @@ fn signed_app_replays_offline_and_rejects_tampering() -> Result<()> {
     let path = &resolved.closure.outputs()["bin"];
     let signed = Cache::signed(path)?;
     let client = &signed.client;
-    let offline = || stage(&resolved, &root, client, true, no_fetch);
+    let offline = || stage(&resolved, &root, client, true, None, no_fetch);
     assert!(offline().is_err());
-    let first = stage(&resolved, &root, client, false, |key| signed.fetch(key))?;
+    let first = stage(&resolved, &root, client, false, None, |key| {
+        signed.fetch(key)
+    })?;
     #[cfg(target_os = "linux")]
-    sandbox_program(&resolved, &root, client, true, no_fetch)?;
+    sandbox_program(&resolved, &root, client, true, None, no_fetch)?;
     let second = offline()?;
     assert_ne!(first.program, second.program);
     check_invocation(first, 0)?;
@@ -168,12 +180,12 @@ fn signed_app_replays_offline_and_rejects_tampering() -> Result<()> {
         let selection = resolve_app(name)?;
         assert_eq!(selection.closure.attribute, attribute);
         assert_eq!(selection.program, resolved.program);
-        check_invocation(stage(&selection, &root, client, true, no_fetch)?, 0)?;
+        check_invocation(stage(&selection, &root, client, true, None, no_fetch)?, 0)?;
     }
     // Reject a missing program after replay has populated the prefix.
     let mut missing = resolve_app(Some("demo"))?;
     missing.program = Some(format!("{path}/missing"));
-    assert!(stage(&missing, &root, client, true, no_fetch).is_err());
+    assert!(stage(&missing, &root, client, true, None, no_fetch).is_err());
     assert_eq!(root.read_dir()?.count(), 2);
     let cache = root.join("runtime");
     let metadata = cache.join(format!(
@@ -188,7 +200,7 @@ fn signed_app_replays_offline_and_rejects_tampering() -> Result<()> {
     assert!(build::realize(&package, "out", &root, client, true, None, no_fetch).is_err());
     fs::write(&metadata, original.replace("Sig: test:", "Sig: untrusted:"))?;
     assert!(offline().is_err());
-    assert!(stage(&resolved, &root, client, false, no_fetch).is_err());
+    assert!(stage(&resolved, &root, client, false, None, no_fetch).is_err());
     assert!(build::realize(&package, "bin", &root, client, false, None, no_fetch).is_err());
     fs::write(&metadata, original)?;
     let object = cache
@@ -217,7 +229,7 @@ fn build_then_run_rechecks_program_and_ignores_modified_destination() -> Result<
     let resolved = resolve_app(Some("demo"))?;
     let signed = Cache::signed(&package.closure.outputs()["bin"])?;
     let client = &signed.client;
-    let offline = || stage(&resolved, &root, client, true, no_fetch);
+    let offline = || stage(&resolved, &root, client, true, None, no_fetch);
     let built = build::realize(&package, "bin", &root, client, false, None, |key| {
         signed.fetch(key)
     })?;
@@ -226,7 +238,7 @@ fn build_then_run_rechecks_program_and_ignores_modified_destination() -> Result<
     fs::set_permissions(&file, fs::Permissions::from_mode(0o700))?;
     fs::write(&file, "tampered")?;
     let invalid = resolve_app(Some("missing"))?;
-    assert!(stage(&invalid, &root, client, true, no_fetch).is_err());
+    assert!(stage(&invalid, &root, client, true, None, no_fetch).is_err());
     check_invocation(offline()?, 0)?;
     let restored = build::realize(&package, "bin", &root, client, true, None, no_fetch);
     if output::retained::supported(built.parent().unwrap()) {
@@ -243,7 +255,7 @@ fn build_then_run_rechecks_program_and_ignores_modified_destination() -> Result<
     Ok(())
 }
 
-fn check_invocation(app: Staged, code: i32) -> Result<()> {
+fn check_invocation(mut app: Staged, code: i32) -> Result<()> {
     let prefix = app.dir.path.clone();
     fs::set_permissions(
         app.program.parent().unwrap(),
@@ -263,21 +275,33 @@ fn check_invocation(app: Staged, code: i32) -> Result<()> {
     // read-only subdirectory without changing the test process's cwd.
     assert!(command.get_current_dir().is_none());
     fs::set_permissions(&cwd, fs::Permissions::from_mode(0o555))?;
-    let result = command.env_clear().current_dir(&cwd).output();
+    use std::io::Read;
+    let (mut stdout, out) = io::pipe()?;
+    let (mut stderr, err) = io::pipe()?;
+    command
+        .env_clear()
+        .current_dir(&cwd)
+        .stdout(out)
+        .stderr(err);
+    let result = run_app(command, &mut app.dir);
     fs::set_permissions(&cwd, fs::Permissions::from_mode(0o700))?;
-    let output = result?;
+    let status = result?;
+    let mut output = Vec::new();
+    stdout.read_to_end(&mut output)?;
+    let mut errors = Vec::new();
+    stderr.read_to_end(&mut errors)?;
     drop(app);
     assert!(!prefix.try_exists()?);
-    assert_eq!(output.status.code(), Some(code));
-    assert_eq!(output.stdout, input.as_bytes());
-    assert_eq!(output.stderr, b"two words; $HOME\n");
+    assert_eq!(status.code(), Some(code));
+    assert_eq!(output, input.as_bytes());
+    assert_eq!(errors, b"two words; $HOME\n");
     assert_eq!(fs::read_dir(cwd)?.count(), 1);
     Ok(())
 }
 
 #[test]
 fn tracked_app_preserves_exit_status_and_arguments() -> Result<()> {
-    let mut command = Command::new("/bin/sh");
+    let mut command = workers::command("/bin/sh");
     command.args([
         "-c",
         r#"test "$1" = 'two words' && exit 42"#,
@@ -289,6 +313,10 @@ fn tracked_app_preserves_exit_status_and_arguments() -> Result<()> {
     let mut dir = Prefix::new(root.path(), &cache.lease)?;
     drop(cache);
     assert_eq!(run_app(command, &mut dir)?.code(), Some(42));
+    let path = dir.path.clone();
+    drop(dir);
+    assert!(!path.exists());
+    assert_eq!(fs::read_dir(root.path().join("runtime/store"))?.count(), 0);
     Ok(())
 }
 
@@ -303,11 +331,20 @@ fn sandbox_receipts_recheck_the_current_program_and_signatures_offline() -> Resu
     let path = &resolved.closure.outputs()["bin"];
     let signed = Cache::signed(path)?;
     let client = &signed.client;
-    assert!(sandbox_program(&resolved, &root, client, true, no_fetch).is_err());
+    assert!(sandbox_program(&resolved, &root, client, true, None, no_fetch).is_err());
     let store = root.join("runtime/store");
-    let (_, lease) = sandbox_program(&resolved, &root, client, false, |key| signed.fetch(key))?;
+    let (_, lease) = sandbox_program(&resolved, &root, client, false, None, |key| {
+        signed.fetch(key)
+    })?;
     let active = lease.before_launch()?;
-    let (_, replay) = sandbox_program(&resolve_app(Some("tool"))?, &root, client, true, no_fetch)?;
+    let (_, replay) = sandbox_program(
+        &resolve_app(Some("tool"))?,
+        &root,
+        client,
+        true,
+        None,
+        no_fetch,
+    )?;
     let reader = fs::File::open(&store)?;
     active.finish()?;
     drop(lease);
@@ -324,12 +361,13 @@ fn sandbox_receipts_recheck_the_current_program_and_signatures_offline() -> Resu
             &root,
             client,
             true,
+            None,
             no_fetch
         )
         .is_err()
     );
-    check_invocation(stage(&resolved, &root, client, true, no_fetch)?, 0)?;
-    assert!(sandbox_program(&resolved, &root, &Client::default(), false, no_fetch).is_err());
+    check_invocation(stage(&resolved, &root, client, true, None, no_fetch)?, 0)?;
+    assert!(sandbox_program(&resolved, &root, &Client::default(), false, None, no_fetch).is_err());
     Ok(())
 }
 
@@ -351,13 +389,13 @@ fn replay_keeps_store_leased_until_command_or_build_finishes() -> Result<()> {
         ));
         Ok(())
     };
-    let mut first = stage(&resolved, &root, &signed.client, false, |key| {
+    let mut first = stage(&resolved, &root, &signed.client, false, None, |key| {
         check_busy().map_err(|e| io::Error::other(e.to_string()))?;
         signed.fetch(key)
     })?;
     check_busy()?;
     let active = first.dir.lease.before_launch()?;
-    let mut second = stage(&resolved, &root, &signed.client, true, no_fetch)?;
+    let mut second = stage(&resolved, &root, &signed.client, true, None, no_fetch)?;
     active.finish()?;
     // Synthetic program rejects the missing arguments. A nonzero exit
     // still confirms completion and releases only this invocation.
@@ -377,4 +415,21 @@ fn replay_keeps_store_leased_until_command_or_build_finishes() -> Result<()> {
     File::open(&path)?.try_lock()?;
     crate::file::remove_all(root)?;
     Ok(())
+}
+
+// A launch error reported before the supervisor's completion byte must not
+// reach the CLI as an exit status, even when the files are kept.
+#[cfg(target_os = "linux")]
+#[test]
+fn launch_errors_are_not_exit_statuses() {
+    use std::os::unix::process::ExitStatusExt;
+    let err = launched(ExitStatus::from_raw(-nix::libc::ENOENT)).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<io::Error>().map(io::Error::kind),
+        Some(io::ErrorKind::NotFound)
+    );
+    assert_eq!(
+        launched(ExitStatus::from_raw(42 << 8)).unwrap().code(),
+        Some(42)
+    );
 }

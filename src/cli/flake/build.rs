@@ -16,20 +16,85 @@ use eyre::Result;
     )
 )]
 pub(super) struct Build {
-    /// Local directory with an optional #name (defaults to the nearest flake)
-    #[usage(value_name = "FLAKE")]
-    reference: Option<String>,
+    #[usage(flatten)]
+    source: super::Source,
 
     /// Select one output instead of the package’s default output
     #[usage(long, value_name = "NAME")]
     output: Option<String>,
 
-    /// On Linux, allow the trusted package builder to run in Bubblewrap
-    /// if the signed cache lacks this output. Dependencies must be cached.
-    /// An initial build requires an online lookup. Repeat with --build-local
-    /// to verify and reuse the same pinned local out build offline.
+    #[usage(flatten)]
+    approvals: Approvals,
+}
+
+/// Builder and input permissions shared by packages and applications.
+#[derive(Debug, usage_rs::Args)]
+pub(super) struct Approvals {
+    /// On Linux, allow the trusted builder to run in Bubblewrap
+    /// if the signed cache lacks this output. Approve missing build inputs separately.
+    /// An initial build requires an online lookup. Repeat with MISE_OFFLINE=1
+    /// and --build-local to verify and reuse the pinned output without a network.
     #[usage(long)]
     build_local: bool,
+
+    /// On Linux, allow one independently verified shallow Git tree with
+    /// --build-local. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI
+    /// for each tree the selection demands (up to 32). All evaluated code
+    /// can read these trees. Repeat the exact grants for offline replay.
+    #[usage(long, value_name = "PIN", requires = "build_local", conflicts = ["public_go_module", "go_vendor", "go_toolchain"])]
+    allow_shallow_git: Vec<String>,
+
+    /// With --build-local, allow this exact public Go module and version
+    /// to be sent to proxy.golang.org for a missing gomod2nix input
+    /// or a missing --go-vendor input (.mod and .zip files).
+    /// Repeat for each public module and repeat the approvals offline.
+    /// Never supply private names. No redirects or fallback to Go or Git.
+    #[usage(long, value_name = "MODULE@VERSION", requires = "build_local")]
+    public_go_module: Vec<String>,
+
+    /// With --go-vendor, approve sending ALL module names and versions in
+    /// the snapshot's root go.sum to proxy.golang.org, including go.mod-only
+    /// entries. Never use this for private modules. First review every line
+    /// of go.sum in the selected flake root. From that directory, run
+    /// sha256sum go.sum and supply its 64 hex digits.
+    /// Repeat that reviewed digest offline. Do not compute it inline or
+    /// combine it with --public-go-module.
+    #[usage(long, value_name = "SHA256", requires = "go_vendor", var_max = 1)]
+    public_go_sum: Vec<String>,
+
+    /// On Linux, allow vendoring only this exact /nix/store/...-go-modules.drv
+    /// after a signed cache 404. Requires --build-local, --go-toolchain and
+    /// either --public-go-module for every version or --public-go-sum.
+    /// Repeat all approvals for offline reuse.
+    #[usage(long, value_name = "DRV", requires = "build_local")]
+    go_vendor: Option<String>,
+
+    /// Authorize the signed Go store path declared by --go-vendor.
+    /// Its bin/go runs offline in Bubblewrap against verified module files.
+    #[usage(long, value_name = "STORE_PATH", requires = "build_local")]
+    go_toolchain: Option<String>,
+
+    /// With --build-local, authorize one trusted dependency builder by its
+    /// full /nix/store/...drv path on a cache 404 for its own output. Repeat
+    /// for each missing build input and repeat offline. Signed outputs still
+    /// require every referenced store path in the signed cache.
+    #[usage(long, value_name = "DRV", requires = "build_local")]
+    build_dependency: Vec<String>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl From<Approvals> for crate::backend::nix_flake::BuildOptions {
+    fn from(args: Approvals) -> Self {
+        Self {
+            build_local: args.build_local,
+            allow_shallow_git: args.allow_shallow_git,
+            public_go_module: args.public_go_module,
+            public_go_sum: args.public_go_sum.into_iter().next(),
+            build_dependency: args.build_dependency,
+            go_vendor: args.go_vendor,
+            go_toolchain: args.go_toolchain,
+        }
+    }
 }
 
 impl Build {
@@ -38,9 +103,9 @@ impl Build {
         let config = crate::config::Config::get().await?;
         let path = crate::backend::nix_flake::build(
             config,
-            self.reference.unwrap_or_default(),
+            self.source.into(),
             self.output,
-            self.build_local,
+            self.approvals.into(),
         )
         .await?;
         miseprintln!("{}", path.display());
@@ -51,4 +116,99 @@ impl Build {
     pub(super) async fn run(self) -> Result<()> {
         eyre::bail!("building Nix flake packages requires Linux or macOS")
     }
+}
+
+#[test]
+fn explicit_go_vendor_flags() {
+    use crate::cli::{Cli, Commands};
+    let argv = [
+        "mise",
+        "flake",
+        "build",
+        ".#demo",
+        "--build-local",
+        "--go-vendor",
+        "vendor.drv",
+        "--go-toolchain",
+        "toolchain",
+        "--public-go-module",
+        "example.org/demo@v1.0.0",
+        "--public-go-module",
+        "example.org/lib@v1.1.0",
+    ]
+    .map(std::ffi::OsStr::new);
+    let Some(Commands::Flake(flake)) = Cli::parse_from_argv(&argv).unwrap().command else {
+        panic!("expected flake");
+    };
+    let super::Command::Build(args) = flake.command else {
+        panic!("expected build");
+    };
+    assert!(args.approvals.build_local);
+    assert_eq!(args.approvals.go_vendor.as_deref(), Some("vendor.drv"));
+    assert_eq!(args.approvals.go_toolchain.as_deref(), Some("toolchain"));
+    assert_eq!(
+        args.approvals.public_go_module,
+        ["example.org/demo@v1.0.0", "example.org/lib@v1.1.0"]
+    );
+}
+
+#[test]
+fn shallow_git_flags_preserve_independent_pins() {
+    use crate::cli::{Cli, Commands};
+    let argv = [
+        "mise",
+        "flake",
+        "build",
+        ".#demo",
+        "--build-local",
+        "--allow-shallow-git",
+        "root=a,url=b,rev=c,lastModified=1,narHash=d=",
+        "--allow-shallow-git",
+        "root=a,url=e,rev=f,lastModified=2,narHash=g=",
+    ]
+    .map(std::ffi::OsStr::new);
+    let Some(Commands::Flake(flake)) = Cli::parse_from_argv(&argv).unwrap().command else {
+        panic!("expected flake")
+    };
+    let super::Command::Build(args) = flake.command else {
+        panic!("expected build")
+    };
+    assert_eq!(
+        args.approvals.allow_shallow_git,
+        [
+            "root=a,url=b,rev=c,lastModified=1,narHash=d=",
+            "root=a,url=e,rev=f,lastModified=2,narHash=g=",
+        ]
+    );
+    assert!(args.approvals.build_local && args.approvals.public_go_module.is_empty());
+}
+
+#[test]
+fn reviewed_sum_option() {
+    use crate::cli::{Cli, Commands};
+    let digest = "a1".repeat(32);
+    let argv = [
+        "mise",
+        "flake",
+        "build",
+        "--build-local",
+        "--go-vendor",
+        "vendor.drv",
+        "--go-toolchain",
+        "tool",
+        "--public-go-sum",
+        &digest,
+    ]
+    .map(std::ffi::OsStr::new);
+    let Some(Commands::Flake(flake)) = Cli::parse_from_argv(&argv).unwrap().command else {
+        panic!("expected flake");
+    };
+    let super::Command::Build(args) = flake.command else {
+        panic!("expected build")
+    };
+    assert_eq!(args.approvals.public_go_sum, [digest.as_str()]);
+    let mut duplicate = argv.to_vec();
+    duplicate.extend_from_slice(&argv[8..]);
+    assert!(Cli::parse_from_argv(&duplicate).is_err());
+    assert!(args.approvals.public_go_module.is_empty());
 }

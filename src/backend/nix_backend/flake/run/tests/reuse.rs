@@ -13,7 +13,7 @@ fn only_builds_reuse_a_signed_output() -> Result<()> {
     let cache = Cache::signed(logical)?;
     let client = &cache.client;
     // An ordinary app receipt has no build hint and must remain readable.
-    let host = stage(&app, &root, client, false, |key| cache.fetch(key))?;
+    let host = stage(&app, &root, client, false, None, |key| cache.fetch(key))?;
     let build = || build::realize(&package, "bin", &root, client, true, None, no_fetch);
     let built = build()?;
     let reused = build()?;
@@ -26,7 +26,7 @@ fn only_builds_reuse_a_signed_output() -> Result<()> {
     } else {
         assert_ne!(built, reused);
     }
-    let second = stage(&app, &root, client, true, no_fetch)?;
+    let second = stage(&app, &root, client, true, None, no_fetch)?;
     assert!(!host.program.starts_with(prefix));
     assert!(!second.program.starts_with(prefix));
     assert_ne!(host.program, second.program);

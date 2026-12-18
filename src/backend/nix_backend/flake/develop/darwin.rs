@@ -1,14 +1,26 @@
 use eyre::{Result, WrapErr};
 use mise_pkg_nix_build::{BuildError, DevShellPlan};
+use mise_pkg_store::source::LargeSource;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{ExitStatus, Output};
 
-pub(super) fn run(plan: &DevShellPlan, root: &Path, args: &[String]) -> Result<ExitStatus> {
+pub(super) fn run(
+    plan: &DevShellPlan,
+    root: &Path,
+    args: &[String],
+    snapshot: Option<(&LargeSource<'_>, &Path)>,
+) -> Result<ExitStatus> {
     let output = with_scratch(root, |scratch| {
-        match plan.run_relocated_trusted(scratch, args) {
+        let result = match snapshot {
+            Some((source, cwd)) => {
+                plan.run_relocated_trusted_in_snapshot(scratch, args, source, cwd)
+            }
+            None => plan.run_relocated_trusted(scratch, args),
+        };
+        match result {
             Ok(output) => Ok(output),
             Err(BuildError::DevShellCleanup(cleanup)) => {
                 // The command may already have finished. Deliver its result
@@ -19,15 +31,27 @@ pub(super) fn run(plan: &DevShellPlan, root: &Path, args: &[String]) -> Result<E
             Err(err) => Err(err.into()),
         }
     })?;
-    forward(output, io::stdout().lock(), io::stderr().lock())
+    Ok(forward(output, io::stdout().lock(), io::stderr().lock()))
 }
 
-fn forward(output: Output, mut stdout: impl Write, mut stderr: impl Write) -> Result<ExitStatus> {
-    stderr.write_all(&output.stderr)?;
-    stderr.flush()?;
-    stdout.write_all(&output.stdout)?;
-    stdout.flush()?;
-    Ok(output.status)
+fn forward(output: Output, stdout: impl Write, stderr: impl Write) -> ExitStatus {
+    fn send(mut stream: impl Write, bytes: &[u8]) -> io::Result<()> {
+        stream.write_all(bytes)?;
+        stream.flush()
+    }
+
+    // The child has finished. Try both streams and release their locks
+    // before logging any delivery errors, keeping the child's status.
+    let err = send(stderr, &output.stderr);
+    let out = send(stdout, &output.stdout);
+    for (name, result) in [("stderr", err), ("stdout", out)] {
+        if let Err(error) = result
+            && error.kind() != io::ErrorKind::BrokenPipe
+        {
+            warn!("failed to forward development command {name}: {error}");
+        }
+    }
+    output.status
 }
 
 // NixRoot keeps the private parent locked against retirement. A killed
@@ -42,7 +66,7 @@ fn with_scratch<T>(root: &Path, run: impl FnOnce(&Path) -> Result<T>) -> Result<
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(root)?
         .keep();
-    debug!("development shell scratch: {}", scratch.display());
+    info!("development shell scratch: {}", scratch.display());
     let result = run(&scratch);
     // The runner removes its own tree. Never recurse into leftovers.
     if let Err(err) = fs::remove_dir(&scratch) {
@@ -68,6 +92,11 @@ mod tests {
             assert_eq!(live.file_name().unwrap().len(), 6);
             let other = with_scratch(&root, |other| {
                 assert_ne!(live, other);
+                let messages = crate::output::tests::STDERR.lock().unwrap();
+                for path in [live, other] {
+                    let notice = format!("development shell scratch: {}", path.display());
+                    assert!(messages.iter().any(|line| line.ends_with(&notice)));
+                }
                 Ok(other.to_owned())
             })?;
             assert!(live.is_dir() && !other.exists());
@@ -80,17 +109,37 @@ mod tests {
     }
 
     #[test]
-    fn forwards_bytes_and_nonzero_status() -> Result<()> {
+    fn forwards_bytes_and_nonzero_status() {
         let output = Output {
             status: ExitStatus::from_raw(42 << 8),
             stdout: vec![0, 255],
             stderr: b"diagnostic".to_vec(),
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let status = forward(output, &mut out, &mut err)?;
+        let status = forward(output, &mut out, &mut err);
         assert_eq!(out, [0, 255]);
         assert_eq!(err, b"diagnostic");
         assert_eq!(status.code(), Some(42));
+    }
+
+    #[test]
+    fn closed_pipe_preserves_status_and_the_other_stream() -> Result<()> {
+        let output = Output {
+            status: ExitStatus::from_raw(42 << 8),
+            stdout: b"result".to_vec(),
+            stderr: b"diagnostic".to_vec(),
+        };
+        let (reader, writer) = io::pipe()?;
+        drop(reader);
+        let mut out = Vec::new();
+        let status = forward(output.clone(), &mut out, &writer);
+        assert_eq!(status.code(), Some(42));
+        assert_eq!(out, b"result");
+
+        let mut err = Vec::new();
+        let status = forward(output, writer, &mut err);
+        assert_eq!(status.code(), Some(42));
+        assert_eq!(err, b"diagnostic");
         Ok(())
     }
 }
