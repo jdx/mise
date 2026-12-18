@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use eyre::{Result, WrapErr, bail, eyre};
+use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -133,7 +134,8 @@ async fn planned_names(
 
 /// The `cargo update` package specs for `names`: a package Cargo.lock holds
 /// at more than one version, such as a parallel release line, is named once
-/// per version, which cargo needs to tell them apart.
+/// per version, and one it holds at the same version from more than one
+/// source once per source, which cargo needs to tell them apart.
 fn cargo_specs(lockfile: &str, names: &[String]) -> Result<Vec<String>> {
     #[derive(Deserialize)]
     struct Lock {
@@ -144,27 +146,35 @@ fn cargo_specs(lockfile: &str, names: &[String]) -> Result<Vec<String>> {
     struct Locked {
         name: String,
         version: String,
+        source: Option<String>,
     }
     let lock: Lock = toml::from_str(lockfile).wrap_err("reading Cargo.lock")?;
     let mut specs = vec![];
     for name in names {
-        let versions = lock
+        let locked = lock
             .package
             .iter()
             .filter(|package| &package.name == name)
-            .map(|package| package.version.as_str())
-            .collect::<BTreeSet<_>>();
-        if versions.len() > 1 {
-            specs.extend(
-                versions
-                    .into_iter()
-                    .map(|version| format!("{name}@{version}")),
-            );
-        } else {
+            .collect_vec();
+        if locked.len() <= 1 {
             specs.push(name.clone());
+            continue;
+        }
+        let versions = locked.iter().map(|package| &package.version).counts();
+        for package in &locked {
+            let version = &package.version;
+            match &package.source {
+                // A git source's fragment is the commit; the spec's is the
+                // package.
+                Some(source) if versions[version] > 1 => {
+                    let source = source.split('#').next().unwrap_or(source);
+                    specs.push(format!("{source}#{name}@{version}"));
+                }
+                _ => specs.push(format!("{name}@{version}")),
+            }
         }
     }
-    Ok(specs)
+    Ok(specs.into_iter().unique().collect())
 }
 
 /// The modules go.mod requires, in `require` lines and blocks.
@@ -189,11 +199,63 @@ fn go_modules(go_mod: &str) -> BTreeSet<String> {
         } else {
             continue;
         };
-        if let Some(module) = entry.split_whitespace().next() {
-            names.insert(module.trim_matches('"').to_string());
+        if let Some(module) = entry.split_whitespace().next().and_then(go_unquote) {
+            names.insert(module);
         }
     }
     names
+}
+
+/// A go.mod token as Go reads it: a quoted path is a Go string literal,
+/// escapes and all, and a backquoted one is raw. None for one Go would reject.
+fn go_unquote(token: &str) -> Option<String> {
+    if let Some(raw) = token.strip_prefix('`') {
+        return raw.strip_suffix('`').map(str::to_string);
+    }
+    let Some(quoted) = token.strip_prefix('"') else {
+        return Some(token.to_string());
+    };
+    let quoted = quoted.strip_suffix('"')?;
+    let mut bytes = vec![];
+    let mut chars = quoted.chars();
+    let digits = |chars: &mut std::str::Chars, n: usize, radix: u32| -> Option<u32> {
+        let digits = chars.by_ref().take(n).collect::<String>();
+        (digits.len() == n).then_some(())?;
+        u32::from_str_radix(&digits, radix).ok()
+    };
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            let mut buf = [0; 4];
+            bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            continue;
+        }
+        let escaped = chars.next()?;
+        let byte = match escaped {
+            'a' => 0x07,
+            'b' => 0x08,
+            'f' => 0x0c,
+            'n' => b'\n',
+            'r' => b'\r',
+            't' => b'\t',
+            'v' => 0x0b,
+            '\\' | '"' => escaped as u8,
+            'x' => u8::try_from(digits(&mut chars, 2, 16)?).ok()?,
+            '0'..='7' => {
+                let rest = digits(&mut chars, 2, 8)?;
+                u8::try_from(escaped.to_digit(8)? * 64 + rest).ok()?
+            }
+            'u' | 'U' => {
+                let n = if escaped == 'u' { 4 } else { 8 };
+                let c = char::from_u32(digits(&mut chars, n, 16)?)?;
+                let mut buf = [0; 4];
+                bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                continue;
+            }
+            _ => return None,
+        };
+        bytes.push(byte);
+    }
+    String::from_utf8(bytes).ok()
 }
 
 /// The gems Gemfile.lock holds: the specs, indented by four spaces, of each
@@ -500,6 +562,8 @@ mod tests {
 go 1.22
 
 require github.com/single/one v1.0.0 // indirect
+require "example.com/\x6fne" v1.0.0
+require `example.com/raw` v1.0.0
 
 require (
 	github.com/foo/bar v1.2.3
@@ -513,6 +577,8 @@ replace github.com/foo/bar => ../bar
         assert_eq!(
             names.into_iter().collect::<Vec<_>>(),
             [
+                "example.com/one",
+                "example.com/raw",
                 "github.com/foo/bar",
                 "github.com/single/one",
                 "golang.org/x/sync"
@@ -542,6 +608,47 @@ version = "2.0.1"
             cargo_specs(lock, &names).unwrap(),
             ["serde", "tera@1.20.0", "tera@2.0.1"]
         );
+    }
+
+    #[test]
+    fn a_package_locked_twice_at_one_version_is_named_by_source() {
+        let lock = r#"
+version = 4
+
+[[package]]
+name = "foo"
+version = "1.2.3"
+source = "git+file:///a?branch=main#0123abc"
+
+[[package]]
+name = "foo"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "foo"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#;
+        assert_eq!(
+            cargo_specs(lock, &["foo".to_string()]).unwrap(),
+            [
+                "git+file:///a?branch=main#foo@1.2.3",
+                "registry+https://github.com/rust-lang/crates.io-index#foo@1.2.3",
+                "foo@2.0.0"
+            ]
+        );
+    }
+
+    #[test]
+    fn go_strings_unquote_as_go_reads_them() {
+        assert_eq!(go_unquote("plain").as_deref(), Some("plain"));
+        assert_eq!(
+            go_unquote(r#""a\x2fb\u00e9\057""#).as_deref(),
+            Some("a/bé/")
+        );
+        assert_eq!(go_unquote(r#""bad\q""#), None);
+        assert_eq!(go_unquote(r#""open"#), None);
     }
 
     #[test]

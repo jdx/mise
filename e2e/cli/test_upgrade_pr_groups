@@ -320,7 +320,7 @@ plug 1.0"
 assert "git -C \"$REMOTE\" show mise/upgrade-mix--mix/plug:mix.exs" "ecto 1.0
 plug 2.0"
 assert "git -C \"$REMOTE\" log -1 --format=%s mise/upgrade-mix--mix/plug" "Update plug"
-assert_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-mix--mix/plug" "Mise-Upgrade-Update: plug -> 2.0 (breaking)
+assert_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-mix--mix/plug" "Mise-Upgrade-Update: plug 1.0 -> 2.0 (breaking)
 Mise-Upgrade-Group: mix
 Mise-Upgrade-Branch: mise/upgrade-mix--mix/plug"
 assert_empty "git status --porcelain"

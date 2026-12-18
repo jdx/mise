@@ -501,8 +501,10 @@ mise upgrade --pr --dry-run --json
   `plan` command the packages with an update. `uv` and a provider with a `run`
   command update their files as a whole, so a group takes them with `["*"]`.
   Without `bump`, the first group to take all of a provider's packages
-  refreshes the lockfile as `mise deps upgrade` does; a group that takes some
-  of them needs `bump`, or the `cargo`, `bundler` or `go` provider. A group
+  refreshes the lockfile as `mise deps upgrade` does. A group that takes only
+  some of them updates just those with `cargo`, `bundler`, `go`,
+  `github-actions`, `docker` and a provider with a `plan` command; `npm`
+  refreshes its lockfile as a whole, so it needs `bump` for that. A group
   with `bump` takes only the `cargo` requirements a bump can raise, and the
   packages a `plan` command updates with a bump, leaving the rest to a later
   group; it takes every `npm` requirement, raising those it can, since npm
@@ -518,12 +520,13 @@ mise upgrade --pr --dry-run --json
   pull requests on its `--` branches that its plan no longer has: the update
   landed, stopped being breaking, went to another group, or the group no longer
   separates them. One whose update landed closes. Before that, one closes
-  only when another of the group's pull requests now carries its breaking update (or,
-  for a split with none, the same version of every update it makes) and published, and it holds only
-  mise's commit for the group; an update the release age holds back, or that
-  went to another group, stays open until it lands, even next to a smaller
-  update of the same package. A branch whose commit mise made for another group is left alone, and
-  a group takes over mise's commit from a run without groups.
+  only when another of the group's pull requests published its breaking update
+  (or, for a split with none, every update it makes) in the same run, from and
+  to the same versions, and it holds only mise's commit for the group. An
+  update the release age holds back, or that went to another group, stays open
+  until it lands, even next to a smaller update of the same package. A branch
+  whose commit mise made for another group is left alone, and a group takes
+  over mise's commit from a run without groups.
 - **Failures.** A group that fails is reported, the others still run, and the
   command exits non-zero at the end.
 

@@ -154,14 +154,14 @@ pub(super) struct PrOptions {
     /// when it has nothing to update even if the update has not landed, as
     /// long as mise's commit for `group` is still all it has.
     pub retire: bool,
-    /// With `retire`, the updates, as package and version, that another pull
-    /// request now carries: one closes before it lands only if these hold
-    /// every breaking update its commit names (or every update, if it names
-    /// none breaking). Empty for any.
-    pub carries: Vec<(String, String)>,
-    /// The package updates, as package, version and whether it is breaking,
+    /// With `retire`, the updates (see `update_id`) the group's other pull
+    /// requests published in this run: one closes before it lands only if
+    /// they hold every breaking update its commit names (or every update, if
+    /// it names none breaking).
+    pub carries: Vec<String>,
+    /// The package updates (see `update_id`), and whether each is breaking,
     /// that a group's commit names, for a later run to compare with `carries`.
-    pub updates: Vec<(String, String, bool)>,
+    pub updates: Vec<(String, bool)>,
     /// The `[upgrade_prs]` group the pull request is for, which its commit
     /// names, so a run of the group retires only its own.
     pub group: Option<String>,
@@ -407,7 +407,9 @@ fn tool_name(tv: &ToolVersion) -> String {
 /// What a run did with its branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Outcome {
-    /// The branch has what the run planned, or there was nothing to update.
+    /// The branch has what the run planned, and its pull request is open.
+    Published,
+    /// There was nothing to publish.
     Done,
     /// The branch has commits mise did not make, so the run left it alone.
     LeftAlone,
@@ -617,9 +619,10 @@ where
             Ok(_) => eyre!(restoring),
         });
     }
-    result.map(|_| match left_alone.get() {
-        true => Outcome::LeftAlone,
-        false => Outcome::Done,
+    result.map(|pr| match (left_alone.get(), pr) {
+        (true, _) => Outcome::LeftAlone,
+        (false, Some(_)) => Outcome::Published,
+        (false, None) => Outcome::Done,
     })
 }
 
@@ -857,10 +860,10 @@ where
         return Ok(None);
     }
     // Only the group's own commit is retired before it lands, and only when
-    // the update it makes is one another pull request now carries.
+    // another pull request of the group published the update it makes.
     let retire = match &tip {
         Some(tip) if opts.retire && owner.is_some() => {
-            opts.carries.is_empty() || carries_its_update(&git.message(tip)?, &opts.carries)
+            carries_its_update(&git.message(tip)?, &opts.carries)
         }
         _ => false,
     };
@@ -1102,9 +1105,9 @@ where
         let updates = opts
             .updates
             .iter()
-            .map(|(name, to, breaking)| {
+            .map(|(update, breaking)| {
                 let breaking = if *breaking { BREAKING_MARK } else { "" };
-                format!("{UPDATE_TRAILER}: {name} -> {to}{breaking}\n")
+                format!("{UPDATE_TRAILER}: {update}{breaking}\n")
             })
             .collect::<String>();
         message = format!(
@@ -1812,13 +1815,31 @@ fn has_trailers(message: &str, branch: &str, tree: &str) -> bool {
     lines.contains(&branch.as_str()) && lines.contains(&tree.as_str())
 }
 
+/// How a group's commit names a package update in its update trailers:
+/// `plug 1.0 -> 2.0`, or `plug -> 2.0` without a version to move from. None
+/// for one that a trailer line cannot hold.
+pub(super) fn update_id(name: &str, from: Option<&str>, to: &str) -> Option<String> {
+    let id = match from {
+        Some(from) => format!("{name} {from} -> {to}"),
+        None => format!("{name} -> {to}"),
+    };
+    (!id.chars().any(char::is_control)).then_some(id)
+}
+
+/// The lines of `message`'s last paragraph, where git reads trailers: a line
+/// in the body that looks like one is not.
+fn trailer_block(message: &str) -> impl Iterator<Item = &str> {
+    let message = message.trim_end();
+    let start = message.rfind("\n\n").map_or(0, |i| i + 2);
+    message[start..].lines().map(str::trim_end)
+}
+
 /// Whether `carried` holds what mise's commit `message` is for: every
 /// breaking update its update trailers name, or, with none breaking, every
-/// update they name. A companion update of the same package is not enough.
-fn carries_its_update(message: &str, carried: &[(String, String)]) -> bool {
-    let named = message
-        .lines()
-        .map(str::trim_end)
+/// update they name, each as many times as it names it. A companion update of
+/// the same package is not enough.
+fn carries_its_update(message: &str, carried: &[String]) -> bool {
+    let named = trailer_block(message)
         .filter_map(|line| line.strip_prefix(UPDATE_TRAILER)?.strip_prefix(": "))
         .map(|update| match update.strip_suffix(BREAKING_MARK) {
             Some(update) => (update, true),
@@ -1831,20 +1852,21 @@ fn carries_its_update(message: &str, carried: &[(String, String)]) -> bool {
         .filter(|(_, b)| *b || !breaking)
         .map(|(update, _)| *update)
         .collect_vec();
-    let carried = carried
-        .iter()
-        .map(|(name, to)| format!("{name} -> {to}"))
-        .collect::<BTreeSet<_>>();
-    !needed.is_empty() && needed.iter().all(|update| carried.contains(*update))
+    let mut carried = carried.iter().map(String::as_str).counts();
+    !needed.is_empty()
+        && needed.iter().all(|update| match carried.get_mut(update) {
+            Some(count) if *count > 0 => {
+                *count -= 1;
+                true
+            }
+            _ => false,
+        })
 }
 
 /// The group `message` names in mise's group trailer.
 fn group_trailer(message: &str) -> Option<&str> {
     let prefix = format!("{GROUP_TRAILER}: ");
-    message
-        .lines()
-        .map(str::trim_end)
-        .find_map(|line| line.strip_prefix(&prefix))
+    trailer_block(message).find_map(|line| line.strip_prefix(&prefix))
 }
 
 /// The message of the commit mise makes: the title and changes, then the
@@ -2929,33 +2951,48 @@ mod tests {
     #[test]
     fn a_group_commit_names_its_group_with_the_other_trailers() {
         let message = with_trailers(
-            "Update plug\n\n- plug: 1 -> 2\n\nMise-Upgrade-Update: plug -> 2 (breaking)\nMise-Upgrade-Update: plug -> 1.5\nMise-Upgrade-Group: mix\n",
+            "Update plug\n\n- plug: 1 -> 2\n\nMise-Upgrade-Update: plug 1 -> 2 (breaking)\nMise-Upgrade-Update: plug 1 -> 1.5\nMise-Upgrade-Group: mix\n",
             "mise/upgrade-mix--mix/plug",
             "abc",
         );
         assert_eq!(
             message,
-            "Update plug\n\n- plug: 1 -> 2\n\nMise-Upgrade-Update: plug -> 2 (breaking)\nMise-Upgrade-Update: plug -> 1.5\nMise-Upgrade-Group: mix\nMise-Upgrade-Branch: mise/upgrade-mix--mix/plug\nMise-Upgrade-Tree: abc\n"
+            "Update plug\n\n- plug: 1 -> 2\n\nMise-Upgrade-Update: plug 1 -> 2 (breaking)\nMise-Upgrade-Update: plug 1 -> 1.5\nMise-Upgrade-Group: mix\nMise-Upgrade-Branch: mise/upgrade-mix--mix/plug\nMise-Upgrade-Tree: abc\n"
         );
         assert!(has_trailers(&message, "mise/upgrade-mix--mix/plug", "abc"));
         assert_eq!(group_trailer(&message), Some("mix"));
-        let plug = |to: &str| [("plug".to_string(), to.to_string())];
-        assert!(carries_its_update(&message, &plug("2")));
-        // The companion update alone does not carry the breaking one.
-        assert!(!carries_its_update(&message, &plug("1.5")));
-        assert!(!carries_its_update(&message, &[("plu".into(), "2".into())]));
-        // Without a breaking update, every update has to be carried.
-        let minor = "Mise-Upgrade-Update: a -> 2\nMise-Upgrade-Update: b -> 3\n";
-        let carried = |names: &[&str]| {
-            names
-                .iter()
-                .map(|n| (n.to_string(), if *n == "a" { "2" } else { "3" }.to_string()))
-                .collect_vec()
-        };
-        assert!(carries_its_update(minor, &carried(&["a", "b"])));
-        assert!(!carries_its_update(minor, &carried(&["a"])));
-        assert!(!carries_its_update("Update a\n", &carried(&["a"])));
         assert_eq!(group_trailer("Update plug\n"), None);
+        // A line in the body is not a trailer.
+        assert_eq!(
+            group_trailer("Update plug\n\nMise-Upgrade-Group: mix\n\nMise-Upgrade-Tree: abc\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_split_retires_only_once_its_updates_are_published_elsewhere() {
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect_vec();
+        let split = "Update plug\n\nMise-Upgrade-Update: plug 1 -> 2 (breaking)\nMise-Upgrade-Update: plug 1 -> 1.5\nMise-Upgrade-Group: mix\n";
+        assert!(carries_its_update(split, &ids(&["plug 1 -> 2"])));
+        // The companion update alone does not carry the breaking one.
+        assert!(!carries_its_update(split, &ids(&["plug 1 -> 1.5"])));
+        assert!(!carries_its_update(split, &ids(&["plu 1 -> 2"])));
+        assert!(!carries_its_update(split, &[]));
+        // Without a breaking update, every update has to be carried, each
+        // as many times as the commit names it.
+        let minor = "Update\n\nMise-Upgrade-Update: a 1 -> 2\nMise-Upgrade-Update: a 1 -> 2\nMise-Upgrade-Update: b -> 3\n";
+        assert!(carries_its_update(
+            minor,
+            &ids(&["a 1 -> 2", "a 1 -> 2", "b -> 3"])
+        ));
+        assert!(!carries_its_update(minor, &ids(&["a 1 -> 2", "b -> 3"])));
+        assert!(!carries_its_update("Update a\n", &ids(&["a 1 -> 2"])));
+        // Only the trailer block names updates.
+        let body = "Update\n\nMise-Upgrade-Update: a 1 -> 2\n\nMise-Upgrade-Group: mix\n";
+        assert!(!carries_its_update(body, &ids(&["a 1 -> 2"])));
+        assert_eq!(update_id("a", Some("1"), "2").as_deref(), Some("a 1 -> 2"));
+        assert_eq!(update_id("a", None, "2").as_deref(), Some("a -> 2"));
+        assert_eq!(update_id("a\nMise-Upgrade-Group: x", None, "2"), None);
     }
 
     #[test]
