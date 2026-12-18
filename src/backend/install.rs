@@ -733,22 +733,19 @@ async fn keep_receipt_off_path<B: Backend + ?Sized>(
                 path.is_file() && file::is_executable(&path)
             })
     };
-    // A later install of the same directory (an always-run postinstall): refresh
-    // the links this step made, so a command the hook added is on PATH too.
+    // A later install of the same directory (an always-run postinstall): link the
+    // commands the hook added. The directory stays as it is otherwise, so a shell
+    // that already holds it on PATH keeps its commands.
     if bins_dir.exists() {
         if install_tree::generated_bins_marked(&install_path) {
-            match top_level() {
-                Some(entries) if only_executables(&entries) => {
-                    for entry in &entries {
-                        let link = bins_dir.join(entry.file_name());
-                        if std::fs::symlink_metadata(&link).is_err() {
-                            let _ = super::mise_bins::link(&entry.path(), &link);
-                        }
-                    }
-                }
-                _ => {
-                    let _ = std::fs::remove_file(install_path.join(install_tree::GENERATED_BINS));
-                    let _ = file::remove_all(&bins_dir);
+            for entry in top_level().into_iter().flatten() {
+                let path = entry.path();
+                let link = bins_dir.join(entry.file_name());
+                if path.is_file()
+                    && file::is_executable(&path)
+                    && std::fs::symlink_metadata(&link).is_err()
+                {
+                    let _ = super::mise_bins::link(&path, &link);
                 }
             }
         }
