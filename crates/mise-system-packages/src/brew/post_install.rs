@@ -448,6 +448,29 @@ impl Context<'_> {
     /// <name>` for `match: "full"`, retried once a second for `attempts`
     /// tries. Unless `must_succeed`, running out of attempts only warns.
     fn terminate_process(&self, step: &Value) -> Result<()> {
+        self.terminate_process_with(
+            step,
+            |command, args, sudo| {
+                if sudo {
+                    mise_ui::sudo::run(command, args, &[])
+                } else {
+                    let mut runner = mise_util::cmd::CmdLineRunner::new(command);
+                    for arg in args {
+                        runner = runner.arg(arg);
+                    }
+                    runner.raw(true).execute()
+                }
+            },
+            std::thread::sleep,
+        )
+    }
+
+    fn terminate_process_with(
+        &self,
+        step: &Value,
+        mut run: impl FnMut(&str, &[String], bool) -> Result<()>,
+        mut sleep: impl FnMut(std::time::Duration),
+    ) -> Result<()> {
         let name = step
             .get("name")
             .and_then(Value::as_str)
@@ -479,21 +502,13 @@ impl Context<'_> {
         }
         let mut last_error = None;
         for attempt in 0..attempts {
-            let result = if sudo {
-                mise_ui::sudo::run(command, &args, &[])
-            } else {
-                let mut runner = mise_util::cmd::CmdLineRunner::new(command);
-                for arg in &args {
-                    runner = runner.arg(arg);
-                }
-                runner.raw(true).execute()
-            };
+            let result = run(command, &args, sudo);
             match result {
                 Ok(()) => return Ok(()),
                 Err(err) => last_error = Some(err),
             }
             if attempt + 1 < attempts {
-                std::thread::sleep(std::time::Duration::from_secs(1));
+                sleep(std::time::Duration::from_secs(1));
             }
         }
         if let Some(message) = step.get("failure_message").and_then(Value::as_str) {
@@ -1030,6 +1045,54 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn terminate_process_runs_the_right_command() {
+        let c = ctx(Path::new("/p/Cellar/demo@4/4.0.3"));
+        let calls = std::cell::RefCell::new(Vec::new());
+        let sleeps = std::cell::Cell::new(0);
+        let run_with = |step: Value, fail_first: usize| {
+            calls.borrow_mut().clear();
+            sleeps.set(0);
+            c.terminate_process_with(
+                &step,
+                |cmd, args, sudo| {
+                    calls
+                        .borrow_mut()
+                        .push((cmd.to_string(), args.to_vec(), sudo));
+                    if calls.borrow().len() <= fail_first {
+                        bail!("failed")
+                    }
+                    Ok(())
+                },
+                |d| {
+                    assert_eq!(d, std::time::Duration::from_secs(1));
+                    sleeps.set(sleeps.get() + 1)
+                },
+            )
+        };
+        run_with(json!({"name": "gpg-agent"}), 0).unwrap();
+        assert_eq!(
+            *calls.borrow(),
+            [("/usr/bin/killall".into(), vec!["gpg-agent".into()], false)]
+        );
+        run_with(json!({"name": "x y", "match": "full", "sudo": true}), 0).unwrap();
+        assert_eq!(
+            *calls.borrow(),
+            [(
+                "/usr/bin/pkill".into(),
+                vec!["-f".into(), "x y".into()],
+                true
+            )]
+        );
+        // retries until it succeeds, sleeping between tries
+        run_with(json!({"name": "a", "attempts": 3}), 2).unwrap();
+        assert_eq!((calls.borrow().len(), sleeps.get()), (3, 2));
+        // exhausted attempts only warn unless must_succeed
+        run_with(json!({"name": "a", "attempts": 2}), 9).unwrap();
+        assert_eq!((calls.borrow().len(), sleeps.get()), (2, 1));
+        assert!(run_with(json!({"name": "a", "attempts": 2, "must_succeed": true}), 9).is_err());
     }
 
     #[test]
