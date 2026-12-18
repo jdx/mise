@@ -28,6 +28,47 @@ fn data_path_fits_exactly_or_links_to_an_owned_short_store() -> Result<()> {
 }
 
 #[test]
+fn evaluated_root_preserves_the_catalog_path_in_either_order() -> Result<()> {
+    for evaluated_first in [true, false] {
+        let tmp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let data = tmp.path().canonicalize()?;
+        let catalog = data.join("nix");
+        let limit = catalog.as_os_str().len();
+        let evaluated = data.join(".mpkg");
+        assert!(evaluated.as_os_str().len() > limit);
+        if evaluated_first {
+            drop(open_root(&evaluated, &data, true)?);
+        }
+        assert!(prefer_data_path(&data, limit));
+        let store = open_root(&catalog, &data, true)?;
+        if !evaluated_first {
+            drop(open_root(&evaluated, &data, true)?);
+        }
+        check_locked_directory(&store, &catalog)?;
+        assert!(prefer_data_path(&data, limit));
+    }
+    Ok(())
+}
+
+#[test]
+fn evaluated_root_does_not_replace_or_authorize_a_foreign_link() -> Result<()> {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let data = tmp.path().canonicalize()?;
+    let foreign = data.join("foreign");
+    fs::create_dir(&foreign)?;
+    symlink(&foreign, data.join("nix"))?;
+    let _guard = open_root(&data.join(".mpkg"), &data, true)?;
+    assert!(!prefer_data_path(&data, usize::MAX));
+    assert_eq!(data.join("nix").read_link()?, foreign);
+    assert!(foreign.read_dir()?.next().is_none());
+    Ok(())
+}
+
+#[test]
 fn only_a_marked_private_store_belongs_to_this_data_directory() -> Result<()> {
     let root = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))

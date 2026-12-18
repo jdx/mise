@@ -1,9 +1,18 @@
 //! Explicit resolution of a local flake. The project is its own source of
 //! truth. Only verified external inputs go into the shared cache.
 mod cache;
+#[cfg(target_os = "linux")]
+mod develop;
 mod inputs;
+mod output;
 mod project;
 mod revision;
+mod run;
+mod runtime;
+
+#[cfg(target_os = "linux")]
+pub use develop::develop;
+pub use run::run;
 
 pub(super) fn fetch_pinned(lock: &str) -> Result<mise_pkg_nix_build::FetchedSources> {
     use sha2::{Digest, Sha256};
@@ -21,7 +30,7 @@ pub(super) fn fetch_pinned(lock: &str) -> Result<mise_pkg_nix_build::FetchedSour
 use crate::config::{Config, Settings, SettingsExt, config_file};
 use crate::dirs;
 use eyre::{Result, WrapErr, ensure, eyre};
-use mise_pkg_nix_build::{Installable, LocalFlake};
+use mise_pkg_nix_build::{Installable, LocalFlake, ResolvedInstallable};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -58,6 +67,28 @@ fn system() -> Result<&'static str> {
 /// Evaluate a trusted local flake on the blocking pool. This never writes
 /// either project lockfile, initializes a store, or invokes project code.
 pub async fn resolve(config: Arc<Config>, reference: String, target: Target) -> Result<Resolution> {
+    evaluate(config, reference, target, |resolved, system, _, _| {
+        let plan = resolved.closure;
+        Ok(Resolution {
+            program: resolved.program,
+            outputs: plan.outputs().clone(),
+            attribute: plan.attribute,
+            system: system.to_string(),
+            drv_path: plan.drv_path,
+            derivations: plan.derivations.len(),
+        })
+    })
+    .await
+}
+
+async fn evaluate<T: Send + 'static>(
+    config: Arc<Config>,
+    reference: String,
+    target: Target,
+    finish: impl FnOnce(ResolvedInstallable, &str, &project::Project, &LocalFlake) -> Result<T>
+    + Send
+    + 'static,
+) -> Result<T> {
     Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
     ensure!(
         !Settings::safe_mode(),
@@ -103,7 +134,7 @@ pub async fn resolve(config: Arc<Config>, reference: String, target: Target) -> 
         };
         let cache_dir = dirs::CACHE.join("nix-inputs");
         ensure!(
-            !crate::file::desymlink_path(&cache_dir).starts_with(&project.root),
+            super::roots::outside_project(&project.root, &cache_dir)?,
             "the flake input cache must be outside the project"
         );
         let cache = cache::Cache::new(cache_dir)?;
@@ -116,15 +147,14 @@ pub async fn resolve(config: Arc<Config>, reference: String, target: Target) -> 
             Target::DevShell => Installable::DevShell((!output.is_empty()).then_some(output)),
         };
         let resolved = root.resolve_installable(&inputs, system, selection)?;
-        let plan = resolved.closure;
-        Ok(Resolution {
-            program: resolved.program,
-            outputs: plan.outputs().clone(),
-            attribute: plan.attribute,
-            system: system.to_string(),
-            drv_path: plan.drv_path,
-            derivations: plan.derivations.len(),
-        })
+        if !resolved.ignored_nix_config.is_empty() {
+            warn!(
+                "Ignored untrusted flake settings {}",
+                resolved.ignored_nix_config.join(", ")
+            );
+        }
+        drop(inputs);
+        finish(resolved, system, &project, &root)
     })
     .await?
 }

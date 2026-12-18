@@ -55,6 +55,20 @@ pub(super) fn client() -> Result<reqwest::Client> {
     })?)
 }
 
+/// Fixed-origin binary cache transport for synchronous mise-pkg callbacks.
+/// Call fetch from a blocking context within the Tokio runtime.
+pub struct NixCache(reqwest::Client);
+
+impl NixCache {
+    pub fn new() -> Result<Self> {
+        Ok(Self(client()?))
+    }
+
+    pub fn fetch(&self, key: &str) -> io::Result<Box<dyn Read>> {
+        download(&self.0, CACHE, key)
+    }
+}
+
 pub(super) fn install(output: &Output, slot: &Path) -> Result<()> {
     output.with_pin(|pin| install_verified(output, slot, pin))
 }
@@ -78,7 +92,7 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
     // TempDir cannot reliably remove those on failure.
     let payload = prefix.keep().join("r");
     fs::DirBuilder::new().mode(0o700).create(&payload)?;
-    let client = client()?;
+    let cache = NixCache::new()?;
     // Only save metadata after verification. Recheck signatures and the
     // root digest even when all the inputs came from the local cache.
     let metadata = root.join(format!("{}.json", output.metadata_key()));
@@ -89,13 +103,11 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
     };
     let fetch = |key: &str| -> io::Result<Reader> {
         if !key.ends_with(".narinfo") {
-            return download(&client, CACHE, key);
+            return cache.fetch(key);
         }
         if !infos.contains_key(key) {
             let mut text = String::new();
-            download(&client, CACHE, key)?
-                .take(65537)
-                .read_to_string(&mut text)?;
+            cache.fetch(key)?.take(65537).read_to_string(&mut text)?;
             infos.insert(key.to_owned(), text);
         }
         Ok(Box::new(Cursor::new(infos[key].clone())))

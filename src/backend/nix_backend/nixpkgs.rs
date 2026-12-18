@@ -31,6 +31,12 @@ pub(crate) fn locked_source(hash: &str) -> Result<Source> {
     Source::configured()?.replay(hash, PINS)
 }
 
+/// Sync can replace a retired pin, but must propagate configuration and
+/// safe-mode errors. Locked replay always requires an authorized source.
+pub(crate) fn can_replay(hash: &str) -> Result<bool> {
+    Ok(Source::configured()?.replay(hash, PINS).is_ok())
+}
+
 impl Source {
     fn configured() -> Result<Self> {
         ensure!(

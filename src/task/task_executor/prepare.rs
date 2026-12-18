@@ -8,7 +8,7 @@ use crate::toolset::env_cache::CachedEnv;
 use eyre::{Result, eyre};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::iter::once;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::{PreparedTaskContext, TaskExecutor, task_env_path};
@@ -42,7 +42,7 @@ impl TaskExecutor {
         &self,
         config: &Arc<Config>,
         task: &Task,
-        package_prefix: Option<&Path>,
+        package_environment: Option<&mise_pkg_core::PackageEnvironment>,
         otel_span_cx: Option<&opentelemetry::trace::SpanContext>,
     ) -> Result<PreparedTaskContext> {
         let mut tools = self.tool.clone();
@@ -276,9 +276,11 @@ impl TaskExecutor {
         // A nested mise inherits task env, including any search paths the
         // task set itself, but must undo our additions to those paths.
         let mut pristine = std::borrow::Cow::Borrowed(&*crate::env::PRISTINE_ENV);
-        for (key, value) in
-            crate::packages::activation::paths_for_child(package_prefix, &mut env, &mut env_remove)?
-        {
+        for (key, value) in crate::packages::activation::paths_for_child(
+            package_environment,
+            &mut env,
+            &mut env_remove,
+        )? {
             if nested_mise_diff_exclude_keys.contains(&key)
                 && let Some(original) = env.get(&key)
             {

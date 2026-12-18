@@ -186,10 +186,10 @@ pub(crate) fn apply_named_template(task: &mut Task, definitions: &TaskDefinition
                     .chain(template.template.packages.keys())
                     .any(|key| {
                         packages.get(key) != template.template.packages.get(key)
-                            && !task.packages.keys().any(|own| {
-                                crate::packages::package_name(own)
-                                    .eq_ignore_ascii_case(crate::packages::package_name(key))
-                            })
+                            && !task
+                                .packages
+                                .keys()
+                                .any(|own| crate::packages::same_declaration(own, key))
                     })
             }) {
                 task.package_overlay_path = Some(template.source.clone());

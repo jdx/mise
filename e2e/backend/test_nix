@@ -146,6 +146,42 @@ assert_fail_contains "MISE_CACHE_DIR=$tree mise cache clear" "Move the managed N
 assert_succeed "test -f '$data/nix/payload'"
 assert_succeed "test -f '$data/child/nix/.mise-data'"
 
+# Evaluated packages always use the short root. Keep DATA/nix available
+# for a catalog output that fits there but cannot fit below a long HOME.
+state=$(dirname "$HOME")
+packages="$state/packages"
+mkdir "$packages"
+printf '[packages]\n"nix:sample" = "2.3"\n' >"$packages/mise.toml"
+assert_succeed "mise -C '$packages' lock"
+for order in first last; do
+  data="$state/d${order:0:1}"
+  home="$state/long-home-for-packages-$order"
+  mkdir -m 700 "$home"
+  managed_env="HOME=$home MISE_DATA_DIR=$data"
+  if [[ $order == first ]]; then
+    assert_fail_contains "$managed_env mise -C '$packages' install --locked" "offline"
+  fi
+  assert_succeed "$managed_env mise install --locked --dry-run"
+  assert_fail_contains "$managed_env mise install --locked" "offline"
+  if [[ $order == last ]]; then
+    assert_fail_contains "$managed_env mise -C '$packages' install --locked" "offline"
+  fi
+  assert_succeed "test ! -L '$data/nix'"
+  assert "cat '$data/nix/.mise-data'" "$data"
+  assert "cat '$home/.mpkg/.mise-data'" "$data"
+done
+
+# A foreign link must neither authorize a store nor get replaced.
+data="$state/ds"
+foreign="$state/foreign"
+home="$state/long-home-for-packages-link"
+mkdir -m 700 "$data" "$foreign" "$home"
+ln -s "$foreign" "$data/nix"
+assert_fail_contains "HOME=$home MISE_DATA_DIR=$data mise -C '$packages' install --locked" "offline"
+assert_fail_contains "HOME=$home MISE_DATA_DIR=$data mise install --locked" "needs a shorter path"
+assert "readlink '$data/nix'" "$foreign"
+assert_empty "ls -A '$foreign'"
+
 # Pause an offline install after it has created its recovery link. Even with
 # an external store, implode must not be able to lock and delete the slot.
 if [[ $MISE_PLATFORM == linux-x64 ]]; then
