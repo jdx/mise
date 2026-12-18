@@ -285,6 +285,12 @@ add() { out="${out:+$out,}$1"; }
 if grep -q '^ecto 1.0$' mix.exs; then
   add '{"name":"ecto","path":"mix.exs","from":"1.0","to":"3.0","published_at":"2025-01-01T00:00:00Z"}'
 fi
+# With PLAN_DRIFT set, each plan counts itself there, and from the call after
+# PLAN_DRIFT_AFTER on it plans a later plug.
+if [ -n "${PLAN_DRIFT:-}" ]; then
+  echo x >>"$PLAN_DRIFT"
+  [ "$(wc -l <"$PLAN_DRIFT")" -gt "$PLAN_DRIFT_AFTER" ] && PLUG_TO=3.0
+fi
 if grep -q '^plug 1.0$' mix.exs; then
   add '{"name":"plug","path":"mix.exs","from":"1.0","to":"'"${PLUG_TO:-2.0}"'","breaking":'"${PLUG_BREAKING:-true}"',"published_at":"2025-01-01T00:00:00Z"}'
 fi
@@ -342,6 +348,12 @@ assert_not_contains "cat \"$API_LOG\"" "no longer plans this update"
 # An apply that leaves a planned change undone fails the group, so plug's own
 # pull request stays open.
 assert_fail_contains "PLUG_SKIP=1 PLUG_BREAKING=false mise upgrade --pr --group mix 2>&1" "applied its update without making plug 1.0 -> 2.0"
+assert_not_contains "cat \"$API_LOG\"" "no longer plans this update"
+assert_empty "git status --porcelain"
+
+# A planner that plans otherwise by the time the update is applied fails the
+# group instead of applying what the pull request would not name.
+assert_fail_contains "PLAN_DRIFT=\"$PWD/../drift\" PLAN_DRIFT_AFTER=1 PLUG_BREAKING=false mise upgrade --pr --group mix 2>&1" "mix now plans other changes than the upgrade group planned"
 assert_not_contains "cat \"$API_LOG\"" "no longer plans this update"
 assert_empty "git status --porcelain"
 

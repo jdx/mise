@@ -265,6 +265,7 @@ impl DepsUpgrade {
                     bump: self.bump,
                     packages: self.package,
                     json: self.json,
+                    expected: None,
                 };
             }
             return Ok(Some(upgrades));

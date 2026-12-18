@@ -18,6 +18,20 @@ pub(in crate::cli::deps::upgrade) struct Selection {
     pub bump: bool,
     pub packages: Vec<String>,
     pub json: bool,
+    /// The changes, as file, package, from and to, that a pull request group
+    /// planned and names: apply runs only if the planner proposes exactly
+    /// these again.
+    pub expected: Option<BTreeSet<(String, String, String, String)>>,
+}
+
+/// A change as `Selection::expected` holds it.
+fn key(path: &Path, name: &str, from: &str, to: &str) -> (String, String, String, String) {
+    (
+        path.to_string_lossy().into_owned(),
+        name.to_string(),
+        from.to_string(),
+        to.to_string(),
+    )
 }
 
 /// A change a structured provider plans, as a pull request group splits them.
@@ -134,6 +148,19 @@ impl Runner<'_> {
     ) -> Result<bool> {
         let options = &provider.selection;
         let request = self.plan(provider, plan)?;
+        if let Some(expected) = &options.expected {
+            let planned = request
+                .changes
+                .iter()
+                .map(|c| key(&c.path, &c.name, &c.from, &c.to))
+                .collect::<BTreeSet<_>>();
+            if &planned != expected {
+                bail!(
+                    "{} now plans other changes than the upgrade group planned, so nothing was applied; run it again",
+                    provider.name
+                );
+            }
+        }
         if options.json {
             miseprintln!("{}", serde_json::to_string(&request.changes)?);
         } else {

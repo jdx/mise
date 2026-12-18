@@ -498,7 +498,9 @@ mise upgrade --pr --dry-run --json
   manifests, `go` the modules `go.mod` requires, `bundler` the gems in
   `Gemfile.lock`, `docker` the image names, and `github-actions` and a
   [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider with a
-  `plan` command the packages with an update. `uv` and a provider with a `run`
+  `plan` command the packages with an update. A `plan` provider's pull request
+  applies exactly what the group planned: if its planner proposes anything
+  else by then, the group fails and applies nothing. `uv` and a provider with a `run`
   command update their files as a whole, so a group takes them with `["*"]`.
   Without `bump`, the first group to take all of a provider's packages
   refreshes the lockfile as `mise deps upgrade` does. A group that takes only
