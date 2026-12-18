@@ -374,6 +374,7 @@ fn update_ids(packages: &[Package]) -> Vec<(String, bool)> {
         .iter()
         .filter_map(|package| {
             let id = super::upgrade_pr::update_id(
+                &package.provider,
                 &package.name,
                 package.from.as_deref(),
                 package.to.as_deref()?,

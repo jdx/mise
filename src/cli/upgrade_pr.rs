@@ -1816,12 +1816,21 @@ fn has_trailers(message: &str, branch: &str, tree: &str) -> bool {
 }
 
 /// How a group's commit names a package update in its update trailers:
-/// `plug 1.0 -> 2.0`, or `plug -> 2.0` without a version to move from. None
-/// for one that a trailer line cannot hold.
-pub(super) fn update_id(name: &str, from: Option<&str>, to: &str) -> Option<String> {
+/// `mix plug 1.0 -> 2.0`, the provider first, or `mix plug -> 2.0` without a
+/// version to move from. None for one that a trailer line cannot hold, or
+/// whose provider is not one word.
+pub(super) fn update_id(
+    provider: &str,
+    name: &str,
+    from: Option<&str>,
+    to: &str,
+) -> Option<String> {
+    if provider.is_empty() || provider.chars().any(char::is_whitespace) {
+        return None;
+    }
     let id = match from {
-        Some(from) => format!("{name} {from} -> {to}"),
-        None => format!("{name} -> {to}"),
+        Some(from) => format!("{provider} {name} {from} -> {to}"),
+        None => format!("{provider} {name} -> {to}"),
     };
     (!id.chars().any(char::is_control)).then_some(id)
 }
@@ -2972,11 +2981,13 @@ mod tests {
     #[test]
     fn a_split_retires_only_once_its_updates_are_published_elsewhere() {
         let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect_vec();
-        let split = "Update plug\n\nMise-Upgrade-Update: plug 1 -> 2 (breaking)\nMise-Upgrade-Update: plug 1 -> 1.5\nMise-Upgrade-Group: mix\n";
-        assert!(carries_its_update(split, &ids(&["plug 1 -> 2"])));
+        let split = "Update plug\n\nMise-Upgrade-Update: mix plug 1 -> 2 (breaking)\nMise-Upgrade-Update: mix plug 1 -> 1.5\nMise-Upgrade-Group: mix\n";
+        assert!(carries_its_update(split, &ids(&["mix plug 1 -> 2"])));
         // The companion update alone does not carry the breaking one.
-        assert!(!carries_its_update(split, &ids(&["plug 1 -> 1.5"])));
-        assert!(!carries_its_update(split, &ids(&["plu 1 -> 2"])));
+        assert!(!carries_its_update(split, &ids(&["mix plug 1 -> 1.5"])));
+        assert!(!carries_its_update(split, &ids(&["mix plu 1 -> 2"])));
+        // Nor does the same update from another provider.
+        assert!(!carries_its_update(split, &ids(&["hex plug 1 -> 2"])));
         assert!(!carries_its_update(split, &[]));
         // Without a breaking update, every update has to be carried, each
         // as many times as the commit names it.
@@ -2990,9 +3001,19 @@ mod tests {
         // Only the trailer block names updates.
         let body = "Update\n\nMise-Upgrade-Update: a 1 -> 2\n\nMise-Upgrade-Group: mix\n";
         assert!(!carries_its_update(body, &ids(&["a 1 -> 2"])));
-        assert_eq!(update_id("a", Some("1"), "2").as_deref(), Some("a 1 -> 2"));
-        assert_eq!(update_id("a", None, "2").as_deref(), Some("a -> 2"));
-        assert_eq!(update_id("a\nMise-Upgrade-Group: x", None, "2"), None);
+        assert_eq!(
+            update_id("cargo", "a", Some("1"), "2").as_deref(),
+            Some("cargo a 1 -> 2")
+        );
+        assert_eq!(
+            update_id("cargo", "a", None, "2").as_deref(),
+            Some("cargo a -> 2")
+        );
+        assert_eq!(
+            update_id("cargo", "a\nMise-Upgrade-Group: x", None, "2"),
+            None
+        );
+        assert_eq!(update_id("my deps", "a", None, "2"), None);
     }
 
     #[test]

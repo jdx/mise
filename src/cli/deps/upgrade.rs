@@ -389,12 +389,7 @@ impl ProjectLock {
                 cmd.args.push(package);
                 continue;
             }
-            if !package
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b'+'))
-                || package.starts_with('-')
-                || package.is_empty()
-            {
+            if !valid_cargo_spec(&package) {
                 bail!("invalid Cargo package spec {package:?}");
             }
             cmd.args.push(format!("--package={package}"));
@@ -1130,4 +1125,28 @@ pub(in crate::cli) async fn run_updates(
         }
     }
     Ok(verified)
+}
+
+/// Whether `spec` is a Cargo package spec mise passes to `cargo update`:
+/// `name` or `name@version`, optionally after the source Cargo.lock names
+/// for it, as in `registry+https://github.com/rust-lang/crates.io-index#foo@1.2.3`.
+fn valid_cargo_spec(spec: &str) -> bool {
+    let (source, package) = match spec.rsplit_once('#') {
+        Some((source, package)) => (Some(source), package),
+        None => (None, spec),
+    };
+    let source_ok = source.is_none_or(|source| {
+        ["registry+", "sparse+", "git+", "path+"]
+            .iter()
+            .any(|kind| source.starts_with(kind))
+            && !source
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || c == '#')
+    });
+    source_ok
+        && !package.is_empty()
+        && !package.starts_with('-')
+        && package
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b'+'))
 }

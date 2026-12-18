@@ -161,6 +161,11 @@ fn cargo_specs(lockfile: &str, names: &[String]) -> Result<Vec<String>> {
             continue;
         }
         let versions = locked.iter().map(|package| &package.version).counts();
+        let sourced = |version: &String| {
+            locked
+                .iter()
+                .any(|package| &package.version == version && package.source.is_some())
+        };
         for package in &locked {
             let version = &package.version;
             match &package.source {
@@ -170,6 +175,10 @@ fn cargo_specs(lockfile: &str, names: &[String]) -> Result<Vec<String>> {
                     let source = source.split('#').next().unwrap_or(source);
                     specs.push(format!("{source}#{name}@{version}"));
                 }
+                // A path package at the same version as one from a source has
+                // nothing for `cargo update` to fetch, and its bare spec would
+                // be ambiguous.
+                None if versions[version] > 1 && sourced(version) => {}
                 _ => specs.push(format!("{name}@{version}")),
             }
         }
@@ -629,6 +638,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 name = "foo"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "foo"
+version = "1.2.3"
 "#;
         assert_eq!(
             cargo_specs(lock, &["foo".to_string()]).unwrap(),
@@ -638,6 +651,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
                 "foo@2.0.0"
             ]
         );
+        // `select` takes every spec it makes, and nothing else with a `#`.
+        for spec in cargo_specs(lock, &["foo".to_string()]).unwrap() {
+            assert!(super::super::valid_cargo_spec(&spec), "{spec}");
+        }
+        for spec in [
+            "-foo",
+            "foo bar",
+            "https://x#foo",
+            "git+x y#foo",
+            "git+x#-foo",
+            "",
+        ] {
+            assert!(!super::super::valid_cargo_spec(spec), "{spec}");
+        }
     }
 
     #[test]
