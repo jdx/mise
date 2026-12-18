@@ -191,20 +191,18 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
         };
         // A templated value approved whole stands, however its inside reads.
         let rest = &line[value.start()..];
-        if !bare
-            && allowed.iter().any(|whole| {
+        let whole = if bare {
+            None
+        } else {
+            allowed.iter().find(|whole| {
                 whole.starts_with("{{")
                     && rest.strip_prefix(whole.as_str()).is_some_and(|after| {
                         after.starts_with(quote) && !glued_to_value(after, structured)
                     })
             })
-        {
-            let whole = allowed
-                .iter()
-                .find(|whole| whole.starts_with("{{") && rest.starts_with(whole.as_str()));
-            if let Some(whole) = whole {
-                covered.push(value.start()..value.start() + whole.len());
-            }
+        };
+        if let Some(whole) = whole {
+            covered.push(value.start()..value.start() + whole.len());
             continue;
         }
         let templated = if bare {
@@ -468,6 +466,14 @@ mod tests {
             let glued = format!(r#"ca_key: "{value}"hunter2hunter2"#);
             assert!(suspicious(&glued, &[value.to_string()]), "{glued}");
         }
+    }
+
+    #[test]
+    fn a_shorter_approved_prefix_does_not_hide_the_complete_entry() {
+        let token = "ghp_000000000000000000000000000000";
+        let value = format!("{{{{ d }}}}/{token}");
+        let line = format!(r#"ca_key: "{value}""#);
+        assert!(!suspicious(&line, &["{{ d }}".to_string(), value]));
     }
 
     #[test]
