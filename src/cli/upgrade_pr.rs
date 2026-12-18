@@ -2237,7 +2237,7 @@ impl GitRepo {
         self.read(cmd, None)?;
         // FETCH_HEAD is shared with any other fetch in the checkout, and the
         // branch may have moved since it was listed.
-        let fetched = self.git(&["rev-parse", "--verify", "FETCH_HEAD^{commit}"])?;
+        let fetched = self.git(&["rev-parse", "--verify", "FETCH_HEAD^0"])?;
         if fetched != expected {
             bail!("{branch} changed while mise was reading it; run again");
         }
