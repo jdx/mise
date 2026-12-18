@@ -131,11 +131,11 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
                         && !(structured && matches!(next, ',' | '}' | ']' | ')' | '#'))
                 })
         };
-        if !bare && starts_with_templated_path(text) {
+        if !bare && !continues && starts_with_templated_path(text) {
             // `"{{ data_dir }}/ca.key"` is a path, as `"/etc/ca.key"` is. A
             // value approved whole stands; otherwise judge what is inside it,
             // which the match consumed.
-            if (approved(text) && !continues) || !suspicious(text, allowed) {
+            if approved(text) || !suspicious(text, allowed) {
                 // judged whole, token formats inside included
                 covered.push(value.range());
             } else {
@@ -307,6 +307,7 @@ mod tests {
             r#"password: "{{ user }}:hunter2hunter2""#,
             r#"ca_key: "{{ a }}x/abcdefgh""#,
             r#"ca_key: "{{ d }}/x password: hunter2hunter2""#,
+            r#"ca_key: "{{ d }}/x"hunter2hunter2"#,
             r#"ca_key: "{{ d }}/password=example-value""#,
         ] {
             assert!(suspicious(line, &[]), "{line}");
