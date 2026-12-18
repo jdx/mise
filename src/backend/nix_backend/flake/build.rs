@@ -101,8 +101,21 @@ pub(super) fn realize<R: Read>(
     Ok(path)
 }
 
+#[cfg(not(target_os = "linux"))]
+fn build_missing<R: Read>(
+    _: &LocalFlake,
+    _: &ResolvedInstallable,
+    _: &str,
+    _: &Client,
+    _: &output::Prefix,
+    _: impl FnMut(&str) -> io::Result<R>,
+) -> Result<mise_pkg::nix::Report> {
+    eyre::bail!("--build-local requires Linux")
+}
+
 // Called only after a confirmed root miss. Keep local objects out of
 // the signed runtime store and release its writer lock before execution.
+#[cfg(target_os = "linux")]
 fn build_missing<R: Read>(
     flake: &LocalFlake,
     resolved: &ResolvedInstallable,
@@ -112,7 +125,6 @@ fn build_missing<R: Read>(
     mut fetch: impl FnMut(&str) -> io::Result<R>,
 ) -> Result<mise_pkg::nix::Report> {
     use mise_pkg_nix_build::{BuildCache, SandboxCheck, check_sandbox};
-    ensure!(cfg!(target_os = "linux"), "--build-local requires Linux");
     ensure!(
         check_sandbox()? == SandboxCheck::Verified,
         "could not verify the Linux build sandbox"
