@@ -483,8 +483,7 @@ impl Walk<'_> {
             if dir == self.root
                 && entry.file_name() == crate::backend::MISE_BINS_DIR
                 && self.rule == Rule::Unix
-                && std::fs::read_to_string(self.root.join(GENERATED_BINS))
-                    .is_ok_and(|marker| marker == GENERATED_BINS_TOKEN)
+                && generated_bins_marked(self.root)
                 && only_links_to_root_files(&path, self.root)
             {
                 continue;
@@ -639,6 +638,14 @@ fn is_packslip_instance(
         && root
             .join(crate::backend::packslip::STATEMENT_FILE)
             .is_file()
+}
+
+/// Whether the install's marker file holds mise's text. Only a regular file is
+/// read: a link or a FIFO could name another file or block the open.
+fn generated_bins_marked(root: &Path) -> bool {
+    let marker = root.join(GENERATED_BINS);
+    std::fs::symlink_metadata(&marker).is_ok_and(|meta| meta.file_type().is_file())
+        && std::fs::read_to_string(&marker).is_ok_and(|text| text == GENERATED_BINS_TOKEN)
 }
 
 /// Whether every entry of the generated `.mise-bins` at `dir` is a link to the
