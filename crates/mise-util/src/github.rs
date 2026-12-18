@@ -1871,6 +1871,62 @@ async fn repo_dir_from_api(url: &str, api_url: &str, repo: &str, path: &str) -> 
     })
 }
 
+/// One directory of the git trees API: each entry's name, mode and sha.
+type TreeEntries = std::sync::Arc<Vec<(String, String, String)>>;
+
+/// The trees read so far, by repository, commit and directory, so the
+/// directories of a `.github` that are listed one after another share their
+/// parents rather than each reading them again.
+static TREES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(String, String, String), TreeEntries>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// The tree of the directory `dir` (named `sha`) of `repo` at `commit`.
+async fn read_tree(
+    api_url: &str,
+    repo: &str,
+    commit: &str,
+    dir: &str,
+    sha: &str,
+) -> Result<TreeEntries> {
+    #[derive(Deserialize)]
+    struct Tree {
+        tree: Vec<TreeEntry>,
+        #[serde(default)]
+        truncated: bool,
+    }
+    #[derive(Deserialize)]
+    struct TreeEntry {
+        path: String,
+        mode: String,
+        sha: String,
+    }
+    let key = (repo.to_string(), commit.to_string(), dir.to_string());
+    if let Some(tree) = TREES.lock().unwrap().get(&key) {
+        return Ok(tree.clone());
+    }
+    let url = format!(
+        "{api_url}/repos/{repo}/git/trees/{}",
+        urlencoding::encode(sha)
+    );
+    let headers = get_headers(&url, api_url)?;
+    let tree: Tree = crate::http::HTTP_FETCH
+        .json_with_headers(url, &headers)
+        .await?;
+    eyre::ensure!(
+        !tree.truncated,
+        "/{dir} in {repo} has more entries than GitHub lists at once"
+    );
+    let tree: TreeEntries = std::sync::Arc::new(
+        tree.tree
+            .into_iter()
+            .map(|e| (e.path, e.mode, e.sha))
+            .collect(),
+    );
+    TREES.lock().unwrap().insert(key, tree.clone());
+    Ok(tree)
+}
+
 /// The contents API lists a symlink or a submodule as a `file`, where
 /// mise-versions says what it is and the fetch leaves both out. So that a
 /// listing from GitHub yields the tree one from mise-versions does, the git
@@ -1884,51 +1940,25 @@ async fn retype_special_entries(
     path: &str,
     dir: &mut RepoDir,
 ) -> Result<()> {
-    #[derive(Deserialize)]
-    struct Tree {
-        tree: Vec<TreeEntry>,
-        #[serde(default)]
-        truncated: bool,
-    }
-    #[derive(Deserialize)]
-    struct TreeEntry {
-        path: String,
-        mode: String,
-        sha: String,
-    }
     let mut sha = commit.to_string();
     let mut walked = String::new();
     let segments = path.split('/').filter(|segment| !segment.is_empty());
     for step in segments.map(Some).chain(std::iter::once(None)) {
-        let url = format!(
-            "{api_url}/repos/{repo}/git/trees/{}",
-            urlencoding::encode(&sha)
-        );
-        let headers = get_headers(&url, api_url)?;
-        let tree: Tree = crate::http::HTTP_FETCH
-            .json_with_headers(url, &headers)
-            .await?;
-        eyre::ensure!(
-            !tree.truncated,
-            "{walked}/ in {repo} has more entries than GitHub lists at once"
-        );
+        let tree = read_tree(api_url, repo, commit, &walked, &sha).await?;
         let Some(segment) = step else {
             retype_by_mode(
                 path,
-                tree.tree.iter().map(|e| {
-                    (
-                        format!("{}{}", walked_prefix(&walked), e.path),
-                        e.mode.as_str(),
-                    )
+                tree.iter().map(|(name, mode, _)| {
+                    (format!("{}{name}", walked_prefix(&walked)), mode.as_str())
                 }),
                 dir,
             );
             return Ok(());
         };
-        let Some(next) = tree.tree.into_iter().find(|e| e.path == segment) else {
+        let Some((_, _, next)) = tree.iter().find(|(name, ..)| name == segment) else {
             bail!("{segment} not found in {repo} at {commit}");
         };
-        sha = next.sha;
+        sha = next.clone();
         walked = format!("{}{segment}", walked_prefix(&walked));
     }
     Ok(())
