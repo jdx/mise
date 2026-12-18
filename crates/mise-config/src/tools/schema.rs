@@ -28,7 +28,10 @@ struct Backend {
 }
 
 /// The backends mise only installs with when `experimental = true`, by `$defs` name.
-const EXPERIMENTAL: &[(&str, Experimental)] = &[("tool_spinel", experimental::SPINEL)];
+const EXPERIMENTAL: &[(&str, Experimental)] = &[
+    ("tool_nix", experimental::NIX),
+    ("tool_spinel", experimental::SPINEL),
+];
 
 impl Backend {
     /// The description, labelled when the backend is experimental.
@@ -99,6 +102,13 @@ const BACKENDS: &[Backend] = &[
         description: "a tool installed with the cargo backend",
         options: &["tool_cargo_options"],
         platforms: Some("tool_cargo_platforms"),
+    },
+    Backend {
+        def: "tool_nix",
+        pattern: "^nix:",
+        description: "a tool installed from the Nix binary cache",
+        options: &[],
+        platforms: None,
     },
     Backend {
         def: "tool_npm",

@@ -2052,6 +2052,11 @@ pub fn identity_scope(tv: &ToolVersion) -> Option<(String, String)> {
 /// recorded for the legacy directory is not the one the request resolves to now
 /// (so it is not what the request means, and installing would not replace it).
 pub fn migration_target(tv: &ToolVersion) -> std::result::Result<PathBuf, String> {
+    // The private prefix records its canonical owner slot. Moving the slot
+    // breaks uninstall, and replacing it strands the old prefix.
+    if tv.ba().full_without_opts().starts_with("nix:") {
+        return Err("uninstall and reinstall the Nix tool to change its layout".into());
+    }
     let mut bare = tv.clone();
     bare.install_path = None;
     if !applies_to(&bare) {
@@ -2541,6 +2546,14 @@ mod tests {
         // A legacy `<tool>/<version>` path is not this function's business.
         assert!(guard_removal(&fx.tool_dir.join("1.2.3")).is_ok());
         let _ = std::fs::remove_dir_all(&stranger);
+    }
+
+    #[test]
+    fn migration_preserves_the_owner_slot_of_a_nix_prefix() {
+        let ba = Arc::new(crate::args::BackendArg::from("nix:jq"));
+        let request = ToolRequest::new(ba, "1.8.2", crate::toolset::ToolSource::Argument).unwrap();
+        let tv = ToolVersion::new(request, "1.8.2".into());
+        assert!(migration_target(&tv).unwrap_err().contains("Nix tool"));
     }
 
     #[test]

@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+
+# Selection and locks need neither a Nix installation nor a running cache.
+export MISE_EXPERIMENTAL=0
+export MISE_LOCKFILE=1
+cat <<'TOML' >mise.toml
+[tools]
+"nix:jq" = "1.8.2"
+TOML
+
+assert_succeed "mise ls"
+assert_fail_contains "MISE_OFFLINE=1 mise install" "the nix backend is experimental"
+
+export MISE_EXPERIMENTAL=1
+detect_platform
+if [[ $MISE_PLATFORM != linux-x64 && $MISE_PLATFORM != macos-arm64 ]]; then
+  assert_fail_contains "MISE_OFFLINE=1 mise install" "no indexed Nix output"
+  exit 0
+fi
+
+assert "MISE_CACHE_DIR=$PWD/cold MISE_OFFLINE=1 mise ls-remote nix:jq" "1.8.2"
+assert "MISE_CACHE_DIR=$PWD/cold MISE_OFFLINE=1 mise latest nix:jq" "1.8.2"
+assert_contains "mise ls-remote nix:jq" "1.8.2"
+# Repeated listings must still respect the experimental gate.
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise ls-remote nix:jq" "the nix backend is experimental"
+assert_fail_contains "MISE_OFFLINE=1 mise install nix:missing@1" "no indexed Nix output"
+if [[ $MISE_PLATFORM == linux-x64 ]]; then
+  assert_contains "mise ls-remote nix:shfmt" "3.14.1"
+else
+  assert_fail_contains "mise ls-remote nix:shfmt" "no indexed Nix output"
+fi
+# Both entries are available offline, and only the native one may install.
+MISE_OFFLINE=1 mise lock --platform linux-x64,macos-arm64
+assert_contains "cat mise.lock" "platforms.linux-x64"
+assert_contains "cat mise.lock" "platforms.macos-arm64"
+assert_contains "cat mise.lock" "https://cache.nixos.org/wm7v59a2lhj1w2k8jz53spcs1iizm9lv.narinfo"
+assert_contains "cat mise.lock" "sha256:57722649279ae2214a30019ca5abd626fe682fe9445f411ecea380053233babb"
+assert_contains "cat mise.lock" "https://cache.nixos.org/m3y7hqmy20nd1ps6qy8410a326255bf0.narinfo"
+assert_contains "cat mise.lock" "sha256:a5eb58bdb04e11ea5282252fa870c658e968b069d8ba739f8f12af201499f292"
+# The default short store requires a trusted parent even under umask 002.
+chmod 700 "$HOME"
+assert_succeed "MISE_OFFLINE=1 mise install --locked --dry-run"
+assert_fail_contains "MISE_SYSTEM_DATA_DIR=$PWD/system MISE_OFFLINE=1 mise install --system nix:jq@1.8.2" "private user install"
+assert_fail_contains "MISE_OFFLINE=1 mise install --shared $PWD/shared nix:jq@1.8.2" "private user install"
+assert_fail_contains "MISE_NIX_ROOT=/nix MISE_OFFLINE=1 mise install --locked" "outside /nix"
+assert_fail_contains "MISE_NIX_ROOT=/very-long-private-installation-path-which-cannot-fit MISE_OFFLINE=1 mise install --locked" "such as /mise"
+# A custom store can serve more than one data directory.
+managed=$(mktemp -d "$(dirname "$HOME")/m.XXXXXX")
+# First-install dry runs must check the prospective store without creating DATA.
+assert_succeed "MISE_DATA_DIR=d MISE_OFFLINE=1 mise install --locked --dry-run"
+assert_directory_not_exists "$PWD/d"
+assert_succeed "MISE_DATA_DIR=$managed/d MISE_OFFLINE=1 mise install --locked --dry-run"
+assert_directory_not_exists "$managed/d"
+assert_fail_contains "MISE_DATA_DIR=$managed/d MISE_DOWNLOADS_DIR=$managed/d/nix MISE_OFFLINE=1 mise install --locked --dry-run" "outside the mise downloads directory"
+assert_directory_not_exists "$managed/d"
+long_data="$managed/a-long-data-directory-that-needs-the-short-store"
+assert_fail_contains "MISE_DATA_DIR=$long_data MISE_DOWNLOADS_DIR=$HOME/.mpkg MISE_OFFLINE=1 mise install --locked --dry-run" "outside the mise downloads directory"
+assert_directory_not_exists "$long_data"
+assert_directory_not_exists "$HOME/.mpkg"
+assert_fail_contains "MISE_DATA_DIR=$managed MISE_NIX_ROOT=$managed/shared MISE_OFFLINE=1 mise install --locked" "outside the mise data directory"
+assert_fail_contains "MISE_DATA_DIR=$managed MISE_NIX_ROOT=$managed/shared mise implode --dry-run" "Move the custom Nix store"
+assert_fail_contains "MISE_CACHE_DIR=$managed MISE_NIX_ROOT=$managed/shared MISE_OFFLINE=1 mise install --locked" "outside the mise cache directory"
+assert_fail_contains "MISE_STATE_DIR=$managed MISE_NIX_ROOT=$managed/shared MISE_OFFLINE=1 mise install --locked" "outside the mise state directory"
+assert_fail_contains "MISE_CONFIG_DIR=$managed MISE_NIX_ROOT=$managed/shared MISE_OFFLINE=1 mise install --locked" "outside the mise config directory"
+assert_fail_contains "MISE_SYSTEM_DATA_DIR=$managed MISE_NIX_ROOT=$managed/shared MISE_OFFLINE=1 mise install --locked" "outside the mise system data directory"
+assert_fail_contains "MISE_DOWNLOADS_DIR=$managed MISE_NIX_ROOT=$managed/shared MISE_OFFLINE=1 mise install --locked" "outside the mise downloads directory"
+assert_fail_contains "MISE_DATA_DIR=$managed MISE_CACHE_DIR=$managed/nix MISE_OFFLINE=1 mise install --locked" "outside the mise cache directory"
+assert_fail_contains "mise link --force nix:jq@1.8.2 $managed" "does not support catalog-managed Nix"
+assert_fail_contains "MISE_NIX_ROOT=/nix MISE_OFFLINE=1 mise install --locked --dry-run" "outside /nix"
+assert_fail_contains "MISE_TASK_CACHE_DIR=$managed MISE_NIX_ROOT=$managed/v2 MISE_OFFLINE=1 mise install --locked --dry-run" "outside the mise cache directory"
+assert_directory_not_exists "$managed/v2"
+# A containing STATE target must check all of DATA before retiring its
+# owned store. A dry run reports the same blockers without touching either.
+tree="$managed/outer"
+data="$tree/data"
+mkdir -p "$data"
+mkdir -m 700 "$data/nix"
+touch "$data/nix/payload"
+preview="MISE_STATE_DIR=$tree MISE_DATA_DIR=$data mise implode --dry-run"
+assert_fail_contains "$preview" "Move the unowned Nix directory"
+printf %s "$(cd "$data" && pwd -P)" >"$data/nix/.mise-data"
+assert_succeed "$preview"
+mkdir -p "$data/child/nix"
+touch "$data/child/nix/.mise-data"
+assert_fail_contains "$preview" "Move the managed Nix store"
+assert_fail_contains "MISE_CACHE_DIR=$tree mise cache clear" "Move the managed Nix store"
+assert_succeed "test -f '$data/nix/payload'"
+assert_succeed "test -f '$data/child/nix/.mise-data'"
+
+# Pause an offline install after it has created its recovery link. Even with
+# an external store, implode must not be able to lock and delete the slot.
+if [[ $MISE_PLATFORM == linux-x64 ]]; then
+  # Whole-cache clear also removes task state and the environment cache.
+  state=$(dirname "$HOME")
+  for cache in task-artifacts env-cache; do
+    assert_fail_contains "MISE_STATE_DIR=$state MISE_DATA_DIR=$state/$cache MISE_OFFLINE=1 mise install --locked --dry-run" "outside the mise cache directory"
+  done
+  root=$(mktemp -d "$(dirname "$HOME")/n.XXXXXXXX")
+  fifo="$root/a5eb58bdb04e11ea5282252fa870c658e968b069d8ba739f8f12af201499f292.json"
+  mkfifo "$fifo"
+  MISE_NIX_ROOT="$root" MISE_OFFLINE=1 mise install --locked >install.log 2>&1 &
+  installer=$!
+  # Opening the writer synchronizes with the reader. Closing it without
+  # writing makes the metadata invalid, so no package is ever installed.
+  timeout 20 bash -c '
+    exec 3>"$1"
+    flock -n -E 42 "$MISE_DATA_DIR" true
+    [[ $? == 42 ]]
+  ' _ "$fifo" || {
+    cat install.log; exit 1
+  }
+  if wait "$installer"; then
+    exit 1
+  fi
+  flock -n "$MISE_DATA_DIR" true
+fi
+sed 's/cache.nixos.org/other.invalid/g' mise.lock >bad.lock
+mv bad.lock mise.lock
+assert_fail_contains "MISE_OFFLINE=1 mise install --locked --dry-run" "must match the Nix catalog checksum"
+
+# A detached slot is enough to exercise hook races without fetching a payload.
+mv mise.lock bad.lock
+export MISE_NIX_ROOT="$managed" MISE_INSTALLS_DIR="$managed-slots" MISE_OFFLINE=1
+slot="$MISE_INSTALLS_DIR/nix-jq/1.8.2"
+mkdir -p "$slot/bin"
+mkdir -m 700 "$managed/ab"
+ln -s "$managed/ab" "$slot/.mise-nix"
+printf %s "$(cd "$slot" && pwd -P)" >"$managed/ab/.owner"
+cat >mise.toml <<'TOML'
+[tools]
+"nix:jq" = { version = "1.8.2", postinstall = { run = 'mv "$MISE_TOOL_INSTALL_PATH/bin" "$MISE_TOOL_INSTALL_PATH/old-bin"', when = "always" } }
+TOML
+assert_fail_contains "mise install" "disappeared before completion"
+mv "$slot/old-bin" "$slot/bin"
+
+# A reinstall from the preuninstall hook must not replace the checked copy.
+cat >mise.toml <<'TOML'
+[tools]
+"nix:jq" = { version = "1.8.2", preuninstall = 'MISE_STATE_DIR="$HOME/alt-state" mise install --force >replacement.log 2>&1 || true' }
+[hooks]
+preuninstall = "touch batch-ran"
+TOML
+assert_fail_contains "MISE_NIX_ROOT=/wrong mise uninstall nix:jq@1.8.2" "original private directory"
+assert_fail "test -e batch-ran"
+assert_succeed "mise uninstall nix:jq@1.8.2"
+assert_succeed "test -f batch-ran"
+assert_contains "cat replacement.log" "already being uninstalled"
+assert_directory_not_exists "$managed/ab"
+
+# Pruning is best effort. A slot whose private root is unavailable must
+# survive, stay out of the batch hook and leave other removals unblocked.
+old="$MISE_INSTALLS_DIR/nix-jq/1.8.1"
+other=$(mktemp -d "$(dirname "$HOME")/o.XXXXXX")
+mkdir -p "$old/bin" "$slot/bin"
+mkdir -m 700 "$other/cd" "$managed/ab"
+ln -s "$other/cd" "$old/.mise-nix"
+ln -s "$managed/ab" "$slot/.mise-nix"
+printf %s "$(cd "$old" && pwd -P)" >"$other/cd/.owner"
+printf %s "$(cd "$slot" && pwd -P)" >"$managed/ab/.owner"
+cat >mise.toml <<'TOML'
+[tools]
+"nix:jq" = "1.8.1"
+[hooks]
+preuninstall = 'echo "$MISE_UNINSTALLED_TOOLS" >batch.json'
+TOML
+export MISE_LOCKFILE=0
+mise upgrade --bump --prune >upgrade.log 2>&1 || {
+  cat upgrade.log; exit 1
+}
+assert_contains "cat upgrade.log" "original private directory"
+assert_contains "cat mise.toml" "1.8.2"
+assert_fail "test -e batch.json"
+assert_directory_exists "$old"
+
+sed -i.bak '/^"nix:jq"/d' mise.toml
+printf '%s\n' 'short = "nix:jq"' 'full = "nix:jq"' >"$MISE_INSTALLS_DIR/nix-jq/.mise.backend.toml"
+receipts="$MISE_STATE_DIR/tool-purgatory.json"
+cat >"$receipts" <<JSON
+{"schema_version":1,"entries":{
+  "blocked":{"install_path":"$old","display":"nix:jq@1.8.1","remove_after":0},
+  "ready":{"install_path":"$slot","display":"nix:jq@1.8.2","remove_after":0}
+}}
+JSON
+mise current >/dev/null
+assert_directory_exists "$old"
+assert_directory_not_exists "$slot"
+assert_contains "cat batch.json" "1.8.2"
+assert_not_contains "cat batch.json" "1.8.1"
+assert "jq '.entries | (keys == [\"blocked\"]) and (.blocked.remove_after > now)' '$receipts'" "true"

@@ -1,0 +1,375 @@
+use crate::dirs;
+use eyre::{Result, WrapErr, ensure};
+use std::fs::{self, File};
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+
+fn open_directory(path: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(path)
+}
+
+fn short_root() -> io::Result<PathBuf> {
+    Ok(dirs::HOME.canonicalize()?.join(".mpkg"))
+}
+
+pub(super) fn private(path: &Path) -> Result<()> {
+    let meta = path.symlink_metadata()?;
+    ensure!(
+        meta.is_dir() && meta.uid() == nix::unistd::geteuid().as_raw() && meta.mode() & 0o077 == 0,
+        "expected a private directory owned by the current user at {}",
+        path.display()
+    );
+    Ok(())
+}
+
+// ELF paths have a fixed byte budget. Keep the short prefix separate from
+// the version slot and shared store, even with a long MISE_DATA_DIR.
+// Two random bytes for the private directory plus "/r" for the
+// relocation target. Its sibling ownership marker survives partial cleanup.
+pub(super) const ID_LEN: usize = 2;
+const PREFIX_LEN: usize = ID_LEN + "/r".len();
+
+// An existing private directory is not by itself evidence that mise owns it.
+// Bind the default root to the data directory so a second mise installation
+// cannot delete the first one's store on implode.
+fn owned_by_mise(root: &Path, data: &Path) -> bool {
+    // A previous implode may have removed the data directory first.
+    let data = match data.canonicalize() {
+        Ok(path) => path,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => crate::file::desymlink_path(data),
+        Err(_) => return false,
+    };
+    let marker = root.join(".mise-data");
+    private(root).is_ok()
+        && marker
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() == data.as_os_str().len() as u64)
+        && fs::read(marker).is_ok_and(|bytes| bytes == data.as_os_str().as_bytes())
+}
+
+// Another process can retire and recreate the path between open and lock.
+fn check_locked_directory(directory: &File, path: &Path) -> Result<()> {
+    let held = directory.metadata()?;
+    let current = path.symlink_metadata()?;
+    ensure!(
+        (held.dev(), held.ino()) == (current.dev(), current.ino()),
+        "the Nix store changed, leaving {} untouched",
+        path.display()
+    );
+    Ok(())
+}
+
+mod removal;
+pub use removal::NixStoreRemoval;
+
+fn validate_spelling(path: &Path) -> Result<()> {
+    ensure!(
+        path.is_absolute()
+            && path.parent().is_some()
+            && !path.starts_with("/nix")
+            && path.components().all(|part| matches!(
+                part,
+                std::path::Component::RootDir | std::path::Component::Normal(_)
+            ))
+            && path
+                .as_os_str()
+                .as_bytes()
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || b"/._-+".contains(b)),
+        "MISE_NIX_ROOT must be an absolute directory outside /nix with no spaces or special characters"
+    );
+    Ok(())
+}
+
+pub(super) fn validate_root(path: &Path) -> Result<()> {
+    ensure!(
+        resolve_root(path)? == path,
+        "Nix store path must use resolved parents"
+    );
+    Ok(())
+}
+
+// Resolve only parent aliases. Check ownership even for links in sticky
+// directories and check every intermediate path before following the next
+// link. Use the resolved spelling for relocation, locking and cleanup.
+fn resolve_root(path: &Path) -> Result<PathBuf> {
+    let mut path: PathBuf = path.components().collect();
+    for _ in 0..40 {
+        validate_spelling(&path)?;
+        let mut expanded = None;
+        for parent in path
+            .ancestors()
+            .skip(1)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            let meta = parent.symlink_metadata().wrap_err_with(|| {
+                format!(
+                    "MISE_NIX_ROOT requires an existing parent directory at {}",
+                    parent.display()
+                )
+            })?;
+            ensure!(
+                meta.uid() == nix::unistd::geteuid().as_raw() || meta.uid() == 0,
+                "untrusted Nix parent {}",
+                parent.display()
+            );
+            if meta.is_symlink() {
+                expanded = Some(
+                    parent
+                        .parent()
+                        .ok_or_else(|| eyre::eyre!("invalid root directory"))?
+                        .join(parent.read_link()?)
+                        .join(path.strip_prefix(parent)?),
+                );
+                break;
+            }
+            ensure!(
+                meta.is_dir() && (meta.mode() & 0o022 == 0 || meta.mode() & 0o1000 != 0),
+                "untrusted Nix parent {}",
+                parent.display()
+            );
+        }
+        match expanded {
+            Some(next) => path = next,
+            None => return Ok(path),
+        }
+    }
+    eyre::bail!("too many symbolic links in MISE_NIX_ROOT")
+}
+
+// The data path is also the public location for the short store. Never take
+// an arbitrary symlink target from that location as an installation root.
+fn prefer_data_path(data: &Path, limit: usize) -> bool {
+    let path = data.join("nix");
+    path.as_os_str().len() <= limit && validate_root(&path).is_ok() && !path.is_symlink()
+}
+
+fn check_existing(path: &Path, data: &Path, custom: bool) -> Result<()> {
+    private(path)?;
+    let marked = match path.join(".mise-data").symlink_metadata() {
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(
+        (custom && !marked) || owned_by_mise(path, data),
+        "{} is not owned by this mise installation. Set MISE_NIX_ROOT to a dedicated private directory",
+        path.display()
+    );
+    Ok(())
+}
+
+pub(super) fn prepare_data() -> Result<()> {
+    // Prepare the same data directory mise uses for the install slot.
+    // A restrictive mode also keeps fresh parent directories usable under umask 002.
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(*dirs::DATA)?;
+    Ok(())
+}
+
+// prepare_data creates missing directories with mode 0700. In a dry run,
+// check the existing parents and budget the entire resolved store path.
+// A dangling link must fail canonicalization, not count as a new directory.
+fn planned_data_root(data: &Path, limit: usize) -> Result<Option<PathBuf>> {
+    // A missing first component of a relative DATA otherwise has an empty parent.
+    let data = std::path::absolute(data)?;
+    let mut existing = data.as_path();
+    loop {
+        match existing.symlink_metadata() {
+            Ok(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                existing = existing.parent().ok_or(e)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let resolved = existing.canonicalize()?;
+    ensure!(
+        resolved.is_dir(),
+        "expected a directory at {}",
+        resolved.display()
+    );
+    let suffix = data.strip_prefix(existing)?.join("nix");
+    let path = resolved.join(&suffix);
+    let first = resolved.join(suffix.components().next().expect("suffix ends in nix"));
+    Ok((path.as_os_str().len() <= limit
+        && validate_spelling(&path).is_ok()
+        && validate_root(&first).is_ok())
+    .then_some(path))
+}
+
+fn check_cleanup_paths(path: &Path) -> Result<()> {
+    // Even automatic placement must survive cache clear and download cleanup.
+    // Whole-cache clear also removes these two state subdirectories.
+    let mut caches = crate::cache::cache_dirs()?;
+    caches.push(crate::toolset::env_cache::CachedEnv::cache_dir());
+    caches.push(dirs::STATE.join("task-artifacts"));
+    for directory in caches {
+        ensure!(
+            !NixStoreRemoval::contains(&directory, path)?,
+            "Nix store must be outside the mise cache directory {}",
+            directory.display()
+        );
+    }
+    ensure!(
+        !NixStoreRemoval::contains(&dirs::DOWNLOADS, path)?,
+        "Nix store must be outside the mise downloads directory"
+    );
+    Ok(())
+}
+
+pub(super) fn installation_root(output: &super::Output, dry_run: bool) -> Result<PathBuf> {
+    let record = output.pin.record();
+    let limit = record
+        .max_prefix_bytes
+        .checked_sub(1 + PREFIX_LEN)
+        .ok_or_else(|| {
+            eyre::eyre!("Nix catalog prefix limit is too short for a private installation")
+        })?;
+    let custom = std::env::var_os("MISE_NIX_ROOT");
+    let path = if let Some(root) = &custom {
+        let root = resolve_root(Path::new(root))?;
+        for (name, directory) in [
+            ("data", *dirs::DATA),
+            ("installs", *dirs::INSTALLS),
+            ("install store", *dirs::INSTALL_STORE),
+            ("state", *dirs::STATE),
+            ("config", *dirs::CONFIG),
+            ("system data", crate::env::MISE_SYSTEM_DATA_DIR.as_path()),
+        ] {
+            ensure!(
+                !NixStoreRemoval::contains(directory, &root)?,
+                "MISE_NIX_ROOT must be outside the mise {name} directory"
+            );
+        }
+        root
+    } else if dry_run && !dirs::DATA.try_exists()? {
+        if let Some(path) = planned_data_root(&dirs::DATA, limit)? {
+            check_cleanup_paths(&path)?;
+            return Ok(path);
+        }
+        short_root()?
+    } else {
+        let data = dirs::DATA.canonicalize()?;
+        if prefer_data_path(&data, limit) {
+            data.join("nix")
+        } else {
+            short_root()?
+        }
+    };
+    check_cleanup_paths(&path)?;
+    validate_root(&path).wrap_err_with(|| format!(
+        "cannot use Nix root {}. Set MISE_NIX_ROOT to a short private directory with an existing trusted parent", path.display()
+    ))?;
+    ensure!(
+        path.as_os_str().len() <= limit,
+        "the Nix output for {} needs a shorter path. Set MISE_NIX_ROOT to a dedicated private directory you own (at most {limit} bytes), such as /mise on a single-user machine or /mise/alex if an administrator has already prepared /mise",
+        record.resolution.tool
+    );
+    match path.symlink_metadata() {
+        Ok(_) => check_existing(&path, &dirs::DATA, custom.is_some())?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    Ok(path)
+}
+
+fn create_root(path: &Path, data: &Path, custom: bool) -> Result<()> {
+    if !path.try_exists()? {
+        // Publish a complete marker with the root. If interrupted, the
+        // next attempt never sees an unmarked default store.
+        let parent = path
+            .parent()
+            .ok_or_else(|| eyre::eyre!("invalid Nix root"))?;
+        let pending = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(parent)?;
+        if !custom {
+            fs::write(
+                pending.path().join(".mise-data"),
+                data.canonicalize()?.as_os_str().as_bytes(),
+            )?;
+        }
+        // A cooperating recursive removal holds its target exclusively
+        // from the marker scan through deletion. Only first publication
+        // needs to bridge the gap before the marker becomes visible.
+        // Never wait while holding DATA (an ancestor may alias it).
+        let mut publication = Vec::new();
+        if !custom {
+            for directory in parent.ancestors().filter(|p| p.parent().is_some()) {
+                let guard = match open_directory(directory) {
+                    Ok(guard) => guard,
+                    // A search-only ancestor is valid (e.g. /home at 0711).
+                    // This user cannot open it for recursive cleanup either.
+                    Err(err) if err.kind() == io::ErrorKind::PermissionDenied => continue,
+                    Err(err) => return Err(err.into()),
+                };
+                guard.try_lock_shared()?;
+                check_locked_directory(&guard, directory)?;
+                publication.push(guard);
+            }
+        }
+        // Publish without replacing even an empty custom store.
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        match renameat_with(CWD, pending.path(), CWD, path, RenameFlags::NOREPLACE) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => (),
+            Err(err) => return Err(io::Error::from(err).into()),
+        }
+    }
+    check_existing(path, data, custom)
+}
+
+fn link_short_root(data: &Path, root: &Path) -> Result<()> {
+    let link = data.join("nix");
+    match symlink(root, &link) {
+        Ok(()) => Ok(()),
+        // Never overwrite an existing store, file or user-created symlink.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+// Acquire in the same order as implode (data, then store). Only the data
+// lock protects slots when the store is outside the default locations.
+pub(super) fn lock_publication(data: &Path) -> Result<File> {
+    let publication = open_directory(data)?;
+    publication.lock_shared()?;
+    check_locked_directory(&publication, data)?;
+    Ok(publication)
+}
+
+pub(super) fn prepare(output: &super::Output) -> Result<(PathBuf, File)> {
+    let root = installation_root(output, false)?;
+    let custom = std::env::var_os("MISE_NIX_ROOT").is_some();
+    let data = dirs::DATA.canonicalize()?;
+    create_root(&root, &data, custom)?;
+    let guard = open_directory(&root)?;
+    guard.lock_shared()?;
+    check_locked_directory(&guard, &root)?;
+    check_existing(&root, &data, custom)?;
+    if !custom && root != data.join("nix") {
+        link_short_root(&data, &root)?;
+    }
+    Ok((root, guard))
+}
+
+// Use the recorded prefix even when a different location would be selected
+// today. A link from a slot cannot authorize deleting an arbitrary path.
+pub(super) fn is_configured(root: &Path) -> bool {
+    std::env::var_os("MISE_NIX_ROOT")
+        .is_some_and(|value| resolve_root(Path::new(&value)).is_ok_and(|path| path == root))
+        || crate::file::desymlink_path(&dirs::DATA).join("nix") == root
+        || short_root().is_ok_and(|short| short == root)
+}
+
+#[cfg(test)]
+mod tests;

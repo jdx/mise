@@ -25,6 +25,7 @@ pub enum BackendType {
     Github,
     Gitlab,
     Go,
+    Nix,
     Npm,
     Packslip,
     #[strum(to_string = "pypi", serialize = "pipx")]
@@ -72,6 +73,7 @@ impl BackendType {
             "github" => BackendType::Github,
             "gitlab" => BackendType::Gitlab,
             "go" => BackendType::Go,
+            "nix" => BackendType::Nix,
             "npm" => BackendType::Npm,
             "packslip" => BackendType::Packslip,
             "pypi" | "pipx" => BackendType::Pipx,
@@ -91,6 +93,7 @@ impl BackendType {
             BackendType::Dotnet => dotnet::EXPERIMENTAL,
             BackendType::Packslip => packslip::EXPERIMENTAL,
             BackendType::S3 => s3::EXPERIMENTAL,
+            BackendType::Nix => true,
             BackendType::Spinel => spinel::EXPERIMENTAL,
             BackendType::Spm => spm::EXPERIMENTAL,
             _ => false,
