@@ -4,7 +4,6 @@ use super::{CACHE, Output, gc};
 use crate::config::{Settings, SettingsExt};
 use eyre::{Result, ensure, eyre};
 use futures_util::TryStreamExt;
-use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -99,11 +98,7 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
     // Only save metadata after verification. Recheck signatures and the
     // root digest even when all the inputs came from the local cache.
     let metadata = root.join(format!("{}.json", output.metadata_key()));
-    let mut infos: BTreeMap<String, String> = match File::open(&metadata) {
-        Ok(file) => serde_json::from_reader(file.take(32 << 20))?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
-        Err(e) => return Err(e.into()),
-    };
+    let mut infos = gc::load_infos(&metadata)?;
     let store = root.join("store");
     let client = Default::default();
     let registry = gc::registry(&store)?;
@@ -122,9 +117,7 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
         Pin::Indexed(pin) => pin.install(&client, &store, &payload, replay)?,
         Pin::Native(tool) => tool.install(&client, &store, &payload, replay)?,
     };
-    let pending = tempfile::NamedTempFile::new_in(&root)?;
-    serde_json::to_writer(&pending, &infos)?;
-    pending.persist(metadata)?;
+    gc::save_infos(&metadata, &infos)?;
     let package = report
         .objects
         .first()

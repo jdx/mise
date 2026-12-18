@@ -17,6 +17,27 @@ pub(crate) const RECORD: &str = ".mise-gc.json";
 const MAX_RECORD: u64 = 64 << 20;
 pub(crate) type Infos = BTreeMap<String, String>;
 
+/// Narinfos saved after a verified install, so an offline reinstall can
+/// reuse store objects. They are only a cache: every install rechecks
+/// their signatures, and cleanup treats the file as a sidecar.
+pub(crate) fn load_infos(path: &Path) -> Result<Infos> {
+    match File::open(path) {
+        Ok(file) => Ok(serde_json::from_reader(file.take(32 << 20))?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Infos::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(crate) fn save_infos(path: &Path, infos: &Infos) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| eyre!("invalid Nix metadata path"))?;
+    let pending = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer(&pending, infos)?;
+    pending.persist(path)?;
+    Ok(())
+}
+
 pub(crate) fn sync_dir(path: &Path) -> Result<()> {
     let dir = File::open(path)?;
     dir.sync_all()?;

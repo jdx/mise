@@ -263,7 +263,10 @@ pub(super) fn materialize<R: Read>(
             .tempdir_in(parent)
     })?;
     let registry = gc::registry(store)?;
-    let mut infos = gc::Infos::new();
+    // Reuse narinfos from an earlier install of this group so a repair can
+    // run offline when the store still has every object.
+    let metadata = infos_path(&receipt_path)?;
+    let mut infos = gc::load_infos(&metadata)?;
     let mut guards = Vec::new();
     for output in outputs {
         guards.push(gc::install(
@@ -356,5 +359,22 @@ pub(super) fn materialize<R: Read>(
     let _ = root.keep();
     // A sync failure after rename is ambiguous. Keep all receipts and data.
     gc::sync_dir(parent)?;
-    gc::clear_journal(&journal)
+    gc::clear_journal(&journal)?;
+    gc::save_infos(&metadata, &infos)
+}
+
+// Named like a tool's narinfo sidecar (64 hex digits) so cleanup keeps it
+// without treating it as a receipt.
+fn infos_path(receipt: &Path) -> Result<PathBuf> {
+    let name = receipt
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| eyre!("invalid Nix package receipt path"))?;
+    let parent = receipt
+        .parent()
+        .ok_or_else(|| eyre!("invalid Nix package receipt path"))?;
+    Ok(parent.join(format!(
+        "{}.json",
+        crate::hash::hash_sha256_to_str(&format!("narinfos:{name}"))
+    )))
 }
