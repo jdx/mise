@@ -8,8 +8,11 @@ fn with_recovery(
         assert!(read(parent, &fixture.group)?.is_some());
         let path = receipt_path(parent, &fixture.group)?;
         let published: Receipt = serde_json::from_reader(File::open(&path)?)?;
-        let (prefix, selected) = collection_receipt(parent, &path)?;
+        let (prefix, selected) = collection_receipt(parent, &path, None)?;
         assert_eq!(prefix, published.root);
+        // An expired automatic-cleanup deadline stops before hashing files.
+        let expired = collection_receipt(parent, &path, Some(std::time::Instant::now()));
+        assert!(format!("{:?}", expired.unwrap_err()).contains("time budget"));
         assert_eq!(
             selected,
             inventory

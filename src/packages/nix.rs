@@ -2,7 +2,7 @@
 //! cache. They never consult tool slots, a tool catalog or system Nix.
 mod publication;
 
-use super::fingerprint::{Verification, digest};
+use super::fingerprint::{Verification, digest, digest_until};
 use super::provider::NixGroup;
 use crate::backend::{
     NixCache, NixRoot,
@@ -165,16 +165,19 @@ fn read_receipt(parent: &Path, group: &NixGroup) -> Result<Option<(Receipt, fs::
 
 // Read only under the exclusive Nix root lock. Validate the active group's
 // immutable selection independently of any older, repaired prefixes.
+// Automatic cleanup passes its scan deadline so a large group cannot keep
+// an install or uninstall waiting on content hashing.
 pub(crate) fn collection_receipt(
     parent: &Path,
     path: &Path,
+    deadline: Option<std::time::Instant>,
 ) -> Result<(PathBuf, BTreeSet<String>)> {
     let (receipt, _) =
         read_receipt_at(parent, path)?.ok_or_else(|| eyre!("missing Nix package receipt"))?;
     ensure!(
         receipt_path(parent, &receipt.group)? == path
             && has_group_marker(&receipt.root, path)?
-            && digest(&receipt.root, Verification::Contents)? == receipt.digest,
+            && digest_until(&receipt.root, deadline)? == receipt.digest,
         "damaged Nix package receipt at {}",
         path.display()
     );
@@ -393,10 +396,16 @@ pub(super) fn develop(
     // The caller holds NixRoot. Lease the exact generation before hashing.
     // Repair publishes a new generation and preserves existing readers.
     let prefix = receipt.root.clone();
-    let lease = File::options()
+    let lease = match File::options()
         .read(true)
         .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
-        .open(&prefix)?;
+        .open(&prefix)
+    {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            eyre::bail!("missing Nix package group. Run `mise install` to repair it")
+        }
+        lease => lease?,
+    };
     lease.try_lock_shared()?;
     let Installation::Ready(_) = inspect_receipt(parent, receipt, meta)? else {
         eyre::bail!("modified Nix package group. Run `mise install` to repair it");

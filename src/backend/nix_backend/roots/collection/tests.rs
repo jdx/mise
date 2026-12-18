@@ -367,10 +367,14 @@ fn custom_roots_and_opt_out_disable_automatic_collection() {
     for value in ["0", "false", "off", "", "unknown"] {
         env.set("MISE_NIX_AUTO_GC", value);
         assert!(!automatic::enabled());
+        // Opting out skips passes but still enrolls a new store, so
+        // unsetting the variable later restores automatic cleanup.
+        assert!(automatic::eligible());
     }
     env.set("MISE_NIX_AUTO_GC", "1")
         .set("MISE_NIX_ROOT", "/custom");
     assert!(!automatic::enabled());
+    assert!(!automatic::eligible());
 }
 
 #[test]

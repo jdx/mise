@@ -472,7 +472,7 @@ impl SignedGroup {
         let index = root.join(OBJECTS);
         let objects = fs::read(&index)?;
         fs::write(&index, "[[\"/tmp\"]]")?;
-        assert!(collection_receipt(parent, &metadata).is_err());
+        assert!(collection_receipt(parent, &metadata, None).is_err());
         assert!(super::environment(&self.group, &self.requests).is_err());
         fs::write(index, objects)?;
         assert_eq!(

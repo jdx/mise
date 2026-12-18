@@ -60,7 +60,7 @@ pub(super) fn scan(
                 eyre::bail!("finish Nix package recovery before cleanup")
             }
             _ if name.starts_with("package-") && name.ends_with(".json") => {
-                let (root, paths) = crate::packages::collection_receipt(parent, &path)?;
+                let (root, paths) = crate::packages::collection_receipt(parent, &path, deadline)?;
                 ensure!(
                     groups.insert(root, paths).is_none(),
                     "conflicting Nix groups"

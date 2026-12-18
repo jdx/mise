@@ -31,12 +31,17 @@ impl NixRoot {
 }
 
 pub(super) fn enabled() -> bool {
+    eligible() && std::env::var_os("MISE_NIX_AUTO_GC").is_none_or(|s| s == "1" || s == "true")
+}
+
+// A custom root is never eligible. MISE_NIX_AUTO_GC only decides whether a
+// pass runs, so a store created while it was off can still be cleaned later.
+pub(super) fn eligible() -> bool {
     std::env::var_os("MISE_NIX_ROOT").is_none()
-        && std::env::var_os("MISE_NIX_AUTO_GC").is_none_or(|s| s == "1" || s == "true")
 }
 
 fn managed(root: &Path) -> Result<Option<PathBuf>> {
-    if !enabled() {
+    if !eligible() {
         return Ok(None);
     }
     let data = dirs::DATA.canonicalize()?;
@@ -104,6 +109,9 @@ pub(in crate::backend::nix_backend) fn after_change(root: &Path) {
 }
 
 fn run_managed(root: &Path) -> Result<()> {
+    if !enabled() {
+        return Ok(());
+    }
     if let Some(data) = managed(root)? {
         run(
             &data,
