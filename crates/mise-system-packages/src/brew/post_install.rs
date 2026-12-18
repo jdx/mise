@@ -516,12 +516,14 @@ impl Context<'_> {
         } else if !must_succeed
             && let Some(err) = &last_error
             // killall and pkill exit nonzero when nothing matches, which is the
-            // normal case; only a command that could not run is worth a warning
-            && !matches!(
+            // normal case, so only a command that could not run is worth a
+            // warning. Under sudo the status is the elevator's too (a refused
+            // password, say), so every failure is reported there.
+            && (sudo || !matches!(
                 err.downcast_ref::<mise_util::errors::ProcessError>(),
                 Some(mise_util::errors::ProcessError::ScriptFailed(_, Some(status), _))
                     if status.code().is_some()
-            )
+            ))
         {
             warn!(
                 "brew:{}: `terminate_process` {command} failed: {err:#}",
