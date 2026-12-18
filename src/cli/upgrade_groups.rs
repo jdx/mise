@@ -678,7 +678,7 @@ async fn run_group(
     claims: &Claims,
 ) -> Result<Vec<Report>> {
     let branch = group_branch(ctx.config, name);
-    let (jobs, held) = plan_group(ctx, name, group, claims, &branch).await?;
+    let jobs = plan_group(ctx, name, group, claims, &branch).await?;
     if ctx.args.dry_run {
         // A group whose updates are all breaking ones has no pull request of
         // its own to show; a real run still checks whether its old one landed.
@@ -701,6 +701,12 @@ async fn run_group(
     let live = jobs
         .iter()
         .map(|job| job.branch.clone())
+        .collect::<BTreeSet<_>>();
+    // The split branches of the updates this plan carries.
+    let superseded = jobs
+        .iter()
+        .flat_map(|job| &job.packages)
+        .map(|package| split_branch(&branch, &package.provider, &package.name))
         .collect::<BTreeSet<_>>();
     let mut failed = vec![];
     let mut left_alone = false;
@@ -734,9 +740,11 @@ async fn run_group(
             packages: vec![],
             upgrades: Default::default(),
         };
-        // An update the release age holds back is still the branch's: it
-        // closes only once it lands.
-        let retire = retire && !held.contains(&stale);
+        // Before it lands, a split closes only once another of the group's
+        // pull requests carries its update. One the release age holds back,
+        // that went to another group, or that has nothing left to update stays
+        // open until it lands.
+        let retire = retire && superseded.contains(&stale);
         if let Err(err) = publish(ctx, name, group, job, true, retire).await.map(drop) {
             error!("{stale}: {err:#}");
             failed.push(stale);
@@ -749,15 +757,14 @@ async fn run_group(
 }
 
 /// The pull requests `group` opens: its own, and one for each breaking
-/// update it separates. Also the branches a split of an update the release
-/// age holds back would have.
+/// update it separates.
 async fn plan_group(
     ctx: &Context<'_>,
     name: &str,
     group: &UpgradePrGroup,
     claims: &Claims,
     branch: &str,
-) -> Result<(Vec<Job>, BTreeSet<String>)> {
+) -> Result<Vec<Job>> {
     let request = |provider: &str, selection: Selection| Request {
         provider: provider.to_string(),
         selection,
@@ -778,16 +785,10 @@ async fn plan_group(
         upgrades: Default::default(),
     };
     let mut splits: IndexMap<String, Job> = IndexMap::new();
-    let mut held = BTreeSet::new();
     for (provider, selection) in &claims.providers {
         let plan = deps_upgrade::group::plan(&request(provider, selection.clone()))
             .await
             .wrap_err_with(|| format!("planning {provider}"))?;
-        held.extend(
-            plan.deferred
-                .iter()
-                .map(|package| split_branch(branch, provider, package)),
-        );
         let Split { separate, together } = split_breaking(branch, group.breaking, &plan.packages);
         if separate.is_empty() {
             main.packages.extend(plan.packages);
@@ -840,10 +841,7 @@ async fn plan_group(
             _ => Some(format!("Update {} breaking dependencies", name)),
         };
     }
-    Ok((
-        std::iter::once(main).chain(splits.into_values()).collect(),
-        held,
-    ))
+    Ok(std::iter::once(main).chain(splits.into_values()).collect())
 }
 
 /// Opens or updates `job`'s pull request, or closes it once it is stale, or

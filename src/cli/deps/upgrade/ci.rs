@@ -125,22 +125,11 @@ pub(super) async fn names(opts: &DepsUpgrade) -> Result<BTreeSet<String>> {
 }
 
 /// Plans the update without printing or writing it, for a pull request
-/// group: each change with whether it is breaking, the edits to write, and
-/// the packages held back until a release is old enough.
+/// group: each change with whether it is breaking, and the edits to write.
 pub(super) async fn plan_group(
     opts: &DepsUpgrade,
-) -> Result<(
-    Vec<(super::PlannedChange, bool)>,
-    super::Planned,
-    Vec<String>,
-)> {
+) -> Result<(Vec<(super::PlannedChange, bool)>, super::Planned)> {
     let plan = plan(opts).await?;
-    let deferred = plan
-        .changes
-        .iter()
-        .filter(|change| change.deferred)
-        .map(|change| change.name.clone())
-        .collect();
     let changes = plan
         .changes
         .into_iter()
@@ -154,7 +143,7 @@ pub(super) async fn plan_group(
         changes.iter().map(|(change, _)| change.clone()).collect(),
         plan.edits,
     );
-    Ok((changes, planned, deferred))
+    Ok((changes, planned))
 }
 
 impl Change {

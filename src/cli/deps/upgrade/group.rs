@@ -54,8 +54,6 @@ pub(in crate::cli) struct Package {
 pub(in crate::cli) struct ProviderPlan {
     pub packages: Vec<Package>,
     pub upgrades: Upgrades,
-    /// Packages with an update the release age holds back for now.
-    pub deferred: Vec<String>,
 }
 
 /// The names `provider`'s packages are matched by: what the manifests
@@ -272,7 +270,7 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
             .collect::<Vec<_>>()
     };
     if matches!(provider, "github-actions" | "docker") {
-        let (changes, edits, deferred) = ci::plan_group(&options(req)).await?;
+        let (changes, edits) = ci::plan_group(&options(req)).await?;
         let packages = planned(changes);
         let upgrades = if packages.is_empty() {
             Upgrades::default()
@@ -282,11 +280,7 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
                 ..Default::default()
             }
         };
-        return Ok(ProviderPlan {
-            packages,
-            upgrades,
-            deferred,
-        });
+        return Ok(ProviderPlan { packages, upgrades });
     }
     let mut upgrades = discover(Some(provider), req.minimum_release_age.as_deref()).await?;
     if !req.age_exclude.is_empty()
@@ -309,7 +303,6 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
             return Ok(ProviderPlan {
                 packages: vec![whole(provider)],
                 upgrades,
-                ..Default::default()
             });
         }
         // The pull request applies this selection, and plans it again then.
@@ -334,11 +327,7 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
         if packages.is_empty() {
             return Ok(ProviderPlan::default());
         }
-        return Ok(ProviderPlan {
-            packages,
-            upgrades,
-            ..Default::default()
-        });
+        return Ok(ProviderPlan { packages, upgrades });
     }
     let mut lock = upgrades.locks.remove(0);
     if req.bump {
@@ -386,11 +375,7 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
                 ..Default::default()
             }
         };
-        return Ok(ProviderPlan {
-            packages,
-            upgrades,
-            ..Default::default()
-        });
+        return Ok(ProviderPlan { packages, upgrades });
     }
     let packages = match only {
         None => vec![whole(provider)],
@@ -427,7 +412,6 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
             locks: vec![lock],
             ..Default::default()
         },
-        ..Default::default()
     })
 }
 

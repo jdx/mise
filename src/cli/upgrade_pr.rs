@@ -822,27 +822,30 @@ where
         left_alone.set(true);
         return Ok(None);
     }
-    // A branch of the same name that a run for another group, or a plain
-    // `--pr` run, made is that run's: leave it, and its pull request, alone.
-    if let Some(tip) = &tip {
-        let owner = git.group_of(tip)?;
-        if owner != opts.group {
-            let name = |group: &Option<String>| match group {
-                Some(group) => format!("upgrade group {group}"),
-                None => "a mise upgrade --pr run without groups".to_string(),
-            };
-            warn!(
-                "{} holds the commit of {}, not of {}, so it was left alone",
-                target.branch,
-                name(&owner),
-                name(&opts.group)
-            );
-            left_alone.set(true);
-            return Ok(None);
-        }
+    // A branch of the same name that a run for another group made is that
+    // run's: leave it, and its pull request, alone. So is a group's branch to
+    // a plain `--pr` run. A group takes over mise's commit from a plain run,
+    // as when it replaces a script of `--pr-branch` runs.
+    let owner = match &tip {
+        Some(tip) => git.group_of(tip)?,
+        None => None,
+    };
+    if let Some(owner) = &owner
+        && Some(owner) != opts.group.as_ref()
+    {
+        let ours = match &opts.group {
+            Some(group) => format!("upgrade group {group}"),
+            None => "a mise upgrade --pr run without groups".to_string(),
+        };
+        warn!(
+            "{} holds the commit of upgrade group {owner}, not of {ours}, so it was left alone",
+            target.branch
+        );
+        left_alone.set(true);
+        return Ok(None);
     }
     // Only the group's own commit is retired before it lands.
-    let retire = opts.retire && tip.is_some() && opts.group.is_some();
+    let retire = opts.retire && owner.is_some();
     // What mise's commit changed, read now: fetching the base into a shallow
     // checkout can cut off the commit's parent.
     let tip_files = match &tip {
