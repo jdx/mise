@@ -215,6 +215,16 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
     for (name, group) in groups {
         let mut claims = Claims::default();
         let mut errors = vec![];
+        if !group.exclude_packages.is_empty()
+            && !group
+                .providers
+                .keys()
+                .any(|provider| matches!(provider.as_str(), "github-actions" | "docker"))
+        {
+            errors.push(format!(
+                "[upgrade_prs.groups.{name}] exclude_packages applies only to github-actions and docker, and this group takes neither"
+            ));
+        }
         if !group.tools.is_empty() {
             let include = globs(name, "tools", &group.tools);
             let exclude = globs(name, "exclude_tools", &group.exclude_tools);
@@ -941,6 +951,7 @@ async fn plan_group(
             .or_else(|| ctx.config.minimum_release_age.clone()),
         age_exclude: group.age_exclude.clone(),
         exclude_paths: group.exclude_paths.iter().map(PathBuf::from).collect(),
+        exclude_packages: group.exclude_packages.clone(),
         dry_run: ctx.args.dry_run,
         breaking: separate.then_some(breaking),
     };

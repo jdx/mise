@@ -33,6 +33,8 @@ pub(in crate::cli) struct Request {
     pub minimum_release_age: Option<String>,
     pub age_exclude: Vec<String>,
     pub exclude_paths: Vec<PathBuf>,
+    /// GitHub Actions and Docker images to leave alone.
+    pub exclude_packages: Vec<String>,
     pub dry_run: bool,
     /// For a group that separates breaking updates: when a structured
     /// provider applies, it makes only the changes whose `breaking` is this,
@@ -84,6 +86,7 @@ pub(in crate::cli) async fn package_names(
         minimum_release_age: Some("0s".into()),
         age_exclude: vec![],
         exclude_paths: exclude_paths.to_vec(),
+        exclude_packages: vec![],
         dry_run: true,
         breaking: None,
     };
@@ -313,7 +316,7 @@ fn options(req: &Request) -> DepsUpgrade {
             Selection::Only(names) => names.clone(),
         },
         exclude_path: req.exclude_paths.clone(),
-        exclude_package: vec![],
+        exclude_package: req.exclude_packages.clone(),
         age_exclude: req.age_exclude.clone(),
         json: false,
         dry_run: req.dry_run,
