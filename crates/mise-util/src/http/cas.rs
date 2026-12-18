@@ -268,8 +268,9 @@ impl Hit {
     }
 }
 
-/// Mark `blob` as recently used, so [`evict`] leaves it to the install about to
-/// place it.
+/// Mark `blob` as recently used, so later passes of [`evict`] leave it to the
+/// install about to place it. A hint, not a lease: a pass that already read
+/// the old time can still remove it.
 fn mark_used(blob: &Path) {
     if let Ok(f) = std::fs::File::options().write(true).open(blob) {
         let _ = f.set_modified(SystemTime::now());
@@ -390,7 +391,7 @@ fn keep_file(path: &Path, keep: Keep<'_>, move_in: bool) -> Result<Option<PathBu
     let blob = match existing {
         Some(blob) => {
             // The caller places it after recording the pin, which may wait its
-            // turn, so another process's eviction must not take it meanwhile.
+            // turn; this keeps later eviction passes from taking it meanwhile.
             mark_used(&blob);
             if move_in {
                 let _ = file::remove_file(path);

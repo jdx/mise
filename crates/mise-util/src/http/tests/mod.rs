@@ -1196,39 +1196,57 @@ fn test_keeping_a_stored_download_marks_it_used() {
     assert!(used > an_hour_ago + Duration::from_secs(60));
 }
 
+/// Record a pin for `url` that can't take the pin lock, and return the error,
+/// which names the wait it gave the lock.
+fn failed_pin_record(cache: &std::path::Path, url: &str) -> String {
+    let keep = cas::Keep {
+        request_hash: url,
+        url,
+        pin: None,
+        validator: None,
+        effective_filename: None,
+    };
+    let hex = "0".repeat(64);
+    cas::record_pin(cache, "sha256", &hex, "blake3".into(), &keep)
+        .unwrap_err()
+        .to_string()
+}
+
 /// Downloads queued behind one that gave up on a stuck pin lock try it once
 /// instead of each sitting out the whole wait, and once the lock is free a
-/// URL is recorded again.
+/// URL is recorded again. The shortcut is timed by a clock the test holds
+/// still, so however late a thread gets its turn, exactly one waits the lock
+/// out and the rest try it once.
 #[test]
 fn test_downloads_queued_behind_a_stuck_pin_lock_give_up_together() {
     let _settings = set_test_http_retries(0);
     let cache = tempfile::tempdir().unwrap();
     let wait = Duration::from_millis(100);
     let _cas = CasOverrides::new(cache.path(), wait);
-    let dir = tempfile::tempdir().unwrap();
-    let pin = hello_pin(dir.path());
+    *cas::TEST_PIN_NOW.lock().unwrap() = Some(std::time::Instant::now());
     let held = crate::lock_file::LockFile::at(&cache.path().join("pins.lock"))
         .lock()
         .unwrap();
 
-    let urls: Vec<String> = (0..10)
-        .map(|i| format!("https://queued-{i}.example.com/artifact"))
-        .collect();
-    let started = std::time::Instant::now();
-    std::thread::scope(|scope| {
-        for url in &urls {
-            let (dir, pin) = (dir.path(), &pin);
-            scope.spawn(move || keep_pinned(dir, url, pin));
-        }
+    let root = cache.path();
+    let errors: Vec<String> = std::thread::scope(|scope| {
+        let records: Vec<_> = (0..10)
+            .map(|i| {
+                let url = format!("https://queued-{i}.example.com/artifact");
+                scope.spawn(move || failed_pin_record(root, &url))
+            })
+            .collect();
+        records.into_iter().map(|r| r.join().unwrap()).collect()
     });
-    // Each waiting out the lock in turn would take ten waits.
-    let took = started.elapsed();
-    assert!(took < wait * 6, "the queued downloads took {took:?}");
-    for url in &urls {
-        assert!(cas::lookup_pin(&pin, url).is_none());
-    }
+    let waited_out = format!("{wait:?}");
+    let tried_once = format!("{:?}", Duration::ZERO);
+    let full_waits = errors.iter().filter(|e| e.ends_with(&waited_out)).count();
+    let single_tries = errors.iter().filter(|e| e.ends_with(&tried_once)).count();
+    assert_eq!((full_waits, single_tries), (1, 9), "{errors:#?}");
 
     drop(held);
+    let dir = tempfile::tempdir().unwrap();
+    let pin = hello_pin(dir.path());
     let url = "https://after.example.com/artifact";
     keep_pinned(dir.path(), url, &pin);
     assert!(
@@ -1251,19 +1269,7 @@ fn test_trying_a_stuck_pin_lock_once_does_not_extend_the_shortcut() {
     let _held = crate::lock_file::LockFile::at(&cache.path().join("pins.lock"))
         .lock()
         .unwrap();
-    let record = |url: &str| {
-        let keep = cas::Keep {
-            request_hash: url,
-            url,
-            pin: None,
-            validator: None,
-            effective_filename: None,
-        };
-        let hex = "0".repeat(64);
-        cas::record_pin(cache.path(), "sha256", &hex, "blake3".into(), &keep)
-            .unwrap_err()
-            .to_string()
-    };
+    let record = |url: &str| failed_pin_record(cache.path(), url);
 
     // The shortcut is timed by a clock the test sets; only the waits take real
     // time. Found stuck by a download that waited it out, then tried once
