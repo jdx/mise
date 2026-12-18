@@ -513,6 +513,11 @@ impl Context<'_> {
         }
         if let Some(message) = step.get("failure_message").and_then(Value::as_str) {
             warn!("{}", self.expand(message)?);
+        } else if !must_succeed && let Some(err) = &last_error {
+            warn!(
+                "brew:{}: `terminate_process` {command} failed: {err:#}",
+                self.name
+            );
         }
         if must_succeed {
             return Err(last_error.unwrap_or_else(|| eyre!("failed to terminate process")));
