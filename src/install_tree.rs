@@ -667,7 +667,8 @@ fn only_links_to_root_files(dir: &Path, root: &Path) -> bool {
             dir.join(target)
         };
         std::fs::canonicalize(&target).ok() == std::fs::canonicalize(&want).ok()
-            && std::fs::symlink_metadata(&want).is_ok_and(|meta| meta.file_type().is_file())
+            && std::fs::symlink_metadata(&want)
+                .is_ok_and(|meta| meta.file_type().is_file() || meta.file_type().is_symlink())
     })
 }
 
