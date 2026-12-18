@@ -409,7 +409,8 @@ version_order = "semver"
 A backend that lists a release above its own `max_version` (or below its
 `min_version`) never has it chosen as `latest`: mise takes the newest release
 inside the backend's range instead. This applies to registry shorthands only;
-an explicit backend identifier or a backend override is not capped.
+an explicit backend identifier or a `MISE_BACKENDS_<TOOL>` override is not
+capped, even when the override names a backend the entry lists.
 
 A locked backend stays in use only for the versions it serves. If the lockfile
 records `tool-legacy` and the config moves to `tool@2`, mise selects `tool-next`

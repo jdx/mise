@@ -2884,11 +2884,13 @@ pub trait Backend: Debug + Send + Sync {
     /// entry's `min_version` and `max_version` bound the versions its backend
     /// serves, so a release outside them (a `max_version` that stops at the
     /// last release before a rename, say) is neither listed nor picked as
-    /// `latest`. Everything else, including an explicit backend, an override
-    /// and a backend the registry does not list, serves every version.
+    /// `latest`. A backend identifier the user wrote (`registry_tool` is `None`
+    /// for it), a `MISE_BACKENDS_<TOOL>` override and a backend the registry
+    /// does not list serve every version. A backend restored from a lockfile or
+    /// install state under a bare shorthand is still the registry's.
     fn registry_serves_version(&self, version: &str) -> bool {
         let ba = self.ba();
-        if ba.has_explicit_backend() || ba.has_env_backend_override() {
+        if ba.has_env_backend_override() {
             return true;
         }
         ba.registry_tool()
@@ -2898,8 +2900,7 @@ pub trait Backend: Debug + Send + Sync {
     /// `versions` without the ones the registry does not let this backend serve.
     fn retain_registry_served_versions(&self, mut versions: Vec<VersionInfo>) -> Vec<VersionInfo> {
         let ba = self.ba();
-        let bounded = !ba.has_explicit_backend()
-            && !ba.has_env_backend_override()
+        let bounded = !ba.has_env_backend_override()
             && ba
                 .registry_tool()
                 .is_some_and(|tool| tool.has_version_bounds());

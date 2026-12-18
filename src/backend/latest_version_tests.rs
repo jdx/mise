@@ -2243,3 +2243,43 @@ async fn test_registry_max_version_does_not_cap_an_explicit_backend() {
         Some("3.0.0")
     );
 }
+
+#[tokio::test]
+async fn test_registry_max_version_caps_a_shorthand_restored_from_install_state() {
+    use crate::toolset::install_state::InstallStateTool;
+    let _settings = crate::test::SettingsGuard::lock();
+    let config = Config::get().await.unwrap();
+    // An install manifest records the backend a bare shorthand resolved to as
+    // explicit; that is still the registry's choice, not an identifier the
+    // user wrote, so the cap applies.
+    let ba = BackendArg::from(InstallStateTool {
+        short: "jactionlint".to_string(),
+        full: Some("github:jdx/jactionlint".to_string()),
+        versions: vec![],
+        explicit_backend: true,
+        opts: Default::default(),
+        installs_path: None,
+    });
+    assert!(ba.has_explicit_backend());
+    let mut backend = LatestBackend::new("jactionlint")
+        .with_stable_result(Some("3.0.0"))
+        .with_remote_versions(vec![
+            VersionInfo {
+                version: "2.7.2".to_string(),
+                ..Default::default()
+            },
+            VersionInfo {
+                version: "3.0.0".to_string(),
+                ..Default::default()
+            },
+        ]);
+    backend.ba = Arc::new(ba);
+    assert_eq!(
+        backend
+            .latest_version(&config, None, None)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("2.7.2")
+    );
+}
