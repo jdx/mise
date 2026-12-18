@@ -592,19 +592,26 @@ impl GlobWalker {
         self.pruned
     }
 
-    /// Whether some pattern can still match below this directory.
+    /// Whether some pattern can still match below this directory: every leading component of
+    /// its path, not just the last, has to pass that pattern's own prefix.
     fn directory_may_match(&self, entry: &DirEntry) -> bool {
         let depth = entry.depth();
+        let relative = entry.path().strip_prefix(&self.base).ok();
         self.patterns.iter().any(|pattern| {
-            pattern.max_depth.is_none_or(|max| depth <= max)
-                && depth
-                    .checked_sub(1)
-                    .and_then(|index| pattern.prefix.get(index))
-                    .is_none_or(|matcher| {
-                        matcher
-                            .as_ref()
-                            .is_none_or(|matcher| matcher.is_match(entry.file_name()))
-                    })
+            if pattern.max_depth.is_some_and(|max| depth > max) {
+                return false;
+            }
+            let Some(relative) = relative else {
+                return true;
+            };
+            relative
+                .components()
+                .zip(&pattern.prefix)
+                .all(|(component, matcher)| {
+                    matcher
+                        .as_ref()
+                        .is_none_or(|matcher| matcher.is_match(component.as_os_str()))
+                })
         })
     }
 }
@@ -794,6 +801,52 @@ mod tests {
             found,
             ["a.png", "p/src/e.rs", "top.rs", "x/b.svg", "x/y/c.png"]
         );
+        Ok(())
+    }
+
+    /// A directory one pattern's prefix rejects stays closed even when another pattern's
+    /// prefix would admit its name one level further down.
+    #[test]
+    fn glob_walk_many_checks_each_patterns_whole_prefix() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        for file in [
+            "apple/src/x/a.rs",
+            "apple/tests/y/no.ts",
+            "bob/tests/y/b.ts",
+            "bob/src/z/no.rs",
+        ] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, "")?;
+        }
+        // Entering either of these would fail the walk, so it shows they are skipped.
+        #[cfg(unix)]
+        for dir in ["apple/tests", "bob/src"] {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root.join(dir), fs::Permissions::from_mode(0o000))?;
+        }
+        let patterns = ["a*/src/**/*.rs", "b*/tests/**/*.ts"].map(|p| root.join(p));
+        let mut seen = vec![];
+        for walker in glob_walk_many(&patterns, false, &DirPruner::none())? {
+            for entry in walker {
+                let entry = entry?;
+                seen.push(
+                    entry
+                        .path()
+                        .strip_prefix(root)?
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
+            }
+        }
+        seen.sort();
+        assert_eq!(seen, ["apple/src/x/a.rs", "bob/tests/y/b.ts"]);
+        #[cfg(unix)]
+        for dir in ["apple/tests", "bob/src"] {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root.join(dir), fs::Permissions::from_mode(0o755))?;
+        }
         Ok(())
     }
 
