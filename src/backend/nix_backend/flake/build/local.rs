@@ -128,7 +128,7 @@ impl Local<'_> {
             return Ok(receipt
                 .replay(
                     self.snapshot,
-                    closure,
+                    (closure, "out"),
                     client,
                     &store,
                     &builds,
@@ -154,7 +154,7 @@ impl Local<'_> {
             .ok_or_else(|| eyre!("invalid output path"))?;
         let recorded = self
             .snapshot
-            .plan_recorded(closure, client, &store, &builds, |key| {
+            .plan_recorded((closure, "out"), client, &store, &builds, |key| {
                 if key == missing {
                     return Err(io::ErrorKind::NotFound.into());
                 }

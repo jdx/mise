@@ -15,16 +15,10 @@ pub use develop::develop;
 pub use run::run;
 
 pub(super) fn fetch_pinned(lock: &str) -> Result<mise_pkg_nix_build::FetchedSources> {
-    use sha2::{Digest, Sha256};
     let root = dirs::CACHE.join("nix-inputs");
     ensure!(root.is_absolute(), "expected an absolute Nix input cache");
     let cache = cache::Cache::new(root)?;
-    Ok(mise_pkg_nix_build::FetchedSources::fetch_cached(
-        lock,
-        Sha256::digest(lock).into(),
-        &cache,
-        inputs::transport(),
-    )?)
+    inputs::fetch_pinned(lock, &cache, Settings::get().offline())
 }
 
 use crate::config::{Config, Settings, SettingsExt, config_file};
@@ -138,7 +132,8 @@ async fn evaluate<T: Send + 'static>(
             "the flake input cache must be outside the project"
         );
         let cache = cache::Cache::new(cache_dir)?;
-        let inputs = inputs::fetch(&root, &cache).wrap_err("verifying locked flake inputs")?;
+        let inputs = inputs::fetch(&root, &cache, Settings::get().offline())
+            .wrap_err("verifying locked flake inputs")?;
         let selection = match target {
             Target::Package => Installable::Package(output),
             Target::App => Installable::App((!output.is_empty()).then_some(output)),

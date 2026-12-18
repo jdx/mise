@@ -20,6 +20,8 @@ fn package(name: &str) -> Result<ResolvedInstallable> {
         packages.x86_64-linux.default = pkg [ "out" "dev" ];
         packages.x86_64-linux.single = pkg [ "bin" ];
         packages.x86_64-linux.multi = pkg [ "bin" "dev" ];
+        packages.x86_64-linux.headers = (pkg [ "out" "dev" ]).dev;
+        packages.x86_64-linux.invalid = (pkg [ "out" ]) // { outputName = throw "broken"; };
       };
     }"#,
     )?;
@@ -32,13 +34,24 @@ fn package(name: &str) -> Result<ResolvedInstallable> {
 }
 
 #[test]
-fn output_selection_is_explicit_when_ambiguous() -> Result<()> {
+fn output_selection_respects_the_flake_unless_explicitly_overridden() -> Result<()> {
     let pkg = package("default")?;
     assert_eq!(select(&pkg, None)?, "out");
     assert_eq!(select(&pkg, Some("dev"))?, "dev");
     assert!(select(&pkg, Some("unknown")).is_err());
     assert_eq!(select(&package("single")?, None)?, "bin");
-    assert!(select(&package("multi")?, None).is_err());
+    assert_eq!(select(&package("multi")?, None)?, "bin");
+    let headers = package("headers")?;
+    assert_eq!(select(&headers, None)?, "dev");
+    assert_eq!(select(&headers, Some("out"))?, "out");
+    let invalid = package("invalid")?;
+    assert!(
+        select(&invalid, None)
+            .unwrap_err()
+            .to_string()
+            .contains("Select --output from [out]")
+    );
+    assert_eq!(select(&invalid, Some("out"))?, "out");
     Ok(())
 }
 

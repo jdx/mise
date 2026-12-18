@@ -44,6 +44,48 @@ fn only_builds_reuse_a_signed_output() -> Result<()> {
 }
 
 #[test]
+fn concurrent_builds_publish_one_signed_output() -> Result<()> {
+    use std::sync::Barrier;
+
+    let temp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let package = resolve(Installable::Package("tool"))?;
+    let cache = Cache::signed(&package.closure.outputs()["bin"])?;
+    let start = Barrier::new(2);
+    let build = || {
+        start.wait();
+        build::realize(&package, "bin", &root, &cache.client, false, None, |key| {
+            // Check the writer lock even if the scheduler runs one build to completion.
+            let runtime = fs::File::open(root.join("runtime"))?;
+            assert!(matches!(
+                runtime.try_lock_shared(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+            cache.fetch(key)
+        })
+    };
+    let (first, second) = std::thread::scope(|scope| {
+        let worker = scope.spawn(build);
+        (build(), worker.join().unwrap())
+    });
+    let (first, second) = (first?, second?);
+    assert!(first.join("bin/file").is_file());
+    assert!(second.join("bin/file").is_file());
+    if output::retained::supported(first.parent().unwrap()) {
+        assert_eq!(first, second);
+        assert_eq!(root.read_dir()?.count(), 2); // runtime and one retained copy
+        let replay = build::realize(&package, "bin", &root, &cache.client, true, None, no_fetch)?;
+        assert_eq!(replay, first);
+    } else {
+        assert_ne!(first, second);
+    }
+    crate::file::remove_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn reject_changed_build_without_fetching_repairing_or_removing_it() -> Result<()> {
     let temp = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))

@@ -62,10 +62,15 @@ pub async fn build(
 fn select<'a>(resolved: &'a ResolvedInstallable, requested: Option<&str>) -> Result<&'a str> {
     let outputs = resolved.closure.outputs();
     let available = || outputs.keys().cloned().collect::<Vec<_>>().join(", ");
-    if requested.is_none() && outputs.len() == 1 {
-        return Ok(outputs.first_key_value().unwrap().0);
-    }
-    let name = requested.unwrap_or("out");
+    let name = requested
+        .or(resolved.closure.output_name.as_deref())
+        .ok_or_else(|| {
+            eyre!(
+                "no default output for {}. Select --output from [{}]",
+                resolved.closure.attribute,
+                available()
+            )
+        })?;
     outputs
         .get_key_value(name)
         .map(|(name, _)| name.as_str())

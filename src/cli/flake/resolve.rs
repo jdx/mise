@@ -4,8 +4,9 @@ use eyre::Result;
 ///
 /// Evaluates the local flake and its locked inputs for this host. Prints
 /// logical output paths without building them or running shell hooks.
-/// Requires a trusted project on Linux or macOS. Locked public GitHub
-/// inputs are cached outside the project for subsequent offline use.
+/// Requires a trusted project on Linux or macOS. Verified public GitHub
+/// inputs and pinned nixpkgs release archives are cached outside the
+/// project for subsequent offline use.
 /// Neither flake.lock nor mise.lock is written.
 #[derive(Debug, usage_rs::Args)]
 #[usage(

@@ -19,7 +19,7 @@ a trusted flake on Linux or macOS. No hooks or result links are used.
 - **`[FLAKE]`** — Local directory with an optional #name (defaults to the nearest flake)
 
 ## Flags
-- **`--output <NAME>`** — Select one derivation output (defaults to out or the sole output)
+- **`--output <NAME>`** — Select one output instead of the package’s default output
 - **`--build-local`** — On Linux, allow the trusted package builder to run in Bubblewrap if the signed cache lacks this output. Dependencies must be cached. An initial build requires an online lookup. Repeat with --build-local to verify and reuse the same pinned local out build offline.
 - **`-h --help`** — Print help
 

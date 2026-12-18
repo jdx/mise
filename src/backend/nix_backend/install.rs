@@ -30,13 +30,12 @@ pub(super) fn download(client: &reqwest::Client, origin: &str, key: &str) -> io:
     }) {
         return Err(io::Error::other("invalid Nix binary cache key"));
     }
+    send(client.get(format!("{origin}/{key}")))
+}
+
+pub(super) fn send(request: reqwest::RequestBuilder) -> io::Result<Reader> {
     let response = tokio::runtime::Handle::current()
-        .block_on(
-            client
-                .get(format!("{origin}/{key}"))
-                .header("Accept-Encoding", "identity")
-                .send(),
-        )
+        .block_on(request.header("Accept-Encoding", "identity").send())
         .map_err(io::Error::other)?;
     if response.status() != reqwest::StatusCode::OK {
         return Err(io::Error::other(HttpStatus(response.status())));
@@ -45,14 +44,16 @@ pub(super) fn download(client: &reqwest::Client, origin: &str, key: &str) -> io:
     Ok(Box::new(SyncIoBridge::new(StreamReader::new(stream))))
 }
 
+pub(super) fn client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_gzip()
+        .no_zstd()
+        .timeout(Settings::get().http_download_timeout())
+}
+
 pub(super) fn client() -> Result<reqwest::Client> {
-    Ok(mise_tls::build_client(|| {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_gzip()
-            .no_zstd()
-            .timeout(Settings::get().http_download_timeout())
-    })?)
+    Ok(mise_tls::build_client(client_builder)?)
 }
 
 /// Fixed-origin binary cache transport for synchronous mise-pkg callbacks.

@@ -20,7 +20,7 @@ pub(super) struct Build {
     #[usage(value_name = "FLAKE")]
     reference: Option<String>,
 
-    /// Select one derivation output (defaults to out or the sole output)
+    /// Select one output instead of the package’s default output
     #[usage(long, value_name = "NAME")]
     output: Option<String>,
 

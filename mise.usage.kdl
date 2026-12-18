@@ -4690,7 +4690,7 @@ mise exits. On supported Linux filesystems, repeated builds verify and
 reuse a signed copy. Changes to a retained copy stop the build. Requires
 a trusted flake on Linux or macOS. No hooks or result links are used.
 """#
-        flag --output help="Select one derivation output (defaults to out or the sole output)" {
+        flag --output help="Select one output instead of the package’s default output" {
             arg <NAME>
         }
         flag --build-local help="On Linux, allow the trusted package builder to run in Bubblewrap if the signed cache lacks this output. Dependencies must be cached. An initial build requires an online lookup. Repeat with --build-local to verify and reuse the same pinned local out build offline."
@@ -4736,8 +4736,9 @@ that mise and all its children have stopped.
 
 Evaluates the local flake and its locked inputs for this host. Prints
 logical output paths without building them or running shell hooks.
-Requires a trusted project on Linux or macOS. Locked public GitHub
-inputs are cached outside the project for subsequent offline use.
+Requires a trusted project on Linux or macOS. Verified public GitHub
+inputs and pinned nixpkgs release archives are cached outside the
+project for subsequent offline use.
 Neither flake.lock nor mise.lock is written.
 """#
         flag --dev-shell help="Select a development shell using the nix develop search order"
