@@ -208,7 +208,11 @@ impl SystemPackageManager for AurManager {
         if mise_ui::sudo::is_root() {
             bail!("AUR packages cannot be built as root; run mise as a non-root user");
         }
-        mise_ui::sudo::ensure_sudo_available(&shell_words::join(&command))?;
+        // the manual retry the check suggests must not carry the no-prompt sudo flags
+        let manual = std::iter::once(helper.to_string())
+            .chain(install_args(pkgs, opts, None))
+            .collect::<Vec<_>>();
+        mise_ui::sudo::ensure_sudo_available(&shell_words::join(&manual))?;
         let mut runner = CmdLineRunner::new(helper);
         for arg in &args {
             runner = runner.arg(arg);
