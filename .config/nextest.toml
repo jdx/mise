@@ -14,6 +14,13 @@ retries = { backoff = "exponential", count = 4, delay = "1s", max-delay = "10s" 
 filter = 'test(backend::nix_backend::flake::run::tests::interrupt::)'
 slow-timeout = { period = "2s", terminate-after = 5 }
 
+# Exercise both snapshot profiles on a manifest with over a million
+# tokens. Parsing the same input under both limits takes over a second
+# on an idle Apple Silicon runner.
+[[profile.default.overrides]]
+filter = 'test(=backend::nix_backend::flake::project::tests::snapshots::both_git_snapshots_use_the_selected_manifest_budget)'
+slow-timeout = { period = "1s", terminate-after = 4 }
+
 # This test checks that the remote cache client waits as long as `Retry-After`
 # asks, and one second is the shortest wait that header can express, so the
 # test sleeps for the whole ordinary ceiling by design.

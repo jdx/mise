@@ -1,5 +1,6 @@
 //! Select the local source tree before taking a flake snapshot.
 
+use super::{ClosureProfile, LocalFlake, revision};
 use eyre::{Result, WrapErr, ensure, eyre};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -9,15 +10,17 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+mod submodules;
+
 pub(super) struct Project {
     /// Absolute source root. For Git this is the worktree's root directory.
     pub(super) root: PathBuf,
     /// Directory containing flake.nix, relative to the source root.
     pub(super) flake_dir: PathBuf,
     tracked: Option<BTreeSet<PathBuf>>,
-    pub(super) gitlinks: BTreeSet<PathBuf>,
-    pub(super) replaced_gitlink: bool,
-    pub(super) repository: Option<gix::Repository>,
+    gitlinks: BTreeSet<PathBuf>,
+    replaced_gitlink: bool,
+    repository: Option<gix::Repository>,
 }
 
 impl Project {
@@ -68,6 +71,31 @@ impl Project {
         Ok(Self::path(root.to_owned()))
     }
 
+    pub(super) fn snapshot(&self, profile: ClosureProfile) -> Result<LocalFlake> {
+        let flake_dir = self
+            .flake_dir
+            .to_str()
+            .ok_or_else(|| eyre!("the flake directory must be valid UTF-8"))?;
+        let root = LocalFlake::snapshot_at_with_gitlinks(
+            &self.root,
+            flake_dir,
+            |path| self.includes(path),
+            &self.gitlinks,
+        )
+        .wrap_err("snapshotting the local flake")?
+        .with_closure_profile(profile);
+        match self.repository.as_ref() {
+            Some(repo) if root.requests_submodules()? => {
+                drop(root);
+                submodules::expand(repo, &self.root, flake_dir, profile)
+                    .wrap_err("verifying local Git submodules")
+            }
+            Some(repo) => revision::attach(repo, root, &self.gitlinks, self.replaced_gitlink)
+                .wrap_err("checking the flake's Git revision"),
+            None => Ok(root),
+        }
+    }
+
     fn path(root: PathBuf) -> Self {
         Self {
             root,
@@ -105,17 +133,7 @@ impl Project {
         let mut tracked = BTreeSet::new();
         for entry in index.entries() {
             let bytes: &[u8] = entry.path(&index).as_ref();
-            ensure!(
-                bytes.split(|byte| *byte == b'/').all(|part| {
-                    !part.is_empty()
-                        && !matches!(part, b"." | b"..")
-                        && !part.eq_ignore_ascii_case(b".git")
-                        && !part.contains(&0)
-                }),
-                "invalid Git index path in {}",
-                root.display()
-            );
-            let relative = Path::new(OsStr::from_bytes(bytes));
+            let relative = index_path(root, bytes)?;
             let gitlink = entry.mode == gix::index::entry::Mode::COMMIT;
             let kind = worktree_kind(root, relative)?;
             if gitlink {
@@ -145,11 +163,25 @@ impl Project {
     }
 
     /// Query a source-relative entry during a walk that does not follow symlinks.
-    pub(super) fn includes(&self, relative: &Path) -> bool {
+    fn includes(&self, relative: &Path) -> bool {
         self.tracked
             .as_ref()
             .is_none_or(|paths| paths.contains(relative))
     }
+}
+
+fn index_path<'a>(root: &Path, bytes: &'a [u8]) -> Result<&'a Path> {
+    ensure!(
+        bytes.split(|byte| *byte == b'/').all(|part| {
+            !part.is_empty()
+                && !matches!(part, b"." | b"..")
+                && !part.eq_ignore_ascii_case(b".git")
+                && !part.contains(&0)
+        }),
+        "invalid Git index path in {}",
+        root.display()
+    );
+    Ok(Path::new(OsStr::from_bytes(bytes)))
 }
 
 fn has_flake(dir: &Path) -> Result<bool> {
@@ -185,6 +217,8 @@ fn worktree_kind(root: &Path, path: &Path) -> Result<Option<FileType>> {
 
 #[cfg(test)]
 mod tests {
+    mod snapshots;
+
     use super::*;
     use std::os::unix::fs::symlink;
     use std::process::Command;
