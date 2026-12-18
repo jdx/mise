@@ -497,7 +497,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
             backend.run_postinstall_hook(&ctx, &tv, script).await?;
             // A command the hook added joins the links mise generated earlier.
             if install_tree::generated_bins_marked(&tv.install_path()) {
-                keep_receipt_off_path(&ctx, backend, &tv).await;
+                keep_receipt_off_path(&ctx, backend, &tv).await?;
             }
             ctx.pr.finish_with_icon(
                 "postinstall complete".to_string(),
@@ -656,8 +656,10 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         Ok(()) => {
             postinstalled = true;
             // After the postinstall hook, so a command it adds is linked too.
-            if allocated.is_some() {
-                keep_receipt_off_path(&ctx, backend, &tv).await;
+            if allocated.is_some()
+                && let Err(err) = keep_receipt_off_path(&ctx, backend, &tv).await
+            {
+                warn!("{}: {err:#}", tv.style());
             }
             // Keep the incomplete marker through the postinstall hook, so a
             // failed hook leaves a version no later resolution selects. A
@@ -705,12 +707,14 @@ async fn keep_receipt_off_path<B: Backend + ?Sized>(
     ctx: &InstallContext,
     backend: &B,
     tv: &ToolVersion,
-) {
+) -> eyre::Result<()> {
     use crate::backend::MISE_BINS_DIR;
+    // A link's target must not depend on the directory it is read from.
+    let absolute = |path: PathBuf| std::path::absolute(&path).unwrap_or(path);
     // Windows copies instead of linking, and a copy cannot find the files beside
     // the original; the receipt is no command there either.
     if cfg!(windows) || crate::backend::static_helpers::unpacks_for_windows() {
-        return;
+        return Ok(());
     }
     let install_path = tv.install_path();
     let bins_dir = install_path.join(MISE_BINS_DIR);
@@ -746,18 +750,17 @@ async fn keep_receipt_off_path<B: Backend + ?Sized>(
         {
             for entry in &entries {
                 let link = bins_dir.join(entry.file_name());
-                if std::fs::symlink_metadata(&link).is_err()
-                    && let Err(err) = super::mise_bins::link(&entry.path(), &link)
-                {
-                    warn!(
-                        "{}: could not link {} into {MISE_BINS_DIR}: {err:#}",
-                        tv.style(),
-                        entry.file_name().to_string_lossy()
-                    );
+                if std::fs::symlink_metadata(&link).is_err() {
+                    super::mise_bins::link(&absolute(entry.path()), &link).map_err(|err| {
+                        eyre::eyre!(
+                            "could not link {} into {MISE_BINS_DIR}: {err:#}",
+                            entry.file_name().to_string_lossy()
+                        )
+                    })?;
                 }
             }
         }
-        return;
+        return Ok(());
     }
     // The install is already linked by now, so compare where paths lead.
     let same = |a: &Path, b: &Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
@@ -767,27 +770,28 @@ async fn keep_receipt_off_path<B: Backend + ?Sized>(
     let on_root = |paths: &[PathBuf]| paths.len() == 1 && same(&paths[0], &install_path);
     match backend.list_bin_paths(&ctx.config, tv).await {
         Ok(paths) if on_root(&paths) => {}
-        _ => return,
+        _ => return Ok(()),
     }
     let Some(visible) = top_level() else {
-        return;
+        return Ok(());
     };
     // A program that looks for files beside itself (`$(dirname "$0")/lib`) would
     // not find them from `.mise-bins`, so only an install that is nothing but
     // executables is redirected.
     if !only_executables(&visible) {
-        return;
+        return Ok(());
     }
     let executables = visible.iter().collect::<Vec<_>>();
     // The marker is created, never written through: a file or link already there
     // belongs to the artifact.
     let marker = install_path.join(install_tree::GENERATED_BINS);
     if std::fs::symlink_metadata(&marker).is_ok() {
-        return;
+        return Ok(());
     }
     let linked = file::create_dir_all(&bins_dir).is_ok()
         && executables.iter().all(|entry| {
-            super::mise_bins::link(&entry.path(), &bins_dir.join(entry.file_name())).is_ok()
+            super::mise_bins::link(&absolute(entry.path()), &bins_dir.join(entry.file_name()))
+                .is_ok()
         });
     let used = linked
         && backend
@@ -808,10 +812,16 @@ async fn keep_receipt_off_path<B: Backend + ?Sized>(
     if !marked {
         let _ = std::fs::remove_file(&marker);
         if let Err(err) = file::remove_all(&bins_dir) {
-            warn!(
-                "{}: could not remove the partial {MISE_BINS_DIR}: {err:#}",
-                tv.style()
-            );
+            // Moved off the name the backends read, so a partial directory is
+            // never taken for the command directory.
+            let aside = install_path.join(format!(".mise-bins-partial-{}", std::process::id()));
+            if std::fs::rename(&bins_dir, &aside).is_err() {
+                warn!(
+                    "{}: could not remove the partial {MISE_BINS_DIR}: {err:#}",
+                    tv.style()
+                );
+            }
         }
     }
+    Ok(())
 }

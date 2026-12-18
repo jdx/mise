@@ -645,6 +645,13 @@ fn is_packslip_instance(
             .is_file()
 }
 
+/// Whether the install has the `.mise-bins` mise generated: its marker, and a
+/// link for each top-level entry.
+pub(crate) fn generated_bins_in(root: &Path) -> bool {
+    generated_bins_marked(root)
+        && only_links_to_root_files(&root.join(crate::backend::MISE_BINS_DIR), root)
+}
+
 /// Whether `name` at the top of an install is one of mise's own files: a record
 /// or the generated links. Nothing else counts as one, whatever it is called.
 pub(crate) fn is_own_name(name: &std::ffi::OsStr) -> bool {
