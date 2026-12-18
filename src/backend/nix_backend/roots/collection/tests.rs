@@ -246,6 +246,31 @@ fn automatic_cadence_is_per_store_and_never_substitutes_for_grace() -> Result<()
 }
 
 #[test]
+fn interrupted_enrollment_only_disables_automatic_cleanup() -> Result<()> {
+    let f = Fixture::new()?;
+    f.enroll()?;
+    let marker = f.short.join(automatic::MARKER);
+    let history = f.short.join("store/.mise-pkg-roots-v1/grace-v1");
+    for len in [1, 0] {
+        File::options().write(true).open(&marker)?.set_len(len)?;
+        let modified = marker.metadata()?.modified()?;
+        assert!(f.automatic(modified + DAY).is_err());
+        assert_eq!(marker.metadata()?.modified()?, modified);
+        assert_eq!(f.lock()?.managed[0].preview(&f.client, 1)?, 1);
+        assert!(!history.exists());
+    }
+    let alias = f.data.join("alias");
+    fs::hard_link(&marker, &alias)?;
+    assert!(f.lock().is_err());
+    fs::remove_file(alias)?;
+    assert_eq!(f.collect(1)?, 0);
+    assert_eq!(f.collect(1 + GRACE)?, 1);
+    assert!(!f.payload.exists());
+    assert!(fs::read(marker)?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn automatic_requires_fresh_enrollment_and_the_same_registry() -> Result<()> {
     let f = Fixture::new()?;
     let future = SystemTime::now() + DAY * 30;

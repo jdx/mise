@@ -9,14 +9,20 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::Instant;
 
-fn marker(path: &Path) -> Result<()> {
+fn marker_file(path: &Path) -> Result<std::fs::Metadata> {
     let meta = path.symlink_metadata()?;
     ensure!(
-        meta.is_file()
-            && meta.nlink() == 1
-            && meta.len() > 0
-            && meta.uid() == nix::unistd::geteuid().as_raw(),
+        meta.is_file() && meta.nlink() == 1 && meta.uid() == nix::unistd::geteuid().as_raw(),
         "unsafe Nix marker at {}",
+        path.display()
+    );
+    Ok(meta)
+}
+
+fn marker(path: &Path) -> Result<()> {
+    ensure!(
+        marker_file(path)?.len() > 0,
+        "empty Nix marker at {}",
         path.display()
     );
     Ok(())
@@ -44,7 +50,9 @@ pub(super) fn scan(
         let name = name.to_str().ok_or_else(|| eyre!("unknown Nix entry"))?;
         match name {
             super::automatic::MARKER => {
-                marker(&path)?;
+                // Enrollment can stop after create_new. Only automatic cleanup
+                // needs the identity bytes and validates them before scanning.
+                marker_file(&path)?;
                 continue;
             }
             ".mise-data" | ".mise-gc.lock" | ".mise-gc-v1" | "store" | "runtime" => continue,

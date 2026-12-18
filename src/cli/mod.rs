@@ -1468,7 +1468,12 @@ impl Cli {
     }
 
     async fn get_command(self) -> Result<Commands> {
-        if let Some(cmd) = self.command {
+        if let Some(mut cmd) = self.command {
+            // The root and subcommand parsers accept -n on opposite sides
+            // of "prune". Either form must prevent removal.
+            if let Commands::Prune(prune) = &mut cmd {
+                prune.dry_run |= self.dry_run;
+            }
             Ok(cmd)
         } else {
             if let Some(task) = self.task {
@@ -2297,6 +2302,23 @@ mod tests {
         let cli = parse_cli(&["mise", "exec", "--", "jq"]).unwrap();
         let origin = cli.command.as_ref().map(Commands::command_origin);
         assert_eq!(origin, Some(CommandOrigin::Typed));
+    }
+
+    #[tokio::test]
+    async fn prune_inherits_root_preview() {
+        for flag in ["--dry-run", "-n"] {
+            for args in [
+                vec!["mise", flag, "prune"],
+                vec!["mise", flag, "prune", "--nix-store"],
+                vec!["mise", "prune", "--nix-store", flag],
+            ] {
+                let cmd = parse_cli(&args).unwrap().get_command().await.unwrap();
+                assert!(
+                    matches!(cmd, Commands::Prune(prune) if prune.dry_run),
+                    "{args:?}"
+                );
+            }
+        }
     }
 
     #[test]
