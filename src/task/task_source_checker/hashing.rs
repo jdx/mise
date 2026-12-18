@@ -1,5 +1,5 @@
 use super::glob::{
-    expand_enumeration_patterns, glob_walk_pruned, has_escaped_bracket, is_filesystem_loop_error,
+    expand_enumeration_patterns, glob_walk_many, has_escaped_bracket, is_filesystem_loop_error,
     is_glob_pattern, prune_symlink_walk_error,
 };
 use super::matcher::{SourceMatcher, is_source};
@@ -60,39 +60,42 @@ pub(super) fn file_metadatas(
         .partition(|p| is_glob_pattern(p) || has_escaped_bracket(p));
 
     let mut metadatas = BTreeMap::new();
+    let mut expanded_patterns = vec![];
     for pattern in patterns {
         for expanded in expand_enumeration_patterns(pattern)? {
-            let pattern = resolve_task_path(root, expanded);
-            let files = glob_walk_pruned(&pattern, false, pruner)?;
-            for entry in files {
-                let entry = match walk_errors {
-                    WalkErrors::Skip => entry.ok(),
-                    // A file a `!` entry excludes is never read, so an error on it does not
-                    // fail the walk. A directory is not skipped that way: excluding it leaves
-                    // the files below it selected, and the pruner already keeps the walk out
-                    // of one whose whole subtree is excluded.
-                    WalkErrors::Fail => match entry {
-                        Err(err)
-                            if err.path().is_some_and(|path| {
-                                fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.is_dir())
-                                    && matcher.excluded(path, false)
-                            }) =>
-                        {
-                            None
-                        }
-                        entry => prune_symlink_walk_error(entry)?,
-                    },
-                };
-                let Some(file) = entry.map(|entry| entry.into_path()) else {
-                    continue;
-                };
-                // An excluded file is never read, so one that cannot be read does not fail.
-                if !is_source(matcher, &file) {
-                    continue;
-                }
-                if let Some(metadata) = listed_metadata(&file, walk_errors)? {
-                    metadatas.insert(file, metadata);
-                }
+            expanded_patterns.push(resolve_task_path(root, expanded));
+        }
+    }
+    // Patterns that start from the same directory share one walk of it.
+    for files in glob_walk_many(&expanded_patterns, false, pruner)? {
+        for entry in files {
+            let entry = match walk_errors {
+                WalkErrors::Skip => entry.ok(),
+                // A file a `!` entry excludes is never read, so an error on it does not
+                // fail the walk. A directory is not skipped that way: excluding it leaves
+                // the files below it selected, and the pruner already keeps the walk out
+                // of one whose whole subtree is excluded.
+                WalkErrors::Fail => match entry {
+                    Err(err)
+                        if err.path().is_some_and(|path| {
+                            fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.is_dir())
+                                && matcher.excluded(path, false)
+                        }) =>
+                    {
+                        None
+                    }
+                    entry => prune_symlink_walk_error(entry)?,
+                },
+            };
+            let Some(file) = entry.map(|entry| entry.into_path()) else {
+                continue;
+            };
+            // An excluded file is never read, so one that cannot be read does not fail.
+            if !is_source(matcher, &file) {
+                continue;
+            }
+            if let Some(metadata) = listed_metadata(&file, walk_errors)? {
+                metadatas.insert(file, metadata);
             }
         }
     }
@@ -296,7 +299,9 @@ pub(super) fn get_last_modified_from_metadatas(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::task::task_source_checker::{build_source_matcher, source_glob_patterns};
+    use crate::task::task_source_checker::{
+        build_source_matcher, glob_walk_pruned, source_glob_patterns,
+    };
 
     #[test]
     fn get_file_metadatas_selects_the_same_files_without_entering_excluded_directories()
