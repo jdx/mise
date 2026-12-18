@@ -1802,6 +1802,7 @@ pub async fn list_repo_dir(api_url: &str, repo: &str, commit: &str, path: &str) 
                 // can read.
                 let mut dir = repo_dir_from_api(&url, api_url, repo, path).await?;
                 dir.private = has_github_api_credentials();
+                retype_special_entries(api_url, repo, commit, path, &mut dir).await?;
                 return Ok(dir);
             }
             other => other,
@@ -1868,6 +1869,74 @@ async fn repo_dir_from_api(url: &str, api_url: &str, repo: &str, path: &str) -> 
             .wrap_err_with(|| format!("unexpected listing of {path} in {repo}"))?,
         private: true,
     })
+}
+
+/// The contents API lists a symlink or a submodule as a `file`, where
+/// mise-versions says what it is and the fetch leaves both out. So that a
+/// listing from GitHub yields the tree one from mise-versions does, the git
+/// trees API, which has each entry's mode, names the ones in `dir`.
+async fn retype_special_entries(
+    api_url: &str,
+    repo: &str,
+    commit: &str,
+    path: &str,
+    dir: &mut RepoDir,
+) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Tree {
+        tree: Vec<TreeEntry>,
+        #[serde(default)]
+        truncated: bool,
+    }
+    #[derive(Deserialize)]
+    struct TreeEntry {
+        path: String,
+        mode: String,
+    }
+    let url = format!(
+        "{api_url}/repos/{repo}/git/trees/{}?recursive=1",
+        urlencoding::encode(commit)
+    );
+    let headers = get_headers(&url, api_url)?;
+    let tree: Tree = crate::http::HTTP_FETCH
+        .json_with_headers(url, &headers)
+        .await?;
+    eyre::ensure!(
+        !tree.truncated,
+        "{repo} has more files than GitHub lists at once"
+    );
+    retype_by_mode(
+        path,
+        tree.tree.iter().map(|e| (e.path.as_str(), e.mode.as_str())),
+        dir,
+    );
+    Ok(())
+}
+
+/// Mark the entries of `dir` (the directory `path`) that `modes`, the mode of
+/// each path in the repository, says are symlinks (`120000`) or submodules
+/// (`160000`).
+fn retype_by_mode<'a>(
+    path: &str,
+    modes: impl Iterator<Item = (&'a str, &'a str)>,
+    dir: &mut RepoDir,
+) {
+    let special: std::collections::HashMap<&str, &str> = modes
+        .filter_map(|(p, mode)| match mode {
+            "120000" => Some((p, "symlink")),
+            "160000" => Some((p, "submodule")),
+            _ => None,
+        })
+        .collect();
+    for entry in &mut dir.entries {
+        let full = match path {
+            "" => entry.name.clone(),
+            _ => format!("{path}/{}", entry.name),
+        };
+        if let Some(kind) = special.get(full.as_str()) {
+            entry.kind = (*kind).to_string();
+        }
+    }
 }
 
 /// The path of every file in `repo` at `commit`, from one request to the git
