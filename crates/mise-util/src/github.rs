@@ -1791,6 +1791,14 @@ pub async fn list_repo_dir(api_url: &str, repo: &str, commit: &str, path: &str) 
         // tell. Its files then come through the contents API too, with the
         // credentials the listing used, as for a repository mise-versions
         // doesn't know.
+        // mise-versions refuses to list `.github` (its own 403), though the
+        // directory is part of the tree a lock digests, so GitHub lists it.
+        let mirrored = match mirrored {
+            Err(err) if is_github_dir(path) && crate::versions_host::is_mirror_refusal(&err) => {
+                return repo_dir_from_api(&url, api_url, repo, path).await;
+            }
+            other => other,
+        };
         let listed = mirror_or_github(&what, mirrored, async || {
             repo_dir_from_api(&url, api_url, repo, path).await.map(Some)
         })
@@ -1801,6 +1809,11 @@ pub async fn list_repo_dir(api_url: &str, repo: &str, commit: &str, path: &str) 
         }
     }
     repo_dir_from_api(&url, api_url, repo, path).await
+}
+
+/// Whether `path` is the `.github` directory of a repository or inside it.
+fn is_github_dir(path: &str) -> bool {
+    path == ".github" || path.starts_with(".github/")
 }
 
 /// What was listed as a directory is a file.
