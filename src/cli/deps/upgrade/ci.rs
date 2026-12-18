@@ -97,7 +97,9 @@ fn cutoff(opts: &DepsUpgrade) -> Result<Option<Timestamp>> {
     crate::install_before::resolve_cli_minimum_release_age(opts.minimum_release_age.as_deref())
 }
 
-pub(super) async fn run(opts: &DepsUpgrade) -> Result<()> {
+/// Plans and prints the update. With `--pr` it returns the edits for the
+/// pull request to write; otherwise it writes them, or only previews.
+pub(super) async fn run(opts: &DepsUpgrade) -> Result<Option<super::Planned>> {
     Settings::get().ensure_experimental("project dependency upgrades")?;
     Settings::ensure_not_safe("project dependency upgrades")?;
     if opts.json && !opts.dry_run {
@@ -111,7 +113,7 @@ pub(super) async fn run(opts: &DepsUpgrade) -> Result<()> {
     };
     if opts.json {
         miseprintln!("{}", serde_json::to_string(&plan.changes)?);
-        return Ok(());
+        return Ok(None);
     }
     for change in &plan.changes {
         if change.deferred {
@@ -130,8 +132,23 @@ pub(super) async fn run(opts: &DepsUpgrade) -> Result<()> {
             change.to
         );
     }
-    if !opts.dry_run {
-        bump::commit(&plan.edits)?;
+    if opts.dry_run {
+        return Ok(None);
     }
-    Ok(())
+    if opts.pr {
+        let changes = plan
+            .changes
+            .into_iter()
+            .filter(|change| !change.deferred)
+            .map(|change| super::PlannedChange {
+                path: change.path,
+                name: change.name,
+                from: change.from,
+                to: change.to,
+            })
+            .collect();
+        return Ok(Some(super::Planned::files(changes, plan.edits)));
+    }
+    bump::commit(&plan.edits)?;
+    Ok(None)
 }

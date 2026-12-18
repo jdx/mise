@@ -6752,6 +6752,35 @@ Requires an explicit provider. Keeps bare Cargo requirements that already accept
         }
         flag --json help="Print proposed changes with --dry-run for a planner or --bump"
         flag "-n --dry-run" help="Preview changes from planners and print other commands without running them"
+        flag --pr help="Commit the update to a branch and open a GitHub pull request for it" {
+            long_help #"""
+Commit the update to a branch and open a GitHub pull request for it
+
+Works with every provider, and with --bump and --package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests --bump edits, or the workflows and Dockerfiles docker and github-actions edit) to the `mise/deps-<provider>` branch, or `mise/deps` without a provider (`--pr-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`--pr-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The tools it runs do not see GitHub token variables. The checkout is left as it was.
+
+Each run force-pushes the branch, replacing whatever is on it.
+
+Needs a clean working tree and a GitHub token, as `mise upgrade --pr` does. Experimental.
+"""#
+            conflicts "--dry-run" "--json"
+        }
+        flag --pr-branch help="Branch to push the update to [default: mise/deps-<provider>, or mise/deps without a provider]" requires=--pr {
+            long_help #"""
+Branch to push the update to [default: mise/deps-<provider>, or mise/deps without a provider]
+
+A custom provider whose name has a slash needs one.
+"""#
+            arg <BRANCH>
+        }
+        flag --pr-base help="Branch the pull request targets [default: the current branch]" requires=--pr {
+            arg <BRANCH>
+        }
+        flag --pr-verify help="Run this task after updating, and open no pull request if it fails" requires=--pr {
+            arg <TASK>
+        }
+        flag --pr-title help="Title of the pull request and its commit [default: Update <provider> dependencies]" requires=--pr {
+            arg <TITLE>
+        }
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[PROVIDER]" help="Update only this provider" required=#false
         example "mise deps upgrade" help="Update all supported lockfiles here"

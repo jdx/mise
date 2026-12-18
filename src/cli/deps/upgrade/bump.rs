@@ -181,7 +181,7 @@ fn bump(range: &str, target: &Version, cargo: bool) -> Option<(String, bool)> {
     (next != range).then_some((next, !compatible))
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub(super) struct Change {
     path: PathBuf,
     name: String,
@@ -203,7 +203,7 @@ impl std::fmt::Display for Change {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct Plan {
     pub changes: Vec<Change>,
     files: BTreeMap<PathBuf, (String, String)>,
@@ -453,7 +453,30 @@ impl Drop for Edits<'_> {
 }
 
 impl Plan {
-    pub(super) async fn apply(&self, lock: &ProjectLock) -> Result<()> {
+    /// The manifests the plan rewrites, as (before, after) by absolute path.
+    pub(super) fn files(&self) -> &BTreeMap<PathBuf, (String, String)> {
+        &self.files
+    }
+
+    pub(super) fn planned_changes(&self) -> Vec<super::PlannedChange> {
+        self.changes
+            .iter()
+            .map(|change| super::PlannedChange {
+                path: change.path.clone(),
+                name: change.name.clone(),
+                from: change.from.clone(),
+                to: change.to.clone(),
+            })
+            .collect()
+    }
+
+    /// Writes the new requirements and refreshes the lockfile to match.
+    /// Returns the Cargo.lock a release age check verified.
+    pub(super) async fn apply(
+        &self,
+        lock: &ProjectLock,
+        pr: Option<(&Path, &BTreeSet<PathBuf>)>,
+    ) -> Result<Option<(PathBuf, String)>> {
         lock.check_files()?;
         let isolated = lock.provider == "cargo" && lock.cutoff.is_some();
         let original = if isolated {
@@ -462,22 +485,25 @@ impl Plan {
             Some(std::fs::read(&lock.lockfile)?)
         };
         let edited = Edits::apply(&self.files)?;
-        let result = super::run_updates(std::slice::from_ref(lock), &[], None).await;
-        if let Err(err) = result {
-            if let Some(original) = original {
-                if let Ok(meta) = lock.lockfile.symlink_metadata()
-                    && !meta.is_file()
-                {
-                    bail!("refusing to restore over {}", lock.lockfile.display());
+        let result = super::run_updates(std::slice::from_ref(lock), &[], pr).await;
+        let verified = match result {
+            Ok(verified) => verified,
+            Err(err) => {
+                if let Some(original) = original {
+                    if let Ok(meta) = lock.lockfile.symlink_metadata()
+                        && !meta.is_file()
+                    {
+                        bail!("refusing to restore over {}", lock.lockfile.display());
+                    }
+                    if std::fs::read(&lock.lockfile).ok().as_ref() != Some(&original) {
+                        crate::file::write_atomic(&lock.lockfile, original)?;
+                    }
                 }
-                if std::fs::read(&lock.lockfile).ok().as_ref() != Some(&original) {
-                    crate::file::write_atomic(&lock.lockfile, original)?;
-                }
+                return Err(err);
             }
-            return Err(err);
-        }
+        };
         edited.commit();
-        Ok(())
+        Ok(verified)
     }
 }
 

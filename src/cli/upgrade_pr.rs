@@ -64,7 +64,45 @@ impl PrOptions {
                 files.manifests.insert(relative(&manifest)?);
             }
         }
+        // A planned update may rewrite the files it names, such as the
+        // manifests a bump raises or the workflows an action update pins.
+        for planned in &self.upgrades.planned {
+            let edited = planned
+                .edited()
+                .into_iter()
+                .map(|path| relative(path))
+                .collect::<Result<BTreeSet<_>>>()?;
+            if let Some(lock) = planned.lock() {
+                for file in lock.outputs() {
+                    files.locks.insert(relative(file)?);
+                }
+                for manifest in lock.manifests(&root)? {
+                    let manifest = relative(&manifest)?;
+                    if !edited.contains(&manifest) {
+                        files.manifests.insert(manifest);
+                    }
+                }
+            }
+            // Unchanged inputs, such as the other workflows an actions.lock
+            // covers, decide the result too: they must be committed.
+            for path in planned.inputs() {
+                let path = relative(path)?;
+                if !edited.contains(&path) {
+                    files.manifests.insert(path);
+                }
+            }
+            files.locks.extend(edited);
+        }
         Ok(files)
+    }
+
+    /// The command the messages name.
+    fn command(&self) -> &'static str {
+        if self.tools {
+            "`mise upgrade --pr`"
+        } else {
+            "`mise deps upgrade --pr`"
+        }
     }
 
     fn scope(&self) -> ConfigScope {
@@ -89,6 +127,9 @@ pub(super) struct PrOptions {
     pub scope: Option<ConfigScope>,
     /// Leave a lazy tool with nothing installed unresolved, as a bare upgrade does.
     pub defer_lazy: bool,
+    /// Whether tools are upgraded. Without them, only the files the
+    /// dependency updates own go into the pull request.
+    pub tools: bool,
     pub upgrades: deps_upgrade::Upgrades,
 }
 
@@ -123,6 +164,12 @@ impl Snapshot {
     /// The versions of the tools whose request comes from a file in `root`:
     /// only those files go into the pull request.
     async fn take(config: &Arc<Config>, opts: &PrOptions, root: &Path) -> Result<Self> {
+        if !opts.tools {
+            return Ok(Self {
+                config: config.clone(),
+                items: vec![],
+            });
+        }
         let builder = ToolsetBuilder::new().with_scope(opts.scope());
         let builder = if opts.defer_lazy {
             builder.with_deferred_lazy_resolution_online()
@@ -327,13 +374,17 @@ pub(super) async fn run<F>(opts: PrOptions, run: F) -> Result<()>
 where
     F: std::future::Future<Output = Result<()>>,
 {
-    Settings::get().ensure_experimental("mise upgrade --pr")?;
+    let command = opts.command();
+    // `mise deps upgrade` checks its own experimental flag before planning.
+    if opts.tools {
+        Settings::get().ensure_experimental("mise upgrade --pr")?;
+    }
     #[cfg(target_os = "linux")]
     if !opts.upgrades.is_empty() {
         mise_util::sandbox::hide_environment_from_children()?;
     }
-    let root =
-        crate::git::Git::get_root().wrap_err("`mise upgrade --pr` runs in a git repository")?;
+    let root = crate::git::Git::get_root()
+        .wrap_err_with(|| format!("{command} runs in a git repository"))?;
     let git = GitRepo::new(root, !opts.upgrades.is_empty())?;
     let base = match opts.base.clone() {
         Some(base) => base,
@@ -352,7 +403,7 @@ where
     git.check_push_urls(&repo)?;
     if crate::github::resolve_token_for_api_url(&repo.api_url).is_none() {
         bail!(
-            "`mise upgrade --pr` needs a GitHub token for {}; set GITHUB_TOKEN or see https://mise.jdx.dev/dev-tools/github-tokens.html",
+            "{command} needs a GitHub token for {}; set GITHUB_TOKEN or see https://mise.jdx.dev/dev-tools/github-tokens.html",
             repo.host
         );
     }
@@ -365,13 +416,17 @@ where
         .collect_vec();
     if !dirty.is_empty() {
         bail!(
-            "commit or stash these changes before `mise upgrade --pr`, which commits what the upgrade changes:\n{}",
+            "commit or stash these changes before {command}, which commits what the upgrade changes:\n{}",
             dirty
                 .iter()
                 .map(|p| format!("  {}", p.display()))
                 .join("\n")
         );
     }
+    // git status does not show a change to a file the index marks
+    // assume-unchanged or skip-worktree, so neither the checks nor the
+    // cleanup would see it.
+    git.check_unflagged(command)?;
 
     let config = Config::get().await?;
     let before = Snapshot::take(&config, &opts, &git.root).await?;
@@ -409,6 +464,7 @@ where
                     if root.join(".git").exists() && !submodules.contains_key(&root) {
                         let module = GitRepo::new(root.clone(), true)?;
                         let head = module.head()?;
+                        module.check_unflagged(command)?;
                         submodules.insert(root, head);
                     }
                 }
@@ -420,7 +476,7 @@ where
         }
         if !missing.is_empty() {
             bail!(
-                "commit these files before running `mise upgrade --deps --pr`:\n  {}",
+                "commit these files before running {command}:\n  {}",
                 missing.iter().join("\n  ")
             );
         }
@@ -435,7 +491,7 @@ where
         .collect_vec();
     if !untracked.is_empty() {
         bail!(
-            "commit, ignore or remove these files before `mise upgrade --pr`, which would otherwise commit them:\n{}",
+            "commit, ignore or remove these files before {command}, which would otherwise commit them:\n{}",
             untracked
                 .iter()
                 .map(|p| format!("  {}", p.display()))
@@ -489,7 +545,7 @@ where
             }
             let module = GitRepo::new(root, true)?;
             module.check_head(&head)?;
-            if !module.changed_paths()?.is_empty() {
+            if !module.changed_paths()?.is_empty() || !module.flagged()?.is_empty() {
                 module.restore(&BTreeMap::new())?;
             }
             Ok(())
@@ -570,7 +626,7 @@ impl UntrackedFiles {
             let kept = if meta.file_type().is_symlink() {
                 if cfg!(windows) {
                     bail!(
-                        "commit, ignore or remove {} before `mise upgrade --pr`: an untracked link cannot be put back on Windows",
+                        "commit, ignore or remove {} before opening an upgrade pull request: an untracked link cannot be put back on Windows",
                         display_path(&path)
                     );
                 }
@@ -700,12 +756,9 @@ where
     let mut verified_cargo = None;
     if !opts.upgrades.is_empty() {
         let fragments = config_fragments(&git.root);
-        let update = deps_upgrade::run_updates(
-            &opts.upgrades.locks,
-            &opts.upgrades.custom,
-            Some((&git.root, &start.project.manifests)),
-        )
-        .await;
+        let update =
+            deps_upgrade::run_all(&opts.upgrades, Some((&git.root, &start.project.manifests)))
+                .await;
         git.check_head(&start.head)?;
         let created = remove_new_fragments(&git.root, &fragments);
         verified_cargo = update?;
@@ -767,13 +820,44 @@ where
             .changed_paths()?
             .into_keys()
             .filter(|path| candidates.contains(&git.root.join(path)))
+            // Without a tool upgrade, a new config or lockfile the update
+            // created is not one of its files and stays out.
+            .filter(|path| opts.tools || start.project.locks.contains(path))
             .collect())
+    };
+    // Without a tool upgrade, nothing but the update's own files belongs in
+    // it. Look at every tracked file, not only the ones a commit would take.
+    // A flag set during the run would hide a change from git status.
+    let check_owned = |when: &str| -> Result<()> {
+        git.check_unflagged(opts.command())?;
+        if opts.tools {
+            return Ok(());
+        }
+        let changed = git
+            .changed_paths()?
+            .into_iter()
+            .filter(|(_, untracked)| !untracked)
+            .map(|(path, _)| path);
+        for file in changed {
+            if !start.project.locks.contains(&file) {
+                bail!(
+                    "{} changed {when}, so no pull request was opened",
+                    file.display()
+                );
+            }
+        }
+        Ok(())
     };
     let files = changed_files()?;
     if opts.project_files(git)? != start.project {
         bail!("workspace membership changed during the upgrade, so no pull request was opened");
     }
+    check_owned("during the dependency update")?;
     if files.is_empty() {
+        if !opts.tools {
+            info!("the update changed nothing, so there is no pull request to open");
+            return Ok(None);
+        }
         info!(
             "the upgrade changed no config or lockfile, so there is no pull request to open; without a lockfile, pass --bump to write new versions to the config"
         );
@@ -798,8 +882,14 @@ where
             "Upgrade tools and project dependencies".to_string()
         }
     });
-    let body = pr_body(&tools, &advisories, &files);
-    let message = commit_message(&title, &tools);
+    let changes = opts
+        .upgrades
+        .planned
+        .iter()
+        .flat_map(|planned| planned.changes.iter().cloned())
+        .collect_vec();
+    let body = pr_body(&tools, &changes, &advisories, &files, opts.command());
+    let message = commit_message(&title, &tools, &changes);
     // Committed before verification, so nothing the task writes can get in.
     git.check_head(&start.head)?;
     let commit = git.commit_paths(
@@ -898,6 +988,7 @@ where
                 "workspace membership changed during verification, so no pull request was opened"
             );
         }
+        check_owned("during verification")?;
         let now = changed_files()?;
         let rewritten = now
             .iter()
@@ -922,6 +1013,7 @@ where
         Config::reset().await?;
     }
 
+    repo.check_base(&target.branch, &target.base).await?;
     git.check_head(&start.head)?;
     git.push(repo, &commit, &target.branch)?;
     repo.open_or_update(&target.branch, &target.base, &title, &body)
@@ -1354,9 +1446,13 @@ fn versions_text(versions: &[String]) -> String {
     }
 }
 
-pub(super) fn commit_message(title: &str, tools: &[ToolChange]) -> String {
+pub(super) fn commit_message(
+    title: &str,
+    tools: &[ToolChange],
+    changes: &[deps_upgrade::PlannedChange],
+) -> String {
     let mut message = format!("{title}\n");
-    if !tools.is_empty() {
+    if !tools.is_empty() || !changes.is_empty() {
         message.push('\n');
         for tool in tools {
             let _ = writeln!(
@@ -1365,6 +1461,13 @@ pub(super) fn commit_message(title: &str, tools: &[ToolChange]) -> String {
                 tool.name,
                 versions_text(&tool.from),
                 versions_text(&tool.to)
+            );
+        }
+        for change in changes {
+            let _ = writeln!(
+                message,
+                "- {}: {} -> {}",
+                change.name, change.from, change.to
             );
         }
     }
@@ -1378,8 +1481,10 @@ fn cell(text: &str) -> String {
 
 pub(super) fn pr_body(
     tools: &[ToolChange],
+    changes: &[deps_upgrade::PlannedChange],
     advisories: &[FixedAdvisory],
     files: &[PathBuf],
+    command: &str,
 ) -> String {
     let mut body = String::new();
     if !tools.is_empty() {
@@ -1404,6 +1509,22 @@ pub(super) fn pr_body(
             );
         }
     }
+    if !changes.is_empty() {
+        if !tools.is_empty() {
+            body.push('\n');
+        }
+        body.push_str("| Dependency | From | To | File |\n| --- | --- | --- | --- |\n");
+        for change in changes {
+            let _ = writeln!(
+                body,
+                "| {} | {} | {} | `{}` |",
+                cell(&change.name),
+                cell(&change.from),
+                cell(&change.to),
+                cell(&change.path.display().to_string())
+            );
+        }
+    }
     if !advisories.is_empty() {
         body.push_str("\n### Fixed advisories\n\n");
         for a in advisories {
@@ -1425,7 +1546,7 @@ pub(super) fn pr_body(
     }
     let _ = write!(
         body,
-        "\nOpened by `mise upgrade --pr`. A later run replaces this branch and description.\n\n{BODY_MARKER}\n"
+        "\nOpened by {command}. A later run replaces this branch and description.\n\n{BODY_MARKER}\n"
     );
     body
 }
@@ -1557,6 +1678,26 @@ impl GithubRepo {
     }
 
     /// Updates the open pull request from `branch` to `base`, or opens one.
+    /// Fails when `branch` is already the head of an open pull request
+    /// against another base: pushing would change what that one shows.
+    async fn check_base(&self, branch: &str, base: &str) -> Result<()> {
+        let mut url = self.url("pulls")?;
+        url.query_pairs_mut()
+            .append_pair("state", "open")
+            .append_pair("head", &format!("{}:{branch}", self.owner));
+        let open: Vec<serde_json::Value> = self.request(Method::GET, url, None).await?;
+        if let Some(other) = open
+            .iter()
+            .filter_map(|pull| pull["base"]["ref"].as_str())
+            .find(|other| *other != base)
+        {
+            bail!(
+                "{branch} already has a pull request against {other}; pass --pr-branch to update {base} from another branch"
+            );
+        }
+        Ok(())
+    }
+
     async fn open_or_update(
         &self,
         branch: &str,
@@ -1775,9 +1916,15 @@ impl GitRepo {
             }
             let (status, path) = entry.split_at(3);
             paths.insert(PathBuf::from(path), status.starts_with("??"));
-            // A rename lists where it came from next.
+            // A rename or copy lists where it came from next. A renamed
+            // file is gone from where it was, which is a change too.
             if status.starts_with('R') || status.starts_with('C') {
-                entries.next();
+                let from = entries.next();
+                if status.starts_with('R')
+                    && let Some(from) = from.filter(|from| !from.is_empty())
+                {
+                    paths.insert(PathBuf::from(from), false);
+                }
             }
         }
         Ok(paths)
@@ -1800,7 +1947,9 @@ impl GitRepo {
             cmd
         };
         self.read(with_index(&["read-tree", head]), None)?;
-        let mut add = with_index(&["add", "--all", "--"]);
+        // The paths are file names, not patterns: `[` or `*` in one must not
+        // stage another file.
+        let mut add = with_index(&["--literal-pathspecs", "add", "--all", "--"]);
         add.args(files);
         self.read(add, None)?;
         if verify_tree {
@@ -1895,10 +2044,47 @@ impl GitRepo {
         Ok(())
     }
 
+    /// Fails when the index marks a file assume-unchanged or skip-worktree,
+    /// which hides its changes from git status.
+    fn check_unflagged(&self, command: &str) -> Result<()> {
+        let flagged = self.flagged()?.into_iter().take(5).collect_vec();
+        if !flagged.is_empty() {
+            bail!(
+                "{command} needs every file in the index without the assume-unchanged or skip-worktree flag, which hides changes from git status; clear it with `git update-index --no-assume-unchanged` and then `git update-index --no-skip-worktree` on:\n{}",
+                flagged.iter().map(|p| format!("  {p}")).join("\n")
+            );
+        }
+        Ok(())
+    }
+
+    /// The files the index marks assume-unchanged or skip-worktree.
+    fn flagged(&self) -> Result<Vec<String>> {
+        let mut list = self.cmd();
+        list.args(["ls-files", "-v", "-z"]);
+        let files = self.read(list, None)?;
+        Ok(files
+            .split_terminator('\0')
+            .filter_map(|entry| entry.split_once(' '))
+            .filter(|(tag, _)| tag.chars().any(|c| c.is_ascii_lowercase() || c == 'S'))
+            .map(|(_, path)| path.to_string())
+            .collect())
+    }
+
     /// Puts the index and every tracked file back as HEAD has them, and
     /// removes the untracked files that were not there in `before`. The
     /// checkout had no tracked changes to begin with, so its index was HEAD's.
     fn restore(&self, before: &BTreeMap<PathBuf, bool>) -> Result<()> {
+        // The checkout started with no flagged files, so a flag was set during
+        // the run and would hide that file's change from the cleanup.
+        let flagged = self.flagged()?;
+        if !flagged.is_empty() {
+            // One call each: given both, git applies only the first.
+            for flag in ["--no-assume-unchanged", "--no-skip-worktree"] {
+                let mut clear = self.cmd();
+                clear.args(["update-index", flag, "--"]).args(&flagged);
+                self.read(clear, None)?;
+            }
+        }
         // Drops anything staged; a staged new file becomes untracked.
         self.git(&["reset", "--quiet"])?;
         let tracked = self
@@ -2253,6 +2439,7 @@ mod tests {
         node.release_urls = vec![Some("https://example.com/v22.3.0".into())];
         let body = pr_body(
             &[node, change("a|b", &[], &["1.0.0"])],
+            &[],
             &[FixedAdvisory {
                 id: "GHSA-1".into(),
                 tool: "node".into(),
@@ -2261,6 +2448,7 @@ mod tests {
                 url: "https://osv.dev/GHSA-1".into(),
             }],
             &[PathBuf::from("mise.toml"), PathBuf::from("mise.lock")],
+            "`mise upgrade --pr`",
         );
         assert!(
             body.contains("| node | 20.1.0 | 22.3.0 | [22.3.0](https://example.com/v22.3.0) |")
@@ -2276,9 +2464,38 @@ mod tests {
         assert_eq!(
             commit_message(
                 "Upgrade node to 22.3.0",
-                &[change("node", &["20.1.0"], &["22.3.0"])]
+                &[change("node", &["20.1.0"], &["22.3.0"])],
+                &[]
             ),
             "Upgrade node to 22.3.0\n\n- node: 20.1.0 -> 22.3.0\n"
+        );
+    }
+
+    fn planned(name: &str, from: &str, to: &str) -> deps_upgrade::PlannedChange {
+        deps_upgrade::PlannedChange {
+            path: PathBuf::from(".github/workflows/ci.yml"),
+            name: name.into(),
+            from: from.into(),
+            to: to.into(),
+        }
+    }
+
+    #[test]
+    fn dependency_changes_go_in_the_body_and_commit() {
+        let changes = [planned("actions/checkout", "abc", "def")];
+        let body = pr_body(
+            &[],
+            &changes,
+            &[],
+            &[PathBuf::from(".github/workflows/ci.yml")],
+            "`mise deps upgrade --pr`",
+        );
+        assert!(body.starts_with("| Dependency | From | To | File |"));
+        assert!(body.contains("| actions/checkout | abc | def | `.github/workflows/ci.yml` |"));
+        assert!(body.contains("Opened by `mise deps upgrade --pr`."));
+        assert_eq!(
+            commit_message("Update GitHub Actions", &[], &changes),
+            "Update GitHub Actions\n\n- actions/checkout: abc -> def\n"
         );
     }
 }

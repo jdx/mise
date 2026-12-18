@@ -487,6 +487,7 @@ impl Upgrade {
                 title: self.pr_title.take(),
                 scope: Some(self.scope()),
                 defer_lazy: self.defers_missing_lazy(),
+                tools: true,
                 upgrades,
             };
             return super::upgrade_pr::run(opts, Box::pin(self.run_tools())).await;
