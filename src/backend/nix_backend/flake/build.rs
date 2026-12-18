@@ -12,6 +12,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
+mod app;
+#[cfg(target_os = "linux")]
+pub(super) use app::sandbox_program;
+#[cfg(target_os = "linux")]
 mod go;
 #[cfg(target_os = "linux")]
 mod local;
@@ -30,7 +34,7 @@ pub(super) struct Local<'a> {
 #[cfg(not(target_os = "linux"))]
 pub(super) type Local<'a> = &'a LocalFlake;
 
-/// Explicit host approvals for a single package build.
+/// Explicit host approvals for one package or app build.
 #[derive(Default)]
 pub struct BuildOptions {
     pub build_local: bool,
@@ -95,8 +99,37 @@ pub async fn build(
     config: Arc<Config>,
     request: super::Request,
     output: Option<String>,
-    mut options: BuildOptions,
+    options: BuildOptions,
 ) -> Result<PathBuf> {
+    with_selection(
+        config,
+        request,
+        Target::Package,
+        options,
+        move |resolved, root, local| {
+            let name = select(resolved, output.as_deref())?;
+            realize(
+                resolved,
+                name,
+                root.path(),
+                &Client::default(),
+                Settings::get().offline(),
+                local,
+                runtime::transport(),
+            )
+            .wrap_err_with(|| format!("realizing {} output {name}", resolved.closure.attribute))
+        },
+    )
+    .await
+}
+
+pub(super) async fn with_selection<T: Send + 'static>(
+    config: Arc<Config>,
+    request: super::Request,
+    target: Target,
+    mut options: BuildOptions,
+    finish: impl FnOnce(&ResolvedInstallable, &NixRoot, Option<Local<'_>>) -> Result<T> + Send + 'static,
+) -> Result<T> {
     options.validate()?;
     let build_local = options.build_local;
     let dependencies = std::mem::take(&mut options.build_dependency)
@@ -108,7 +141,7 @@ pub async fn build(
     evaluate_with_trees(
         config,
         request,
-        Target::Package,
+        target,
         grants,
         #[cfg(target_os = "linux")]
         move |root| go::Approvals::for_snapshot(root, options),
@@ -119,15 +152,10 @@ pub async fn build(
             let _ = (go, dependencies);
             #[cfg(target_os = "linux")]
             let trees = selection.build_trees(grant_count)?;
-            let resolved = selection.resolved();
-            let name = select(resolved, output.as_deref())?;
             let root = NixRoot::for_project(&project.root)?;
-            realize(
-                resolved,
-                name,
-                root.path(),
-                &Client::default(),
-                Settings::get().offline(),
+            finish(
+                selection.resolved(),
+                &root,
                 #[cfg(target_os = "linux")]
                 build_local.then_some(Local {
                     snapshot: flake,
@@ -139,9 +167,7 @@ pub async fn build(
                 }),
                 #[cfg(not(target_os = "linux"))]
                 build_local.then_some(flake),
-                runtime::transport(),
             )
-            .wrap_err_with(|| format!("realizing {} output {name}", resolved.closure.attribute))
         },
     )
     .await
@@ -197,20 +223,44 @@ pub(super) fn realize<R: Read>(
     client: &Client,
     offline: bool,
     local: Option<Local<'_>>,
-    mut fetch: impl FnMut(&str) -> io::Result<R>,
+    fetch: impl FnMut(&str) -> io::Result<R>,
 ) -> Result<PathBuf> {
-    let logical = &resolved.closure.outputs()[name];
-    #[cfg(target_os = "linux")]
-    let vendor = if let Some(policy) = local
-        && let Some(go) = policy.go
-    {
-        go.vendor_request(policy.snapshot, (&resolved.closure, name))?
-    } else {
-        None
-    };
-    let (dir, path) = output::stage(
+    let (_, path) = stage(
         resolved,
         output::Purpose::Build(name),
+        root,
+        client,
+        offline,
+        local,
+        fetch,
+    )?;
+    Ok(path)
+}
+
+// A build publishes a durable prefix. A run gets a private copy that
+// stays leased until the selected program has exited.
+pub(super) fn stage<R: Read>(
+    resolved: &ResolvedInstallable,
+    purpose: output::Purpose<'_>,
+    root: &Path,
+    client: &Client,
+    offline: bool,
+    local: Option<Local<'_>>,
+    mut fetch: impl FnMut(&str) -> io::Result<R>,
+) -> Result<(output::Prefix, PathBuf)> {
+    let name = match purpose {
+        output::Purpose::Build(name) => name,
+        output::Purpose::Run(app) => app.output(),
+    };
+    let logical = &resolved.closure.outputs()[name];
+    #[cfg(target_os = "linux")]
+    let prepared = local
+        .as_ref()
+        .map(|policy| policy.prepare(resolved, name))
+        .transpose()?;
+    let (dir, path) = output::stage(
+        resolved,
+        purpose,
         root,
         client,
         if offline && local.is_some() && cfg!(target_os = "linux") {
@@ -221,23 +271,29 @@ pub(super) fn realize<R: Read>(
         &mut fetch,
     )?;
     if let Some(path) = path {
-        return Ok(path);
+        return Ok((dir, path));
     }
     let policy = local.ok_or_else(|| eyre!("{logical} is missing from the signed Nix cache. On Linux, review the builder before opting in with --build-local"))?;
     #[cfg(target_os = "linux")]
     {
         let report = policy.realize(
-            (resolved, name, vendor),
+            prepared.expect("local policy checked above"),
             root,
             client,
             &dir,
             offline,
             (fetch, go::get),
         )?;
-        let path = output::selected(&report, logical)?;
         let mut dir = dir;
-        dir.retain(logical)?;
-        Ok(path)
+        let path = match purpose {
+            output::Purpose::Run(app) => app.path(&report, &dir.path.join("r"))?,
+            output::Purpose::Build(_) => {
+                let selected = output::selected(&report, logical)?;
+                dir.retain(logical)?;
+                selected
+            }
+        };
+        Ok((dir, path))
     }
     #[cfg(not(target_os = "linux"))]
     {

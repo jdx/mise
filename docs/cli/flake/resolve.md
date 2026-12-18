@@ -22,6 +22,7 @@ Neither flake.lock nor mise.lock is written.
 - **`[FLAKE]`** — Local directory with an optional #name (defaults to the nearest flake)
 
 ## Flags
+- **`--large-eval`** — Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply.
 - **`--build-import <DRV^OUTPUT>`** — Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
 - **`--dev-shell`** — Select a development shell using the nix develop search order
 - **`--app`** — Show the logical program path for a flake app without running it

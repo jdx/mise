@@ -154,11 +154,13 @@ fn signed_app_replays_offline_and_rejects_tampering() -> Result<()> {
     let path = &resolved.closure.outputs()["bin"];
     let signed = Cache::signed(path)?;
     let client = &signed.client;
-    let offline = || stage(&resolved, &root, client, true, no_fetch);
+    let offline = || stage(&resolved, &root, client, true, None, no_fetch);
     assert!(offline().is_err());
-    let first = stage(&resolved, &root, client, false, |key| signed.fetch(key))?;
+    let first = stage(&resolved, &root, client, false, None, |key| {
+        signed.fetch(key)
+    })?;
     #[cfg(target_os = "linux")]
-    sandbox_program(&resolved, &root, client, true, no_fetch)?;
+    sandbox_program(&resolved, &root, client, true, None, no_fetch)?;
     let second = offline()?;
     assert_ne!(first.program, second.program);
     check_invocation(first, 0)?;
@@ -178,12 +180,12 @@ fn signed_app_replays_offline_and_rejects_tampering() -> Result<()> {
         let selection = resolve_app(name)?;
         assert_eq!(selection.closure.attribute, attribute);
         assert_eq!(selection.program, resolved.program);
-        check_invocation(stage(&selection, &root, client, true, no_fetch)?, 0)?;
+        check_invocation(stage(&selection, &root, client, true, None, no_fetch)?, 0)?;
     }
     // Reject a missing program after replay has populated the prefix.
     let mut missing = resolve_app(Some("demo"))?;
     missing.program = Some(format!("{path}/missing"));
-    assert!(stage(&missing, &root, client, true, no_fetch).is_err());
+    assert!(stage(&missing, &root, client, true, None, no_fetch).is_err());
     assert_eq!(root.read_dir()?.count(), 2);
     let cache = root.join("runtime");
     let metadata = cache.join(format!(
@@ -198,7 +200,7 @@ fn signed_app_replays_offline_and_rejects_tampering() -> Result<()> {
     assert!(build::realize(&package, "out", &root, client, true, None, no_fetch).is_err());
     fs::write(&metadata, original.replace("Sig: test:", "Sig: untrusted:"))?;
     assert!(offline().is_err());
-    assert!(stage(&resolved, &root, client, false, no_fetch).is_err());
+    assert!(stage(&resolved, &root, client, false, None, no_fetch).is_err());
     assert!(build::realize(&package, "bin", &root, client, false, None, no_fetch).is_err());
     fs::write(&metadata, original)?;
     let object = cache
@@ -227,7 +229,7 @@ fn build_then_run_rechecks_program_and_ignores_modified_destination() -> Result<
     let resolved = resolve_app(Some("demo"))?;
     let signed = Cache::signed(&package.closure.outputs()["bin"])?;
     let client = &signed.client;
-    let offline = || stage(&resolved, &root, client, true, no_fetch);
+    let offline = || stage(&resolved, &root, client, true, None, no_fetch);
     let built = build::realize(&package, "bin", &root, client, false, None, |key| {
         signed.fetch(key)
     })?;
@@ -236,7 +238,7 @@ fn build_then_run_rechecks_program_and_ignores_modified_destination() -> Result<
     fs::set_permissions(&file, fs::Permissions::from_mode(0o700))?;
     fs::write(&file, "tampered")?;
     let invalid = resolve_app(Some("missing"))?;
-    assert!(stage(&invalid, &root, client, true, no_fetch).is_err());
+    assert!(stage(&invalid, &root, client, true, None, no_fetch).is_err());
     check_invocation(offline()?, 0)?;
     let restored = build::realize(&package, "bin", &root, client, true, None, no_fetch);
     if output::retained::supported(built.parent().unwrap()) {
@@ -329,11 +331,20 @@ fn sandbox_receipts_recheck_the_current_program_and_signatures_offline() -> Resu
     let path = &resolved.closure.outputs()["bin"];
     let signed = Cache::signed(path)?;
     let client = &signed.client;
-    assert!(sandbox_program(&resolved, &root, client, true, no_fetch).is_err());
+    assert!(sandbox_program(&resolved, &root, client, true, None, no_fetch).is_err());
     let store = root.join("runtime/store");
-    let (_, lease) = sandbox_program(&resolved, &root, client, false, |key| signed.fetch(key))?;
+    let (_, lease) = sandbox_program(&resolved, &root, client, false, None, |key| {
+        signed.fetch(key)
+    })?;
     let active = lease.before_launch()?;
-    let (_, replay) = sandbox_program(&resolve_app(Some("tool"))?, &root, client, true, no_fetch)?;
+    let (_, replay) = sandbox_program(
+        &resolve_app(Some("tool"))?,
+        &root,
+        client,
+        true,
+        None,
+        no_fetch,
+    )?;
     let reader = fs::File::open(&store)?;
     active.finish()?;
     drop(lease);
@@ -350,12 +361,13 @@ fn sandbox_receipts_recheck_the_current_program_and_signatures_offline() -> Resu
             &root,
             client,
             true,
+            None,
             no_fetch
         )
         .is_err()
     );
-    check_invocation(stage(&resolved, &root, client, true, no_fetch)?, 0)?;
-    assert!(sandbox_program(&resolved, &root, &Client::default(), false, no_fetch).is_err());
+    check_invocation(stage(&resolved, &root, client, true, None, no_fetch)?, 0)?;
+    assert!(sandbox_program(&resolved, &root, &Client::default(), false, None, no_fetch).is_err());
     Ok(())
 }
 
@@ -377,13 +389,13 @@ fn replay_keeps_store_leased_until_command_or_build_finishes() -> Result<()> {
         ));
         Ok(())
     };
-    let mut first = stage(&resolved, &root, &signed.client, false, |key| {
+    let mut first = stage(&resolved, &root, &signed.client, false, None, |key| {
         check_busy().map_err(|e| io::Error::other(e.to_string()))?;
         signed.fetch(key)
     })?;
     check_busy()?;
     let active = first.dir.lease.before_launch()?;
-    let mut second = stage(&resolved, &root, &signed.client, true, no_fetch)?;
+    let mut second = stage(&resolved, &root, &signed.client, true, None, no_fetch)?;
     active.finish()?;
     // Synthetic program rejects the missing arguments. A nonzero exit
     // still confirms completion and releases only this invocation.

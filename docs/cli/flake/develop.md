@@ -49,6 +49,7 @@ If you cannot identify it, leave it in place.
 - **`<-- COMMAND>…`** — Executable and its arguments
 
 ## Flags
+- **`--large-eval`** — Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply.
 - **`--build-import <DRV^OUTPUT>`** — Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
 - **`--shell-hook`** — Run the trusted shellHook before this command (Linux only)
 - **`--snapshot`** — Run in a writable copy of the flake source and discard changes on exit

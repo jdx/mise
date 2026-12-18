@@ -114,13 +114,21 @@ fn develop_options_require_flags_before_the_command() {
         "--shell-hook",
         "--snapshot",
         "--build-import",
+        "--large-eval",
     ]);
+    assert!(!default.source.large_eval);
     assert!(!default.shell_hook);
     assert!(!default.snapshot);
     assert!(default.source.build_import.is_empty());
     assert_eq!(
         default.command,
-        ["tool", "--shell-hook", "--snapshot", "--build-import"]
+        [
+            "tool",
+            "--shell-hook",
+            "--snapshot",
+            "--build-import",
+            "--large-eval"
+        ]
     );
 
     let copy = parse(&["mise", "flake", "develop", "--snapshot", "--", "tool"]);
@@ -134,10 +142,12 @@ fn develop_options_require_flags_before_the_command() {
         "develop",
         "--shell-hook",
         "--snapshot",
+        "--large-eval",
         ".#ci",
         "--",
         "tool",
     ]);
+    assert!(explicit.source.large_eval);
     assert!(explicit.shell_hook);
     assert!(explicit.snapshot);
     assert_eq!(explicit.source.reference.as_deref(), Some(".#ci"));

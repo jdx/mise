@@ -41,6 +41,7 @@ use std::sync::Arc;
 /// Command-line selection and the only allowed generated inputs.
 pub struct Request {
     pub reference: String,
+    pub large_eval: bool,
     pub build_import: Vec<String>,
 }
 
@@ -182,6 +183,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
     tokio::task::spawn_blocking(move || {
         let Request {
             reference,
+            large_eval,
             build_import,
         } = request;
         ensure!(
@@ -229,6 +231,11 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
             Some(repo) => revision::attach(repo, root, &project.gitlinks, project.replaced_gitlink)
                 .wrap_err("checking the flake's Git revision")?,
             None => root,
+        };
+        let root = if large_eval {
+            root.with_closure_profile(mise_pkg_nix_build::ClosureProfile::Nixpkgs)
+        } else {
+            root
         };
         if let Some(grants) = &grants {
             grants.check_root(&root)?;

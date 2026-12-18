@@ -690,7 +690,7 @@ Run a command with mise's tools and environment
 [experimental] Resolve a package, app or development shell to its Nix store paths
 .TP
 \fBflake run\fR
-[experimental] Run a trusted local flake app from the signed Nix cache
+[experimental] Run a trusted local flake app
 .TP
 \fBfmt\fR
 Format mise TOML configuration
@@ -7247,6 +7247,9 @@ a trusted flake on Linux or macOS. No hooks or result links are used.
 \fBOptions:\fR
 .PP
 .TP
+\fB\-\-large\-eval\fR
+Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply.
+.TP
 \fB\-\-build\-import\fR \fI<DRV^OUTPUT>\fR
 Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
 .TP
@@ -7254,7 +7257,7 @@ Allow one generated input during evaluation on Linux. Review the generator first
 Select one output instead of the package’s default output
 .TP
 \fB\-\-build\-local\fR
-On Linux, allow the trusted package builder to run in Bubblewrap if the signed cache lacks this output. Approve missing build inputs separately. An initial build requires an online lookup. Repeat with MISE_OFFLINE=1 and \-\-build\-local to verify and reuse the pinned output without a network.
+On Linux, allow the trusted builder to run in Bubblewrap if the signed cache lacks this output. Approve missing build inputs separately. An initial build requires an online lookup. Repeat with MISE_OFFLINE=1 and \-\-build\-local to verify and reuse the pinned output without a network.
 .TP
 \fB\-\-allow\-shallow\-git\fR \fI<PIN>\fR
 On Linux, allow one independently verified shallow Git tree with \-\-build\-local. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay.
@@ -7336,6 +7339,9 @@ If you cannot identify it, leave it in place.
 \fBOptions:\fR
 .PP
 .TP
+\fB\-\-large\-eval\fR
+Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply.
+.TP
 \fB\-\-build\-import\fR \fI<DRV^OUTPUT>\fR
 Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
 .TP
@@ -7395,6 +7401,9 @@ Neither flake.lock nor mise.lock is written.
 \fBOptions:\fR
 .PP
 .TP
+\fB\-\-large\-eval\fR
+Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply.
+.TP
 \fB\-\-build\-import\fR \fI<DRV^OUTPUT>\fR
 Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
 .TP
@@ -7437,16 +7446,25 @@ Inspect a named development shell
 mise flake resolve .#ci \-\-dev\-shell \-\-json
 .RE
 .SH "MISE FLAKE RUN"
-[experimental] Run a trusted local flake app from the signed Nix cache
+[experimental] Run a trusted local flake app
 
-Selects an app for this host. The first run needs its output and runtime
-dependencies in cache.nixos.org. Subsequent runs verify the stored objects
-and signed receipt offline. No shell hooks run. By default,
-the app runs with your permissions in the current working directory.
+Uses the signed Nix cache by default. On Linux, \-\-build\-local can
+build a missing app in Bubblewrap. Review the builder and program
+first. By default the app runs with your permissions in the current
+directory. No shell hooks run. Repeat the approvals for offline use.
+
+On macOS, use foreground apps that wait for their workers. A detached
+worker that closes inherited file descriptors can lose access to its
+temporary files as soon as the launcher exits.
+
+On Linux, mise keeps the app files available to descendants that
+outlive the launcher. The command returns the launcher's exit status.
 
 On Linux, \-\-sandbox uses Bubblewrap to present the original /nix/store
 paths inside a private filesystem. The app has no checkout, host
 environment or network access. It inherits standard input and output.
+Combine \-\-sandbox with \-\-build\-local to run an approved local build
+under the same restrictions, including during offline replay.
 A sandbox error stops the command without retrying it on the host.
 .PP
 \fBUsage:\fR mise flake run [OPTIONS] [<FLAKE>] [<ARGS>] ...
@@ -7454,8 +7472,32 @@ A sandbox error stops the command without retrying it on the host.
 \fBOptions:\fR
 .PP
 .TP
+\fB\-\-large\-eval\fR
+Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply.
+.TP
 \fB\-\-build\-import\fR \fI<DRV^OUTPUT>\fR
 Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
+.TP
+\fB\-\-build\-local\fR
+On Linux, allow the trusted builder to run in Bubblewrap if the signed cache lacks this output. Approve missing build inputs separately. An initial build requires an online lookup. Repeat with MISE_OFFLINE=1 and \-\-build\-local to verify and reuse the pinned output without a network.
+.TP
+\fB\-\-allow\-shallow\-git\fR \fI<PIN>\fR
+On Linux, allow one independently verified shallow Git tree with \-\-build\-local. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay.
+.TP
+\fB\-\-public\-go\-module\fR \fI<MODULE@VERSION>\fR
+With \-\-build\-local, allow this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing \-\-go\-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. No redirects or fallback to Go or Git.
+.TP
+\fB\-\-public\-go\-sum\fR \fI<SHA256>\fR
+With \-\-go\-vendor, approve sending ALL module names and versions in the snapshot's root go.sum to proxy.golang.org, including go.mod\-only entries. Never use this for private modules. First review every line of go.sum, then run sha256sum go.sum and supply its 64 hex digits. Repeat that reviewed digest offline. Do not compute it inline or combine it with \-\-public\-go\-module.
+.TP
+\fB\-\-go\-vendor\fR \fI<DRV>\fR
+On Linux, allow vendoring only this exact /nix/store/...\-go\-modules.drv after a signed cache 404. Requires \-\-build\-local, \-\-go\-toolchain and either \-\-public\-go\-module for every version or \-\-public\-go\-sum. Repeat all approvals for offline reuse.
+.TP
+\fB\-\-go\-toolchain\fR \fI<STORE_PATH>\fR
+Authorize the signed Go store path declared by \-\-go\-vendor. Its bin/go runs offline in Bubblewrap against verified module files.
+.TP
+\fB\-\-build\-dependency\fR \fI<DRV>\fR
+With \-\-build\-local, authorize one trusted dependency builder by its full /nix/store/...drv path on a cache 404 for its own output. Repeat for each missing build input and repeat offline. Signed outputs still require every referenced store path in the signed cache.
 .TP
 \fB\-\-sandbox\fR
 Run in a temporary directory with the original store paths (Linux only)

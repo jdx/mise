@@ -44,6 +44,7 @@ git add flake.nix
 export MISE_TRUSTED_CONFIG_PATHS="" MISE_YES=0
 unset CI GITHUB_ACTIONS GITHUB_ACTION
 assert_fail_contains "mise flake resolve --build-import /nix/store/00000000000000000000000000000000-example.drv^dev" "untrusted flake project"
+assert_fail_contains "mise flake run --large-eval --build-local" "untrusted flake project"
 export MISE_TRUSTED_CONFIG_PATHS="$PWD"
 assert_succeed "mise flake resolve .#generator --json >../generator"
 drv=$(jq -er .drv_path ../generator)
@@ -58,5 +59,13 @@ assert_fail_contains "mise flake run" "--build-import '$drv^dev'"
 assert_fail_contains "mise flake resolve --build-import '$drv^out'" "--build-import '$drv^dev'"
 assert_fail "test -e ../data/nix-local-pins"
 assert_fail_contains "mise flake resolve --build-import '$drv^out' --build-import '$drv^dev'" "missing pinned generated input for $drv^dev in offline mode"
+assert_fail "test -e ../data/nix-local-pins"
+# A larger evaluation budget grants no additional execution permissions.
+assert_fail_contains "mise flake build --large-eval --build-local" "--build-import '$drv^dev'"
+assert_fail_contains "mise flake develop --large-eval -- true" "--build-import '$drv^dev'"
+assert_fail_contains "mise flake run --large-eval --build-local -- --build-import '$drv^dev'" "--build-import '$drv^dev'"
+assert_fail_contains "mise flake run --large-eval --build-local --build-import '$drv^dev'" "missing pinned generated input for $drv^dev in offline mode"
+assert_succeed "mise flake resolve --large-eval .#generator --json >../large"
+assert_succeed "cmp ../generator ../large"
 assert_fail "test -e ../data/nix-local-pins"
 assert_empty "git status --porcelain --untracked-files=all | grep -v '^A  flake.nix$' || true"

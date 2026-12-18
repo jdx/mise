@@ -1,10 +1,13 @@
 use super::super::roots;
+use super::build;
+#[cfg(target_os = "linux")]
+use super::build::sandbox_program;
 use super::output::{self, Prefix};
 use super::runtime;
-use super::{Config, Settings, SettingsExt, Target, evaluate};
+use super::{Config, Settings, SettingsExt, Target};
 #[cfg(test)]
 use crate::cmd::RunningPidGuard;
-use eyre::{Result, WrapErr, eyre};
+use eyre::{Result, WrapErr};
 use mise_pkg::nix::Client;
 use mise_pkg_nix_build::{AppProgram, ResolvedInstallable};
 use std::io::{self, Read};
@@ -28,40 +31,57 @@ pub async fn run(
     request: super::Request,
     args: Vec<String>,
     sandbox: bool,
+    options: build::BuildOptions,
 ) -> Result<ExitStatus> {
     eyre::ensure!(
         !sandbox || cfg!(target_os = "linux"),
         "sandboxed Nix apps require Linux"
     );
-    evaluate(
+    eyre::ensure!(
+        !options.build_local || cfg!(target_os = "linux"),
+        "--build-local for apps requires Linux"
+    );
+    build::with_selection(
         config,
         request,
         Target::App,
-        move |resolved, _, project, _| {
-            let root = roots::NixRoot::for_project(&project.root)?;
+        options,
+        move |resolved, guard, local| {
+            let root = guard.path();
             #[cfg(target_os = "linux")]
             if sandbox {
                 let (program, lease) = sandbox_program(
-                    &resolved,
-                    root.path(),
+                    resolved,
+                    root,
                     &Client::default(),
                     Settings::get().offline(),
+                    local,
                     runtime::transport(),
                 )?;
-                return sandbox::run(&lease, || Ok(program.spawn_trusted(&args)?))
-                    .wrap_err("running sandboxed flake app");
+                return launch_sandboxed(program, lease, args);
             }
             let mut app = stage(
-                &resolved,
-                root.path(),
+                resolved,
+                root,
                 &Client::default(),
                 Settings::get().offline(),
+                local,
                 runtime::transport(),
             )?;
-            run_app(app.command(args), &mut app.dir, &root).wrap_err("running verified flake app")
+            run_app(app.command(args), &mut app.dir, guard).wrap_err("running verified flake app")
         },
     )
     .await
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn launch_sandboxed(
+    program: mise_pkg_nix_build::SandboxedProgram,
+    lease: Arc<runtime::Lease>,
+    args: Vec<String>,
+) -> Result<ExitStatus> {
+    sandbox::run(&lease, || Ok(program.spawn_trusted(&args)?))
+        .wrap_err("running sandboxed flake app")
 }
 
 // Keep the app visible to mise's Ctrl-C handler even if only the parent
@@ -202,63 +222,20 @@ fn stage<R: Read>(
     root: &Path,
     client: &Client,
     offline: bool,
+    local: Option<build::Local<'_>>,
     fetch: impl FnMut(&str) -> io::Result<R>,
 ) -> Result<Staged> {
     let app = AppProgram::new(resolved)?;
-    let (dir, program) = output::stage(
+    let (dir, program) = build::stage(
         resolved,
         output::Purpose::Run(&app),
         root,
         client,
-        output::Lookup::signed(offline),
+        offline,
+        local,
         fetch,
     )?;
-    let program = program.ok_or_else(|| {
-        eyre!(
-            "{} is missing from the signed Nix cache",
-            resolved.closure.outputs()[app.output()]
-        )
-    })?;
     Ok(Staged { dir, program })
-}
-
-// Share only the signed output with host runs. Recheck the selected program
-// against the verbatim closure and never retry a sandbox failure on host.
-#[cfg(target_os = "linux")]
-fn sandbox_program<R: Read>(
-    resolved: &ResolvedInstallable,
-    root: &Path,
-    client: &Client,
-    offline: bool,
-    mut fetch: impl FnMut(&str) -> io::Result<R>,
-) -> Result<(mise_pkg_nix_build::CachedProgram, Arc<runtime::Lease>)> {
-    use mise_pkg_nix_build::{CachedProgramReceipt, SubstitutionReceipt};
-    let app = AppProgram::new(resolved)?;
-    let path = app.store_path();
-    let cache = output::signed_output(root, path)?;
-    if let Some(saved) = cache.read::<output::SignedOutput>()? {
-        return Ok((
-            app.replay(
-                &CachedProgramReceipt::from(saved.receipt),
-                &cache.store,
-                &[client],
-            )?,
-            cache.lease,
-        ));
-    }
-    eyre::ensure!(
-        !offline,
-        "missing signed sandboxed app receipt for {path} in offline mode"
-    );
-    let (program, receipt) = app
-        .stage_recorded(&cache.store, &[client], |_, key| {
-            fetch(key).map_err(|err| output::cache_error(key, err))
-        })?
-        .ok_or_else(|| eyre::eyre!("{path} is missing from the signed Nix cache"))?;
-    cache.publish(&output::SignedOutput::from(SubstitutionReceipt::try_from(
-        receipt,
-    )?))?;
-    Ok((program, cache.lease))
 }
 
 #[cfg(test)]

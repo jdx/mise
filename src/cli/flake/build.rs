@@ -23,7 +23,14 @@ pub(super) struct Build {
     #[usage(long, value_name = "NAME")]
     output: Option<String>,
 
-    /// On Linux, allow the trusted package builder to run in Bubblewrap
+    #[usage(flatten)]
+    approvals: Approvals,
+}
+
+/// Builder and input permissions shared by packages and applications.
+#[derive(Debug, usage_rs::Args)]
+pub(super) struct Approvals {
+    /// On Linux, allow the trusted builder to run in Bubblewrap
     /// if the signed cache lacks this output. Approve missing build inputs separately.
     /// An initial build requires an online lookup. Repeat with MISE_OFFLINE=1
     /// and --build-local to verify and reuse the pinned output without a network.
@@ -75,6 +82,21 @@ pub(super) struct Build {
     build_dependency: Vec<String>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl From<Approvals> for crate::backend::nix_flake::BuildOptions {
+    fn from(args: Approvals) -> Self {
+        Self {
+            build_local: args.build_local,
+            allow_shallow_git: args.allow_shallow_git,
+            public_go_module: args.public_go_module,
+            public_go_sum: args.public_go_sum.into_iter().next(),
+            build_dependency: args.build_dependency,
+            go_vendor: args.go_vendor,
+            go_toolchain: args.go_toolchain,
+        }
+    }
+}
+
 impl Build {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) async fn run(self) -> Result<()> {
@@ -83,15 +105,7 @@ impl Build {
             config,
             self.source.into(),
             self.output,
-            crate::backend::nix_flake::BuildOptions {
-                build_local: self.build_local,
-                allow_shallow_git: self.allow_shallow_git,
-                public_go_module: self.public_go_module,
-                public_go_sum: self.public_go_sum.into_iter().next(),
-                build_dependency: self.build_dependency,
-                go_vendor: self.go_vendor,
-                go_toolchain: self.go_toolchain,
-            },
+            self.approvals.into(),
         )
         .await?;
         miseprintln!("{}", path.display());
@@ -129,11 +143,11 @@ fn explicit_go_vendor_flags() {
     let super::Command::Build(args) = flake.command else {
         panic!("expected build");
     };
-    assert!(args.build_local);
-    assert_eq!(args.go_vendor.as_deref(), Some("vendor.drv"));
-    assert_eq!(args.go_toolchain.as_deref(), Some("toolchain"));
+    assert!(args.approvals.build_local);
+    assert_eq!(args.approvals.go_vendor.as_deref(), Some("vendor.drv"));
+    assert_eq!(args.approvals.go_toolchain.as_deref(), Some("toolchain"));
     assert_eq!(
-        args.public_go_module,
+        args.approvals.public_go_module,
         ["example.org/demo@v1.0.0", "example.org/lib@v1.1.0"]
     );
 }
@@ -160,13 +174,13 @@ fn shallow_git_flags_preserve_independent_pins() {
         panic!("expected build")
     };
     assert_eq!(
-        args.allow_shallow_git,
+        args.approvals.allow_shallow_git,
         [
             "root=a,url=b,rev=c,lastModified=1,narHash=d=",
             "root=a,url=e,rev=f,lastModified=2,narHash=g=",
         ]
     );
-    assert!(args.build_local && args.public_go_module.is_empty());
+    assert!(args.approvals.build_local && args.approvals.public_go_module.is_empty());
 }
 
 #[test]
@@ -192,9 +206,9 @@ fn reviewed_sum_option() {
     let super::Command::Build(args) = flake.command else {
         panic!("expected build")
     };
-    assert_eq!(args.public_go_sum, [digest.as_str()]);
+    assert_eq!(args.approvals.public_go_sum, [digest.as_str()]);
     let mut duplicate = argv.to_vec();
     duplicate.extend_from_slice(&argv[8..]);
     assert!(Cli::parse_from_argv(&duplicate).is_err());
-    assert!(args.public_go_module.is_empty());
+    assert!(args.approvals.public_go_module.is_empty());
 }

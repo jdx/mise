@@ -36,6 +36,7 @@ impl From<SubstitutionReceipt> for SignedOutput {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Purpose<'a> {
     Build(&'a str),
     Run(&'a AppProgram<'a>),

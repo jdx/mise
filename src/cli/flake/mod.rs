@@ -27,6 +27,11 @@ struct Source {
     #[usage(value_name = "FLAKE")]
     reference: Option<String>,
 
+    /// Raise evaluation limits for large nixpkgs expressions. Each attempt
+    /// can use over 2 GiB of memory. Trust and build approvals still apply.
+    #[usage(long)]
+    large_eval: bool,
+
     /// Allow one generated input during evaluation on Linux. Review the
     /// generator first. If the cache returns 404 its builder can run in
     /// Bubblewrap. Repeat for each /nix/store/...drv^output and supply the
@@ -40,6 +45,7 @@ impl From<Source> for crate::backend::nix_flake::Request {
     fn from(source: Source) -> Self {
         Self {
             reference: source.reference.unwrap_or_default(),
+            large_eval: source.large_eval,
             build_import: source.build_import,
         }
     }

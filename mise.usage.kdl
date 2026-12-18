@@ -4690,13 +4690,14 @@ mise exits. On supported Linux filesystems, repeated builds verify and
 reuse a signed copy. Changes to a retained copy stop the build. Requires
 a trusted flake on Linux or macOS. No hooks or result links are used.
 """#
+        flag --large-eval help="Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply."
         flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
             arg <DRV^OUTPUT>
         }
         flag --output help="Select one output instead of the package’s default output" {
             arg <NAME>
         }
-        flag --build-local help="On Linux, allow the trusted package builder to run in Bubblewrap if the signed cache lacks this output. Approve missing build inputs separately. An initial build requires an online lookup. Repeat with MISE_OFFLINE=1 and --build-local to verify and reuse the pinned output without a network."
+        flag --build-local help="On Linux, allow the trusted builder to run in Bubblewrap if the signed cache lacks this output. Approve missing build inputs separately. An initial build requires an online lookup. Repeat with MISE_OFFLINE=1 and --build-local to verify and reuse the pinned output without a network."
         flag --allow-shallow-git help="On Linux, allow one independently verified shallow Git tree with --build-local. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay." var=#true requires=--build-local {
             conflicts "--public-go-module" "--go-vendor" "--go-toolchain"
             arg <PIN>
@@ -4759,6 +4760,7 @@ before setup. If a run is interrupted, first confirm that mise and all its
 children have stopped. Remove only the directory printed for that run.
 If you cannot identify it, leave it in place.
 """#
+        flag --large-eval help="Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply."
         flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
             arg <DRV^OUTPUT>
         }
@@ -4785,6 +4787,7 @@ inputs and pinned nixpkgs release archives are cached outside the
 project for subsequent offline use.
 Neither flake.lock nor mise.lock is written.
 """#
+        flag --large-eval help="Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply."
         flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
             arg <DRV^OUTPUT>
         }
@@ -4800,22 +4803,52 @@ Neither flake.lock nor mise.lock is written.
         example "mise flake resolve" help="Resolve the default package"
         example "mise flake resolve .#ci --dev-shell --json" help="Inspect a named development shell"
     }
-    cmd run help="[experimental] Run a trusted local flake app from the signed Nix cache" {
+    cmd run help="[experimental] Run a trusted local flake app" {
         long_help #"""
-[experimental] Run a trusted local flake app from the signed Nix cache
+[experimental] Run a trusted local flake app
 
-Selects an app for this host. The first run needs its output and runtime
-dependencies in cache.nixos.org. Subsequent runs verify the stored objects
-and signed receipt offline. No shell hooks run. By default,
-the app runs with your permissions in the current working directory.
+Uses the signed Nix cache by default. On Linux, --build-local can
+build a missing app in Bubblewrap. Review the builder and program
+first. By default the app runs with your permissions in the current
+directory. No shell hooks run. Repeat the approvals for offline use.
+
+On macOS, use foreground apps that wait for their workers. A detached
+worker that closes inherited file descriptors can lose access to its
+temporary files as soon as the launcher exits.
+
+On Linux, mise keeps the app files available to descendants that
+outlive the launcher. The command returns the launcher's exit status.
 
 On Linux, --sandbox uses Bubblewrap to present the original /nix/store
 paths inside a private filesystem. The app has no checkout, host
 environment or network access. It inherits standard input and output.
+Combine --sandbox with --build-local to run an approved local build
+under the same restrictions, including during offline replay.
 A sandbox error stops the command without retrying it on the host.
 """#
+        flag --large-eval help="Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply."
         flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
             arg <DRV^OUTPUT>
+        }
+        flag --build-local help="On Linux, allow the trusted builder to run in Bubblewrap if the signed cache lacks this output. Approve missing build inputs separately. An initial build requires an online lookup. Repeat with MISE_OFFLINE=1 and --build-local to verify and reuse the pinned output without a network."
+        flag --allow-shallow-git help="On Linux, allow one independently verified shallow Git tree with --build-local. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay." var=#true requires=--build-local {
+            conflicts "--public-go-module" "--go-vendor" "--go-toolchain"
+            arg <PIN>
+        }
+        flag --public-go-module help="With --build-local, allow this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing --go-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. No redirects or fallback to Go or Git." var=#true requires=--build-local {
+            arg <MODULE@VERSION>
+        }
+        flag --public-go-sum help="With --go-vendor, approve sending ALL module names and versions in the snapshot's root go.sum to proxy.golang.org, including go.mod-only entries. Never use this for private modules. First review every line of go.sum, then run sha256sum go.sum and supply its 64 hex digits. Repeat that reviewed digest offline. Do not compute it inline or combine it with --public-go-module." var=#true var_max=1 requires=--go-vendor {
+            arg <SHA256>
+        }
+        flag --go-vendor help="On Linux, allow vendoring only this exact /nix/store/...-go-modules.drv after a signed cache 404. Requires --build-local, --go-toolchain and either --public-go-module for every version or --public-go-sum. Repeat all approvals for offline reuse." requires=--build-local {
+            arg <DRV>
+        }
+        flag --go-toolchain help="Authorize the signed Go store path declared by --go-vendor. Its bin/go runs offline in Bubblewrap against verified module files." requires=--build-local {
+            arg <STORE_PATH>
+        }
+        flag --build-dependency help="With --build-local, authorize one trusted dependency builder by its full /nix/store/...drv path on a cache 404 for its own output. Repeat for each missing build input and repeat offline. Signed outputs still require every referenced store path in the signed cache." var=#true requires=--build-local {
+            arg <DRV>
         }
         flag --sandbox help="Run in a temporary directory with the original store paths (Linux only)"
         flag "-h --help" help="Print help" action=help builtin=#true

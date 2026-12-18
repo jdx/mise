@@ -63,6 +63,8 @@ assert_fail_contains "mise flake build --build-local" "untrusted flake project"
 assert_fail_contains "mise flake run .#demo -- --flag" "untrusted flake project"
 assert_fail_contains "mise flake develop .#ci -- true" "untrusted flake project"
 if [[ $MISE_PLATFORM == linux-* ]]; then
+  assert_fail_contains "mise flake run .#demo --build-local -- --help" "untrusted flake project"
+  assert_fail_contains "mise flake run --sandbox --build-local .#demo" "untrusted flake project"
   assert_fail_contains "mise flake develop --snapshot .#ci -- true" "untrusted flake project"
 fi
 assert_succeed "mise trust ."
@@ -97,8 +99,17 @@ assert_fail_contains "mise flake run" "missing signed flake app receipt"
 if [[ $MISE_PLATFORM == linux-* ]]; then
   assert_fail_contains "mise flake run --sandbox .#demo -- --help" "missing signed sandboxed app receipt"
   assert_fail_contains "MISE_SAFE=1 mise flake run --sandbox" "safe mode"
+  assert_fail_contains "MISE_SAFE=1 mise flake run --build-local" "safe mode"
+  assert_fail_contains "MISE_SAFE=1 mise flake run --sandbox --build-local" "safe mode"
+  assert_fail_contains "mise flake run --sandbox --build-local .#demo -- --help" "no independent local build pin"
+  assert_fail_contains "mise flake run --sandbox --build-local --build-dependency '*'" "requires the exact .drv path"
+  assert_fail_contains "mise flake run --sandbox .#demo -- --build-local" "missing signed sandboxed app receipt"
+  assert_fail_contains "mise flake run --build-local .#demo -- --help" "missing signed flake build receipt"
+  assert_fail_contains "mise flake run .#demo -- --build-local" "missing signed flake app receipt"
+  assert_fail_contains "mise flake run --build-local --build-dependency '*'" "requires the exact .drv path"
 else
   assert_fail_contains "mise flake run --sandbox" "sandboxed Nix apps require Linux"
+  assert_fail_contains "mise flake run --build-local" "--build-local for apps requires Linux"
 fi
 assert_fail_contains "MISE_SAFE=1 mise flake develop . -- true" "safe mode"
 assert_fail_contains "MISE_SAFE=1 mise flake develop --snapshot -- true" "safe mode"

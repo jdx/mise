@@ -250,7 +250,6 @@ echo 'module example.org/demo' > "$4/modules.txt"
         go: Some(&approvals),
         dependencies: &Default::default(),
     };
-    let vendor = || approvals.vendor_request(&flake, (closure, "out"));
     let key = mise_pkg::narinfo_path(&closure.derivations[&drv].outputs["out"]).unwrap();
     let (dir, hit) = output::stage(
         &pkg,
@@ -274,7 +273,7 @@ echo 'module example.org/demo' > "$4/modules.txt"
     assert!(!running());
     for error in [io::ErrorKind::TimedOut, io::ErrorKind::NotFound] {
         let result = local.realize(
-            (&pkg, "out", vendor()?),
+            local.prepare(&pkg, "out")?,
             root,
             &client,
             &dir,
@@ -292,7 +291,7 @@ echo 'module example.org/demo' > "$4/modules.txt"
     }
     let mut requests = Vec::new();
     let report = local.realize(
-        (&pkg, "out", vendor()?),
+        local.prepare(&pkg, "out")?,
         root,
         &client,
         &dir,
