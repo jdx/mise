@@ -778,6 +778,7 @@ pub fn ensure_elevation_available(manual_cmd: &str) -> Result<()> {
         &elevator,
         &format!("Run manually:\n  {manual_cmd}"),
         &format!("Run as root:\n  {}", root_fallback(manual_cmd, &elevator)),
+        true,
     )
 }
 
@@ -789,6 +790,8 @@ pub fn ensure_sudo_available(manual_cmd: &str) -> Result<()> {
         "sudo",
         &format!("Run manually:\n  {manual_cmd}"),
         &format!("Run as root:\n  {manual_cmd}"),
+        // the helper calls plain `sudo` itself, so nothing adds `-n` to it
+        false,
     )
 }
 
@@ -801,10 +804,17 @@ fn ensure_stdin_elevation_available() -> Result<()> {
     if elevation_disabled() {
         return Ok(());
     }
-    check_elevation(&elevator(), HINT, HINT)
+    check_elevation(&elevator(), HINT, HINT, true)
 }
 
-fn check_elevation(elevator: &str, manual_hint: &str, root_hint: &str) -> Result<()> {
+/// `command_runs_no_prompt` is whether mise builds the elevated command itself, so that
+/// `prompt = false` puts `-n` on it and the `sudo -n true` probe is not needed.
+fn check_elevation(
+    elevator: &str,
+    manual_hint: &str,
+    root_hint: &str,
+    command_runs_no_prompt: bool,
+) -> Result<()> {
     if is_root() {
         return Ok(());
     }
@@ -820,7 +830,7 @@ fn check_elevation(elevator: &str, manual_hint: &str, root_hint: &str) -> Result
             askpass_configured()
                 // with `prompt = false` the command itself runs under `-n` and says whether
                 // it needs a password; a rule may allow it without allowing `true`
-                || mise_util::env::prompts_disabled()
+                || (command_runs_no_prompt && mise_util::env::prompts_disabled())
                 || Command::new(elevator)
                     .args(["-n", "true"])
                     .stdin(Stdio::null())
