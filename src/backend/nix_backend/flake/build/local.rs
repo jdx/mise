@@ -1,8 +1,8 @@
 use super::super::generation::{Entry, OFFLINE_MISS};
-use super::{Local, output};
+use super::{Local, go, output};
 use eyre::{Result, WrapErr, ensure, eyre};
 use mise_pkg::nix::{Client, Report};
-use mise_pkg_nix_build::{ResolvedInstallable, SandboxCheck, check_sandbox};
+use mise_pkg_nix_build::{BuildError, ResolvedInstallable, SandboxCheck, check_sandbox};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read};
 use std::path::Path;
@@ -30,7 +30,8 @@ impl Local<'_> {
         let closure = &resolved.closure;
         // Bind replay to the original path bytes and independent host approvals.
         let key = Sha256::digest(serde_json::to_vec(&(
-            "local-package-v3",
+            "local-package-v4",
+            self.trees.map(|trees| trees.selection_key()).transpose()?,
             root.as_os_str().as_encoded_bytes(),
             self.project.as_os_str().as_encoded_bytes(),
             self.snapshot.nar_hash(),
@@ -38,7 +39,8 @@ impl Local<'_> {
             &closure.drv_path,
             name,
             &closure.outputs()[name],
-            self.go.map(|go| &go.versions),
+            self.go
+                .map(|go| (&go.versions, &go.vendor, go.reviewed_sum)),
             self.dependencies,
         ))?);
         Entry::lock(
@@ -50,14 +52,17 @@ impl Local<'_> {
         )
     }
 
-    pub(super) fn realize<R: Read>(
+    pub(super) fn realize<R: Read, M: Read>(
         self,
-        (resolved, name): (&ResolvedInstallable, &str),
+        (resolved, name, mut vendor): (&ResolvedInstallable, &str, Option<go::Vendor<'_>>),
         root: &Path,
         client: &Client,
         dir: &output::Prefix,
         offline: bool,
-        mut fetch: impl FnMut(&str) -> io::Result<R>,
+        (mut fetch, mut modules): (
+            impl FnMut(&str) -> io::Result<R>,
+            impl FnMut(&str) -> io::Result<M>,
+        ),
     ) -> Result<Report> {
         let closure = &resolved.closure;
         let mut dependency_keys = std::collections::BTreeSet::new();
@@ -66,6 +71,12 @@ impl Local<'_> {
                 .filter(|input| drv != &closure.drv_path &&
                     ordinary_outputs(&input.json))
                 .ok_or_else(|| eyre!("--build-dependency requires the exact .drv path of an ordinary dependency of the selected package"))?;
+            if let Some((_, toolchain)) = self.go.and_then(|go| go.vendor.as_ref()) {
+                ensure!(
+                    !input.outputs.values().any(|path| path == toolchain),
+                    "--go-toolchain must come from the signed cache"
+                );
+            }
             dependency_keys.extend(
                 input
                     .outputs
@@ -78,8 +89,11 @@ impl Local<'_> {
 
         if let Some((receipt, store, builds)) = entry.existing()? {
             let target = (&*prefix, &*prefix);
-            let report = match self.go {
-                Some(go) => receipt.replay_with_public_go_proxy(
+            let report = match (&vendor, self.go) {
+                (Some(v), _) => v
+                    .request
+                    .replay(&receipt, client, (&store, &builds), target)?,
+                (None, Some(go)) => receipt.replay_with_public_go_proxy(
                     self.snapshot,
                     (closure, name),
                     client,
@@ -87,7 +101,15 @@ impl Local<'_> {
                     &go.policy,
                     target,
                 )?,
-                None => receipt.replay(
+                (None, None) if let Some(trees) = self.trees => trees.replay(
+                    &receipt,
+                    self.snapshot,
+                    (closure, name),
+                    client,
+                    (&store, &builds),
+                    target,
+                )?,
+                (None, None) => receipt.replay(
                     self.snapshot,
                     (closure, name),
                     client,
@@ -104,13 +126,15 @@ impl Local<'_> {
             "could not verify the Linux build sandbox"
         );
 
-        let (work, store, builds) = entry.stage()?;
+        let (mut work, store, builds) = entry.stage()?;
         let missing = mise_pkg::narinfo_path(&closure.outputs()[name])
             .ok_or_else(|| eyre!("invalid output path"))?;
         // Only approved inputs may fall back on a definite narinfo miss.
         // Check the actual planner selections again before any execution.
         let mut approved = std::collections::BTreeMap::new();
-        if let Some(go) = self.go {
+        if let Some(go) = self.go
+            && vendor.is_none()
+        {
             for (path, drv) in &closure.derivations {
                 if go.approves(&drv.json)
                     && let Some(output) = drv.outputs.get("out")
@@ -120,6 +144,7 @@ impl Local<'_> {
                 }
             }
         }
+        let vendor_key = vendor.as_ref().map(|v| v.key.clone());
         let cache = |key: &str| {
             if key == missing {
                 return Err(io::ErrorKind::NotFound.into());
@@ -127,6 +152,7 @@ impl Local<'_> {
             fetch(key).map_err(|e| {
                 let error = output::cache_error(key, e);
                 if error.kind() != io::ErrorKind::NotFound
+                    || vendor_key.as_deref() == Some(key)
                     || dependency_keys.contains(key)
                     || approved.values().any(|narinfo| narinfo == key)
                 {
@@ -145,17 +171,54 @@ impl Local<'_> {
                 io::Error::other(error)
             })
         };
-        let recorded = match self.go {
-            Some(go) => self.snapshot.plan_recorded_with_public_go_proxy(
+        let recorded = match (&mut vendor, self.go) {
+            (Some(v), _) => {
+                // Planning can launch bin/go. Keep its generation and GC
+                // blocker if the supervisor cannot confirm completion.
+                let running = dir.lease.before_launch()?;
+                work.disable_cleanup(true);
+                let plan = v.request.plan_trusted(
+                    client,
+                    (&store, &builds),
+                    Default::default(),
+                    cache,
+                    |url| v.downloads.request(url, &mut modules),
+                );
+                // Cache/proxy work is synchronous and outside the child lifetime.
+                // A wait I/O failure, on the other hand, is ambiguous.
+                if matches!(
+                    &plan,
+                    Ok(_)
+                        | Err(BuildError::Fetch { .. }
+                            | BuildError::Cache(_)
+                            | BuildError::Invalid(_)
+                            | BuildError::Unsupported(_)
+                            | BuildError::Failed(_)
+                            | BuildError::Fixed { .. })
+                ) {
+                    running.finish()?;
+                    work.disable_cleanup(false);
+                }
+                plan
+            }
+            (None, Some(go)) => self.snapshot.plan_recorded_with_public_go_proxy(
                 (closure, name),
                 client,
                 (&store, &builds),
                 &go.policy,
                 cache,
             ),
-            None => self
-                .snapshot
-                .plan_recorded((closure, name), client, &store, &builds, cache),
+            (None, None) if let Some(trees) = self.trees => trees.plan_recorded(
+                self.snapshot,
+                (closure, name),
+                client,
+                (&store, &builds),
+                cache,
+            ),
+            (None, None) => {
+                self.snapshot
+                    .plan_recorded((closure, name), client, &store, &builds, cache)
+            }
         }
         .wrap_err("planning a local build with signed dependencies")?;
         ensure!(
@@ -175,16 +238,16 @@ impl Local<'_> {
         let running = dir.lease.before_launch()?;
         // Keep the inputs and blocker on an ambiguous execution failure.
         let work = work.keep();
-        let (report, receipt) = match self.go {
-            Some(go) => {
+        let (report, receipt) = match (vendor, self.go) {
+            (None, Some(go)) => {
                 let mut downloads = go.downloads();
                 recorded.execute_trusted_with_downloads(
-                    |url| downloads.fetch(url),
+                    |url| downloads.request(url, &mut modules),
                     &prefix,
                     &prefix,
                 )?
             }
-            None => recorded.execute_trusted(&prefix, &prefix)?,
+            _ => recorded.execute_trusted(&prefix, &prefix)?,
         };
         running.finish()?;
         ensure!(

@@ -17,7 +17,7 @@ mod run;
 mod runtime;
 mod shallow;
 
-pub use build::build;
+pub use build::{BuildOptions, build};
 pub use develop::{DevelopOptions, develop};
 #[cfg(target_os = "linux")]
 pub use run::cleanup::maybe_reap_workers;
@@ -33,7 +33,7 @@ pub(super) fn fetch_pinned(lock: &str) -> Result<mise_pkg_nix_build::FetchedSour
 use crate::config::{Config, Settings, SettingsExt, config_file};
 use crate::dirs;
 use eyre::{Result, WrapErr, ensure, eyre};
-use mise_pkg_nix_build::{Installable, LocalFlake, ResolvedInstallable};
+use mise_pkg_nix_build::{Installable, LocalFlake, ResolvedInstallable, ShallowGitResolution};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -91,6 +91,28 @@ fn system() -> Result<&'static str> {
     }
 }
 
+// Keep the verified archives alive until a local build has consumed them.
+enum Selection {
+    Plain(ResolvedInstallable),
+    Git(ShallowGitResolution),
+}
+
+impl Selection {
+    fn resolved(&self) -> &ResolvedInstallable {
+        match self {
+            Self::Plain(result) => result,
+            Self::Git(result) => &result.resolved,
+        }
+    }
+
+    fn into_resolved(self) -> ResolvedInstallable {
+        match self {
+            Self::Plain(result) => result,
+            Self::Git(result) => result.resolved,
+        }
+    }
+}
+
 /// Evaluate a trusted local flake. Builders can only run for explicitly
 /// approved generated imports. No project lockfiles are written.
 pub async fn resolve(
@@ -104,7 +126,9 @@ pub async fn resolve(
         request,
         target,
         allow_shallow_git,
-        |resolved, system, _, _| {
+        |_| Ok(()),
+        |selection, system, _, _, ()| {
+            let resolved = selection.into_resolved();
             let plan = resolved.closure;
             Ok(Resolution {
                 program: resolved.program,
@@ -127,15 +151,26 @@ async fn evaluate<T: Send + 'static>(
     + Send
     + 'static,
 ) -> Result<T> {
-    evaluate_with_trees(config, request, target, Vec::new(), finish).await
+    evaluate_with_trees(
+        config,
+        request,
+        target,
+        Vec::new(),
+        |_| Ok(()),
+        move |selection, system, project, root, ()| {
+            finish(selection.into_resolved(), system, project, root)
+        },
+    )
+    .await
 }
 
-async fn evaluate_with_trees<T: Send + 'static>(
+async fn evaluate_with_trees<T: Send + 'static, A>(
     config: Arc<Config>,
     request: Request,
     target: Target,
     allow_shallow_git: Vec<String>,
-    finish: impl FnOnce(ResolvedInstallable, &str, &project::Project, &LocalFlake) -> Result<T>
+    preflight: impl FnOnce(&LocalFlake) -> Result<A> + Send + 'static,
+    finish: impl FnOnce(Selection, &str, &project::Project, &LocalFlake, A) -> Result<T>
     + Send
     + 'static,
 ) -> Result<T> {
@@ -198,6 +233,9 @@ async fn evaluate_with_trees<T: Send + 'static>(
         if let Some(grants) = &grants {
             grants.check_root(&root)?;
         }
+        // Snapshot-bound grants must be checked before any locked input
+        // fetch, generated import or evaluation, including on offline replay.
+        let approvals = preflight(&root)?;
         let cache_dir = dirs::CACHE.join("nix-inputs");
         ensure!(
             super::roots::outside_project(&project.root, &cache_dir)?,
@@ -213,16 +251,22 @@ async fn evaluate_with_trees<T: Send + 'static>(
         };
         let resolved = if let Some(grants) = grants {
             let offline = Settings::get().offline();
-            root.resolve_with_sources_trusted(
+            Selection::Git(root.resolve_with_sources_trusted(
                 &inputs,
                 system,
                 selection,
                 grants.policy(&cache),
                 grants.transport(offline),
-                |producer, _| {
+                |producer, _trees| {
                     #[cfg(target_os = "linux")]
                     {
-                        imports::realize(&project.root, &root, &build_import, producer)
+                        imports::realize(
+                            &project.root,
+                            &root,
+                            &build_import,
+                            producer,
+                            Some(_trees),
+                        )
                     }
                     #[cfg(not(target_os = "linux"))]
                     Err(mise_pkg_nix_build::BuildError::Unsupported(format!(
@@ -230,26 +274,23 @@ async fn evaluate_with_trees<T: Send + 'static>(
                         producer.drv_path
                     )))
                 },
-            )?
-            .resolved
+            )?)
         } else {
             #[cfg(target_os = "linux")]
             let resolved =
                 root.resolve_with_imports_trusted(&inputs, system, selection, &[], |producer| {
-                    imports::realize(&project.root, &root, &build_import, producer)
+                    imports::realize(&project.root, &root, &build_import, producer, None)
                 })?;
             #[cfg(not(target_os = "linux"))]
             let resolved = root.resolve_installable(&inputs, system, selection)?;
-            resolved
+            Selection::Plain(resolved)
         };
-        if !resolved.ignored_nix_config.is_empty() {
-            warn!(
-                "Ignored untrusted flake settings {}",
-                resolved.ignored_nix_config.join(", ")
-            );
+        let ignored = &resolved.resolved().ignored_nix_config;
+        if !ignored.is_empty() {
+            warn!("Ignored untrusted flake settings {}", ignored.join(", "));
         }
         drop(inputs);
-        finish(resolved, system, &project, &root)
+        finish(resolved, system, &project, &root, approvals)
     })
     .await?
 }

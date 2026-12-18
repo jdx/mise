@@ -7,7 +7,8 @@ use super::{Settings, SettingsExt, dirs, output, runtime};
 use eyre::{Result, ensure, eyre};
 use mise_pkg::nix::Client;
 use mise_pkg_nix_build::{
-    BuildError, FlakeClosure, LocalFlake, RecordedPlan, SandboxCheck, check_sandbox,
+    BuildError, FlakeClosure, LocalFlake, RecordedPlan, SandboxCheck, ShallowGitSources,
+    check_sandbox,
 };
 use mise_pkg_store::source::SourceSnapshot;
 use sha2::{Digest, Sha256};
@@ -19,10 +20,11 @@ pub(super) fn realize(
     snapshot: &LocalFlake,
     approvals: &[String],
     producer: &FlakeClosure,
+    trees: Option<&ShallowGitSources<'_>>,
 ) -> Result<(String, SourceSnapshot), BuildError> {
     let offline = Settings::get().offline();
     let prepare = || -> Result<_> {
-        let granted = Generator::approve(producer, approvals)?;
+        let granted = Generator::approve(producer, approvals, trees)?;
         let root = NixRoot::for_project(project)?;
         granted.load(
             project,
@@ -38,12 +40,17 @@ pub(super) fn realize(
 
 struct Generator<'a> {
     producer: &'a FlakeClosure,
+    trees: Option<&'a ShallowGitSources<'a>>,
     logical: &'a str,
     request: String,
 }
 
 impl<'a> Generator<'a> {
-    fn approve(producer: &'a FlakeClosure, approvals: &[String]) -> Result<Self> {
+    fn approve(
+        producer: &'a FlakeClosure,
+        approvals: &[String],
+        trees: Option<&'a ShallowGitSources<'a>>,
+    ) -> Result<Self> {
         let name = producer
             .output_name
             .as_deref()
@@ -60,6 +67,7 @@ impl<'a> Generator<'a> {
 
         Ok(Self {
             producer,
+            trees: trees.filter(|trees| !trees.is_empty()),
             logical,
             request,
         })
@@ -76,12 +84,14 @@ impl<'a> Generator<'a> {
     ) -> Result<(String, SourceSnapshot)> {
         let Self {
             producer,
+            trees,
             logical,
             ref request,
         } = *self;
         // Bind the local pin to this checkout, source and exact producer.
         let key = Sha256::digest(serde_json::to_vec(&(
-            "generated-input-v1",
+            "generated-input-v2",
+            trees.map(|trees| trees.selection_key()).transpose()?,
             path.as_os_str().as_encoded_bytes(),
             project.as_os_str().as_encoded_bytes(),
             snapshot.nar_hash(),
@@ -104,22 +114,32 @@ impl<'a> Generator<'a> {
                 receipt.store_path() == logical,
                 "incorrect generated input receipt"
             );
-            let source = receipt.replay_source(snapshot, producer, client, &store, &builds)?;
+            let source = match trees {
+                Some(trees) => {
+                    trees.replay_source(&receipt, snapshot, producer, client, (&store, &builds))?
+                }
+                None => receipt.replay_source(snapshot, producer, client, &store, &builds)?,
+            };
             return Ok((logical.to_owned(), source));
         }
         ensure!(!offline, "{missing}");
         let (work, store, builds) = entry.stage()?;
         let key = mise_pkg::narinfo_path(logical).ok_or_else(|| eyre!("invalid producer path"))?;
-        let recorded =
-            RecordedPlan::for_source(snapshot, producer, client, &store, &builds, |k| {
-                fetch(k).map_err(|e| {
-                    let e = output::cache_error(k, e);
-                    if e.kind() == io::ErrorKind::NotFound && k != key {
-                        return io::Error::other(e);
-                    }
-                    e
-                })
-            })?;
+        let cache = |k: &str| {
+            fetch(k).map_err(|e| {
+                let e = output::cache_error(k, e);
+                if e.kind() == io::ErrorKind::NotFound && k != key {
+                    return io::Error::other(e);
+                }
+                e
+            })
+        };
+        let recorded = match trees {
+            Some(trees) => {
+                trees.plan_source(snapshot, producer, client, (&store, &builds), cache)?
+            }
+            None => RecordedPlan::for_source(snapshot, producer, client, &store, &builds, cache)?,
+        };
         let plan = recorded.plan();
         ensure!(
             plan.store_path() == logical
@@ -148,4 +168,4 @@ impl<'a> Generator<'a> {
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]
-mod tests;
+pub(super) mod tests;

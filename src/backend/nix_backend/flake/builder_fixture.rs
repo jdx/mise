@@ -6,6 +6,21 @@ use std::collections::BTreeMap;
 use std::fs;
 
 pub(super) fn inputs(pkg: &FlakeClosure) -> Result<(Client, BTreeMap<String, Vec<u8>>)> {
+    inputs_with(pkg, None)
+}
+
+pub(super) fn inputs_with(
+    pkg: &FlakeClosure,
+    extra: Option<(&str, Vec<u8>, &str)>,
+) -> Result<(Client, BTreeMap<String, Vec<u8>>)> {
+    inputs_for_shell(pkg, extra, &fs::read("/usr/bin/busybox")?)
+}
+
+pub(super) fn inputs_for_shell(
+    pkg: &FlakeClosure,
+    extra: Option<(&str, Vec<u8>, &str)>,
+    executable: &[u8],
+) -> Result<(Client, BTreeMap<String, Vec<u8>>)> {
     use base64::prelude::*;
     use ed25519_dalek::{Signer, SigningKey};
     use mise_pkg_store::source::nar_from_files;
@@ -37,17 +52,16 @@ pub(super) fn inputs(pkg: &FlakeClosure) -> Result<(Client, BTreeMap<String, Vec
     let client = Client::new(&format!("test:{public}"))?;
     let mut files = BTreeMap::new();
     for (path, nar, refs) in [
-        (
-            shell,
-            nar_from_files([("bin/sh", fs::read("/usr/bin/busybox")?.as_slice(), true)])?,
-            "",
-        ),
+        (shell, nar_from_files([("bin/sh", executable, true)])?, ""),
         (
             stdenv,
             nar_from_files([("setup", b"".as_slice(), false)])?,
             shell,
         ),
-    ] {
+    ]
+    .into_iter()
+    .chain(extra)
+    {
         let hash = nar_hash(&nar);
         let size = nar.len();
         let sig = key.sign(format!("1;{path};{hash};{size};{refs}").as_bytes());

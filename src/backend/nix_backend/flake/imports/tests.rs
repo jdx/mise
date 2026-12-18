@@ -41,8 +41,8 @@ fn approved_generator_replays_only_the_pinned_source_offline() -> Result<()> {
         panic!("missing demand")
     };
     let request = format!("{}^dev", producer.drv_path);
-    assert!(Generator::approve(&producer, &[]).is_err());
-    assert!(Generator::approve(&producer, &[format!("{}^out", producer.drv_path)]).is_err());
+    assert!(Generator::approve(&producer, &[], None).is_err());
+    assert!(Generator::approve(&producer, &[format!("{}^out", producer.drv_path)], None).is_err());
     let (client, files) = super::super::builder_fixture::inputs(&producer)?;
     let private = || {
         tempfile::Builder::new()
@@ -53,7 +53,7 @@ fn approved_generator_replays_only_the_pinned_source_offline() -> Result<()> {
     let data = private()?;
     let plan = |offline: bool| {
         snapshot.resolve_with_imports_trusted(&inputs, system, selection, &[], |graph| {
-            let approved = Generator::approve(graph, std::slice::from_ref(&request)).unwrap();
+            let approved = Generator::approve(graph, std::slice::from_ref(&request), None).unwrap();
             approved
                 .load(
                     project.path(),
@@ -94,4 +94,46 @@ fn approved_generator_replays_only_the_pinned_source_offline() -> Result<()> {
     assert!(plan(true).is_err());
     assert_eq!(fs::read_dir(project.path())?.count(), 1);
     Ok(())
+}
+
+// Use the real approval, planning and replay paths with a private signing key.
+pub(in super::super) fn git_generator(
+    producer: &FlakeClosure,
+    trees: &ShallowGitSources<'_>,
+    approvals: &[String],
+    project: &Path,
+    snapshot: &LocalFlake,
+    paths: (&Path, &Path),
+    offline: bool,
+) -> Result<(String, SourceSnapshot), BuildError> {
+    let (client, files) = super::super::builder_fixture::inputs(producer)
+        .map_err(|err| BuildError::Invalid(format!("{err:#}")))?;
+    let load = |sources| -> Result<_> {
+        let approved = Generator::approve(producer, approvals, sources)?;
+        let key = mise_pkg::narinfo_path(approved.logical).unwrap();
+        approved.load(project, snapshot, paths, &client, offline, |k| {
+            assert!(!offline, "unexpected generator download of {k}");
+            if k == key {
+                return Err(io::Error::other(super::super::super::install::HttpStatus(
+                    reqwest::StatusCode::NOT_FOUND,
+                )));
+            }
+            Ok(files[k].as_slice())
+        })
+    };
+    let source = load(Some(trees)).map_err(|err| BuildError::Invalid(format!("{err:#}")))?;
+    if offline {
+        // Keep the exact same producer and output approval. Dropping the
+        // Git grants alone must prevent finding the generated input pin.
+        let Err(denied) = load(None) else {
+            panic!("replayed without Git approval");
+        };
+        assert!(
+            denied
+                .to_string()
+                .contains("missing pinned generated input"),
+            "{denied:#}"
+        );
+    }
+    Ok(source)
 }

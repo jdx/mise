@@ -3,7 +3,7 @@
 use super::{Settings, SettingsExt};
 use eyre::{Result, ensure, eyre};
 use futures_util::TryStreamExt;
-use mise_pkg_nix_build::PublicGoProxy;
+use mise_pkg_nix_build::{FlakeClosure, GoVendorPackage, LocalFlake, PublicGoProxy};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Cursor, Read};
 use std::sync::Arc;
@@ -19,14 +19,43 @@ type Fixture = fn(&str) -> io::Result<Vec<u8>>;
 pub(super) struct Approvals {
     #[cfg(test)]
     pub(super) fixture: Option<Fixture>,
+    pub(super) reviewed_sum: Option<[u8; 32]>,
+    pub(super) vendor: Option<(String, String)>,
     pub(super) policy: PublicGoProxy,
     urls: BTreeSet<String>,
     pub(super) versions: BTreeSet<String>,
 }
 
+pub(super) struct Vendor<'a> {
+    pub(super) request: GoVendorPackage<'a>,
+    pub(super) key: String,
+    pub(super) downloads: Downloads,
+}
+
 impl Approvals {
-    pub(super) fn new(args: &[String]) -> Result<Option<Self>> {
-        if args.is_empty() {
+    pub(super) fn for_snapshot(
+        root: &LocalFlake,
+        options: super::BuildOptions,
+    ) -> Result<Option<Self>> {
+        let vendor = options.go_vendor.zip(options.go_toolchain);
+        let Some(digest) = options.public_go_sum else {
+            return Self::new(&options.public_go_module, vendor);
+        };
+        let mut expected = [0; 32];
+        hex::decode_to_slice(digest, &mut expected)?;
+        let modules = root.reviewed_go_modules(expected)?;
+        ensure!(
+            !modules.is_empty(),
+            "the reviewed go.sum contains no modules"
+        );
+        let mut approvals =
+            Self::new(&modules, vendor)?.ok_or_else(|| eyre!("missing Go vendor approvals"))?;
+        approvals.reviewed_sum = Some(expected);
+        Ok(Some(approvals))
+    }
+
+    pub(super) fn new(args: &[String], vendor: Option<(String, String)>) -> Result<Option<Self>> {
+        if args.is_empty() && vendor.is_none() {
             return Ok(None);
         }
         ensure!(
@@ -43,24 +72,45 @@ impl Approvals {
         let policy = PublicGoProxy::new(versions.iter().copied())?;
         let urls = versions
             .into_iter()
-            .map(|(path, version)| {
+            .flat_map(|(path, version)| {
                 // Generate the only permitted wire spelling from validated argv.
                 let mut url = String::from("https://proxy.golang.org/");
-                for ch in format!("{path}/@v/{version}.zip").chars() {
+                for ch in format!("{path}/@v/{version}").chars() {
                     if ch.is_ascii_uppercase() {
                         url.push('!');
                     }
                     url.push(ch.to_ascii_lowercase());
                 }
-                url
+                std::iter::once(format!("{url}.zip"))
+                    .chain(vendor.as_ref().map(|_| format!("{url}.mod")))
             })
             .collect();
         Ok(Some(Self {
             #[cfg(test)]
             fixture: None,
+            reviewed_sum: None,
+            vendor,
             policy,
             urls,
             versions: args.iter().cloned().collect(),
+        }))
+    }
+
+    pub(super) fn vendor_request<'a>(
+        &'a self,
+        root: &'a LocalFlake,
+        package: (&'a FlakeClosure, &'a str),
+    ) -> Result<Option<Vendor<'a>>> {
+        let Some((drv, toolchain)) = &self.vendor else {
+            return Ok(None);
+        };
+        let request = GoVendorPackage::new(root, package, drv, toolchain, &self.policy)?;
+        let key = mise_pkg::narinfo_path(&package.0.derivations[drv].outputs["out"])
+            .ok_or_else(|| eyre!("invalid Go vendor output"))?;
+        Ok(Some(Vendor {
+            request,
+            key,
+            downloads: self.downloads(),
         }))
     }
 
@@ -99,25 +149,19 @@ pub(super) struct Downloads {
 }
 
 impl Downloads {
-    pub(super) fn fetch(&mut self, url: &str) -> io::Result<Cursor<Arc<[u8]>>> {
+    pub(super) fn request<R: Read>(
+        &mut self,
+        url: &str,
+        get: impl FnOnce(&str) -> io::Result<R>,
+    ) -> io::Result<Cursor<Arc<[u8]>>> {
         #[cfg(test)]
-        if let Some(get) = self.fixture {
-            return self.request(url, |url| get(url).map(Cursor::new));
+        if let Some(fixture) = self.fixture {
+            return self.request_inner(url, |url| fixture(url).map(Cursor::new));
         }
-        if Settings::get().offline() {
-            return Err(io::Error::other(
-                "public Go module downloads disabled offline",
-            ));
-        }
-        if !public_proxy_allowed(|key| std::env::var_os(key)) {
-            return Err(io::Error::other(
-                "refusing public Go downloads under custom Go privacy or proxy settings",
-            ));
-        }
-        self.request(url, get)
+        self.request_inner(url, get)
     }
 
-    fn request<R: Read>(
+    fn request_inner<R: Read>(
         &mut self,
         url: &str,
         get: impl FnOnce(&str) -> io::Result<R>,
@@ -133,18 +177,22 @@ impl Downloads {
                 "unapproved or unavailable public Go module download",
             ));
         }
-        let limit = self.remaining.min(MAX_ZIP);
-        let mut zip = Vec::new();
-        get(url)?.take(limit + 1).read_to_end(&mut zip)?;
-        if zip.len() as u64 > limit {
+        let limit = self.remaining.min(if url.ends_with(".mod") {
+            16 << 20
+        } else {
+            MAX_ZIP
+        });
+        let mut bytes = Vec::new();
+        get(url)?.take(limit + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
             return Err(io::Error::other(
                 "public Go module download exceeds size limit",
             ));
         }
-        self.remaining -= zip.len() as u64;
-        let zip: Arc<[u8]> = zip.into();
-        self.archives.insert(url.to_owned(), Arc::clone(&zip));
-        Ok(Cursor::new(zip))
+        self.remaining -= bytes.len() as u64;
+        let bytes: Arc<[u8]> = bytes.into();
+        self.archives.insert(url.to_owned(), Arc::clone(&bytes));
+        Ok(Cursor::new(bytes))
     }
 }
 
@@ -161,7 +209,18 @@ fn public_proxy_allowed(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> boo
         })
 }
 
-fn get(url: &str) -> io::Result<impl Read + use<>> {
+pub(super) fn get(url: &str) -> io::Result<impl Read + use<>> {
+    if Settings::get().offline() {
+        return Err(io::Error::other(
+            "public Go module downloads disabled offline",
+        ));
+    }
+    if !public_proxy_allowed(|key| std::env::var_os(key)) {
+        return Err(io::Error::other(
+            "refusing public Go downloads under custom Go privacy or proxy settings",
+        ));
+    }
+
     let client = mise_tls::build_client(|| {
         reqwest::Client::builder()
             .https_only(true)
@@ -205,20 +264,54 @@ mod tests {
     }
 
     #[test]
+    fn vendor_files_share_the_approved_download_budget() -> Result<()> {
+        let args = ["example.org/Library@v1.2.3".into()];
+        let module = "https://proxy.golang.org/example.org/!library/@v/v1.2.3.mod";
+        let zip = "https://proxy.golang.org/example.org/!library/@v/v1.2.3.zip";
+        let denied = |_: &str| -> io::Result<io::Empty> { panic!("unapproved request") };
+        assert!(
+            Approvals::new(&args, None)?
+                .unwrap()
+                .downloads()
+                .request(module, denied)
+                .is_err()
+        );
+        let mut vendor = Approvals::new(&args, Some(("vendor".into(), "go".into())))?
+            .unwrap()
+            .downloads();
+        assert!(
+            vendor
+                .request(&module.replace("1.2.3", "1.2.4"), denied)
+                .is_err()
+        );
+        vendor.remaining = 5;
+        vendor.request(module, |_| Ok(&b"mod"[..]))?;
+        assert_eq!(
+            vendor.request(module, denied)?.into_inner().as_ref(),
+            b"mod"
+        );
+        assert!(vendor.request(zip, |_| Ok(&b"zip"[..])).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn exact_cli_approvals_only() -> Result<()> {
-        assert!(Approvals::new(&[])?.is_none());
+        assert!(Approvals::new(&[], None)?.is_none());
         for invalid in [
             "*",
             "github.com/Org/Repo@*",
             "private.invalid/../secret@v1.0.0",
             "example.org/x@v1.2.3?token",
         ] {
-            assert!(Approvals::new(&[invalid.to_owned()]).is_err());
+            assert!(Approvals::new(&[invalid.to_owned()], None).is_err());
         }
-        let policy = Approvals::new(&[
-            "github.com/Org/Repo@v1.0.0".into(),
-            "example.org/other@v0.2.1".into(),
-        ])?
+        let policy = Approvals::new(
+            &[
+                "github.com/Org/Repo@v1.0.0".into(),
+                "example.org/other@v0.2.1".into(),
+            ],
+            None,
+        )?
         .unwrap();
         let mut drv = serde_json::json!({
             "env": {"goPackagePath":"github.com/Org/Repo", "version":"v1.0.0"},
@@ -251,9 +344,11 @@ mod tests {
 
     #[test]
     fn reuses_only_complete_archives_within_one_execution() -> Result<()> {
-        let policy =
-            Approvals::new(&["example.org/a@v1.0.0".into(), "example.org/b@v1.0.0".into()])?
-                .unwrap();
+        let policy = Approvals::new(
+            &["example.org/a@v1.0.0".into(), "example.org/b@v1.0.0".into()],
+            None,
+        )?
+        .unwrap();
         let url = "https://proxy.golang.org/example.org/a/@v/v1.0.0.zip";
         let other = "https://proxy.golang.org/example.org/b/@v/v1.0.0.zip";
         let forbidden =

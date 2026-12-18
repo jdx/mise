@@ -30,12 +30,41 @@ pub(super) struct Build {
     #[usage(long)]
     build_local: bool,
 
+    /// On Linux, allow one independently verified shallow Git tree with
+    /// --build-local. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI
+    /// for each tree the selection demands (up to 32). All evaluated code
+    /// can read these trees. Repeat the exact grants for offline replay.
+    #[usage(long, value_name = "PIN", requires = "build_local", conflicts = ["public_go_module", "go_vendor", "go_toolchain"])]
+    allow_shallow_git: Vec<String>,
+
     /// With --build-local, allow this exact public Go module and version
-    /// to be sent to proxy.golang.org for a missing gomod2nix input.
+    /// to be sent to proxy.golang.org for a missing gomod2nix input
+    /// or a missing --go-vendor input (.mod and .zip files).
     /// Repeat for each public module and repeat the approvals offline.
     /// Never supply private names. No redirects or fallback to Go or Git.
     #[usage(long, value_name = "MODULE@VERSION", requires = "build_local")]
     public_go_module: Vec<String>,
+
+    /// With --go-vendor, approve sending ALL module names and versions in
+    /// the snapshot's root go.sum to proxy.golang.org, including go.mod-only
+    /// entries. Never use this for private modules. First review every line
+    /// of go.sum, then run sha256sum go.sum and supply its 64 hex digits.
+    /// Repeat that reviewed digest offline. Do not compute it inline or
+    /// combine it with --public-go-module.
+    #[usage(long, value_name = "SHA256", requires = "go_vendor", var_max = 1)]
+    public_go_sum: Vec<String>,
+
+    /// On Linux, allow vendoring only this exact /nix/store/...-go-modules.drv
+    /// after a signed cache 404. Requires --build-local, --go-toolchain and
+    /// either --public-go-module for every version or --public-go-sum.
+    /// Repeat all approvals for offline reuse.
+    #[usage(long, value_name = "DRV", requires = "build_local")]
+    go_vendor: Option<String>,
+
+    /// Authorize the signed Go store path declared by --go-vendor.
+    /// Its bin/go runs offline in Bubblewrap against verified module files.
+    #[usage(long, value_name = "STORE_PATH", requires = "build_local")]
+    go_toolchain: Option<String>,
 
     /// With --build-local, authorize one trusted dependency builder by its
     /// full /nix/store/...drv path on a cache 404 for its own output. Repeat
@@ -53,9 +82,15 @@ impl Build {
             config,
             self.source.into(),
             self.output,
-            self.build_local,
-            self.public_go_module,
-            self.build_dependency,
+            crate::backend::nix_flake::BuildOptions {
+                build_local: self.build_local,
+                allow_shallow_git: self.allow_shallow_git,
+                public_go_module: self.public_go_module,
+                public_go_sum: self.public_go_sum.into_iter().next(),
+                build_dependency: self.build_dependency,
+                go_vendor: self.go_vendor,
+                go_toolchain: self.go_toolchain,
+            },
         )
         .await?;
         miseprintln!("{}", path.display());
@@ -66,4 +101,99 @@ impl Build {
     pub(super) async fn run(self) -> Result<()> {
         eyre::bail!("building Nix flake packages requires Linux or macOS")
     }
+}
+
+#[test]
+fn explicit_go_vendor_flags() {
+    use crate::cli::{Cli, Commands};
+    let argv = [
+        "mise",
+        "flake",
+        "build",
+        ".#demo",
+        "--build-local",
+        "--go-vendor",
+        "vendor.drv",
+        "--go-toolchain",
+        "toolchain",
+        "--public-go-module",
+        "example.org/demo@v1.0.0",
+        "--public-go-module",
+        "example.org/lib@v1.1.0",
+    ]
+    .map(std::ffi::OsStr::new);
+    let Some(Commands::Flake(flake)) = Cli::parse_from_argv(&argv).unwrap().command else {
+        panic!("expected flake");
+    };
+    let super::Command::Build(args) = flake.command else {
+        panic!("expected build");
+    };
+    assert!(args.build_local);
+    assert_eq!(args.go_vendor.as_deref(), Some("vendor.drv"));
+    assert_eq!(args.go_toolchain.as_deref(), Some("toolchain"));
+    assert_eq!(
+        args.public_go_module,
+        ["example.org/demo@v1.0.0", "example.org/lib@v1.1.0"]
+    );
+}
+
+#[test]
+fn shallow_git_flags_preserve_independent_pins() {
+    use crate::cli::{Cli, Commands};
+    let argv = [
+        "mise",
+        "flake",
+        "build",
+        ".#demo",
+        "--build-local",
+        "--allow-shallow-git",
+        "root=a,url=b,rev=c,lastModified=1,narHash=d=",
+        "--allow-shallow-git",
+        "root=a,url=e,rev=f,lastModified=2,narHash=g=",
+    ]
+    .map(std::ffi::OsStr::new);
+    let Some(Commands::Flake(flake)) = Cli::parse_from_argv(&argv).unwrap().command else {
+        panic!("expected flake")
+    };
+    let super::Command::Build(args) = flake.command else {
+        panic!("expected build")
+    };
+    assert_eq!(
+        args.allow_shallow_git,
+        [
+            "root=a,url=b,rev=c,lastModified=1,narHash=d=",
+            "root=a,url=e,rev=f,lastModified=2,narHash=g=",
+        ]
+    );
+    assert!(args.build_local && args.public_go_module.is_empty());
+}
+
+#[test]
+fn reviewed_sum_option() {
+    use crate::cli::{Cli, Commands};
+    let digest = "a1".repeat(32);
+    let argv = [
+        "mise",
+        "flake",
+        "build",
+        "--build-local",
+        "--go-vendor",
+        "vendor.drv",
+        "--go-toolchain",
+        "tool",
+        "--public-go-sum",
+        &digest,
+    ]
+    .map(std::ffi::OsStr::new);
+    let Some(Commands::Flake(flake)) = Cli::parse_from_argv(&argv).unwrap().command else {
+        panic!("expected flake");
+    };
+    let super::Command::Build(args) = flake.command else {
+        panic!("expected build")
+    };
+    assert_eq!(args.public_go_sum, [digest.as_str()]);
+    let mut duplicate = argv.to_vec();
+    duplicate.extend_from_slice(&argv[8..]);
+    assert!(Cli::parse_from_argv(&duplicate).is_err());
+    assert!(args.public_go_module.is_empty());
 }
