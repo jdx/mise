@@ -428,14 +428,10 @@ where
                 .join("\n")
         );
     }
-    // The cleanup puts back every file that differs from HEAD, so one only
-    // the index hides would be lost.
-    if let Some(file) = git.hidden_changes()?.first() {
-        bail!(
-            "{} differs from HEAD, but the index hides it (assume-unchanged or skip-worktree); clear that flag and commit or undo the change before {command}",
-            file.display()
-        );
-    }
+    // git status does not show a change to a file the index marks
+    // assume-unchanged or skip-worktree, so neither the checks nor the
+    // cleanup would see it.
+    git.check_unflagged(command)?;
 
     let config = Config::get().await?;
     let before = Snapshot::take(&config, &opts, &git.root).await?;
@@ -473,6 +469,7 @@ where
                     if root.join(".git").exists() && !submodules.contains_key(&root) {
                         let module = GitRepo::new(root.clone(), true)?;
                         let head = module.head()?;
+                        module.check_unflagged(command)?;
                         submodules.insert(root, head);
                     }
                 }
@@ -852,12 +849,12 @@ where
         if opts.tools {
             return Ok(());
         }
+        git.check_unflagged(opts.command())?;
         let changed = git
             .changed_paths()?
             .into_iter()
             .filter(|(_, untracked)| !untracked)
-            .map(|(path, _)| path)
-            .chain(git.hidden_changes()?);
+            .map(|(path, _)| path);
         for file in changed {
             if !start.project.locks.contains(&file) {
                 bail!(
@@ -1034,6 +1031,7 @@ where
         Config::reset().await?;
     }
 
+    repo.check_base(&target.branch, &target.base).await?;
     git.check_head(&start.head)?;
     git.push(repo, &commit, &target.branch, tip.as_deref())?;
     repo.open_or_update(&target.branch, &target.base, &title, &body)
@@ -1795,6 +1793,26 @@ impl GithubRepo {
     }
 
     /// Updates the open pull request from `branch` to `base`, or opens one.
+    /// Fails when `branch` is already the head of an open pull request
+    /// against another base: pushing would change what that one shows.
+    async fn check_base(&self, branch: &str, base: &str) -> Result<()> {
+        let mut url = self.url("pulls")?;
+        url.query_pairs_mut()
+            .append_pair("state", "open")
+            .append_pair("head", &format!("{}:{branch}", self.owner));
+        let open: Vec<serde_json::Value> = self.request(Method::GET, url, None).await?;
+        if let Some(other) = open
+            .iter()
+            .filter_map(|pull| pull["base"]["ref"].as_str())
+            .find(|other| *other != base)
+        {
+            bail!(
+                "{branch} already has a pull request against {other}; pass --pr-branch to update {base} from another branch"
+            );
+        }
+        Ok(())
+    }
+
     async fn open_or_update(
         &self,
         branch: &str,
@@ -2032,7 +2050,9 @@ impl GitRepo {
             cmd
         };
         self.read(with_index(&["read-tree", head]), None)?;
-        let mut add = with_index(&["add", "--all", "--"]);
+        // The paths are file names, not patterns: `[` or `*` in one must not
+        // stage another file.
+        let mut add = with_index(&["--literal-pathspecs", "add", "--all", "--"]);
         add.args(files);
         self.read(add, None)?;
         if verify_tree {
@@ -2150,36 +2170,26 @@ impl GitRepo {
         Ok(())
     }
 
-    /// Tracked files that differ from HEAD while the checkout's index hides
-    /// it, as assume-unchanged does, found by comparing with a fresh index.
-    /// Missing files are left out: a sparse checkout leaves some out.
-    fn hidden_changes(&self) -> Result<Vec<PathBuf>> {
-        let tmp = tempfile::tempdir()?;
-        let index = tmp.path().join("index");
-        let with_index = |args: &[&str]| {
-            let mut cmd = self.cmd();
-            cmd.env("GIT_INDEX_FILE", &index).args(args);
-            cmd
-        };
-        self.read(with_index(&["read-tree", "HEAD"]), None)?;
-        let changes = self.read(
-            with_index(&[
-                "diff",
-                "--name-only",
-                "--no-renames",
-                "--diff-filter=d",
-                "--ignore-submodules=all",
-                "-z",
-                "--",
-            ]),
-            None,
-        )?;
-        let shown = self.changed_paths()?;
-        Ok(changes
+    /// Fails when the index marks a file assume-unchanged or skip-worktree,
+    /// which hides its changes from git status.
+    fn check_unflagged(&self, command: &str) -> Result<()> {
+        let mut list = self.cmd();
+        list.args(["ls-files", "-v", "-z"]);
+        let files = self.read(list, None)?;
+        let flagged = files
             .split_terminator('\0')
-            .map(PathBuf::from)
-            .filter(|path| !shown.contains_key(path))
-            .collect())
+            .filter_map(|entry| entry.split_once(' '))
+            .filter(|(tag, _)| tag.chars().any(|c| c.is_ascii_lowercase() || c == 'S'))
+            .map(|(_, path)| path)
+            .take(5)
+            .collect_vec();
+        if !flagged.is_empty() {
+            bail!(
+                "{command} needs every file in the index without the assume-unchanged or skip-worktree flag, which hides changes from git status; clear it with `git update-index --no-assume-unchanged --no-skip-worktree` on:\n{}",
+                flagged.iter().map(|p| format!("  {p}")).join("\n")
+            );
+        }
+        Ok(())
     }
 
     /// Puts the index and every tracked file back as HEAD has them, and
@@ -2193,7 +2203,6 @@ impl GitRepo {
             .into_iter()
             .filter(|(_, untracked)| !untracked)
             .map(|(path, _)| path)
-            .chain(self.hidden_changes()?)
             .collect_vec();
         if !tracked.is_empty() {
             let mut cmd = self.cmd();

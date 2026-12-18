@@ -170,6 +170,12 @@ impl DepsUpgrade {
         if pr.is_some() && dry_run {
             bail!("--pr cannot be combined with --dry-run");
         }
+        // Planning runs tools the project picks, such as jactionlint. Keep
+        // them from reading the token from this process's environment.
+        #[cfg(target_os = "linux")]
+        if pr.is_some() {
+            mise_util::sandbox::hide_environment_from_children()?;
+        }
         // A preview, or a run that already wrote its edits, has nothing left.
         let Some(upgrades) = self.prepare().await? else {
             return Ok(());
@@ -179,7 +185,8 @@ impl DepsUpgrade {
         };
         let opts = crate::cli::upgrade_pr::PrOptions {
             branch: Some(pr.branch.unwrap_or_else(|| match &provider {
-                Some(name) => format!("mise/deps-{name}"),
+                // A slash would nest one provider's branch in another's.
+                Some(name) => format!("mise/deps-{}", name.replace('/', "-")),
                 None => "mise/deps".into(),
             })),
             base: pr.base,
