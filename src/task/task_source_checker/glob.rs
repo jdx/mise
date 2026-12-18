@@ -592,13 +592,14 @@ impl GlobWalker {
         self.pruned
     }
 
-    /// Whether some pattern can still match below this directory: every leading component of
-    /// its path, not just the last, has to pass that pattern's own prefix.
+    /// Whether some pattern can still match below this directory: it reaches deeper than the
+    /// directory, and every leading component of the directory's path, not just the last,
+    /// passes that pattern's own prefix.
     fn directory_may_match(&self, entry: &DirEntry) -> bool {
         let depth = entry.depth();
         let relative = entry.path().strip_prefix(&self.base).ok();
         self.patterns.iter().any(|pattern| {
-            if pattern.max_depth.is_some_and(|max| depth > max) {
+            if pattern.max_depth.is_some_and(|max| depth >= max) {
                 return false;
             }
             let Some(relative) = relative else {
@@ -627,9 +628,10 @@ impl Iterator for GlobWalker {
                 Err(err) => return Some(Err(err)),
             };
             let is_dir = entry.file_type().is_dir();
+            // Whether to read a directory is separate from whether it is selected: a pattern
+            // at its depth limit can select the directory without anything below it.
             if is_dir && !self.directory_may_match(&entry) {
                 self.walker.skip_current_dir();
-                continue;
             }
             if is_dir && self.pruner.excludes_entry(&entry) {
                 self.walker.skip_current_dir();
@@ -826,7 +828,14 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(root.join(dir), fs::Permissions::from_mode(0o000))?;
         }
-        let patterns = ["a*/src/**/*.rs", "b*/tests/**/*.ts"].map(|p| root.join(p));
+        fs::create_dir_all(root.join("locked"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o000))?;
+        }
+        // `*.rs` stops at depth 1, so `locked` is never read for it either.
+        let patterns = ["a*/src/**/*.rs", "b*/tests/**/*.ts", "*.rs"].map(|p| root.join(p));
         let mut seen = vec![];
         for walker in glob_walk_many(&patterns, false, &DirPruner::none())? {
             for entry in walker {
@@ -843,7 +852,7 @@ mod tests {
         seen.sort();
         assert_eq!(seen, ["apple/src/x/a.rs", "bob/tests/y/b.ts"]);
         #[cfg(unix)]
-        for dir in ["apple/tests", "bob/src"] {
+        for dir in ["apple/tests", "bob/src", "locked"] {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(root.join(dir), fs::Permissions::from_mode(0o755))?;
         }
