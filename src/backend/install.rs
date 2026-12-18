@@ -710,7 +710,44 @@ async fn keep_receipt_off_path<B: Backend + ?Sized>(
     }
     let install_path = tv.install_path();
     let bins_dir = install_path.join(MISE_BINS_DIR);
+    // What mise's own records are called; any other hidden entry may be a file a
+    // program reads beside itself.
+    let own = |name: &std::ffi::OsStr| name.to_string_lossy().starts_with(".mise");
+    let top_level = || -> Option<Vec<std::fs::DirEntry>> {
+        Some(
+            std::fs::read_dir(&install_path)
+                .ok()?
+                .flatten()
+                .filter(|entry| !own(&entry.file_name()))
+                .collect(),
+        )
+    };
+    let only_executables = |entries: &[std::fs::DirEntry]| {
+        !entries.is_empty()
+            && entries.iter().all(|entry| {
+                let path = entry.path();
+                path.is_file() && file::is_executable(&path)
+            })
+    };
+    // A later install of the same directory (an always-run postinstall): refresh
+    // the links this step made, so a command the hook added is on PATH too.
     if bins_dir.exists() {
+        if install_tree::generated_bins_marked(&install_path) {
+            match top_level() {
+                Some(entries) if only_executables(&entries) => {
+                    for entry in &entries {
+                        let link = bins_dir.join(entry.file_name());
+                        if std::fs::symlink_metadata(&link).is_err() {
+                            let _ = super::mise_bins::link(&entry.path(), &link);
+                        }
+                    }
+                }
+                _ => {
+                    let _ = std::fs::remove_file(install_path.join(install_tree::GENERATED_BINS));
+                    let _ = file::remove_all(&bins_dir);
+                }
+            }
+        }
         return;
     }
     // The install is already linked by now, so compare where paths lead.
@@ -723,26 +760,16 @@ async fn keep_receipt_off_path<B: Backend + ?Sized>(
         Ok(paths) if on_root(&paths) => {}
         _ => return,
     }
-    let Ok(entries) = std::fs::read_dir(&install_path) else {
+    let Some(visible) = top_level() else {
         return;
     };
-    let visible = entries
-        .flatten()
-        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
-        .collect::<Vec<_>>();
-    let executables = visible
-        .iter()
-        .filter(|entry| {
-            let path = entry.path();
-            path.is_file() && file::is_executable(&path)
-        })
-        .collect::<Vec<_>>();
     // A program that looks for files beside itself (`$(dirname "$0")/lib`) would
     // not find them from `.mise-bins`, so only an install that is nothing but
     // executables is redirected.
-    if executables.is_empty() || executables.len() != visible.len() {
+    if !only_executables(&visible) {
         return;
     }
+    let executables = visible.iter().collect::<Vec<_>>();
     // The marker is created, never written through: a file or link already there
     // belongs to the artifact.
     let marker = install_path.join(install_tree::GENERATED_BINS);

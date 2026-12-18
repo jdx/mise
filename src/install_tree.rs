@@ -642,7 +642,7 @@ fn is_packslip_instance(
 
 /// Whether the install's marker file holds mise's text. Only a regular file is
 /// read: a link or a FIFO could name another file or block the open.
-fn generated_bins_marked(root: &Path) -> bool {
+pub(crate) fn generated_bins_marked(root: &Path) -> bool {
     let marker = root.join(GENERATED_BINS);
     std::fs::symlink_metadata(&marker).is_ok_and(|meta| meta.file_type().is_file())
         && std::fs::read_to_string(&marker).is_ok_and(|text| text == GENERATED_BINS_TOKEN)

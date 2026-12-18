@@ -13,3 +13,14 @@ assert "mise install jq"
 bin_dir="$(mise bin-paths jq)"
 assert "ls -A1 '$bin_dir'" "jq"
 assert_contains "mise x -- jq --version" "jq-1.8.1"
+
+# a command a postinstall hook adds beside the executable is on PATH too
+cat >mise.toml <<'TOML'
+[tools.jq]
+version = "1.7.1"
+postinstall = 'cp "$MISE_TOOL_INSTALL_PATH/jq" "$MISE_TOOL_INSTALL_PATH/jq-extra"'
+TOML
+assert "mise install jq"
+bin_dir="$(mise bin-paths jq)"
+assert "ls -A1 '$bin_dir'" "jq
+jq-extra"
