@@ -109,6 +109,30 @@ fn templated_path_end(from_value: &str, quote: char) -> Option<usize> {
     None
 }
 
+/// Whether every `{{` of an approved value is closed, so it is a whole value and
+/// not a prefix that stops inside an expression or one of its string literals.
+fn expressions_closed(value: &str) -> bool {
+    let mut in_expression = false;
+    let mut literal: Option<char> = None;
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (in_expression, literal) {
+            (false, _) if c == '{' && chars.peek() == Some(&'{') => {
+                chars.next();
+                in_expression = true;
+            }
+            (true, Some(open)) if c == open => literal = None,
+            (true, None) if matches!(c, '"' | '\'' | '`') => literal = Some(c),
+            (true, None) if c == '}' && chars.peek() == Some(&'}') => {
+                chars.next();
+                in_expression = false;
+            }
+            _ => {}
+        }
+    }
+    !in_expression
+}
+
 /// Whether more of the same word follows a quoted value, given the text from its
 /// closing quote on: `"{{ d }}/x"hunter2`, `"{{ d }}/x"#hunter2`. Only whitespace
 /// and shell operators and redirects end the value; in structured text a comma or closing
@@ -196,6 +220,7 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
         } else {
             allowed.iter().find(|whole| {
                 whole.starts_with("{{")
+                    && expressions_closed(whole)
                     && rest.strip_prefix(whole.as_str()).is_some_and(|after| {
                         after.starts_with(quote) && !glued_to_value(after, structured)
                     })
@@ -221,6 +246,11 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
             // judged whole, token formats inside included
             covered.push(path);
             continue;
+        }
+        if !bare && text.starts_with("{{") && !expressions_closed(text) {
+            // the capture stopped at a quote inside an expression, so approving
+            // it approves a fragment; only the whole value, matched above, counts
+            return Scan::Flagged;
         }
         if bare && structured {
             // a plain scalar may hold spaces and `;` and runs to the end of the
@@ -466,6 +496,15 @@ mod tests {
             let glued = format!(r#"ca_key: "{value}"hunter2hunter2"#);
             assert!(suspicious(&glued, &[value.to_string()]), "{glued}");
         }
+    }
+
+    #[test]
+    fn an_approved_prefix_that_stops_inside_an_expression_approves_nothing_longer() {
+        let prefix = "{{ p | f(a=".to_string();
+        let line = r#"ca_key: "{{ p | f(a=" ; hunter2hunter2 ") }}/x""#;
+        assert!(suspicious(line, &[prefix]));
+        let whole = r#"{{ p | f(a=" ; hunter2hunter2 ") }}/x"#.to_string();
+        assert!(!suspicious(line, &[whole]));
     }
 
     #[test]
