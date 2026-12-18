@@ -272,7 +272,7 @@ if grep -q '^ecto 1.0$' mix.exs; then
   add '{"name":"ecto","path":"mix.exs","from":"1.0","to":"3.0","published_at":"2025-01-01T00:00:00Z"}'
 fi
 if grep -q '^plug 1.0$' mix.exs; then
-  add '{"name":"plug","path":"mix.exs","from":"1.0","to":"2.0","breaking":'"${PLUG_BREAKING:-true}"',"published_at":"2025-01-01T00:00:00Z"}'
+  add '{"name":"plug","path":"mix.exs","from":"1.0","to":"'"${PLUG_TO:-2.0}"'","breaking":'"${PLUG_BREAKING:-true}"',"published_at":"2025-01-01T00:00:00Z"}'
 fi
 echo "[$out]"
 SH
@@ -282,7 +282,7 @@ input=$(cat)
 for name in ecto plug; do
   case "$input" in
     *"\"name\":\"$name\""*)
-      to=$( [ "$name" = ecto ] && echo 3.0 || echo 2.0)
+      to=$( [ "$name" = ecto ] && echo 3.0 || echo "${PLUG_TO:-2.0}")
       sed "s/^$name 1.0$/$name $to/" mix.exs >mix.exs.new
       mv mix.exs.new mix.exs
       ;;
@@ -312,9 +312,17 @@ plug 1.0"
 assert "git -C \"$REMOTE\" show mise/upgrade-mix--mix/plug:mix.exs" "ecto 1.0
 plug 2.0"
 assert "git -C \"$REMOTE\" log -1 --format=%s mise/upgrade-mix--mix/plug" "Update plug"
-assert_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-mix--mix/plug" "Mise-Upgrade-Group: mix
+assert_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-mix--mix/plug" "Mise-Upgrade-Update: plug -> 2.0
+Mise-Upgrade-Group: mix
 Mise-Upgrade-Branch: mise/upgrade-mix--mix/plug"
 assert_empty "git status --porcelain"
+
+# While plug's breaking update is held back, a minor one goes to the group's
+# pull request, and plug's own stays open: nothing carries its update yet.
+assert_not_contains "PLUG_TO=1.5 PLUG_BREAKING=false mise upgrade --pr --group mix 2>&1" "closing pull request #6"
+assert "git -C \"$REMOTE\" show mise/upgrade-mix:mix.exs" "ecto 3.0
+plug 1.5"
+assert_not_contains "cat \"$API_LOG\"" "no longer plans this update"
 
 # Once plug's update is no longer breaking, the group's pull request takes it,
 # and plug's own closes though it never landed.

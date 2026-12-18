@@ -128,6 +128,8 @@ const TRAILER: &str = "Mise-Upgrade-Branch";
 const TREE_TRAILER: &str = "Mise-Upgrade-Tree";
 /// Names the `[upgrade_prs]` group a commit is for.
 const GROUP_TRAILER: &str = "Mise-Upgrade-Group";
+/// Names a package update a group's commit makes, as `package -> version`.
+const UPDATE_TRAILER: &str = "Mise-Upgrade-Update";
 
 /// What `--pr` and the flags that go with it ask for.
 #[derive(Debug, Default)]
@@ -150,6 +152,13 @@ pub(super) struct PrOptions {
     /// when it has nothing to update even if the update has not landed, as
     /// long as mise's commit for `group` is still all it has.
     pub retire: bool,
+    /// With `retire`, the updates, as package and version, that another pull
+    /// request now carries: one closes before it lands only if its commit
+    /// names one of them. Empty for any.
+    pub carries: Vec<(String, String)>,
+    /// The package updates, as package and version, that a group's commit
+    /// names, for a later run to compare with `carries`.
+    pub updates: Vec<(String, String)>,
     /// The `[upgrade_prs]` group the pull request is for, which its commit
     /// names, so a run of the group retires only its own.
     pub group: Option<String>,
@@ -844,8 +853,14 @@ where
         left_alone.set(true);
         return Ok(None);
     }
-    // Only the group's own commit is retired before it lands.
-    let retire = opts.retire && owner.is_some();
+    // Only the group's own commit is retired before it lands, and only when
+    // the update it makes is one another pull request now carries.
+    let retire = match &tip {
+        Some(tip) if opts.retire && owner.is_some() => {
+            opts.carries.is_empty() || makes_one_of(&git.message(tip)?, &opts.carries)
+        }
+        _ => false,
+    };
     // What mise's commit changed, read now: fetching the base into a shallow
     // checkout can cut off the commit's parent.
     let tip_files = match &tip {
@@ -1081,7 +1096,15 @@ where
     let body = pr_body(&tools, &changes, &advisories, &files, opts.command());
     let mut message = commit_message(&title, &tools, &changes);
     if let Some(group) = &opts.group {
-        message = format!("{}\n\n{GROUP_TRAILER}: {group}\n", message.trim_end());
+        let updates = opts
+            .updates
+            .iter()
+            .map(|(name, to)| format!("{UPDATE_TRAILER}: {name} -> {to}\n"))
+            .collect::<String>();
+        message = format!(
+            "{}\n\n{updates}{GROUP_TRAILER}: {group}\n",
+            message.trim_end()
+        );
     }
     // Committed before verification, so nothing the task writes can get in.
     git.check_head(&start.head)?;
@@ -1783,6 +1806,19 @@ fn has_trailers(message: &str, branch: &str, tree: &str) -> bool {
     lines.contains(&branch.as_str()) && lines.contains(&tree.as_str())
 }
 
+/// Whether mise's commit `message` names one of `updates` in its update
+/// trailers.
+fn makes_one_of(message: &str, updates: &[(String, String)]) -> bool {
+    let named = updates
+        .iter()
+        .map(|(name, to)| format!("{UPDATE_TRAILER}: {name} -> {to}"))
+        .collect::<BTreeSet<_>>();
+    message
+        .lines()
+        .map(str::trim_end)
+        .any(|line| named.contains(line))
+}
+
 /// The group `message` names in mise's group trailer.
 fn group_trailer(message: &str) -> Option<&str> {
     let prefix = format!("{GROUP_TRAILER}: ");
@@ -2364,10 +2400,14 @@ impl GitRepo {
     /// Whether `tip` is a commit mise made for `branch`: one parent, and the
     /// trailers naming the branch and the commit's own tree, which an
     /// amended commit no longer matches.
+    /// The message of the commit `tip`.
+    fn message(&self, tip: &str) -> Result<String> {
+        self.git(&["show", "-s", "--format=%B", tip])
+    }
+
     /// The `[upgrade_prs]` group mise's commit `tip` names, if any.
     fn group_of(&self, tip: &str) -> Result<Option<String>> {
-        let message = self.git(&["show", "-s", "--format=%B", tip])?;
-        Ok(group_trailer(&message).map(str::to_string))
+        Ok(group_trailer(&self.message(tip)?).map(str::to_string))
     }
 
     fn made_by_mise(&self, tip: &str, branch: &str) -> Result<bool> {
@@ -2870,16 +2910,20 @@ mod tests {
     #[test]
     fn a_group_commit_names_its_group_with_the_other_trailers() {
         let message = with_trailers(
-            "Update plug\n\n- plug: 1 -> 2\n\nMise-Upgrade-Group: mix\n",
+            "Update plug\n\n- plug: 1 -> 2\n\nMise-Upgrade-Update: plug -> 2\nMise-Upgrade-Group: mix\n",
             "mise/upgrade-mix--mix/plug",
             "abc",
         );
         assert_eq!(
             message,
-            "Update plug\n\n- plug: 1 -> 2\n\nMise-Upgrade-Group: mix\nMise-Upgrade-Branch: mise/upgrade-mix--mix/plug\nMise-Upgrade-Tree: abc\n"
+            "Update plug\n\n- plug: 1 -> 2\n\nMise-Upgrade-Update: plug -> 2\nMise-Upgrade-Group: mix\nMise-Upgrade-Branch: mise/upgrade-mix--mix/plug\nMise-Upgrade-Tree: abc\n"
         );
         assert!(has_trailers(&message, "mise/upgrade-mix--mix/plug", "abc"));
         assert_eq!(group_trailer(&message), Some("mix"));
+        let plug = |to: &str| [("plug".to_string(), to.to_string())];
+        assert!(makes_one_of(&message, &plug("2")));
+        assert!(!makes_one_of(&message, &plug("1.5")));
+        assert!(!makes_one_of(&message, &[("plu".into(), "2".into())]));
         assert_eq!(group_trailer("Update plug\n"), None);
     }
 

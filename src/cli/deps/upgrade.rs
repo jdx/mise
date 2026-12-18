@@ -213,6 +213,8 @@ impl DepsUpgrade {
             tools: false,
             upgrades,
             retire: false,
+            carries: vec![],
+            updates: vec![],
             unplanned: false,
             group: None,
         };

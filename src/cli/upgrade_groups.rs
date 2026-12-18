@@ -702,17 +702,23 @@ async fn run_group(
         .iter()
         .map(|job| job.branch.clone())
         .collect::<BTreeSet<_>>();
-    // The split branches of the updates this plan carries.
-    let superseded = jobs
-        .iter()
-        .flat_map(|job| &job.packages)
-        .map(|package| split_branch(&branch, &package.provider, &package.name))
-        .collect::<BTreeSet<_>>();
+    // What this plan carries for the package of each split branch: its
+    // breaking update (None), or the other updates it plans for it now.
+    let mut carried: BTreeMap<String, Option<Vec<(String, String)>>> = BTreeMap::new();
+    for package in jobs.iter().flat_map(|job| &job.packages) {
+        let split = split_branch(&branch, &package.provider, &package.name);
+        let entry = carried.entry(split).or_insert_with(|| Some(vec![]));
+        match (package.breaking, entry.as_mut(), &package.to) {
+            (true, _, _) => *entry = None,
+            (false, Some(updates), Some(to)) => updates.push((package.name.clone(), to.clone())),
+            _ => {}
+        }
+    }
     let mut failed = vec![];
     let mut left_alone = false;
     for job in jobs {
         let job_branch = job.branch.clone();
-        match publish(ctx, name, group, job, false, false).await {
+        match publish(ctx, name, group, job, false, false, vec![]).await {
             Ok(Outcome::Done) => {}
             // Its update is on no branch, so nothing it replaces retires.
             Ok(Outcome::LeftAlone) => left_alone = true,
@@ -741,11 +747,19 @@ async fn run_group(
             upgrades: Default::default(),
         };
         // Before it lands, a split closes only once another of the group's
-        // pull requests carries its update. One the release age holds back,
-        // that went to another group, or that has nothing left to update stays
-        // open until it lands.
-        let retire = retire && superseded.contains(&stale);
-        if let Err(err) = publish(ctx, name, group, job, true, retire).await.map(drop) {
+        // pull requests carries its update: the breaking one, or the very
+        // version it moves to. One the release age holds back, that went to
+        // another group, or that has nothing left to update stays open until
+        // it lands, even next to another update of the same package.
+        let (retire, carries) = match carried.get(&stale) {
+            Some(None) => (retire, vec![]),
+            Some(Some(updates)) if !updates.is_empty() => (retire, updates.clone()),
+            _ => (false, vec![]),
+        };
+        if let Err(err) = publish(ctx, name, group, job, true, retire, carries)
+            .await
+            .map(drop)
+        {
             error!("{stale}: {err:#}");
             failed.push(stale);
         }
@@ -853,8 +867,9 @@ async fn publish(
     job: Job,
     unplanned: bool,
     retire: bool,
+    carries: Vec<(String, String)>,
 ) -> Result<Outcome> {
-    let result = publish_job(ctx, name, group, job, unplanned, retire).await;
+    let result = publish_job(ctx, name, group, job, unplanned, retire, carries).await;
     // The publisher read the upgraded config before it put the files back;
     // the next pull request starts from them as they are.
     let reset = Config::reset().await.map(drop);
@@ -868,8 +883,14 @@ async fn publish_job(
     job: Job,
     unplanned: bool,
     retire: bool,
+    carries: Vec<(String, String)>,
 ) -> Result<Outcome> {
     let tools = !job.tools.is_empty();
+    let updates = job
+        .packages
+        .iter()
+        .filter_map(|package| Some((package.name.clone(), package.to.clone()?)))
+        .collect();
     let opts = super::upgrade_pr::PrOptions {
         branch: Some(job.branch),
         base: ctx.args.base.clone(),
@@ -881,6 +902,8 @@ async fn publish_job(
         upgrades: job.upgrades,
         unplanned,
         retire,
+        carries,
+        updates,
         group: Some(name.to_string()),
     };
     if !tools {

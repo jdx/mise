@@ -617,6 +617,8 @@ impl Upgrade {
                 tools: true,
                 upgrades,
                 retire: false,
+                carries: vec![],
+                updates: vec![],
                 unplanned: false,
                 group: None,
             };
