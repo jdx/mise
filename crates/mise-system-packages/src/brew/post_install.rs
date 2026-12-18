@@ -27,6 +27,18 @@ impl std::fmt::Display for Unsupported {
 
 impl std::error::Error for Unsupported {}
 
+/// `killall` or `pkill` found no process to signal
+#[derive(Debug)]
+struct NoMatch;
+
+impl std::fmt::Display for NoMatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no matching process")
+    }
+}
+
+impl std::error::Error for NoMatch {}
+
 fn unsupported<T>(what: impl Into<String>) -> Result<T> {
     Err(Unsupported(what.into()).into())
 }
@@ -454,11 +466,23 @@ impl Context<'_> {
                 if sudo {
                     mise_ui::sudo::run(command, args, &[])
                 } else {
-                    let mut runner = mise_util::cmd::CmdLineRunner::new(command);
-                    for arg in args {
-                        runner = runner.arg(arg);
+                    // capture output so the "nothing matched" diagnostic stays quiet
+                    let output = std::process::Command::new(command)
+                        .args(args)
+                        .stdin(std::process::Stdio::null())
+                        .output()
+                        .wrap_err_with(|| format!("failed to run {command}"))?;
+                    if output.status.success() {
+                        Ok(())
+                    } else if output.status.code() == Some(1) {
+                        Err(NoMatch.into())
+                    } else {
+                        bail!(
+                            "{command} exited with {}: {}",
+                            output.status,
+                            String::from_utf8_lossy(&output.stderr).trim()
+                        )
                     }
-                    runner.raw(true).execute()
                 }
             },
             std::thread::sleep,
@@ -507,28 +531,35 @@ impl Context<'_> {
                 Ok(()) => return Ok(()),
                 Err(err) => last_error = Some(err),
             }
+            if sudo
+                && attempt + 1 < attempts
+                && let Some(err) = &last_error
+            {
+                warn!(
+                    "brew:{}: `terminate_process` {command} failed: {err:#}",
+                    self.name
+                );
+            }
             if attempt + 1 < attempts {
                 sleep(std::time::Duration::from_secs(1));
             }
         }
-        if let Some(message) = step.get("failure_message").and_then(Value::as_str) {
-            warn!("{}", self.expand(message)?);
-        } else if !must_succeed
-            && let Some(err) = &last_error
-            // killall and pkill exit nonzero when nothing matches, which is the
-            // normal case, so only a command that could not run is worth a
-            // warning. Under sudo the status is the elevator's too (a refused
-            // password, say), so every failure is reported there.
-            && (sudo || !matches!(
-                err.downcast_ref::<mise_util::errors::ProcessError>(),
-                Some(mise_util::errors::ProcessError::ScriptFailed(_, Some(status), _))
-                    if status.code().is_some()
-            ))
-        {
-            warn!(
-                "brew:{}: `terminate_process` {command} failed: {err:#}",
-                self.name
-            );
+        // killall and pkill exit 1 when nothing matches, which just means the
+        // process is not running. Under sudo the status is the elevator's too
+        // (a refused password, say), so every failure is reported there.
+        let quiet = !sudo
+            && last_error
+                .as_ref()
+                .is_some_and(|err| err.downcast_ref::<NoMatch>().is_some());
+        if !quiet {
+            if let Some(message) = step.get("failure_message").and_then(Value::as_str) {
+                warn!("{}", self.expand(message)?);
+            } else if !must_succeed && let Some(err) = &last_error {
+                warn!(
+                    "brew:{}: `terminate_process` {command} failed: {err:#}",
+                    self.name
+                );
+            }
         }
         if must_succeed {
             return Err(last_error.unwrap_or_else(|| eyre!("failed to terminate process")));
@@ -1105,6 +1136,13 @@ mod tests {
         // retries until it succeeds, sleeping between tries
         run_with(json!({"name": "a", "attempts": 3}), 2).unwrap();
         assert_eq!((calls.borrow().len(), sleeps.get()), (3, 2));
+        // a no-match is a normal outcome and still not an error
+        c.terminate_process_with(
+            &json!({"name": "a", "failure_message": "gone"}),
+            |_, _, _| Err(NoMatch.into()),
+            |_| {},
+        )
+        .unwrap();
         // exhausted attempts only warn unless must_succeed
         run_with(json!({"name": "a", "attempts": 2}), 9).unwrap();
         assert_eq!((calls.borrow().len(), sleeps.get()), (2, 1));
