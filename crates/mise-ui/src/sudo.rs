@@ -358,7 +358,13 @@ fn build_argv(
     let is_run0 = flag == Some("--no-ask-password");
     // sudo has been probed with `sudo -n true` when unattended; without
     // prompts the real command must not ask either, not even through askpass
-    let flag = flag.or_else(|| (is_sudo(&elevator) && prompts_disabled()).then_some("-n"));
+    // `prompt = false` is the same promise for a command that runs on a terminal: sudo
+    // gets `-n` unless askpass answers, so a command-specific password rule fails at once
+    let no_prompt = prompts_disabled() || mise_util::env::prompts_disabled();
+    let flag = flag.or_else(|| {
+        (is_sudo(&elevator) && no_prompt && !(askpass_configured() && !prompts_disabled()))
+            .then_some("-n")
+    });
     let askpass =
         noninteractive && is_sudo(&elevator) && !prompts_disabled() && askpass_configured();
     let mut argv = vec![elevator];
@@ -812,6 +818,9 @@ fn check_elevation(elevator: &str, manual_hint: &str, root_hint: &str) -> Result
         let ok = if is_sudo(elevator) {
             // `-A` is added to the command itself; the helper answers there
             askpass_configured()
+                // with `prompt = false` the command itself runs under `-n` and says whether
+                // it needs a password; a rule may allow it without allowing `true`
+                || mise_util::env::prompts_disabled()
                 || Command::new(elevator)
                     .args(["-n", "true"])
                     .stdin(Stdio::null())
