@@ -110,9 +110,10 @@ pub(super) struct DepsUpgrade {
     /// it does not own are left out. The tools it runs do not see GitHub token
     /// variables. The checkout is left as it was.
     ///
-    /// A later run force-pushes the branch and updates the pull request, or
-    /// closes it once there is nothing left to update. A branch with commits
-    /// mise did not make is left alone.
+    /// A later run force-pushes the branch and updates the pull request. A run
+    /// that changes nothing closes the pull request mise opened once every
+    /// file its commit changed is the same in the checkout. A branch whose tip
+    /// is not mise's own commit is left alone until it is deleted.
     ///
     /// Needs a clean working tree and a GitHub token, as `mise upgrade --pr`
     /// does. Experimental.
@@ -293,8 +294,12 @@ impl DepsUpgrade {
             for change in &plan.changes {
                 miseprintln!("{change}");
             }
-            if plan.changes.is_empty() || self.dry_run {
+            if self.dry_run {
                 return Ok(None);
+            }
+            if plan.changes.is_empty() {
+                // A pull request run still looks for its stale pull request.
+                return Ok(self.pr.then(Upgrades::default));
             }
             let lock = upgrades.locks.remove(0);
             return Ok(Some(Upgrades {

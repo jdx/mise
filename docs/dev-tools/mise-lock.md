@@ -306,12 +306,17 @@ the upgrade lives on the branch, and the versions upgraded from stay installed.
   `mise upgrade --bump --pr --pr-branch mise/upgrade-node node`.
 - **Later runs update it.** A run that finds an open pull request from the same
   branch to the same base force-pushes the branch and replaces the title and
-  description instead of opening another. Once the base branch has everything
-  the pull request upgraded, the next run closes it with a comment.
-- **Your commits stay.** mise marks its commit with a `Mise-Upgrade-Branch`
-  trailer. If the branch tip is a commit mise did not make, for example a fix
-  you pushed, mise warns and leaves the branch and its pull request alone.
-  Merge or close the pull request, or delete the branch, to let mise update it
+  description instead of opening another. A pull request someone else opened
+  from the branch keeps its title and description.
+- **Stale ones close.** When a run changes nothing and every file mise's
+  commit on the branch changed is already the same in the checkout, mise closes
+  the pull request it opened and comments why. A narrower run, such as one
+  that names a single tool, leaves a pull request with other updates open.
+- **Your commits stay.** mise marks its commit with `Mise-Upgrade-Branch` and
+  `Mise-Upgrade-Tree` trailers. If the branch tip is not that commit, for
+  example a fix you pushed or an amended commit, mise warns and leaves the
+  branch and its pull request alone. Closing the pull request is not enough:
+  keep what you need from the branch, then delete it to let mise update it
   again. The push itself is leased on the tip mise checked, so a commit pushed
   during the run is not overwritten either.
 - **Which versions.** Only tools from the project's config are upgraded, as with

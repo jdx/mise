@@ -29,7 +29,6 @@ LOG = sys.argv[1]
 GIT_ROOT = sys.argv[2]
 PULLS = []
 API = "/api/v3/repos/acme/app/pulls"
-COMMITS = "/api/v3/repos/acme/app/commits/"
 ISSUES = "/api/v3/repos/acme/app/issues/"
 
 
@@ -96,15 +95,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def commit(self):
-        sha = self.path[len(COMMITS):]
-        message = subprocess.run(
-            ["git", "-C", os.path.join(GIT_ROOT, "acme/app.git"), "log", "-1", "--format=%B", sha],
-            capture_output=True,
-            text=True,
-        ).stdout
-        self.send(200, {"sha": sha, "commit": {"message": message}})
-
     def do_GET(self):
         if self.path.startswith("/acme/app.git/"):
             return self.git()
@@ -112,12 +102,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path.startswith(API + "?"):
             query = urllib.parse.parse_qs(self.path.partition("?")[2])
             head = query["head"][0].partition(":")[2]
+            base = query.get("base", [None])[0]
             return self.send(200, [
                 p for p in PULLS
-                if p["state"] == "open" and p["head"] == head and p["base"] == query["base"][0]
+                if p["state"] == "open" and p["head"] == head and base in (None, p["base"])
             ])
-        if self.path.startswith(COMMITS):
-            return self.commit()
         self.send(404, {"message": "Not Found"})
 
     def do_POST(self):
