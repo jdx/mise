@@ -726,15 +726,27 @@ async fn keep_receipt_off_path<B: Backend + ?Sized>(
     let Ok(entries) = std::fs::read_dir(&install_path) else {
         return;
     };
-    let executables = entries
+    let visible = entries
         .flatten()
         .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+        .collect::<Vec<_>>();
+    let executables = visible
+        .iter()
         .filter(|entry| {
             let path = entry.path();
             path.is_file() && file::is_executable(&path)
         })
         .collect::<Vec<_>>();
-    if executables.is_empty() {
+    // A program that looks for files beside itself (`$(dirname "$0")/lib`) would
+    // not find them from `.mise-bins`, so only an install that is nothing but
+    // executables is redirected.
+    if executables.is_empty() || executables.len() != visible.len() {
+        return;
+    }
+    // The marker is created, never written through: a file or link already there
+    // belongs to the artifact.
+    let marker = install_path.join(install_tree::GENERATED_BINS);
+    if std::fs::symlink_metadata(&marker).is_ok() {
         return;
     }
     let linked = file::create_dir_all(&bins_dir).is_ok()
@@ -748,13 +760,17 @@ async fn keep_receipt_off_path<B: Backend + ?Sized>(
             .is_ok_and(|paths| paths.len() == 1 && same(&paths[0], &bins_dir));
     // Marked, so the install-tree digest leaves this directory out: unpacking the
     // artifact for `mise lock` does not make it.
-    if !used
-        || file::write(
-            install_path.join(install_tree::GENERATED_BINS),
-            install_tree::GENERATED_BINS_TOKEN,
-        )
-        .is_err()
-    {
+    let marked = used
+        && std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&marker)
+            .and_then(|mut f| {
+                std::io::Write::write_all(&mut f, install_tree::GENERATED_BINS_TOKEN.as_bytes())
+            })
+            .is_ok();
+    if !marked {
+        let _ = std::fs::remove_file(&marker);
         let _ = file::remove_all(&bins_dir);
     }
 }
