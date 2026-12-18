@@ -305,6 +305,7 @@ mod tests {
                 update: true,
                 ask: false,
             },
+            None,
         );
         assert_eq!(
             args,
