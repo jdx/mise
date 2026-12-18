@@ -94,8 +94,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path.startswith(API + "?"):
             query = urllib.parse.parse_qs(self.path.partition("?")[2])
             head = query["head"][0].partition(":")[2]
+            base = query.get("base", [None])[0]
             return self.send(
-                200, [p for p in PULLS if p["state"] == "open" and p["head"] == head]
+                200,
+                [
+                    p
+                    for p in PULLS
+                    if p["state"] == "open"
+                    and p["head"] == head
+                    and base in (None, p["base"]["ref"])
+                ],
             )
         self.send(404, {"message": "Not Found"})
 
@@ -106,7 +114,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path != API:
             return self.send(404, {"message": "Not Found"})
         number = len(PULLS) + 1
-        pull = dict(body, number=number, state="open")
+        pull = dict(body, number=number, state="open", base={"ref": body["base"]})
         pull["html_url"] = f"https://github.example/acme/app/pull/{number}"
         PULLS.append(pull)
         self.send(201, pull)
@@ -153,8 +161,13 @@ cat >bin/jactionlint <<'SH'
 #!/bin/sh
 set -eu
 test "$1" = update
-# The token that publishes the pull request is not passed to it.
+# The token that publishes the pull request is not passed to it, and on Linux
+# it cannot read it from mise's environment either.
 test -z "${GITHUB_TOKEN:-}${MISE_GITHUB_TOKEN:-}"
+if [ -r /proc/self/environ ] && [ "$(id -u)" != 0 ] && cat "/proc/$PPID/environ" >/dev/null 2>&1; then
+  echo "read mise's environment" >&2
+  exit 3
+fi
 sed 's/@v1.2$/@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb # v1.3/' .github/workflows/ci.yaml >tmp
 mv tmp .github/workflows/ci.yaml
 echo '[]'
@@ -188,16 +201,12 @@ assert "cat README.md" "readme"
 assert_not_contains "cat $API_LOG" '"POST"'
 assert_fail "git -C $REMOTE rev-parse --verify -q refs/heads/mise/deps-hex"
 
-# Also when the index hides the change, and a hidden change from before stops
-# the run before anything is updated.
+# A file the index marks assume-unchanged hides its changes from git status,
+# so the run stops before it updates anything.
 git update-index --assume-unchanged README.md
-assert_fail_contains "EDIT_README=1 mise deps upgrade hex --pr" "README.md changed"
-assert "cat README.md" "readme"
-echo local >>README.md
-assert_fail_contains "mise deps upgrade hex --pr" "README.md differs from HEAD, but the index hides it"
+assert_fail_contains "mise deps upgrade hex --pr" "assume-unchanged"
 assert "cat mix.lock" "start"
 git update-index --no-assume-unchanged README.md
-git checkout -q README.md
 
 # So does one the verify task makes.
 assert_fail_contains "mise deps upgrade hex --pr --pr-verify edit-readme" "README.md changed during verification"
@@ -224,6 +233,11 @@ assert_contains "grep '\"POST\"' $API_LOG" 'Opened by `mise deps upgrade --pr`'
 assert_contains "mise deps upgrade github-actions --pr --pr-title 'chore(deps): update actions'" "https://github.example/acme/app/pull/1"
 assert "grep -c '\"POST\"' $API_LOG" "1"
 assert_contains "grep '\"PATCH\"' $API_LOG" '"title": "chore(deps): update actions"'
+
+# The branch of an open pull request against another base is left alone.
+tip=$(git -C "$REMOTE" rev-parse mise/deps-github-actions)
+assert_fail_contains "mise deps upgrade github-actions --pr --pr-base release" "already has a pull request against main"
+assert "git -C $REMOTE rev-parse mise/deps-github-actions" "$tip"
 
 # A custom provider opens its own pull request with only its listed files.
 # A new file it does not own, even a lockfile, stays out and is removed.
