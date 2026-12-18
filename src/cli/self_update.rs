@@ -1181,7 +1181,9 @@ impl SelfUpdate {
         progress: &dyn crate::ui::progress_report::SingleReport,
     ) -> Result<()> {
         use tokio::io::AsyncWriteExt;
-        let mut response = Self::get_checked(client, url, headers.clone()).await?;
+        // No `get_checked` here: the caller's retry loop owns retries.
+        let mut response = client.get(url).headers(headers.clone()).send().await?;
+        crate::http::check_status(&response)?;
         if let Some(length) = response.content_length() {
             progress.set_length(length);
         }
