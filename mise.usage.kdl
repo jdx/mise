@@ -6758,7 +6758,7 @@ Commit the update to a branch and open a GitHub pull request for it
 
 Works with every provider, and with --bump and --package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests --bump edits, or the workflows and Dockerfiles docker and github-actions edit) to the `mise/deps-<provider>` branch, or `mise/deps` without a provider (`--pr-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`--pr-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The tools it runs do not see GitHub token variables. The checkout is left as it was.
 
-A later run force-pushes the branch and updates the pull request. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch. A branch whose tip is not mise's own commit is left alone until it is deleted.
+A later run force-pushes the branch and updates the pull request. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch. A branch whose tip is not mise's own commit, such as an amend with changed files, is left alone until it is deleted.
 
 Needs a clean working tree and a GitHub token, as `mise upgrade --pr` does. Experimental.
 """#
@@ -9612,7 +9612,7 @@ Commit the upgrade to a branch and open a GitHub pull request for it
 
 Upgrades as usual, then commits what changed in the project's config files and lockfiles to the `mise/upgrade` branch (`--pr-branch`), pushes it to the `origin` remote, and opens a pull request against the current branch (`--pr-base`). The description lists each tool's old and new version, a link to the release notes where the backend knows one, and the advisories `mise audit` reports for the old version but not the new.
 
-All upgrades go into one pull request. A later run force-pushes the same branch and rewrites the open pull request instead of opening another. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch. A branch whose tip is not mise's own commit, such as a fix someone pushed or an amended commit, is left alone until it is deleted. Only project config is upgraded, as with `--no-global`, and the versions upgraded from stay installed: the checkout is left as it was, and the upgrade lives on the branch.
+All upgrades go into one pull request. A later run force-pushes the same branch and rewrites the open pull request instead of opening another. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch. A branch whose tip is not mise's own commit, such as a fix someone pushed or an amended commit with changed files, is left alone until it is deleted. An amend that changes only the message is replaced. Only project config is upgraded, as with `--no-global`, and the versions upgraded from stay installed: the checkout is left as it was, and the upgrade lives on the branch.
 
 Needs a clean working tree and a GitHub token (see https://mise.jdx.dev/dev-tools/github-tokens.html). Experimental.
 """#

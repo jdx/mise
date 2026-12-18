@@ -106,6 +106,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     and base in (None, p["base"]["ref"])
                 ],
             )
+        if self.path.startswith(API + "/"):
+            pull = PULLS[int(self.path.rsplit("/", 1)[1]) - 1]
+            base = pull["base"]["ref"] if isinstance(pull["base"], dict) else pull["base"]
+            count = subprocess.run(
+                ["git", "-C", f"{GIT_ROOT}/acme/app.git", "rev-list", "--count", f"refs/heads/{base}..refs/heads/{pull['head']}"],
+                capture_output=True, text=True,
+            ).stdout.strip()
+            return self.send(200, dict(pull, commits=int(count or 0)))
         self.send(404, {"message": "Not Found"})
 
     def do_POST(self):
@@ -351,3 +359,14 @@ git commit -qam "bumped"
 git push -q "$REMOTE" HEAD:main
 assert_contains "mise --cd bump deps upgrade npm --bump --minimum-release-age 2021-06-01 --pr 2>&1" "closing pull request #3"
 assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '/pulls/3'
+
+# A pull request made from a checkout ahead of its base also carries those
+# commits, so it stays open even once mise's own change is on the base.
+echo old >mix.lock
+echo ahead >>README.md
+git commit -qam "not on main"
+assert_contains "mise deps upgrade hex --pr --pr-branch mise/deps-ahead" "https://github.example/acme/app/pull/4"
+git fetch -q "$REMOTE" main
+git reset -q --hard FETCH_HEAD
+assert_contains "mise deps upgrade hex --pr --pr-branch mise/deps-ahead 2>&1" "commits besides mise's"
+assert_not_contains "grep '\"PATCH\"' $API_LOG" '/pulls/4'

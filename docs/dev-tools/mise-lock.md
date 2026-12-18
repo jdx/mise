@@ -311,11 +311,13 @@ the upgrade lives on the branch, and the versions upgraded from stay installed.
 - **Stale ones close.** When a run changes nothing and every file mise's
   commit on the branch changed is already the same on the base branch, mise
   closes the pull request it opened and comments why. A narrower run, such as one
-  that names a single tool, leaves a pull request with other updates open.
+  that names a single tool, leaves a pull request with other updates open, and
+  so does one whose pull request also carries commits the base does not have.
 - **Your commits stay.** mise marks its commit with `Mise-Upgrade-Branch` and
   `Mise-Upgrade-Tree` trailers. If the branch tip is not that commit, for
-  example a fix you pushed or an amended commit, mise warns and leaves the
-  branch and its pull request alone. Closing the pull request is not enough:
+  example a fix you pushed or an amended commit with changed files, mise warns
+  and leaves the branch and its pull request alone. An amend that changes only
+  the message keeps mise's files, so the next run replaces it. Closing the pull request is not enough:
   keep what you need from the branch, then delete it to let mise update it
   again. The push itself is leased on the tip mise checked, so a commit pushed
   during the run is not overwritten either.

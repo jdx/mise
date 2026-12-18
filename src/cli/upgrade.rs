@@ -252,7 +252,8 @@ pub(crate) struct Upgrade {
     /// A run that changes nothing closes the pull request mise opened once
     /// every file its commit changed is the same on the base branch. A branch
     /// whose tip is not mise's own commit, such as a fix someone pushed or an
-    /// amended commit, is left alone until it is deleted.
+    /// amended commit with changed files, is left alone until it is deleted.
+    /// An amend that changes only the message is replaced.
     /// Only project config is upgraded, as with `--no-global`, and the
     /// versions upgraded from stay installed: the checkout is left as it was,
     /// and the upgrade lives on the branch.

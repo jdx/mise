@@ -107,6 +107,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 p for p in PULLS
                 if p["state"] == "open" and p["head"] == head and base in (None, p["base"])
             ])
+        if self.path.startswith(API + "/"):
+            pull = PULLS[int(self.path.rsplit("/", 1)[1]) - 1]
+            base = pull["base"]["ref"] if isinstance(pull["base"], dict) else pull["base"]
+            count = subprocess.run(
+                ["git", "-C", f"{GIT_ROOT}/acme/app.git", "rev-list", "--count", f"refs/heads/{base}..refs/heads/{pull['head']}"],
+                capture_output=True, text=True,
+            ).stdout.strip()
+            return self.send(200, dict(pull, commits=int(count or 0)))
         self.send(404, {"message": "Not Found"})
 
     def do_POST(self):

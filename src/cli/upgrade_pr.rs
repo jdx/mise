@@ -751,7 +751,7 @@ where
     // Someone else's commits on the branch are theirs: leave them, and the
     // pull request, alone rather than force-push over them.
     let tip = match git.remote_tip(repo, &target.branch)? {
-        Some(_) => Some(git.fetch_tip(repo, &target.branch)?),
+        Some(sha) => Some(git.fetch_tip(repo, &target.branch, &sha)?),
         None => None,
     };
     if let Some(tip) = &tip
@@ -763,6 +763,12 @@ where
         );
         return Ok(None);
     }
+    // What mise's commit changed, read now: fetching the base into a shallow
+    // checkout can cut off the commit's parent.
+    let tip_files = match &tip {
+        Some(tip) => git.changed_by(tip)?,
+        None => vec![],
+    };
     run.await?;
     // A project manifest can itself be a mise config (for example, a
     // custom pyproject.toml). Keep the tool bump but reject subsequent
@@ -883,26 +889,50 @@ where
         // checkout may be ahead of the base.
         if let Some(tip) = &tip {
             let base = match git.remote_tip(repo, &target.base)? {
-                Some(_) => git.fetch_tip(repo, &target.base)?,
+                Some(sha) => git.fetch_tip(repo, &target.base, &sha)?,
                 None => String::new(),
             };
-            if base.is_empty() || !git.landed(tip, &base)? {
+            let landed = !base.is_empty() && git.landed(&tip_files, tip, &base)?;
+            if !landed {
                 info!(
                     "{} still has updates that are not on {}, so its pull request stays open",
                     target.branch, target.base
                 );
-            } else if git.remote_tip(repo, &target.branch)?.as_ref() == Some(tip)
-                && let Some(pull) = repo.open_pull(&target.branch, &target.base).await?
-                && pull.is_mise()
+            }
+            let pull = match landed {
+                true => repo
+                    .open_pull(&target.branch, &target.base)
+                    .await?
+                    .filter(PullRequest::is_mise),
+                false => None,
+            };
+            // More than mise's commit means the pull request also carries
+            // commits from the checkout it was made in that the base lacks.
+            let pull = match pull {
+                Some(pull) if repo.commit_count(pull.number).await? != 1 => {
+                    info!(
+                        "pull request #{} has commits besides mise's that are not on {}, so it stays open",
+                        pull.number, target.base
+                    );
+                    None
+                }
+                pull => pull,
+            };
+            let unchanged = |git: &GitRepo| -> Result<bool> {
+                Ok(git.remote_tip(repo, &target.branch)?.as_ref() == Some(tip)
+                    && git.remote_tip(repo, &target.base)?.as_deref() == Some(base.as_str()))
+            };
+            if let Some(pull) = pull
+                && unchanged(git)?
             {
                 info!(
                     "closing pull request #{}, which has nothing left to update",
                     pull.number
                 );
                 repo.set_state(pull.number, "closed").await?;
-                // GitHub cannot make the close depend on the branch tip, so
+                // GitHub cannot make the close depend on the branch tips, so
                 // look again: a commit pushed meanwhile reopens it.
-                if git.remote_tip(repo, &target.branch)?.as_ref() == Some(tip) {
+                if unchanged(git)? {
                     let body = CLOSE_COMMENT
                         .replace("{base}", &target.base)
                         .replace("{commit}", &base);
@@ -1779,6 +1809,17 @@ impl GithubRepo {
         Ok(open.into_iter().next())
     }
 
+    /// How many commits pull request `number` has.
+    async fn commit_count(&self, number: u64) -> Result<u64> {
+        #[derive(Deserialize)]
+        struct Commits {
+            commits: u64,
+        }
+        let url = self.url(&format!("pulls/{number}"))?;
+        let pull: Commits = self.request(Method::GET, url, None).await?;
+        Ok(pull.commits)
+    }
+
     /// Closes or reopens pull request `number`.
     async fn set_state(&self, number: u64, state: &str) -> Result<()> {
         let url = self.url(&format!("pulls/{number}"))?;
@@ -2127,6 +2168,18 @@ impl GitRepo {
     fn check_push_urls(&self, repo: &GithubRepo) -> Result<()> {
         // `git push origin` force-pushes to every push URL, so each has to be the
         // repository the pull request is opened in.
+        // The fetch URL has to stay the same too: a fetched base decides
+        // whether to close a pull request there.
+        let fetch = self.git(&["remote", "get-url", REMOTE])?;
+        if !GithubRepo::from_remote_url(&fetch).is_ok_and(|fetched| fetched.same_repository(repo)) {
+            bail!(
+                "the {REMOTE} remote now fetches from {}, not {}/{} on {}, so no pull request was changed",
+                mise_util::redactions::redact_url_userinfo_in_arg(&fetch),
+                repo.owner,
+                repo.name,
+                repo.host
+            );
+        }
         for url in self.push_urls(REMOTE)? {
             if !GithubRepo::from_remote_url(&url).is_ok_and(|pushed| pushed.same_repository(repo)) {
                 bail!(
@@ -2159,9 +2212,10 @@ impl GitRepo {
         Ok(cmd)
     }
 
-    /// Fetches `branch` and returns the commit it points at. A shallow
-    /// checkout gets the commit's parent too, to see what it changed.
-    fn fetch_tip(&self, repo: &GithubRepo, branch: &str) -> Result<String> {
+    /// Fetches `branch`, which the remote had at `expected`, and returns that
+    /// commit. A shallow checkout gets the commit's parent too, to see what
+    /// it changed.
+    fn fetch_tip(&self, repo: &GithubRepo, branch: &str, expected: &str) -> Result<String> {
         let shallow = self.git(&["rev-parse", "--is-shallow-repository"])? == "true";
         let mut cmd = self.remote_cmd(repo)?;
         cmd.args(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules"]);
@@ -2170,7 +2224,26 @@ impl GitRepo {
         }
         cmd.args([REMOTE, &format!("refs/heads/{branch}")]);
         self.read(cmd, None)?;
-        self.git(&["rev-parse", "--verify", "FETCH_HEAD^{commit}"])
+        // FETCH_HEAD is shared with any other fetch in the checkout, and the
+        // branch may have moved since it was listed.
+        let fetched = self.git(&["rev-parse", "--verify", "FETCH_HEAD^{commit}"])?;
+        if fetched != expected {
+            bail!("{branch} changed while mise was reading it; run again");
+        }
+        Ok(fetched)
+    }
+
+    /// The files mise's commit `tip` changed.
+    fn changed_by(&self, tip: &str) -> Result<Vec<String>> {
+        let changed = self.git(&[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            &format!("{tip}^"),
+            tip,
+        ])?;
+        Ok(changed.split_terminator('\0').map(str::to_string).collect())
     }
 
     /// Whether `tip` is a commit mise made for `branch`: one parent, and the
@@ -2185,18 +2258,9 @@ impl GitRepo {
         Ok(ids.count() == 1 && has_trailers(message, branch, tree))
     }
 
-    /// Whether every file mise's commit `tip` changed is already the same
-    /// in `base`.
-    fn landed(&self, tip: &str, base: &str) -> Result<bool> {
-        let changed = self.git(&[
-            "diff",
-            "--name-only",
-            "--no-renames",
-            "-z",
-            &format!("{tip}^"),
-            tip,
-        ])?;
-        let files = changed.split_terminator('\0').collect_vec();
+    /// Whether `files`, which mise's commit `tip` changed, are already the
+    /// same in `base`.
+    fn landed(&self, files: &[String], tip: &str, base: &str) -> Result<bool> {
         if files.is_empty() {
             return Ok(true);
         }
@@ -2210,7 +2274,7 @@ impl GitRepo {
             tip,
             "--",
         ])
-        .args(&files);
+        .args(files);
         let shown = format!("{cmd:?}");
         match cmd.output()?.status.code() {
             Some(0) => Ok(true),
