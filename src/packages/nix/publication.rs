@@ -5,6 +5,7 @@ use super::{
     GROUP_ID_LEN, Installation, NixGroup, OBJECTS, Receipt, discover, group_id, has_group_marker,
     inspect, read_receipt, receipt_path,
 };
+use crate::config::settings::SettingsExt;
 use crate::{backend::nix_backend::gc, file, lock_file::LockFile};
 use eyre::{Result, WrapErr, ensure, eyre};
 use mise_pkg::nix::nixpkgs::{self, Output};
@@ -263,10 +264,15 @@ pub(super) fn materialize<R: Read>(
             .tempdir_in(parent)
     })?;
     let registry = gc::registry(store)?;
-    // Reuse narinfos from an earlier install of this group so a repair can
-    // run offline when the store still has every object.
+    // Offline, reuse the signed narinfos saved by an earlier install of this
+    // group, so a repair works when the store still has every object. Online,
+    // fetch them again. The client checks their signatures either way.
     let metadata = infos_path(&receipt_path)?;
-    let mut infos = gc::load_infos(&metadata)?;
+    let mut infos = if crate::config::Settings::get().offline() {
+        gc::load_infos(&metadata)?
+    } else {
+        gc::Infos::new()
+    };
     let mut guards = Vec::new();
     for output in outputs {
         guards.push(gc::install(
