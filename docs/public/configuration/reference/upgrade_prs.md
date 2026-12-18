@@ -22,3 +22,43 @@ groups that split `mise upgrade --pr` into one pull request each.
 - `upgrade_prs.groups.<key>.exclude_paths` (`string[]`): project-relative files or directories the docker provider skips.
 - `upgrade_prs.groups.<key>.verify` (`string`): a task to run after upgrading; the group opens no pull request if it fails.
 - `upgrade_prs.groups.<key>.<key>` (`string[]`)
+
+## Examples
+
+### `upgrade_prs`
+
+```toml
+[upgrade_prs]
+minimum_release_age = "7d"
+
+[upgrade_prs.groups.tools]
+tools = ["*"]
+
+[upgrade_prs.groups.cargo]
+cargo = ["*"]
+bump = true
+breaking = "separate"
+```
+
+### `upgrade_prs.groups`
+
+```toml
+# The aube tool and its crates in one pull request, every other crate in another
+[upgrade_prs.groups.aube]
+tools = ["aube"]
+cargo = ["aube", "aube-*"]
+bump = true
+
+[upgrade_prs.groups.cargo]
+cargo = ["*"]
+bump = true
+```
+
+### `upgrade_prs.groups.<key>`
+
+```toml
+[upgrade_prs.groups.node-major]
+tools = ["node"]
+bump = true
+verify = "test"
+```

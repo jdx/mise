@@ -260,6 +260,16 @@ export const values: Record<string, string> = {
   "plugins.<name>": '"https://github.com/my-org/asdf-my-tool"',
   "secrets.fnox.profile": '"production"',
 
+  // ---------------------------------------------------------------- upgrade pull requests
+  "upgrade_prs.minimum_release_age": '"7d"',
+  "upgrade_prs.groups.<key>.tools": '["node", "python"]',
+  "upgrade_prs.groups.<key>.exclude_tools": '["node"]',
+  "upgrade_prs.groups.<key>.minimum_release_age": '"0s"',
+  "upgrade_prs.groups.<key>.age_exclude": '["serde"]',
+  "upgrade_prs.groups.<key>.exclude_paths": '["benchmarks/Dockerfile"]',
+  "upgrade_prs.groups.<key>.verify": '"test"',
+  "upgrade_prs.groups.<key>.<key>": '["serde", "serde_*"]',
+
   // ---------------------------------------------------------------- monorepo
   "monorepo.path_aliases.<key>": '"projects/frontend"',
   "monorepo.lockfile": "true",
