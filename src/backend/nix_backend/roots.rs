@@ -64,6 +64,19 @@ fn check_locked_directory(directory: &File, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Relocated store paths must fit below the root, so a long home directory
+/// can leave too few bytes for the shortest store path in a closure.
+pub(crate) fn hint_short_root(err: eyre::Report, root: &Path) -> eyre::Report {
+    if format!("{err:#}").contains("prefix cannot fit") {
+        err.wrap_err(format!(
+            "the Nix root {} is too long for this closure. Set MISE_NIX_ROOT to a short private directory",
+            root.display()
+        ))
+    } else {
+        err
+    }
+}
+
 mod collection;
 pub(super) use collection::automatic;
 mod removal;
