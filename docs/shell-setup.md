@@ -69,17 +69,17 @@ set -Ux MISE_FISH_AUTO_ACTIVATE 0
 
 `$PROFILE.CurrentUserAllHosts` is the profile of the current user that every
 PowerShell host loads (the console, VS Code, the ISE). This creates it if it does
-not exist and adds the activation line once:
+not exist and adds the activation line:
 
 ```powershell
 if (-not (Test-Path $PROFILE.CurrentUserAllHosts)) {
     New-Item -ItemType File -Path $PROFILE.CurrentUserAllHosts -Force | Out-Null
 }
-$activation = '(&mise activate pwsh) | Out-String | Invoke-Expression'
-if (-not (Select-String -Path $PROFILE.CurrentUserAllHosts -Pattern '^\s*\(&mise activate pwsh\)' -Quiet)) {
-    Add-Content $PROFILE.CurrentUserAllHosts "`n$activation"
-}
+Add-Content $PROFILE.CurrentUserAllHosts "`n(&mise activate pwsh) | Out-String | Invoke-Expression"
 ```
+
+Run this once: it appends the line every time, so check the profile before
+running it again.
 
 If you added the activation line to `$PROFILE` earlier, remove it from there so
 mise is not activated twice.
