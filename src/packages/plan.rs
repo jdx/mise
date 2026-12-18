@@ -1,10 +1,9 @@
-use super::{NativeLock, Scope, ensure_enabled};
+use super::{NativeLock, Scope, ensure_enabled, provider};
 use crate::config::{Config, SettingsExt};
 use crate::lock_file::LockFile;
 use crate::lockfile::Lockfile;
 use crate::platform::Platform;
 use eyre::{Result, ensure};
-use rattler_conda_types::RepoDataRecord;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -24,9 +23,13 @@ pub enum Mode {
 pub struct Change {
     pub scope: Scope,
     pub before: Option<NativeLock>,
-    pub after: Option<NativeLock>,
-    #[cfg(unix)]
-    records: Vec<RepoDataRecord>,
+    resolution: Option<provider::Resolution>,
+}
+
+impl Change {
+    pub fn after(&self) -> Option<&NativeLock> {
+        self.resolution.as_ref().map(|resolved| &resolved.pin)
+    }
 }
 
 #[derive(Default)]
@@ -111,7 +114,7 @@ impl Plan {
             ensure_enabled()?;
             let file = views.read(config, &scope.path)?;
             let before = scope.locked(file).cloned();
-            let (after, records) = if scope.roots.is_empty()
+            let resolution = if scope.roots.is_empty()
                 || (mode == Mode::Remove && scope.unavailable_provider().is_some())
             {
                 ensure!(
@@ -119,7 +122,7 @@ impl Plan {
                     "locked native package group {} changed",
                     scope.id
                 );
-                (None, Vec::new())
+                None
             } else {
                 let locked = match mode {
                     Mode::Locked => Some(scope.matching(file)?),
@@ -132,35 +135,28 @@ impl Plan {
                 let locked = match locked {
                     Some(pin)
                         if matches!(mode, Mode::Sync | Mode::Remove)
-                            && !super::conda::same_channel(&pin.group)? =>
+                            && !pin.group.compatible_source()? =>
                     {
                         None
                     }
                     other => other,
                 };
-                let (group, records) = resolve(&scope, locked, before_date).await?;
-                (
-                    Some(NativeLock {
-                        roots: scope.roots.clone(),
-                        group,
-                    }),
-                    records,
+                Some(
+                    provider::resolve(&scope.roots, locked.map(|pin| &pin.group), before_date)
+                        .await?,
                 )
             };
-            ensure!(
-                mode != Mode::Locked || before == after,
-                "locked native package group {} changed",
-                scope.id
-            );
-            #[cfg(not(unix))]
-            let _ = records;
-            changes.push(Change {
+            let change = Change {
                 scope,
                 before,
-                after,
-                #[cfg(unix)]
-                records,
-            });
+                resolution,
+            };
+            ensure!(
+                mode != Mode::Locked || change.before.as_ref() == change.after(),
+                "locked native package group {} changed",
+                change.scope.id
+            );
+            changes.push(change);
         }
         Ok(self)
     }
@@ -168,9 +164,8 @@ impl Plan {
     pub async fn install(&self) -> Result<()> {
         #[cfg(unix)]
         for change in &self.changes {
-            if let Some(pin) = &change.after {
-                super::conda::install(&pin.group, &super::requests(&pin.roots)?, &change.records)
-                    .await?;
+            if let Some(group) = &change.resolution {
+                group.install().await?;
             }
         }
         Ok(())
@@ -178,12 +173,12 @@ impl Plan {
 
     pub fn pending_install(&self) -> Result<bool> {
         for change in &self.changes {
-            if change.before != change.after {
+            if change.before.as_ref() != change.after() {
                 return Ok(true);
             }
             #[cfg(unix)]
-            if let Some(pin) = &change.after
-                && !super::conda::installed(&pin.group, &change.records)?
+            if let Some(group) = &change.resolution
+                && !group.installed()?
             {
                 return Ok(true);
             }
@@ -225,7 +220,7 @@ impl Plan {
             .filter(|change| change.scope.path == path)
         {
             let current = change.scope.locked(file);
-            if current == change.after.as_ref() {
+            if current == change.after() {
                 continue;
             }
             ensure!(
@@ -236,7 +231,7 @@ impl Plan {
             let platform = Platform::current().to_key();
             let locks = file.native_packages_mut();
             let table = locks.entry(platform.clone()).or_default();
-            if let Some(pin) = &change.after {
+            if let Some(pin) = change.after() {
                 table.insert(change.scope.id.clone(), pin.clone());
             } else {
                 table.remove(&change.scope.id);
@@ -321,27 +316,4 @@ impl Plan {
         }
         Ok(())
     }
-}
-
-#[cfg(unix)]
-async fn resolve(
-    scope: &Scope,
-    locked: Option<&NativeLock>,
-    before_date: Option<jiff::Timestamp>,
-) -> Result<(super::Group, Vec<RepoDataRecord>)> {
-    super::conda::resolve(
-        &super::requests(&scope.roots)?,
-        locked.map(|pin| &pin.group),
-        before_date,
-    )
-    .await
-}
-
-#[cfg(not(unix))]
-async fn resolve(
-    _: &Scope,
-    _: Option<&NativeLock>,
-    _: Option<jiff::Timestamp>,
-) -> Result<(super::Group, Vec<RepoDataRecord>)> {
-    eyre::bail!("native package installation requires Unix")
 }

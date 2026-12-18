@@ -1,5 +1,4 @@
 //! The signed hosted catalog has its own authority and rollback state.
-//! No lookup here can consult the embedded preview.
 use super::{install, roots};
 use crate::config::{Settings, SettingsExt};
 use crate::dirs;
@@ -17,6 +16,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(test)]
 #[path = "hosted_tests.rs"]
 mod tests;
+
+mod outage;
+pub(super) use outage::Unavailable;
 
 const ORIGIN: &str = "https://nix.jdx.dev";
 // KEY is jdx/mise-pkg catalog/signing-key.hex at
@@ -151,30 +153,55 @@ fn open(state: &Path, initialize: bool) -> Result<Client> {
 
 // Only a verified manifest can establish the absence of a target. A
 // missing object on disk or a network failure must remain a lookup error.
+#[derive(Debug, thiserror::Error)]
+#[error("verified hosted manifest has no matching Nix shard")]
+pub(super) struct Absent;
+
 fn lookup_error(tool: &str, system: &str, error: ClientError) -> eyre::Report {
     match error {
         ClientError::Index(mise_pkg_index::Error::Missing) => {
-            super::catalog::unsupported(tool, system)
+            super::catalog::unsupported(tool, system).wrap_err(Absent)
         }
         other => other.into(),
     }
 }
 
 /// Called on the blocking pool, before reserving installation paths.
-pub(super) fn refresh(tool: &str, system: &str) -> Result<()> {
+pub(super) fn refresh(tool: &str, system: &str, unlocked: bool) -> Result<()> {
     let settings = Settings::get();
-    // The caller reads and verifies the selected shard after refresh. In
-    // offline mode let that read report a missing or expired entry. A
-    // preference permits fetching only when the cache cannot answer.
-    if settings.offline()
-        || (settings.prefer_offline() && with_cached(tool, system, |_| Ok(())).is_ok())
-    {
+    let automatic = unlocked && std::env::var_os("MISE_NIX_INDEX").is_none();
+    if settings.offline() {
+        if automatic && outage::first_use(&dirs::STATE)? {
+            return Err(Unavailable.into());
+        }
         return Ok(());
     }
-    let client = open(&dirs::STATE, true).wrap_err("opening hosted Nix index state")?;
+    if settings.prefer_offline() && with_cached(tool, system, |_| Ok(())).is_ok() {
+        return Ok(());
+    }
     let http = install::client()?;
+    let mut pointer = if automatic {
+        match outage::pointer(|key| install::download(&http, ORIGIN, key)) {
+            Ok(pointer) => Some(pointer),
+            Err(error) if error.is::<Unavailable>() && !outage::first_use(&dirs::STATE)? => {
+                // The caller must re-open and authenticate the current shard.
+                // An expired snapshot or missing object still fails the read.
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
+    let client = open(&dirs::STATE, true).wrap_err("opening hosted Nix index state")?;
     client
         .refresh(tool, system, now()?, |key| {
+            if let Some((expected, bytes)) = pointer.take() {
+                if key != expected {
+                    return Err(io::Error::other("unexpected Nix channel pointer"));
+                }
+                return Ok(Box::new(io::Cursor::new(bytes)) as Box<dyn io::Read>);
+            }
             install::download(&http, ORIGIN, key)
         })
         .map_err(|error| lookup_error(tool, system, error))

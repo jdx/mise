@@ -7,15 +7,16 @@ use crate::config::Config;
 use crate::lockfile::{Lockfile, lockfile_path_for_config};
 use crate::platform::Platform;
 use crate::task::Task;
-use eyre::{Result, bail, ensure, eyre};
+use eyre::{Result, ensure, eyre};
 use indexmap::IndexMap;
-use mise_pkg_core::PackageRequest;
 use serde::{Deserialize, Serialize};
 
 pub mod activation;
 #[cfg(unix)]
 mod conda;
 mod plan;
+mod provider;
+pub use provider::{Group, matches_name, package_key};
 pub(crate) mod scopes;
 pub(crate) use scopes::declares_task_packages;
 pub use scopes::{edit_scopes, install_scopes, lock_scopes, task_config, task_edit_scopes};
@@ -33,46 +34,8 @@ pub struct NativeLock {
     pub group: Group,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Group {
-    pub channel: String,
-    pub lock: mise_pkg_conda::GroupLock,
-}
-
 pub fn ensure_enabled() -> Result<()> {
     crate::config::Settings::get().ensure_experimental(mise_config::experimental::PACKAGES.what)
-}
-
-fn unavailable_provider(key: &str) -> Option<&str> {
-    match key.split_once(':') {
-        Some(("conda", _)) | None => None,
-        Some((provider, _)) => Some(provider),
-    }
-}
-
-/// The tool and library namespaces are separate. An explicit provider on a
-/// root restricts the whole solve, including requests inherited by a task.
-fn requests(roots: &Roots) -> Result<Vec<PackageRequest>> {
-    roots
-        .iter()
-        .map(|(key, version)| {
-            spec::validate_name(key)?;
-            if let Some(provider) = unavailable_provider(key) {
-                bail!("native package provider {provider} is not available for this group");
-            }
-            let name = package_name(key);
-            ensure!(
-                !version.is_empty() && !version.contains(['\n', '\r', '\0']),
-                "invalid package version for {key}"
-            );
-            Ok(PackageRequest {
-                name: name.to_string(),
-                version: version.clone(),
-                outputs: Vec::new(),
-            })
-        })
-        .collect()
 }
 
 pub fn package_name(key: &str) -> &str {
@@ -144,7 +107,9 @@ impl LockViews {
 
 impl Scope {
     pub fn unavailable_provider(&self) -> Option<&str> {
-        self.roots.keys().find_map(|key| unavailable_provider(key))
+        self.roots
+            .keys()
+            .find_map(|key| provider::unavailable_provider(key))
     }
 
     /// The inherited environment and local overlay can each select a different
@@ -369,24 +334,7 @@ impl Scope {
             );
             return Ok(());
         }
-        let pin = self.matching(&file)?;
-        let requests = requests(&self.roots)?;
-        #[cfg(unix)]
-        conda::check_lock(&pin.group, &requests)?;
-        #[cfg(not(unix))]
-        for request in requests {
-            ensure!(
-                pin.group
-                    .lock
-                    .packages
-                    .iter()
-                    .any(|p| p.name.eq_ignore_ascii_case(&request.name)),
-                "missing native package {} in {}",
-                request.name,
-                self.path.display()
-            );
-        }
-        Ok(())
+        self.matching(&file)?.check(&self.path)
     }
 
     fn matching<'a>(&self, lockfile: &'a Lockfile) -> Result<&'a NativeLock> {
@@ -423,14 +371,7 @@ pub(crate) fn prefix(config: &Config, task: Option<(&Task, &Config)>) -> Result<
         &scope.path,
         project_only.then_some(scope.id.as_str()),
     )?;
-    let pin = scope.matching(&file)?;
-    #[cfg(unix)]
-    return conda::installed_for(&pin.group, &requests(&scope.roots)?).map(Some);
-    #[cfg(not(unix))]
-    {
-        let _ = pin;
-        bail!("native package installation requires Unix")
-    }
+    scope.matching(&file)?.installed_prefix().map(Some)
 }
 
 #[cfg(test)]

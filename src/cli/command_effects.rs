@@ -265,6 +265,8 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     // lets that template replace an existing config.
     ("edit", Destructive),
     ("env", Read),
+    ("flake", Read),
+    ("flake resolve", Read),
     ("fmt", Write),
     ("generate", Read),
     // Deprecated spelling of `generate install-script`.

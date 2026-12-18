@@ -5,7 +5,7 @@ detect_platform
 if [[ $MISE_PLATFORM != linux-x64 ]]; then
   exit 0
 fi
-export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1 MISE_NIX_INDEX=embedded
+export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1 MISE_NIX_INDEX=hosted
 MISE_NIX_ROOT=$(mktemp -d "$(dirname "$HOME")/n.XXXXXXXX")
 export MISE_NIX_ROOT
 # The test harness removes its sandbox. Restore write access to the

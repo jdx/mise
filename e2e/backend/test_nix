@@ -3,7 +3,7 @@
 # Selection and locks need neither a Nix installation nor a running cache.
 export MISE_EXPERIMENTAL=0
 export MISE_LOCKFILE=1
-export MISE_NIX_INDEX=embedded
+export MISE_OFFLINE=1
 cat <<'TOML' >mise.toml
 [tools]
 "nix:jq" = "1.8.2"
@@ -19,16 +19,18 @@ if [[ $MISE_PLATFORM != linux-x64 && $MISE_PLATFORM != macos-arm64 ]]; then
   exit 0
 fi
 
+# shellcheck source=e2e/fixtures/nixpkgs.sh
+source "$ROOT/e2e/fixtures/nixpkgs.sh"
 assert "MISE_CACHE_DIR=$PWD/cold MISE_OFFLINE=1 mise ls-remote nix:jq" "1.8.2"
 assert "MISE_CACHE_DIR=$PWD/cold MISE_OFFLINE=1 mise latest nix:jq" "1.8.2"
 assert_contains "mise ls-remote nix:jq" "1.8.2"
 # Repeated listings must still respect the experimental gate.
 assert_fail_contains "MISE_EXPERIMENTAL=0 mise ls-remote nix:jq" "the nix backend is experimental"
-assert_fail_contains "MISE_OFFLINE=1 mise install nix:missing@1" "no indexed Nix output"
+assert_fail_contains "MISE_OFFLINE=1 mise install nix:missing@1" "cannot evaluate nixpkgs"
 if [[ $MISE_PLATFORM == linux-x64 ]]; then
   assert_contains "mise ls-remote nix:shfmt" "3.14.1"
 else
-  assert_fail_contains "mise ls-remote nix:shfmt" "no indexed Nix output"
+  assert_fail_contains "mise ls-remote nix:shfmt" "unsupported shfmt"
 fi
 # No installations, remote versions cache or prior lock for these selectors.
 mv mise.toml exact.toml
@@ -44,27 +46,33 @@ mv exact.toml mise.toml
 MISE_OFFLINE=1 mise lock --platform linux-x64,macos-arm64
 assert_contains "cat mise.lock" "platforms.linux-x64"
 assert_contains "cat mise.lock" "platforms.macos-arm64"
-assert_contains "cat mise.lock" "https://cache.nixos.org/wm7v59a2lhj1w2k8jz53spcs1iizm9lv.narinfo"
-assert_contains "cat mise.lock" "sha256:57722649279ae2214a30019ca5abd626fe682fe9445f411ecea380053233babb"
-assert_contains "cat mise.lock" "https://cache.nixos.org/m3y7hqmy20nd1ps6qy8410a326255bf0.narinfo"
-assert_contains "cat mise.lock" "sha256:a5eb58bdb04e11ea5282252fa870c658e968b069d8ba739f8f12af201499f292"
-assert_contains "cat mise.lock" "nix_record"
-assert_fail_contains "MISE_NIX_INDEX=invalid mise ls-remote nix:jq" "MISE_NIX_INDEX"
-# With the default source, a cold offline read requires hosted index state.
+assert_contains "cat mise.lock" "sha256:6a1f63b82c2540227c0af8d58183fc6866c3ff1d8eecdb3192c060d5dbf85eaa"
+assert "grep '^nix_record = .*nixpkgs-v1-sha256:' mise.lock | sort -u | wc -l | tr -d ' '" "2"
+assert_fail_contains "MISE_NIX_INDEX=embedded mise ls-remote nix:jq" "MISE_NIX_INDEX"
+# Explicit hosted lookups require authenticated state, even with a verified
+# local source. Locked catalog records must never trigger source fallback.
 cold="env -u MISE_NIX_INDEX MISE_STATE_DIR=$PWD/empty-state MISE_OFFLINE=1"
-assert_fail_contains "$cold mise ls-remote nix:jq" "hosted Nix index"
+assert_fail_contains "env -u MISE_NIXPKGS_NAR -u MISE_NIXPKGS_NAR_HASH $cold mise ls-remote nix:jq" "pinned nixpkgs selection failed"
+assert_fail_contains "$cold MISE_NIX_INDEX=hosted mise ls-remote nix:jq" "hosted Nix index"
 assert_succeed "test ! -e empty-state/nix-index.initialized"
-# An offline lock check needs only the fields of a hosted pin. Installing
-# still requires a current authenticated snapshot for the selected source.
+cp mise.lock expected.lock
+# A structurally valid hosted lock can be checked without its signed shard.
+sed 's/nixpkgs-v1-sha256:/v1-sha256:/' expected.lock >mise.lock
 assert_succeed "$cold mise lock --check"
 assert_fail_contains "$cold mise install --locked --dry-run" "hosted Nix index"
 assert_succeed "test ! -e empty-state/nix-index.initialized"
-# The default short store requires a trusted parent even under umask 002.
-chmod 700 "$HOME"
+sed '/^nix_record = /i\
+url = "https://other.invalid/00000000000000000000000000000000.narinfo"
+' mise.lock >bad.lock
+mv bad.lock mise.lock
+assert_fail_contains "$cold mise lock --check" "Nix cache URL"
+cp expected.lock mise.lock
+# Leave room for the default short store even under macOS /private/tmp.
+HOME=$(dirname "$HOME")/h
+mkdir -m 700 "$HOME"
 assert_succeed "MISE_OFFLINE=1 mise install --locked --dry-run"
 
 # A strong but unrelated pin must not survive a normal or filtered generation.
-cp mise.lock expected.lock
 # An earlier catalog might not have shipped this build. Recheck negative
 # results as well as pins when regenerating from the selected catalog.
 sed '/^\[tools\./,$d' expected.lock >mise.lock
@@ -75,17 +83,19 @@ sed 's/v1-sha256:./v1-sha256:X/g' expected.lock >mise.lock
 assert_fail_contains "MISE_OFFLINE=1 mise install --locked --dry-run" "Nix record"
 sed '/nix_record/d' expected.lock >mise.lock
 assert_fail_contains "$cold mise lock --check" "Nix record"
-assert_fail_contains "MISE_OFFLINE=1 mise install --locked --dry-run" "Nix record"
-assert_fail_contains "MISE_OFFLINE=1 mise lock --check" "Nix record"
+assert_fail_contains "MISE_OFFLINE=1 mise install --locked --dry-run" "cannot replay a catalog lock"
+assert_fail_contains "MISE_OFFLINE=1 mise lock --check" "cannot replay a catalog lock"
 assert_succeed "MISE_OFFLINE=1 mise lock"
 assert_succeed "cmp expected.lock mise.lock"
-sed 's/cache.nixos.org/other.invalid/g' expected.lock >mise.lock
-assert_fail_contains "$cold mise lock --check" "Nix cache URL"
-assert_fail_contains "MISE_OFFLINE=1 mise lock --check" "must match the Nix catalog checksum"
-assert_succeed "MISE_OFFLINE=1 mise lock"
+sed '/^nix_record = /i\
+url = "https://other.invalid/nixpkgs"
+' expected.lock >mise.lock
+assert_fail_contains "MISE_OFFLINE=1 mise lock --check" "pinned nixpkgs revision or origin"
+assert_fail_contains "mise install --locked --dry-run" "pinned nixpkgs revision or origin"
+assert_succeed "mise lock"
 assert_succeed "cmp expected.lock mise.lock"
-sed 's/sha256:./sha256:0/g' expected.lock >mise.lock
-assert_fail_contains "MISE_OFFLINE=1 mise install --locked --dry-run" "must match the Nix catalog checksum"
+sed 's/^checksum = "sha256:6/checksum = "sha256:0/' expected.lock >mise.lock
+assert_fail_contains "MISE_OFFLINE=1 mise install --locked --dry-run" "configured nixpkgs source"
 assert_succeed "MISE_OFFLINE=1 mise lock --bump nix:jq"
 assert_succeed "cmp expected.lock mise.lock"
 
@@ -142,12 +152,16 @@ if [[ $MISE_PLATFORM == linux-x64 ]]; then
   # Whole-cache clear also removes task state and the environment cache.
   state=$(dirname "$HOME")
   for cache in task-artifacts env-cache; do
-    assert_fail_contains "MISE_STATE_DIR=$state MISE_DATA_DIR=$state/$cache MISE_OFFLINE=1 mise install --locked --dry-run" "outside the mise cache directory"
+    # Keep the automatic data root within the native prefix budget.
+    data=$(mktemp -d "$state/d.XXXXXX")
+    ln -s "$data" "$state/$cache"
+    assert_fail_contains "MISE_STATE_DIR=$state MISE_DATA_DIR=$data MISE_OFFLINE=1 mise install --locked --dry-run" "outside the mise cache directory"
   done
-  root=$(mktemp -d "$(dirname "$HOME")/n.XXXXXXXX")
-  fifo="$root/a5eb58bdb04e11ea5282252fa870c658e968b069d8ba739f8f12af201499f292.json"
+  store=$(mktemp -d "$(dirname "$HOME")/n.XXXXXXXX")
+  key=$(nix_fixture_receipt expected.lock | sed -n '1s/^nixpkgs-v1-sha256://p')
+  fifo="$store/$key.json"
   mkfifo "$fifo"
-  MISE_NIX_ROOT="$root" MISE_OFFLINE=1 mise install --locked >install.log 2>&1 &
+  MISE_NIX_ROOT="$store" MISE_OFFLINE=1 mise install --locked >install.log 2>&1 &
   installer=$!
   # Opening the writer synchronizes with the reader. Closing it without
   # writing makes the metadata invalid, so no package is ever installed.
@@ -163,9 +177,9 @@ if [[ $MISE_PLATFORM == linux-x64 ]]; then
   fi
   flock -n "$MISE_DATA_DIR" true
 fi
-sed 's/cache.nixos.org/other.invalid/g' mise.lock >bad.lock
+sed 's/nixpkgs-v1-sha256:./nixpkgs-v1-sha256:X/' mise.lock >bad.lock
 mv bad.lock mise.lock
-assert_fail_contains "MISE_OFFLINE=1 mise install --locked --dry-run" "must match the Nix catalog checksum"
+assert_fail_contains "MISE_OFFLINE=1 mise install --locked --dry-run" "Nix record"
 
 # A detached slot is enough to exercise hook races without fetching a payload.
 mv mise.lock bad.lock
@@ -173,7 +187,7 @@ export MISE_NIX_ROOT="$managed" MISE_INSTALLS_DIR="$managed-slots" MISE_OFFLINE=
 slot="$MISE_INSTALLS_DIR/nix-jq/1.8.2"
 mkdir -p "$slot/bin"
 # Reproduce the identity receipt of the installed output.
-awk -v section="platforms.$MISE_PLATFORM" '/^\[/ { selected = index($0,section) } selected && /^nix_record = / { gsub(/"/, "", $3); printf "%s", $3 }' expected.lock >"$slot/.mise-nix-record"
+nix_fixture_receipt expected.lock >"$slot/.mise-nix-record"
 assert_succeed "test -s '$slot/.mise-nix-record'"
 cp "$slot/.mise-nix-record" record
 mkdir -m 700 "$managed/ab"
