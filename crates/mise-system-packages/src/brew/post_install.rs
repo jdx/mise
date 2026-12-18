@@ -472,16 +472,22 @@ impl Context<'_> {
                         .stdin(std::process::Stdio::null())
                         .output()
                         .wrap_err_with(|| format!("failed to run {command}"))?;
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let stderr = stderr.trim();
                     if output.status.success() {
+                        // some matches may not have been signalled
+                        if !stderr.is_empty() {
+                            warn!("{command}: {stderr}");
+                        }
                         Ok(())
-                    } else if output.status.code() == Some(1) {
+                    } else if output.status.code() == Some(1)
+                        && (stderr.is_empty()
+                            || stderr.to_ascii_lowercase().contains("no matching process"))
+                    {
+                        // pkill prints nothing when nothing matches; killall says so
                         Err(NoMatch.into())
                     } else {
-                        bail!(
-                            "{command} exited with {}: {}",
-                            output.status,
-                            String::from_utf8_lossy(&output.stderr).trim()
-                        )
+                        bail!("{command} exited with {}: {stderr}", output.status)
                     }
                 }
             },
@@ -530,15 +536,6 @@ impl Context<'_> {
             match result {
                 Ok(()) => return Ok(()),
                 Err(err) => last_error = Some(err),
-            }
-            if sudo
-                && attempt + 1 < attempts
-                && let Some(err) = &last_error
-            {
-                warn!(
-                    "brew:{}: `terminate_process` {command} failed: {err:#}",
-                    self.name
-                );
             }
             if attempt + 1 < attempts {
                 sleep(std::time::Duration::from_secs(1));
