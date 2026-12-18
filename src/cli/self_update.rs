@@ -1184,9 +1184,8 @@ impl SelfUpdate {
         // No `get_checked` here: the caller's retry loop owns retries.
         let mut response = client.get(url).headers(headers.clone()).send().await?;
         crate::http::check_status(&response)?;
-        if let Some(length) = response.content_length() {
-            progress.set_length(length);
-        }
+        // Set every attempt so a retry without Content-Length drops a stale total.
+        progress.set_length(response.content_length().unwrap_or(0));
         let too_large = || {
             eyre::eyre!(
                 "self-update archive exceeds {} MiB",
