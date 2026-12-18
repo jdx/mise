@@ -135,9 +135,10 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
             // `"{{ data_dir }}/ca.key"` is a path, as `"/etc/ca.key"` is. A
             // value approved whole stands; otherwise judge what is inside it,
             // which the match consumed.
-            if approved(text) && !continues {
+            if (approved(text) && !continues) || !suspicious(text, allowed) {
+                // judged whole, token formats inside included
                 covered.push(value.range());
-            } else if suspicious(text, allowed) {
+            } else {
                 return Scan::Flagged;
             }
             continue;
@@ -342,6 +343,14 @@ mod tests {
             .unwrap();
         repo.commit_tree(&tree, parent.into_iter().collect(), "save")
             .unwrap()
+    }
+
+    #[test]
+    fn an_approved_token_inside_a_templated_path_is_covered() {
+        let line = r#"ca_key: "{{ d }}/x token=ghp_abcdefghijklmnopqrstuvwxyz0123456789""#;
+        assert!(suspicious(line, &[]));
+        let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789".to_string();
+        assert!(!suspicious(line, &[token]));
     }
 
     #[test]
