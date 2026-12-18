@@ -8,6 +8,19 @@ fn with_recovery(
         assert!(read(parent, &fixture.group)?.is_some());
         let path = receipt_path(parent, &fixture.group)?;
         let published: Receipt = serde_json::from_reader(File::open(&path)?)?;
+        let (prefix, selected) = collection_receipt(parent, &path, None)?;
+        assert_eq!(prefix, published.root);
+        // An expired automatic-cleanup deadline stops before hashing files.
+        let expired = collection_receipt(parent, &path, Some(std::time::Instant::now()));
+        assert!(format!("{:?}", expired.unwrap_err()).contains("time budget"));
+        assert_eq!(
+            selected,
+            inventory
+                .entries
+                .iter()
+                .map(|e| e.object.store_path.clone())
+                .collect()
+        );
         let case = Recovery {
             fixture,
             parent,
@@ -200,6 +213,8 @@ impl Recovery<'_> {
         // Receipt rename won, but the parent sync or journal cleanup failed.
         // Retrying must preserve the live registration and require no transport.
         interrupted(&self.root, &self.journal)?;
+        // The group stays usable, but install must still run the writer.
+        assert!(!ready(self.parent, &self.fixture.group)?);
         let alias = self.parent.join("journal-alias");
         fs::hard_link(&self.journal, &alias)?;
         assert!(self.retry().is_err());
@@ -210,6 +225,7 @@ impl Recovery<'_> {
         self.retry()?;
         assert!(!self.store.exists());
         assert!(!self.journal.exists());
+        assert!(ready(self.parent, &self.fixture.group)?);
         fs::rename(&self.unavailable, &self.store)?;
         let retained = Registry::open(&self.store)?.plan(inventory, 1, 0)?;
         assert!(retained.objects.iter().all(|d| !d.is_candidate()));
@@ -679,6 +695,36 @@ fn reused_unpublished_prefix_does_not_block_reinstall() -> Result<()> {
         );
         assert_eq!(fs::read(&foreign)?, b"unrelated");
         assert_eq!(case.root.symlink_metadata()?.ino(), other.metadata()?.ino());
+        Ok(())
+    })
+}
+
+#[test]
+fn next_install_retires_a_reservation_that_never_registered() -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    with_recovery(|case, _, _| {
+        // A replacement install reserved a prefix and started relocating
+        // payload, then stopped before writing its marker or any registration.
+        let abandoned = case.parent.join("pzz1");
+        fs::DirBuilder::new().mode(0o700).create(&abandoned)?;
+        let journal = journal_path(&case.receipt, &abandoned)?;
+        gc::reserve_group(&abandoned, &journal)?;
+        fs::create_dir(abandoned.join("0"))?;
+        fs::write(abandoned.join("0/partial"), b"payload")?;
+        // The marker write itself was cut short.
+        let receipt = case.receipt.as_os_str().as_encoded_bytes();
+        fs::write(
+            abandoned.join(".mise-package"),
+            &receipt[..receipt.len() / 2],
+        )?;
+        // The journal keeps the name reserved and the group pending.
+        assert!(pending_name(&abandoned)?);
+        assert!(!ready(case.parent, &case.fixture.group)?);
+        case.retry()?;
+        assert!(!abandoned.exists());
+        assert!(!journal.exists());
+        assert!(case.root.join(".mise-package").is_file());
+        assert!(ready(case.parent, &case.fixture.group)?);
         Ok(())
     })
 }

@@ -11,10 +11,10 @@ use eyre::Result;
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
-    example("mise flake resolve .#demo --app", help = "Inspect an app"),
+    example("mise flake resolve '.#demo' --app", help = "Inspect an app"),
     example("mise flake resolve", help = "Resolve the default package"),
     example(
-        "mise flake resolve .#ci --dev-shell --json",
+        "mise flake resolve '.#ci' --dev-shell --json",
         help = "Inspect a named development shell"
     )
 )]

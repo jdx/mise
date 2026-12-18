@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
+    Automatic,
     Hosted,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Nixpkgs,
@@ -15,12 +16,22 @@ enum Source {
 
 impl Source {
     fn configured() -> Result<Self> {
-        match std::env::var("MISE_NIX_INDEX").as_deref() {
-            Err(std::env::VarError::NotPresent) | Ok("hosted") => Ok(Self::Hosted),
+        Self::from_index(std::env::var_os("MISE_NIX_INDEX").as_deref())
+    }
+
+    fn from_index(index: Option<&std::ffi::OsStr>) -> Result<Self> {
+        match index {
+            None => Ok(Self::Automatic),
+            Some(name) if name == "hosted" => Ok(Self::Hosted),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Ok("nixpkgs") => Ok(Self::Nixpkgs),
+            Some(name) if name == "nixpkgs" => Ok(Self::Nixpkgs),
             _ => eyre::bail!("MISE_NIX_INDEX must be hosted or nixpkgs"),
         }
+    }
+
+    // Only automatic, unlocked lookups can change sources.
+    fn allows_fallback(self, locked: Option<&PlatformInfo>) -> bool {
+        self == Self::Automatic && locked.is_none()
     }
 }
 
@@ -105,7 +116,7 @@ pub(super) fn check_entry(name: &str, platform: &str, info: Option<&PlatformInfo
     match source {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Source::Nixpkgs => eyre::bail!("missing nixpkgs lock"),
-        Source::Hosted => {
+        Source::Automatic | Source::Hosted => {
             target(name, platform)?;
             check_hosted_pin(info)
         }
@@ -175,21 +186,23 @@ impl Output {
         version: &str,
         locked: Option<&PlatformInfo>,
     ) -> Result<Self> {
-        let _source = Source::configured()?;
+        let source = Source::configured()?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if native::replay(_source, locked)? {
+        if native::replay(source, locked)? {
             return native::evaluate(name, platform, Some(version), locked).await;
         }
+        let automatic = source.allows_fallback(locked);
         let exact = version.to_owned();
-        let result = Self::fetch_with(
-            name,
-            platform,
-            locked.is_none(),
-            move |name, platform, shard| Self::select(name, platform, Some(&exact), shard),
-        )
+        let result = Self::fetch_with(name, platform, automatic, move |name, platform, shard| {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if automatic && Self::missing_version(name, platform, &exact, shard)? {
+                return Err(native::MissingVersion.into());
+            }
+            Self::select(name, platform, Some(&exact), shard)
+        })
         .await;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if locked.is_none() && native::fallback(&result) {
+        if automatic && native::fallback(&result) {
             return native::evaluate(name, platform, Some(version), None)
                 .await
                 .wrap_err(
@@ -200,14 +213,15 @@ impl Output {
     }
 
     pub(super) async fn versions(name: &str, platform: &str) -> Result<CatalogVersions> {
-        let _source = Source::configured()?;
+        let source = Source::configured()?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if _source == Source::Nixpkgs {
+        if source == Source::Nixpkgs {
             return native::versions(name, platform).await;
         }
-        let result = Self::fetch_with(name, platform, true, Self::listing).await;
+        let automatic = source.allows_fallback(None);
+        let result = Self::fetch_with(name, platform, automatic, Self::listing).await;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if native::fallback(&result) {
+        if automatic && native::fallback(&result) {
             return native::versions(name, platform).await.wrap_err(
                 "no hosted Nix index entry available and pinned nixpkgs selection failed",
             );
@@ -220,7 +234,7 @@ impl Output {
     async fn fetch_with<T: Send + 'static>(
         name: &str,
         platform: &str,
-        _unlocked: bool,
+        _automatic: bool,
         read: impl FnOnce(&str, &'static str, &Shard) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let (platform, system) = target(name, platform)?;
@@ -228,8 +242,9 @@ impl Output {
         {
             let name = name.to_owned();
             tokio::task::spawn_blocking(move || {
-                super::hosted::refresh(&name, system, _unlocked)?;
-                super::hosted::with_cached(&name, system, |shard| read(&name, platform, shard))
+                super::hosted::lookup(&name, system, _automatic, |shard| {
+                    read(&name, platform, shard)
+                })
             })
             .await?
         }
@@ -238,6 +253,27 @@ impl Output {
             let _ = (platform, system, read);
             eyre::bail!("the hosted Nix index requires Linux or macOS")
         }
+    }
+
+    // A verified shard can establish absence only for a tool it actually
+    // serves. A version with unsupported outputs is not absent. Keep exact
+    // hits independent of the preference and avoid scanning on that path.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn missing_version(
+        name: &str,
+        platform: &'static str,
+        version: &str,
+        shard: &Shard,
+    ) -> Result<bool> {
+        if version == "latest"
+            || shard.lookup(name, version, "bin").is_some()
+            || shard.lookup(name, version, "out").is_some()
+            || shard.versions(name).any(|v| v == version)
+        {
+            return Ok(false);
+        }
+        let listing = Self::listing(name, platform, shard)?;
+        Ok(!listing.versions.is_empty())
     }
 
     // A shard can serve exact versions without authorizing a preference.

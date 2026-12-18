@@ -105,7 +105,9 @@ fn signed_develop_runs_replays_offline_and_rejects_tampering() -> Result<()> {
         eprintln!("skipping development command because Bubblewrap is unavailable: {err}");
         return Ok(());
     }
-    let tmp = tempfile::tempdir()?;
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
     let root = tmp.path().canonicalize()?;
     let checkout = root.join("project");
     let cwd = checkout.join("sub dir");
@@ -138,6 +140,8 @@ fn signed_develop_runs_replays_offline_and_rejects_tampering() -> Result<()> {
     }"#
         .replace("SYSTEM", system),
     )?;
+    let flake_lock = r#"{"nodes":{"root":{}},"root":"root","version":7}"#;
+    fs::write(checkout.join("flake.lock"), flake_lock)?;
     let project = Project::discover(&checkout, true, |_| Ok(()))?;
     let snapshot = LocalFlake::snapshot(&checkout, |_| true)?;
     let inputs = snapshot.fetch(no_fetch)?;
@@ -157,6 +161,7 @@ fn signed_develop_runs_replays_offline_and_rejects_tampering() -> Result<()> {
     sign(&mut files, &key, stdenv, setup, boot);
 
     let session = Session {
+        libraries: None,
         resolved: &resolved,
         project: &project,
         snapshot: &snapshot,
@@ -184,6 +189,8 @@ exit "$4"
     let first = session.run(&argv, &client, false, |k| Ok(files[k].as_slice()))?;
     assert!(first.success(), "{first}");
     drop(files);
+    check_project_packages(&session, &client)?;
+    assert_eq!(fs::read_to_string(checkout.join("flake.lock"))?, flake_lock);
     assert!(
         session
             .run(&argv, &Client::default(), true, no_fetch)
@@ -224,6 +231,7 @@ exit "$4"
         options: DevelopOptions {
             snapshot: true,
             shell_hook: true,
+            ..Default::default()
         },
         ..session
     };
@@ -301,5 +309,113 @@ exit "$4"
     assert!(hooked.run(&argv, &client, true, no_fetch).is_err());
     assert!(copy_hooked.run(&opted_in, &client, true, no_fetch).is_err());
     crate::file::remove_all(root.join("runtime"))?;
+    Ok(())
+}
+
+fn check_project_packages(session: &Session<'_>, client: &Client) -> Result<()> {
+    use crate::config::config_file::{self, ConfigFile, mise_toml::MiseToml};
+    use crate::packages;
+    use crate::platform::Platform;
+    use confique::Layer;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let config = runtime.block_on(Config::get())?;
+    let _guard = crate::test::SettingsGuard::lock();
+    let mut settings = crate::config::settings::SettingsPartial::empty();
+    settings.experimental = Some(true);
+    Settings::reset(Some(settings));
+    let project = &session.project.root;
+    let path = project.join("mise.toml");
+    let view = |text: &str| -> Result<_> {
+        fs::write(&path, text)?;
+        config_file::trust(project)?;
+        let file: Arc<dyn ConfigFile> = Arc::new(MiseToml::from_str(text, &path)?);
+        Ok(config.with_config_files([(path.clone(), file)].into()))
+    };
+    let private = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let parent = private.path().canonicalize()?;
+    let mut env = crate::test::EnvVarGuard::new();
+    env.set("MISE_NIX_ROOT", &parent);
+    let (pin, sri, group_client) = packages::install_shell_group(&parent)?;
+    let libraries = |view: &Config| {
+        let root = NixRoot::for_project(project)?;
+        assert_eq!(root.path(), parent);
+        packages::develop_libraries(view, project, root.path(), &group_client)
+    };
+    let task = "[tasks.test]\npackages = { 'nix:task' = '*' }\nrun = 'exit 99'";
+    let task_only = view(task)?;
+    assert!(libraries(&task_only).is_err());
+    let active = view(&format!("[packages]\n'nix:demo' = 'edge'\n{task}"))?;
+    assert!(libraries(&active).is_err());
+
+    let source = parent.join("source.nar");
+    env.set("MISE_NIXPKGS_NAR", &source)
+        .set("MISE_NIXPKGS_NAR_HASH", &sri)
+        .set("LD_LIBRARY_PATH", "/ambient")
+        .set("PKG_CONFIG_PATH", "/ambient");
+    let mut lock = crate::lockfile::Lockfile::default();
+    let platform = Platform::current().to_key();
+    let lock_path = project.join("mise.lock");
+    let groups = lock
+        .native_packages_mut()
+        .entry(platform.clone())
+        .or_default();
+    groups.insert("task:test".into(), pin.clone());
+    lock.write(&lock_path)?;
+    assert!(libraries(&active).is_err());
+    lock.native_packages_mut()
+        .get_mut(&platform)
+        .unwrap()
+        .insert("project".into(), pin);
+    lock.write(&lock_path)?;
+    let prior = fs::read(&lock_path)?;
+    // Exercise the install planner against this exact declaration and pin.
+    // The signed fixture is warm. Remove the NAR before consuming the group.
+    let scope = packages::Scope::project(&active)?.unwrap();
+    let plan = runtime.block_on(packages::Plan::prepare(
+        &active,
+        vec![scope],
+        packages::Mode::Locked,
+    ))?;
+    assert!(!plan.pending_install()?);
+    runtime.block_on(plan.install())?;
+    fs::remove_file(&source)?;
+    let stale = view("[packages]\n'nix:demo' = 'other'")?;
+    assert!(libraries(&stale).is_err());
+    let active = view(&format!("[packages]\n'nix:demo' = 'edge'\n{task}"))?;
+    let group = libraries(&active)?;
+    let mixed = Session {
+        libraries: Some(&group),
+        ..*session
+    };
+    let script = r#"
+[[ ! -v FROM_HOOK && ! -v shellHook && $LD_LIBRARY_PATH != /ambient ]]
+[[ $(<"$PKG_CONFIG_PATH/demo.pc") == fixture ]]
+dev=${CMAKE_PREFIX_PATH%%:*}
+out=${CMAKE_PREFIX_PATH#*:}
+[[ $dev == /nix/store/* && $out == /nix/store/* ]]
+[[ -f $dev/include/zlib.h && -f $out/lib/libz.a && ! -w $dev && ! -e $1/task-secret ]]
+"#;
+    fs::write(parent.join("task-secret"), "hidden")?;
+    let mut argv = ["/bin/sh", "-ec", script, "sh", parent.to_str().unwrap()].map(str::to_owned);
+    assert!(mixed.run(&argv, client, true, no_fetch)?.success());
+    argv[2] = "[[ ! -v PKG_CONFIG_PATH && ! -v CMAKE_PREFIX_PATH ]]".into();
+    assert!(session.run(&argv, client, true, no_fetch)?.success());
+    assert_eq!(prior, fs::read(lock_path)?);
+    let prefix = fs::read_dir(&parent)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.join(".mise-package").is_file())
+        .unwrap();
+    assert!(fs::File::open(&prefix)?.try_lock().is_err());
+    drop(group);
+    fs::File::open(&prefix)?.try_lock()?;
+    fs::write(prefix.join("changed"), "tampered")?;
+    assert!(libraries(&active).is_err());
     Ok(())
 }

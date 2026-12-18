@@ -57,7 +57,7 @@ mise flake run -- --version
 Run a named app
 
 ```
-mise flake run .#demo -- --version
+mise flake run '.#demo' -- --version
 ```
 
 <!-- generated reference navigation -->

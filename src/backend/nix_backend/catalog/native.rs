@@ -15,10 +15,14 @@ pub(super) fn checksum(hash: &str) -> Result<String> {
     Ok(format!("sha256:{}", hex::encode(nixpkgs::digest(hash)?)))
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("verified hosted Nix shard has no matching version")]
+pub(super) struct MissingVersion;
+
 pub(super) fn fallback<T>(lookup: &Result<T>) -> bool {
-    lookup
-        .as_ref()
-        .is_err_and(|e| e.is::<hosted::Absent>() || e.is::<hosted::Unavailable>())
+    lookup.as_ref().is_err_and(|e| {
+        e.is::<hosted::Absent>() || e.is::<hosted::Unavailable>() || e.is::<MissingVersion>()
+    })
 }
 
 fn locked_source(info: &PlatformInfo) -> Result<nixpkgs::Source> {
@@ -267,6 +271,24 @@ mod tests {
         assert!(output.check_lock(Some(&lock)).is_err());
         lock.checksum = Some(format!("sha256:{}", "0".repeat(64)));
         assert!(replay(Source::Hosted, Some(&lock)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_unlocked_automatic_lookups_can_change_sources() -> Result<()> {
+        let lock = Output::lookup("jq", "linux-x64")?.lock();
+        let automatic = Source::from_index(None)?;
+        assert!(automatic.allows_fallback(None));
+        assert!(!automatic.allows_fallback(Some(&lock)));
+        for name in ["hosted", "nixpkgs"] {
+            assert!(!Source::from_index(Some(name.as_ref()))?.allows_fallback(None));
+        }
+        assert!(Source::from_index(Some("".as_ref())).is_err());
+        assert!(fallback::<()>(&Err(hosted::Absent.into())));
+        assert!(fallback::<()>(&Err(MissingVersion.into())));
+        assert!(fallback::<()>(&Err(hosted::Unavailable.into())));
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert!(!fallback::<()>(&Err(missing.into())));
         Ok(())
     }
 

@@ -33,7 +33,9 @@ pub(super) fn fetch_pinned(lock: &str) -> Result<mise_pkg_nix_build::FetchedSour
 use crate::config::{Config, Settings, SettingsExt, config_file};
 use crate::dirs;
 use eyre::{Result, WrapErr, ensure, eyre};
-use mise_pkg_nix_build::{Installable, LocalFlake, ResolvedInstallable, ShallowGitResolution};
+use mise_pkg_nix_build::{
+    ClosureProfile, Installable, LocalFlake, ResolvedInstallable, ShallowGitResolution,
+};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -216,27 +218,12 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
             Ok(())
         })?;
         let system = system()?;
-        let flake_dir = project
-            .flake_dir
-            .to_str()
-            .ok_or_else(|| eyre!("the flake directory must be valid UTF-8"))?;
-        let root = LocalFlake::snapshot_at_with_gitlinks(
-            &project.root,
-            flake_dir,
-            |path| project.includes(path),
-            &project.gitlinks,
-        )
-        .wrap_err("snapshotting the local flake")?;
-        let root = match project.repository.as_ref() {
-            Some(repo) => revision::attach(repo, root, &project.gitlinks, project.replaced_gitlink)
-                .wrap_err("checking the flake's Git revision")?,
-            None => root,
-        };
-        let root = if large_eval {
-            root.with_closure_profile(mise_pkg_nix_build::ClosureProfile::Nixpkgs)
+        let profile = if large_eval {
+            ClosureProfile::Nixpkgs
         } else {
-            root
+            ClosureProfile::Standard
         };
+        let root = project.snapshot(profile)?;
         if let Some(grants) = &grants {
             grants.check_root(&root)?;
         }

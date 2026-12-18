@@ -7295,7 +7295,7 @@ mise flake build
 Get the development output
 .PP
 .RS 4
-mise flake build .#zlib \-\-output dev
+mise flake build '.#zlib' \-\-output dev
 .RE
 .SH "MISE FLAKE DEVELOP"
 [experimental] Run a command inside a trusted local flake development shell
@@ -7351,6 +7351,9 @@ Run the trusted shellHook before this command (Linux only)
 \fB\-\-snapshot\fR
 Run in a writable copy of the flake source and discard changes on exit
 .TP
+\fB\-\-with\-packages\fR
+Mount the installed, locked Nix [packages] from this flake's mise.toml read\-only for pkg\-config and CMake (Linux only, no snapshot or hook)
+.TP
 \fB\-h, \-\-help\fR
 Print help
 \fBArguments:\fR
@@ -7372,7 +7375,7 @@ mise flake develop \-\- cc \-\-version
 Use the ci shell
 .PP
 .RS 4
-mise flake develop .#ci \-\- jq \-\-version
+mise flake develop '.#ci' \-\- jq \-\-version
 .RE
 .PP
 Run tests with disposable project files
@@ -7384,7 +7387,7 @@ mise flake develop \-\-snapshot \-\- make test
 Run the reviewed ci hook first on Linux
 .PP
 .RS 4
-mise flake develop \-\-shell\-hook .#ci \-\- cc \-\-version
+mise flake develop \-\-shell\-hook '.#ci' \-\- cc \-\-version
 .RE
 .SH "MISE FLAKE RESOLVE"
 [experimental] Resolve a package, app or development shell to its Nix store paths
@@ -7431,7 +7434,7 @@ Local directory with an optional #name (defaults to the nearest flake)
 Inspect an app
 .PP
 .RS 4
-mise flake resolve .#demo \-\-app
+mise flake resolve '.#demo' \-\-app
 .RE
 .PP
 Resolve the default package
@@ -7443,7 +7446,7 @@ mise flake resolve
 Inspect a named development shell
 .PP
 .RS 4
-mise flake resolve .#ci \-\-dev\-shell \-\-json
+mise flake resolve '.#ci' \-\-dev\-shell \-\-json
 .RE
 .SH "MISE FLAKE RUN"
 [experimental] Run a trusted local flake app
@@ -7523,7 +7526,7 @@ mise flake run \-\- \-\-version
 Run a named app
 .PP
 .RS 4
-mise flake run .#demo \-\- \-\-version
+mise flake run '.#demo' \-\- \-\-version
 .RE
 .SH "MISE FMT"
 Format mise TOML configuration
@@ -10483,6 +10486,13 @@ Placeholder for future monorepo pruning; `mise prune \-\-monorepo` is not implem
 Delete unused versions from the system installs directory instead of your own
 
 A version is kept when a config file your user has loaded, such as the system config, still selects it, or when a process you can inspect runs from it. Config files of other users are not known. mise uses `sudo` when it cannot write to the directory. Implies `\-\-tools`.
+.TP
+\fB\-\-nix\-store\fR
+Only reclaim unreferenced signed objects in dedicated, mise\-managed Nix stores
+
+Requires experimental Nix support, a reliable clock and exclusive use by registry\-aware clients. Does not remove installed tools or flake data. A first observation starts seven days of grace. Explicit runs remove up to 32 objects per store. Use \-\-dry\-run to count unowned objects before grace and batch limits, without advancing the timer.
+
+After Nix installs and tool removals, mise also checks eligible stores it created, removing up to eight objects per store per day. Set MISE_NIX_AUTO_GC=0 to disable automatic cleanup.
 .TP
 \fB\-\-tools\fR
 Only delete unused tool versions

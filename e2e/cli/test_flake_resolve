@@ -66,6 +66,7 @@ if [[ $MISE_PLATFORM == linux-* ]]; then
   assert_fail_contains "mise flake run .#demo --build-local -- --help" "untrusted flake project"
   assert_fail_contains "mise flake run --sandbox --build-local .#demo" "untrusted flake project"
   assert_fail_contains "mise flake develop --snapshot .#ci -- true" "untrusted flake project"
+  assert_fail_contains "mise flake develop --with-packages .#ci -- true" "untrusted flake project"
 fi
 assert_succeed "mise trust ."
 assert_fail_contains "MISE_EXPERIMENTAL=0 mise flake resolve" "experimental"
@@ -153,6 +154,15 @@ assert_succeed "mise flake resolve .#ci --dev-shell >../before"
 printf '[tasks.test]\nrun = "echo ok"\n' >mise.toml
 assert_succeed "mise flake resolve .#ci --dev-shell >../after"
 assert_fail_contains "mise flake build" "missing signed flake build receipt"
+if [[ $MISE_PLATFORM == linux-* ]]; then
+  assert_fail_contains "mise flake develop --with-packages .#ci -- true" "single trusted project"
+  assert_fail_contains "mise flake develop --with-packages --shell-hook .#ci -- true" "cannot be combined"
+  assert_fail_contains "mise flake develop --with-packages --snapshot .#ci -- true" "cannot be combined"
+  # Passing a flag to the command must not opt the shell into project packages.
+  assert_fail_contains "mise flake develop .#ci -- true --with-packages" "missing signed development shell receipt"
+else
+  assert_fail_contains "mise flake develop --with-packages .#ci -- true" "requires Linux"
+fi
 assert_succeed "cmp ../before ../after"
 assert_succeed "cmp ../pins flake.lock"
 assert_succeed "cmp ../fixture flake.nix"
