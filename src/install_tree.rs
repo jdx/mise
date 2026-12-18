@@ -23,7 +23,7 @@
 //! the install directory and joined with `/`. The files mise writes at the top
 //! of the install directory as its records of the install (`.mise-install.toml`,
 //! `.mise.published-at`, `.mise.checksum`, `.mise-additional-assets.toml`,
-//! `.mise-go-files`) are
+//! `.mise-go-files`, `.mise-generated-bins` and the `.mise-bins` it marks) are
 //! left out when they are plain, non-executable files. Anything else is recorded,
 //! whatever its name: `.mise-bins`, or a `.mise-env` an artifact brings.
 //! Every other file is recorded: unpacking removes the AppleDouble sidecars
@@ -481,6 +481,12 @@ impl Walk<'_> {
             let meta = std::fs::symlink_metadata(&path)?;
             let file_type = meta.file_type();
             if dir == self.root
+                && entry.file_name() == crate::backend::MISE_BINS_DIR
+                && self.root.join(GENERATED_BINS).is_file()
+            {
+                continue;
+            }
+            if dir == self.root
                 && (is_mise_record(&entry.file_name(), &meta, self.rule)
                     || is_packslip_instance(&entry.file_name(), &meta, self.root, self.rule))
             {
@@ -592,13 +598,18 @@ fn ensure_case_distinct(records: &[Record]) -> Result<()> {
     Ok(())
 }
 
+/// Marks a `.mise-bins` that mise made for an identity-layout install, so that
+/// the digest leaves it out. Unpacking the artifact does not make one.
+pub(crate) const GENERATED_BINS: &str = ".mise-generated-bins";
+
 /// mise's own records of an install at the top of its directory, which an
 /// install writes and `mise lock` does not unpack. Each is named, rather than
 /// every `.mise*` file, so that one an artifact brings still counts;
 /// `.mise-bins` holds links on PATH, so it counts too. A backend that comes to
 /// record digests ([`crate::backend::Backend::records_install_tree`]) adds the
 /// state files its install writes here.
-const MISE_RECORDS: [&str; 5] = [
+const MISE_RECORDS: [&str; 6] = [
+    GENERATED_BINS,
     crate::install_layout::record::RECEIPT_FILE,
     crate::backend::release_dates::MARKER,
     crate::toolset::install_state::CHECKSUM_FILE,
@@ -797,11 +808,25 @@ mod tests {
     }
 
     #[test]
+    fn generated_bins_are_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("tool"), "#!/bin/sh\n", 0o755);
+        let before = digest(dir.path()).unwrap();
+        // `.mise-bins` made for the identity layout, with its marker.
+        std::fs::create_dir_all(dir.path().join(".mise-bins")).unwrap();
+        symlink(dir.path().join("tool"), dir.path().join(".mise-bins/tool")).unwrap();
+        assert_ne!(before, digest(dir.path()).unwrap());
+        write(&dir.path().join(GENERATED_BINS), "", 0o644);
+        assert_eq!(before, digest(dir.path()).unwrap());
+    }
+
+    #[test]
     fn mise_records_are_left_out() {
         let dir = tempfile::tempdir().unwrap();
         tree(dir.path());
         let before = digest(dir.path()).unwrap();
-        for record in MISE_RECORDS {
+        // The generated-bins marker also hides `.mise-bins`: see the next test.
+        for record in MISE_RECORDS.into_iter().filter(|r| *r != GENERATED_BINS) {
             write(&dir.path().join(record), "x", 0o644);
         }
         assert_eq!(before, digest(dir.path()).unwrap());

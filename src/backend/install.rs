@@ -607,9 +607,6 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
     backend.record_install_tree(&ctx, &mut tv);
 
     let install_path = tv.install_path();
-    if allocated.is_some() {
-        keep_receipt_off_path(&ctx, backend, &tv).await;
-    }
     // Identity layout: the receipt (it marks the install complete), the version
     // link for the requesting tool and the unlocked selection. A failure after
     // the receipt is written withdraws the install, as below.
@@ -654,6 +651,10 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
     let finished = match backend.finish_install_changes(&ctx, &tv).await {
         Ok(()) => {
             postinstalled = true;
+            // After the postinstall hook, so a command it adds is linked too.
+            if allocated.is_some() {
+                keep_receipt_off_path(&ctx, backend, &tv).await;
+            }
             // Keep the incomplete marker through the postinstall hook, so a
             // failed hook leaves a version no later resolution selects. A
             // verification failure is the backend's to track (packslip keeps
@@ -702,6 +703,11 @@ async fn keep_receipt_off_path<B: Backend + ?Sized>(
     tv: &ToolVersion,
 ) {
     use crate::backend::MISE_BINS_DIR;
+    // Windows copies instead of linking, and a copy cannot find the files beside
+    // the original; the receipt is no command there either.
+    if cfg!(windows) || crate::backend::static_helpers::unpacks_for_windows() {
+        return;
+    }
     let install_path = tv.install_path();
     let bins_dir = install_path.join(MISE_BINS_DIR);
     if bins_dir.exists() {
@@ -736,7 +742,9 @@ async fn keep_receipt_off_path<B: Backend + ?Sized>(
             .list_bin_paths(&ctx.config, tv)
             .await
             .is_ok_and(|paths| paths == [runtime_path.join(MISE_BINS_DIR)]);
-    if !used {
+    // Marked, so the install-tree digest leaves this directory out: unpacking the
+    // artifact for `mise lock` does not make it.
+    if !used || file::write(install_path.join(install_tree::GENERATED_BINS), "").is_err() {
         let _ = file::remove_all(&bins_dir);
     }
 }
