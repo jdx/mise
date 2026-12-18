@@ -178,6 +178,9 @@ pub(super) struct PrOptions {
     /// A [`RebaseRequest`] for this branch was checked: the run replaces
     /// commits mise did not make.
     pub rebase: bool,
+    /// Set once the pull request is published, even if the run fails
+    /// afterwards, as when the checkout cannot be put back.
+    pub published: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 /// One tool whose resolved versions the upgrade changed.
@@ -594,6 +597,9 @@ where
         run,
     )
     .await;
+    if let Ok(Some(_)) = &result {
+        opts.published.set(true);
+    }
     // A failed resolver must not leave a new push URL for the next git command.
     let config_result = start.git_configs.restore();
     // A failed config restore says nothing about which checkout is active.
@@ -685,7 +691,8 @@ impl RebaseRequest {
         }
         let root = crate::git::Git::get_root()
             .wrap_err("`mise upgrade --pr-rebase` runs in a git repository")?;
-        let git = GitRepo::new(root, false)?;
+        // The fetch runs with the token, so no hook in the checkout runs.
+        let git = GitRepo::new(root, true)?;
         let repo = GithubRepo::from_remote_url(&git.remote_url(REMOTE)?)?;
         git.check_push_urls(&repo)?;
         if crate::github::resolve_token_for_api_url(&repo.api_url).is_none() {

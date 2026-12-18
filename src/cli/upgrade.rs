@@ -618,19 +618,21 @@ impl Upgrade {
             }
             None => None,
         };
-        let result = self.run_plain(request.as_ref()).await;
+        let published = std::rc::Rc::new(std::cell::Cell::new(false));
+        let result = self.run_plain(request.as_ref(), &published).await;
         if let Some(request) = &request {
-            request.finish(matches!(result, Ok(true))).await;
+            request.finish(published.get()).await;
         }
-        result.map(drop)
+        result
     }
 
-    /// Runs the upgrade, or with --pr, publishes it without `[upgrade_prs]`.
-    /// Returns whether it published a pull request.
+    /// Runs the upgrade, or with --pr, publishes it without `[upgrade_prs]`,
+    /// setting `published` once the pull request is.
     async fn run_plain(
         mut self,
         request: Option<&super::upgrade_pr::RebaseRequest>,
-    ) -> Result<bool> {
+        published: &std::rc::Rc<std::cell::Cell<bool>>,
+    ) -> Result<()> {
         if let Some(request) = request {
             let branch = self
                 .pr_branch
@@ -672,10 +674,11 @@ impl Upgrade {
                 unplanned: false,
                 group: None,
                 rebase: request.is_some(),
+                published: published.clone(),
             };
             return super::upgrade_pr::run(opts, Box::pin(self.run_tools()))
                 .await
-                .map(|outcome| matches!(outcome, super::upgrade_pr::Outcome::Published(_)));
+                .map(drop);
         }
         let deps = self.deps;
         let dry_run = self.is_dry_run();
@@ -683,7 +686,7 @@ impl Upgrade {
         if deps {
             deps_upgrade::update(&upgrades, dry_run).await?;
         }
-        Ok(false)
+        Ok(())
     }
 
     pub(super) async fn run_tools(mut self) -> Result<()> {

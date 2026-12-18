@@ -496,8 +496,8 @@ struct Context<'a> {
     /// With `--pr-rebase`, the branch of the pull request to redo: the only
     /// one this run updates.
     rebase: Option<String>,
-    /// Whether the pull request to redo was published.
-    rebased: std::cell::Cell<bool>,
+    /// Set once the pull request to redo is published.
+    rebased: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 /// Runs `mise upgrade --pr` once per group of `declared`.
@@ -511,23 +511,26 @@ pub(super) async fn run(args: Args, declared: Declared) -> Result<()> {
     // A run in a group's dir checks and finishes the request itself, even
     // when it fails.
     let delegated = std::cell::Cell::new(false);
-    let result = run_groups(args, declared, request.as_ref(), &delegated).await;
+    // Set once the requested pull request is published, even if the run
+    // fails afterwards.
+    let rebased = std::rc::Rc::new(std::cell::Cell::new(false));
+    let result = run_groups(args, declared, request.as_ref(), &delegated, &rebased).await;
     if let Some(request) = &request
         && !delegated.get()
     {
-        request.finish(matches!(result, Ok(true))).await;
+        request.finish(rebased.get()).await;
     }
-    result.map(drop)
+    result
 }
 
-/// Runs the selected groups. Returns whether the pull request of a
-/// `--pr-rebase` request was published here.
+/// Runs the selected groups.
 async fn run_groups(
     mut args: Args,
     declared: Declared,
     request: Option<&super::upgrade_pr::RebaseRequest>,
     delegated: &std::cell::Cell<bool>,
-) -> Result<bool> {
+    rebased: &std::rc::Rc<std::cell::Cell<bool>>,
+) -> Result<()> {
     if let Some(request) = request {
         args.base = Some(request.base.clone());
     }
@@ -580,7 +583,7 @@ async fn run_groups(
         all_tools: vec![],
         skills_group: None,
         rebase: request.map(|request| request.branch.clone()),
-        rebased: std::cell::Cell::new(false),
+        rebased: rebased.clone(),
     };
     let claims = if here
         .iter()
@@ -651,7 +654,7 @@ async fn run_groups(
             failed.join(", ")
         );
     }
-    Ok(ctx.rebased.get())
+    Ok(())
 }
 
 /// The groups whose names match any of `patterns`, in the order they are
@@ -841,12 +844,7 @@ async fn run_group(
     for job in jobs.into_iter().filter(|job| wanted(&job.branch)) {
         let job_branch = job.branch.clone();
         match publish(ctx, name, group, job, false, false, vec![]).await {
-            Ok(Outcome::Published(updates)) => {
-                if ctx.rebase.as_ref() == Some(&job_branch) {
-                    ctx.rebased.set(true);
-                }
-                published.extend(updates);
-            }
+            Ok(Outcome::Published(updates)) => published.extend(updates),
             Ok(Outcome::Done) => {}
             // Its update is on no branch, so nothing it replaces retires.
             Ok(Outcome::LeftAlone) => left_alone = true,
@@ -1034,6 +1032,11 @@ async fn publish_job(
         updates,
         group: Some(name.to_string()),
         rebase,
+        // Only the requested pull request answers the request.
+        published: match rebase {
+            true => ctx.rebased.clone(),
+            false => Default::default(),
+        },
     };
     if !tools {
         return super::upgrade_pr::run(opts, async { Ok(()) }).await;

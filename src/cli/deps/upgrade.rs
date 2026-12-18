@@ -218,6 +218,7 @@ impl DepsUpgrade {
             unplanned: false,
             group: None,
             rebase: false,
+            published: Default::default(),
         };
         crate::cli::upgrade_pr::run(opts, async { Ok(()) })
             .await
