@@ -361,6 +361,17 @@ async fn versions_index_tool<B: Backend + ?Sized>(
         return Err("its matcher selects more than the shared one");
     }
     let ba = backend.ba();
+    // The index holds the newest releases, which a registry `max_version` may
+    // exclude, and it can only vouch for the answer of the list it was built
+    // from.
+    if !ba.has_explicit_backend()
+        && !ba.has_env_backend_override()
+        && ba
+            .registry_tool()
+            .is_some_and(|tool| tool.has_max_version())
+    {
+        return Err("the registry caps its versions");
+    }
     // The full list would be empty after a failure, and resolution fail with it.
     if version_listing_failure(ba).is_some() {
         return Err("listing its versions failed");

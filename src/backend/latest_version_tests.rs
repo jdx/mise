@@ -2166,3 +2166,80 @@ async fn test_inline_install_before_wins_over_config_entry() {
     assert_eq!(backend.stable_calls(), 1);
     assert_eq!(backend.list_calls(), 1);
 }
+
+/// The registry's `jactionlint` entry caps every backend below 3.0.0, the
+/// release that became arbitre and is signed by another repository. Drop these
+/// tests with the entry; `registry.rs` tests the bounds themselves.
+#[tokio::test]
+async fn test_registry_max_version_caps_latest_and_the_listing() {
+    let _settings = crate::test::SettingsGuard::lock();
+    let config = Config::get().await.unwrap();
+    let listed = |version: &str| VersionInfo {
+        version: version.to_string(),
+        ..Default::default()
+    };
+    // The upstream's own latest release is the one the registry caps.
+    let backend = LatestBackend::new("jactionlint")
+        .with_stable_result(Some("3.0.0"))
+        .with_remote_versions(vec![listed("2.7.1"), listed("2.7.2"), listed("3.0.0")]);
+
+    assert_eq!(
+        backend
+            .latest_version(&config, None, None)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("2.7.2")
+    );
+    assert_eq!(
+        backend
+            .latest_version_unfiltered(&config, None)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("2.7.2")
+    );
+    let versions = backend
+        .list_remote_versions_with_info(&config)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|v| v.version)
+        .collect::<Vec<_>>();
+    // The listing may come from the versions host rather than the backend.
+    assert!(versions.iter().any(|v| v == "2.7.2"), "{versions:?}");
+    assert!(!versions.iter().any(|v| v == "3.0.0"), "{versions:?}");
+
+    // The fast path still answers when its release is inside the range.
+    let backend = LatestBackend::new("jactionlint")
+        .with_stable_result(Some("2.7.2"))
+        .with_remote_versions(vec![listed("2.7.2"), listed("3.0.0")]);
+    assert_eq!(
+        backend
+            .latest_version(&config, None, None)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("2.7.2")
+    );
+}
+
+#[tokio::test]
+async fn test_registry_max_version_does_not_cap_an_explicit_backend() {
+    let _settings = crate::test::SettingsGuard::lock();
+    let config = Config::get().await.unwrap();
+    let backend = LatestBackend::new("github:jdx/jactionlint")
+        .with_stable_result(Some("3.0.0"))
+        .with_remote_versions(vec![VersionInfo {
+            version: "3.0.0".to_string(),
+            ..Default::default()
+        }]);
+    assert_eq!(
+        backend
+            .latest_version(&config, None, None)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("3.0.0")
+    );
+}

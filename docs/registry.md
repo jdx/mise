@@ -46,8 +46,9 @@ differs. `mise tool aws-cli` shows the options a shorthand applies.
 
 mise uses the first backend in the shorthand's list that is enabled, supports
 your platform and covers the requested version. A backend can declare a
-`min_version` and an exclusive `max_version`. hk's packslip backend starts at
-1.58.1, so `hk@1.58.1` and later install with packslip while older versions use
+`min_version` and an exclusive `max_version`, and `latest` never resolves to a
+version outside the range of the backend that serves it. hk's packslip backend
+starts at 1.58.1, so `hk@1.58.1` and later install with packslip while older versions use
 aqua. A lock entry, an installed plugin, a
 [`[tool_alias]`](/dev-tools/aliases.html) or a `MISE_BACKENDS_<TOOL>`
 environment variable can override that choice. Run `mise tool <name>` to see

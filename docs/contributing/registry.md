@@ -388,6 +388,29 @@ another backend. The same applies to `min_version` alone: hk lists 1.58.1 and
 later from packslip and earlier releases from aqua. A prefix inside one range,
 such as `mise ls-remote tool 1`, lists only that range's backend.
 
+To stop a tool at a release it should not go past, such as the last version
+published under a name that was later renamed, set the same `max_version` on
+every backend. No backend serves a version at or above it, so `latest`, `mise
+ls-remote` and `mise outdated` stop below it, even when the upstream's own
+latest release is newer, and `tool@3` fails with "none of its backends ... are
+supported" instead of installing a release the registry does not vouch for:
+
+<!-- schema: skip -->
+
+```toml
+backends = [
+  { full = "aqua:example/tool", max_version = "3.0.0" },
+  { full = "github:example/tool", max_version = "3.0.0" },
+]
+bins = ["tool"]
+version_order = "semver"
+```
+
+A backend that lists a release above its own `max_version` (or below its
+`min_version`) never has it chosen as `latest`: mise takes the newest release
+inside the backend's range instead. This applies to registry shorthands only;
+an explicit backend identifier or a backend override is not capped.
+
 A locked backend stays in use only for the versions it serves. If the lockfile
 records `tool-legacy` and the config moves to `tool@2`, mise selects `tool-next`
 instead of asking the legacy backend for a release it does not publish.
