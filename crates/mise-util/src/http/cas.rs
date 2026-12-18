@@ -446,8 +446,9 @@ const PIN_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// other processes. Were each thread to poll, the wait would run out for the
 /// last of many: polls 10ms apart let about one through per poll, and a slow
 /// Windows runner's read and replace take longer still. Its value is when a
-/// turn last gave up on a stuck lock, so the turns queued behind that one try
-/// the lock once instead of each sitting out the whole wait again.
+/// turn last gave up on a stuck lock, so for one wait after that the turns
+/// queued behind it try the lock once instead of each sitting out the whole
+/// wait again.
 static PIN_TURN: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
 /// A shorter wait for a test that holds the lock on purpose, so it doesn't sit
@@ -485,7 +486,11 @@ fn record_pin(root: &Path, algo: &str, hex: &str, blake3: String, keep: &Keep<'_
             break lock;
         }
         if started.elapsed() >= wait {
-            *gave_up = Some(std::time::Instant::now());
+            // Only a turn that sat out the whole wait marks the lock stuck; one
+            // that tried once would keep the shortcut going past its time.
+            if !wait.is_zero() {
+                *gave_up = Some(std::time::Instant::now());
+            }
             eyre::bail!("another process held the pin index for {wait:?}");
         }
         std::thread::sleep(std::time::Duration::from_millis(10));

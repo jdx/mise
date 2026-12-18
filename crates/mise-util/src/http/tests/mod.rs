@@ -1122,6 +1122,121 @@ fn test_a_stuck_pin_lock_keeps_the_download() {
     *cas::TEST_ROOT.lock().unwrap() = None;
 }
 
+/// Keep a copy of `hello` (the bytes "hello") under `pin` as a download of `url`.
+fn keep_pinned(dir: &std::path::Path, url: &str, pin: &str) {
+    let path = dir.join(url_hash(url)).join("artifact");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"hello").unwrap();
+    let kept = cas::store(
+        &path,
+        cas::Keep {
+            request_hash: &url_hash(url),
+            url,
+            pin: Some(pin),
+            validator: None,
+            effective_filename: None,
+        },
+    )
+    .unwrap();
+    assert!(kept.is_some(), "{url} was not kept");
+}
+
+fn hello_pin(dir: &std::path::Path) -> String {
+    let hello = dir.join("hello");
+    std::fs::write(&hello, b"hello").unwrap();
+    format!(
+        "sha256:{}",
+        crate::hash::file_hash_prog::<sha2::Sha256>(&hello, None).unwrap()
+    )
+}
+
+/// Downloads queued behind one that gave up on a stuck pin lock try it once
+/// instead of each sitting out the whole wait, and once the lock is free a
+/// URL is recorded again.
+#[test]
+fn test_downloads_queued_behind_a_stuck_pin_lock_give_up_together() {
+    let _settings = set_test_http_retries(0);
+    let cache = tempfile::tempdir().unwrap();
+    *cas::TEST_ROOT.lock().unwrap() = Some(cache.path().to_path_buf());
+    let wait = Duration::from_millis(100);
+    *cas::TEST_PIN_LOCK_WAIT.lock().unwrap() = Some(wait);
+    let dir = tempfile::tempdir().unwrap();
+    let pin = hello_pin(dir.path());
+    let held = crate::lock_file::LockFile::at(&cache.path().join("pins.lock"))
+        .lock()
+        .unwrap();
+
+    let urls: Vec<String> = (0..10)
+        .map(|i| format!("https://queued-{i}.example.com/artifact"))
+        .collect();
+    let started = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        for url in &urls {
+            let (dir, pin) = (dir.path(), &pin);
+            scope.spawn(move || keep_pinned(dir, url, pin));
+        }
+    });
+    // Each waiting out the lock in turn would take ten waits.
+    let took = started.elapsed();
+    assert!(took < wait * 6, "the queued downloads took {took:?}");
+    for url in &urls {
+        assert!(cas::lookup_pin(&pin, url).is_none());
+    }
+
+    drop(held);
+    let url = "https://after.example.com/artifact";
+    keep_pinned(dir.path(), url, &pin);
+    assert!(
+        cas::lookup_pin(&pin, url).is_some(),
+        "{url} was not recorded"
+    );
+
+    *cas::TEST_PIN_LOCK_WAIT.lock().unwrap() = None;
+    *cas::TEST_ROOT.lock().unwrap() = None;
+}
+
+/// A download that tried a stuck pin lock only once doesn't extend the time
+/// in which others only try once: a wait after the lock was found stuck, the
+/// next download waits for the lock again, and records its URL when the lock
+/// is freed during that wait.
+#[test]
+fn test_trying_a_stuck_pin_lock_once_does_not_extend_the_shortcut() {
+    let _settings = set_test_http_retries(0);
+    let cache = tempfile::tempdir().unwrap();
+    *cas::TEST_ROOT.lock().unwrap() = Some(cache.path().to_path_buf());
+    let wait = Duration::from_millis(100);
+    *cas::TEST_PIN_LOCK_WAIT.lock().unwrap() = Some(wait);
+    let dir = tempfile::tempdir().unwrap();
+    let pin = hello_pin(dir.path());
+    let held = crate::lock_file::LockFile::at(&cache.path().join("pins.lock"))
+        .lock()
+        .unwrap();
+
+    // Found stuck, then tried once halfway through the shortcut.
+    keep_pinned(dir.path(), "https://first.example.com/artifact", &pin);
+    let stuck_at = std::time::Instant::now();
+    std::thread::sleep(wait / 2);
+    keep_pinned(dir.path(), "https://second.example.com/artifact", &pin);
+
+    // Past the shortcut counted from when the lock was found stuck, though not
+    // from the single try. The lock is freed while this download waits for it.
+    std::thread::sleep((wait + wait / 5).saturating_sub(stuck_at.elapsed()));
+    let url = "https://third.example.com/artifact";
+    std::thread::scope(|scope| {
+        let (dir, pin) = (dir.path(), &pin);
+        scope.spawn(move || keep_pinned(dir, url, pin));
+        std::thread::sleep(wait / 2);
+        drop(held);
+    });
+    assert!(
+        cas::lookup_pin(&pin, url).is_some(),
+        "{url} was not recorded"
+    );
+
+    *cas::TEST_PIN_LOCK_WAIT.lock().unwrap() = None;
+    *cas::TEST_ROOT.lock().unwrap() = None;
+}
+
 fn stored_blob(cache: &std::path::Path) -> PathBuf {
     let dir = std::fs::read_dir(cache.join("blobs"))
         .unwrap()
