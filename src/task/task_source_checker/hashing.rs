@@ -303,6 +303,25 @@ mod tests {
         build_source_matcher, glob_walk_pruned, source_glob_patterns,
     };
 
+    /// A directory that is both out of reach of every pattern and excluded must be skipped
+    /// once; skipping it twice would also drop the siblings sorted after it.
+    #[test]
+    fn a_directory_skipped_for_two_reasons_keeps_its_later_siblings() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::create_dir_all(root.join("target"))?;
+        fs::write(root.join("a.toml"), "")?;
+        fs::write(root.join("z.toml"), "")?;
+        let sources = ["*.toml".to_string(), "!target/**".to_string()];
+        let matcher = build_source_matcher(root, root, &sources);
+        let patterns = source_glob_patterns(&sources);
+        let pruner = DirPruner::for_sources(&matcher, root, &sources);
+        let files = get_file_metadatas(root, &patterns, &matcher, &pruner)?;
+        let names = files.iter().map(|(path, _)| path.clone()).collect_vec();
+        assert_eq!(names, [root.join("a.toml"), root.join("z.toml")]);
+        Ok(())
+    }
+
     #[test]
     fn get_file_metadatas_selects_the_same_files_without_entering_excluded_directories()
     -> Result<()> {

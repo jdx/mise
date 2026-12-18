@@ -630,12 +630,14 @@ impl Iterator for GlobWalker {
             let is_dir = entry.file_type().is_dir();
             // Whether to read a directory is separate from whether it is selected: a pattern
             // at its depth limit can select the directory without anything below it.
-            if is_dir && !self.directory_may_match(&entry) {
-                self.walker.skip_current_dir();
-            }
+            // Skip at most once: a second `skip_current_dir` would leave the parent directory too.
+            let mut skip = is_dir && !self.directory_may_match(&entry);
             if is_dir && self.pruner.excludes_entry(&entry) {
-                self.walker.skip_current_dir();
+                skip = true;
                 self.pruned = true;
+            }
+            if skip {
+                self.walker.skip_current_dir();
             }
             let Ok(relative) = entry.path().strip_prefix(&self.base) else {
                 continue;
