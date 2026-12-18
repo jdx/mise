@@ -84,6 +84,11 @@ if (-not (Select-String -Path $PROFILE.CurrentUserAllHosts -SimpleMatch $activat
 Windows PowerShell 5.1 and PowerShell 7 keep separate profile directories, so run
 this in each; see [PowerShell profiles](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_profiles).
 
+If you define your own `prompt` function, define it before the activation line so
+mise can wrap it. A `prompt` defined afterwards, for example in a host-specific
+`$PROFILE`, replaces mise's wrapper, and Windows PowerShell 5.1 then stops
+updating the environment after startup.
+
 mise updates the environment when you change directories only in PowerShell 7
 and newer. Windows PowerShell 5.1 updates it at the next prompt and prints a
 warning at startup; set `$env:MISE_PWSH_CHPWD_WARNING=0` to hide the warning.
