@@ -624,7 +624,7 @@ impl Use {
     }
 
     async fn tool_selector(&self) -> Result<ToolArg> {
-        if !console::user_attended_stderr() {
+        if !console::user_attended_stderr() || mise_util::env::prompts_disabled() {
             bail!("No tool specified and not running interactively");
         }
         let theme = crate::ui::theme::get_theme();
