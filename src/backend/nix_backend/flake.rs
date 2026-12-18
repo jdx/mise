@@ -3,6 +3,8 @@
 mod build;
 mod cache;
 mod develop;
+#[cfg(target_os = "linux")]
+mod generation;
 mod inputs;
 mod output;
 mod project;

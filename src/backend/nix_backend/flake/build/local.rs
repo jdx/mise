@@ -1,224 +1,217 @@
-//! Receipts and original build objects are untrusted cache data. Only an
-//! independent pin published by this installation authorizes local replay.
-use super::super::super::{gc, roots};
-use super::{Local, output, runtime};
+use super::super::generation::{Entry, OFFLINE_MISS};
+use super::{Local, output};
 use eyre::{Result, WrapErr, ensure, eyre};
 use mise_pkg::nix::{Client, Report};
-use mise_pkg_nix_build::{LocalBuildReceipt, ResolvedInstallable, SandboxCheck, check_sandbox};
+use mise_pkg_nix_build::{ResolvedInstallable, SandboxCheck, check_sandbox};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::io::{self, Read};
+use std::path::Path;
 
-const ID: usize = 16;
-const OFFLINE_MISS: &str =
-    "missing signed flake build receipt and no independent local build pin in offline mode";
-
-// Open the host pin without following links or blocking on special files.
-// It names one immutable generation and authenticates the entire receipt.
-fn read_pin(path: &Path) -> Result<Option<(String, [u8; 32])>> {
-    let mut file = match File::options()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(path)
-    {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        other => other?,
+// An ordinary v4 derivation names a path for every output. A fixed or
+// content-addressed output can have any name, including a sibling of out.
+fn ordinary_outputs(drv: &serde_json::Value) -> bool {
+    let Some(outputs) = drv["outputs"].as_object() else {
+        return false;
     };
-    let meta = file.metadata()?;
-    ensure!(
-        meta.is_file()
-            && meta.nlink() == 1
-            && meta.uid() == nix::unistd::geteuid().as_raw()
-            && meta.mode() & 0o077 == 0
-            && meta.len() == (ID + 32) as u64,
-        "invalid local Nix build pin"
-    );
-    let mut generation = [0; ID];
-    let mut pin = [0; 32];
-    file.read_exact(&mut generation)?;
-    file.read_exact(&mut pin)?;
-    ensure!(
-        generation.iter().all(u8::is_ascii_alphanumeric),
-        "invalid local Nix generation"
-    );
-    Ok(Some((String::from_utf8(generation.to_vec())?, pin)))
-}
-
-struct Entry {
-    _lock: File,
-    generations: PathBuf,
-    pin: PathBuf,
+    !outputs.is_empty()
+        && outputs.values().all(|output| {
+            matches!(output.as_object(), Some(fields) if fields.len() == 1)
+                && output["path"].as_str().is_some_and(|path| !path.is_empty())
+        })
 }
 
 impl Local<'_> {
-    fn entry(&self, root: &Path, resolved: &ResolvedInstallable, offline: bool) -> Result<Entry> {
-        let data = self.data.canonicalize()?;
-        let pins = data.join("nix-local-pins");
-        if offline
-            && pins
-                .symlink_metadata()
-                .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
-        {
-            eyre::bail!(OFFLINE_MISS);
-        }
-        let meta = data.metadata()?;
-        ensure!(
-            meta.uid() == nix::unistd::geteuid().as_raw() && meta.mode() & 0o022 == 0,
-            "insecure mise data directory for local build pins"
-        );
-        ensure!(
-            !pins.starts_with(root)
-                && !root.starts_with(&pins)
-                && !pins.starts_with(self.project)
-                && !self.project.starts_with(&pins),
-            "local build pins must be outside the project and Nix root"
-        );
-        runtime::private_dir(&pins)?;
+    fn entry(
+        &self,
+        root: &Path,
+        (resolved, name): (&ResolvedInstallable, &str),
+        offline: bool,
+    ) -> Result<Entry> {
         let closure = &resolved.closure;
-        let identity = serde_json::to_vec(&(
-            "local-out-v1",
-            root,
-            self.project,
+        // Bind replay to the original path bytes and independent host approvals.
+        let key = Sha256::digest(serde_json::to_vec(&(
+            "local-package-v3",
+            root.as_os_str().as_encoded_bytes(),
+            self.project.as_os_str().as_encoded_bytes(),
             self.snapshot.nar_hash(),
             &closure.attribute,
             &closure.drv_path,
-            &closure.outputs()["out"],
-        ))?;
-        let key = hex::encode(Sha256::digest(identity));
-        let local = root.join("runtime/local");
-        runtime::private_dir(&local)?;
-        let generations = local.join(&key);
-        runtime::private_dir(&generations)?;
-        // The shared runtime lease covers the complete operation. Serialize
-        // this selection only, without holding the signed cache writer lock.
-        let lock = File::options()
-            .read(true)
-            .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
-            .open(&generations)?;
-        lock.lock()?;
-        Ok(Entry {
-            _lock: lock,
-            generations,
-            pin: pins.join(key),
-        })
+            name,
+            &closure.outputs()[name],
+            self.go.map(|go| &go.versions),
+            self.dependencies,
+        ))?);
+        Entry::lock(self.data, self.project, root, key.into(), offline)
     }
 
     pub(super) fn realize<R: Read>(
         self,
-        resolved: &ResolvedInstallable,
+        (resolved, name): (&ResolvedInstallable, &str),
         root: &Path,
         client: &Client,
         dir: &output::Prefix,
         offline: bool,
         mut fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Report> {
-        let entry = self.entry(root, resolved, offline)?;
         let closure = &resolved.closure;
+        let mut dependency_keys = std::collections::BTreeSet::new();
+        for drv in self.dependencies {
+            let input = closure.derivations.get(drv)
+                .filter(|input| drv != &closure.drv_path &&
+                    ordinary_outputs(&input.json))
+                .ok_or_else(|| eyre!("--build-dependency requires the exact .drv path of an ordinary dependency of the selected package"))?;
+            dependency_keys.extend(
+                input
+                    .outputs
+                    .values()
+                    .filter_map(|out| mise_pkg::narinfo_path(out)),
+            );
+        }
+        let entry = self.entry(root, (resolved, name), offline)?;
         let prefix = dir.path.join("r");
-        if let Some((id, pin)) = read_pin(&entry.pin)? {
-            let work = entry.generations.join(id);
-            roots::private(&work)?;
-            let store = work.join("store");
-            let builds = work.join("builds");
-            roots::private(&store)?;
-            roots::private(&builds)?;
-            let receipt = LocalBuildReceipt::open(&work.join("receipt"), pin)?;
-            return Ok(receipt
-                .replay(
+
+        if let Some((receipt, store, builds)) = entry.existing()? {
+            let target = (&*prefix, &*prefix);
+            let report = match self.go {
+                Some(go) => receipt.replay_with_public_go_proxy(
                     self.snapshot,
-                    (closure, "out"),
+                    (closure, name),
+                    client,
+                    (&store, &builds),
+                    &go.policy,
+                    target,
+                )?,
+                None => receipt.replay(
+                    self.snapshot,
+                    (closure, name),
                     client,
                     &store,
                     &builds,
-                    (&prefix, &prefix),
-                )?
-                .relocation);
+                    target,
+                )?,
+            };
+            return Ok(report.relocation);
         }
         ensure!(!offline, OFFLINE_MISS);
         ensure!(
             check_sandbox()? == SandboxCheck::Verified,
             "could not verify the Linux build sandbox"
         );
-        let work = tempfile::Builder::new()
-            .prefix("")
-            .rand_bytes(ID)
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(&entry.generations)?;
-        let store = work.path().join("store");
-        let builds = work.path().join("builds");
-        runtime::private_dir(&store)?;
-        runtime::private_dir(&builds)?;
-        let missing = mise_pkg::narinfo_path(&closure.outputs()["out"])
+
+        let (work, store, builds) = entry.stage()?;
+        let missing = mise_pkg::narinfo_path(&closure.outputs()[name])
             .ok_or_else(|| eyre!("invalid output path"))?;
-        let recorded = self
-            .snapshot
-            .plan_recorded((closure, "out"), client, &store, &builds, |key| {
-                if key == missing {
-                    return Err(io::ErrorKind::NotFound.into());
+        // Only approved inputs may fall back on a definite narinfo miss.
+        // Check the actual planner selections again before any execution.
+        let mut approved = std::collections::BTreeMap::new();
+        if let Some(go) = self.go {
+            for (path, drv) in &closure.derivations {
+                if go.approves(&drv.json)
+                    && let Some(output) = drv.outputs.get("out")
+                    && let Some(key) = mise_pkg::narinfo_path(output)
+                {
+                    approved.insert(path, key);
                 }
-                // Even a dependency 404 must stop planning.
-                fetch(key).map_err(io::Error::other)
+            }
+        }
+        let cache = |key: &str| {
+            if key == missing {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            fetch(key).map_err(|e| {
+                let error = output::cache_error(key, e);
+                if error.kind() != io::ErrorKind::NotFound
+                    || dependency_keys.contains(key)
+                    || approved.values().any(|narinfo| narinfo == key)
+                {
+                    return error;
+                }
+                // Keep the miss fatal, but identify the exact builder to review.
+                if let Some((drv, _)) = closure.derivations.iter().find(|(drv, input)| {
+                    *drv != &closure.drv_path
+                        && ordinary_outputs(&input.json)
+                        && input.outputs.values().any(|out| mise_pkg::narinfo_path(out).as_deref() == Some(key))
+                }) {
+                    return io::Error::other(format!(
+                        "dependency {drv} is missing from the signed cache. For build inputs, review the builder before using --build-dependency. Signed outputs require all references in the signed cache."
+                    ));
+                }
+                io::Error::other(error)
             })
-            .wrap_err("planning a local build with signed dependencies")?;
+        };
+        let recorded = match self.go {
+            Some(go) => self.snapshot.plan_recorded_with_public_go_proxy(
+                (closure, name),
+                client,
+                (&store, &builds),
+                &go.policy,
+                cache,
+            ),
+            None => self
+                .snapshot
+                .plan_recorded((closure, name), client, &store, &builds, cache),
+        }
+        .wrap_err("planning a local build with signed dependencies")?;
         ensure!(
-            recorded.plan().builds() == [closure.drv_path.as_str()]
-                && recorded.plan().fetches().is_empty(),
-            "only the selected package may be built locally"
+            recorded.plan().builds().contains(&closure.drv_path)
+                && recorded
+                    .plan()
+                    .builds()
+                    .iter()
+                    .all(|drv| drv == &closure.drv_path || self.dependencies.contains(drv))
+                && recorded
+                    .plan()
+                    .fetches()
+                    .iter()
+                    .all(|drv| approved.contains_key(drv)),
+            "local plan requires unapproved dependency builders or downloads"
         );
         let running = dir.lease.before_launch()?;
         // Keep the inputs and blocker on an ambiguous execution failure.
         let work = work.keep();
-        let (report, receipt) = recorded.execute_trusted(&prefix, &prefix)?;
+        let (report, receipt) = match self.go {
+            Some(go) => {
+                let mut downloads = go.downloads();
+                recorded.execute_trusted_with_downloads(
+                    |url| downloads.fetch(url),
+                    &prefix,
+                    &prefix,
+                )?
+            }
+            None => recorded.execute_trusted(&prefix, &prefix)?,
+        };
         running.finish()?;
         ensure!(
             report
                 .relocation
                 .objects
                 .first()
-                .is_some_and(|o| o.source.store_path == closure.outputs()["out"]),
+                .is_some_and(|o| o.source.store_path == closure.outputs()[name]),
             "unexpected local build output"
         );
-        let pin = receipt.publish(&work.join("receipt"))?;
-        gc::sync_dir(&entry.generations)?;
-        let parent = entry.pin.parent().unwrap();
-        let mut pending = tempfile::NamedTempFile::new_in(parent)?;
-        pending.write_all(work.file_name().unwrap().as_encoded_bytes())?;
-        pending.write_all(&pin)?;
-        pending.as_file().sync_all()?;
-        pending.persist_noclobber(&entry.pin)?;
-        gc::sync_dir(parent)?;
+
+        entry.publish(&work, &receipt)?;
         Ok(report.relocation)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::symlink;
-
-    #[test]
-    fn pin_must_be_a_private_regular_file_and_name_one_generation() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let pin = dir.path().join("pin");
-        assert!(read_pin(&pin)?.is_none());
-        let mut bytes = [b'a'; ID + 32];
-        fs::write(&pin, bytes)?;
-        fs::set_permissions(&pin, fs::Permissions::from_mode(0o600))?;
-        assert_eq!(read_pin(&pin)?, Some(("a".repeat(ID), [b'a'; 32])));
-        let alias = dir.path().join("alias");
-        symlink(&pin, &alias)?;
-        assert!(read_pin(&alias).is_err());
-        fs::remove_file(&alias)?;
-        fs::hard_link(&pin, &alias)?;
-        assert!(read_pin(&pin).is_err());
-        fs::remove_file(&alias)?;
-        bytes[0] = b'/';
-        fs::write(&pin, bytes)?;
-        assert!(read_pin(&pin).is_err());
-        fs::write(&pin, "short")?;
-        assert!(read_pin(&pin).is_err());
-        Ok(())
+#[test]
+fn ordinary_build_approval_checks_every_output_by_kind() {
+    use serde_json::json;
+    let ordinary = json!({"path": "abc-result"});
+    let fixed = json!({"hash":"sha256-test", "method":"nar"});
+    assert!(ordinary_outputs(&json!({"outputs":{"dev":ordinary}})));
+    assert!(ordinary_outputs(
+        &json!({"outputs":{"dev":ordinary,"out":ordinary}})
+    ));
+    for outputs in [
+        json!({"dev":fixed}),
+        json!({"out":ordinary,"dev":fixed}),
+        json!({"doc":{"method":"nar","hashAlgo":"sha256"}}),
+        json!({"out":{"path":"abc","hash":"unexpected"}}),
+        json!({"doc":{}}),
+        json!({}),
+    ] {
+        assert!(!ordinary_outputs(&json!({"outputs":outputs})), "{outputs}");
     }
 }

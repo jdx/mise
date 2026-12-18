@@ -25,11 +25,25 @@ pub(super) struct Build {
     output: Option<String>,
 
     /// On Linux, allow the trusted package builder to run in Bubblewrap
-    /// if the signed cache lacks this output. Dependencies must be cached.
-    /// An initial build requires an online lookup. Repeat with --build-local
-    /// to verify and reuse the same pinned local out build offline.
+    /// if the signed cache lacks this output. Approve missing build inputs separately.
+    /// An initial build requires an online lookup. Repeat with MISE_OFFLINE=1
+    /// and --build-local to verify and reuse the pinned output without a network.
     #[usage(long)]
     build_local: bool,
+
+    /// With --build-local, allow this exact public Go module and version
+    /// to be sent to proxy.golang.org for a missing gomod2nix input.
+    /// Repeat for each public module and repeat the approvals offline.
+    /// Never supply private names. No redirects or fallback to Go or Git.
+    #[usage(long, value_name = "MODULE@VERSION", requires = "build_local")]
+    public_go_module: Vec<String>,
+
+    /// With --build-local, authorize one trusted dependency builder by its
+    /// full /nix/store/...drv path on a cache 404 for its own output. Repeat
+    /// for each missing build input and repeat offline. Signed outputs still
+    /// require every referenced store path in the signed cache.
+    #[usage(long, value_name = "DRV", requires = "build_local")]
+    build_dependency: Vec<String>,
 }
 
 impl Build {
@@ -41,6 +55,8 @@ impl Build {
             self.reference.unwrap_or_default(),
             self.output,
             self.build_local,
+            self.public_go_module,
+            self.build_dependency,
         )
         .await?;
         miseprintln!("{}", path.display());

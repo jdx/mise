@@ -40,6 +40,12 @@ cat >flake.nix <<'NIX'
       };
       packages.HOST_SYSTEM.default = pkg "flake-tool";
       packages.HOST_SYSTEM.other = pkg "other-tool";
+      packages.HOST_SYSTEM.headers = derivation {
+        name = "headers";
+        system = "HOST_SYSTEM";
+        builder = "/never-built";
+        outputs = [ "dev" ];
+      };
       devShells.HOST_SYSTEM.default = pkg "default-shell";
       devShells.HOST_SYSTEM.ci = pkg "ci-shell";
     };
@@ -75,6 +81,15 @@ assert_fail_contains "mise flake build .#other --output dev" "Select --output"
 assert_fail_contains "cd src && mise flake build" "missing signed flake build receipt"
 assert_fail_contains "cd src && mise flake build --build-local" "missing signed flake build receipt"
 assert_fail_contains "mise flake build .#other --output out" "other-tool"
+if [[ $MISE_PLATFORM == linux-* ]]; then
+  assert_fail_contains "mise flake build .#headers --build-local" "missing signed flake build receipt"
+  assert_fail_contains "mise flake build .#headers --output dev --build-local" "missing signed flake build receipt"
+  assert_fail "mise flake build --build-dependency /nix/store/no.drv"
+  assert_fail_contains "mise flake build --build-local --build-dependency '*'" "requires the exact .drv path"
+  assert_fail "mise flake build --public-go-module example.org/lib@v1.2.3"
+  assert_fail_contains "mise flake build --build-local --public-go-module example.org/lib@latest" "invalid public Go module"
+  assert_fail_contains "mise flake build --build-local --public-go-module example.org/lib@v1.2.3 --public-go-module example.org/Other@v1.2.4" "missing signed flake build receipt"
+fi
 assert_fail "test -e result || test -L result"
 assert_fail "mise flake run .#bad"
 assert_fail_contains "cd src && mise flake run -- --flag" "missing signed flake app receipt"
