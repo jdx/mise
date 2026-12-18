@@ -164,27 +164,34 @@ fn lookup_error(tool: &str, system: &str, error: ClientError) -> eyre::Report {
     }
 }
 
-/// Called on the blocking pool, before reserving installation paths.
-pub(super) fn refresh(tool: &str, system: &str, unlocked: bool) -> Result<()> {
+enum ReadPolicy {
+    Strict,
+    AutomaticOffline,
+}
+
+fn refresh(tool: &str, system: &str, automatic: bool) -> Result<ReadPolicy> {
     let settings = Settings::get();
-    let automatic = unlocked && std::env::var_os("MISE_NIX_INDEX").is_none();
     if settings.offline() {
         if automatic && outage::first_use(&dirs::STATE)? {
             return Err(Unavailable.into());
         }
-        return Ok(());
+        return Ok(if automatic {
+            ReadPolicy::AutomaticOffline
+        } else {
+            ReadPolicy::Strict
+        });
     }
     if settings.prefer_offline() && with_cached(tool, system, |_| Ok(())).is_ok() {
-        return Ok(());
+        return Ok(ReadPolicy::Strict);
     }
     let http = install::client()?;
     let mut pointer = if automatic {
         match outage::pointer(|key| install::download(&http, ORIGIN, key)) {
             Ok(pointer) => Some(pointer),
             Err(error) if error.is::<Unavailable>() && !outage::first_use(&dirs::STATE)? => {
-                // The caller must re-open and authenticate the current shard.
-                // An expired snapshot or missing object still fails the read.
-                return Ok(());
+                // Require a fresh, authenticated offline lookup even when
+                // the channel pointer is temporarily unavailable.
+                return Ok(ReadPolicy::AutomaticOffline);
             }
             Err(error) => return Err(error),
         }
@@ -192,19 +199,31 @@ pub(super) fn refresh(tool: &str, system: &str, unlocked: bool) -> Result<()> {
         None
     };
     let client = open(&dirs::STATE, true).wrap_err("opening hosted Nix index state")?;
-    client
-        .refresh(tool, system, now()?, |key| {
-            if let Some((expected, bytes)) = pointer.take() {
-                if key != expected {
-                    return Err(io::Error::other("unexpected Nix channel pointer"));
-                }
-                return Ok(Box::new(io::Cursor::new(bytes)) as Box<dyn io::Read>);
+    let result = client.refresh(tool, system, now()?, |key| {
+        if let Some((expected, bytes)) = pointer.take() {
+            if key != expected {
+                return Err(io::Error::other("unexpected Nix channel pointer"));
             }
-            install::download(&http, ORIGIN, key)
-        })
-        .map_err(|error| lookup_error(tool, system, error))
-        .wrap_err_with(|| format!("refreshing hosted Nix index for {tool} on {system}"))?;
-    Ok(())
+            return Ok(Box::new(io::Cursor::new(bytes)) as Box<dyn io::Read>);
+        }
+        install::download(&http, ORIGIN, key)
+    });
+    match result {
+        // Both outcomes persist their proof. Recheck time and floor at use.
+        Ok(_) | Err(ClientError::Index(mise_pkg_index::Error::Missing)) => Ok(ReadPolicy::Strict),
+        Err(error) => Err(lookup_error(tool, system, error))
+            .wrap_err_with(|| format!("refreshing hosted Nix index for {tool} on {system}")),
+    }
+}
+
+/// Called on the blocking pool, before reserving installation paths.
+pub(super) fn lookup<T>(
+    tool: &str,
+    system: &str,
+    automatic: bool,
+    consume: impl FnOnce(&Shard) -> Result<T>,
+) -> Result<T> {
+    read(tool, system, refresh(tool, system, automatic)?, consume)
 }
 
 /// Recheck freshness and the rollback floor at consumption. Never initialize
@@ -214,9 +233,25 @@ pub(super) fn with_cached<T>(
     system: &str,
     consume: impl FnOnce(&Shard) -> Result<T>,
 ) -> Result<T> {
+    read(tool, system, ReadPolicy::Strict, consume)
+}
+
+fn read<T>(
+    tool: &str,
+    system: &str,
+    policy: ReadPolicy,
+    consume: impl FnOnce(&Shard) -> Result<T>,
+) -> Result<T> {
     let client = open(&dirs::STATE, false).wrap_err("opening existing hosted Nix index state")?;
     client
         .with_cached(tool, system, now, consume)
-        .map_err(|error| lookup_error(tool, system, error))
+        .map_err(|error| match error {
+            // The client distinguishes a never-fetched digest from deletion
+            // under its publication lock. No I/O error authorizes fallback.
+            ClientError::Unfetched if matches!(policy, ReadPolicy::AutomaticOffline) => {
+                eyre::Report::new(error).wrap_err(Unavailable)
+            }
+            other => lookup_error(tool, system, other),
+        })
         .wrap_err_with(|| format!("verifying cached Nix index for {tool} on {system}"))?
 }
