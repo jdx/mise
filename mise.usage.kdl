@@ -9622,9 +9622,21 @@ Upgrades as usual, then commits what changed in the project's config files and l
 
 All upgrades go into one pull request. A later run force-pushes the same branch and rewrites the open pull request instead of opening another. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as a fix someone pushed or an amended commit with changed files, is left alone until it is deleted. An amend that changes only the message is replaced. Only project config is upgraded, as with `--no-global`, and the versions upgraded from stay installed: the checkout is left as it was, and the upgrade lives on the branch.
 
+With `[upgrade_prs]` in mise.toml, each group there gets a pull request of its own on its own branch, and the tools and packages to upgrade, `--bump` and the release age come from the groups; see https://mise.jdx.dev/dev-tools/mise-lock.html#upgrade-pull-request-groups. A group that fails is reported and the others still run.
+
 Needs a clean working tree and a GitHub token (see https://mise.jdx.dev/dev-tools/github-tokens.html). Experimental.
 """#
-        conflicts "--dry-run" "--dry-run-code" "--global" "--local" "--inactive" "--prune"
+        conflicts "--dry-run-code" "--global" "--local" "--inactive" "--prune"
+    }
+    flag --group help="With --pr, run only the `[upgrade_prs]` groups whose names match this glob (repeatable)" var=#true requires=--pr {
+        arg <GLOB>
+    }
+    flag --json help="With --pr --dry-run, print the `[upgrade_prs]` groups' pull requests as JSON" requires=--pr {
+        long_help #"""
+With --pr --dry-run, print the `[upgrade_prs]` groups' pull requests as JSON
+
+Lists each pull request's group, branch, directory, tools and packages.
+"""#
     }
     flag --pr-branch help="Branch to push the upgrade to [default: mise/upgrade]" requires=--pr {
         arg <BRANCH>

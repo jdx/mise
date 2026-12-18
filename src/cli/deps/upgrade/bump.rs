@@ -183,11 +183,11 @@ fn bump(range: &str, target: &Version, cargo: bool) -> Option<(String, bool)> {
 
 #[derive(Debug, Serialize)]
 pub(super) struct Change {
-    path: PathBuf,
-    name: String,
-    from: String,
-    to: String,
-    breaking: bool,
+    pub path: PathBuf,
+    pub name: String,
+    pub from: String,
+    pub to: String,
+    pub breaking: bool,
 }
 
 impl std::fmt::Display for Change {
@@ -295,13 +295,23 @@ fn bump_manifests(root: &Path, cargo: bool) -> Result<BTreeSet<PathBuf>> {
     Ok(manifests)
 }
 
+/// The requirements a bump could raise, read from the manifests without
+/// looking anything up.
+struct Requirements {
+    /// Each manifest's path, text and requirements.
+    inputs: Vec<(PathBuf, String, Vec<Requirement>)>,
+    names: BTreeSet<String>,
+    root: PathBuf,
+    registry_root: PathBuf,
+}
+
 impl ProjectLock {
-    pub(super) async fn plan(
-        &self,
-        selected: &[String],
-        env: &BTreeMap<String, String>,
-        removed: &BTreeSet<String>,
-    ) -> Result<Plan> {
+    /// The packages a bump could raise, as `requirements` reads them.
+    pub(super) fn requirement_names(&self) -> Result<BTreeSet<String>> {
+        Ok(self.requirements(&[])?.names)
+    }
+
+    fn requirements(&self, selected: &[String]) -> Result<Requirements> {
         let cargo = self.provider == "cargo";
         let mut inputs = vec![];
         let mut names = BTreeSet::new();
@@ -317,6 +327,7 @@ impl ProjectLock {
         } else {
             (BTreeMap::new(), npm_registry_root(root, &mut excluded)?)
         };
+        let registry_root = registry_root.to_owned();
         for path in manifests {
             let text = std::fs::read_to_string(&path)?;
             let mut deps = if cargo {
@@ -343,6 +354,28 @@ impl ProjectLock {
                 bail!("no supported requirement for {name}")
             }
         }
+        Ok(Requirements {
+            inputs,
+            names,
+            root: project,
+            registry_root,
+        })
+    }
+
+    pub(super) async fn plan(
+        &self,
+        selected: &[String],
+        env: &BTreeMap<String, String>,
+        removed: &BTreeSet<String>,
+    ) -> Result<Plan> {
+        let cargo = self.provider == "cargo";
+        let Requirements {
+            inputs,
+            names,
+            root,
+            registry_root,
+        } = self.requirements(selected)?;
+        let (root, registry_root) = (root.as_path(), registry_root.as_path());
         let targets: BTreeMap<_, _> = stream::iter(names)
             .map(|name| async move {
                 let versions = if cargo {

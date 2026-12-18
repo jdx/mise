@@ -261,10 +261,30 @@ pub(crate) struct Upgrade {
     /// versions upgraded from stay installed: the checkout is left as it was,
     /// and the upgrade lives on the branch.
     ///
+    /// With `[upgrade_prs]` in mise.toml, each group there gets a pull request
+    /// of its own on its own branch, and the tools and packages to upgrade,
+    /// `--bump` and the release age come from the groups; see
+    /// https://mise.jdx.dev/dev-tools/mise-lock.html#upgrade-pull-request-groups.
+    /// A group that fails is reported and the others still run.
+    ///
     /// Needs a clean working tree and a GitHub token (see
     /// https://mise.jdx.dev/dev-tools/github-tokens.html). Experimental.
-    #[usage(long, conflicts = ["dry_run", "dry_run_code", "global", "local", "inactive", "prune"])]
+    #[usage(long, conflicts = ["dry_run_code", "global", "local", "inactive", "prune"])]
     pr: bool,
+
+    /// With --pr, run only the `[upgrade_prs]` groups whose names match this glob (repeatable)
+    #[usage(long, requires = "pr", value_name = "GLOB")]
+    group: Vec<String>,
+
+    /// With --pr --dry-run, print the `[upgrade_prs]` groups' pull requests as JSON
+    ///
+    /// Lists each pull request's group, branch, directory, tools and packages.
+    #[usage(long, requires = "pr")]
+    json: bool,
+
+    /// Leave `[skills]` alone, for an `[upgrade_prs]` group that does not move them.
+    #[usage(skip)]
+    skip_skills: bool,
 
     /// Branch to push the upgrade to [default: mise/upgrade]
     #[usage(long, requires = "pr", value_name = "BRANCH")]
@@ -289,6 +309,17 @@ pub(crate) struct Upgrade {
     /// `Upgrade 3 tools (node, python, go)` for several.
     #[usage(long, requires = "pr", value_name = "TITLE")]
     pr_title: Option<String>,
+}
+
+/// What an `[upgrade_prs]` group upgrades its tools with.
+pub(super) struct GroupUpgrade {
+    /// The project tools the group does not take.
+    pub exclude: Vec<ToolArg>,
+    pub bump: bool,
+    pub pin: bool,
+    pub minimum_release_age: Option<String>,
+    /// Whether the group also moves `[skills]`.
+    pub skills: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -441,7 +472,12 @@ impl Upgrade {
     /// naming tools, or choosing among them, leaves skills alone. The links of
     /// the ones that moved follow at once, whatever happens to the tools.
     async fn upgrade_skills(&self, config: &mut Arc<Config>) -> Result<DeclaredUpgrade> {
-        if !self.tool.is_empty() || self.interactive || self.vulnerable || self.for_auto_update {
+        if !self.tool.is_empty()
+            || self.interactive
+            || self.vulnerable
+            || self.for_auto_update
+            || self.skip_skills
+        {
             return Ok(DeclaredUpgrade::default());
         }
         let scope = match self.scope() {
@@ -474,7 +510,70 @@ impl Upgrade {
         }
     }
 
+    /// The upgrade an `[upgrade_prs]` group runs: every project tool but the
+    /// ones it leaves out, as `mise upgrade --pr` would upgrade them.
+    pub(super) fn for_group(group: GroupUpgrade) -> Self {
+        Self {
+            exclude: group.exclude,
+            bump: group.bump,
+            pin: group.pin,
+            minimum_release_age: group.minimum_release_age,
+            skip_skills: !group.skills,
+            no_global: true,
+            no_prune: true,
+            ..Default::default()
+        }
+    }
+
+    /// The flags `[upgrade_prs]` groups set for themselves.
+    fn check_group_flags(&self) -> Result<()> {
+        let set = [
+            (!self.tool.is_empty(), "naming tools"),
+            (self.bump || self.legacy_bump, "--bump"),
+            (self.pin, "--pin"),
+            (self.interactive, "--interactive"),
+            (!self.exclude.is_empty(), "--exclude"),
+            (self.vulnerable, "--vulnerable"),
+            (self.deps, "--deps"),
+            (self.minimum_release_age.is_some(), "--minimum-release-age"),
+            (self.pr_branch.is_some(), "--pr-branch"),
+            (self.pr_title.is_some(), "--pr-title"),
+            (self.pr_verify.is_some(), "--pr-verify"),
+        ];
+        if let Some((_, flag)) = set.iter().find(|(set, _)| *set) {
+            eyre::bail!(
+                "{flag} cannot be combined with --pr while mise.toml has [upgrade_prs]: each group sets what it upgrades, its bump, release age, branch and verify task"
+            );
+        }
+        if self.json && !self.dry_run {
+            eyre::bail!("--json requires --dry-run");
+        }
+        Ok(())
+    }
+
     pub(crate) async fn run(mut self) -> Result<()> {
+        if self.pr {
+            let config = Config::get().await?;
+            if let Some(declared) = super::upgrade_groups::declared(&config) {
+                self.check_group_flags()?;
+                let args = super::upgrade_groups::Args {
+                    groups: std::mem::take(&mut self.group),
+                    base: self.pr_base.take(),
+                    dry_run: self.dry_run,
+                    json: self.json,
+                };
+                return Box::pin(super::upgrade_groups::run(args, declared)).await;
+            }
+            if !self.group.is_empty() || self.json {
+                let flag = if self.json { "--json" } else { "--group" };
+                eyre::bail!("{flag} needs [upgrade_prs] groups in mise.toml");
+            }
+            if self.dry_run {
+                eyre::bail!(
+                    "--pr cannot be combined with --dry-run unless mise.toml has [upgrade_prs]"
+                );
+            }
+        }
         let upgrades = if self.deps {
             self.no_global = true;
             deps_upgrade::discover(None, self.minimum_release_age.as_deref()).await?
@@ -507,7 +606,7 @@ impl Upgrade {
         Ok(())
     }
 
-    async fn run_tools(mut self) -> Result<()> {
+    pub(super) async fn run_tools(mut self) -> Result<()> {
         if self.local {
             deprecated_at!(
                 "2027.1.0",

@@ -131,6 +131,7 @@ mod unset;
 mod untrust;
 mod unuse;
 mod upgrade;
+mod upgrade_groups;
 mod upgrade_pr;
 mod usage;
 mod r#use;

@@ -113,6 +113,7 @@ pub struct MiseToml {
     dotfiles: Option<DotfilesTomlConfig>,
     dotfile_groups: Option<mise_config::dotfiles::DotfileGroupsTomlConfig>,
     history: Option<mise_config::history::HistoryTomlConfig>,
+    upgrade_prs: Option<mise_config::upgrade_prs::UpgradePrsConfig>,
     vars: EnvList,
     settings: SettingsPartial,
     /// Marks this config as a monorepo root, enabling target path syntax for tasks
@@ -730,6 +731,10 @@ impl ConfigFile for MiseToml {
     fn history_config(&self) -> Option<mise_config::history::HistoryTomlConfig> {
         self.history.clone()
     }
+
+    fn upgrade_prs_config(&self) -> Option<mise_config::upgrade_prs::UpgradePrsConfig> {
+        self.upgrade_prs.clone()
+    }
 }
 
 impl MiseToml {
@@ -847,6 +852,7 @@ impl Clone for MiseToml {
             dotfiles: self.dotfiles.clone(),
             dotfile_groups: self.dotfile_groups.clone(),
             history: self.history.clone(),
+            upgrade_prs: self.upgrade_prs.clone(),
             vars: self.vars.clone(),
             monorepo_root: self.monorepo_root,
             experimental_monorepo_root: self.experimental_monorepo_root,

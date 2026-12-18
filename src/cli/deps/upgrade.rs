@@ -3,6 +3,7 @@ mod bump;
 mod ci;
 mod custom;
 pub(in crate::cli) use custom::try_upgrade_hook;
+pub(in crate::cli) mod group;
 mod inputs;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -269,20 +270,7 @@ impl DepsUpgrade {
                 bail!("--bump requires the cargo or npm provider")
             }
             let lock = &mut locks[0];
-            // Refresh only the parts that need to move to satisfy the new
-            // requirements. Keep ordinary lockfile maintenance separate.
-            let cmd = &mut lock.command;
-            if lock.provider == "cargo" {
-                cmd.args.push("--workspace".into());
-                cmd.description.push_str(" --workspace");
-            } else {
-                cmd.args[1] = "install".into();
-                cmd.args.retain(|arg| arg != "--no-save");
-                cmd.description = cmd
-                    .description
-                    .replace("aube update", "aube install")
-                    .replace(" --no-save", "");
-            }
+            lock.refresh_for_bump();
             // The preview must target a lockfile that the same manager
             // can actually refresh. Check before any registry lookup.
             let config = Config::get().await?;
@@ -322,53 +310,7 @@ impl DepsUpgrade {
             if !matches!(self.provider.as_deref(), Some("cargo" | "bundler" | "go")) {
                 bail!("--package requires cargo, bundler, go or --bump");
             }
-            let cmd = &mut locks[0].command;
-            if self.provider.as_deref() == Some("go") {
-                cmd.args.truncate(1);
-                cmd.description = "go get".to_owned();
-            }
-            for package in self.package {
-                if self.provider.as_deref() == Some("go") {
-                    if package.starts_with('-')
-                        || matches!(package.as_str(), "all" | "std" | "cmd" | "go" | "toolchain")
-                        || package.contains("...")
-                        || package
-                            .split('/')
-                            .any(|part| part.is_empty() || matches!(part, "." | ".."))
-                        || !package.bytes().all(|b| {
-                            b.is_ascii_alphanumeric()
-                                || matches!(b, b'/' | b'.' | b'-' | b'_' | b'~')
-                        })
-                    {
-                        bail!("invalid Go module path {package:?}");
-                    }
-                    cmd.description.push_str(&format!(" {package}@upgrade"));
-                    cmd.args.push(format!("{package}@upgrade"));
-                    continue;
-                }
-                if self.provider.as_deref() == Some("bundler") {
-                    if package.is_empty()
-                        || package.starts_with('-')
-                        || !package
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-                    {
-                        bail!("invalid gem name {package:?}");
-                    }
-                    cmd.description.push_str(&format!(" {package}"));
-                    cmd.args.push(package);
-                    continue;
-                }
-                if !package.bytes().all(|b| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b'+')
-                }) || package.starts_with('-')
-                    || package.is_empty()
-                {
-                    bail!("invalid Cargo package spec {package:?}");
-                }
-                cmd.args.push(format!("--package={package}"));
-                cmd.description.push_str(&format!(" -p {package}"));
-            }
+            locks[0].select(self.package)?;
         }
         Ok(Some(upgrades))
     }
@@ -385,6 +327,75 @@ pub(in crate::cli) struct ProjectLock {
 }
 
 impl ProjectLock {
+    /// Refresh only the parts that need to move to satisfy new requirements,
+    /// as a bump does. Ordinary lockfile maintenance stays separate.
+    fn refresh_for_bump(&mut self) {
+        let cmd = &mut self.command;
+        if self.provider == "cargo" {
+            cmd.args.push("--workspace".into());
+            cmd.description.push_str(" --workspace");
+        } else {
+            cmd.args[1] = "install".into();
+            cmd.args.retain(|arg| arg != "--no-save");
+            cmd.description = cmd
+                .description
+                .replace("aube update", "aube install")
+                .replace(" --no-save", "");
+        }
+    }
+
+    /// Updates only `packages`, for cargo, bundler or go.
+    fn select(&mut self, packages: Vec<String>) -> Result<()> {
+        let cmd = &mut self.command;
+        if self.provider == "go" {
+            cmd.args.truncate(1);
+            cmd.description = "go get".to_owned();
+        }
+        for package in packages {
+            if self.provider == "go" {
+                if package.starts_with('-')
+                    || matches!(package.as_str(), "all" | "std" | "cmd" | "go" | "toolchain")
+                    || package.contains("...")
+                    || package
+                        .split('/')
+                        .any(|part| part.is_empty() || matches!(part, "." | ".."))
+                    || !package.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b'~')
+                    })
+                {
+                    bail!("invalid Go module path {package:?}");
+                }
+                cmd.description.push_str(&format!(" {package}@upgrade"));
+                cmd.args.push(format!("{package}@upgrade"));
+                continue;
+            }
+            if self.provider == "bundler" {
+                if package.is_empty()
+                    || package.starts_with('-')
+                    || !package
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                {
+                    bail!("invalid gem name {package:?}");
+                }
+                cmd.description.push_str(&format!(" {package}"));
+                cmd.args.push(package);
+                continue;
+            }
+            if !package
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b'+'))
+                || package.starts_with('-')
+                || package.is_empty()
+            {
+                bail!("invalid Cargo package spec {package:?}");
+            }
+            cmd.args.push(format!("--package={package}"));
+            cmd.description.push_str(&format!(" -p {package}"));
+        }
+        Ok(())
+    }
+
     // A workspace member may still have a standalone lockfile. Running the
     // manager there would update a different file, outside the PR snapshot.
     fn workspace_command(

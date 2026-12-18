@@ -584,6 +584,24 @@ where
     result.map(|_| ())
 }
 
+/// The branches on the remote whose names start with `prefix`.
+pub(super) fn remote_branches(prefix: &str) -> Result<Vec<String>> {
+    let root = crate::git::Git::get_root()?;
+    let git = GitRepo::new(root, false)?;
+    let repo = GithubRepo::from_remote_url(&git.remote_url(REMOTE)?)?;
+    let mut cmd = git.remote_cmd(&repo)?;
+    let pattern = format!("refs/heads/{prefix}*");
+    cmd.args(["ls-remote", "--quiet", "--heads", REMOTE, &pattern]);
+    let out = git.read(cmd, None)?;
+    Ok(out
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .filter_map(|(_, name)| name.strip_prefix("refs/heads/"))
+        .filter(|name| name.starts_with(prefix))
+        .map(str::to_string)
+        .collect())
+}
+
 #[derive(Default, PartialEq, Eq)]
 struct ProjectFiles {
     manifests: BTreeSet<PathBuf>,

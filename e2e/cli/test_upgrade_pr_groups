@@ -1,0 +1,248 @@
+#!/usr/bin/env bash
+
+# With [upgrade_prs] in mise.toml, `mise upgrade --pr` opens one pull request
+# per group, each on its own branch: the tools a group takes, and the packages
+# of the dependency providers it names. A group that fails is reported and the
+# others still run, and a group with nothing left to update closes its stale
+# pull request. A stand-in for GitHub answers on loopback: the API, and git's
+# smart HTTP protocol for a local bare repository. The dummy backend offers
+# 1.0.0, 1.1.0, and 2.0.0.
+
+export MISE_LOCKFILE=1 MISE_EXPERIMENTAL=1
+export MISE_GITHUB_TOKEN=test-token GITHUB_TOKEN=test-token
+unset GITHUB_API_TOKEN MISE_GITHUB_ENTERPRISE_TOKEN
+API_LOG="$PWD/api.log"
+touch "$API_LOG"
+
+git init -q --bare -b main git/acme/app.git
+git -C git/acme/app.git config http.receivepack true
+REMOTE="$PWD/git/acme/app.git"
+
+start_http_server --handler - "$API_LOG" "$PWD/git" <<'PY'
+import http.server
+import json
+import os
+import subprocess
+import sys
+import urllib.parse
+
+LOG = sys.argv[1]
+GIT_ROOT = sys.argv[2]
+PULLS = []
+API = "/api/v3/repos/acme/app/pulls"
+ISSUES = "/api/v3/repos/acme/app/issues/"
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def send(self, status, body):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def record(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(length)) if length else None
+        with open(LOG, "a") as f:
+            f.write(json.dumps({"method": self.command, "path": self.path, "body": body}) + "\n")
+        return body
+
+    def git(self):
+        path, _, query = self.path.partition("?")
+        length = int(self.headers.get("Content-Length") or 0)
+        env = dict(
+            os.environ,
+            GIT_PROJECT_ROOT=GIT_ROOT,
+            GIT_HTTP_EXPORT_ALL="1",
+            REQUEST_METHOD=self.command,
+            PATH_INFO=path,
+            QUERY_STRING=query,
+            CONTENT_TYPE=self.headers.get("Content-Type", ""),
+            CONTENT_LENGTH=str(length),
+            HTTP_CONTENT_ENCODING=self.headers.get("Content-Encoding", ""),
+            GIT_PROTOCOL=self.headers.get("Git-Protocol", ""),
+            REMOTE_ADDR="127.0.0.1",
+        )
+        out = subprocess.run(
+            ["git", "http-backend"],
+            input=self.rfile.read(length),
+            env=env,
+            capture_output=True,
+        ).stdout
+        sep = b"\r\n\r\n" if b"\r\n\r\n" in out else b"\n\n"
+        head, _, data = out.partition(sep)
+        status, headers = 200, []
+        for line in head.decode().splitlines():
+            name, _, value = line.partition(":")
+            if name.lower() == "status":
+                status = int(value.split()[0])
+            else:
+                headers.append((name, value.strip()))
+        self.send_response(status)
+        for name, value in headers:
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path.startswith("/acme/app.git/"):
+            return self.git()
+        self.record()
+        if self.path.startswith(API + "?"):
+            query = urllib.parse.parse_qs(self.path.partition("?")[2])
+            head = query["head"][0].partition(":")[2]
+            base = query.get("base", [None])[0]
+            return self.send(
+                200,
+                [
+                    p
+                    for p in PULLS
+                    if p["state"] == "open"
+                    and p["head"] == head
+                    and base in (None, p["base"]["ref"])
+                ],
+            )
+        if self.path.startswith(API + "/"):
+            pull = PULLS[int(self.path.rsplit("/", 1)[1]) - 1]
+            base = pull["base"]["ref"] if isinstance(pull["base"], dict) else pull["base"]
+            count = subprocess.run(
+                ["git", "-C", f"{GIT_ROOT}/acme/app.git", "rev-list", "--count", f"refs/heads/{base}..refs/heads/{pull['head']}"],
+                capture_output=True, text=True,
+            ).stdout.strip()
+            return self.send(200, dict(pull, commits=int(count or 0)))
+        self.send(404, {"message": "Not Found"})
+
+    def do_POST(self):
+        if self.path.startswith("/acme/app.git/"):
+            return self.git()
+        body = self.record()
+        if self.path.startswith(ISSUES) and self.path.endswith("/comments"):
+            return self.send(201, {"body": body["body"]})
+        if self.path != API:
+            return self.send(404, {"message": "Not Found"})
+        number = len(PULLS) + 1
+        pull = dict(body, number=number, state="open", base={"ref": body["base"]})
+        pull["html_url"] = f"https://github.example/acme/app/pull/{number}"
+        PULLS.append(pull)
+        self.send(201, pull)
+
+    def do_PATCH(self):
+        body = self.record()
+        number = int(self.path.rsplit("/", 1)[1])
+        PULLS[number - 1].update(body)
+        self.send(200, PULLS[number - 1])
+PY
+
+mkdir project
+cd project || exit 1
+git init -q -b main
+git config user.email test@example.com
+git config user.name Test
+git remote add origin "http://127.0.0.1:$HTTP_PORT/acme/app.git"
+
+cat >mise.toml <<'TOML'
+[tools]
+dummy = "1.0.0"
+
+[deps.hex.upgrade]
+files = ["mix.lock"]
+run = '[ -z "$FAIL_HEX" ] || exit 1; echo bumped >mix.lock'
+
+[deps.elm.upgrade]
+files = ["elm.lock"]
+run = '[ -n "$NOOP_ELM" ] || echo bumped >elm.lock'
+
+[upgrade_prs.groups.tools]
+tools = ["*"]
+bump = true
+
+[upgrade_prs.groups.hex]
+hex = ["*"]
+
+[upgrade_prs.groups.elm]
+elm = ["*"]
+
+[upgrade_prs.groups.sub]
+dir = "sub"
+tools = ["*"]
+bump = true
+TOML
+mkdir sub
+cat >sub/mise.toml <<'TOML'
+[tools]
+dummy = "1.0.0"
+TOML
+echo start >mix.lock
+echo start >elm.lock
+mise trust -q
+mise trust -q sub
+mise install dummy@1.0.0
+mise lock
+(cd sub && mise lock)
+git add -A
+git commit -qm init
+git push -q "$REMOTE" HEAD:main
+
+# Groups are experimental, and set for themselves what plain flags would.
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise upgrade --pr" "experimental"
+assert_fail_contains "mise upgrade --pr --bump" "--bump cannot be combined with --pr"
+assert_fail_contains "mise upgrade --pr --group nope" '--group "nope" matches no group'
+assert_fail_contains "mise upgrade --pr --json" "--json requires --dry-run"
+
+# A dry run lists each group's pull request, here and in sub, and changes nothing.
+assert "mise upgrade --pr --dry-run --json | jq -r '.[] | .branch + \" \" + .dir + \" \" + (.tools | join(\",\")) + (.packages | map(\" \" + .provider) | join(\"\"))'" "mise/upgrade-tools . dummy
+mise/upgrade-hex .  hex
+mise/upgrade-elm .  elm
+mise/upgrade-sub sub dummy"
+assert_contains "mise upgrade --pr --dry-run --group hex" "mise/upgrade-hex (group hex, in .)"
+assert_not_contains "cat $API_LOG" '"POST"'
+assert_empty "git status --porcelain"
+
+# Each group with something to update gets its own branch and pull request,
+# with only its own files; elm has nothing to update, so it opens none.
+NOOP_ELM=1 mise upgrade --pr >../out
+assert "grep pull/ ../out" "https://github.example/acme/app/pull/1
+https://github.example/acme/app/pull/2
+https://github.example/acme/app/pull/3"
+assert "git -C $REMOTE diff --name-only main mise/upgrade-tools" "mise.lock
+mise.toml"
+assert_contains "git -C $REMOTE show mise/upgrade-tools:mise.toml" 'dummy = "2.0.0"'
+assert "git -C $REMOTE log -1 --format=%s mise/upgrade-tools" "Upgrade dummy to 2.0.0"
+assert "git -C $REMOTE diff --name-only main mise/upgrade-hex" "mix.lock"
+assert "git -C $REMOTE log -1 --format=%s mise/upgrade-hex" "Update hex dependencies"
+assert_contains "git -C $REMOTE log -1 --format=%B mise/upgrade-hex" "Mise-Upgrade-Branch: mise/upgrade-hex"
+assert "git -C $REMOTE diff --name-only main mise/upgrade-sub" "sub/mise.lock
+sub/mise.toml"
+assert_contains "git -C $REMOTE show mise/upgrade-sub:sub/mise.toml" 'dummy = "2.0.0"'
+assert_fail "git -C $REMOTE rev-parse --verify -q refs/heads/mise/upgrade-elm"
+assert_contains "cat mise.toml" 'dummy = "1.0.0"'
+assert_contains "cat sub/mise.toml" 'dummy = "1.0.0"'
+assert "cat mix.lock" "start"
+assert_empty "git status --porcelain"
+
+# --group runs only the groups it matches; the next run updates their pull
+# requests instead of opening more.
+assert "mise upgrade --pr --group 'h*'" "https://github.example/acme/app/pull/2"
+assert "grep -c '\"POST\"' $API_LOG" "3"
+
+# A group that fails is reported, and the groups after it still run.
+assert_fail_contains "FAIL_HEX=1 mise upgrade --pr --group hex --group elm" "1 of 2 upgrade groups failed: hex"
+assert "git -C $REMOTE diff --name-only main mise/upgrade-elm" "elm.lock"
+assert_contains "grep '\"POST\"' $API_LOG | tail -1" '"head": "mise/upgrade-elm"'
+assert_empty "git status --porcelain"
+
+# Once the base has a group's update, that group's next run closes its pull
+# request; the others stay open.
+git -C "$REMOTE" show mise/upgrade-hex:mix.lock >mix.lock
+git commit -qam "take the hex update"
+git push -q "$REMOTE" HEAD:main
+assert_contains "NOOP_ELM=1 mise upgrade --pr --group hex --group elm 2>&1" "closing pull request #2"
+assert_contains "grep '\"PATCH\"' $API_LOG | grep '\"closed\"'" '/pulls/2'
+assert_not_contains "grep '\"PATCH\"' $API_LOG | grep '\"closed\"'" '/pulls/4'
+assert_empty "git status --porcelain"
