@@ -106,7 +106,8 @@ pub fn set_inspection_without_prompt(on: bool) {
 /// command then runs as `sudo -n` (or doas/run0 with their no-prompt flag),
 /// because a rule may allow `sudo -n true` without allowing mise's helper.
 pub fn prompts_disabled() -> bool {
-    NO_PROMPT_INSPECTION.load(std::sync::atomic::Ordering::Relaxed)
+    mise_util::env::prompts_disabled()
+        || NO_PROMPT_INSPECTION.load(std::sync::atomic::Ordering::Relaxed)
         || NO_PROMPT_SCOPES.load(std::sync::atomic::Ordering::Relaxed) > 0
 }
 

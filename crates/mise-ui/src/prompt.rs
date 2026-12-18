@@ -10,16 +10,14 @@ use mise_util::env;
 
 static MUTEX: Mutex<()> = Mutex::new(());
 
-static PROMPTS_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// Turns every confirmation into [`Confirmation::Unavailable`] without reading
 /// the terminal: the `prompt = false` setting, for a PTY nobody is watching.
 pub fn set_prompts_disabled(disabled: bool) {
-    PROMPTS_DISABLED.store(disabled, std::sync::atomic::Ordering::Relaxed);
+    env::set_prompts_disabled(disabled);
 }
 
 fn prompts_disabled() -> bool {
-    PROMPTS_DISABLED.load(std::sync::atomic::Ordering::Relaxed)
+    env::prompts_disabled()
 }
 
 static SKIP_PROMPT: Mutex<bool> = Mutex::new(false);
@@ -230,6 +228,18 @@ pub fn confirm_destructive<S: Into<String>>(message: S, command: &str) -> eyre::
         Confirmation::Yes => Ok(true),
         Confirmation::No => Ok(false),
         Confirmation::Unanswered | Confirmation::Unavailable => eyre::bail!(
+            "{command} requires confirmation but there was nobody to ask; pass --yes to proceed non-interactively"
+        ),
+    }
+}
+
+/// Like [`confirm`] for a caller that treats "no" as "skip this step": a question nobody
+/// could be asked (`prompt = false`) is an error that names `--yes`, not a silent skip.
+pub fn confirm_or_fail<S: Into<String>>(message: S, command: &str) -> eyre::Result<bool> {
+    match confirm(message)? {
+        Confirmation::Yes => Ok(true),
+        Confirmation::No | Confirmation::Unanswered => Ok(false),
+        Confirmation::Unavailable => eyre::bail!(
             "{command} requires confirmation but there was nobody to ask; pass --yes to proceed non-interactively"
         ),
     }

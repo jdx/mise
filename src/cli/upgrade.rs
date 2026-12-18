@@ -1937,7 +1937,9 @@ impl Upgrade {
     }
 
     fn get_interactive_tool_set(&self, outdated: &Vec<OutdatedInfo>) -> Result<Vec<OutdatedInfo>> {
-        if !console::user_attended_stderr() || !std::io::IsTerminal::is_terminal(&std::io::stdin())
+        if mise_util::env::prompts_disabled()
+            || !console::user_attended_stderr()
+            || !std::io::IsTerminal::is_terminal(&std::io::stdin())
         {
             eyre::bail!("--interactive requires an interactive terminal");
         }

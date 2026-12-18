@@ -221,7 +221,7 @@ pub(crate) async fn apply_defaults_with_report(
     let list = targets.iter().map(|r| r.to_string()).collect::<Vec<_>>();
     if !dry_run && !yes && console::user_attended_stderr() {
         let msg = format!("defaults: write {}?", list.join(", "));
-        if !crate::ui::prompt::confirm(msg)?.is_yes() {
+        if !crate::ui::prompt::confirm_or_fail(msg, "mise system install")? {
             info!("defaults: skipped");
             return Ok(Default::default());
         }
