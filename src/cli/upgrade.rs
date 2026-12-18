@@ -620,7 +620,9 @@ impl Upgrade {
                 unplanned: false,
                 group: None,
             };
-            return super::upgrade_pr::run(opts, Box::pin(self.run_tools())).await;
+            return super::upgrade_pr::run(opts, Box::pin(self.run_tools()))
+                .await
+                .map(drop);
         }
         let deps = self.deps;
         let dry_run = self.is_dry_run();

@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 
 use super::deps::upgrade as deps_upgrade;
 use super::deps::upgrade::group::{Package, Request, Selection};
+use super::upgrade_pr::Outcome;
 use crate::args::ToolArg;
 use crate::config::config_file::config_root::spelled_project;
 use crate::config::{Config, Settings, SettingsExt};
@@ -118,6 +119,9 @@ struct Universe {
     /// `exclude_paths` of the listing for docker. The groups that name one
     /// fail, and the others still run.
     failed: BTreeMap<(String, Vec<String>), String>,
+    /// Providers whose names for a group with `bump` could not be listed,
+    /// which fails only the groups with `bump`.
+    bump_failed: BTreeMap<String, String>,
 }
 
 impl Universe {
@@ -131,8 +135,17 @@ impl Universe {
     }
 
     /// Why `provider`'s names could not be listed for a group with
-    /// `exclude_paths`.
-    fn failure(&self, provider: &str, exclude_paths: &[String]) -> Option<&String> {
+    /// `exclude_paths`, and `bump` or not.
+    fn failure(&self, provider: &str, exclude_paths: &[String], bump: bool) -> Option<&String> {
+        if bump {
+            if let Some(err) = self.bump_failed.get(provider) {
+                return Some(err);
+            }
+            // The listing a group with bump uses is a listing of its own.
+            if self.bumpable.contains_key(provider) {
+                return None;
+            }
+        }
         self.failed.get(&Self::key(provider, exclude_paths))
     }
 
@@ -196,7 +209,7 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
             }
         }
         for (provider, patterns) in &group.providers {
-            if let Some(err) = universe.failure(provider, &group.exclude_paths) {
+            if let Some(err) = universe.failure(provider, &group.exclude_paths, group.bump) {
                 errors.push(format!("listing the {provider} packages failed: {err}"));
                 continue;
             }
@@ -608,15 +621,16 @@ async fn universe(groups: &[(&str, &UpgradePrGroup)]) -> Result<(Universe, Vec<S
             }
             continue;
         }
-        let key = Universe::key(provider, &[]);
-        let names = match deps_upgrade::group::package_names(provider, &[]).await {
-            Ok(names) => names,
-            Err(err) => {
-                universe.failed.insert(key, format!("{err:#}"));
-                continue;
+        match deps_upgrade::group::package_names(provider, &[]).await {
+            Ok(names) => {
+                universe.providers.insert(provider.to_string(), names);
             }
-        };
-        universe.providers.insert(provider.to_string(), names);
+            Err(err) => {
+                universe
+                    .failed
+                    .insert(Universe::key(provider, &[]), format!("{err:#}"));
+            }
+        }
         if uses.iter().any(|group| group.bump) {
             match deps_upgrade::group::bumpable_names(provider).await {
                 Ok(Some(names)) => {
@@ -624,7 +638,9 @@ async fn universe(groups: &[(&str, &UpgradePrGroup)]) -> Result<(Universe, Vec<S
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    universe.failed.insert(key, format!("{err:#}"));
+                    universe
+                        .bump_failed
+                        .insert(provider.to_string(), format!("{err:#}"));
                 }
             }
         }
@@ -665,11 +681,17 @@ async fn run_group(
         .map(|job| job.branch.clone())
         .collect::<BTreeSet<_>>();
     let mut failed = vec![];
+    let mut left_alone = false;
     for job in jobs {
         let job_branch = job.branch.clone();
-        if let Err(err) = publish(ctx, name, group, job, false, false).await {
-            error!("{job_branch}: {err:#}");
-            failed.push(job_branch);
+        match publish(ctx, name, group, job, false, false).await {
+            Ok(Outcome::Done) => {}
+            // Its update is on no branch, so nothing it replaces retires.
+            Ok(Outcome::LeftAlone) => left_alone = true,
+            Err(err) => {
+                error!("{job_branch}: {err:#}");
+                failed.push(job_branch);
+            }
         }
     }
     // A breaking update that has landed, is no longer one, went to another
@@ -677,7 +699,7 @@ async fn run_group(
     // does not have. Its pull request closes unless someone else pushed to it,
     // but before it lands, only once the pull requests that now take its
     // update are up to date.
-    let retire = failed.is_empty();
+    let retire = failed.is_empty() && !left_alone;
     let prefix = format!("{branch}--");
     for stale in super::upgrade_pr::remote_branches(&prefix)? {
         if live.contains(&stale) {
@@ -690,7 +712,7 @@ async fn run_group(
             packages: vec![],
             upgrades: Default::default(),
         };
-        if let Err(err) = publish(ctx, name, group, job, true, retire).await {
+        if let Err(err) = publish(ctx, name, group, job, true, retire).await.map(drop) {
             error!("{stale}: {err:#}");
             failed.push(stale);
         }
@@ -798,12 +820,12 @@ async fn publish(
     job: Job,
     unplanned: bool,
     retire: bool,
-) -> Result<()> {
+) -> Result<Outcome> {
     let result = publish_job(ctx, name, group, job, unplanned, retire).await;
     // The publisher read the upgraded config before it put the files back;
     // the next pull request starts from them as they are.
     let reset = Config::reset().await.map(drop);
-    result.and(reset)
+    result.and_then(|outcome| reset.map(|()| outcome))
 }
 
 async fn publish_job(
@@ -813,7 +835,7 @@ async fn publish_job(
     job: Job,
     unplanned: bool,
     retire: bool,
-) -> Result<()> {
+) -> Result<Outcome> {
     let tools = !job.tools.is_empty();
     let opts = super::upgrade_pr::PrOptions {
         branch: Some(job.branch),
@@ -1028,6 +1050,7 @@ mod tests {
                 BTreeSet::from(["aube", "serde", "tokio"].map(String::from)),
             )]),
             failed: BTreeMap::new(),
+            bump_failed: BTreeMap::new(),
         }
     }
 
@@ -1118,6 +1141,26 @@ mod tests {
                 .unwrap()
                 .contains("crates.io is down")
         );
+    }
+
+    #[test]
+    fn a_failed_bump_listing_fails_only_the_groups_with_bump() {
+        let mut universe = universe();
+        universe.bumpable.remove("cargo");
+        universe
+            .bump_failed
+            .insert("cargo".into(), "the bump plan failed".into());
+        let bump = group(
+            r#"
+            cargo = ["serde"]
+            bump = true
+            "#,
+        );
+        let refresh = group(r#"cargo = ["*"]"#);
+        let claims = claim(&[("bump", &bump), ("refresh", &refresh)], &universe);
+        assert!(claims[0].error.as_deref().unwrap().contains("bump plan"));
+        assert_eq!(claims[1].error, None);
+        assert_eq!(claims[1].providers["cargo"], Selection::All);
     }
 
     #[test]

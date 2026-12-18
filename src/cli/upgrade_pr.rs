@@ -392,7 +392,16 @@ fn tool_name(tv: &ToolVersion) -> String {
 }
 
 /// Runs the upgrade `run` performs, then turns what it changed into a pull request.
-pub(super) async fn run<F>(opts: PrOptions, run: F) -> Result<()>
+/// What a run did with its branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Outcome {
+    /// The branch has what the run planned, or there was nothing to update.
+    Done,
+    /// The branch has commits mise did not make, so the run left it alone.
+    LeftAlone,
+}
+
+pub(super) async fn run<F>(opts: PrOptions, run: F) -> Result<Outcome>
 where
     F: std::future::Future<Output = Result<()>>,
 {
@@ -545,7 +554,8 @@ where
     };
 
     let target = Target { branch, base };
-    let result = publish(&opts, &git, &repo, &target, &start, run).await;
+    let left_alone = std::cell::Cell::new(false);
+    let result = publish(&opts, &git, &repo, &target, &start, &left_alone, run).await;
     // A failed resolver must not leave a new push URL for the next git command.
     let config_result = start.git_configs.restore();
     // A failed config restore says nothing about which checkout is active.
@@ -595,7 +605,10 @@ where
             Ok(_) => eyre!(restoring),
         });
     }
-    result.map(|_| ())
+    result.map(|_| match left_alone.get() {
+        true => Outcome::LeftAlone,
+        false => Outcome::Done,
+    })
 }
 
 /// The branches on the remote whose names start with `prefix`.
@@ -775,6 +788,7 @@ async fn publish<F>(
     repo: &GithubRepo,
     target: &Target,
     start: &Start,
+    left_alone: &std::cell::Cell<bool>,
     run: F,
 ) -> Result<Option<PullRequest>>
 where
@@ -805,6 +819,7 @@ where
             "{} has commits mise did not make, so it was left alone; keep what you need from it, then delete the branch to let mise update it again",
             target.branch
         );
+        left_alone.set(true);
         return Ok(None);
     }
     // Only the group's own commit is retired before it lands: a branch of the

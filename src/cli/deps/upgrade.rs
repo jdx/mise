@@ -216,7 +216,9 @@ impl DepsUpgrade {
             unplanned: false,
             group: None,
         };
-        crate::cli::upgrade_pr::run(opts, async { Ok(()) }).await
+        crate::cli::upgrade_pr::run(opts, async { Ok(()) })
+            .await
+            .map(drop)
     }
 
     /// Discovers and plans the update. Returns what is left to run, or
