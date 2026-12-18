@@ -69,7 +69,7 @@ fn starts_with_templated_path(value: &str) -> bool {
 
 /// Whether more of the same word follows a quoted value, given the text from its
 /// closing quote on: `"{{ d }}/x"hunter2`, `"{{ d }}/x"#hunter2`. Only whitespace
-/// and shell operators end the value; in structured text a comma or closing
+/// and shell operators and redirects end the value; in structured text a comma or closing
 /// bracket does too. Anything else is a continuation.
 fn glued_to_value(from_closing_quote: &str, structured: bool) -> bool {
     from_closing_quote
@@ -77,7 +77,7 @@ fn glued_to_value(from_closing_quote: &str, structured: bool) -> bool {
         .and_then(|rest| rest.chars().next())
         .is_some_and(|next| {
             !(next.is_whitespace()
-                || matches!(next, ';' | '&' | '|' | ')')
+                || matches!(next, ';' | '&' | '|' | ')' | '<' | '>')
                 || structured && matches!(next, ',' | '}' | ']' | '#'))
         })
 }
@@ -341,6 +341,7 @@ mod tests {
             r#"  ca_key: "{{ data_dir }}/ca.key""#,
             "ssl_key: '{{ data_dir }}/ca.key'",
             r#"export CA_KEY="{{ d }}/ca.key"&& run"#,
+            r#"export CA_KEY="{{ d }}/ca.key">/dev/null"#,
             r#"x=$(f "ca_key={{ d }}/ca.key")"#,
             r#"{"ca_key":"{{ d }}/ca.key"}"#,
             "export GITHUB_TOKEN=$(gh auth token)",
