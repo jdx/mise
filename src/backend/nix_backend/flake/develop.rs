@@ -206,7 +206,14 @@ impl Session<'_> {
                         ),
                     }
                     drop(lease);
-                    Runtime::open(self.root, &key)?
+                    let cache = Runtime::open(self.root, &key)?;
+                    // Another run may have published the signed shell while
+                    // the writer lock was released.
+                    if let Some(receipt) = cache.read::<DevShellReceipt>()? {
+                        let plan = receipt.replay(self.snapshot, closure, client, &cache.store)?;
+                        break 'plan (plan, cache.lease);
+                    }
+                    cache
                 } else {
                     cache
                 };
