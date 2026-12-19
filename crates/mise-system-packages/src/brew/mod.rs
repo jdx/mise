@@ -386,9 +386,13 @@ impl BrewManager {
         }
         prefix::bootstrap(false)?;
         if retap_after_setup {
+            // Decided again under the lock, after recovery, as on the path
+            // above: the prefix may have changed since `to_pour` was read.
             mise_util::file::run_blocking(|| {
                 let _lock = pour::commit_lock(&QuietReport::new())?;
-                retap_moved_kegs(&closure, &to_pour)
+                pour::recover_set_aside_kegs()?;
+                let current = formulae_to_pour(&closure, pour::keg_installed)?;
+                retap_moved_kegs(&closure, &current)
             })?;
             if to_pour.is_empty() {
                 return Ok(());
@@ -808,7 +812,8 @@ fn moved_request<'a>(rf: &resolve::ResolvedFormula, roots: &'a [String]) -> Opti
 
 /// Record the new tap of each moved formula whose linked keg the old tap
 /// installed. The caller holds the commit lock, in a prefix that passed the
-/// ownership checks.
+/// ownership checks, and read `to_pour` under it after recovering set-aside
+/// kegs, so a formula missing from it has the resolved version linked.
 fn retap_moved_kegs(
     closure: &[resolve::ResolvedFormula],
     to_pour: &[resolve::ResolvedFormula],
