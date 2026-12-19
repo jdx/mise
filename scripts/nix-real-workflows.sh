@@ -9,15 +9,19 @@
 # git/<id> with a shallow clone at the pinned commit). WORK holds the
 # copies, homes and logs (default ~/.mnw), outside Git.
 #
-# For each selection it records the cold time (empty home, online) and the
-# warm time (same home, MISE_OFFLINE=1, inside a Docker container with
-# --network none). It checks that the checkout stays clean (including
+# Each selection gets its own empty home. It records the cold time (empty
+# home, online) and the warm time (same home, MISE_OFFLINE=1, inside a
+# Docker container with --network none). It checks that the checkout stays clean (including
 # ignored files), that no mise.toml or mise.lock appears, that entering
 # the directory with `mise activate` runs nothing from the flake, that the
 # caches live in the home, and that no Nix binary or daemon is used.
 #
 # Needs Linux x86-64, Bubblewrap, Docker, strace, Git and network for the
 # cold runs. Never run it in CI. PROJECTS limits the run, e.g. PROJECTS="16 18".
+#
+# It approves every dependency builder mise names (--build-dependency)
+# without review, and `flake run` executes the project's app on the host.
+# Only run it on trusted projects on a test machine.
 set -euo pipefail
 # A group-writable parent makes the private Nix root untrusted.
 umask 022
@@ -64,7 +68,8 @@ run_mise() {
 	shift 3
 	local -a env
 	mapfile -d '' env < <(clean_env "$home" "$src")
-	(cd "$src" && env -i "${env[@]}" strace -f -qq -o "$log.strace" \
+	# Append, so retries keep the trace of every attempt.
+	(cd "$src" && env -i "${env[@]}" strace -f -qq -A -o "$log.strace" \
 		-e trace=execve,connect -e signal=none "$mise_bin" "$@") >"$log.out" 2>"$log.err"
 }
 
@@ -102,8 +107,6 @@ for id in $projects; do
 	[[ ! -d $base ]] || chmod -R u+w "$base"
 	rm -rf "$base"
 	mkdir -p "$base/logs" "$base/empty"
-	home=$base/h
-	mkdir -m 700 "$home"
 	src=$base/src
 	git -c advice.detachedHead=false clone -q --no-local "$harness/git/$id" "$src"
 	git -C "$src" -c advice.detachedHead=false checkout -q "$rev"
@@ -111,6 +114,8 @@ for id in $projects; do
 	n=0
 	for selection in ${plan[$id]}; do
 		n=$((n + 1))
+		home=$base/h$n
+		mkdir -m 700 "$home"
 		IFS=: read -r verb installable command <<<"$selection"
 		case $verb in
 		develop) args=(flake develop "$installable" -- "${command:-true}") ;;
