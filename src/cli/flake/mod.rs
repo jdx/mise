@@ -1,9 +1,11 @@
+mod develop;
 mod resolve;
+mod run;
 
 use eyre::Result;
 use resolve::Resolve;
 
-/// [experimental] Inspect a local Nix flake without installing Nix
+/// [experimental] Inspect or run a local flake without installing Nix
 #[derive(Debug, usage_rs::Args)]
 pub(crate) struct Flake {
     #[usage(subcommand)]
@@ -12,13 +14,29 @@ pub(crate) struct Flake {
 
 #[derive(Debug, usage_rs::Subcommands)]
 enum Command {
+    Develop(develop::Develop),
     Resolve(Resolve),
+    Run(run::Run),
 }
 
 impl Flake {
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
+            Command::Develop(args) => args.run().await,
             Command::Resolve(args) => args.run().await,
+            Command::Run(args) => args.run().await,
         }
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn exit_status(status: std::process::ExitStatus) -> Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+    if !status.success() {
+        let code = status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(1));
+        return Err(crate::request_exit(code));
+    }
+    Ok(())
 }

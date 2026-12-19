@@ -1,10 +1,10 @@
 //! The materializer embeds the final absolute prefix. Publish a receipt, never
 //! rename that prefix. Keep everything outside the package-writable tree.
-use crate::hash;
+pub(in crate::packages) use crate::packages::fingerprint::Verification;
+use crate::packages::fingerprint::{digest, scan};
 use eyre::{Result, ensure, eyre};
 use rattler_conda_types::RepoDataRecord;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -90,12 +90,6 @@ struct Fingerprint {
 
 const FINGERPRINT_FILE: &str = "fingerprint.json";
 
-#[derive(Clone, Copy)]
-pub(super) enum Verification {
-    Contents,
-    Metadata,
-}
-
 fn child(parent: &Path, name: &str, tag: &str) -> Result<PathBuf> {
     ensure!(
         name.strip_prefix(tag)
@@ -103,65 +97,6 @@ fn child(parent: &Path, name: &str, tag: &str) -> Result<PathBuf> {
         "invalid Conda installation receipt"
     );
     Ok(parent.join(name))
-}
-
-// Both digests include the original absolute paths because package text may
-// have been relocated to them. Only the content digest opens package files.
-fn scan(prefix: &Path, verification: Verification) -> Result<(String, (i64, i64))> {
-    let mut newest = (i64::MIN, 0);
-    let mut digest = Sha256::new();
-    if matches!(verification, Verification::Metadata) {
-        digest.update(b"conda-prefix-metadata-v1");
-    }
-    for item in walkdir::WalkDir::new(prefix)
-        .follow_root_links(false)
-        .sort_by_file_name()
-    {
-        let entry = item?;
-        let path = entry.path();
-        let meta = path.symlink_metadata()?;
-        ensure!(
-            meta.is_file() || meta.is_symlink() || meta.is_dir(),
-            "unexpected file type in Conda prefix"
-        );
-        let bytes = path.as_os_str().as_encoded_bytes();
-        digest.update(bytes.len().to_le_bytes());
-        digest.update(bytes);
-        digest.update(meta.mode().to_le_bytes());
-        match verification {
-            Verification::Contents if meta.is_file() => {
-                digest.update(hash::file_hash_prog::<Sha256>(path, None)?);
-            }
-            Verification::Contents if meta.is_symlink() => {
-                let target = path.read_link()?;
-                let bytes = target.as_os_str().as_encoded_bytes();
-                digest.update(bytes.len().to_le_bytes());
-                digest.update(bytes);
-            }
-            Verification::Contents => {}
-            Verification::Metadata => {
-                newest = newest
-                    .max((meta.ctime(), meta.ctime_nsec()))
-                    .max((meta.mtime(), meta.mtime_nsec()));
-                for field in [meta.dev(), meta.ino(), meta.size()] {
-                    digest.update(field.to_le_bytes());
-                }
-                for field in [
-                    meta.mtime(),
-                    meta.mtime_nsec(),
-                    meta.ctime(),
-                    meta.ctime_nsec(),
-                ] {
-                    digest.update(field.to_le_bytes());
-                }
-            }
-        }
-    }
-    Ok((hex::encode(digest.finalize()), newest))
-}
-
-fn digest(prefix: &Path, verification: Verification) -> Result<String> {
-    Ok(scan(prefix, verification)?.0)
 }
 
 fn fingerprint(dir: &Path, prefix: &Path, metadata: String) -> Result<Fingerprint> {

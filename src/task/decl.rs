@@ -130,12 +130,9 @@ impl Task {
     // A local requirement can change the provider of an inherited package.
     // Keep duplicates within a single scope visible to the resolver.
     pub(super) fn merge_packages(&mut self, local: IndexMap<String, String>) {
-        use crate::packages::package_name;
-        self.packages.retain(|key, _| {
-            !local
-                .keys()
-                .any(|name| package_name(name).eq_ignore_ascii_case(package_name(key)))
-        });
+        use crate::packages::same_declaration;
+        self.packages
+            .retain(|key, _| !local.keys().any(|name| same_declaration(name, key)));
         self.packages.extend(local);
     }
 

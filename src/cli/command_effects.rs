@@ -483,6 +483,11 @@ pub(crate) const UNCLASSIFIED: &[(&str, &str)] = &[
     ("doctor project", "runs project-defined diagnostic commands"),
     ("en", "starts an interactive shell"),
     ("exec", "runs an arbitrary command"),
+    (
+        "flake develop",
+        "runs an arbitrary command in a flake development shell",
+    ),
+    ("flake run", "runs an application selected by a flake"),
     ("mcp", "serves tools that run tasks on request"),
     ("oci run", "runs an arbitrary command in a container"),
     ("run", "runs project tasks"),
@@ -572,6 +577,8 @@ mod tests {
         // Anything in UNCLASSIFIED must be left unset, not defaulted.
         assert_eq!(cmd("run").effect, None);
         assert_eq!(cmd("exec").effect, None);
+        assert_eq!(cmd("flake").subcommands["develop"].effect, None);
+        assert_eq!(cmd("flake").subcommands["run"].effect, None);
     }
 
     /// A flag can raise what its command does, and these tables cannot say so: `annotate` walks

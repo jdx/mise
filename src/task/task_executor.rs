@@ -582,15 +582,15 @@ impl TaskExecutor {
             return Ok(TaskRunOutcome::default());
         };
         // A remote task resolves its packages on the host that runs it.
-        let package_prefix = if self.dry_run || self.remote.is_some() {
+        let package_environment = if self.dry_run || self.remote.is_some() {
             Ok(None)
         } else {
-            Box::pin(task_package_prefix(config, task)).await
+            Box::pin(task_package_environment(config, task)).await
         };
         // Give skip_if the installed libraries when available. A missing or stale
         // group only prevents execution if the condition decides to run the task.
-        let (package_prefix, package_error) = match package_prefix {
-            Ok(prefix) => (prefix, None),
+        let (package_environment, package_error) = match package_environment {
+            Ok(environment) => (environment, None),
             Err(err) if task.skip_if.is_some() && !self.force => (None, Some(err)),
             Err(err) => return Err(err),
         };
@@ -605,7 +605,7 @@ impl TaskExecutor {
                 || (config.monorepo_root().is_some()
                     && Settings::get().experimental_enabled(&mise_config::experimental::PACKAGES)));
         let unkeyed_run = shard_slice.is_some()
-            || package_prefix.is_some()
+            || package_environment.is_some()
             || package_error.is_some()
             || remote_packages;
         // The dependency state this run builds on, taken before anything runs so a dependency
@@ -669,7 +669,7 @@ impl TaskExecutor {
             .prepare_task_context(
                 config,
                 task,
-                package_prefix.as_deref(),
+                package_environment.as_ref(),
                 otel_span_cx.as_ref(),
             )
             .await?;
@@ -1486,7 +1486,10 @@ impl TaskExecutor {
     }
 }
 
-async fn task_package_prefix(config: &Config, task: &Task) -> Result<Option<PathBuf>> {
+async fn task_package_environment(
+    config: &Config,
+    task: &Task,
+) -> Result<Option<mise_pkg_core::PackageEnvironment>> {
     let view = crate::packages::task_config(config, task).await?;
     let owner_config = view.as_deref().unwrap_or(config);
     // parallel_script_task gives each script a scheduler identity. Its package
@@ -1497,9 +1500,9 @@ async fn task_package_prefix(config: &Config, task: &Task) -> Result<Option<Path
     {
         let mut owner = task.clone();
         owner.name.truncate(name.len());
-        return crate::packages::prefix(owner_config, Some((&owner, config)));
+        return crate::packages::environment(owner_config, Some((&owner, config)));
     }
-    crate::packages::prefix(owner_config, Some((task, config)))
+    crate::packages::environment(owner_config, Some((task, config)))
 }
 
 #[cfg(test)]

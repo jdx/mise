@@ -753,7 +753,13 @@ export const commands: { [key: string]: Command } = {
   flake: {
     hide: false,
     subcommands: {
+      develop: {
+        hide: false,
+      },
       resolve: {
+        hide: false,
+      },
+      run: {
         hide: false,
       },
     },

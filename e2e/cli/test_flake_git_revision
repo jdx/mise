@@ -61,11 +61,30 @@ assert_contains "mise flake resolve ./sub" "modified-$short-dirty"
 # Nix excludes submodule contents by default. Changes elsewhere still count.
 git restore current
 mkdir -p vendor/lib
+# Check the snapshot independently of the dirty revision marker.
+cat >flake.nix <<'NIX'
+{
+  outputs = { self }: {
+    packages.HOST_SYSTEM.default =
+      assert (builtins.readDir ./vendor).lib == "directory";
+      assert builtins.readDir ./vendor/lib == {};
+      derivation {
+        name = "empty-gitlink";
+        system = "HOST_SYSTEM";
+        builder = "/never-built";
+      };
+  };
+}
+NIX
+sed "s/HOST_SYSTEM/$system/g" flake.nix >../root-fixture
+cp ../root-fixture flake.nix
+git add flake.nix
 git update-index --add --cacheinfo "160000,$rev,vendor/lib"
 git commit -qm "add submodule"
 rev=$(git rev-parse HEAD)
 short=${rev:0:7}
 echo ignored >vendor/lib/README
+assert_contains "mise flake resolve ." "empty-gitlink"
 assert_contains "mise flake resolve ./sub" "clean-$rev-$short-3"
 git update-index --cacheinfo "160000,$rev,vendor/lib"
 assert_contains "mise flake resolve ./sub" "clean-$rev-$short-3"
@@ -73,9 +92,11 @@ mv vendor ../unchecked-out
 assert_contains "mise flake resolve ./sub" "clean-$rev-$short-3"
 mkdir vendor
 echo replacement >vendor/lib
+assert_contains "mise flake resolve ." "empty-gitlink"
 assert_contains "mise flake resolve ./sub" "modified-$short-dirty"
 mv vendor/lib ../replacement
 ln -s ../lib/input vendor/lib
+assert_contains "mise flake resolve ." "empty-gitlink"
 assert_contains "mise flake resolve ./sub" "modified-$short-dirty"
 mv vendor ../replaced
 printf 'another\n' >lib/input

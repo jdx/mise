@@ -28,7 +28,11 @@ pub(crate) mod nixpkgs;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod roots;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use roots::NixStoreRemoval;
+pub use install::NixCache;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use roots::private;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use roots::{NixRoot, NixStoreRemoval};
 
 const CACHE: &str = "https://cache.nixos.org";
 

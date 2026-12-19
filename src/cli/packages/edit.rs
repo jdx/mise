@@ -2,7 +2,7 @@ use super::{Options, selected};
 use crate::cli::lock::snapshot_task_declarations;
 use crate::config::config_file::mise_toml::MiseToml;
 use crate::config::{Config, ConfigPathOptions, resolve_target_config_path};
-use crate::packages::{self, Scope, matches_name, package_name};
+use crate::packages::{self, Scope, matches_name};
 use eyre::{Result, ensure, eyre};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -299,6 +299,27 @@ fn update(
     update_packages(parent, task.is_some(), action, specs)
 }
 
+/// A qualified replacement can cover several case-sensitive Nix attributes.
+/// Check the whole set before editing so an unqualified write can never
+/// discard an explicit provider.
+pub(in crate::cli) fn remove_replaced(table: &mut dyn TableLike, name: &str) -> Result<()> {
+    let replaced = table
+        .iter()
+        .map(|(key, _)| key)
+        .filter(|key| *key != name && packages::same_declaration(key, name))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if !name.contains(':')
+        && let Some(old) = replaced.iter().find(|key| key.contains(':'))
+    {
+        eyre::bail!("use {old} to change this provider-qualified package");
+    }
+    for old in replaced {
+        table.remove(&old);
+    }
+    Ok(())
+}
+
 fn update_packages(
     parent: &mut dyn TableLike,
     task: bool,
@@ -327,24 +348,13 @@ fn update_packages(
             table.remove(&key);
         } else {
             let (name, version) = packages::parse_spec(spec)?;
-            let previous = table
+            let name = table
                 .iter()
-                .find(|(key, _)| package_name(key).eq_ignore_ascii_case(package_name(&name)))
-                .map(|(key, _)| key.to_owned());
-            let name = previous
-                .as_ref()
-                .filter(|old| old.eq_ignore_ascii_case(&name) && matches_name(old, &name))
-                .cloned()
+                .map(|(key, _)| key)
+                .find(|key| key.eq_ignore_ascii_case(&name) && matches_name(key, &name))
+                .map(str::to_owned)
                 .unwrap_or(name);
-            if let Some(old) = previous
-                && name != old
-            {
-                ensure!(
-                    name.contains(':'),
-                    "use {old} to change this provider-qualified package"
-                );
-                table.remove(&old);
-            }
+            remove_replaced(table, &name)?;
             if let Some(item) = table.get_mut(&name).and_then(Item::as_value_mut) {
                 if item.as_str() != Some(&version) {
                     let decor = item.decor().clone();
@@ -438,6 +448,18 @@ mod tests {
             assert!(next.contains("# tasks"));
             assert_eq!(next.contains("# keep"), input.contains("# keep"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn qualified_replacement_covers_each_nix_spelling() -> Result<()> {
+        let input = "[packages]\n'nix:Foo' = '*'\n'nix:foo' = '*'\n'nix:food' = '*'\n";
+        assert!(edit(input, None, Action::Add, &["foo"]).is_err());
+        let doc = edit(input, None, Action::Add, &["conda:foo@2"])?.parse::<DocumentMut>()?;
+        let packages = doc["packages"].as_table().unwrap();
+        assert_eq!(packages.len(), 2);
+        assert_eq!(packages["conda:foo"].as_str(), Some("2"));
+        assert_eq!(packages["nix:food"].as_str(), Some("*"));
         Ok(())
     }
 

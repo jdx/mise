@@ -4679,8 +4679,26 @@ SystemRoot and TEMP.
     example "mise x --secrets GH_TOKEN -- gh release list" help="[experimental] Pass one secret from the project's secrets source"
     complete command type=command
 }
-cmd flake subcommand_required=#true help="[experimental] Inspect a local Nix flake without installing Nix" effect=read {
+cmd flake subcommand_required=#true help="[experimental] Inspect or run a local flake without installing Nix" effect=read {
     flag "-h --help" help="Print help" action=help builtin=#true
+    cmd develop help="[experimental] Run a command inside a trusted local flake development shell" {
+        long_help #"""
+[experimental] Run a command inside a trusted local flake development shell
+
+Linux only. Requires Bubblewrap and signed cached build inputs. The first
+run fetches missing inputs. Later runs can verify them offline. The sandbox
+exposes the whole checkout read-only, including untracked files and Git
+metadata. The command gets a temporary home and no network. This runs
+stdenv setup and skips shellHook. Trust the project before running it.
+"""#
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg "[FLAKE]" help="Local directory with an optional #name (defaults to the nearest flake)" required=#false
+        arg "<-- COMMAND>…" help="Executable and its arguments" var=#true {
+            complete type=command_args
+        }
+        example "mise flake develop -- cc --version" help="Use the default shell"
+        example "mise flake develop .#ci -- jq .version package.json" help="Use the ci shell"
+    }
     cmd resolve help="[experimental] Resolve a package, app or development shell to its Nix store paths" effect=read {
         long_help #"""
 [experimental] Resolve a package, app or development shell to its Nix store paths
@@ -4699,6 +4717,21 @@ Neither flake.lock nor mise.lock is written.
         example "mise flake resolve .#demo --app" help="Inspect an app"
         example "mise flake resolve" help="Resolve the default package"
         example "mise flake resolve .#ci --dev-shell --json" help="Inspect a named development shell"
+    }
+    cmd run help="[experimental] Run a trusted local flake app from the signed Nix cache" {
+        long_help #"""
+[experimental] Run a trusted local flake app from the signed Nix cache
+
+Selects an app for this host. The first run needs its output and runtime
+dependencies in cache.nixos.org. Subsequent runs verify the stored objects
+and signed receipt offline. No builders or shell hooks run. The app runs
+with your permissions in the current working directory.
+"""#
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg "[FLAKE]" help="Local directory with an optional #name (defaults to the nearest flake)" required=#false
+        arg "[-- ARGS]…" help="Arguments passed directly to the selected executable" required=#false var=#true
+        example "mise flake run -- --version" help="Run the default app"
+        example "mise flake run .#demo -- --version" help="Run a named app"
     }
 }
 cmd fmt help="Format mise TOML configuration" effect=write {
