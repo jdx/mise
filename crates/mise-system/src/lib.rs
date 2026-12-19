@@ -735,6 +735,10 @@ pub struct PruneDeclarations {
     /// The brew tap URLs of every config, also for dependencies of a declared
     /// package.
     pub brew_taps: BTreeMap<String, String>,
+    /// The options every config selects for a brew formula, so the kept closure
+    /// is the one those builds resolve.
+    #[cfg(unix)]
+    pub brew_formula_options: BTreeMap<String, Vec<String>>,
 }
 
 impl PruneDeclarations {
@@ -779,13 +783,32 @@ fn prune_declarations_from_config_files(
     let mut brew_taps = brew_taps_from_config_files(current);
     brew_taps.extend(brew_taps_from_config_files(tracked));
     let mut requests: IndexMap<String, Vec<PackageRequest>> = IndexMap::new();
+    #[cfg(unix)]
+    let mut brew_formula_options: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (path, cf) in current.iter().chain(tracked) {
         cf.check_bootstrap_config()?;
         let file = ConfigMap::from_iter([(path.clone(), cf.clone())]);
         // a file's own tap URL wins over another project's for the same tap
         let mut file_taps = brew_taps.clone();
         file_taps.extend(brew_taps_from_config_files(&file));
-        let mut by_mgr = package_requests_from_config_files(&file, &file_taps, false).0;
+        let (mut by_mgr, file_options) =
+            package_requests_from_config_files(&file, &file_taps, false);
+        // Projects can select different options for one formula; keeping the
+        // union keeps what any of them builds with.
+        #[cfg(unix)]
+        for (formula, options) in file_options
+            .get("brew")
+            .and_then(|options| options.brew_formula_options())
+            .into_iter()
+            .flatten()
+        {
+            let merged = brew_formula_options.entry(formula.clone()).or_default();
+            merged.extend(options.iter().cloned());
+            merged.sort();
+            merged.dedup();
+        }
+        #[cfg(not(unix))]
+        let _ = file_options;
         for manager in managers {
             let merged = requests.entry(manager.to_string()).or_default();
             for request in by_mgr.shift_remove(*manager).unwrap_or_default() {
@@ -804,6 +827,8 @@ fn prune_declarations_from_config_files(
     Ok(PruneDeclarations {
         requests,
         brew_taps: brew_taps.into_iter().collect(),
+        #[cfg(unix)]
+        brew_formula_options,
     })
 }
 
@@ -3400,6 +3425,38 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
             ]
         );
         assert!(declared.take("brew-cask").is_empty());
+        Ok(())
+    }
+
+    /// A kept formula is resolved with the options its config selects, since
+    /// they decide a tap formula's dependencies; projects that select
+    /// different options are both kept.
+    #[cfg(unix)]
+    #[test]
+    fn prune_declarations_collect_formula_options_of_every_config() -> Result<()> {
+        let (_current_dir, current) = config_map_from_toml(&[(
+            "current.toml",
+            r#"
+                [bootstrap.packages]
+                "brew:acme/tools/widget" = { options = ["with-fancy"] }
+                "brew:jq" = "latest"
+            "#,
+        )])?;
+        let (_tracked_dir, tracked) = config_map_from_toml(&[(
+            "tracked.toml",
+            r#"
+                [bootstrap.packages]
+                "brew:acme/tools/widget" = { options = ["without-libssl", "with-fancy"] }
+            "#,
+        )])?;
+        let declared = prune_declarations_from_config_files(&current, &tracked, &["brew"])?;
+        assert_eq!(
+            declared.brew_formula_options,
+            BTreeMap::from([(
+                "acme/tools/widget".to_string(),
+                vec!["with-fancy".to_string(), "without-libssl".to_string()]
+            )])
+        );
         Ok(())
     }
 

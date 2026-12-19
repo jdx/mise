@@ -487,7 +487,13 @@ async fn brew_plan(config: &BootstrapHostConfig) -> Result<brew::PrunePlan> {
     let mut configured = declared.take("brew");
     let configured_casks = declared.take("brew-cask");
     configured.extend(brew::cask_formula_dependencies(&configured_casks).await?);
-    match brew::prune_plan(&configured, &declared.brew_taps).await {
+    match brew::prune_plan(
+        &configured,
+        &declared.brew_taps,
+        &declared.brew_formula_options,
+    )
+    .await
+    {
         Ok(plan) => Ok(plan),
         Err(err) => Err(with_declaring_config_files(config, err).await),
     }

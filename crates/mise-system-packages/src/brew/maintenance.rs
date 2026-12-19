@@ -156,8 +156,9 @@ pub fn linked_formulae(include_all: bool) -> Result<Vec<InstalledFormula>> {
 pub async fn prune_plan(
     configured: &[PackageRequest],
     tap_urls: &BTreeMap<String, String>,
+    formula_options: &BTreeMap<String, Vec<String>>,
 ) -> Result<PrunePlan> {
-    let keep = configured_package_closure(configured, tap_urls).await?;
+    let keep = configured_package_closure(configured, tap_urls, formula_options).await?;
     prune_plan_from_linked_formulae(&keep)
 }
 
@@ -380,6 +381,7 @@ fn repoint_opt_aliases(candidates: &[PruneCandidate]) -> Result<()> {
 async fn configured_package_closure(
     configured: &[PackageRequest],
     tap_urls: &BTreeMap<String, String>,
+    formula_options: &BTreeMap<String, Vec<String>>,
 ) -> Result<HashSet<String>> {
     if configured.is_empty() {
         return Ok(HashSet::new());
@@ -388,8 +390,8 @@ async fn configured_package_closure(
     for rf in resolve::resolve_closure_with_taps(
         configured,
         tap_urls,
-        // options add no runtime dependencies
-        &BTreeMap::new(),
+        // the options decide a tap formula's option-gated dependencies
+        formula_options,
         false,
         resolve::ClosurePurpose::Keep,
     )
