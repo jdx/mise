@@ -119,8 +119,8 @@ fn reap() -> Result<()> {
     file.read_exact_at(&mut receipt, 0)?;
     ensure!(receipt == binding(&pipe, &prefix, &marker));
     let root = prefix.parent().ok_or_else(|| eyre!("no prefix root"))?;
-    let store = root.join("runtime/store");
-    ensure!(prefix.is_absolute() && marker.parent() == Some(store.as_path()));
+    ensure!(prefix.is_absolute());
+    let (store, system) = leased_store(root, &marker)?;
     ensure!(
         prefix.file_name().is_some_and(|n| n.len() == roots::ID_LEN
             && n.as_encoded_bytes().iter().all(u8::is_ascii_alphanumeric))
@@ -136,6 +136,13 @@ fn reap() -> Result<()> {
     workers::confirmed(io::stdin())?;
     roots::private(root)?;
     roots::private(&root.join("runtime"))?;
+    roots::private(&root.join("runtime/store"))?;
+    if system {
+        // The run leased the user's own /nix/store. Wait for its workers
+        // and finish its cleanup only while that store is still set up for
+        // this user, never in a /nix/store someone else controls.
+        mise_pkg_store::system::SystemStore::open().map_err(|refusal| eyre!("{refusal}"))?;
+    }
     roots::private(&store)?;
     roots::private(&prefix)?;
     let lease = Lease::acquire(&store)?;
@@ -163,11 +170,44 @@ fn reap() -> Result<()> {
     running.finish()
 }
 
+/// The store whose lease the marker belongs to, and whether it is the
+/// user's own /nix/store: the run's store is the managed root's private
+/// store, or the system store with `nix.system_store` on. The marker sits
+/// in that store, and the handoff binds its path.
+fn leased_store(root: &Path, marker: &Path) -> Result<(std::path::PathBuf, bool)> {
+    let private = root.join("runtime/store");
+    let system = Path::new(mise_pkg_store::system::STORE);
+    match marker.parent() {
+        Some(parent) if parent == private => Ok((private, false)),
+        Some(parent) if parent == system => Ok((system.to_path_buf(), true)),
+        _ => Err(eyre!("the marker is in no store a run leases")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::backend::nix_backend::flake::{output::Prefix, runtime::Runtime};
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+
+    #[test]
+    fn the_reaper_accepts_a_marker_in_either_store_a_run_leases() {
+        let root = Path::new("/home/u/.local/share/mise/nix");
+        let marker = ".mise-running-0123456789abcdef";
+        let private = root.join("runtime/store");
+        assert_eq!(
+            leased_store(root, &private.join(marker)).unwrap(),
+            (private, false)
+        );
+        let system = Path::new("/nix/store");
+        assert_eq!(
+            leased_store(root, &system.join(marker)).unwrap(),
+            (system.to_path_buf(), true)
+        );
+        for other in ["/tmp", "/nix", "/home/u/.local/share/mise/nix/runtime"] {
+            assert!(leased_store(root, &Path::new(other).join(marker)).is_err());
+        }
+    }
 
     #[test]
     fn deferred_workers_exclude_removal_until_cleanup_finishes() -> Result<()> {
