@@ -29,6 +29,8 @@ cd project
 # shellcheck source=e2e/fixtures/nix_flake_workflow.sh
 source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
 
+# The harness trusts its whole directory and answers every prompt yes.
+export MISE_TRUSTED_CONFIG_PATHS=/nonexistent MISE_YES=0
 # Untrusted: no terminal, no layer, and the hint.
 assert_fail_contains "mise x --flake -- printenv MIXED </dev/null" "untrusted flake project"
 assert_fail_contains "mise x --flake -- printenv MIXED </dev/null" "mise trust"
@@ -40,6 +42,7 @@ else
 fi
 assert_contains "tty_run 'mise x --flake -- printenv MIXED'" "flake"
 assert "mise x --flake -- printenv MIXED </dev/null" "flake"
+export MISE_YES=1
 
 # Flake only, no mise.toml: the shell's variables and PATH, from inputs kept
 # under the Nix root. Without --flake, or with --no-flake, nothing changes.

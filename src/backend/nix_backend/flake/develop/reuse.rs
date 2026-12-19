@@ -6,7 +6,7 @@
 use mise_pkg_nix_build::BuildError;
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 // Each byte counts against every embedded store path. A fresh relocation
