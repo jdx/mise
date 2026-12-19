@@ -16,6 +16,9 @@ fi
 require_cmd cc
 require_cmd pkg-config
 export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1 MISE_NIX_INDEX=hosted
+# The harness forwards the caller's linker variables. Clear them so the
+# linker task sees only what mise sets.
+unset LD_LIBRARY_PATH LIBRARY_PATH LDFLAGS
 # Libraries relocate into the root, so it must be shorter than glibc's store
 # path. The harness directory is too long.
 MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
