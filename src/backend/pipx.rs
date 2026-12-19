@@ -484,7 +484,7 @@ impl<'a> PipxOptions<'a> {
 /// `index` with the HTTP Basic login that `http.credentials` holds for its host, written as
 /// the URL's user and password, for a uv process that is given the index through its
 /// environment. The environment is the child's own: the URL is never logged or written to a
-/// file, and a login already in `index` is left as it is.
+/// file, and a password already in `index` is left as it is.
 pub(crate) fn index_with_login(index: &str) -> String {
     let Ok(mut url) = url::Url::parse(index) else {
         return index.to_string();
@@ -492,28 +492,58 @@ pub(crate) fn index_with_login(index: &str) -> String {
     let Some((login, password)) = mise_util::http_credentials::basic_login(&url) else {
         return index.to_string();
     };
+    // uv decodes the user and password it reads from a URL, and the URL setters leave a `%`
+    // as it is, so a literal one is written as `%25` to come back out unchanged.
+    let login = login.replace('%', "%25");
+    let password = password.replace('%', "%25");
     if url.set_username(&login).is_err() || url.set_password(Some(&password)).is_err() {
         return index.to_string();
     }
     url.into()
 }
 
-/// The `UV_INDEX_<NAME>_USERNAME` and `_PASSWORD` variables uv reads for the named index
-/// `name` at `url`, from the HTTP Basic login `http.credentials` holds for the URL's host.
-/// This is how uv takes a credential for an index of a tool's `indexes` option, whose URL
-/// cannot carry one.
-pub(crate) fn named_index_login_env(name: &str, url: &str) -> Vec<(String, String)> {
-    let Ok(url) = url::Url::parse(url) else {
-        return vec![];
-    };
-    let Some((login, password)) = mise_util::http_credentials::basic_login(&url) else {
-        return vec![];
-    };
-    let name = name.to_ascii_uppercase().replace('-', "_");
-    vec![
-        (format!("UV_INDEX_{name}_USERNAME"), login),
-        (format!("UV_INDEX_{name}_PASSWORD"), password),
-    ]
+/// The `UV_INDEX_<NAME>_USERNAME` and `_PASSWORD` variables uv reads for the named indexes
+/// (`(name, url)` pairs) of a tool's `indexes` option, from the HTTP Basic login
+/// `http.credentials` holds for each URL's host. An index URL there cannot carry a login, so
+/// this is how uv gets one. `already_set` says whether a variable is set some other way (the
+/// environment, `install_env`): an operator's own choice is left alone. Names that uv would
+/// read as the same variable (`a-b` and `a_b`) get none, so a login never reaches an index it
+/// was not written for.
+pub(crate) fn named_index_login_env(
+    indexes: &[(&str, &str)],
+    already_set: impl Fn(&str) -> bool,
+) -> Vec<(String, String)> {
+    let slot = |name: &str| name.to_ascii_uppercase().replace('-', "_");
+    let mut env = vec![];
+    for (name, url) in indexes {
+        let slot_name = slot(name);
+        if indexes
+            .iter()
+            .filter(|(other, _)| slot(other) == slot_name)
+            .count()
+            > 1
+        {
+            warn_once!(
+                "not passing an http.credentials login to uv for the index {name}: another index of this tool has a name uv reads as the same variable, UV_INDEX_{slot_name}_*"
+            );
+            continue;
+        }
+        let Ok(url) = url::Url::parse(url) else {
+            continue;
+        };
+        let (username_key, password_key) = (
+            format!("UV_INDEX_{slot_name}_USERNAME"),
+            format!("UV_INDEX_{slot_name}_PASSWORD"),
+        );
+        if already_set(&username_key) || already_set(&password_key) {
+            continue;
+        }
+        if let Some((login, password)) = mise_util::http_credentials::basic_login(&url) {
+            env.push((username_key, login));
+            env.push((password_key, password));
+        }
+    }
+    env
 }
 
 pub fn selected_python_dependency(request: &ToolRequest) -> Result<Option<ToolRequest>> {
@@ -3289,6 +3319,14 @@ cccccccccccccccccccccccccccccccccccccccc\trefs/heads/main\n";
                 },
             ),
             (
+                "uv-percent.example.test".to_string(),
+                HttpCredential {
+                    command: Some("printf 'bob:p%%40ss'".to_string()),
+                    scheme: Some(HttpCredentialScheme::Basic),
+                    ..Default::default()
+                },
+            ),
+            (
                 "uv-bearer.example.test".to_string(),
                 HttpCredential {
                     command: Some("printf token".to_string()),
@@ -3302,6 +3340,18 @@ cccccccccccccccccccccccccccccccccccccccc\trefs/heads/main\n";
             index_with_login("https://uv-basic.example.test/pypi/simple/"),
             "https://alice:p%40ss%2Fw%3Ard@uv-basic.example.test/pypi/simple/"
         );
+        // a literal `%` in the password reaches uv as a `%`, which decodes the URL's login
+        let with_percent =
+            url::Url::parse(&index_with_login("https://uv-percent.example.test/simple/")).unwrap();
+        assert_eq!(
+            urlencoding::decode(with_percent.password().unwrap()).unwrap(),
+            "p%40ss"
+        );
+        // a URL that names the entry's user gets its password
+        assert_eq!(
+            index_with_login("https://alice@uv-basic.example.test/simple/"),
+            "https://alice:p%40ss%2Fw%3Ard@uv-basic.example.test/simple/"
+        );
         // no entry, a bearer credential, and a login already in the URL stay as they are
         for url in [
             "https://pypi.org/simple/",
@@ -3311,8 +3361,12 @@ cccccccccccccccccccccccccccccccccccccccc\trefs/heads/main\n";
             assert_eq!(index_with_login(url), url);
         }
 
+        let none_set = |_: &str| false;
         assert_eq!(
-            named_index_login_env("my-private", "https://uv-basic.example.test/simple"),
+            named_index_login_env(
+                &[("my-private", "https://uv-basic.example.test/simple")],
+                none_set
+            ),
             [
                 (
                     "UV_INDEX_MY_PRIVATE_USERNAME".to_string(),
@@ -3324,7 +3378,26 @@ cccccccccccccccccccccccccccccccccccccccc\trefs/heads/main\n";
                 ),
             ]
         );
-        assert!(named_index_login_env("x", "https://pypi.org/simple").is_empty());
+        assert!(named_index_login_env(&[("x", "https://pypi.org/simple")], none_set).is_empty());
+        // an operator's own variable wins
+        assert!(
+            named_index_login_env(
+                &[("my-private", "https://uv-basic.example.test/simple")],
+                |key| key == "UV_INDEX_MY_PRIVATE_PASSWORD"
+            )
+            .is_empty()
+        );
+        // names uv reads as one variable get no login
+        assert!(
+            named_index_login_env(
+                &[
+                    ("a-b", "https://uv-basic.example.test/one"),
+                    ("a_b", "https://elsewhere.example.test/two"),
+                ],
+                none_set
+            )
+            .is_empty()
+        );
         Settings::reset(None);
     }
 

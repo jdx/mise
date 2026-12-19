@@ -40,6 +40,9 @@ fn authorization_matching(url: &Url, exact_port: bool) -> Option<HeaderValue> {
     }
     let (key, secret) = secret(url, exact_port)?;
     match secret {
+        // A bearer token is no one's login, so a URL that names a user is asking for that
+        // user's Basic login, which a bearer entry cannot supply.
+        Secret::Bearer(_) if !url.username().is_empty() => None,
         Secret::Bearer(token) => bearer(&key, &token),
         Secret::Basic { login, password } => netrc_authorization(url, &login, &password),
     }
@@ -48,18 +51,26 @@ fn authorization_matching(url: &Url, exact_port: bool) -> Option<HeaderValue> {
 /// The HTTP Basic login `http.credentials` configures for `url`, for a tool
 /// that sends the request itself, such as uv given a package index. It is
 /// `None` where [`authorization`] would send nothing: no entry, a bearer
-/// credential (a child tool cannot be told to send one), a login already in the
-/// URL, or a host whose credentials a project's config must not reach (safe
-/// mode, like a netrc login).
+/// credential (a child tool cannot be told to send one), a password already in the
+/// URL, a login for another user than the one the URL names, or a host whose
+/// credentials a project's config must not reach (safe mode, like a netrc login).
 pub fn basic_login(url: &Url) -> Option<(String, String)> {
-    if url.password().is_some() || !url.username().is_empty() {
+    if url.password().is_some() {
         return None;
     }
     if crate::untrusted_hosts::netrc_denied(url) {
         return None;
     }
     match secret(url, false)? {
-        (_, Secret::Basic { login, password }) => Some((login, password)),
+        // A URL that names a user takes the entry only for that user, as for a request of
+        // mise's own; the password completes the login the URL started.
+        (_, Secret::Basic { login, password })
+            if url.username().is_empty()
+                || urlencoding::decode(url.username()).ok().as_deref() == Some(login.as_str()) =>
+        {
+            Some((login, password))
+        }
+        (_, Secret::Basic { .. }) => None,
         (key, Secret::Bearer(_)) => {
             debug!(
                 "http.credentials for {key} is a bearer credential, which a child tool cannot be given; use scheme = \"basic\""
@@ -377,6 +388,11 @@ mod command_tests {
                 assert_eq!(login("https://login-bearer.example.com/simple/"), None);
                 assert_eq!(login("https://bob@login-basic.example.com/simple/"), None);
                 assert_eq!(login("https://bob:x@login-basic.example.com/simple/"), None);
+                // a URL that names this entry's user gets its password
+                assert_eq!(
+                    login("https://alice@login-basic.example.com/simple/"),
+                    Some(("alice".to_string(), "pw1".to_string()))
+                );
                 // safe mode: a host a project named
                 crate::untrusted_hosts::deny_netrc_for_url("https://login-basic.example.com/x");
                 assert_eq!(login("https://login-basic.example.com/simple/"), None);
@@ -510,5 +526,19 @@ mod command_tests {
             );
             assert_eq!(header("http://rewritten.example.com/elsewhere"), None);
         });
+    }
+
+    #[test]
+    fn a_bearer_entry_is_not_sent_for_a_url_that_names_a_user() {
+        with_credentials(
+            &[("bearer-user.example.com", command("printf tok"))],
+            || {
+                assert_eq!(
+                    header("https://bearer-user.example.com/x").as_deref(),
+                    Some("Bearer tok")
+                );
+                assert_eq!(header("https://bob@bearer-user.example.com/x"), None);
+            },
+        );
     }
 }

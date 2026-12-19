@@ -511,10 +511,12 @@ impl PIPXBackend {
         }
         let registry = self.get_registry_url(config).await?;
         let index = uv_index_url(&registry)?;
+        let config_env = config.env().await?;
+        let install_env = tv.install_env();
         let mut cmd = CmdLineRunner::new(uv)
             .current_dir(project)
-            .envs(config.env().await?)
-            .env_values(tv.install_env())
+            .envs(&config_env)
+            .env_values(install_env.clone())
             .env_remove("UV_PROJECT")
             .env_remove("UV_WORKING_DIR")
             .env_remove("UV_PROJECT_ENVIRONMENT")
@@ -541,15 +543,23 @@ impl PIPXBackend {
         };
         // An index of the tool's `indexes` option has a name and a URL without a login, so
         // uv takes its credential from variables named for it.
-        for table in PipxOptions::new(&raw).indexes()? {
-            if let (Some(name), Some(url)) = (
-                table.get("name").and_then(toml::Value::as_str),
-                table.get("url").and_then(toml::Value::as_str),
-            ) {
-                for (key, value) in named_index_login_env(name, url) {
-                    cmd = cmd.env(key, value);
-                }
-            }
+        let indexes = PipxOptions::new(&raw).indexes()?;
+        let named = indexes
+            .iter()
+            .filter_map(|table| {
+                Some((
+                    table.get("name").and_then(toml::Value::as_str)?,
+                    table.get("url").and_then(toml::Value::as_str)?,
+                ))
+            })
+            .collect::<Vec<_>>();
+        let already_set = |key: &str| {
+            std::env::var_os(key).is_some()
+                || config_env.contains_key(key)
+                || install_env.contains_key(key)
+        };
+        for (key, value) in named_index_login_env(&named, already_set) {
+            cmd = cmd.env(key, value);
         }
         // The lock runs with `--no-config`, which also skips a `keyring-provider` in
         // the user's uv.toml, so the setting that authenticates mise's own index
@@ -733,6 +743,17 @@ impl PIPXBackend {
     }
 
     pub(crate) async fn resolve_uv_lock(
+        &self,
+        config: &Arc<Config>,
+        tv: &ToolVersion,
+    ) -> Result<GraphRef<UvLock>> {
+        // In safe mode a project's tool gets no credential for a host its config named, and
+        // generating a graph is that tool's work like installing it is: the same scope.
+        crate::toolset::with_safe_mode_tool_scope(&self.ba, self.resolve_uv_lock_scoped(config, tv))
+            .await
+    }
+
+    async fn resolve_uv_lock_scoped(
         &self,
         config: &Arc<Config>,
         tv: &ToolVersion,
