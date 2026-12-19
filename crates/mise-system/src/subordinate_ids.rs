@@ -351,6 +351,7 @@ pub fn usermod_calls(user: &str, changes: &[(Kind, &Inspection, IdRange)]) -> Ve
 /// range that another owner holds now.
 pub fn apply(
     user: &str,
+    planned_uid: Option<u32>,
     desired: &[(Kind, IdRange)],
     run_usermod: &dyn Fn(&[String]) -> Result<()>,
 ) -> Result<()> {
@@ -360,6 +361,15 @@ pub fn apply(
     let uid = mise_util::unix_accounts::user_by_name(user)?
         .map(|user| user.uid.as_raw())
         .ok_or_else(|| eyre::eyre!("user {user} does not exist"))?;
+    // The account may have been removed and created again since the plan
+    // looked at it; its ranges are not the ones the plan was about.
+    if let Some(planned) = planned_uid
+        && planned != uid
+    {
+        bail!(
+            "refusing to change user {user}'s sub-IDs: it has UID {uid}, not {planned} as planned; run `mise bootstrap` again"
+        );
+    }
     let mut inspections = vec![];
     for (kind, range) in desired {
         // usermod refuses -v and -V when the file is missing.
@@ -372,6 +382,18 @@ pub fn apply(
         };
         if let Some(blocker) = declared.blocker(false) {
             bail!("refusing to change user {user}'s sub-IDs: {blocker}");
+        }
+        // A free range can still be in use: a container of its former owner
+        // keeps the mapping it started with.
+        if let Some((pid, id)) = process_using(*kind, *range, &declared.inspection.own)? {
+            bail!(
+                "refusing to give user {user} {} {range}: process {pid} runs with {} {id}, which is in that range; stop it first",
+                kind.key(),
+                match kind {
+                    Kind::Uid => "UID",
+                    Kind::Gid => "GID",
+                }
+            );
         }
         inspections.push(declared);
     }
@@ -413,6 +435,59 @@ pub fn apply(
         }
     }
     Ok(())
+}
+
+/// A running process with an ID of `kind` in `range` but outside `own`, the
+/// ranges the user already has, as `(pid, id)`. Run as root, which sees every
+/// process and its IDs as the host knows them.
+fn process_using(kind: Kind, range: IdRange, own: &[IdRange]) -> Result<Option<(u32, u64)>> {
+    let entries = match std::fs::read_dir("/proc") {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).wrap_err("reading /proc"),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        else {
+            continue;
+        };
+        // A process can exit between the listing and the read.
+        let Ok(status) = std::fs::read_to_string(entry.path().join("status")) else {
+            continue;
+        };
+        if let Some(id) = status_ids(kind, &status).into_iter().find(|id| {
+            let id = IdRange {
+                start: *id,
+                count: 1,
+            };
+            id.overlaps(range) && !own.iter().any(|own| own.overlaps(id))
+        }) {
+            return Ok(Some((pid, id)));
+        }
+    }
+    Ok(None)
+}
+
+/// The real, effective, saved, and filesystem IDs of `kind` in the text of
+/// `/proc/PID/status`.
+fn status_ids(kind: Kind, status: &str) -> Vec<u64> {
+    let key = match kind {
+        Kind::Uid => "Uid:",
+        Kind::Gid => "Gid:",
+    };
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix(key))
+        .map(|ids| {
+            ids.split_whitespace()
+                .filter_map(|id| id.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// `useradd`'s defaults for new ranges: the first and last ID it may hand
@@ -712,6 +787,17 @@ mod tests {
             other.blocker(false).unwrap(),
             "subuids 1000000-3097151 overlaps UID 1700's range 1000000-1000009 in /etc/subuid"
         );
+    }
+
+    #[test]
+    fn reads_a_process_ids_from_its_status() {
+        let status = "Name:\tcatatonit\nUid:\t1000000\t1000001\t1000000\t1000002\nGid:\t1000005\t1000005\t1000005\t1000005\nGroups:\t\n";
+        assert_eq!(
+            status_ids(Kind::Uid, status),
+            [1000000, 1000001, 1000000, 1000002]
+        );
+        assert_eq!(status_ids(Kind::Gid, status), [1000005; 4]);
+        assert_eq!(status_ids(Kind::Uid, "Name:\tx\n"), Vec::<u64>::new());
     }
 
     #[test]

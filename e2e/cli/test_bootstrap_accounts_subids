@@ -60,6 +60,23 @@ assert_succeed "mise bootstrap accounts apply --yes"
 assert "grep '^$user:' /etc/subuid" "$user:3910000000:131072"
 assert "grep '^$user:' /etc/subgid" "$user:3910000000:131072"
 
+# A free range that a running process still uses, such as a container of its
+# former owner, is refused until the process is gone.
+if command -v setpriv >/dev/null; then
+  sudo setpriv --reuid=3920000005 --regid=3920000005 --clear-groups sleep 60 &
+  sleeper=$!
+  sleep 1
+  write_config 3920000000
+  assert_fail "mise bootstrap accounts apply --yes 2>&1" "runs with UID 3920000005"
+  assert "grep '^$user:' /etc/subuid" "$user:3910000000:131072"
+  sudo pkill -u 3920000005 sleep || true
+  wait "$sleeper" 2>/dev/null || true
+  assert_succeed "mise bootstrap accounts apply --yes"
+  assert "grep '^$user:' /etc/subuid" "$user:3920000000:131072"
+  write_config 3910000000
+  assert_succeed "mise bootstrap accounts apply --yes"
+fi
+
 # A range another owner holds is refused and left alone.
 echo "$other:3910100000:10" | sudo tee -a /etc/subgid >/dev/null
 assert "$user_action" "unknown"

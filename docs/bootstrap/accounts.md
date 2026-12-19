@@ -110,15 +110,20 @@ subgids = { start = 1000000, count = 2097152 }
 - A range that overlaps another user's line in the file is reported as
   `unknown`, and apply fails. Two declared users cannot have overlapping ranges
   of the same kind.
-- A range that the same run frees can be handed over in that run: mise
-  removes its owner (an existing user declared `state = "absent"`; `userdel`
-  refuses while that user has processes) or moves its owner to another range
-  first, then gives the range to the new user. The plan says
-  `takes over ... which this run releases first`. A user that is already gone
-  frees nothing, so delete its leftover line by hand. Two users that swap ranges
-  stay `unknown`; move one of them to a free range first. A user that moves
-  keeps running containers on its old range until it migrates, so check that
-  before handing its range to someone else.
+- A range that the same run frees can be handed over in that run. mise runs
+  every account command first, so new users exist before old ones are removed.
+  Then it changes ranges in an order that frees each range before giving it
+  away: it removes the owner (an existing user declared `state = "absent"`;
+  `userdel` refuses while that user has processes), or moves the owner to
+  another range first. The plan says `takes over ... which this run releases
+  first`. A user that is already gone frees nothing, so delete its leftover
+  line by hand. Two users that swap ranges stay `unknown`; move one of them to
+  a free range first.
+- Right before giving a user a range, mise refuses if a running process uses an
+  ID in it, such as a container its former owner started before moving. Stop
+  that process, or migrate the former owner, and apply again. It also refuses
+  if the user's UID changed since the plan, as when someone removed and
+  re-created the account.
 - mise changes the files only through `usermod --del-subuids`, `--add-subuids`,
   `--del-subgids`, and `--add-subgids`, which lock them and rewrite them
   atomically. Two runs of mise never change accounts at the same time, and
