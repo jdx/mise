@@ -176,10 +176,17 @@ pub(in crate::cli) async fn source_urls(
 /// `url` as source_urls globs match it: without a `git+` scheme prefix, a
 /// `.git` suffix or a trailing slash.
 pub(in crate::cli) fn normalize_source_url(url: &str) -> String {
+    // The globs ignore case, and so do these affixes.
     let url = url.trim();
-    let url = url.strip_prefix("git+").unwrap_or(url);
+    let url = match url.get(..4) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("git+") => &url[4..],
+        _ => url,
+    };
     let url = url.trim_end_matches('/');
-    url.strip_suffix(".git").unwrap_or(url).to_string()
+    match url.len().checked_sub(4).and_then(|start| url.get(start..)) {
+        Some(suffix) if suffix.eq_ignore_ascii_case(".git") => url[..url.len() - 4].to_string(),
+        _ => url.to_string(),
+    }
 }
 
 /// The names a group with `bump` takes `provider`'s packages by, where they
@@ -657,6 +664,23 @@ fn merge_files(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn source_urls_drop_git_affixes_in_any_case() {
+        for url in [
+            "https://github.com/jdx/xx",
+            "git+https://github.com/jdx/xx.git",
+            "GIT+https://github.com/jdx/xx.GIT/",
+            " https://github.com/jdx/xx/ ",
+        ] {
+            assert_eq!(
+                super::normalize_source_url(url),
+                "https://github.com/jdx/xx"
+            );
+        }
+        assert_eq!(super::normalize_source_url("é.git"), "é");
+        assert_eq!(super::normalize_source_url("git"), "git");
+    }
+
     use super::*;
 
     #[test]
