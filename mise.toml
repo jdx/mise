@@ -59,24 +59,11 @@ tools = ["node"]
 bump = true
 
 # The benchmark fixtures. Their tools are what the benchmarks measure, not what
-# mise is developed with.
+# mise is developed with, so one pull request per fixture takes everything,
+# pins and new majors included.
 [upgrade_prs.groups.benchmark-large]
 dir = "benchmarks/large-fixture"
 tools = ["*"]
-
-[upgrade_prs.groups.benchmark-large-pins]
-dir = "benchmarks/large-fixture"
-tools = ["jouet", "oxfmt"]
-bump = true
-
-[upgrade_prs.groups.benchmark-large-node-major]
-dir = "benchmarks/large-fixture"
-tools = ["node"]
-bump = true
-
-[upgrade_prs.groups.benchmark-sub-node-major]
-dir = "benchmarks/large-fixture/sub"
-tools = ["node"]
 bump = true
 
 [upgrade_prs.groups.benchmark-perf]
@@ -88,11 +75,6 @@ pin = true
 # release age, then every other crate, a breaking requirement on its own. Each
 # group raises a requirement when a release needs it and also updates its
 # crates within their requirements, including the ones only Cargo.lock holds.
-[upgrade_prs.groups.cargo-usage]
-cargo = ["usage-*"]
-bump = true
-minimum_release_age = "0s"
-
 [upgrade_prs.groups.cargo-rattler]
 cargo = ["rattler", "rattler_*"]
 bump = true
@@ -110,7 +92,8 @@ bump = true
 cargo = ["phf", "phf_codegen"]
 bump = true
 
-# Every crate jdx publishes, by the repository its Cargo.toml names.
+# Every crate jdx publishes (usage, clx, xx, ...), by the repository its
+# Cargo.toml names.
 [upgrade_prs.groups.cargo-jdx]
 cargo = ["*"]
 source_urls = ["https://github.com/jdx/*"]
@@ -154,13 +137,11 @@ age_exclude = ["ghcr.io/jdx/mise"]
 # go stale; the perf runner has a provider of its own below.
 exclude_packages = ["ghcr.io/jdx/mise:copr", "ghcr.io/jdx/perf-runner"]
 
-# The perf runner image and the TAK_RUNNER name that ends in its digest.
-[upgrade_prs.groups.perf-runner]
+# Pins jdx publishes for CI: the perf runner image (and the TAK_RUNNER name
+# that ends in its digest) and the mise release the docs jobs install with
+# jdx/mise-action.
+[upgrade_prs.groups.ci-pins]
 perf-runner = ["*"]
-minimum_release_age = "0s"
-
-# The mise release the docs jobs install with jdx/mise-action.
-[upgrade_prs.groups.mise-action-version]
 mise-action-version = ["*"]
 minimum_release_age = "0s"
 
