@@ -38,12 +38,14 @@ generated workflow can change between releases.
   `minimum_release_age` option still wins over a group's age. Without groups, the
   [`minimum_release_age`](/configuration/settings.html#minimum_release_age)
   setting covers tools, and dependency updates take the age from
-  `--minimum-release-age` on the workflow's `mise upgrade` command. `go get`
-  cannot hold back a release, so a group that takes `go` needs
-  `minimum_release_age = "0s"`, and its Go updates have no age check. Without
-  groups, `--minimum-release-age` with `--deps` stops the whole run in a project
-  with `go.mod` and `go.sum`; to keep an age for everything else, put Go in a
-  group of its own.
+  `--minimum-release-age` on the workflow's `mise upgrade` command. Some
+  updaters cannot hold back a release: `go get`, and a custom
+  `[deps.<name>.upgrade]` provider that uses `run`. A group that takes one of
+  them needs `minimum_release_age = "0s"`, and its updates there have no age
+  check. Without groups, `--minimum-release-age` with `--deps` stops the whole
+  run when the project has one (for Go, a `go.mod` and `go.sum`); to keep an
+  age for everything else, put it in a group of its own. Cargo holds back
+  releases only from version 1.97.
 
 ## Quick start
 
@@ -63,8 +65,12 @@ there is nothing left to update, and leave it alone if someone pushes their own
 commits to it.
 
 Pull requests made with the workflow's own token do not start CI. To have CI
-run on them, store a GitHub App token or a fine-grained personal access token
-as a repository secret and name it:
+run on them, store a fine-grained personal access token as a repository secret
+and name it. A GitHub App's installation token expires after an hour, so it
+cannot be stored this way: a workflow that publishes as an App has to create
+one on each run, as
+[`actions/create-github-app-token`](https://github.com/actions/create-github-app-token)
+does.
 
 ```sh
 mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN --write
@@ -98,7 +104,9 @@ tools = ["node"]
 bump = true
 
 # Every crate: new releases its requirement allows, and new requirements,
-# each breaking one in a pull request of its own.
+# each breaking one in a pull request of its own. With the 7-day age above,
+# this needs Cargo 1.97 or newer; with an older one, set
+# minimum_release_age = "0s" here.
 [upgrade_prs.groups.cargo]
 cargo = ["*"]
 bump = true
@@ -107,6 +115,12 @@ breaking = "separate"
 [upgrade_prs.groups.actions]
 github-actions = ["*"]
 ```
+
+The actions group updates workflows with
+[arbitre](/dev-tools/deps.html#github-actions), and relocks
+`.github/workflows/actions.lock`, where the repository has one, with
+`gh-actions-lock`. Add them to the project's tools so the workflow has them:
+`mise use arbitre gh-actions-lock`.
 
 With groups, the generated workflow runs `mise upgrade --pr` without `--bump`
 or `--deps`, since each group says what it updates and how, and
@@ -151,7 +165,7 @@ commits pushed to its branch. See
 | `matchPackageNames`                      | Globs under the provider's key, such as `cargo = ["serde*"]`, or `tools = [...]`                                   |
 | `matchSourceUrls`                        | `source_urls`, globs of the repositories a group's cargo packages come from                                        |
 | `matchManagers`                          | The provider key: `cargo`, `npm`, `go`, `bundler`, `uv`, `github-actions`, `docker`, a custom provider, or `tools` |
-| `minimumReleaseAge`                      | `minimum_release_age`, for all groups or per group; `age_exclude` exempts packages                                 |
+| `minimumReleaseAge`                      | `minimum_release_age`, for all groups or per group; `age_exclude` exempts crates, actions and images               |
 | `rangeStrategy: "bump"`                  | `bump = true`                                                                                                      |
 | `rangeStrategy: "pin"`                   | `pin = true` (tools)                                                                                               |
 | Major updates in their own pull requests | `breaking = "separate"` for packages; a second group with `bump = true` for a tool                                 |
