@@ -58,7 +58,12 @@ mise hook-env -s bash --force | { grep -v __MISE_ || true; } >../here.env
 assert_succeed "diff ../empty.env ../here.env"
 
 # Warm runs need no network. Any connection attempt fails at the proxy.
-export MISE_OFFLINE=1 HTTPS_PROXY=http://127.0.0.1:1 HTTP_PROXY=http://127.0.0.1:1 NO_PROXY=''
+# Set both spellings: the harness forwards the caller's lowercase ones.
+export MISE_OFFLINE=1
+for v in HTTPS_PROXY HTTP_PROXY ALL_PROXY https_proxy http_proxy all_proxy; do
+  export "$v=http://127.0.0.1:1"
+done
+export NO_PROXY='' no_proxy=''
 use_flake
 # The local build is reused offline.
 assert_contains "mise flake develop '.#local' -- proj" "proj"
