@@ -80,8 +80,9 @@ minimum_release_age = "7d"
 [upgrade_prs.groups.actions]
 github-actions = ["*"]
 TOML
-# The status is mise's, so an empty plan from a failed run does not pass.
-plan="mise upgrade --pr --dry-run --json | jq -r '.[].packages[].name'; exit \${PIPESTATUS[0]}"
+# Fail when mise or jq fails, so an empty plan from a failed run, or from
+# output jq cannot read, does not pass.
+plan="mise upgrade --pr --dry-run --json | jq -r '.[].packages[].name'; s=(\"\${PIPESTATUS[@]}\"); [ \"\${s[0]}\" = 0 ] && [ \"\${s[1]}\" = 0 ]"
 assert "$plan" "owner/test"
 echo 'exclude_packages = ["owner/test"]' >>mise.toml
 assert_empty "$plan"
