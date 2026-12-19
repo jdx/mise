@@ -167,12 +167,12 @@ impl Selection {
                     contents,
                     executable,
                 } => Some((
-                    if *executable {
+                    if executable {
                         Mode::FILE_EXECUTABLE
                     } else {
                         Mode::FILE
                     },
-                    compute_hash(Sha1, Kind::Blob, contents)?,
+                    compute_hash(Sha1, Kind::Blob, contents.bytes()?)?,
                 )),
                 Entry::Symlink { target } => {
                     Some((Mode::SYMLINK, compute_hash(Sha1, Kind::Blob, target)?))
