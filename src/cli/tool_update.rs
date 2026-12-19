@@ -457,6 +457,16 @@ fn without_cd(args: impl Iterator<Item = String>) -> Vec<String> {
         if arg.starts_with("--cd=") || (arg.starts_with("-C") && arg.len() > 2) {
             continue;
         }
+        // A bundle such as `-gC dir` or `-gCdir`: keep the flags before `C`.
+        if !arg.starts_with("--")
+            && let Some(i) = arg.find('C').filter(|i| *i > 1)
+        {
+            if i + 1 == arg.len() {
+                args.next();
+            }
+            kept.push(arg[..i].to_string());
+            continue;
+        }
         kept.push(arg);
     }
     kept
@@ -495,5 +505,22 @@ pub(crate) async fn update_before_launch(config: &Arc<Config>, ts: &Toolset, bin
             warn!("could not update {tool_id}, running the installed version: {err}");
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod without_cd_tests {
+    use super::without_cd;
+
+    fn run(args: &[&str]) -> Vec<String> {
+        without_cd(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn strips_cd_from_short_bundles() {
+        assert_eq!(run(&["-gCproj", "tool"]), ["-g", "tool"]);
+        assert_eq!(run(&["-gC", "proj", "tool"]), ["-g", "tool"]);
+        assert_eq!(run(&["-C", "proj", "-g"]), ["-g"]);
+        assert_eq!(run(&["-g", "--", "-gCx"]), ["-g", "--", "-gCx"]);
     }
 }

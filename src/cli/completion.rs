@@ -454,7 +454,7 @@ fn task_scope_flag(spec: &usage::Spec, words: &[String]) -> Option<&'static str>
     let flags: Vec<_> = cmd.flags.iter().chain(root).collect();
     while let Some(word) = rest.next() {
         match word.as_str() {
-            "--global" => return Some("--global"),
+            "--global" | "-g" => return Some("--global"),
             "--no-global" => return Some("--no-global"),
             "--" => break,
             w if !w.starts_with('-') => break,
