@@ -483,12 +483,23 @@ pub fn get_git_credential(
     })
 }
 
+/// Set on the `git credential fill` child so a mise run by a credential helper can tell.
+const GIT_CREDENTIAL_FILL_ENV: &str = "__MISE_GIT_CREDENTIAL_FILL";
+
 fn run_git_credential_fill(
     provider: &str,
     protocol: &str,
     host: &str,
     username: Option<&str>,
 ) -> (Option<GitCredential>, bool) {
+    // A helper that is a mise shim (`!~/.local/share/mise/shims/gh auth git-credential`)
+    // runs mise again, which may install the tool and ask git for a credential to do so.
+    // That second ask would wait on the install lock the first one holds, so a mise started
+    // by a helper skips the lookup and downloads unauthenticated.
+    if std::env::var_os(GIT_CREDENTIAL_FILL_ENV).is_some() {
+        trace!("{provider} git credential fill skipped: already inside one");
+        return (None, true);
+    }
     let path_without_shims = path_env_without_shims();
     let input = match username {
         Some(name) => format!("protocol={protocol}\nhost={host}\nusername={name}\n\n"),
@@ -499,6 +510,7 @@ fn run_git_credential_fill(
         .args(["credential", "fill"])
         .env("PATH", &path_without_shims)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env(GIT_CREDENTIAL_FILL_ENV, "1")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
