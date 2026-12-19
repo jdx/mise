@@ -857,6 +857,7 @@ fn inspect_service(systemctl: &std::path::Path, unit: &str, user: bool) -> Servi
             "--property=NeedDaemonReload".to_string(),
             "--property=ConditionResult".to_string(),
             "--property=ConditionTimestampMonotonic".to_string(),
+            "--property=AssertResult".to_string(),
             "--property=Result".to_string(),
             "--".to_string(),
             unit.to_string(),
@@ -896,29 +897,34 @@ fn parse_inspection(output: &str) -> ServiceInspection {
 
 /// Why the unit's last start skipped it, if its own condition did. systemd
 /// leaves a unit inactive, not failed, when a `Condition*=` setting is unmet,
-/// such as `ConditionVirtualization=` on a VM, or an `ExecCondition=` command
-/// exits 1 to 254 (`Result=exec-condition`); both set `ConditionResult=no`.
+/// such as `ConditionVirtualization=` on a VM (`ConditionResult=no`), or an
+/// `ExecCondition=` command exits 1 to 254 (`Result=exec-condition`).
 /// Starting it again would skip it again, so it is not drift. An unmet
 /// `Assert*=` or a crash fails the start instead, and stays drift.
 fn skipped_by_condition(
     properties: &IndexMap<&str, &str>,
     active_state: &str,
 ) -> Option<&'static str> {
-    // every start checks the conditions again, so `ConditionResult` describes
-    // the last start. `Result` alone does not: a later start that fails an
-    // `Assert*=` keeps `Result=exec-condition` but sets `ConditionResult=yes`.
     // `ConditionResult` is also `no` for a unit whose conditions were never
-    // checked, which has no timestamp.
+    // checked, which has no timestamp
     let checked = properties
         .get("ConditionTimestampMonotonic")
         .is_some_and(|timestamp| !matches!(*timestamp, "" | "0"));
-    if active_state != "inactive" || !checked || properties.get("ConditionResult") != Some(&"no") {
+    if active_state != "inactive" || !checked {
         return None;
     }
-    if properties.get("Result") == Some(&"exec-condition") {
-        Some("ExecCondition= command exited 1 to 254")
-    } else {
-        Some("start condition unmet")
+    let exec_condition = properties.get("Result") == Some(&"exec-condition");
+    // every start checks the conditions again, so `ConditionResult=no`
+    // describes the last start. An `ExecCondition=` skip sets it too from
+    // systemd 248, but before that leaves it `yes`. `Result` alone is not
+    // enough: a later start that fails an `Assert*=` never resets it, but
+    // sets `AssertResult=no`, which an `ExecCondition=` skip passed.
+    let skipped = properties.get("ConditionResult") == Some(&"no")
+        || (exec_condition && properties.get("AssertResult") == Some(&"yes"));
+    match (skipped, exec_condition) {
+        (false, _) => None,
+        (true, true) => Some("ExecCondition= command exited 1 to 254"),
+        (true, false) => Some("start condition unmet"),
     }
 }
 
@@ -1583,6 +1589,17 @@ mod tests {
     }
 
     #[test]
+    fn an_exec_condition_skip_on_systemd_before_248_is_not_drift() {
+        // systemd 245 leaves `ConditionResult=yes` after the skip
+        let request = running_example(
+            "Result=exec-condition\nNeedDaemonReload=no\nConditionResult=yes\n\
+             AssertResult=yes\nConditionTimestampMonotonic=4826512\n\
+             LoadState=loaded\nActiveState=inactive\nUnitFileState=enabled\n",
+        );
+        assert_eq!(request.plan().action, ResourceAction::Noop);
+    }
+
+    #[test]
     fn a_unit_that_failed_or_was_never_started_is_still_drift() {
         for output in [
             // never started: `ConditionResult` is `no` but was never checked
@@ -1598,7 +1615,7 @@ mod tests {
             "Result=exit-code\nConditionResult=yes\nConditionTimestampMonotonic=4826512\n\
              LoadState=loaded\nActiveState=failed\nUnitFileState=enabled\n",
             // an `ExecCondition=` skip, then a start that failed an `Assert*=`
-            // (systemd 259 keeps the earlier `Result`)
+            // (systemd 245 and 259 keep the earlier `Result`)
             "Result=exec-condition\nConditionResult=yes\nAssertResult=no\n\
              ConditionTimestampMonotonic=4826512\nLoadState=loaded\n\
              ActiveState=inactive\nUnitFileState=enabled\n",
