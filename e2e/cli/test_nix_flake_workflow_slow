@@ -4,12 +4,13 @@
 # named outputs from the real signed cache, then again offline. Nothing is
 # written to the checkout and nothing runs on entering it.
 detect_platform
-if [[ $MISE_PLATFORM != linux-x64 ]]; then
-  exit 0
-fi
+case $MISE_PLATFORM in
+  linux-x64 | macos-arm64) ;;
+  *) exit 0 ;;
+esac
 # flake develop runs in Bubblewrap. CI containers usually cannot create
 # its namespaces, so check that a sandbox starts, not only that it exists.
-if ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+if [[ $MISE_PLATFORM_OS == linux ]] && ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
   echo "skipping: mise flake develop needs a working Bubblewrap sandbox"
   exit 0
 fi
