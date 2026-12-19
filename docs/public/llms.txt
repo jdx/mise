@@ -52,6 +52,7 @@ pages for the version that is installed, as a skill for coding agents:
 - [Self-updating tools](https://mise.jdx.dev/dev-tools/self-updating-tools.md): Update a self-updating tool, such as a coding agent, through mise and move its running sessions to the new version.
 - [Lockfile (mise.lock)](https://mise.jdx.dev/dev-tools/mise-lock.md): Lock resolved tool versions and artifact checksums for reproducible installations.
 - [mise.lock reference](https://mise.jdx.dev/dev-tools/mise-lock-reference.md): Look up the mise.lock format: format versions, entry fields, platform keys, dependency sidecars, and lock-entry precedence.
+- [Update pull requests (experimental)](https://mise.jdx.dev/dev-tools/upgrade-prs.md): Keep tools, lockfiles and project dependencies current with pull requests that mise opens itself, in place of Renovate or Dependabot.
 - [Git provider tokens](https://mise.jdx.dev/dev-tools/github-tokens.md): Set GitHub, GitLab, and Forgejo tokens for private releases, self-hosted instances, and higher API rate limits.
 - [System installs](https://mise.jdx.dev/dev-tools/system-installs.md): Install tools into a shared system directory so every user account on a machine can run one copy.
 - [OCI images (experimental)](https://mise.jdx.dev/dev-tools/mise-oci.md): Build container images from a project's mise.toml with one OCI layer per tool, then run them locally or push them to a registry.

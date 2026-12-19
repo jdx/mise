@@ -784,6 +784,16 @@ pub fn retries_on_github(err: &eyre::Report) -> bool {
     })
 }
 
+/// Whether `err` is mise-versions' own 403, which says it does not serve the
+/// request, rather than a firewall's block page (see [`retries_on_github`]).
+pub fn is_mirror_refusal(err: &eyre::Report) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<VersionsHostUnavailable>()
+            .is_some_and(|e| e.status == Some(403) && !e.is_cdn_block())
+    })
+}
+
 /// A GitHub lookup failed on mise-versions (see [`retries_on_github`]) and
 /// again on api.github.com. Its source is GitHub's failure, so the
 /// rate-limit hints that look for an api.github.com 403 still find it.
@@ -1267,6 +1277,19 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn mirror_refusal_is_a_plain_403() {
+        let err = |html_body| {
+            eyre::Report::new(VersionsHostUnavailable {
+                status: Some(403),
+                message: String::new(),
+                html_body,
+            })
+        };
+        assert!(is_mirror_refusal(&err(false)));
+        assert!(!is_mirror_refusal(&err(true)));
+    }
 
     #[test]
     fn test_versions_host_headers_mark_ci() {

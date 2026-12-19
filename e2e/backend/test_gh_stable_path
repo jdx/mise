@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+
+# gh records its own executable path as the git credential helper. With symlink_bins the
+# path it sees goes through `installs/gh/latest/.mise-bins`, which survives an upgrade.
+cat <<EOS >mise.toml
+[tools]
+gh = "latest"
+EOS
+
+assert "mise install"
+assert_contains "mise bin-paths" "installs/gh/latest/.mise-bins"
+assert_contains "mise x -- which gh" "installs/gh/latest/.mise-bins/gh"
+
+mise x -- gh auth setup-git --hostname github.com --force
+assert_contains "git config --global --get-all credential.https://github.com.helper" "installs/gh/latest/.mise-bins/gh"

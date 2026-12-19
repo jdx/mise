@@ -133,19 +133,17 @@ set -eu
 grep -q '"provider":"hex"' || exit 1
 echo unselected >mix.exs
 if [ -n "${BAD:-}" ]; then echo "$BAD"; exit; fi
-cat <<'JSON'
-[
-  {"name":"ecto","path":"mix.exs","from":"old","to":"next","published_at":"2025-01-01T00:00:00Z"},
-  {"name":"plug","path":"mix.exs","from":"1.2","to":"2.0","breaking":true,"published_at":"2026-01-01T00:00:00Z"}
-]
-JSON
+# Like a real planner, it proposes nothing its apply already made.
+ecto='{"name":"ecto","path":"mix.exs","from":"old","to":"next","published_at":"2025-01-01T00:00:00Z"},'
+if grep -qx applied sub/mix.lock; then ecto=""; fi
+echo "[$ecto"'{"name":"plug","path":"mix.exs","from":"1.2","to":"2.0","breaking":true,"published_at":"2026-01-01T00:00:00Z"}]'
 SH
 cat >apply <<'SH'
 set -eu
 input=$(cat)
 case "$input" in
   *'"name":"plug"'*) exit 1 ;;
-  *'"name":"ecto"'*) echo applied >sub/mix.lock; echo applied-message ;;
+  *'"name":"ecto"'*) [ -n "${LEAVE:-}" ] || echo applied >sub/mix.lock; echo applied-message ;;
   *) exit 2 ;;
 esac
 SH
@@ -168,6 +166,10 @@ assert "cat mix.exs" "old"
 echo new >sub/mix.lock
 mise deps upgrade --minimum-release-age 2025-06-01
 assert "cat sub/mix.lock" "applied"
+# An apply that leaves a change it was given undone fails.
+echo new >sub/mix.lock
+assert_fail_contains "LEAVE=1 mise deps upgrade hex --package ecto" "hex applied its update without making ecto old -> next"
+echo applied >sub/mix.lock
 
 # The installed plugin receives the same requests as the scripts above.
 cat >mise.toml <<'TOML'
@@ -196,10 +198,15 @@ function PLUGIN:DepsUpgradePlan(ctx)
   assert(ctx.files[1] == "mix.exs")
   if os.getenv("EMPTY") then return {} end
   if os.getenv("INVALID") then return {name = "bad"} end
-  return {
-    {path="mix.exs", name="ecto", from="old", to="next", published_at="2025-01-01T00:00:00Z"},
-    {path="mix.exs", name="plug", from="1.2", to="2.0", breaking=true, published_at="2026-01-01T00:00:00Z"}
-  }
+  local changes = {}
+  local lock = io.open("sub/mix.lock")
+  local applied = lock and lock:read("*l") == "plugin"
+  if lock then lock:close() end
+  if not applied then
+    table.insert(changes, {path="mix.exs", name="ecto", from="old", to="next", published_at="2025-01-01T00:00:00Z"})
+  end
+  table.insert(changes, {path="mix.exs", name="plug", from="1.2", to="2.0", breaking=true, published_at="2026-01-01T00:00:00Z"})
+  return changes
 end
 LUA
 cat >"$plugin/hooks/deps_upgrade_apply.lua" <<'LUA'
