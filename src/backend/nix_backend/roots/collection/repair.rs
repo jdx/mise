@@ -10,8 +10,8 @@ use mise_pkg::nix::Client;
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use walkdir::os::unix::MetadataExt as _;
 
 impl NixRoot {
     /// Only for managed roots. Holds the same locks as cleanup, so no other
@@ -40,8 +40,11 @@ impl NixRoot {
             };
             found = true;
             let tree = store.path.join("store").join(name);
-            // Read the inodes first: repair moves the tree out of the store.
-            let inodes = inodes(&tree)?;
+            // Find what links it first: repair moves the tree out of the
+            // store, and a retry would find nothing to match.
+            let mut unreadable = Vec::new();
+            let inodes = inodes(&tree, &mut unreadable);
+            let affected = linked(&store.path, &inodes, &mut unreadable)?;
             let repaired = match store.registry.repair(object) {
                 Err(e) if e.kind() == io::ErrorKind::Unsupported => {
                     copying.push(store.path.display().to_string());
@@ -54,15 +57,7 @@ impl NixRoot {
                 Ok(false) => info!("{} matches its signed hash", tree.display()),
                 Ok(true) => {
                     info!("moved the damaged {} aside", tree.display());
-                    let installs = linked(&store.path, &inodes)?;
-                    if installs.is_empty() {
-                        info!("no install links it. Reinstall the tools that use it");
-                    } else {
-                        info!("reinstall these with `mise install --force <tool>@<version>`:");
-                        for install in installs {
-                            info!("  {}", install.display());
-                        }
-                    }
+                    report(&affected, &unreadable);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     bail!("cannot repair {} now: {e}", tree.display())
@@ -91,42 +86,105 @@ fn object_name(path: &str) -> Result<&str> {
 
 type Inode = (u64, u64);
 
-fn inodes(tree: &Path) -> Result<HashSet<Inode>> {
-    let mut inodes = HashSet::new();
-    for entry in walkdir::WalkDir::new(tree).same_file_system(true) {
-        let meta = fs::symlink_metadata(entry?.path())?;
-        if meta.is_file() {
-            inodes.insert((meta.dev(), meta.ino()));
-        }
-    }
-    Ok(inodes)
+/// What a prefix that links the object belongs to, from its marker.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Affected {
+    /// A tool install, from `.owner`.
+    Install(PathBuf),
+    /// A project's package group, by its receipt, from `.mise-package`.
+    Package(PathBuf),
+    /// A prefix with neither marker.
+    Prefix(PathBuf),
 }
 
-/// The installs whose prefixes share a file with `inodes`, by metadata only.
-/// A prefix records the install that owns it in `.owner`.
-fn linked(root: &Path, inodes: &HashSet<Inode>) -> Result<BTreeSet<PathBuf>> {
-    let mut installs = BTreeSet::new();
+/// Every regular file's inode. Never fails: what cannot be read is added to
+/// `unreadable`, so the report can say the list may be incomplete.
+fn inodes(tree: &Path, unreadable: &mut Vec<PathBuf>) -> HashSet<Inode> {
+    let mut inodes = HashSet::new();
+    for entry in walkdir::WalkDir::new(tree).same_file_system(true) {
+        match entry.and_then(|entry| entry.metadata()) {
+            Ok(meta) if meta.is_file() => {
+                inodes.insert((meta.dev(), meta.ino()));
+            }
+            Ok(_) => {}
+            Err(err) => unreadable.push(err.path().unwrap_or(tree).to_owned()),
+        }
+    }
+    inodes
+}
+
+/// The prefixes that share a file with `inodes`, by metadata only. A prefix
+/// that cannot be read in full is added to `unreadable` as well.
+fn linked(
+    root: &Path,
+    inodes: &HashSet<Inode>,
+    unreadable: &mut Vec<PathBuf>,
+) -> Result<BTreeSet<Affected>> {
+    let mut affected = BTreeSet::new();
     if inodes.is_empty() {
-        return Ok(installs);
+        return Ok(affected);
     }
     for prefix in fs::read_dir(root)? {
         let prefix = prefix?;
         if prefix.file_name() == "store" || !prefix.file_type()?.is_dir() {
             continue;
         }
-        let shares = walkdir::WalkDir::new(prefix.path())
-            .same_file_system(true)
-            .into_iter()
-            .filter_map(|entry| fs::symlink_metadata(entry.ok()?.path()).ok())
-            .any(|meta| meta.is_file() && inodes.contains(&(meta.dev(), meta.ino())));
+        let mut shares = false;
+        for entry in walkdir::WalkDir::new(prefix.path()).same_file_system(true) {
+            match entry.and_then(|entry| entry.metadata()) {
+                Ok(meta) if meta.is_file() && inodes.contains(&(meta.dev(), meta.ino())) => {
+                    shares = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(err) => unreadable.push(err.path().unwrap_or(&prefix.path()).to_owned()),
+            }
+        }
         if shares {
-            installs.insert(match fs::read(prefix.path().join(".owner")) {
-                Ok(owner) => PathBuf::from(String::from_utf8_lossy(&owner).into_owned()),
-                Err(_) => prefix.path(),
+            let marker = |name| fs::read(prefix.path().join(name)).ok();
+            let path = |bytes: Vec<u8>| PathBuf::from(String::from_utf8_lossy(&bytes).into_owned());
+            affected.insert(if let Some(owner) = marker(".owner") {
+                Affected::Install(path(owner))
+            } else if let Some(receipt) = marker(".mise-package") {
+                Affected::Package(path(receipt))
+            } else {
+                Affected::Prefix(prefix.path())
             });
         }
     }
-    Ok(installs)
+    Ok(affected)
+}
+
+fn report(affected: &BTreeSet<Affected>, unreadable: &[PathBuf]) {
+    let installs = affected.iter().filter_map(|a| match a {
+        Affected::Install(path) | Affected::Prefix(path) => Some(path),
+        Affected::Package(_) => None,
+    });
+    let packages = affected.iter().filter_map(|a| match a {
+        Affected::Package(receipt) => Some(receipt),
+        _ => None,
+    });
+    let (installs, packages): (Vec<_>, Vec<_>) = (installs.collect(), packages.collect());
+    if !installs.is_empty() {
+        info!("reinstall these with `mise install --force <tool>@<version>`:");
+        for install in installs {
+            info!("  {}", install.display());
+        }
+    }
+    if !packages.is_empty() {
+        info!("these project package groups link it. Run `mise install` in each project:");
+        for receipt in packages {
+            info!("  {}", receipt.display());
+        }
+    }
+    if !unreadable.is_empty() {
+        warn!("some files could not be read, so other installs may link it too:");
+        for path in unreadable {
+            warn!("  {}", path.display());
+        }
+    } else if affected.is_empty() {
+        info!("no install links it. Reinstall the tools that use it");
+    }
 }
 
 #[cfg(test)]
@@ -151,11 +209,51 @@ mod tests {
         let copied = root.join("prefix3");
         fs::create_dir_all(copied.join("r"))?;
         fs::copy(object.join("README"), copied.join("r/README"))?;
-        let installs = linked(root, &inodes(&object)?)?;
+        let package = root.join("pabc");
+        fs::create_dir_all(package.join("r"))?;
+        fs::hard_link(object.join("bin/tool"), package.join("r/tool"))?;
+        fs::write(package.join(".mise-package"), "/data/nix/package-abc.json")?;
+        let mut unreadable = Vec::new();
+        let inodes = inodes(&object, &mut unreadable);
+        let installs = linked(root, &inodes, &mut unreadable)?;
         assert_eq!(
             installs,
-            BTreeSet::from([PathBuf::from("/installs/nix-tool/1.0"), bare])
+            BTreeSet::from([
+                Affected::Install(PathBuf::from("/installs/nix-tool/1.0")),
+                Affected::Package(PathBuf::from("/data/nix/package-abc.json")),
+                Affected::Prefix(bare),
+            ])
         );
+        assert!(unreadable.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_directories_are_reported_not_fatal() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let object = root.join("store/aaaa-tool");
+        fs::create_dir_all(object.join("locked"))?;
+        fs::write(object.join("tool"), "tool")?;
+        let hidden = root.join("prefix1/r");
+        fs::create_dir_all(&hidden)?;
+        fs::hard_link(object.join("tool"), hidden.join("tool"))?;
+        let mode = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        mode(&object.join("locked"), 0o000)?;
+        mode(&hidden, 0o000)?;
+        let mut unreadable = Vec::new();
+        let inodes = inodes(&object, &mut unreadable);
+        let installs = linked(root, &inodes, &mut unreadable);
+        mode(&object.join("locked"), 0o700)?;
+        mode(&hidden, 0o700)?;
+        // Root reads everything, so the check only holds for other users.
+        if nix::unistd::geteuid().is_root() {
+            return Ok(());
+        }
+        assert_eq!(inodes.len(), 1);
+        assert!(installs?.is_empty());
+        assert_eq!(unreadable, vec![object.join("locked"), hidden]);
         Ok(())
     }
 

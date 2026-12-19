@@ -795,7 +795,7 @@ Run the Model Context Protocol server over stdin/stdout
 [experimental] Check and repair objects in mise's Nix store
 .TP
 \fBnix store repair\fR
-[experimental] Set aside a store object that no longer matches its signed hash
+[experimental] Set aside a damaged Nix store object
 .TP
 \fBoci\fR
 [experimental] Build, push, and run OCI images of a project's tools
@@ -9215,7 +9215,7 @@ Print help
 \fB\-h, \-\-help\fR
 Print help
 .SH "MISE NIX STORE REPAIR"
-[experimental] Set aside a store object that no longer matches its signed hash
+[experimental] Set aside a damaged Nix store object
 
 Tool installs hard\-link files that relocation left unchanged from mise's
 Nix store, so editing an installed file can change the store object too.
