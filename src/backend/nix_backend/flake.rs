@@ -45,6 +45,10 @@ pub struct Request {
     pub reference: String,
     pub large_eval: bool,
     pub build_import: Vec<String>,
+    /// Download sources the evaluated code locks itself. Off with
+    /// --no-build or `nix.local_builds = false`: recorded fetches still
+    /// replay, and anything else fails.
+    pub downloads: bool,
 }
 
 /// Logical identities from evaluation. The selection itself is not built.
@@ -200,6 +204,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
             reference,
             large_eval,
             build_import,
+            downloads,
         } = request;
         ensure!(
             build_import.is_empty() || cfg!(target_os = "linux"),
@@ -254,7 +259,10 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
         // Sources the evaluated code locks itself (fetchTarball, fetchTree),
         // as pure Nix allows. Unlocked fetches stay refused. The same trees
         // are planned with any local build of this selection.
-        let fetched = fetches::locked(&cache, Settings::get().offline());
+        let fetched = fetches::locked(
+            &cache,
+            fetches::Mode::new(Settings::get().offline(), downloads),
+        );
         let selection = match target {
             Target::Package => Installable::Package(output),
             Target::App => Installable::App((!output.is_empty()).then_some(output)),

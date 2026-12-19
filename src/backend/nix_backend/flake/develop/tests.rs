@@ -161,7 +161,8 @@ fn signed_develop_runs_replays_offline_and_rejects_tampering() -> Result<()> {
     sign(&mut files, &key, stdenv, setup, boot);
 
     let cache = super::super::cache::Cache::new(root.join("inputs"))?;
-    let fetched = super::super::fetches::locked(&cache, true);
+    let fetched =
+        super::super::fetches::locked(&cache, super::super::fetches::Mode::new(true, true));
     let session = Session {
         libraries: None,
         resolved: &resolved,
