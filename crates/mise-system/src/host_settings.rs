@@ -772,6 +772,14 @@ fn replace_hosts(path: &Path, content: &str) -> Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => return Err(eyre!("cannot read {}: {err}", path.display())),
     };
+    // a link to nothing: writing through it would create its target with only our lines
+    if metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata.is_symlink())
+        && let Err(err) = std::fs::metadata(path)
+    {
+        bail!("{} is a link mise cannot follow: {err}", path.display());
+    }
     if metadata.as_ref().is_none_or(|metadata| metadata.is_file())
         && replace_by_rename(path, metadata.as_ref(), content)?
     {
@@ -784,7 +792,6 @@ fn replace_hosts(path: &Path, content: &str) -> Result<()> {
     };
     let written = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
         .truncate(true)
         .open(path)
         .and_then(|mut file| {
@@ -808,8 +815,9 @@ fn replace_hosts(path: &Path, content: &str) -> Result<()> {
 }
 
 /// Writes `content` to a new file next to `path` and renames it over `path`. `false` when that
-/// cannot work here, so the caller writes in place: the directory is read-only, or `path` is a
-/// mount point or on another file system.
+/// cannot work here, so the caller writes in place: the directory refuses new files, or `path`
+/// is a mount point or on another file system. Any other failure, such as a full disk, is an
+/// error, and `path` is left as it was.
 #[cfg(target_os = "linux")]
 fn replace_by_rename(
     path: &Path,
@@ -825,10 +833,17 @@ fn replace_by_rename(
         .tempfile_in(dir)
     {
         Ok(temp) => temp,
-        Err(err) => {
+        // tempfile wraps the error with its path, so only its kind is left to go by
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::ReadOnlyFilesystem | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
             debug!("cannot replace {} by a rename: {err}", path.display());
             return Ok(false);
         }
+        Err(err) => return Err(eyre!("cannot write {}: {err}", path.display())),
     };
     let mode = metadata.map_or(0o644, |metadata| metadata.mode() & 0o7777);
     let written = temp
@@ -1141,5 +1156,15 @@ mod tests {
         result.unwrap();
         assert_eq!(std::fs::read_to_string(&hosts).unwrap(), "127.0.1.1\telm\n");
         assert_eq!(std::fs::read_dir(&etc).unwrap().count(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_hosts_link_to_nothing_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let hosts = dir.path().join("hosts");
+        std::os::unix::fs::symlink(dir.path().join("missing"), &hosts).unwrap();
+        assert!(replace_hosts(&hosts, "127.0.1.1\telm\n").is_err());
+        assert!(!dir.path().join("missing").exists());
     }
 }
