@@ -804,23 +804,21 @@ pub fn ensure_sudo_available(manual_cmd: &str) -> Result<()> {
     )
 }
 
-/// Fail now, before anything changes, if mise's privileged helper could not
-/// be elevated: the same check [`run_with_input`] makes when it starts it.
-/// On a terminal with `sudo`, this also authenticates with `sudo -v`, so a
-/// wrong or abandoned password stops mise here rather than after it has made
-/// other changes. doas and run0 have no such step and still ask when the
-/// helper starts.
-pub fn ensure_helper_elevation_available() -> Result<()> {
-    ensure_stdin_elevation_available()?;
-    let elevator = elevator();
-    if !runs_unelevated() && attended() && !prompts_disabled() && is_sudo(&elevator) {
-        let _progress_pause = pause_progress_for_child();
-        CmdLineRunner::new(&elevator)
-            .arg("-v")
-            .raw(true)
-            .execute()?;
+/// Before anything changes, make sure mise's privileged helper will run, by
+/// running it, `program args...`, with `input`, which must be a payload that
+/// changes nothing (an empty plan). The elevator's policy for that very
+/// command then decides whether a password is needed and whether the helper
+/// is allowed. sudo caches the credentials for the real run; doas without
+/// `persist` and run0 ask again then.
+pub fn ensure_helper_elevation_available(
+    program: &str,
+    args: &[String],
+    input: &[u8],
+) -> Result<()> {
+    if runs_unelevated() {
+        return Ok(());
     }
-    Ok(())
+    run_with_input(program, args, input)
 }
 
 /// Like [`ensure_elevation_available`] for helpers that read their payload

@@ -1626,20 +1626,30 @@ pub fn apply(requests: &SshRequests, dry_run: bool, yes: bool, force: bool) -> R
         );
     }
     if dry_run {
-        let mut all = own;
-        all.files.extend(others.files);
-        for directory in &others.directories {
-            all.add_directory(directory);
+        // The same two batches as apply below, so the caller's own files are
+        // never shown going through sudo with other users'.
+        if !own.files.is_empty() || others.files.is_empty() {
+            crate::managed_files::apply_labeled(
+                &own.files,
+                &own.directories,
+                "ssh",
+                &[],
+                true,
+                yes,
+                false,
+            )?;
         }
-        crate::managed_files::apply_labeled(
-            &all.files,
-            &all.directories,
-            "ssh",
-            &[],
-            true,
-            yes,
-            true,
-        )?;
+        if !others.files.is_empty() {
+            crate::managed_files::apply_labeled(
+                &others.files,
+                &others.directories,
+                "ssh",
+                &[],
+                true,
+                yes,
+                true,
+            )?;
+        }
         return Ok(());
     }
     for backup in requests

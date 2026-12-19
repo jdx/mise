@@ -868,6 +868,7 @@ impl ManagedFileRequest {
             path: self.path.clone(),
             creates: plan.action == ResourceAction::Create,
             creates_directory: false,
+            writable_by_owner: false,
             needs_sudo: plan.needs_sudo,
             needs_sudo_in_new_directory: declared_identity_needs_privilege(
                 self.owner.as_deref(),
@@ -1112,6 +1113,7 @@ impl ManagedDirectoryRequest {
             path: self.path.clone(),
             creates,
             creates_directory: creates && self.state == ManagedState::Present,
+            writable_by_owner: mode_lets_owner_write(self.mode),
             needs_sudo: plan.needs_sudo,
             needs_sudo_in_new_directory: declared_identity_needs_privilege(
                 self.owner.as_deref(),
@@ -1226,6 +1228,8 @@ struct BatchChange {
     creates: bool,
     /// The change creates a directory.
     creates_directory: bool,
+    /// The directory it creates lets its owner add entries (write and search).
+    writable_by_owner: bool,
     /// Whether the change needs sudo, judged by what is on disk now.
     needs_sudo: bool,
     /// Whether it needs sudo once its parent is a directory the user
@@ -1239,26 +1243,48 @@ struct BatchChange {
 /// helper with it. A change inside a directory an earlier change creates as
 /// the user is judged as apply will see it, with that directory in place.
 fn runs_with_sudo(changes: &[BatchChange]) -> Vec<bool> {
-    let mut created: Vec<&Path> = vec![];
+    if is_root() {
+        return vec![false; changes.len()];
+    }
+    let mut created: Vec<(&Path, bool)> = vec![];
     let mut elevated = false;
     changes
         .iter()
         .map(|change| {
-            let in_new_directory = change.creates
-                && created
-                    .iter()
-                    .any(|created| change.path != *created && change.path.starts_with(created));
-            elevated |= if in_new_directory {
-                change.needs_sudo_in_new_directory
-            } else {
-                change.needs_sudo
+            let parent = change
+                .creates
+                .then(|| nearest_created_directory(&change.path, &created))
+                .flatten();
+            elevated |= match parent {
+                Some(true) => change.needs_sudo_in_new_directory,
+                // A mode that keeps its owner out leaves the change to root.
+                Some(false) => true,
+                None => change.needs_sudo,
             };
             if !elevated && change.creates_directory {
-                created.push(&change.path);
+                created.push((&change.path, change.writable_by_owner));
             }
             elevated
         })
         .collect()
+}
+
+/// Whether the deepest of `created` above `path` lets its owner add entries,
+/// or `None` when no directory in `created` is above it.
+fn nearest_created_directory(path: &Path, created: &[(impl AsRef<Path>, bool)]) -> Option<bool> {
+    created
+        .iter()
+        .filter(|(directory, _)| {
+            let directory = directory.as_ref();
+            path != directory && path.starts_with(directory)
+        })
+        .max_by_key(|(directory, _)| directory.as_ref().components().count())
+        .map(|(_, writable)| *writable)
+}
+
+/// Whether a directory of this mode lets its owner add entries.
+fn mode_lets_owner_write(mode: u32) -> bool {
+    mode & 0o300 == 0o300
 }
 
 /// How the files and directories a plan describes are applied.
@@ -1538,21 +1564,28 @@ impl PrivilegedPlan {
     /// Apply the plan, as the current user until a change needs root, and the
     /// rest through the privileged helper.
     pub(crate) fn run(self) -> Result<()> {
-        // When a change is known to need root, find out whether sudo can run
-        // before changing anything as the user: a file written first and a
-        // refusal after it would leave the file changed without the services
-        // it notifies ever being told.
+        // When a change is known to need root, find out whether the
+        // privileged helper will run before changing anything as the user: a
+        // file written first and a refusal after it would leave the file
+        // changed without the services it notifies ever being told.
         if !is_root() {
             let mut created = vec![];
-            for action in &self.actions {
+            for (index, action) in self.actions.iter().enumerate() {
                 if action.requires_preemptive_elevation_after(&created)? {
-                    crate::sudo::ensure_helper_elevation_available()?;
+                    // With nothing to change as the user first, the helper
+                    // run below is the first thing that happens anyway.
+                    if index == 0 {
+                        break;
+                    }
+                    let (program, args) = helper_command()?;
+                    let nothing = serde_json::to_vec(&PrivilegedPlan::default())?;
+                    crate::sudo::ensure_helper_elevation_available(&program, &args, &nothing)?;
                     break;
                 }
-                if let PrivilegedAction::CreateDirectory { path, .. } = action
+                if let PrivilegedAction::CreateDirectory { path, mode, .. } = action
                     && fs::symlink_metadata(path).is_err()
                 {
-                    created.push(path.clone());
+                    created.push((path.clone(), mode_lets_owner_write(*mode)));
                 }
             }
         }
@@ -1561,19 +1594,24 @@ impl PrivilegedPlan {
             return Ok(());
         }
         let input = serde_json::to_vec(&privileged_plan)?;
-        let executable = std::env::current_exe()?.to_string_lossy().to_string();
-        crate::sudo::run_with_input(
-            &executable,
-            &[
-                "--no-config".to_string(),
-                "--no-env".to_string(),
-                "--no-hooks".to_string(),
-                "bootstrap".to_string(),
-                "__apply-system-plan".to_string(),
-            ],
-            &input,
-        )
+        let (program, args) = helper_command()?;
+        crate::sudo::run_with_input(&program, &args, &input)
     }
+}
+
+/// The command [`PrivilegedPlan::run`] elevates to apply its plan.
+fn helper_command() -> Result<(String, Vec<String>)> {
+    let executable = std::env::current_exe()?.to_string_lossy().to_string();
+    let args = [
+        "--no-config",
+        "--no-env",
+        "--no-hooks",
+        "bootstrap",
+        "__apply-system-plan",
+    ]
+    .map(str::to_string)
+    .to_vec();
+    Ok((executable, args))
 }
 
 /// A system file whose content mise renders itself, such as a LaunchDaemon
@@ -1977,14 +2015,22 @@ impl PrivilegedAction {
                 Some(*mode),
                 false,
             )? || (*replace && replacement_is_not(path, ManagedPathKind::File)?)),
+            // A block edit keeps the file's group when it declares none, which
+            // only root can give the replacement if the user lacks it.
             Self::EditBlock {
                 path,
                 owner,
                 group,
                 mode,
                 ..
-            }
-            | Self::SetFileMetadata {
+            } => Ok(declared_ownership_needs_privilege(
+                path,
+                owner.as_deref(),
+                group.as_deref(),
+                *mode,
+                false,
+            )? || (group.is_none() && keeps_a_group_the_user_lacks(path)?)),
+            Self::SetFileMetadata {
                 path,
                 owner,
                 group,
@@ -2026,7 +2072,7 @@ impl PrivilegedAction {
     /// [`Self::requires_preemptive_elevation`] before the batch runs, where
     /// `created` are the directories earlier actions create as the user: a
     /// path inside one depends only on the identity it declares.
-    fn requires_preemptive_elevation_after(&self, created: &[PathBuf]) -> Result<bool> {
+    fn requires_preemptive_elevation_after(&self, created: &[(PathBuf, bool)]) -> Result<bool> {
         let declared = match self {
             Self::WriteFile {
                 path,
@@ -2058,16 +2104,16 @@ impl PrivilegedAction {
             _ => None,
         };
         if let Some((path, owner, group, mode, directory)) = declared
-            && created
-                .iter()
-                .any(|created| path != created && path.starts_with(created))
+            && let Some(writable) = nearest_created_directory(path, created)
         {
-            return declared_identity_needs_privilege(
-                owner.as_deref(),
-                group.as_deref(),
-                mode,
-                directory,
-            );
+            // A mode that keeps its owner out leaves the change to root.
+            return Ok(!writable
+                || declared_identity_needs_privilege(
+                    owner.as_deref(),
+                    group.as_deref(),
+                    mode,
+                    directory,
+                )?);
         }
         self.requires_preemptive_elevation()
     }
@@ -2220,14 +2266,39 @@ fn declared_identity_needs_privilege(
     Ok(owner.is_some() || group.is_some())
 }
 
+/// Whether a block edit that declares no group, which keeps the file's
+/// current group, would give the replacement a group the user does not have.
+#[cfg(unix)]
+fn keeps_a_group_the_user_lacks(path: &Path) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    if is_root() {
+        return Ok(false);
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(!mise_util::unix_accounts::process_has_group(
+            nix::unistd::Gid::from_raw(metadata.gid()),
+        )?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Ok(true),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(not(unix))]
+fn keeps_a_group_the_user_lacks(_path: &Path) -> Result<bool> {
+    Ok(false)
+}
+
 /// Whether only root may give a path this mode, even one the current user
 /// owns. macOS and the BSDs refuse the sticky bit on anything but a
-/// directory. The setgid bit needs the path's group to be one of the user's,
+/// directory; Linux lets the owner set it on a file. The setgid bit needs the path's group to be one of the user's,
 /// which holds only for a group the entry declares and the user has; a path
 /// otherwise gets the user's group or, on macOS, its parent directory's.
 #[cfg(unix)]
 fn mode_needs_privilege(mode: u32, directory: bool, declares_group: bool) -> bool {
-    (!directory && mode & 0o1000 != 0) || (!declares_group && mode & 0o2000 != 0)
+    let sticky_needs_root = !directory && !cfg!(target_os = "linux");
+    (sticky_needs_root && mode & 0o1000 != 0) || (!declares_group && mode & 0o2000 != 0)
 }
 
 /// The owner of the nearest directory above `path` that exists, which is
@@ -2825,7 +2896,9 @@ fn change_runs_elevated(
         request.group.as_deref(),
         request.mode,
         false,
-    )?;
+    )? || (request.block.is_some()
+        && request.group.is_none()
+        && keeps_a_group_the_user_lacks(path)?);
     let PathInspection::Present {
         kind,
         metadata_matches,
@@ -2836,7 +2909,7 @@ fn change_runs_elevated(
         // Only a write creates a missing file.
         return Ok(request.check_metadata
             && request.expected_content.is_some()
-            && (ownership_needs_root || !user_can_modify_entry(path, entry, uid)?));
+            && (ownership_needs_root || !user_can_write_entry(path, entry, uid)?));
     };
     Ok(match (request.check_metadata, &request.expected_content) {
         // A permissions-only change.
@@ -2849,7 +2922,7 @@ fn change_runs_elevated(
         (true, Some(_)) if *kind != ManagedPathKind::File => true,
         (true, Some(_)) => {
             (!metadata_matches || *content_matches != Some(true))
-                && (ownership_needs_root || !user_can_modify_entry(path, entry, uid)?)
+                && (ownership_needs_root || !user_can_write_entry(path, entry, uid)?)
         }
         // A removal; directories are left to [bootstrap.directories].
         (false, _) => {
@@ -3069,6 +3142,24 @@ fn user_can_modify_entry(path: &Path, entry: Option<&EntryMetadata>, uid: u32) -
     Ok(parent.mode() & 0o1000 == 0
         || parent.uid() == uid
         || entry.is_none_or(|entry| entry.uid == uid))
+}
+
+/// [`user_can_modify_entry`] for a write, which also opens the parent for
+/// reading to sync it.
+#[cfg(unix)]
+fn user_can_write_entry(path: &Path, entry: Option<&EntryMetadata>, uid: u32) -> Result<bool> {
+    use nix::unistd::{AccessFlags, access};
+
+    if !user_can_modify_entry(path, entry, uid)? {
+        return Ok(false);
+    }
+    Ok(match path.parent() {
+        Some(parent) => !matches!(
+            access(parent, AccessFlags::R_OK),
+            Err(nix::errno::Errno::EACCES | nix::errno::Errno::EPERM)
+        ),
+        None => true,
+    })
 }
 
 pub(crate) fn is_permission_denied(error: &eyre::Report) -> bool {
@@ -3357,6 +3448,10 @@ fn write_file(
     }
     // Prepare the complete replacement before mutating the destination. In
     // particular, a metadata permission error must leave the old path intact.
+    // Opened for the sync below before anything changes: a parent the user
+    // can write but not read would otherwise refuse it only after the file is
+    // replaced.
+    let parent_directory = fs::File::open(parent)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     temporary.write_all(content)?;
     // Through the descriptor, not the name: in a directory others can write,
@@ -3387,7 +3482,7 @@ fn write_file(
         .persist(path)
         .map_err(|error| error.error)
         .wrap_err_with(|| format!("failed to atomically replace {}", path.display()))?;
-    fs::File::open(parent)?.sync_all()?;
+    parent_directory.sync_all()?;
     Ok(())
 }
 
@@ -4771,11 +4866,11 @@ mod tests {
         );
         assert!(missing.requires_preemptive_elevation().unwrap());
 
-        // A mode only root may set: the sticky bit on a file, or setgid with
-        // no group of the user's declared.
+        // A mode only root may set: the sticky bit on a file (except on
+        // Linux), or setgid with no group of the user's declared.
         let (owner, group_name, path) = own("special");
         for (mode, group_name, needs_root) in [
-            (0o1644, group_name.clone(), true),
+            (0o1644, group_name.clone(), !cfg!(target_os = "linux")),
             (0o2755, None, true),
             (0o2755, group_name.clone(), false),
             (0o4755, group_name.clone(), false),
@@ -4976,6 +5071,34 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().gid(), egid.as_raw());
     }
 
+    /// A write syncs its parent, which it opens for reading, so a parent the
+    /// user can write but not read leaves the write to root. A block edit's
+    /// own group, which the user has, needs no root either.
+    #[cfg(unix)]
+    #[test]
+    fn writes_need_a_readable_parent_and_a_group_the_user_has() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("file");
+        fs::write(&file, "x").unwrap();
+        let uid = nix::unistd::geteuid().as_raw();
+        assert!(!keeps_a_group_the_user_lacks(&file).unwrap());
+        assert!(!keeps_a_group_the_user_lacks(&temp.path().join("missing")).unwrap());
+        for (mode, writable) in [(0o700, true), (0o300, false)] {
+            fs::set_permissions(temp.path(), fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                user_can_write_entry(&file, None, uid).unwrap(),
+                writable,
+                "{mode:o}"
+            );
+        }
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     /// Apply opens a directory for reading before changing its mode, so the
     /// owner of a directory it cannot read needs sudo for that change.
     #[cfg(unix)]
@@ -5011,11 +5134,13 @@ mod tests {
             path: PathBuf::from(path),
             creates: true,
             creates_directory: false,
+            writable_by_owner: false,
             needs_sudo,
             needs_sudo_in_new_directory: in_new_directory,
         };
         let directory = |path: &str, needs_sudo: bool| BatchChange {
             creates_directory: true,
+            writable_by_owner: true,
             ..change(path, needs_sudo, needs_sudo)
         };
         assert_eq!(
@@ -5035,6 +5160,17 @@ mod tests {
                 change("/root-owned/other", true, false),
             ]),
             vec![false, false, true]
+        );
+        // Nor in one whose mode keeps its owner out, which root must write.
+        assert_eq!(
+            runs_with_sudo(&[
+                BatchChange {
+                    writable_by_owner: false,
+                    ..directory("/home/user/read-only", false)
+                },
+                change("/home/user/read-only/file", false, false),
+            ]),
+            vec![false, true]
         );
         // A directory created through sudo is no help.
         assert_eq!(
@@ -5068,12 +5204,17 @@ mod tests {
         assert!(write(&owner).requires_preemptive_elevation().unwrap());
         assert!(
             !write(&owner)
-                .requires_preemptive_elevation_after(std::slice::from_ref(&directory))
+                .requires_preemptive_elevation_after(&[(directory.clone(), true)])
                 .unwrap()
         );
         assert!(
             write("root")
-                .requires_preemptive_elevation_after(std::slice::from_ref(&directory))
+                .requires_preemptive_elevation_after(&[(directory.clone(), true)])
+                .unwrap()
+        );
+        assert!(
+            write(&owner)
+                .requires_preemptive_elevation_after(&[(directory.clone(), false)])
                 .unwrap()
         );
     }
