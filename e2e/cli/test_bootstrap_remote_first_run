@@ -114,6 +114,9 @@ assert_not_contains "mise bootstrap ssh apply --authorized-keys --except-user $m
 assert_fail_contains "mise bootstrap remote nouser --initial-user starter --dry-run" 'set `user` in [bootstrap.remote.hosts.nouser]'
 assert_fail_contains "mise bootstrap remote box --initial-user $me --dry-run" "is the host's own user"
 assert_fail "mise bootstrap remote box --initial-user starter --ask-sudo-password --dry-run"
+# The first run applies accounts and keys, so the selection has to keep them.
+assert_fail_contains "mise bootstrap remote box --initial-user starter --skip ssh --dry-run" "so --only and --skip must keep it"
+assert_fail_contains "mise bootstrap remote box --initial-user starter --only files --dry-run" "--initial-user applies the accounts part"
 assert_not_contains "cat $ssh_log 2>/dev/null || true" "box.test"
 
 # The dry run shows the first run's plan, as the initial account, and what

@@ -148,11 +148,14 @@ visudo -c -q -f "$tmp" >&2
 ln -- "$tmp" "$dir/mise-first-run" 2>/dev/null || { echo "$dir/mise-first-run already exists and is not mise's; mise leaves it alone, so move it aside and run again" >&2; exit 1; }"#;
 
 /// Removes the file `$1` when it holds exactly `$2`, the grant mise wrote,
-/// and refuses (exit 3) to remove anything else. Run as root.
+/// and refuses (exit 3) to remove anything else; with `$3` set to `ours`,
+/// anything else is left without an error, for a grant that may never have
+/// been written. Run as root.
 const REVOKE_SCRIPT: &str = r#"f=$1
 test -e "$f" || exit 0
 current=$(cat -- "$f" && echo x) || exit 1
 if test "$current" != "${2}x"; then
+  test "${3:-}" = ours && exit 0
   echo "$f is not the grant mise wrote; leaving it" >&2
   exit 3
 fi
@@ -346,11 +349,13 @@ pub(crate) async fn hand_over(
     // run, that account may no longer log in
     let result = finish_session(&session, staging.as_deref(), options.keep_staging, result).await;
     if granted && result.is_err() {
-        // nothing has changed sshd yet, so the initial user still logs in
+        // nothing has changed sshd yet, so the initial user still logs in.
+        // A file that is not the grant is one the grant step refused to
+        // replace, so there is nothing of this run's to remove
         let removed = session
             .output_async(&elevated(
                 is_root,
-                &["sh", "-c", REVOKE_SCRIPT, "sh", GRANT_PATH, &grant],
+                &["sh", "-c", REVOKE_SCRIPT, "sh", GRANT_PATH, &grant, "ours"],
             ))
             .await;
         session.close().await;
@@ -447,11 +452,12 @@ mod tests {
 
     /// Runs [`REVOKE_SCRIPT`] on `file`, expecting `content`.
     #[cfg(unix)]
-    fn revoke_locally(file: &std::path::Path, content: &str) -> Option<i32> {
+    fn revoke_locally(file: &std::path::Path, content: &str, mode: &[&str]) -> Option<i32> {
         std::process::Command::new("sh")
             .args(["-c", REVOKE_SCRIPT, "sh"])
             .arg(file)
             .arg(content)
+            .args(mode)
             .stderr(std::process::Stdio::null())
             .status()
             .unwrap()
@@ -465,10 +471,10 @@ mod tests {
         let file = directory.path().join("mise-first-run");
         let grant = first_run_grant::content("ops");
         // already gone
-        assert_eq!(revoke_locally(&file, &grant), Some(0));
+        assert_eq!(revoke_locally(&file, &grant, &[]), Some(0));
         // exactly mise's
         std::fs::write(&file, &grant).unwrap();
-        assert_eq!(revoke_locally(&file, &grant), Some(0));
+        assert_eq!(revoke_locally(&file, &grant, &[]), Some(0));
         assert!(!file.exists());
         // the same rule with a line someone added, or for another account
         for other in [
@@ -477,7 +483,14 @@ mod tests {
             grant.trim_end().to_string(),
         ] {
             std::fs::write(&file, &other).unwrap();
-            assert_eq!(revoke_locally(&file, &grant), Some(3), "{other:?}");
+            assert_eq!(revoke_locally(&file, &grant, &[]), Some(3), "{other:?}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), other);
+            // after a grant step that refused to replace the file: kept, no error
+            assert_eq!(
+                revoke_locally(&file, &grant, &["ours"]),
+                Some(0),
+                "{other:?}"
+            );
             assert_eq!(std::fs::read_to_string(&file).unwrap(), other);
         }
     }

@@ -655,6 +655,24 @@ impl BootstrapRemote {
             );
         }
 
+        // the first run applies accounts and authorized keys before anything
+        // the selection could leave out, so it needs both parts selected
+        if self.initial_user.is_some() {
+            use super::parts::BootstrapPart;
+            for (part, name) in [
+                (BootstrapPart::Accounts, "accounts"),
+                (BootstrapPart::Ssh, "ssh"),
+            ] {
+                let left_out = self.skip.iter().any(|arg| arg.part == part)
+                    || (!self.only.is_empty() && !self.only.iter().any(|arg| arg.part == part));
+                if left_out {
+                    bail!(
+                        "--initial-user applies the {name} part as the initial user before anything else, so --only and --skip must keep it"
+                    );
+                }
+            }
+        }
+
         let overrides = system::remote::RemoteOverrides {
             from_git: self.adopt.is_some(),
             source: self.source,
