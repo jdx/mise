@@ -1120,6 +1120,7 @@ class Formula
     def fails_with(*, &) = nil
     def needs(*); end
     def env(*); end
+    def build = BuildOptions.new
     def option(name, *) = BuildOptions.declared << name.to_s
     def deprecated_option(*); end
     def pour_bottle?(*, &) = nil
