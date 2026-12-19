@@ -34,7 +34,10 @@ generated workflow can change between releases.
   give it. Nothing outside it reads your code or holds credentials for it.
 - **Release age.** `minimum_release_age` under `[upgrade_prs]`, or on a group,
   keeps a release out until it is old enough, for tools and dependencies
-  alike, with per-group and per-package exceptions. Without groups, the
+  alike, with per-group and per-package exceptions. A group's age applies as
+  `--minimum-release-age` does, over a tool's own `minimum_release_age`, so
+  tools that should update at once need a group with `minimum_release_age =
+  "0s"`, ahead of the group that would otherwise take them. Without groups, the
   [`minimum_release_age`](/configuration/settings.html#minimum_release_age)
   setting covers tools, and dependency updates take the age from
   `--minimum-release-age` on the workflow's `mise upgrade` command. `go get`
