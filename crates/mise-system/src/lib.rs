@@ -735,11 +735,10 @@ pub struct PruneDeclarations {
     /// The brew tap URLs of every config, also for dependencies of a declared
     /// package.
     pub brew_taps: BTreeMap<String, String>,
-    /// The options each config selects for brew formulae, one map per distinct
-    /// selection, so the kept closure is the one each of those builds resolves.
-    /// Never empty.
+    /// The brew packages of each config with that config's own formula options,
+    /// so the kept closure is the one each of those builds resolves.
     #[cfg(unix)]
-    pub brew_formula_option_sets: Vec<BTreeMap<String, Vec<String>>>,
+    pub brew_groups: Vec<mise_system_packages::brew::PruneGroup>,
 }
 
 impl PruneDeclarations {
@@ -785,7 +784,7 @@ fn prune_declarations_from_config_files(
     brew_taps.extend(brew_taps_from_config_files(tracked));
     let mut requests: IndexMap<String, Vec<PackageRequest>> = IndexMap::new();
     #[cfg(unix)]
-    let mut brew_formula_option_sets: Vec<BTreeMap<String, Vec<String>>> = vec![];
+    let mut brew_groups: Vec<mise_system_packages::brew::PruneGroup> = vec![];
     for (path, cf) in current.iter().chain(tracked) {
         cf.check_bootstrap_config()?;
         let file = ConfigMap::from_iter([(path.clone(), cf.clone())]);
@@ -795,7 +794,8 @@ fn prune_declarations_from_config_files(
         let (mut by_mgr, file_options) =
             package_requests_from_config_files(&file, &file_taps, false);
         // Projects can select different options for one formula, which turn
-        // its dependencies on and off, so each selection is resolved on its own.
+        // its dependencies on and off, so a config's packages are resolved with
+        // that config's options only.
         #[cfg(unix)]
         {
             let mut options: BTreeMap<String, Vec<String>> = file_options
@@ -807,8 +807,17 @@ fn prune_declarations_from_config_files(
                 selected.sort();
                 selected.dedup();
             }
-            if !brew_formula_option_sets.contains(&options) {
-                brew_formula_option_sets.push(options);
+            let present: Vec<PackageRequest> = by_mgr
+                .get("brew")
+                .into_iter()
+                .flatten()
+                .filter(|request| {
+                    request.desired == mise_system_packages::PackageDesiredState::Present
+                })
+                .cloned()
+                .collect();
+            if !present.is_empty() {
+                brew_groups.push((present, options));
             }
         }
         #[cfg(not(unix))]
@@ -832,7 +841,7 @@ fn prune_declarations_from_config_files(
         requests,
         brew_taps: brew_taps.into_iter().collect(),
         #[cfg(unix)]
-        brew_formula_option_sets,
+        brew_groups,
     })
 }
 
@@ -3460,11 +3469,24 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
                 options.iter().map(|o| o.to_string()).collect::<Vec<_>>(),
             )])
         };
+        let groups = declared
+            .brew_groups
+            .iter()
+            .map(|(requests, options)| {
+                (
+                    requests.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+                    options.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
         assert_eq!(
-            declared.brew_formula_option_sets,
+            groups,
             vec![
-                widget(&["with-fancy"]),
-                widget(&["with-fancy", "without-libssl"])
+                (vec!["acme/tools/widget", "jq"], widget(&["with-fancy"])),
+                (
+                    vec!["acme/tools/widget"],
+                    widget(&["with-fancy", "without-libssl"])
+                ),
             ]
         );
         Ok(())

@@ -153,22 +153,21 @@ pub fn linked_formulae(include_all: bool) -> Result<Vec<InstalledFormula>> {
     Ok(formulae.into_values().collect())
 }
 
+/// The brew packages one config declares, with the formula options that same
+/// config selects for them.
+pub type PruneGroup = (Vec<PackageRequest>, BTreeMap<String, Vec<String>>);
+
+/// `groups` are resolved each with its own options, and `others` (packages no
+/// config's options apply to, such as a cask's formula dependencies) with none;
+/// what is kept is the union of the closures.
 pub async fn prune_plan(
-    configured: &[PackageRequest],
+    others: &[PackageRequest],
+    groups: &[PruneGroup],
     tap_urls: &BTreeMap<String, String>,
-    formula_option_sets: &[BTreeMap<String, Vec<String>>],
 ) -> Result<PrunePlan> {
-    // Each config's selection decides its own dependencies, so what is kept is
-    // the union of the closures; no selection at all is the default build.
-    let defaults = [BTreeMap::new()];
-    let sets = if formula_option_sets.is_empty() {
-        &defaults[..]
-    } else {
-        formula_option_sets
-    };
-    let mut keep = HashSet::new();
-    for formula_options in sets {
-        keep.extend(configured_package_closure(configured, tap_urls, formula_options).await?);
+    let mut keep = configured_package_closure(others, tap_urls, &BTreeMap::new()).await?;
+    for (requests, formula_options) in groups {
+        keep.extend(configured_package_closure(requests, tap_urls, formula_options).await?);
     }
     prune_plan_from_linked_formulae(&keep)
 }
