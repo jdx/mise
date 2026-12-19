@@ -269,7 +269,8 @@ pub(super) fn stage<R: Read>(
             output::Lookup::signed(offline)
         },
         &mut fetch,
-    )?;
+    )
+    .map_err(|err| super::super::roots::hint_short_root(err, root))?;
     if let Some(path) = path {
         return Ok((dir, path));
     }

@@ -7304,6 +7304,17 @@ Trust the project before running it. The first run fetches signed cached
 inputs. Later runs can verify them offline. The sandbox runs stdenv setup
 and skips shellHook by default. The command gets a temporary home and no network.
 
+Only the flake's shell applies. A mise.toml next to the flake does not
+change it: its [tools] and [env] are not added, even when mise starts from
+a mise environment, and its locked [packages] are added only with
+\-\-with\-packages. The other way round, mise exec, mise run and activation
+never use the flake. mise.lock and flake.lock are separate, and updating
+one never rewrites the other.
+
+Every input of the shell must be in the signed cache. A shell that needs
+the project's own packages or scripts, which only a local build provides,
+fails and names the missing input.
+
 On Linux, \-\-shell\-hook runs the flake's shellHook as Bash code after setup.
 Review it first. It can read project files and stdin, change the
 command's environment or exit before the command runs, even with status 0.

@@ -87,12 +87,24 @@ pub async fn develop(
                 cwd: &cwd,
                 options,
             }
-            .run(
-                &args,
-                &client,
-                Settings::get().offline(),
-                runtime::transport(),
-            )
+            .run(&args, &client, Settings::get().offline(), {
+                let mut transport = runtime::transport();
+                let closure = &resolved.closure;
+                // A shell needs every input signed. Name the one that is not.
+                move |key: &str| {
+                    transport(key).map_err(|err| {
+                        match super::output::is_miss(key, &err)
+                            .then(|| super::output::describe_miss(closure, key))
+                            .flatten()
+                        {
+                            Some(what) => io::Error::other(format!(
+                                "{what} is missing from the signed cache. mise flake develop cannot build shell inputs locally yet"
+                            )),
+                            None => err,
+                        }
+                    })
+                }
+            })
         },
     )
     .await
