@@ -853,13 +853,13 @@ fn apply_privileged(request: &FirewallRequest) -> Result<()> {
     if let Some(state) = &state
         && state.backend != backend
     {
-        remove_backend(state.backend, true)?;
+        remove_backend(state.backend, Removal::Switch)?;
         restore_boot_units(Path::new(ENABLED_UNIT_PATH), boot_unit(state.backend));
     }
     if request.state == FirewallState::Absent {
-        remove_backend(backend, true)?;
+        remove_backend(backend, Removal::Absent)?;
         if backend != FirewallBackend::Nftables && nftables_leftover() {
-            remove_nftables(true)?;
+            remove_nftables(Removal::Absent)?;
         }
         // the firewall is gone, so every unit mise enabled for it goes back
         restore_boot_units(Path::new(ENABLED_UNIT_PATH), None);
@@ -1246,9 +1246,22 @@ fn apply_backend(backend: FirewallBackend, request: &FirewallRequest, digest: &s
     }
 }
 
-fn remove_backend(backend: FirewallBackend, purge: bool) -> Result<()> {
+/// Why mise removes a backend's rules, which decides what else goes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Removal {
+    /// `state = "disabled"`: the record and the nftables files stay.
+    Disable,
+    /// `state = "absent"`: everything goes, and any failure is reported.
+    Absent,
+    /// A switch to another backend: everything goes, and a unit that will
+    /// not stop only warns once it has nothing left to load, so that the
+    /// new backend is still installed.
+    Switch,
+}
+
+fn remove_backend(backend: FirewallBackend, removal: Removal) -> Result<()> {
     match backend {
-        FirewallBackend::Nftables => remove_nftables(purge),
+        FirewallBackend::Nftables => remove_nftables(removal),
         FirewallBackend::Firewalld => remove_firewalld(),
         FirewallBackend::Ufw => remove_ufw_managed_rules(),
         FirewallBackend::Auto => Ok(()),
@@ -1257,7 +1270,7 @@ fn remove_backend(backend: FirewallBackend, purge: bool) -> Result<()> {
 
 fn disable_backend(backend: FirewallBackend) -> Result<()> {
     match backend {
-        FirewallBackend::Nftables => remove_nftables(false),
+        FirewallBackend::Nftables => remove_nftables(Removal::Disable),
         FirewallBackend::Firewalld => remove_firewalld(),
         FirewallBackend::Ufw => {
             let ufw = mise_util::file::which("ufw").ok_or_else(|| eyre!("ufw not found"))?;
@@ -1281,6 +1294,11 @@ fn apply_nftables(request: &FirewallRequest, digest: &str) -> Result<()> {
     let nft = mise_util::file::which("nft").ok_or_else(|| eyre!("nft not found"))?;
     let systemctl = mise_util::file::which("systemctl")
         .ok_or_else(|| eyre!("nftables persistence requires systemctl"))?;
+    // writing the unit file would replace a mask's link to /dev/null, so
+    // refuse before anything changes
+    if boot_unit_state(FirewallBackend::Nftables).is_some_and(|unit| unit.enabled == "masked") {
+        bail!("{NFT_UNIT} is masked; run `systemctl unmask {NFT_UNIT}` before applying");
+    }
     let rules = render_nftables(request, digest);
     run_with_stdin(&nft, &["-c", "-f", "-"], rules.as_bytes())?;
     run_with_stdin(&nft, &["-f", "-"], rules.as_bytes())?;
@@ -1292,7 +1310,8 @@ fn apply_nftables(request: &FirewallRequest, digest: &str) -> Result<()> {
     run(&systemctl, &["reload-or-restart", NFT_UNIT])
 }
 
-fn remove_nftables(purge: bool) -> Result<()> {
+fn remove_nftables(removal: Removal) -> Result<()> {
+    let purge = removal != Removal::Disable;
     // Delete the table first. If that fails, the old rules are still in
     // force, so leave the unit and its files to load them at boot too, and
     // stop before anything replaces them.
@@ -1322,7 +1341,7 @@ fn remove_nftables(purge: bool) -> Result<()> {
         // with the table and both files gone the unit loads nothing, so a
         // backend switch can still install its successor
         Err(error)
-            if purge
+            if removal == Removal::Switch
                 && !Path::new(NFT_UNIT_PATH).exists()
                 && !Path::new(NFT_RULES_PATH).exists() =>
         {
