@@ -4563,6 +4563,28 @@ Values are quoted and escaped where needed so mise reads them back unchanged. To
     flag --redacted help="Only include variables marked for redaction; their values are printed unmasked"
     flag --values help="Only show values of environment variables"
     flag --paths help="Print the PATH entries mise manages, in PATH order, one per line"
+    flag --flake help="[experimental] Add a local flake's development shell to the environment" require_equals=#true value_optional=#true default_missing=. {
+        long_help #"""
+[experimental] Add a local flake's development shell to the environment
+
+FLAKE is a local directory with an optional #name, as for `mise flake
+develop`. Without a value, the nearest flake's default shell. Its
+stdenv setup runs once in a sandbox, and what it exports becomes a
+layer above the inherited environment and tools from global or parent
+configs, and below this project's tools and every [env]. The shell
+hook does not run unless --hook is given.
+"""#
+        arg "[FLAKE]" required=#false var_min=0 var_max=1
+    }
+    flag --no-flake help="Run without a flake development shell" conflicts=--flake
+    flag --hook help="[experimental] Run the flake shell's hook on the host before the command" requires=--flake {
+        long_help #"""
+[experimental] Run the flake shell's hook on the host before the command
+
+The hook is project code. It runs with your permissions, files and
+network, in bash, and what it exports reaches the command.
+"""#
+    }
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[TOOL@VERSION]…" help="Tools to include in addition to those in the config, such as `node@24`" required=#false var=#true
     example "eval \"$(mise env -s bash)\"" help="Load the environment once into the current bash session"
@@ -4669,6 +4691,28 @@ SystemRoot and TEMP.
         arg <SECRET> delimiter=,
     }
     flag --secrets-all help="[experimental] Give the command every secret the project can inject, except file secrets" conflicts=--secrets
+    flag --flake help="[experimental] Add a local flake's development shell to the environment" require_equals=#true value_optional=#true default_missing=. {
+        long_help #"""
+[experimental] Add a local flake's development shell to the environment
+
+FLAKE is a local directory with an optional #name, as for `mise flake
+develop`. Without a value, the nearest flake's default shell. Its
+stdenv setup runs once in a sandbox, and what it exports becomes a
+layer above the inherited environment and tools from global or parent
+configs, and below this project's tools and every [env]. The shell
+hook does not run unless --hook is given.
+"""#
+        arg "[FLAKE]" required=#false var_min=0 var_max=1
+    }
+    flag --no-flake help="Run without a flake development shell" conflicts=--flake
+    flag --hook help="[experimental] Run the flake shell's hook on the host before the command" requires=--flake {
+        long_help #"""
+[experimental] Run the flake shell's hook on the host before the command
+
+The hook is project code. It runs with your permissions, files and
+network, in bash, and what it exports reaches the command.
+"""#
+    }
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[TOOL@VERSION]…" help="Tools to add or override, such as `node@24 python@3.13`" required=#false var=#true
     arg "[-- COMMAND]…" help="Executable and arguments to run directly, after `--`" required=#false var=#true conflicts=--command required_unless=--command {
@@ -7590,6 +7634,28 @@ Show the elapsed time after each task completes
 Set `task.timings = true` to show it by default.
 """#
     }
+    flag --flake help="[experimental] Add a local flake's development shell to the environment" require_equals=#true value_optional=#true default_missing=. {
+        long_help #"""
+[experimental] Add a local flake's development shell to the environment
+
+FLAKE is a local directory with an optional #name, as for `mise flake
+develop`. Without a value, the nearest flake's default shell. Its
+stdenv setup runs once in a sandbox, and what it exports becomes a
+layer above the inherited environment and tools from global or parent
+configs, and below this project's tools and every [env]. The shell
+hook does not run unless --hook is given.
+"""#
+        arg "[FLAKE]" required=#false var_min=0 var_max=1
+    }
+    flag --no-flake help="Run without a flake development shell" conflicts=--flake
+    flag --hook help="[experimental] Run the flake shell's hook on the host before the command" requires=--flake {
+        long_help #"""
+[experimental] Run the flake shell's hook on the host before the command
+
+The hook is project code. It runs with your permissions, files and
+network, in bash, and what it exports reaches the command.
+"""#
+    }
     mount run="mise tasks --usage" synopsis="[TASK] [ARGS]…"
     example "mise run lint" help="Run the \"lint\" task, defined in mise.toml or as a script"
     example "mise run --force build" help="Run \"build\" even if its outputs are up to date"
@@ -9229,6 +9295,28 @@ Overrides the `task.lock_timeout` setting.
 Show the elapsed time after each task completes
 
 Set `task.timings = true` to show it by default.
+"""#
+        }
+        flag --flake help="[experimental] Add a local flake's development shell to the environment" require_equals=#true value_optional=#true default_missing=. {
+            long_help #"""
+[experimental] Add a local flake's development shell to the environment
+
+FLAKE is a local directory with an optional #name, as for `mise flake
+develop`. Without a value, the nearest flake's default shell. Its
+stdenv setup runs once in a sandbox, and what it exports becomes a
+layer above the inherited environment and tools from global or parent
+configs, and below this project's tools and every [env]. The shell
+hook does not run unless --hook is given.
+"""#
+            arg "[FLAKE]" required=#false var_min=0 var_max=1
+        }
+        flag --no-flake help="Run without a flake development shell" conflicts=--flake
+        flag --hook help="[experimental] Run the flake shell's hook on the host before the command" requires=--flake {
+            long_help #"""
+[experimental] Run the flake shell's hook on the host before the command
+
+The hook is project code. It runs with your permissions, files and
+network, in bash, and what it exports reaches the command.
 """#
         }
         mount run="mise tasks --usage" synopsis="[TASK] [ARGS]…"

@@ -191,6 +191,19 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
 - **`--lock-timeout <LOCK_TIMEOUT>`** — Fail a task that waits longer than this for a lock, e.g. 30s or 5m
 
   Overrides the `task.lock_timeout` setting.
+- **`--flake[=FLAKE]`** — [experimental] Add a local flake's development shell to the environment
+
+  FLAKE is a local directory with an optional #name, as for `mise flake
+  develop`. Without a value, the nearest flake's default shell. Its
+  stdenv setup runs once in a sandbox, and what it exports becomes a
+  layer above the inherited environment and tools from global or parent
+  configs, and below this project's tools and every [env]. The shell
+  hook does not run unless --hook is given.
+- **`--no-flake`** — Run without a flake development shell
+- **`--hook`** — [experimental] Run the flake shell's hook on the host before the command
+
+  The hook is project code. It runs with your permissions, files and
+  network, in bash, and what it exports reaches the command.
 
 ## Examples
 

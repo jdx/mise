@@ -7048,6 +7048,25 @@ Only show values of environment variables
 \fB\-\-paths\fR
 Print the PATH entries mise manages, in PATH order, one per line
 .TP
+\fB\-\-flake\fR \fI<FLAKE>\fR
+[experimental] Add a local flake's development shell to the environment
+
+FLAKE is a local directory with an optional #name, as for `mise flake
+develop`. Without a value, the nearest flake's default shell. Its
+stdenv setup runs once in a sandbox, and what it exports becomes a
+layer above the inherited environment and tools from global or parent
+configs, and below this project's tools and every [env]. The shell
+hook does not run unless \-\-hook is given.
+.TP
+\fB\-\-no\-flake\fR
+Run without a flake development shell
+.TP
+\fB\-\-hook\fR
+[experimental] Run the flake shell's hook on the host before the command
+
+The hook is project code. It runs with your permissions, files and
+network, in bash, and what it exports reaches the command.
+.TP
 \fB\-h, \-\-help\fR
 Print help
 \fBArguments:\fR
@@ -7200,6 +7219,25 @@ Connect install commands directly to the terminal; implies \-\-jobs=1
 .TP
 \fB\-\-secrets\-all\fR
 [experimental] Give the command every secret the project can inject, except file secrets
+.TP
+\fB\-\-flake\fR \fI<FLAKE>\fR
+[experimental] Add a local flake's development shell to the environment
+
+FLAKE is a local directory with an optional #name, as for `mise flake
+develop`. Without a value, the nearest flake's default shell. Its
+stdenv setup runs once in a sandbox, and what it exports becomes a
+layer above the inherited environment and tools from global or parent
+configs, and below this project's tools and every [env]. The shell
+hook does not run unless \-\-hook is given.
+.TP
+\fB\-\-no\-flake\fR
+Run without a flake development shell
+.TP
+\fB\-\-hook\fR
+[experimental] Run the flake shell's hook on the host before the command
+
+The hook is project code. It runs with your permissions, files and
+network, in bash, and what it exports reaches the command.
 .TP
 \fB\-h, \-\-help\fR
 Print help
@@ -11089,6 +11127,25 @@ Overrides the `task.lock_timeout` setting.
 Show the elapsed time after each task completes
 
 Set `task.timings = true` to show it by default.
+.TP
+\fB\-\-flake\fR \fI<FLAKE>\fR
+[experimental] Add a local flake's development shell to the environment
+
+FLAKE is a local directory with an optional #name, as for `mise flake
+develop`. Without a value, the nearest flake's default shell. Its
+stdenv setup runs once in a sandbox, and what it exports becomes a
+layer above the inherited environment and tools from global or parent
+configs, and below this project's tools and every [env]. The shell
+hook does not run unless \-\-hook is given.
+.TP
+\fB\-\-no\-flake\fR
+Run without a flake development shell
+.TP
+\fB\-\-hook\fR
+[experimental] Run the flake shell's hook on the host before the command
+
+The hook is project code. It runs with your permissions, files and
+network, in bash, and what it exports reaches the command.
 \fBExamples:\fR
 .PP
 Run the "lint" task, defined in mise.toml or as a script
