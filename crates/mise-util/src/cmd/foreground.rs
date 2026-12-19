@@ -59,9 +59,10 @@ impl RunningPidGuard {
     /// Wait for a supervisor whose payload lives in a different session.
     /// Retry delivery during startup until the callback confirms delivery.
     /// Killing the supervisor after the grace period must stop its payload.
+    /// A delivery late in `grace` still leaves the payload `cleanup` to exit.
     pub fn wait_supervised(
         child: &mut std::process::Child,
-        grace: Duration,
+        (grace, cleanup): (Duration, Duration),
         mut interrupt: impl FnMut(u32) -> bool,
     ) -> std::io::Result<ExitStatus> {
         Self::wait_registered(
@@ -69,7 +70,7 @@ impl RunningPidGuard {
             grace,
             #[cfg(target_os = "linux")]
             None,
-            Some(&mut interrupt),
+            Some((cleanup, &mut interrupt)),
             #[cfg(target_os = "macos")]
             None,
         )
@@ -102,7 +103,7 @@ impl RunningPidGuard {
         child: &mut std::process::Child,
         grace: Duration,
         #[cfg(target_os = "linux")] mut report: Option<Reporter<'_>>,
-        mut interrupt: Option<&mut dyn FnMut(u32) -> bool>,
+        mut interrupt: Option<(Duration, &mut dyn FnMut(u32) -> bool)>,
         #[cfg(target_os = "macos")] mut watch: Option<ForegroundWatch>,
     ) -> std::io::Result<(ExitStatus, Option<Instant>)> {
         use nix::sys::signal::SIGKILL;
@@ -194,12 +195,14 @@ impl RunningPidGuard {
                     signal_process_tree(pid, SIGKILL);
                     killed = true;
                     deadline = Some(Instant::now() + Duration::from_millis(150));
-                } else if !killed && interrupt.as_mut().is_some_and(|send| send(pid)) {
+                } else if !killed
+                    && let Some((cleanup, send)) = interrupt.as_mut()
+                    && send(pid)
+                {
+                    // Keep the original grace for prompt delivery, but even
+                    // at its end allow the payload `cleanup` to exit.
+                    deadline = Some(end.max(Instant::now() + *cleanup));
                     interrupt = None;
-                    // Keep the original grace for prompt delivery. Even at the
-                    // end of the 500 ms startup window allow 200 ms to clean
-                    // up, then 150 ms to reap within the CLI's one second.
-                    deadline = Some(end.max(Instant::now() + Duration::from_millis(200)));
                 }
             }
             // Each killed parent can leave more direct children with the
