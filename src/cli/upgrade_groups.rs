@@ -1233,9 +1233,14 @@ async fn publish_job(
         raw: ctx.args.raw,
     });
     // The group's age applies below a tool's own minimum_release_age, not as
-    // --minimum-release-age does, which would override it.
-    let _age = minimum_release_age.map(GroupReleaseAge::set);
-    super::upgrade_pr::run(opts, Box::pin(upgrade.run_tools())).await
+    // --minimum-release-age does, which would override it. It is set only
+    // while the group's tools upgrade, not while the publisher reads the
+    // versions before and after, which may include tools of other groups.
+    let tools = async move {
+        let _age = minimum_release_age.map(GroupReleaseAge::set);
+        upgrade.run_tools().await
+    };
+    super::upgrade_pr::run(opts, Box::pin(tools)).await
 }
 
 /// The release age a group gives its tools while they upgrade, put back as
