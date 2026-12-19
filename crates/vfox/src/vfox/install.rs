@@ -263,18 +263,11 @@ impl Vfox {
         const MAX_REDIRECTS: usize = 10;
         let mut current = url.clone();
         for _ in 0..=MAX_REDIRECTS {
-            let plugin_login = current.origin() == trusted.origin()
-                && plugin_headers.contains_key(reqwest::header::AUTHORIZATION);
-            // The plugin's own Authorization replaces what the resolver would give, and
-            // looking that up can run a credential helper, so it is not asked.
-            let mut headers = if plugin_login {
-                HeaderMap::new()
-            } else {
-                self.http_headers_resolver
-                    .as_ref()
-                    .map(|resolver| resolver(&current, trusted))
-                    .unwrap_or_default()
-            };
+            let mut headers = self
+                .http_headers_resolver
+                .as_ref()
+                .map(|resolver| resolver(&current, trusted))
+                .unwrap_or_default();
             if current.origin() == trusted.origin() {
                 headers.extend(plugin_headers.clone());
             }
