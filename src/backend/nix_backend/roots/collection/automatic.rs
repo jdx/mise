@@ -51,6 +51,18 @@ fn managed(root: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(data))
 }
 
+/// Whether mise alone creates and removes the prefixes of this root, so
+/// they may hard-link files from its store.
+pub(in crate::backend::nix_backend) fn manages(root: &Path) -> bool {
+    match managed(root) {
+        Ok(data) => data.is_some(),
+        Err(e) => {
+            debug!("Nix store links unavailable: {e:#}");
+            false
+        }
+    }
+}
+
 pub(in crate::backend::nix_backend) fn enroll(root: &Path) {
     if let Err(e) = enroll_managed(root) {
         debug!("Nix automatic cleanup unavailable: {e:#}");

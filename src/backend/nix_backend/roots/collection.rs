@@ -19,6 +19,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub(in crate::backend::nix_backend) mod automatic;
 mod receipts;
+mod repair;
 #[cfg(test)]
 mod tests;
 
@@ -217,7 +218,9 @@ impl Store {
     // report a conservative upper bound using the read-only plan instead.
     fn preview(&self, client: &Client, now: u64) -> Result<usize> {
         let registry = &self.registry;
-        let objects = registry.objects(client)?;
+        let objects = registry
+            .objects(client)
+            .map_err(crate::backend::nix_backend::gc::name_repair)?;
         let entries: Vec<_> = objects
             .iter()
             .map(|object| Entry {
@@ -247,7 +250,8 @@ impl Store {
         // authenticates inventory, pins, applications and leases under its
         // own exclusive lock. Never pass a preview to the writer.
         Ok(registry
-            .reclaim(client, now, GRACE, limit, || Ok(self.roots()))?
+            .reclaim(client, now, GRACE, limit, || Ok(self.roots()))
+            .map_err(crate::backend::nix_backend::gc::name_repair)?
             .objects)
     }
 }
