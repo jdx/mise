@@ -57,7 +57,7 @@ pub async fn develop(
         config.clone(),
         request,
         Target::DevShell,
-        move |resolved, _, project, snapshot, _fetched| {
+        move |resolved, _, project, snapshot, fetched| {
             let cwd = if cfg!(target_os = "linux") || options.snapshot {
                 std::env::current_dir()?.canonicalize()?
             } else {
@@ -85,8 +85,7 @@ pub async fn develop(
                 #[cfg(target_os = "linux")]
                 libraries: libraries.as_ref(),
                 resolved: &resolved,
-                #[cfg(target_os = "linux")]
-                fetched: _fetched,
+                fetched,
                 project,
                 snapshot,
                 root: root.path(),
@@ -127,7 +126,6 @@ struct Session<'a> {
     resolved: &'a ResolvedInstallable,
     /// Trees the evaluated code fetched. Their store paths are planned
     /// from these NARs, not from the binary cache.
-    #[cfg(target_os = "linux")]
     fetched: &'a super::fetches::Fetches<'a>,
     project: &'a Project,
     snapshot: &'a LocalFlake,
