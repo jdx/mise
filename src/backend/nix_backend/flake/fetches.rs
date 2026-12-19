@@ -35,15 +35,35 @@ pub(super) fn none() -> &'static Fetches<'static> {
 }
 
 fn sender(offline: bool) -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>> {
-    let mut client = None;
-    move |request| {
-        send(
-            &mut client,
+    let mut transport = Transport::new(offline);
+    move |request| transport.send(request.url, request.headers, request.body)
+}
+
+/// mise-pkg evaluates, and so calls this, on a thread of its own. Keep the
+/// runtime mise built the fetcher on, since downloads block on it.
+struct Transport {
+    client: Option<reqwest::Client>,
+    offline: bool,
+    runtime: Option<tokio::runtime::Handle>,
+}
+
+impl Transport {
+    fn new(offline: bool) -> Self {
+        Self {
+            client: None,
             offline,
-            request.url,
-            request.headers,
-            request.body,
-        )
+            runtime: tokio::runtime::Handle::try_current().ok(),
+        }
+    }
+
+    fn send(
+        &mut self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> io::Result<Box<dyn Read>> {
+        let _runtime = self.runtime.as_ref().map(tokio::runtime::Handle::enter);
+        send(&mut self.client, self.offline, url, headers, body)
     }
 }
 
@@ -229,6 +249,36 @@ fn public_v4(ip: Ipv4Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn evaluation_threads_send_through_the_runtime_that_built_the_fetcher() {
+        // mise builds the fetcher on its runtime. mise-pkg evaluates, and so
+        // calls it, on a thread of its own with no runtime context.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut transport = runtime.block_on(async { Transport::new(false) });
+        let result = std::thread::spawn(move || {
+            // localhost passes the URL checks, so the request reaches the
+            // resolver, which refuses it without using the network.
+            let url = "https://localhost/source.tar.gz";
+            transport.send(url, &[], None).map(drop).map_err(|error| {
+                let mut text = error.to_string();
+                let mut source = std::error::Error::source(&error);
+                while let Some(cause) = source {
+                    text = format!("{text}: {cause}");
+                    source = cause.source();
+                }
+                text
+            })
+        })
+        .join()
+        .expect("the evaluation thread must not panic");
+        let error = result.unwrap_err();
+        assert!(error.contains("no public network address"), "{error}");
+    }
 
     #[test]
     fn only_public_addresses_are_reachable() {
