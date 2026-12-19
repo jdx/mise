@@ -229,31 +229,51 @@ impl Pending {
             .filter(|(service, _)| configured.contains(service.as_str()))
             .collect::<Vec<_>>();
         let id = new_id();
-        let mut entries = BTreeMap::new();
+        // what `recorded` held for each notified service, and the sources of
+        // this apply's own notifications it did not hold, stamped anew
+        let mut carried = BTreeMap::new();
+        let mut fresh = BTreeMap::new();
         for service in notified {
-            let mut sources = recorded
+            let held = recorded
                 .0
                 .services
                 .get(&service)
                 .cloned()
                 .unwrap_or_default();
-            for source in notifications.sources.get(&service).into_iter().flatten() {
-                if !sources.iter().any(|recorded| recorded.is(source)) {
-                    sources.insert(Source::stamped(source, &id));
-                }
-            }
-            entries.insert(service, sources);
+            let own = notifications
+                .sources
+                .get(&service)
+                .into_iter()
+                .flatten()
+                .filter(|source| !held.iter().any(|recorded| recorded.is(source)))
+                .map(|source| Source::stamped(source, &id))
+                .collect::<BTreeSet<_>>();
+            carried.insert(service.clone(), held);
+            fresh.insert(service, own);
         }
+        let mut entries = fresh.clone();
         update(&path, |record| {
+            // An entry another apply forgot since `recorded` was read had its
+            // change applied, so it is not written back.
+            for (service, held) in &carried {
+                let still: BTreeSet<Source> = record
+                    .services
+                    .get(service)
+                    .map(|current| held.intersection(current).cloned().collect())
+                    .unwrap_or_default();
+                entries.entry(service.clone()).or_default().extend(still);
+            }
             for (service, sources) in &replayed {
                 forget(record, service, sources);
             }
             for (service, sources) in &entries {
-                record
-                    .services
-                    .entry(service.clone())
-                    .or_default()
-                    .extend(sources.iter().cloned());
+                if !sources.is_empty() {
+                    record
+                        .services
+                        .entry(service.clone())
+                        .or_default()
+                        .extend(sources.iter().cloned());
+                }
             }
         });
         Self { path, entries }
@@ -498,6 +518,27 @@ mod tests {
         pending.applied("app");
         let replayed = with_recorded(&path, &ServiceNotifications::default());
         assert_eq!(replayed.sources["app"], files(&["/etc/app.conf"]));
+    }
+
+    #[test]
+    fn an_entry_another_apply_cleared_since_the_read_is_not_written_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pending.toml");
+        drop(record(&path, &notified("/etc/app.conf", &["app"])));
+        // services apply A reads the record...
+        let recorded = Recorded::read(&path);
+        // ...and services apply B replays `app` and makes its change
+        services_apply(&path, &ServiceNotifications::default(), ["app"], &["app"]).applied("app");
+        assert!(!path.exists());
+        // A writes down what it was notified for, then stops
+        Pending::begin(
+            path.clone(),
+            &recorded,
+            &ServiceNotifications::default(),
+            ["app"],
+            ["app".to_string()],
+        );
+        assert!(!path.exists());
     }
 
     #[test]
