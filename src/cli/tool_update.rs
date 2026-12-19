@@ -458,7 +458,8 @@ fn without_cd(args: impl Iterator<Item = String>) -> Vec<String> {
             continue;
         }
         // A bundle such as `-gC dir` or `-gCdir`: keep the flags before `C`.
-        if !arg.starts_with("--")
+        if arg.starts_with('-')
+            && !arg.starts_with("--")
             && let Some(i) = arg.find('C').filter(|i| *i > 1)
         {
             if i + 1 == arg.len() {
@@ -522,5 +523,10 @@ mod without_cd_tests {
         assert_eq!(run(&["-gC", "proj", "tool"]), ["-g", "tool"]);
         assert_eq!(run(&["-C", "proj", "-g"]), ["-g"]);
         assert_eq!(run(&["-g", "--", "-gCx"]), ["-g", "--", "-gCx"]);
+        assert_eq!(
+            run(&["-E", "stagingCI", "tool"]),
+            ["-E", "stagingCI", "tool"]
+        );
+        assert_eq!(run(&["tool@Cx", "-g"]), ["tool@Cx", "-g"]);
     }
 }
