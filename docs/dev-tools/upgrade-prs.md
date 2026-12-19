@@ -123,6 +123,7 @@ commits pushed to its branch. See
 | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
 | `packageRules` with `groupName`          | A group under `[upgrade_prs.groups]`                                                                               |
 | `matchPackageNames`                      | Globs under the provider's key, such as `cargo = ["serde*"]`, or `tools = [...]`                                   |
+| `matchSourceUrls`                        | `source_urls`, globs of the repositories a group's cargo packages come from                                        |
 | `matchManagers`                          | The provider key: `cargo`, `npm`, `go`, `bundler`, `uv`, `github-actions`, `docker`, a custom provider, or `tools` |
 | `minimumReleaseAge`                      | `minimum_release_age`, for all groups or per group; `age_exclude` exempts packages                                 |
 | `rangeStrategy: "bump"`                  | `bump = true`                                                                                                      |
