@@ -55,6 +55,9 @@ enum ServiceInspection {
         active_state: String,
         unit_file_state: String,
         need_daemon_reload: bool,
+        /// Why the unit's last start skipped it, when its own condition did:
+        /// see [`skipped_by_condition`].
+        skipped: Option<&'static str>,
     },
 }
 
@@ -261,8 +264,11 @@ impl ServiceRequest {
                 active_state,
                 unit_file_state,
                 need_daemon_reload,
+                skipped,
             } => {
-                let state_matches = active_state_matches(self.state, active_state);
+                // starting a unit that skips itself again would skip it again
+                let state_matches = active_state_matches(self.state, active_state)
+                    || (self.state == ServiceState::Running && skipped.is_some());
                 let enabled = unit_file_state_is_enabled(unit_file_state);
                 let masked = unit_file_state_is_masked(unit_file_state);
                 let enabled_matches = enabled == self.enabled;
@@ -273,7 +279,7 @@ impl ServiceRequest {
                     && !unit_file_state_is_enableable(unit_file_state);
                 ResourcePlan::new(
                     id,
-                    describe_current(active_state, unit_file_state, *need_daemon_reload),
+                    describe_current(active_state, unit_file_state, *need_daemon_reload, *skipped),
                     desired,
                     if cannot_enable {
                         ResourceAction::Unknown
@@ -849,6 +855,9 @@ fn inspect_service(systemctl: &std::path::Path, unit: &str, user: bool) -> Servi
             "--property=ActiveState".to_string(),
             "--property=UnitFileState".to_string(),
             "--property=NeedDaemonReload".to_string(),
+            "--property=ConditionResult".to_string(),
+            "--property=ConditionTimestampMonotonic".to_string(),
+            "--property=Result".to_string(),
             "--".to_string(),
             unit.to_string(),
         ],
@@ -872,19 +881,41 @@ fn parse_inspection(output: &str) -> ServiceInspection {
     if load_state == "not-found" {
         return ServiceInspection::Missing;
     }
+    let active_state = properties.get("ActiveState").copied().unwrap_or("unknown");
     ServiceInspection::Present {
-        active_state: properties
-            .get("ActiveState")
-            .copied()
-            .unwrap_or("unknown")
-            .to_string(),
+        active_state: active_state.to_string(),
         unit_file_state: properties
             .get("UnitFileState")
             .copied()
             .unwrap_or("unknown")
             .to_string(),
         need_daemon_reload: properties.get("NeedDaemonReload") == Some(&"yes"),
+        skipped: skipped_by_condition(&properties, active_state),
     }
+}
+
+/// Why the unit's last start skipped it, if its own condition did. systemd
+/// leaves a unit inactive, not failed, when a `Condition*=` setting is unmet
+/// (`ConditionResult=no`, such as `ConditionVirtualization=` on a VM) or an
+/// `ExecCondition=` command exits 1 to 254 (`Result=exec-condition`).
+/// Starting it again would skip it again, so it is not drift. An unmet
+/// `Assert*=` or a crash fails the start instead, and stays drift.
+fn skipped_by_condition(
+    properties: &IndexMap<&str, &str>,
+    active_state: &str,
+) -> Option<&'static str> {
+    if active_state != "inactive" {
+        return None;
+    }
+    if properties.get("Result") == Some(&"exec-condition") {
+        return Some("ExecCondition= command exited non-zero");
+    }
+    // `ConditionResult` is also `no` for a unit whose conditions were never
+    // checked, which has no timestamp
+    let checked = properties
+        .get("ConditionTimestampMonotonic")
+        .is_some_and(|timestamp| !matches!(*timestamp, "" | "0"));
+    (checked && properties.get("ConditionResult") == Some(&"no")).then_some("start condition unmet")
 }
 
 fn run_systemctl(systemctl: &std::path::Path, args: &[String], user: bool) -> Result<()> {
@@ -948,15 +979,20 @@ fn normalize_unit_name(name: &str) -> Result<String> {
     }
 }
 
-fn describe_current(active_state: &str, unit_file_state: &str, need_daemon_reload: bool) -> String {
-    format!(
-        "{active_state}; {unit_file_state}{}",
-        if need_daemon_reload {
-            "; daemon reload needed"
-        } else {
-            ""
-        }
-    )
+fn describe_current(
+    active_state: &str,
+    unit_file_state: &str,
+    need_daemon_reload: bool,
+    skipped: Option<&str>,
+) -> String {
+    let mut current = format!("{active_state}; {unit_file_state}");
+    if let Some(reason) = skipped {
+        current.push_str(&format!("; skipped by its own condition ({reason})"));
+    }
+    if need_daemon_reload {
+        current.push_str("; daemon reload needed");
+    }
+    current
 }
 
 fn active_state_matches(desired: ServiceState, current: &str) -> bool {
@@ -1220,24 +1256,28 @@ mod tests {
             active_state: "active".to_string(),
             unit_file_state: "enabled".to_string(),
             need_daemon_reload: false,
+            skipped: None,
         });
         assert_eq!(request.plan().action, ResourceAction::Noop);
         request.inspection = Some(ServiceInspection::Present {
             active_state: "active".to_string(),
             unit_file_state: "enabled".to_string(),
             need_daemon_reload: true,
+            skipped: None,
         });
         assert_eq!(request.plan().action, ResourceAction::Update);
         request.inspection = Some(ServiceInspection::Present {
             active_state: "inactive".to_string(),
             unit_file_state: "disabled".to_string(),
             need_daemon_reload: false,
+            skipped: None,
         });
         assert_eq!(request.plan().action, ResourceAction::Update);
         request.inspection = Some(ServiceInspection::Present {
             active_state: "active".to_string(),
             unit_file_state: "static".to_string(),
             need_daemon_reload: false,
+            skipped: None,
         });
         assert_eq!(request.plan().action, ResourceAction::Unknown);
     }
@@ -1315,6 +1355,7 @@ mod tests {
             active_state: "inactive".to_string(),
             unit_file_state: "disabled".to_string(),
             need_daemon_reload: false,
+            skipped: None,
         });
         let change = notifications("/etc/example.conf").change_for(&request);
         assert!(request.action(change).unwrap().is_none());
@@ -1332,6 +1373,7 @@ mod tests {
             active_state: "active".to_string(),
             unit_file_state: "enabled".to_string(),
             need_daemon_reload: false,
+            skipped: None,
         });
 
         assert_eq!(request.plan().action, ResourceAction::Noop);
@@ -1384,6 +1426,7 @@ mod tests {
             active_state: "active".to_string(),
             unit_file_state: "enabled".to_string(),
             need_daemon_reload: true,
+            skipped: None,
         });
         let action = request.action(ServiceChange::default()).unwrap().unwrap();
         assert!(!action.dependency_changed);
@@ -1393,6 +1436,7 @@ mod tests {
             active_state: "active".to_string(),
             unit_file_state: "enabled".to_string(),
             need_daemon_reload: false,
+            skipped: None,
         });
         assert!(
             request
@@ -1419,6 +1463,7 @@ mod tests {
                 active_state: active_state.to_string(),
                 unit_file_state: unit_file_state.to_string(),
                 need_daemon_reload: false,
+                skipped: None,
             });
             request
         };
@@ -1482,6 +1527,7 @@ mod tests {
             active_state: "active".to_string(),
             unit_file_state: "enabled".to_string(),
             need_daemon_reload: false,
+            skipped: None,
         });
         let action = request
             .action(notifications("/etc/example.conf").change_for(&request))
@@ -1489,5 +1535,105 @@ mod tests {
             .unwrap();
         assert!(!action.dependency_changed);
         assert!(!action.notified);
+    }
+
+    /// `example.service`, declared `state = "running"` and enabled, as
+    /// `systemctl show` describes it in `output`.
+    fn running_example(output: &str) -> ServiceRequest {
+        let mut request =
+            ServiceRequest::from_toml("example".to_string(), Default::default()).unwrap();
+        request.inspection = Some(parse_inspection(output));
+        request
+    }
+
+    #[test]
+    fn a_unit_its_own_condition_skipped_is_not_drift() {
+        // smartmontools on a VM: `ConditionVirtualization=no` is unmet
+        let request = running_example(
+            "Result=success\nNeedDaemonReload=no\nConditionResult=no\n\
+             ConditionTimestampMonotonic=4826512\nLoadState=loaded\n\
+             ActiveState=inactive\nUnitFileState=enabled\n",
+        );
+        let plan = request.plan();
+        assert_eq!(plan.action, ResourceAction::Noop);
+        assert_eq!(
+            plan.current,
+            "inactive; enabled; skipped by its own condition (start condition unmet)"
+        );
+        assert!(request.action(ServiceChange::default()).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_unit_its_exec_condition_skipped_is_not_drift() {
+        let request = running_example(
+            "Result=exec-condition\nNeedDaemonReload=no\nConditionResult=yes\n\
+             ConditionTimestampMonotonic=4826512\nLoadState=loaded\n\
+             ActiveState=inactive\nUnitFileState=enabled\n",
+        );
+        let plan = request.plan();
+        assert_eq!(plan.action, ResourceAction::Noop);
+        assert_eq!(
+            plan.current,
+            "inactive; enabled; skipped by its own condition (ExecCondition= command exited non-zero)"
+        );
+    }
+
+    #[test]
+    fn a_unit_that_failed_or_was_never_started_is_still_drift() {
+        for output in [
+            // never started: `ConditionResult` is `no` but was never checked
+            "Result=success\nConditionResult=no\nConditionTimestampMonotonic=0\n\
+             LoadState=loaded\nActiveState=inactive\nUnitFileState=enabled\n",
+            // no timestamp property at all
+            "Result=success\nConditionResult=no\nLoadState=loaded\n\
+             ActiveState=inactive\nUnitFileState=enabled\n",
+            // an unmet `Assert*=` fails the start after the conditions passed
+            "Result=success\nConditionResult=yes\nConditionTimestampMonotonic=4826512\n\
+             LoadState=loaded\nActiveState=inactive\nUnitFileState=enabled\n",
+            // a crash
+            "Result=exit-code\nConditionResult=yes\nConditionTimestampMonotonic=4826512\n\
+             LoadState=loaded\nActiveState=failed\nUnitFileState=enabled\n",
+            // only an inactive unit counts as skipped
+            "Result=exec-condition\nConditionResult=no\nConditionTimestampMonotonic=4826512\n\
+             LoadState=loaded\nActiveState=failed\nUnitFileState=enabled\n",
+        ] {
+            let request = running_example(output);
+            let plan = request.plan();
+            assert_eq!(plan.action, ResourceAction::Update, "{output}");
+            assert!(!plan.current.contains("skipped"), "{output}");
+            let action = request.action(ServiceChange::default()).unwrap().unwrap();
+            assert_eq!(
+                action.commands().last().unwrap(),
+                &vec!["start".to_string(), "example.service".to_string()],
+                "{output}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_skipped_unit_still_converges_what_it_can() {
+        // the unit file state is still drift, though the skip is not
+        let request = running_example(
+            "Result=success\nConditionResult=no\nConditionTimestampMonotonic=4826512\n\
+             LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\n\
+             NeedDaemonReload=no\n",
+        );
+        assert_eq!(request.plan().action, ResourceAction::Update);
+
+        // a changed file the unit's condition may check gets it started again
+        let request = running_example(
+            "Result=success\nConditionResult=no\nConditionTimestampMonotonic=4826512\n\
+             LoadState=loaded\nActiveState=inactive\nUnitFileState=enabled\n",
+        );
+        let change = notifications("/etc/example.conf").change_for(&request);
+        assert_eq!(
+            request.plan_with_change(change).action,
+            ResourceAction::Update
+        );
+        let action = request.action(change).unwrap().unwrap();
+        assert_eq!(
+            action.commands().last().unwrap(),
+            &vec!["start".to_string(), "example.service".to_string()]
+        );
     }
 }

@@ -340,6 +340,20 @@ cannot be enabled, such as a static unit. Status and plans report the service
 as `unknown`, and apply fails instead of running a command that might not be
 safe.
 
+### A unit that skips itself {#skipped-by-condition}
+
+Some units decline to start on a host they don't apply to. smartmontools, for
+example, has `ConditionVirtualization=no`, so on a VM systemd skips it ("start
+condition unmet") and leaves it inactive without marking it failed. When the
+last start of a `state = "running"` unit was skipped like this, by an unmet
+`Condition*=` setting or an `ExecCondition=` command that exited non-zero,
+mise does not start it again: status shows it as
+`inactive; enabled; skipped by its own condition (start condition unmet)` and
+not as drift. mise still enables and unmasks the unit if it needs to, and
+starts it again when a managed file that `notify`s it changes, because the
+change may be what the condition checks. A unit that failed an `Assert*=`
+check or exited with an error is still drift, and apply starts it again.
+
 ## Restart only when it is safe {#restart-when}
 
 Applying a changed service restarts its running process, which interrupts
