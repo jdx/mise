@@ -157,7 +157,9 @@ do `mise bootstrap packages upgrade`, `mise bootstrap packages use` and a tool's
 [system dependencies](/configuration/settings.html#system_deps).
 
 Removing a source does not remove the packages installed from it. Declare them
-absent too, as above.
+absent too, as above. mise removes sources before packages, so if it refuses to
+remove one of those packages because something else depends on it, the package
+stays installed without the source it updates from until you resolve that.
 
 ## Version pins
 
