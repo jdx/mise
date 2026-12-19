@@ -372,7 +372,12 @@ class Formula
 
     # older formulae pass the bounds as a trailing positional hash
     def uses_from_macos(spec = nil, _bounds = nil, **options)
-      depends_on(spec || options.select { |key, _| key.is_a?(String) }) if OS.linux?
+      return unless OS.linux?
+      spec ||= options.select { |key, _| key.is_a?(String) }
+      # An optional one is off until its option is selected, which the metadata
+      # cannot know, so it is not recorded as a dependency.
+      return if spec.is_a?(Hash) && Array(spec.values.first).include?(:optional)
+      depends_on(spec)
     end
 
     def stable(&block)
