@@ -388,8 +388,9 @@ fn check_task_cmake(package: &PackageEnvironment) -> Result<()> {
         paths["CMAKE_PREFIX_PATH"],
         format!("{}:{}:/caller", dev.display(), out.display())
     );
-    assert_eq!(paths.len(), 2);
+    assert_eq!(paths.len(), 3);
     assert!(paths.contains_key("PKG_CONFIG_PATH"));
+    assert_eq!(paths["PKG_CONFIG_LIBDIR"], paths["PKG_CONFIG_PATH"]);
     assert!(paths_for_child(None, &mut task, &mut remove)?.is_empty());
     assert_eq!(task["CMAKE_PREFIX_PATH"], "/caller");
 

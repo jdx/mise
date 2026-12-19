@@ -132,6 +132,8 @@ mod tests {
                     "PKG_CONFIG_PATH".into(),
                     format!("{}:/caller/pc", pc.display())
                 ),
+                // Hides the host's .pc files. The caller set no LIBDIR.
+                ("PKG_CONFIG_LIBDIR".into(), pc.display().to_string()),
                 (
                     "CMAKE_PREFIX_PATH".into(),
                     format!("{}:/task/cmake", root.display())
@@ -173,7 +175,10 @@ mod tests {
             )?;
             assert_eq!(
                 paths,
-                EnvMap::from([("PKG_CONFIG_PATH".into(), pc.display().to_string())])
+                EnvMap::from([
+                    ("PKG_CONFIG_PATH".into(), pc.display().to_string()),
+                    ("PKG_CONFIG_LIBDIR".into(), pc.display().to_string()),
+                ])
             );
             assert!(shared.is_empty());
             assert!(remove.contains("CMAKE_PREFIX_PATH"));
