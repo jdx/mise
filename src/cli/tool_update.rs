@@ -457,10 +457,12 @@ fn without_cd(args: impl Iterator<Item = String>) -> Vec<String> {
         if arg.starts_with("--cd=") || (arg.starts_with("-C") && arg.len() > 2) {
             continue;
         }
-        // A bundle such as `-gC dir` or `-gCdir`: keep the flags before `C`.
+        // A bundle of switches that take no value, then `C`: `-gC dir`, `-gCdir`.
+        // Any other letter may be an option that takes the rest as its value
+        // (`-EstagingCI`), so those stay untouched.
         if arg.starts_with('-')
-            && !arg.starts_with("--")
             && let Some(i) = arg.find('C').filter(|i| *i > 1)
+            && arg[1..i].chars().all(|c| matches!(c, 'g' | 'n'))
         {
             if i + 1 == arg.len() {
                 args.next();
@@ -527,6 +529,7 @@ mod without_cd_tests {
             run(&["-E", "stagingCI", "tool"]),
             ["-E", "stagingCI", "tool"]
         );
+        assert_eq!(run(&["-EstagingCI", "tool"]), ["-EstagingCI", "tool"]);
         assert_eq!(run(&["tool@Cx", "-g"]), ["tool@Cx", "-g"]);
     }
 }
