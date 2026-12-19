@@ -221,7 +221,7 @@ pub(crate) async fn apply_defaults_with_report(
     let list = targets.iter().map(|r| r.to_string()).collect::<Vec<_>>();
     if !dry_run && !yes && console::user_attended_stderr() {
         let msg = format!("defaults: write {}?", list.join(", "));
-        if !crate::ui::prompt::confirm(msg)?.is_yes() {
+        if !crate::ui::prompt::confirm_or_fail(msg, "mise system install")? {
             info!("defaults: skipped");
             return Ok(Default::default());
         }
@@ -321,7 +321,7 @@ pub(crate) async fn apply_login_items(
         .collect::<Vec<_>>();
     if !dry_run && !yes && console::user_attended_stderr() {
         let msg = format!("login items: {}?", list.join(", "));
-        if !crate::ui::prompt::confirm(msg)?.is_yes() {
+        if !crate::ui::prompt::confirm_or_fail(msg, "mise system install")? {
             info!("login items: skipped");
             return Ok(BootstrapApplyReport::default());
         }
@@ -393,7 +393,7 @@ pub(crate) fn apply_login_shell_with_report(
         && console::user_attended_stderr()
     {
         let msg = format!("login_shell: run `chsh -s {shell}`?");
-        if !crate::ui::prompt::confirm(msg)?.is_yes() {
+        if !crate::ui::prompt::confirm_or_fail(msg, "mise system install")? {
             info!("login_shell: skipped");
             return Ok(BootstrapApplyReport::default());
         }
@@ -539,7 +539,7 @@ async fn mutate_repos(
         .collect::<Vec<_>>();
     if !dry_run && !yes && console::user_attended_stderr() {
         let msg = format!("repos: {} {}?", mutation.prompt_verb, list.join(", "));
-        if !crate::ui::prompt::confirm(msg)?.is_yes() {
+        if !crate::ui::prompt::confirm_or_fail(msg, "mise system install")? {
             info!("repos: skipped");
             return Ok(());
         }
@@ -612,7 +612,7 @@ pub(crate) async fn apply_launchd_with_report(
     let list = targets.iter().map(|r| r.to_string()).collect::<Vec<_>>();
     if !dry_run && !yes && console::user_attended_stderr() {
         let msg = format!("launchd: install/load {}?", list.join(", "));
-        if !crate::ui::prompt::confirm(msg)?.is_yes() {
+        if !crate::ui::prompt::confirm_or_fail(msg, "mise system install")? {
             info!("launchd: skipped");
             return Ok(BootstrapApplyReport::default());
         }
@@ -680,7 +680,7 @@ pub(crate) async fn apply_launchd_daemons_with_report(
         .collect::<Vec<_>>();
     if !dry_run && !yes && console::user_attended_stderr() {
         let msg = format!("launchd: install/load daemons {}?", list.join(", "));
-        if !crate::ui::prompt::confirm(msg)?.is_yes() {
+        if !crate::ui::prompt::confirm_or_fail(msg, "mise system install")? {
             info!("launchd: skipped");
             return Ok(BootstrapApplyReport::default());
         }
@@ -738,7 +738,7 @@ pub(crate) async fn apply_systemd_with_report(
     let list = targets.iter().map(|r| r.to_string()).collect::<Vec<_>>();
     if !dry_run && !yes && console::user_attended_stderr() {
         let msg = format!("systemd: apply {}?", list.join(", "));
-        if !crate::ui::prompt::confirm(msg)?.is_yes() {
+        if !crate::ui::prompt::confirm_or_fail(msg, "mise system install")? {
             info!("systemd: skipped");
             return Ok(BootstrapApplyReport::default());
         }
