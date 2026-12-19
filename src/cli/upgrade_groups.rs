@@ -1406,7 +1406,8 @@ mod tests {
                 ("docker".into(), vec!["benchmarks".into()]),
                 BTreeSet::from(["node".to_string()]),
             )]),
-            // aube-lock's requirement is a range a bump cannot raise.
+            // As a provider's `plan` command can list fewer packages with a
+            // bump: here aube-lock is not one of them.
             bumpable: BTreeMap::from([(
                 "cargo".into(),
                 BTreeSet::from(["aube", "serde", "tokio"].map(String::from)),
