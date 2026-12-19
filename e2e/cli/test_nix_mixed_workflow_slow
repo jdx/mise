@@ -7,7 +7,12 @@ detect_platform
 if [[ $MISE_PLATFORM != linux-x64 ]]; then
   exit 0
 fi
-require_cmd bwrap
+# flake develop runs in Bubblewrap. CI containers usually cannot create
+# its namespaces, so check that a sandbox starts, not only that it exists.
+if ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: mise flake develop needs a working Bubblewrap sandbox"
+  exit 0
+fi
 export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1 MISE_NIX_INDEX=hosted
 # Libraries relocate into the root, so it must be shorter than glibc's store
 # path. The harness directory is too long.
