@@ -91,7 +91,8 @@ tools = ["*"]
 tools = ["node"]
 bump = true
 
-# Every crate, with each breaking update in a pull request of its own.
+# Every crate: new releases its requirement allows, and new requirements,
+# each breaking one in a pull request of its own.
 [upgrade_prs.groups.cargo]
 cargo = ["*"]
 bump = true
