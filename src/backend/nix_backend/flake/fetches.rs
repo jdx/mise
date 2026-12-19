@@ -172,13 +172,17 @@ enum Kind<'a> {
 /// Send `url`, following redirects here rather than in the client, so each
 /// hop takes the route the proxy settings give its own URL: a redirect to a
 /// `no_proxy` host goes direct, and one from it to a proxied host goes
-/// through the proxy.
+/// through the proxy. The whole chain, body included, shares one
+/// `http_download_timeout`, as when the client followed redirects.
 fn fetch(
     clients: &mut Clients,
     mut url: reqwest::Url,
     kind: Kind<'_>,
 ) -> io::Result<Box<dyn Read>> {
+    use crate::config::{Settings, SettingsExt};
+    let deadline = std::time::Instant::now() + Settings::get().http_download_timeout();
     for followed in 0.. {
+        let left = time_left(deadline, &url)?;
         let route = clients.route(&url);
         check_target(&url, route.as_ref()).map_err(io::Error::other)?;
         let client = clients.client(route.as_ref())?;
@@ -186,7 +190,7 @@ fn fetch(
             Kind::Get => client.get(url.clone()),
             Kind::Git(headers, body) => inputs::upload_pack(client, url.as_str(), headers, body)?,
         };
-        let response = install::respond(request)?;
+        let response = install::respond(request.timeout(left))?;
         let location = response.headers().get(reqwest::header::LOCATION);
         match next_hop(&url, response.status(), location, kind, followed) {
             Ok(Some(next)) => url = next,
@@ -195,6 +199,18 @@ fn fetch(
         }
     }
     unreachable!("next_hop stops after five redirects")
+}
+
+/// What remains of a redirect chain's shared timeout.
+fn time_left(deadline: std::time::Instant, url: &reqwest::Url) -> io::Result<std::time::Duration> {
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    if left.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{url}: the download timed out across redirects"),
+        ));
+    }
+    Ok(left)
 }
 
 /// Where a redirect sends the request next, or `None` for a response that
@@ -667,6 +683,16 @@ mod tests {
         assert!(next_hop(&start, found, None, Kind::Get, 0).is_err());
         let go = location("https://proxy.golang.org/x/@v/list");
         assert!(next_hop(&start, found, Some(&go), Kind::Get, 0).is_err());
+    }
+
+    #[test]
+    fn a_redirect_chain_shares_one_timeout() {
+        let url = reqwest::Url::parse("https://example.com/a").unwrap();
+        let now = std::time::Instant::now();
+        let left = time_left(now + std::time::Duration::from_secs(60), &url).unwrap();
+        assert!(left <= std::time::Duration::from_secs(60) && !left.is_zero());
+        let err = time_left(now, &url).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]
