@@ -4181,11 +4181,15 @@ pub fn with_netrc_fallback(headers: HeaderMap, original_url: &Url, url: &Url) ->
     // a host). An `http.credentials` entry can name the port, though, and one the operator
     // wrote for this destination is the credential for it, as for a rewrite to another host.
     if url.host() == original_url.host() && !same_server(original_url, url) {
-        let configured = if crate::untrusted_hosts::netrc_denied(url) {
+        // Only an entry that names this port: a bare-host entry was written for the server
+        // the request was meant for.
+        let configured = if !netrc_can_apply(&headers, original_url, url)
+            || crate::untrusted_hosts::netrc_denied(url)
+        {
             HeaderMap::new()
         } else {
             let mut configured = HeaderMap::new();
-            if let Some(value) = crate::http_credentials::authorization(url) {
+            if let Some(value) = crate::http_credentials::port_authorization(url) {
                 configured.insert(AUTHORIZATION, value);
             }
             configured
@@ -4226,6 +4230,12 @@ fn replacement_netrc_credentials(
     url: &Url,
     netrc: impl FnOnce() -> HeaderMap,
 ) -> Result<HeaderMap> {
+    // The lookup can run a credential command, so it is skipped when its result could not be
+    // applied anyway (an `Authorization` that stays, or a login in the URL).
+    let can_apply = netrc_can_apply(&final_headers, original_url, url);
+    let netrc = || {
+        if can_apply { netrc() } else { HeaderMap::new() }
+    };
     if url.host() != original_url.host() {
         return Ok(apply_netrc_credentials(
             final_headers,
@@ -4240,6 +4250,16 @@ fn replacement_netrc_credentials(
     let final_headers = apply_netrc_credentials(final_headers, original_url, url, netrc());
     ensure_secure_replacement_credentials(original_url, url, &final_headers)?;
     Ok(final_headers)
+}
+
+/// Whether [`apply_netrc_credentials`] could take a netrc credential for this request, which
+/// is when looking one up is worth doing.
+fn netrc_can_apply(final_headers: &HeaderMap, original_url: &Url, url: &Url) -> bool {
+    url.password().is_none()
+        && netrc_should_apply(
+            url.host() != original_url.host(),
+            final_headers.contains_key(AUTHORIZATION),
+        )
 }
 
 /// Merge `netrc` credentials into `final_headers`, honoring the fallback
@@ -4333,8 +4353,9 @@ pub fn rewritten_request_netrc_headers(request: &Url, named: &Url) -> HeaderMap 
     apply_url_replacements(&mut mirror);
     if mirror.host() != named.host() && request.origin() == mirror.origin() {
         replacement_netrc_headers(request)
-    } else if named.scheme() == "https" && request.scheme() == "http" {
-        // A redirect from an HTTPS download to HTTP: the server chose that, so no credential
+    } else if mirror.scheme() == "https" && request.scheme() == "http" {
+        // A redirect from an HTTPS download to HTTP (the URL after the operator's replacements,
+        // which is the one the first request goes to): the server chose that, so no credential
         // follows it, as the shared client refuses to send one there. Only an operator's own
         // replacement (above) may move a request to a plain HTTP mirror.
         HeaderMap::new()
