@@ -27,12 +27,10 @@ pub(super) fn transport() -> impl FnMut(&str) -> io::Result<Box<dyn Read>> {
 }
 
 /// The host that only reviewed public Go module approvals may reach.
-#[cfg(any(target_os = "linux", test))]
 pub(super) const GO_PROXY_HOST: &str = "proxy.golang.org";
 
 /// Whether `url` names the public Go module proxy, however its host is
 /// spelled (case, default port, trailing dot).
-#[cfg(any(target_os = "linux", test))]
 pub(super) fn is_go_proxy(url: &reqwest::Url) -> bool {
     url.host_str().is_some_and(|host| {
         host.trim_end_matches('.')
@@ -43,7 +41,6 @@ pub(super) fn is_go_proxy(url: &reqwest::Url) -> bool {
 /// Whether a generic download may follow a redirect to `url` after `hops`
 /// earlier ones. A redirect never reaches the Go proxy, whose requests
 /// disclose module names and need an approval.
-#[cfg(any(target_os = "linux", test))]
 fn redirect(url: &reqwest::Url, hops: usize) -> Result<(), &'static str> {
     if hops >= 5 {
         Err("too many redirects")
@@ -58,7 +55,6 @@ fn redirect(url: &reqwest::Url, hops: usize) -> Result<(), &'static str> {
 /// mise-pkg checks every body against the derivation's pinned hash before a
 /// builder can use it. No credentials are sent. Refused offline, and never
 /// sent to the Go module proxy, directly or by redirect.
-#[cfg(target_os = "linux")]
 pub(super) fn download(url: &str) -> io::Result<Box<dyn Read>> {
     use crate::config::{Settings, SettingsExt};
     let parsed = reqwest::Url::parse(url).map_err(io::Error::other)?;
@@ -89,7 +85,6 @@ pub(super) fn download(url: &str) -> io::Result<Box<dyn Read>> {
 
 /// Say what a local plan downloads and builds before anything runs, so a
 /// long build is no surprise.
-#[cfg(target_os = "linux")]
 pub(super) fn announce(plan: &mise_pkg_nix_build::ClosurePlan) {
     let (fetches, builds) = (plan.fetches(), plan.builds());
     if fetches.is_empty() && builds.is_empty() {

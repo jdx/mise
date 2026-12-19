@@ -2,8 +2,9 @@ use eyre::Result;
 
 /// [experimental] Build a local flake package using the signed Nix cache
 ///
-/// Like Nix, mise installs what the signed cache has and, on Linux, builds the
-/// rest in Bubblewrap with no network, credentials or home directory. It lists
+/// Like Nix, mise installs what the signed cache has and builds the rest in a
+/// sandbox with no network, credentials or home directory: Bubblewrap on
+/// Linux, Seatbelt on macOS. It lists
 /// what it will download and build first. Uncached fixed outputs, such as
 /// source tarballs, are downloaded over HTTPS and checked against their pinned
 /// hashes. Use --no-build or nix.local_builds = false to only substitute.
@@ -42,7 +43,7 @@ pub(super) struct Approvals {
     #[usage(long)]
     pub(super) no_build: bool,
 
-    /// On Linux, allow local builds to use one independently verified shallow
+    /// Allow local builds to use one independently verified shallow
     /// Git tree. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI
     /// for each tree the selection demands (up to 32). All evaluated code
     /// can read these trees. Repeat the exact grants for offline replay.

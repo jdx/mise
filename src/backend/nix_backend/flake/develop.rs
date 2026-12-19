@@ -18,7 +18,7 @@ mod darwin;
 /// Per-invocation opt-ins. None are persisted in the shell receipt.
 #[derive(Clone, Copy, Default)]
 pub struct DevelopOptions {
-    /// Build inputs the signed cache lacks in the Linux sandbox and download
+    /// Build inputs the signed cache lacks in the sandbox and download
     /// uncached fixed outputs, checked against their pinned hashes. The CLI
     /// enables this unless --no-build or nix.local_builds = false.
     pub build_local: bool,
@@ -267,28 +267,13 @@ impl Session<'_> {
     }
 }
 
-// Local builds are only enabled on Linux.
-#[cfg(not(target_os = "linux"))]
-impl Session<'_> {
-    fn local_plan<R: Read>(
-        &self,
-        _: &Client,
-        _: bool,
-        _: &runtime::Lease,
-        _: impl FnMut(&str) -> io::Result<R>,
-    ) -> Result<mise_pkg_nix_build::DevShellPlan> {
-        eyre::bail!("local builds require Linux")
-    }
-}
-
-#[cfg(target_os = "linux")]
 const OFFLINE_LOCAL_MISS: &str =
     "missing local development shell receipt and no independent local build pin in offline mode";
 
-#[cfg(target_os = "linux")]
 impl Session<'_> {
     /// Substitute what the signed cache has, then fetch and build the rest of
-    /// the shell's inputs in the sandbox, once. Later runs restore the pinned
+    /// the shell's inputs in the sandbox (Bubblewrap on Linux, Seatbelt on
+    /// macOS), once. Later runs restore the pinned
     /// receipt and recheck every object offline without running a builder.
     fn local_plan<R: Read>(
         &self,
@@ -325,7 +310,7 @@ impl Session<'_> {
         ensure!(!offline, OFFLINE_LOCAL_MISS);
         ensure!(
             check_sandbox()? == SandboxCheck::Verified,
-            "could not verify the Linux build sandbox"
+            "could not verify the build sandbox"
         );
         let (work, store, builds) = entry.stage()?;
         let recorded = self
