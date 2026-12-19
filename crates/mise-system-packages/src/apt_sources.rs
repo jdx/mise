@@ -768,10 +768,8 @@ pub(crate) async fn apply(sources: &[AptSource], dry_run: bool, ask: bool) -> Re
                     continue;
                 }
             };
-            let paths = r.paths();
-            let mut args = vec!["-f".to_string(), "--".to_string()];
-            args.extend(paths.iter().map(|path| path.display().to_string()));
-            let result = sudo::run("rm", &args, &[]);
+            let (program, args) = r.command();
+            let result = sudo::run(program, &args, &[]);
             // rm may delete the source file and then fail on the keyring;
             // apt's lists still need the refresh for the file that went
             changed |= r.file && !r.source.sources_path().exists();
@@ -856,7 +854,43 @@ struct Removal<'a> {
     legacy_keyring: bool,
 }
 
+/// Deletes the source file in `$1` and the paths after `$2`, unless the file's
+/// first line does not start with `$2`, the header mise writes. It runs
+/// elevated, so the check comes after any password prompt: a file replaced
+/// while the prompt waited is kept.
+const REMOVE_IF_WRITTEN_BY_MISE: &str = r#"f=$1 h=$2
+shift 2
+if [ -e "$f" ]; then
+  IFS= read -r first < "$f" || :
+  case $first in
+    "$h"*) ;;
+    *) echo "leaving $f, which mise did not write" >&2; exit 3 ;;
+  esac
+fi
+exec rm -f -- "$f" "$@""#;
+
 impl Removal<'_> {
+    /// The program and arguments that delete what this removal takes away.
+    fn command(&self) -> (&'static str, Vec<String>) {
+        let keyring = self
+            .legacy_keyring
+            .then(|| self.source.legacy_keyring_path().display().to_string());
+        if !self.file {
+            let mut args = vec!["-f".to_string(), "--".to_string()];
+            args.extend(keyring);
+            return ("rm", args);
+        }
+        let mut args = vec![
+            "-c".to_string(),
+            REMOVE_IF_WRITTEN_BY_MISE.to_string(),
+            "sh".to_string(),
+            self.source.sources_path().display().to_string(),
+            self.source.header(),
+        ];
+        args.extend(keyring);
+        ("sh", args)
+    }
+
     fn paths(&self) -> Vec<PathBuf> {
         let mut paths = vec![];
         if self.file {
@@ -1237,6 +1271,42 @@ mod tests {
             "# Docker\n# Written by mise for [bootstrap.apt.sources.docker]; changes here are overwritten.\n"
         ));
         assert!(!absent.written_by_mise(""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removal_script_keeps_a_file_mise_did_not_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("mise-docker.sources");
+        let keyring = dir.path().join("mise-docker.gpg");
+        let header = "# Written by mise for [bootstrap.apt.sources.docker];";
+        let run = || {
+            std::process::Command::new("sh")
+                .args(["-c", REMOVE_IF_WRITTEN_BY_MISE, "sh"])
+                .arg(&source)
+                .arg(header)
+                .arg(&keyring)
+                .status()
+                .unwrap()
+                .success()
+        };
+        // a file someone wrote in its place stays, and so does the keyring
+        std::fs::write(&source, "Types: deb\n").unwrap();
+        std::fs::write(&keyring, "key").unwrap();
+        assert!(!run());
+        assert!(source.exists() && keyring.exists());
+        // the brackets in the header are matched as text, not as a pattern
+        std::fs::write(&source, "# Written by mise for b;\n").unwrap();
+        assert!(!run());
+        std::fs::write(
+            &source,
+            format!("{header} changes here are overwritten.\nTypes: deb\n"),
+        )
+        .unwrap();
+        assert!(run());
+        assert!(!source.exists() && !keyring.exists());
+        // already gone: nothing to do
+        assert!(run());
     }
 
     #[test]
