@@ -169,10 +169,10 @@ move (`moved from cirruslabs/cli/tart`), applying warns until the config names
 the new tap, and `mise bootstrap status` lists the installed formula as
 `brew:cirruslabs/cli/tart (openai/tools/tart)`. Status looks a formula up by
 the name in the config, so one that the move also renamed reads as missing
-until the config names the new formula, as with an alias. When the formula the
-old tap installed is the same version, applying records the new tap in its
-receipt instead of installing it again, as `brew` does, and `prune` keeps it
-while the config names the old tap.
+until the config names the new formula, as with an alias. A formula the old tap
+already installed at the same version is kept rather than installed again, and
+status shows the tap it came from. `prune` keeps it while the config names the
+old tap.
 
 mise looks for the tap at `https://github.com/<owner>/homebrew-<tap>.git`. For a
 tap in a repository with another name, add its URL under

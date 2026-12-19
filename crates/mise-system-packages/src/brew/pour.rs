@@ -79,30 +79,6 @@ pub(super) fn linked_tap(name: &str) -> Option<String> {
     Some(receipt.get("source")?.get("tap")?.as_str()?.to_string())
 }
 
-/// Record `tap` as the tap the linked keg of `name` came from, as `brew`'s
-/// migrator does once a tap moves a formula (`tap_migrations.json`). The
-/// caller holds the commit lock. The new receipt is written beside the old
-/// one and renamed over it, so a reader never sees a partial one.
-pub(super) fn retap_linked(name: &str, tap: &str) -> Result<()> {
-    let Some(version) = linked_version(name) else {
-        return Ok(());
-    };
-    let path = keg_path(name, &version).join("INSTALL_RECEIPT.json");
-    if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
-        return Ok(());
-    }
-    let mut receipt: serde_json::Value =
-        serde_json::from_str(&mise_util::file::read_to_string(&path)?)
-            .wrap_err_with(|| format!("cannot parse {}", path.display()))?;
-    let Some(source) = receipt.get_mut("source").and_then(|s| s.as_object_mut()) else {
-        return Ok(());
-    };
-    source.insert("tap".to_string(), serde_json::Value::from(tap));
-    let staged = path.with_file_name(".INSTALL_RECEIPT.json.mise-retap");
-    write_keg_file(&staged, serde_json::to_string(&receipt)?)?;
-    mise_util::file::rename(&staged, &path)
-}
-
 /// A keg moved out of its rack while it is rebuilt. Dropping it puts it back.
 /// The prefix's links keep naming the rack path, so they work again with it.
 pub(super) struct SetAsideKeg {
@@ -1099,16 +1075,18 @@ pub(super) fn write_receipt(
     poured_from_bottle: bool,
 ) -> Result<()> {
     let by_name = super::resolve::formulae_by_name(closure);
-    let declared: HashSet<&str> = rf
+    // the formulae resolution chose, by identity: two taps can each have a
+    // formula of the same name
+    let declared: HashSet<String> = rf
         .formula
         .dependencies_for(tag)
         .iter()
         .filter_map(|d| super::resolve::dependency(&by_name, rf, d))
-        .map(|dep| dep.formula.name.as_str())
+        .map(|dep| super::resolve::formula_identity(&dep.formula))
         .collect();
     let runtime_dependencies: Vec<serde_json::Value> = closure
         .iter()
-        .filter(|other| declared.contains(other.formula.name.as_str()))
+        .filter(|other| declared.contains(&super::resolve::formula_identity(&other.formula)))
         .filter_map(|dep| {
             let pkg_version = dep.formula.pkg_version().ok()?;
             // Homebrew names a core formula by its short name and a tap
@@ -1523,27 +1501,6 @@ mod tests {
         )?;
         assert_eq!(linked_tap("tart").as_deref(), Some("openai/tools"));
         assert_eq!(linked_tap("softnet"), None);
-        Ok(())
-    }
-
-    #[test]
-    fn retap_records_the_tap_a_formula_moved_to() -> Result<()> {
-        let _lock = ENV_LOCK.blocking_lock();
-        let (_tmp, prefix) = canonical_tempdir()?;
-        let _guard = BrewPrefixGuard::set(&prefix);
-        let keg = prefix.join("Cellar/tart/1.0");
-        mise_util::file::create_dir_all(&keg)?;
-        mise_util::file::create_dir_all(prefix.join("opt"))?;
-        symlink(&keg, prefix.join("opt/tart"))?;
-        mise_util::file::write(
-            keg.join("INSTALL_RECEIPT.json"),
-            json!({"used_options": ["--with-x"], "source": {"tap": "cirruslabs/cli"}}).to_string(),
-        )?;
-        retap_linked("tart", "openai/tools")?;
-        assert_eq!(linked_tap("tart").as_deref(), Some("openai/tools"));
-        assert!(built_with("tart", &["with-x".to_string()]));
-        // nothing linked, nothing to record
-        retap_linked("softnet", "openai/tools")?;
         Ok(())
     }
 

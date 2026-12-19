@@ -301,31 +301,16 @@ impl BrewManager {
         // Decide what to pour under the commit lock, after recovery, so that
         // a concurrent rebuild that has not committed is never taken as
         // installed. A prefix that is not set up yet has nothing to wait for.
-        // A receipt that records a moved formula's new tap is written under
-        // the same lock, in a prefix that passed the ownership checks.
-        let commit_ready = !opts.dry_run && prefix::can_commit();
-        let to_pour = if commit_ready {
+        let to_pour = if !opts.dry_run && prefix::can_commit() {
             mise_util::file::run_blocking(|| {
                 let _lock = pour::commit_lock(&QuietReport::new())?;
                 pour::recover_set_aside_kegs()?;
-                let to_pour = formulae_to_pour(&closure, pour::keg_installed)?;
-                retap_moved_kegs(&closure, &to_pour)?;
-                Ok::<_, eyre::Report>(to_pour)
+                formulae_to_pour(&closure, pour::keg_installed)
             })?
         } else {
-            let to_pour = formulae_to_pour(&closure, pour::keg_installed)?;
-            if opts.dry_run {
-                for (name, tap) in kegs_to_retap(&closure, &to_pour, pour::linked_tap) {
-                    miseprintln!("record {tap} as the tap of the installed {name}");
-                }
-            }
-            to_pour
+            formulae_to_pour(&closure, pour::keg_installed)?
         };
-        // A prefix not ready for that yet gets the new taps once it is set up.
-        let retap_after_setup = !opts.dry_run
-            && !commit_ready
-            && !kegs_to_retap(&closure, &to_pour, pour::linked_tap).is_empty();
-        if to_pour.is_empty() && !retap_after_setup {
+        if to_pour.is_empty() {
             if unplanned.is_empty() {
                 info!("brew: all formulae already poured");
             }
@@ -385,19 +370,6 @@ impl BrewManager {
             );
         }
         prefix::bootstrap(false)?;
-        if retap_after_setup {
-            // Decided again under the lock, after recovery, as on the path
-            // above: the prefix may have changed since `to_pour` was read.
-            mise_util::file::run_blocking(|| {
-                let _lock = pour::commit_lock(&QuietReport::new())?;
-                pour::recover_set_aside_kegs()?;
-                let current = formulae_to_pour(&closure, pour::keg_installed)?;
-                retap_moved_kegs(&closure, &current)
-            })?;
-            if to_pour.is_empty() {
-                return Ok(());
-            }
-        }
         prefix::setup_linux_runtime()?;
         if !source_builds.is_empty() {
             info!(
@@ -810,46 +782,6 @@ fn moved_request<'a>(rf: &resolve::ResolvedFormula, roots: &'a [String]) -> Opti
         .map(String::as_str)
 }
 
-/// Record the new tap of each moved formula whose linked keg the old tap
-/// installed. The caller holds the commit lock, in a prefix that passed the
-/// ownership checks, and read `to_pour` under it after recovering set-aside
-/// kegs, so a formula missing from it has the resolved version linked.
-fn retap_moved_kegs(
-    closure: &[resolve::ResolvedFormula],
-    to_pour: &[resolve::ResolvedFormula],
-) -> Result<()> {
-    for (name, tap) in kegs_to_retap(closure, to_pour, pour::linked_tap) {
-        pour::retap_linked(name, tap)?;
-    }
-    Ok(())
-}
-
-/// The moved formulae in `closure` whose linked keg is the version the new
-/// tap resolved but whose receipt names the tap they moved from, with the tap
-/// to record. Like `brew`'s migrator, mise then records the new tap in the
-/// receipt rather than reinstalling what is the same formula and version.
-fn kegs_to_retap<'a>(
-    closure: &'a [resolve::ResolvedFormula],
-    to_pour: &[resolve::ResolvedFormula],
-    linked_tap: impl Fn(&str) -> Option<String>,
-) -> Vec<(&'a str, &'a str)> {
-    closure
-        .iter()
-        .filter(|rf| !to_pour.iter().any(|p| p.formula.name == rf.formula.name))
-        .filter_map(|rf| {
-            let tap = rf.formula.tap.as_deref()?;
-            let linked = linked_tap(&rf.formula.name)?;
-            let moved_from_linked = rf.moved_from.iter().any(|from| {
-                api::split_tap_name(from).is_some_and(|(owner, repo, name)| {
-                    name == rf.formula.name && same_tap(&linked, &format!("{owner}/{repo}"))
-                })
-            });
-            (moved_from_linked && !same_tap(&linked, tap))
-                .then_some((rf.formula.name.as_str(), tap))
-        })
-        .collect()
-}
-
 fn is_tapped_formula(name: &str) -> bool {
     crate::options::brew_tap_name(name).is_some()
 }
@@ -1023,29 +955,6 @@ mod tests {
         );
         moved.on_request = false;
         assert_eq!(moved_request(&moved, &roots), None);
-    }
-
-    #[test]
-    fn a_keg_its_old_tap_poured_is_recorded_under_the_new_tap() {
-        let mut moved = resolved_with_requirements("tart", &[]);
-        moved.formula.tap = Some("openai/tools".to_string());
-        moved.moved_from = vec!["cirruslabs/cli/tart".to_string()];
-        let closure = [moved];
-        let retap = |linked: Option<&str>| {
-            let linked = linked.map(str::to_string);
-            kegs_to_retap(&closure, &[], |_| linked.clone())
-        };
-        assert_eq!(retap(Some("cirruslabs/cli")), [("tart", "openai/tools")]);
-        assert_eq!(
-            retap(Some("CirrusLabs/homebrew-CLI")),
-            [("tart", "openai/tools")]
-        );
-        // already the new tap, another tap's keg, or nothing linked
-        assert!(retap(Some("openai/tools")).is_empty());
-        assert!(retap(Some("someone/else")).is_empty());
-        assert!(retap(None).is_empty());
-        // a keg about to be replaced gets a new receipt anyway
-        assert!(kegs_to_retap(&closure, &closure, |_| Some("cirruslabs/cli".into())).is_empty());
     }
 
     #[test]

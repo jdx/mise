@@ -253,7 +253,8 @@ fn refuse_redirectable(prefix: &Path, dirs: &[PathBuf], trusted_uid: Option<u32>
 /// The first existing path of `guarded_paths` that every user can write to
 /// without the sticky bit, and its mode. Anyone could then replace an entry
 /// in it with a symlink. With the sticky bit (`/tmp`), only an entry's owner
-/// can rename or remove it. A group-writable directory passes: Homebrew's
+/// can rename or remove it. That protects a directory's entries only: a file
+/// every user can write to can be rewritten whatever its sticky bit. A group-writable directory passes: Homebrew's
 /// usual layout gives the admin group write access, so the group is trusted
 /// as much as the owner. A symlink's own mode means nothing, so links are
 /// judged by the directory that holds them, which is also listed.
@@ -262,7 +263,8 @@ fn world_writable_component(prefix: &Path, dirs: &[PathBuf]) -> Option<(PathBuf,
     guarded_paths(prefix, dirs).into_iter().find_map(|path| {
         let meta = path.symlink_metadata().ok()?;
         let mode = meta.mode();
-        (!meta.is_symlink() && mode & 0o002 != 0 && mode & 0o1000 == 0).then_some((path, mode))
+        let sticky_dir = meta.is_dir() && mode & 0o1000 != 0;
+        (!meta.is_symlink() && mode & 0o002 != 0 && !sticky_dir).then_some((path, mode))
     })
 }
 
@@ -572,6 +574,12 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777))?;
         assert!(!may_run(&ruby), "a directory anyone can write to");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
+        // the sticky bit keeps a directory's entries, not a file's contents
+        std::fs::set_permissions(&ruby, std::fs::Permissions::from_mode(0o1777))?;
+        assert!(!may_run(&ruby), "a file anyone can write to");
+        std::fs::set_permissions(&ruby, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777))?;
+        assert!(may_run(&ruby), "a sticky directory, as /tmp");
         Ok(())
     }
 

@@ -270,9 +270,14 @@ pub(super) fn dependency<'a>(
 }
 
 /// A formula's name with its tap, as [`formulae_by_name`] indexes it.
-fn formula_identity(formula: &Formula) -> String {
+pub(super) fn formula_identity(formula: &Formula) -> String {
     let tap = formula.tap.as_deref().unwrap_or("homebrew/core");
     format!("{tap}/{}", formula.name)
+}
+
+/// Whether two option lists select the same options.
+fn same_options(a: &[String], b: &[String]) -> bool {
+    a.iter().collect::<HashSet<_>>() == b.iter().collect::<HashSet<_>>()
 }
 
 /// Add the names in `more` that `moved_from` does not have yet.
@@ -489,14 +494,39 @@ async fn resolve_closure(
                     continue;
                 }
             };
-            if let Some(canonical_key) = canonical.get(&key).cloned() {
-                if let Some(resolved) = formulae.get_mut(&canonical_key) {
-                    merge_moved_from(&mut resolved.moved_from, moved_from);
+            // Another name already resolved this formula. Its old names are
+            // kept; when they bring options other than the ones it was
+            // resolved with, this response, evaluated with them, replaces it.
+            let mut moved_from = moved_from;
+            if let Some(existing_key) = canonical
+                .get(&key)
+                .cloned()
+                .or_else(|| formulae.contains_key(&key).then(|| key.clone()))
+                .or_else(|| {
+                    let key = FormulaKey::new(
+                        formula.name.clone(),
+                        effective_tap_name.clone(),
+                        effective_tap_url.clone(),
+                    );
+                    formulae.contains_key(&key).then_some(key)
+                })
+                && let Some(existing) = formulae.get_mut(&existing_key)
+            {
+                let mut combined = existing.moved_from.clone();
+                merge_moved_from(&mut combined, moved_from);
+                let wanted = configured_options(&existing.formula, &combined, formula_options)?
+                    .cloned()
+                    .unwrap_or_default();
+                if same_options(&wanted, &existing.formula.selected_options) {
+                    existing.moved_from = combined;
+                    if requested {
+                        on_request.insert(existing_key);
+                    }
+                    continue;
                 }
-                if requested {
-                    on_request.insert(canonical_key);
-                }
-                continue;
+                formulae.remove(&existing_key);
+                runtime_only_keys.remove(&existing_key);
+                moved_from = combined;
             }
             let canonical_key = FormulaKey::new(
                 formula.name.clone(),
@@ -525,15 +555,7 @@ async fn resolve_closure(
                     ))
                     .or_insert_with(|| canonical_key.clone());
             }
-            let entry = match formulae.entry(canonical_key.clone()) {
-                Entry::Vacant(entry) => Some(entry),
-                // another name already resolved it: keep this one's move too
-                Entry::Occupied(mut entry) => {
-                    merge_moved_from(&mut entry.get_mut().moved_from, moved_from.clone());
-                    None
-                }
-            };
-            if let Some(entry) = entry {
+            if let Entry::Vacant(entry) = formulae.entry(canonical_key.clone()) {
                 let tap_inferred = formula.tap.is_none() && effective_tap_name.is_some();
                 if tap_inferred {
                     formula.tap.clone_from(&effective_tap_name);
