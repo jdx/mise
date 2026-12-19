@@ -11,7 +11,7 @@ groups that split `mise upgrade --pr` into one pull request each.
 - `upgrade_prs.branch_prefix` (`string`): what each group's branch name starts with; the group's name follows it. Default: `"mise/upgrade-"`.
 - `upgrade_prs.groups` (`table`): the groups, each opening its own pull request on the branch named after it.
 - `upgrade_prs.groups.<key>` (`table`): one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, github-actions, docker, or a `[deps.<name>.upgrade]` provider) and lists globs of the package names it takes.
-- `upgrade_prs.groups.<key>.tools` (`string[]`): globs of the tools this group upgrades, as named in [tools].
+- `upgrade_prs.groups.<key>.tools` (`string[]`): globs of the tools this group upgrades, as named in [tools]; a tool goes to the first group with bump or pin that matches it and to the first without, and the one with bump then only changes its requirement.
 - `upgrade_prs.groups.<key>.exclude_tools` (`string[]`): globs of tools this group leaves to a later group.
 - `upgrade_prs.groups.<key>.bump` (`boolean`): upgrade past the configured ranges and write the new versions, as `mise upgrade --bump` and `mise deps upgrade --bump` do. Default: `false`.
 - `upgrade_prs.groups.<key>.pin` (`boolean`): write the exact version each tool resolves to, as `mise upgrade --bump --pin` does; implies bump for tools. Default: `false`.

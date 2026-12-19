@@ -665,6 +665,8 @@ pub(super) struct RebaseRequest {
     /// The branch it targets, which the rebase starts from.
     pub base: String,
     repo: GithubRepo,
+    /// The description with the box ticked, as this run found it.
+    body: String,
 }
 
 impl RebaseRequest {
@@ -740,17 +742,20 @@ impl RebaseRequest {
             branch,
             base,
             repo,
+            body,
         })
     }
 
     /// Unticks the box once the run is over, so ticking it again retries. A
     /// run that published rewrote the description, which unticked it already;
-    /// looking again could untick a request made since.
+    /// looking again could untick a request made since. So could a run whose
+    /// description changed meanwhile, so the box is unticked only in the
+    /// description this run found.
     pub(super) async fn finish(&self, published: bool) {
         if published {
             return;
         }
-        if let Err(err) = self.repo.untick_rebase(self.number).await {
+        if let Err(err) = self.repo.untick_rebase(self.number, &self.body).await {
             warn!(
                 "could not untick the rebase box of pull request #{}; untick it before ticking it again: {err:#}",
                 self.number
@@ -1399,23 +1404,26 @@ where
 
     repo.check_base(&target.branch, &target.base).await?;
     git.check_head(&start.head)?;
-    if foreign && let Some(number) = opts.rebase {
-        // The box was checked on this pull request: replace the commits on
-        // its branch only while it is still the branch's open one.
+    if let Some(number) = opts.rebase {
+        // The box was checked on this pull request: redo it only while it is
+        // still the branch's open one, rather than open another, and replace
+        // the commits on its branch only then.
         let open = repo.open_pull(&target.branch, &target.base).await?;
         if open.as_ref().map(|pr| pr.number) != Some(number) {
             bail!(
-                "pull request #{number} is no longer the open pull request of {}, so the commits mise did not make there were left alone",
+                "pull request #{number} is no longer the open pull request of {}, so it was not rebased",
                 target.branch
             );
         }
-        info!(
-            "replacing the commits mise did not make on {}, as its rebase box asks",
-            target.branch
-        );
+        if foreign {
+            info!(
+                "replacing the commits mise did not make on {}, as its rebase box asks",
+                target.branch
+            );
+        }
     }
     git.push(repo, &commit, &target.branch, tip.as_deref())?;
-    repo.open_or_update(&target.branch, &target.base, &title, &body)
+    repo.open_or_update(&target.branch, &target.base, &title, &body, opts.rebase)
         .await
         .map(Some)
 }
@@ -2252,7 +2260,7 @@ impl GithubRepo {
 
     /// Unticks the rebase box of pull request `number`, if mise wrote its
     /// description and the box is ticked.
-    async fn untick_rebase(&self, number: u64) -> Result<()> {
+    async fn untick_rebase(&self, number: u64, seen: &str) -> Result<()> {
         let url = self.url(&format!("pulls/{number}"))?;
         let pull: PullRequest = self.request(Method::GET, url.clone(), None).await?;
         if !pull.is_mise() {
@@ -2261,6 +2269,12 @@ impl GithubRepo {
         let Some(body) = pull.body.as_deref().filter(|body| rebase_ticked(body)) else {
             return Ok(());
         };
+        if body != seen {
+            debug!(
+                "the description of pull request #{number} changed during the run, so its rebase box was left as it is"
+            );
+            return Ok(());
+        }
         let _: serde_json::Value = self
             .request(
                 Method::PATCH,
@@ -2316,8 +2330,19 @@ impl GithubRepo {
         base: &str,
         title: &str,
         body: &str,
+        rebase: Option<u64>,
     ) -> Result<PullRequest> {
-        if let Some(existing) = self.open_pull(branch, base).await? {
+        let existing = self.open_pull(branch, base).await?;
+        // A rebase redoes its own pull request: one that closed since the
+        // push gets no other in its place.
+        if let Some(number) = rebase
+            && existing.as_ref().map(|pr| pr.number) != Some(number)
+        {
+            bail!(
+                "pull request #{number} closed while it was rebased, so no pull request was opened or updated; {branch} already holds the rebased commit"
+            );
+        }
+        if let Some(existing) = existing {
             // A pull request someone else opened keeps its title and
             // description, so mise never marks one as its own.
             if !existing.is_mise() {
