@@ -104,8 +104,15 @@ github-actions = ["*"]
 
 With groups, the generated workflow runs `mise upgrade --pr` without `--bump`
 or `--deps`, since each group says what it updates and how, and
-`--daily-group` runs some of them every day. Preview the pull requests the
-groups would open with:
+`--daily-group` runs some of them every day. `mise upgrade --pr` refuses those
+flags once groups exist, so a workflow generated before you added groups fails
+until you generate it again and commit the result:
+
+```sh
+mise generate github-action --upgrade-pr --write
+```
+
+Preview the pull requests the groups would open with:
 
 ```sh
 mise upgrade --pr --dry-run
