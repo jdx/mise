@@ -6236,7 +6236,9 @@ Tool installs hard-link files that relocation left unchanged from mise's
 Nix store, so editing an installed file can change the store object too.
 mise then refuses the object and names this command. It moves the
 damaged object out of the store and lists the installs that still share
-its files. Reinstall those with `mise install --force`.
+its files. Reinstall those with `mise install --force`. The list is kept
+in the store's runtime/repairs directory, and running the command again
+prints it, until you remove that file.
 
 Stop other mise commands first: repair waits for no install or flake
 workload and fails while one holds the store.
