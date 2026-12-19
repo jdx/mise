@@ -2552,6 +2552,39 @@
             }
           }
         },
+        "http": {
+          "type": "object",
+          "unevaluatedProperties": false,
+          "properties": {
+            "credentials": {
+              "description": "Credentials mise sends to specific hosts, from a command or a Git credential helper run at request time.",
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "command": {
+                    "type": "string",
+                    "description": "Shell command that prints the secret on stdout."
+                  },
+                  "git_credentials": {
+                    "type": "boolean",
+                    "description": "Ask `git credential fill` for the host."
+                  },
+                  "scheme": {
+                    "type": "string",
+                    "enum": ["bearer", "basic"],
+                    "description": "How to send the secret: `Authorization: Bearer` or HTTP Basic."
+                  },
+                  "username": {
+                    "type": "string",
+                    "description": "With `scheme = \"basic\"`, the user name; `command` then prints only the password."
+                  }
+                }
+              }
+            }
+          }
+        },
         "http_download_timeout": {
           "default": "30m",
           "description": "Total time allowed to download one file, including retries.",
@@ -3033,6 +3066,11 @@
           "description": "Older name for the `env` setting; use `MISE_ENV` instead.",
           "type": "string",
           "deprecated": true
+        },
+        "prompt": {
+          "default": true,
+          "description": "Allow mise to ask interactive questions. Set to `false` to make it fail instead.",
+          "type": "boolean"
         },
         "provenance_api_failures_fatal": {
           "default": true,
@@ -13032,6 +13070,121 @@
     "watch_files": {
       "description": "files to watch for changes and run scripts when modified",
       "$ref": "#/$defs/watch_files"
+    },
+    "upgrade_prs": {
+      "type": "object",
+      "description": "[experimental] groups that split `mise upgrade --pr` into one pull request each",
+      "additionalProperties": false,
+      "properties": {
+        "minimum_release_age": {
+          "type": "string",
+          "description": "only upgrade to releases older than this duration (7d) or published before this date, in every group that does not set its own"
+        },
+        "branch_prefix": {
+          "type": "string",
+          "description": "what each group's branch name starts with; the group's name follows it",
+          "default": "mise/upgrade-"
+        },
+        "groups": {
+          "type": "object",
+          "description": "the groups, each opening its own pull request on the branch named after it",
+          "additionalProperties": {
+            "type": "object",
+            "description": "one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, github-actions, docker, or a [deps.<name>.upgrade] provider) and lists globs of the package names it takes",
+            "properties": {
+              "tools": {
+                "type": "array",
+                "description": "globs of the tools this group upgrades, as named in [tools]; a tool goes to the first group with bump or pin that matches it and to the first without, and the one with bump then only changes its requirement",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "exclude_tools": {
+                "type": "array",
+                "description": "globs of tools this group leaves to a later group",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "bump": {
+                "type": "boolean",
+                "description": "upgrade past the configured ranges and write the new versions, as `mise upgrade --bump` and `mise deps upgrade --bump` do",
+                "default": false
+              },
+              "pin": {
+                "type": "boolean",
+                "description": "write the exact version each tool resolves to, as `mise upgrade --bump --pin` does; implies bump for tools",
+                "default": false
+              },
+              "breaking": {
+                "description": "\"separate\" opens a pull request of its own, on the <group branch>--<provider>/<package> branch, for each package update its provider calls breaking; tools are never split",
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "description": "breaking updates stay in the group's pull request",
+                    "const": "together"
+                  },
+                  {
+                    "type": "string",
+                    "description": "each breaking update gets a pull request of its own",
+                    "const": "separate"
+                  }
+                ],
+                "default": "together"
+              },
+              "dir": {
+                "type": "string",
+                "description": "the directory, relative to the project of the config that declares [upgrade_prs], whose config and dependencies this group upgrades; its tools are those that config declares"
+              },
+              "minimum_release_age": {
+                "type": "string",
+                "description": "only upgrade to releases older than this duration (7d) or published before this date; overrides upgrade_prs.minimum_release_age"
+              },
+              "age_exclude": {
+                "type": "array",
+                "description": "packages exempt from minimum_release_age: crates, GitHub Actions repositories or Docker images",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "exclude_paths": {
+                "type": "array",
+                "description": "project-relative files or directories the docker provider skips",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "exclude_packages": {
+                "type": "array",
+                "description": "GitHub Actions and Docker images this group leaves as they are, named as `mise deps upgrade --exclude-package` takes them (an action, reusable workflow, image, or image:tag); they do not go to a later group, and an excluded action is left alone by every group in the same directory",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "source_urls": {
+                "type": "array",
+                "description": "globs of the source repository URLs this group's packages come from, such as \"https://github.com/jdx/*\"; a package must match one as well as its provider's globs. Only cargo packages have one, read from each crate's `repository` with `cargo metadata`",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "verify": {
+                "type": "string",
+                "description": "a task to run after upgrading; the group opens no pull request if it fails"
+              }
+            },
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9]+([._-][A-Za-z0-9]+)*$"
+          }
+        }
+      }
     },
     "_": {
       "type": "object",
