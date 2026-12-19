@@ -291,6 +291,12 @@ pub(crate) struct Upgrade {
     #[usage(skip)]
     fail_unchecked: bool,
 
+    /// Tools an `[upgrade_prs]` group that bumps shares with one that does
+    /// not: it upgrades them only when their requirement changes, and leaves
+    /// an update within it to the other group.
+    #[usage(skip)]
+    requirement_only: Vec<ToolArg>,
+
     /// The `[upgrade_prs]` table a parent run hands to the run it starts in a
     /// group's `dir`, so that run keeps the group as the parent read it
     #[usage(long, hide = true, requires = "pr", value_name = "JSON")]
@@ -345,6 +351,9 @@ pub(super) struct GroupUpgrade {
     pub exclude: Vec<ToolArg>,
     pub bump: bool,
     pub pin: bool,
+    /// The tools an earlier group without bump also takes, which this one
+    /// upgrades only when it changes their requirement.
+    pub requirement_only: Vec<ToolArg>,
     pub minimum_release_age: Option<String>,
     /// Whether the group also moves `[skills]`.
     pub skills: bool,
@@ -553,6 +562,7 @@ impl Upgrade {
             exclude: group.exclude,
             bump: group.bump,
             pin: group.pin,
+            requirement_only: group.requirement_only,
             minimum_release_age: group.minimum_release_age,
             skip_skills: !group.skills,
             jobs: group.jobs,
@@ -949,6 +959,28 @@ impl Upgrade {
         }
         let mut outdated = std::mem::take(&mut checked.outdated);
         let pin = self.pin || Settings::get().pin;
+        // Groups claim tools by the name the config gives them, so two aliases
+        // of one backend are two tools here too.
+        let requirement_only = |o: &OutdatedInfo| {
+            self.requirement_only
+                .iter()
+                .any(|tool| tool.ba.short == o.tool_version.ba().short)
+        };
+        // A tool with several versions, or one that only a daemon, an
+        // idiomatic version file or no config file asks for, gets no
+        // requirement written, as below.
+        let writes_requirement = |o: &OutdatedInfo| {
+            o.bump.is_some()
+                && writable_source(&o.source)
+                && !ts.versions.iter().any(|(ba, tvl)| {
+                    ba.short == o.tool_version.ba().short && tvl.requests.len() > 1
+                })
+        };
+        // A newer version within the requirement is another group's update,
+        // unless the requirement is pinned to it: then it changes too.
+        if !pin {
+            outdated.retain(|o| writes_requirement(o) || !requirement_only(o));
+        }
         // Naming a tool without a version (`mise upgrade node --bump --pin`) pins
         // just that tool; a named version is handled as an explicit bump.
         let pin_all = pin && self.bump && self.tool.iter().all(|tool| tool.tvr.is_none());
@@ -1040,6 +1072,25 @@ impl Upgrade {
                     o.bump = None;
                 }
             }
+        }
+        // With pin, such an update stays only for a tool whose requirement
+        // the pin changes: one it cannot pin is the other group's.
+        if pin {
+            explicit_config_bumps.retain(|bump| {
+                writable_source(bump.configured.source())
+                    || !self
+                        .requirement_only
+                        .iter()
+                        .any(|tool| tool.ba.short == bump.request.ba().short)
+            });
+            outdated.retain(|o| {
+                writes_requirement(o)
+                    || !requirement_only(o)
+                    || explicit_config_bumps.iter().any(|bump| {
+                        bump.request.ba().short == o.tool_version.ba().short
+                            && o.tool_version.request.version() == bump.request.version()
+                    })
+            });
         }
         if self.installed_only {
             outdated.retain(|o| o.current.is_some());
@@ -2407,6 +2458,16 @@ fn backend_matches(backends: &HashSet<String>, ba: &BackendArg) -> bool {
         || backends.contains(&ba.tool_name)
         || backends.contains(&ba.full())
         || backends.contains(&ba.full_without_opts())
+}
+
+/// Whether `upgrade` can write a new requirement where `source` holds one:
+/// `mise.toml` and `.tool-versions`, but not a daemon, an idiomatic version
+/// file, a tool stub, or no file at all.
+fn writable_source(source: &ToolSource) -> bool {
+    matches!(
+        source,
+        ToolSource::MiseToml(_) | ToolSource::ToolVersions(_)
+    )
 }
 
 fn backend_args_match(left: &BackendArg, right: &BackendArg) -> bool {

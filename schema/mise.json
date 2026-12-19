@@ -12998,7 +12998,7 @@
             "properties": {
               "tools": {
                 "type": "array",
-                "description": "globs of the tools this group upgrades, as named in [tools]",
+                "description": "globs of the tools this group upgrades, as named in [tools]; a tool goes to the first group with bump or pin that matches it and to the first without, and the one with bump then only changes its requirement",
                 "items": {
                   "type": "string"
                 }

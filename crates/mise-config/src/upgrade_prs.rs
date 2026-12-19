@@ -43,7 +43,7 @@ impl UpgradePrsConfig {
 // No deny_unknown_fields: the provider keys are the flattened map.
 #[derive(Debug, Default, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct UpgradePrGroup {
-    /// globs of the tools this group upgrades, as named in [tools]
+    /// globs of the tools this group upgrades, as named in [tools]; a tool goes to the first group with bump or pin that matches it and to the first without, and the one with bump then only changes its requirement
     #[serde(default)]
     pub tools: Vec<String>,
     /// globs of tools this group leaves to a later group

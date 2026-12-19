@@ -109,6 +109,9 @@ pub(super) struct Args {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Claims {
     tools: Vec<String>,
+    /// The tools of a group with bump that a group without also takes: this
+    /// group upgrades them only when it changes their requirement.
+    requirement_only: Vec<String>,
     providers: IndexMap<String, Selection>,
     /// Why the group cannot run, such as a glob that does not parse. It still
     /// takes what it matched, so that does not move to a later group.
@@ -199,7 +202,9 @@ fn globs(group: &str, key: &str, patterns: &[String]) -> Result<GlobSet> {
 /// broken group would have taken. Where those cannot be told, the later
 /// groups take none of that provider's packages.
 fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims> {
-    let mut taken_tools = BTreeSet::new();
+    // A group with bump and one without each take a tool: the first changes
+    // its requirement, the second updates it within the requirement.
+    let mut taken_tools: [BTreeSet<&String>; 2] = Default::default();
     let mut taken: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     let mut taken_whole = BTreeSet::new();
     // The selectors of earlier, broken groups whose packages could not be
@@ -218,7 +223,7 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                     for tool in &universe.tools {
                         if include.is_match(tool)
                             && !exclude.is_match(tool)
-                            && taken_tools.insert(tool)
+                            && taken_tools[usize::from(group.bump || group.pin)].insert(tool)
                         {
                             claims.tools.push(tool.clone());
                         }
@@ -325,6 +330,16 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
             claims.error = Some(errors.join("; "));
         }
         result.push(claims);
+    }
+    for ((_, group), claims) in groups.iter().zip(&mut result) {
+        if group.bump || group.pin {
+            claims.requirement_only = claims
+                .tools
+                .iter()
+                .filter(|tool| taken_tools[0].contains(tool))
+                .cloned()
+                .collect();
+        }
     }
     result
 }
@@ -472,6 +487,8 @@ struct Job {
     branch: String,
     title: Option<String>,
     tools: Vec<String>,
+    /// The tools it upgrades only when it changes their requirement.
+    requirement_only: Vec<String>,
     packages: Vec<Package>,
     upgrades: deps_upgrade::Upgrades,
 }
@@ -877,6 +894,7 @@ async fn run_group(
             branch: stale.clone(),
             title: None,
             tools: vec![],
+            requirement_only: vec![],
             packages: vec![],
             upgrades: Default::default(),
         };
@@ -930,6 +948,7 @@ async fn plan_group(
         branch: branch.to_string(),
         title: None,
         tools: claims.tools.clone(),
+        requirement_only: claims.requirement_only.clone(),
         packages: vec![],
         upgrades: Default::default(),
     };
@@ -961,6 +980,7 @@ async fn plan_group(
                 branch: split,
                 title: None,
                 tools: vec![],
+                requirement_only: vec![],
                 packages: vec![],
                 upgrades: Default::default(),
             });
@@ -1073,10 +1093,16 @@ async fn publish_job(
             }
             applies
         });
+    let requirement_only = job
+        .requirement_only
+        .iter()
+        .map(|tool| tool.parse::<ToolArg>())
+        .collect::<Result<Vec<_>>>()?;
     let upgrade = super::upgrade::Upgrade::for_group(super::upgrade::GroupUpgrade {
         exclude,
         bump: group.bump || group.pin,
         pin: group.pin,
+        requirement_only,
         minimum_release_age,
         skills: ctx.skills_group.as_deref() == Some(name),
         jobs: ctx.args.jobs,
@@ -1325,6 +1351,46 @@ mod tests {
         let claims = claim(&[("tools", &first), ("node", &node)], &universe());
         assert_eq!(claims[0].tools, ["aube", "python"]);
         assert_eq!(claims[1].tools, ["node"]);
+    }
+
+    #[test]
+    fn a_bump_group_and_a_refresh_group_each_take_a_tool() {
+        let major = group(
+            r#"
+            tools = ["node"]
+            bump = true
+            "#,
+        );
+        let tools = group(r#"tools = ["*"]"#);
+        let later = group(r#"tools = ["node"]"#);
+        let pinned = group(
+            r#"
+            tools = ["python"]
+            pin = true
+            "#,
+        );
+        // Declared first or not, the bump group changes node's requirement
+        // only, as the refresh group takes node too.
+        let claims = claim(
+            &[
+                ("major", &major),
+                ("tools", &tools),
+                ("later", &later),
+                ("pinned", &pinned),
+            ],
+            &universe(),
+        );
+        assert_eq!(claims[0].tools, ["node"]);
+        assert_eq!(claims[0].requirement_only, ["node"]);
+        assert_eq!(claims[1].tools, ["node", "aube", "python"]);
+        assert!(claims[1].requirement_only.is_empty());
+        // Each kind of group still takes a tool once.
+        assert!(claims[2].tools.is_empty());
+        assert_eq!(claims[3].tools, ["python"]);
+        assert_eq!(claims[3].requirement_only, ["python"]);
+        // Without a refresh group, the bump group takes every update.
+        let claims = claim(&[("major", &major)], &universe());
+        assert!(claims[0].requirement_only.is_empty());
     }
 
     #[test]
