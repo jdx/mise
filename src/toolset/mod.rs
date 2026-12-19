@@ -1169,16 +1169,17 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
     let mut installs_matching = HashMap::new();
     // Configs in one directory (`conf.d/*.toml`, `config.local.toml`) share a lockfile, so
     // excluding a config's lock must exclude the file, not just the config's own path.
-    // A unified monorepo lock also records pins of roots that are not checked out, so it is
-    // not excluded: only configs whose lock is the one beside them (the same with or without
-    // the monorepo root) are.
+    // A unified monorepo lock also records pins of roots that are not checked out, so a
+    // config under the monorepo root only excludes its own read, never the shared file.
     let monorepo_root = config.monorepo_lockfile_root();
     let excluded_lockfiles: HashSet<PathBuf> = exclude_locked_config_paths
         .iter()
-        .filter_map(|path| {
-            let own = lockfile_path_for_config(path, None).0;
-            (lockfile_path_for_config(path, monorepo_root.as_deref()).0 == own).then_some(own)
+        .filter(|path| {
+            monorepo_root
+                .as_ref()
+                .is_none_or(|root| !path.starts_with(root))
         })
+        .map(|path| lockfile_path_for_config(path, None).0)
         .collect();
     for (done, (path, cf)) in tracked.clone().into_iter().enumerate() {
         // Without the animated display each message is a separate log line, so
