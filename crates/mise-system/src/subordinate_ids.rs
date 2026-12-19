@@ -472,7 +472,7 @@ impl Defaults {
 }
 
 /// Run as root after every other account change in a plan that declares
-/// sub-IDs: give a user created in it the default range `useradd` would
+/// sub-IDs, even when one of them failed: give a user created in it the default range `useradd` would
 /// have given it for each kind in `kinds`. mise turned those defaults off
 /// for the `useradd` itself, so they could not take a range that another
 /// user in the plan declares. Like `useradd`, it skips a kind whose file is
@@ -482,6 +482,10 @@ pub fn apply_defaults(
     kinds: &[Kind],
     run_usermod: &dyn Fn(&[String]) -> Result<()>,
 ) -> Result<()> {
+    // A user whose `useradd` failed has nothing to give ranges to.
+    if mise_util::unix_accounts::user_by_name(user)?.is_none() {
+        return Ok(());
+    }
     let login_defs = std::fs::read_to_string("/etc/login.defs").unwrap_or_default();
     let mut args = vec![];
     for kind in kinds {

@@ -1607,8 +1607,20 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
                     result => result,
                 }
             }
-        })
-        .and_then(|()| linux_defaults.into_iter().try_for_each(AccountStep::run));
+        });
+    // Give the defaults even when a later action failed: the users created
+    // before it have none, and a later run would not add them, since mise
+    // does not manage ranges a user does not declare.
+    let defaults = linux_defaults
+        .into_iter()
+        .map(AccountStep::run)
+        .fold(Ok(()), Result::and);
+    let result = match (result, defaults) {
+        (Err(error), Err(defaults)) => Err(error.wrap_err(format!(
+            "giving new users default sub-IDs also failed: {defaults}"
+        ))),
+        (result, defaults) => result.and(defaults),
+    };
     if plan.platform == Platform::Macos {
         // Later parts of this run, such as files owned by a new account, look
         // the account up by name; do not let a cached miss answer them.
