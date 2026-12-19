@@ -16,14 +16,19 @@ use eyre::Result;
 /// copy stop the build. When the host has labeled the copy so it cannot be
 /// verified (macOS provenance, an SELinux label), the build makes a fresh
 /// copy at a new path instead, and the labeled one is never used. Requires a
-/// trusted flake on Linux or macOS. No hooks or result links are used.
+/// trusted flake on Linux or macOS. No hooks run, and no result link is made
+/// in the checkout unless --out-link names one.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
-    example("mise flake build", help = "Get the default package"),
+    example("mise nix build", help = "Get the default package"),
     example(
-        "mise flake build '.#zlib' --output dev",
+        "mise nix build '.#zlib' --output dev",
         help = "Get the development output"
+    ),
+    example(
+        "mise nix build -o result",
+        help = "Also link ./result to the built output"
     )
 )]
 pub(super) struct Build {
@@ -33,6 +38,11 @@ pub(super) struct Build {
     /// Select one output instead of the package’s default output
     #[usage(long, value_name = "NAME")]
     output: Option<String>,
+
+    /// Also make a symlink at PATH to the built output, replacing an
+    /// existing symlink there. Nothing else is ever replaced.
+    #[usage(short = 'o', long, value_name = "PATH")]
+    out_link: Option<std::path::PathBuf>,
 
     #[usage(flatten)]
     approvals: Approvals,
@@ -112,6 +122,9 @@ impl Build {
             self.approvals.into(),
         )
         .await?;
+        if let Some(link) = &self.out_link {
+            out_link(&path, link)?;
+        }
         miseprintln!("{}", path.display());
         Ok(())
     }
@@ -122,12 +135,81 @@ impl Build {
     }
 }
 
+/// Point `link` at `target`. Only an existing symlink is replaced, through a
+/// rename, so the link is never missing or half made.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn out_link(target: &std::path::Path, link: &std::path::Path) -> Result<()> {
+    use eyre::WrapErr;
+    let exists = |path: &std::path::Path| path.symlink_metadata().map(|meta| meta.is_symlink());
+    match exists(link) {
+        Ok(true) => {}
+        Ok(false) => eyre::bail!("{} exists and is not a symlink", link.display()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    let name = link
+        .file_name()
+        .ok_or_else(|| eyre::eyre!("{} names no file", link.display()))?;
+    let mut temp = name.to_owned();
+    temp.push(format!(".mise-link-{}", std::process::id()));
+    let temp = link.with_file_name(temp);
+    std::os::unix::fs::symlink(target, &temp)
+        .wrap_err_with(|| format!("linking {}", link.display()))?;
+    std::fs::rename(&temp, link).or_else(|err| {
+        let _ = std::fs::remove_file(&temp);
+        Err(err).wrap_err_with(|| format!("linking {}", link.display()))
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn out_link_replaces_only_a_symlink() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+    let link = dir.path().join("result");
+    out_link(&first, &link)?;
+    assert_eq!(std::fs::read_link(&link)?, first);
+    out_link(&second, &link)?;
+    assert_eq!(std::fs::read_link(&link)?, second);
+    let file = dir.path().join("file");
+    std::fs::write(&file, "kept")?;
+    assert!(out_link(&first, &file).is_err());
+    assert_eq!(std::fs::read_to_string(&file)?, "kept");
+    assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
+    Ok(())
+}
+
+#[test]
+fn out_link_is_opt_in() {
+    use crate::cli::{Cli, Commands};
+    for (argv, link) in [
+        (&["mise", "nix", "build"][..], None),
+        (
+            &["mise", "nix", "build", "-o", "result"][..],
+            Some("result"),
+        ),
+        (
+            &["mise", "nix", "build", "--out-link", "out"][..],
+            Some("out"),
+        ),
+    ] {
+        let argv = argv.iter().map(std::ffi::OsStr::new).collect::<Vec<_>>();
+        let Some(Commands::Nix(nix)) = Cli::parse_from_argv(&argv).unwrap().command else {
+            panic!("expected nix");
+        };
+        let super::Command::Build(args) = nix.command else {
+            panic!("expected build");
+        };
+        assert_eq!(args.out_link.as_deref(), link.map(std::path::Path::new));
+    }
+}
+
 #[test]
 fn explicit_go_vendor_flags() {
     use crate::cli::{Cli, Commands};
     let argv = [
         "mise",
-        "flake",
+        "nix",
         "build",
         ".#demo",
         "--go-vendor",
@@ -140,10 +222,10 @@ fn explicit_go_vendor_flags() {
         "example.org/lib@v1.1.0",
     ]
     .map(std::ffi::OsStr::new);
-    let Some(Commands::Flake(flake)) = Cli::parse_from_argv(&argv).unwrap().command else {
+    let Some(Commands::Nix(nix)) = Cli::parse_from_argv(&argv).unwrap().command else {
         panic!("expected flake");
     };
-    let super::Command::Build(args) = flake.command else {
+    let super::Command::Build(args) = nix.command else {
         panic!("expected build");
     };
     assert!(!args.approvals.no_build);
@@ -160,7 +242,7 @@ fn shallow_git_flags_preserve_independent_pins() {
     use crate::cli::{Cli, Commands};
     let argv = [
         "mise",
-        "flake",
+        "nix",
         "build",
         ".#demo",
         "--allow-shallow-git",
@@ -169,10 +251,10 @@ fn shallow_git_flags_preserve_independent_pins() {
         "root=a,url=e,rev=f,lastModified=2,narHash=g=",
     ]
     .map(std::ffi::OsStr::new);
-    let Some(Commands::Flake(flake)) = Cli::parse_from_argv(&argv).unwrap().command else {
+    let Some(Commands::Nix(nix)) = Cli::parse_from_argv(&argv).unwrap().command else {
         panic!("expected flake")
     };
-    let super::Command::Build(args) = flake.command else {
+    let super::Command::Build(args) = nix.command else {
         panic!("expected build")
     };
     assert_eq!(
@@ -191,7 +273,7 @@ fn reviewed_sum_option() {
     let digest = "a1".repeat(32);
     let argv = [
         "mise",
-        "flake",
+        "nix",
         "build",
         "--go-vendor",
         "vendor.drv",
@@ -201,10 +283,10 @@ fn reviewed_sum_option() {
         &digest,
     ]
     .map(std::ffi::OsStr::new);
-    let Some(Commands::Flake(flake)) = Cli::parse_from_argv(&argv).unwrap().command else {
+    let Some(Commands::Nix(nix)) = Cli::parse_from_argv(&argv).unwrap().command else {
         panic!("expected flake");
     };
-    let super::Command::Build(args) = flake.command else {
+    let super::Command::Build(args) = nix.command else {
         panic!("expected build")
     };
     assert_eq!(args.approvals.public_go_sum, [digest.as_str()]);

@@ -35,7 +35,7 @@ pub struct DevelopOptions {
 }
 
 /// Explicit public Go module approvals for the shell's inputs, as
-/// `mise flake build` takes them. A missing input that Nix fetches from
+/// `mise nix build` takes them. A missing input that Nix fetches from
 /// proxy.golang.org, such as a gomod2nix module, is only downloaded with one.
 /// Like the other options, they are never persisted: repeat them offline.
 #[derive(Clone, Debug, Default)]

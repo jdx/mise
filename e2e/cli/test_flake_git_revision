@@ -41,22 +41,22 @@ git add .
 git commit -qm 'initial tree'
 rev=$(git rev-parse HEAD)
 short=${rev:0:7}
-assert_contains "mise flake resolve ./sub" "clean-$rev-$short-1"
-assert_contains "mise flake resolve path:./sub" "local-source"
+assert_contains "mise nix eval ./sub" "clean-$rev-$short-1"
+assert_contains "mise nix eval path:./sub" "local-source"
 echo unrelated >untracked
-assert_contains "mise flake resolve ./sub" "clean-$rev-$short-1"
+assert_contains "mise nix eval ./sub" "clean-$rev-$short-1"
 
 # Neither a same-length worktree edit nor a staged edit may inherit HEAD's rev.
 printf 'changed\n' >lib/input
-assert_contains "mise flake resolve ./sub" "modified-$short-dirty"
+assert_contains "mise nix eval ./sub" "modified-$short-dirty"
 git add lib/input
-assert_contains "mise flake resolve ./sub" "modified-$short-dirty"
+assert_contains "mise nix eval ./sub" "modified-$short-dirty"
 git commit -qm 'updated tree'
 rev=$(git rev-parse HEAD)
 short=${rev:0:7}
-assert_contains "mise flake resolve ./sub" "clean-$rev-$short-2"
+assert_contains "mise nix eval ./sub" "clean-$rev-$short-2"
 ln -snf lib-file current
-assert_contains "mise flake resolve ./sub" "modified-$short-dirty"
+assert_contains "mise nix eval ./sub" "modified-$short-dirty"
 
 # Nix excludes submodule contents by default. Changes elsewhere still count.
 git restore current
@@ -84,23 +84,23 @@ git commit -qm "add submodule"
 rev=$(git rev-parse HEAD)
 short=${rev:0:7}
 echo ignored >vendor/lib/README
-assert_contains "mise flake resolve ." "empty-gitlink"
-assert_contains "mise flake resolve ./sub" "clean-$rev-$short-3"
+assert_contains "mise nix eval ." "empty-gitlink"
+assert_contains "mise nix eval ./sub" "clean-$rev-$short-3"
 git update-index --cacheinfo "160000,$rev,vendor/lib"
-assert_contains "mise flake resolve ./sub" "clean-$rev-$short-3"
+assert_contains "mise nix eval ./sub" "clean-$rev-$short-3"
 mv vendor ../unchecked-out
-assert_contains "mise flake resolve ./sub" "clean-$rev-$short-3"
+assert_contains "mise nix eval ./sub" "clean-$rev-$short-3"
 mkdir vendor
 echo replacement >vendor/lib
-assert_contains "mise flake resolve ." "empty-gitlink"
-assert_contains "mise flake resolve ./sub" "modified-$short-dirty"
+assert_contains "mise nix eval ." "empty-gitlink"
+assert_contains "mise nix eval ./sub" "modified-$short-dirty"
 mv vendor/lib ../replacement
 ln -s ../lib/input vendor/lib
-assert_contains "mise flake resolve ." "empty-gitlink"
-assert_contains "mise flake resolve ./sub" "modified-$short-dirty"
+assert_contains "mise nix eval ." "empty-gitlink"
+assert_contains "mise nix eval ./sub" "modified-$short-dirty"
 mv vendor ../replaced
 printf 'another\n' >lib/input
-assert_contains "mise flake resolve ./sub" "modified-$short-dirty"
+assert_contains "mise nix eval ./sub" "modified-$short-dirty"
 
 # A former submodule may have become a directory with a nested gitlink.
 # Its previous commit is absent from the parent repository.
@@ -112,7 +112,7 @@ short=$(git rev-parse --short=7 HEAD)
 git update-index --force-remove vendor
 git update-index --add --cacheinfo "160000,$rev,vendor/lib"
 mkdir -p vendor/lib
-assert_contains "mise flake resolve ./sub" "modified-$short-dirty"
+assert_contains "mise nix eval ./sub" "modified-$short-dirty"
 
 # A source without representable revision metadata is still usable.
 cd .. || exit
@@ -120,4 +120,4 @@ git init -q --object-format=sha256 sha256
 cp fixture sha256/flake.nix
 git -C sha256 add flake.nix
 git -C sha256 -c user.name=Test -c user.email=test@example.invalid commit -qm fixture
-assert_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD/sha256 mise flake resolve ./sha256" "local-source"
+assert_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD/sha256 mise nix eval ./sha256" "local-source"

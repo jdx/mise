@@ -90,20 +90,6 @@ pub(crate) struct Prune {
     #[usage(long)]
     pub system: bool,
 
-    /// Only reclaim unreferenced signed objects in dedicated, mise-managed Nix stores
-    ///
-    /// Requires experimental Nix support, a reliable clock and exclusive use by
-    /// registry-aware clients. Does not remove installed tools or flake data.
-    /// A first observation starts seven days of grace. Explicit runs remove
-    /// up to 32 objects per store. Use --dry-run to count unowned objects
-    /// before grace and batch limits, without advancing the timer.
-    ///
-    /// After Nix installs and tool removals, mise also checks eligible stores
-    /// it created, removing up to eight objects per store per day. Set
-    /// MISE_NIX_AUTO_GC=0 to disable automatic cleanup.
-    #[usage(long, conflicts = ["tools", "configs", "system", "dry_run_code", "monorepo"])]
-    pub nix_store: bool,
-
     /// Only delete unused tool versions
     #[usage(long)]
     pub tools: bool,
@@ -115,18 +101,6 @@ impl Prune {
     }
 
     pub(crate) async fn run(self) -> Result<()> {
-        if self.nix_store {
-            eyre::ensure!(
-                self.installed_tool.as_ref().is_none_or(Vec::is_empty),
-                "--nix-store does not accept tool names"
-            );
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            return crate::file::run_blocking(|| {
-                crate::backend::NixRoot::prune_store(self.dry_run)
-            });
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            eyre::bail!("Nix store cleanup requires Linux or macOS");
-        }
         if self.monorepo {
             eyre::bail!("--monorepo is not supported by mise prune yet");
         }

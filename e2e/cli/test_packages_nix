@@ -50,7 +50,7 @@ NIX
 echo '{"nodes":{"root":{}},"root":"root","version":7}' >flake.lock
 cp flake.nix saved.nix
 cp flake.lock saved-flake.lock
-assert_contains "mise flake resolve --dev-shell" "flake-only-shell"
+assert_contains "mise nix eval --dev-shell" "flake-only-shell"
 assert_fail "test -e mise.lock"
 cat >mise.toml <<'TOML'
 [packages]
@@ -103,7 +103,7 @@ echo '{"nodes":{"updated":{}},"root":"updated","version":7}' >flake.lock
 cp flake.lock saved-flake.lock
 assert_succeed "mise lock"
 assert_succeed "mise lock --check"
-assert_contains "mise flake resolve --dev-shell" "flake-only-shell"
+assert_contains "mise nix eval --dev-shell" "flake-only-shell"
 assert_fail_contains "mise pkg add --task build nix:Demo@wrong" "exact version"
 assert_succeed "cmp saved.toml mise.toml"
 assert_succeed "cmp saved.lock mise.lock"

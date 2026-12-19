@@ -2,7 +2,7 @@ use eyre::Result;
 
 /// [experimental] Run a trusted local flake app
 ///
-/// Like mise flake build, installs what the signed Nix cache has and builds a
+/// Like mise nix build, installs what the signed Nix cache has and builds a
 /// missing app in the sandbox, unless --no-build is given. Review the
 /// program first. By default the app runs with your permissions in the current
 /// directory. No shell hooks run. Repeat the approvals for offline use.
@@ -23,8 +23,8 @@ use eyre::Result;
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
-    example("mise flake run -- --version", help = "Run the default app"),
-    example("mise flake run '.#demo' -- --version", help = "Run a named app")
+    example("mise nix run -- --version", help = "Run the default app"),
+    example("mise nix run '.#demo' -- --version", help = "Run a named app")
 )]
 pub(super) struct Run {
     #[usage(flatten)]
@@ -69,7 +69,7 @@ fn local_app_permissions_end_at_double_dash() {
     use crate::cli::{Cli, Commands};
     let argv = [
         "mise",
-        "flake",
+        "nix",
         "run",
         ".#demo",
         "--no-build",
@@ -79,10 +79,10 @@ fn local_app_permissions_end_at_double_dash() {
         "--sandbox",
     ]
     .map(std::ffi::OsStr::new);
-    let Some(Commands::Flake(flake)) = Cli::parse_from_argv(&argv).unwrap().command else {
+    let Some(Commands::Nix(nix)) = Cli::parse_from_argv(&argv).unwrap().command else {
         panic!()
     };
-    let super::Command::Run(run) = flake.command else {
+    let super::Command::Run(run) = nix.command else {
         panic!()
     };
     assert!(run.approvals.no_build && !run.sandbox);

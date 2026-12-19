@@ -13,9 +13,9 @@ use crate::env::{PATH_KEY, WARN_ON_MISSING_REQUIRED_ENV};
 use crate::env_diff::EnvMap;
 use crate::install_context::InstallDependencyContext;
 use crate::path_env::PathEnv;
-use crate::toolset::{FlakeEnv, Toolset};
 use crate::toolset::env_cache::{CachedEnv, caller_values, compute_settings_hash, get_file_mtime};
 use crate::toolset::tool_request::ToolRequest;
+use crate::toolset::{FlakeEnv, Toolset};
 use crate::{dirs, env, file, github, parallel, uv};
 
 /// A tool's environment variable: name, value and the tool's backend id.

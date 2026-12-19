@@ -22,7 +22,7 @@
 # e.g. PROJECTS="16 18".
 #
 # It approves every dependency builder mise names (--build-dependency)
-# without review, and `flake run` executes the project's app on the host.
+# without review, and `nix run` executes the project's app on the host.
 # Only run it on trusted projects on a test machine.
 set -euo pipefail
 # A group-writable parent makes the private Nix root untrusted.
@@ -134,9 +134,9 @@ for id in $projects; do
 		mkdir -m 700 "$home"
 		IFS=: read -r verb installable command <<<"$selection"
 		case $verb in
-		develop) args=(flake develop "$installable" -- "${command:-true}") ;;
-		run) args=(flake run "$installable" -- --version) ;;
-		build) args=(flake build "$installable") ;;
+		develop) args=(nix dev "$installable" -- "${command:-true}") ;;
+		run) args=(nix run "$installable" -- --version) ;;
+		build) args=(nix build "$installable") ;;
 		esac
 		log=$base/logs/$n-$verb
 		# Missing inputs are built in the sandbox by default. Count the

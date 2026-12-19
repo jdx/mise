@@ -42,11 +42,6 @@ of them names.
 - **`--system`** — Delete unused versions from the system installs directory instead of your own
 
   A version is kept when a config file your user has loaded, such as the system config, still selects it, or when a process you can inspect runs from it. Config files of other users are not known. mise uses `sudo` when it cannot write to the directory. Implies `--tools`.
-- **`--nix-store`** — Only reclaim unreferenced signed objects in dedicated, mise-managed Nix stores
-
-  Requires experimental Nix support, a reliable clock and exclusive use by registry-aware clients. Does not remove installed tools or flake data. A first observation starts seven days of grace. Explicit runs remove up to 32 objects per store. Use --dry-run to count unowned objects before grace and batch limits, without advancing the timer.
-
-  After Nix installs and tool removals, mise also checks eligible stores it created, removing up to eight objects per store per day. Set MISE_NIX_AUTO_GC=0 to disable automatic cleanup.
 - **`--tools`** — Only delete unused tool versions
 - **`-h --help`** — Print help
 

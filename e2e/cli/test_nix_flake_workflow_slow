@@ -8,10 +8,10 @@ case $MISE_PLATFORM in
   linux-x64 | macos-arm64) ;;
   *) exit 0 ;;
 esac
-# flake develop runs in Bubblewrap. CI containers usually cannot create
+# mise nix dev runs in Bubblewrap. CI containers usually cannot create
 # its namespaces, so check that a sandbox starts, not only that it exists.
 if [[ $MISE_PLATFORM_OS == linux ]] && ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
-  echo "skipping: mise flake develop needs a working Bubblewrap sandbox"
+  echo "skipping: mise nix dev needs a working Bubblewrap sandbox"
   exit 0
 fi
 export MISE_EXPERIMENTAL=1
@@ -30,21 +30,21 @@ source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
 export MISE_TRUSTED_CONFIG_PATHS="$PWD"
 
 use_flake() {
-  assert_contains "mise flake develop -- jq --version" "jq-"
-  assert_contains "mise flake develop '.#ci' -- hello" "Hello, world!"
-  assert_contains "mise flake run -- --version" "hello"
-  assert_contains "mise flake run '.#jq' -- --version" "jq-"
-  assert_succeed 'test -x "$(mise flake build)/bin/hello"'
-  assert_succeed "test -x \"\$(mise flake build '.#tool')/bin/jq\""
+  assert_contains "mise nix dev -- jq --version" "jq-"
+  assert_contains "mise nix dev '.#ci' -- hello" "Hello, world!"
+  assert_contains "mise nix run -- --version" "hello"
+  assert_contains "mise nix run '.#jq' -- --version" "jq-"
+  assert_succeed 'test -x "$(mise nix build)/bin/hello"'
+  assert_succeed "test -x \"\$(mise nix build '.#tool')/bin/jq\""
 }
 
 use_flake
 # A shell input that only a local build can provide is built in the
 # sandbox by default: Bubblewrap on Linux, Seatbelt on macOS. With
 # --no-build it is named in the error instead.
-assert_fail_contains "mise flake develop --no-build '.#local' -- proj" "proj"
-assert_fail_contains "mise flake develop --no-build '.#local' -- proj" "missing from the signed cache"
-assert_contains "mise flake develop '.#local' -- proj" "proj"
+assert_fail_contains "mise nix dev --no-build '.#local' -- proj" "proj"
+assert_fail_contains "mise nix dev --no-build '.#local' -- proj" "missing from the signed cache"
+assert_contains "mise nix dev '.#local' -- proj" "proj"
 
 # The checkout is untouched: no config, lock, result link, cache or hook.
 assert_empty "git status --porcelain --ignored --untracked-files=all"
@@ -66,5 +66,8 @@ done
 export NO_PROXY='' no_proxy=''
 use_flake
 # The local build is reused offline.
-assert_contains "mise flake develop '.#local' -- proj" "proj"
+assert_contains "mise nix dev '.#local' -- proj" "proj"
+# A result link is made only with -o, and only where it names.
+assert_succeed "mise nix build -o ../result"
+assert_succeed "test -L ../result && test -x ../result/bin/hello"
 assert_empty "git status --porcelain --ignored --untracked-files=all"

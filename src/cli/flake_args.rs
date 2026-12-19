@@ -9,8 +9,8 @@ use std::sync::Arc;
 pub(crate) struct FlakeArgs {
     /// [experimental] Add a local flake's development shell to the environment
     ///
-    /// FLAKE is a local directory with an optional #name, as for `mise flake
-    /// develop`. Without a value, the nearest flake's default shell. Its
+    /// FLAKE is a local directory with an optional #name, as for `mise nix
+    /// dev`. Without a value, the nearest flake's default shell. Its
     /// stdenv setup runs once in a sandbox, and what it exports becomes a
     /// layer above the inherited environment and tools from global or parent
     /// configs, and below this project's tools and every [env]. The shell
@@ -143,5 +143,5 @@ pub(crate) async fn run_with_hook(
     crate::ui::ctrlc::exit_on_ctrl_c(false);
     let status = tokio::task::spawn_blocking(move || command.status()).await??;
     drop(runtime);
-    super::flake::exit_status(status)
+    super::nix::exit_status(status)
 }

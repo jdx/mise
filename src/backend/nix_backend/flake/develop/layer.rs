@@ -1,5 +1,5 @@
 //! A flake development shell as one layer of the mise environment, for
-//! `--flake`. The same steps as `mise flake develop` up to the command:
+//! `--flake`. The same steps as `mise nix dev` up to the command:
 //! evaluate, realize the inputs, then keep them in place on the host and
 //! capture what stdenv setup exports, in the sandbox, as data. The command
 //! runs on the host with that environment. Nothing here runs the hook.
@@ -37,7 +37,7 @@ impl FlakeLayer {
     }
 }
 
-/// Evaluate the selected shell, realize its inputs as `mise flake develop`
+/// Evaluate the selected shell, realize its inputs as `mise nix dev`
 /// does, keep them in place on the host and capture the environment setup
 /// leaves. Every step fails closed. Offline, only recorded inputs are used.
 /// With `hook`, the command runs the hook after [super::super::approve_hook]

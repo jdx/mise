@@ -53,13 +53,13 @@ cache.mkdir(mode=0o700, parents=True)
 PY
 
 cp flake.lock ../pins
-assert_contains "mise flake resolve path:." "cached-input"
+assert_contains "mise nix eval path:." "cached-input"
 archives=("$MISE_CACHE_DIR"/nix-inputs/*)
 archive=${archives[0]}
 printf 'corrupt' >>"$archive"
-assert_fail_contains "mise flake resolve path:." "SHA-256 mismatch"
+assert_fail_contains "mise nix eval path:." "SHA-256 mismatch"
 mv "$archive" ../bad-input
-assert_fail_contains "mise flake resolve path:." "missing locked flake input in offline mode"
+assert_fail_contains "mise nix eval path:." "missing locked flake input in offline mode"
 assert_succeed "cmp ../pins flake.lock"
 assert_fail "test -e mise.lock"
 
@@ -74,5 +74,5 @@ assert_contains "cat mise.lock" "nix:jq"
 assert_not_contains "cat mise.lock" "example/lib"
 assert_succeed "cmp ../pins flake.lock"
 cp mise.lock ../mise-pins
-assert_fail_contains "mise flake resolve path:." "missing locked flake input in offline mode"
+assert_fail_contains "mise nix eval path:." "missing locked flake input in offline mode"
 assert_succeed "cmp ../mise-pins mise.lock"

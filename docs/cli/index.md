@@ -155,9 +155,8 @@ Choose a command family below. Its page lists the available subcommands.
 ### Other commands
 
 - [`mise audit`](/cli/audit.html) — Check tool versions for known vulnerabilities
-- [`mise flake`](/cli/flake.html) — [experimental] Inspect, build or run a local flake without installing Nix
 - [`mise lsp`](/cli/lsp.html) — Run the language server for mise config files over stdin/stdout
-- [`mise nix`](/cli/nix.html) — [experimental] Manage the Nix store mise keeps for Nix tools
+- [`mise nix`](/cli/nix.html) — [experimental] Develop, build, run and inspect local flakes, and manage mise's Nix store
 - [`mise packages`](/cli/packages.html) — [experimental] Manage native libraries for a project or task
 - [`mise status`](/cli/status.html) — Summarize what mise sets up here
 

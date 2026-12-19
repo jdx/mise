@@ -68,7 +68,7 @@ pub(super) fn reusing<T>(
     if let Some(unfinished) = unfinished(root) {
         warn!(
             "kept development shell inputs may still be in use by an interrupted run \
-             ({}). Relocating for this run only. If no `mise flake develop` command \
+             ({}). Relocating for this run only. If no `mise nix dev` command \
              is still running, remove that file",
             unfinished.display()
         );

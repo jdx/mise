@@ -201,12 +201,12 @@ pub fn approve_hook(root: &Path, attribute: &str, hook: &str) -> Result<()> {
         Confirmation::Yes
     } else {
         prompt::confirm(format!(
-        "The shellHook of {path}#{attribute} runs on this host with your permissions, \
+            "The shellHook of {path}#{attribute} runs on this host with your permissions, \
          network and files ({lines} lines, sha256 {short}). Run it?",
-        path = style::epath(root),
-        lines = hook.lines().count(),
-        short = &digest[..12],
-    ))?
+            path = style::epath(root),
+            lines = hook.lines().count(),
+            short = &digest[..12],
+        ))?
     };
     ensure!(
         answer == Confirmation::Yes,

@@ -23,7 +23,7 @@ use eyre::Result;
 /// only substitute: a missing input then fails and is named.
 ///
 /// A missing input that Nix fetches from proxy.golang.org, such as a
-/// gomod2nix module, needs the same reviewed approval as mise flake build:
+/// gomod2nix module, needs the same reviewed approval as mise nix build:
 /// --public-go-module for each exact module version, or --public-go-sum for
 /// every module in the reviewed root go.sum. Repeat the approval offline.
 ///
@@ -59,26 +59,26 @@ use eyre::Result;
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
-    example("mise flake develop -- cc --version", help = "Use the default shell"),
-    example("mise flake develop '.#ci' -- jq --version", help = "Use the ci shell"),
+    example("mise nix dev -- cc --version", help = "Use the default shell"),
+    example("mise nix dev '.#ci' -- jq --version", help = "Use the ci shell"),
     example(
-        "mise flake develop --snapshot -- make test",
+        "mise nix dev --snapshot -- make test",
         help = "Run tests with disposable project files"
     ),
     example(
-        "mise flake develop --shell-hook '.#ci' -- cc --version",
+        "mise nix dev --shell-hook '.#ci' -- cc --version",
         help = "Run the reviewed ci hook first on Linux"
     ),
     example(
-        "mise flake develop --no-build -- cargo test",
+        "mise nix dev --no-build -- cargo test",
         help = "Use only inputs from the signed cache"
     ),
     example(
-        "mise flake develop --public-go-module github.com/pkg/errors@v0.9.1 -- go build",
+        "mise nix dev --public-go-module github.com/pkg/errors@v0.9.1 -- go build",
         help = "Allow one reviewed public Go module download"
     )
 )]
-pub(super) struct Develop {
+pub(super) struct Dev {
     #[usage(flatten)]
     source: super::Source,
 
@@ -124,7 +124,7 @@ pub(super) struct Develop {
     command: Vec<String>,
 }
 
-impl Develop {
+impl Dev {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) async fn run(self) -> Result<()> {
         let config = crate::config::Config::get().await?;
@@ -158,12 +158,12 @@ impl Develop {
 fn develop_options_require_flags_before_the_command() {
     use crate::cli::{Cli, Commands};
 
-    fn parse(args: &[&str]) -> Develop {
+    fn parse(args: &[&str]) -> Dev {
         let argv: Vec<_> = args.iter().map(std::ffi::OsStr::new).collect();
-        let Some(Commands::Flake(flake)) = Cli::parse_from_argv(&argv).unwrap().command else {
-            panic!("expected flake");
+        let Some(Commands::Nix(nix)) = Cli::parse_from_argv(&argv).unwrap().command else {
+            panic!("expected nix");
         };
-        let super::Command::Develop(develop) = flake.command else {
+        let super::Command::Dev(develop) = nix.command else {
             panic!("expected develop");
         };
         develop
@@ -171,8 +171,8 @@ fn develop_options_require_flags_before_the_command() {
 
     let default = parse(&[
         "mise",
-        "flake",
-        "develop",
+        "nix",
+        "dev",
         "--",
         "tool",
         "--shell-hook",
@@ -195,19 +195,24 @@ fn develop_options_require_flags_before_the_command() {
         ]
     );
 
-    let cached = parse(&["mise", "flake", "develop", "--no-build", "--", "tool"]);
+    // develop is the same command, as in jdix.
+    let alias = parse(&["mise", "nix", "develop", "--snapshot", "--", "tool"]);
+    assert!(alias.snapshot);
+    assert_eq!(alias.command, ["tool"]);
+
+    let cached = parse(&["mise", "nix", "dev", "--no-build", "--", "tool"]);
     assert!(cached.no_build);
     assert!(!default.no_build);
 
-    let copy = parse(&["mise", "flake", "develop", "--snapshot", "--", "tool"]);
+    let copy = parse(&["mise", "nix", "dev", "--snapshot", "--", "tool"]);
     assert!(copy.source.build_import.is_empty());
     assert!(copy.snapshot);
     assert!(!copy.shell_hook);
 
     let explicit = parse(&[
         "mise",
-        "flake",
-        "develop",
+        "nix",
+        "dev",
         "--shell-hook",
         "--snapshot",
         "--large-eval",
@@ -223,8 +228,8 @@ fn develop_options_require_flags_before_the_command() {
 
     let mixed = parse(&[
         "mise",
-        "flake",
-        "develop",
+        "nix",
+        "dev",
         "--with-packages",
         "--build-import",
         "/nix/store/00000000000000000000000000000000-generator.drv^dev",
@@ -233,7 +238,7 @@ fn develop_options_require_flags_before_the_command() {
     ]);
     assert!(mixed.with_packages);
     assert_eq!(mixed.source.build_import.len(), 1);
-    let plain = parse(&["mise", "flake", "develop", "--", "tool", "--with-packages"]);
+    let plain = parse(&["mise", "nix", "dev", "--", "tool", "--with-packages"]);
     assert!(!plain.with_packages);
     assert_eq!(plain.command, ["tool", "--with-packages"]);
     assert!(plain.public_go_module.is_empty() && plain.public_go_sum.is_empty());
@@ -243,12 +248,12 @@ fn develop_options_require_flags_before_the_command() {
 fn develop_takes_the_reviewed_go_approvals_of_build() {
     use crate::cli::{Cli, Commands};
 
-    fn parse(args: &[&str]) -> Option<Develop> {
+    fn parse(args: &[&str]) -> Option<Dev> {
         let argv: Vec<_> = args.iter().map(std::ffi::OsStr::new).collect();
-        let Some(Commands::Flake(flake)) = Cli::parse_from_argv(&argv).ok()?.command else {
-            panic!("expected flake");
+        let Some(Commands::Nix(nix)) = Cli::parse_from_argv(&argv).ok()?.command else {
+            panic!("expected nix");
         };
-        let super::Command::Develop(develop) = flake.command else {
+        let super::Command::Dev(develop) = nix.command else {
             panic!("expected develop");
         };
         Some(develop)
@@ -256,8 +261,8 @@ fn develop_takes_the_reviewed_go_approvals_of_build() {
 
     let modules = parse(&[
         "mise",
-        "flake",
-        "develop",
+        "nix",
+        "dev",
         "--public-go-module",
         "example.org/demo@v1.0.0",
         "--public-go-module",
@@ -276,16 +281,7 @@ fn develop_takes_the_reviewed_go_approvals_of_build() {
     assert_eq!(modules.command, ["go", "--public-go-module"]);
 
     let digest = "ab".repeat(32);
-    let sum = parse(&[
-        "mise",
-        "flake",
-        "develop",
-        "--public-go-sum",
-        &digest,
-        "--",
-        "go",
-    ])
-    .unwrap();
+    let sum = parse(&["mise", "nix", "dev", "--public-go-sum", &digest, "--", "go"]).unwrap();
     assert_eq!(sum.public_go_sum, std::slice::from_ref(&digest));
 
     for conflicting in [
@@ -303,7 +299,7 @@ fn develop_takes_the_reviewed_go_approvals_of_build() {
         ],
         &["--public-go-sum", &digest, "--public-go-sum", &digest],
     ] {
-        let mut argv = vec!["mise", "flake", "develop"];
+        let mut argv = vec!["mise", "nix", "dev"];
         argv.extend_from_slice(conflicting);
         argv.extend(["--", "go"]);
         assert!(parse(&argv).is_none(), "{conflicting:?}");

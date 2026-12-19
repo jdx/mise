@@ -28,14 +28,14 @@ cat >flake.nix <<NIX
 }
 NIX
 cp flake.nix ../original
-assert_contains "mise flake resolve" "implicit"
-assert_contains "mise flake resolve .#default" "explicit"
-assert_contains "mise flake resolve .#tools.demo" "nested"
-assert_contains "mise flake resolve '.#\"tools.demo\"'" "quoted"
-assert_contains "mise flake resolve .#.tools.demo" "top-level"
-assert_fail "mise flake resolve .#fail"
-assert_fail "mise flake resolve .#.outputs.tools.demo"
-assert_fail_contains "mise flake build --output missing" "defaultPackage.$system"
-assert_fail_contains "mise flake build .#default --output missing" "legacyPackages.$system.default"
+assert_contains "mise nix eval" "implicit"
+assert_contains "mise nix eval .#default" "explicit"
+assert_contains "mise nix eval .#tools.demo" "nested"
+assert_contains "mise nix eval '.#\"tools.demo\"'" "quoted"
+assert_contains "mise nix eval .#.tools.demo" "top-level"
+assert_fail "mise nix eval .#fail"
+assert_fail "mise nix eval .#.outputs.tools.demo"
+assert_fail_contains "mise nix build --output missing" "defaultPackage.$system"
+assert_fail_contains "mise nix build .#default --output missing" "legacyPackages.$system.default"
 assert_succeed "cmp ../original flake.nix"
 assert_fail "test -e mise.lock || test -e flake.lock || test -e mise.toml"

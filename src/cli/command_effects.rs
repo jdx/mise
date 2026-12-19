@@ -265,8 +265,7 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     // lets that template replace an existing config.
     ("edit", Destructive),
     ("env", Read),
-    ("flake", Read),
-    ("flake resolve", Read),
+    ("nix eval", Read),
     ("fmt", Write),
     ("generate", Read),
     // Deprecated spelling of `generate install-script`.
@@ -309,6 +308,8 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("lsp", Read),
     ("nix", Read),
     ("nix store", Read),
+    // Deletes unreferenced store objects; reinstalling downloads them again.
+    ("nix store gc", Destructive),
     // Moves a damaged object out of the store; the installs that link it
     // need a reinstall.
     ("nix store repair", Destructive),
@@ -496,14 +497,14 @@ pub(crate) const UNCLASSIFIED: &[(&str, &str)] = &[
     ("en", "starts an interactive shell"),
     ("exec", "runs an arbitrary command"),
     (
-        "flake develop",
+        "nix dev",
         "runs an arbitrary command in a flake development shell",
     ),
     (
-        "flake build",
+        "nix build",
         "can build missing packages in a sandbox unless --no-build",
     ),
-    ("flake run", "runs an application selected by a flake"),
+    ("nix run", "runs an application selected by a flake"),
     ("mcp", "serves tools that run tasks on request"),
     ("oci run", "runs an arbitrary command in a container"),
     ("run", "runs project tasks"),
@@ -581,7 +582,7 @@ mod tests {
         assert_eq!(cmd("uninstall").effect, Some(Destructive));
         assert_eq!(cmd("ls").effect, Some(Read));
         assert_eq!(cmd("use").effect, Some(Write));
-        assert_eq!(cmd("flake").subcommands["build"].effect, None);
+        assert_eq!(cmd("nix").subcommands["build"].effect, None);
         // Nested commands are reached too.
         assert_eq!(
             cmd("plugins").subcommands["uninstall"].effect,
@@ -594,8 +595,8 @@ mod tests {
         // Anything in UNCLASSIFIED must be left unset, not defaulted.
         assert_eq!(cmd("run").effect, None);
         assert_eq!(cmd("exec").effect, None);
-        assert_eq!(cmd("flake").subcommands["develop"].effect, None);
-        assert_eq!(cmd("flake").subcommands["run"].effect, None);
+        assert_eq!(cmd("nix").subcommands["dev"].effect, None);
+        assert_eq!(cmd("nix").subcommands["run"].effect, None);
     }
 
     /// A flag can raise what its command does, and these tables cannot say so: `annotate` walks

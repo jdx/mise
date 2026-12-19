@@ -36,11 +36,11 @@ cat >example/flake.lock <<'JSON'
 JSON
 git add .
 git commit -qm 'nested example'
-assert_contains "mise flake resolve ./example" "tracked-parent"
-assert_fail "mise flake resolve path:./example"
+assert_contains "mise nix eval ./example" "tracked-parent"
+assert_fail "mise nix eval path:./example"
 assert_empty "git status --porcelain"
 git rm -q --cached message
-assert_fail "mise flake resolve ./example"
+assert_fail "mise nix eval ./example"
 git restore --staged message
 
 # A submodule must already be checked out at the pinned Git commit.
@@ -65,11 +65,11 @@ NIX
 git add flake.nix .gitmodules
 git update-index --add --cacheinfo "160000,$(git -C lib rev-parse HEAD),lib"
 git commit -qm 'include submodule'
-assert_contains "mise flake resolve ." "pinned-library"
+assert_contains "mise nix eval ." "pinned-library"
 assert_empty "git status --porcelain"
 printf 'edited-library' >lib/name
-assert_fail_contains "mise flake resolve ." "verifying local Git submodules"
+assert_fail_contains "mise nix eval ." "verifying local Git submodules"
 assert "cat lib/name" "edited-library"
 mv lib ../absent
-assert_fail_contains "mise flake resolve ." "verifying local Git submodules"
+assert_fail_contains "mise nix eval ." "verifying local Git submodules"
 assert_succeed "test ! -e lib && test ! -e mise.lock && test ! -e example/mise.lock"

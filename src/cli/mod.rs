@@ -65,7 +65,6 @@ mod en;
 mod env;
 pub(crate) mod exec;
 mod external;
-mod flake;
 pub(crate) mod flake_args;
 mod fmt;
 mod generate;
@@ -365,7 +364,6 @@ pub(crate) enum Commands {
     En(en::En),
     Env(env::Env),
     Exec(exec::Exec),
-    Flake(flake::Flake),
     Fmt(fmt::Fmt),
     Generate(generate::Generate),
     Github(github::Github),
@@ -442,6 +440,7 @@ impl Commands {
             Self::Implode(cmd) => cmd.is_dry_run(),
             Self::Install(cmd) => cmd.is_dry_run(),
             Self::Lock(cmd) => cmd.dry_run,
+            Self::Nix(cmd) => cmd.is_dry_run(),
             Self::Packages(cmd) => cmd.is_dry_run(),
             Self::Prune(cmd) => cmd.is_dry_run(),
             Self::Run(cmd) => cmd.dry_run,
@@ -530,7 +529,7 @@ impl Commands {
                 | Self::Trust(_)
                 | Self::Untrust(_)
         ) && !matches!(self, Self::Lock(cmd) if cmd.check)
-            && !matches!(self, Self::Prune(cmd) if cmd.nix_store)
+            && !matches!(self, Self::Nix(cmd) if cmd.is_store_gc())
     }
 
     /// Whether running this command is the user's decision to run the project's code. Asking for
@@ -584,7 +583,6 @@ impl Commands {
             Self::En(cmd) => Box::pin(cmd.run()),
             Self::Env(cmd) => Box::pin(cmd.run()),
             Self::Exec(cmd) => Box::pin(cmd.run()),
-            Self::Flake(cmd) => Box::pin(cmd.run()),
             Self::Fmt(cmd) => Box::pin(async move { cmd.run() }),
             Self::Generate(cmd) => Box::pin(cmd.run()),
             Self::Github(cmd) => Box::pin(cmd.run()),
@@ -659,7 +657,7 @@ impl Commands {
 fn allows_cache_auto_prune(command: Option<&Commands>, dry_run_requested: bool) -> bool {
     !dry_run_requested
         && !matches!(command, Some(Commands::Cache(_) | Commands::Status(_)))
-        && !matches!(command, Some(Commands::Prune(cmd)) if cmd.nix_store)
+        && !matches!(command, Some(Commands::Nix(cmd)) if cmd.is_store_gc())
 }
 
 fn has_dry_run_flag(args: &[String], allow_short: bool) -> bool {
@@ -1474,9 +1472,11 @@ impl Cli {
     async fn get_command(self) -> Result<Commands> {
         if let Some(mut cmd) = self.command {
             // The root and subcommand parsers accept -n on opposite sides
-            // of "prune". Either form must prevent removal.
-            if let Commands::Prune(prune) = &mut cmd {
-                prune.dry_run |= self.dry_run;
+            // of "prune" and "nix store gc". Either form must prevent removal.
+            match &mut cmd {
+                Commands::Prune(prune) => prune.dry_run |= self.dry_run,
+                Commands::Nix(nix) => nix.inherit_dry_run(self.dry_run),
+                _ => {}
             }
             Ok(cmd)
         } else {
@@ -2312,16 +2312,18 @@ mod tests {
     #[tokio::test]
     async fn prune_inherits_root_preview() {
         for flag in ["--dry-run", "-n"] {
+            let cmd = parse_cli(&["mise", flag, "prune"])
+                .unwrap()
+                .get_command()
+                .await
+                .unwrap();
+            assert!(matches!(cmd, Commands::Prune(prune) if prune.dry_run));
             for args in [
-                vec!["mise", flag, "prune"],
-                vec!["mise", flag, "prune", "--nix-store"],
-                vec!["mise", "prune", "--nix-store", flag],
+                vec!["mise", flag, "nix", "store", "gc"],
+                vec!["mise", "nix", "store", "gc", flag],
             ] {
                 let cmd = parse_cli(&args).unwrap().get_command().await.unwrap();
-                assert!(
-                    matches!(cmd, Commands::Prune(prune) if prune.dry_run),
-                    "{args:?}"
-                );
+                assert!(cmd.is_dry_run(), "{args:?}");
             }
         }
     }
@@ -2329,9 +2331,10 @@ mod tests {
     #[test]
     fn nix_store_cleanup_is_explicit_and_skips_unrelated_pruning() {
         let cli = parse_cli(&["mise", "prune"]).unwrap();
-        assert!(matches!(cli.command, Some(Commands::Prune(cmd)) if !cmd.nix_store));
+        assert!(cli.command.unwrap().allows_tool_purgatory_auto_prune());
+        assert!(parse_cli(&["mise", "prune", "--nix-store"]).is_err());
         for dry in [false, true] {
-            let mut args = vec!["mise", "prune", "--nix-store"];
+            let mut args = vec!["mise", "nix", "store", "gc"];
             if dry {
                 args.push("--dry-run");
             }
@@ -2341,18 +2344,7 @@ mod tests {
             assert!(!command.allows_tool_purgatory_auto_prune());
             assert!(!allows_cache_auto_prune(Some(&command), false));
         }
-        for flag in [
-            "--tools",
-            "--configs",
-            "--system",
-            "--dry-run-code",
-            "--monorepo",
-        ] {
-            assert!(
-                parse_cli(&["mise", "prune", "--nix-store", flag]).is_err(),
-                "{flag}"
-            );
-        }
+        assert!(parse_cli(&["mise", "nix", "store", "gc", "jq"]).is_err());
     }
 
     #[test]

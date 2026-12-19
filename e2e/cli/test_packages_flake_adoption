@@ -25,7 +25,7 @@ echo '{"nodes":{"root":{"inputs":{}}},"root":"root","version":7}' >flake.lock
 cp flake.nix ../source
 cp flake.lock ../pins
 
-assert_succeed "mise flake resolve --dev-shell --json >../before"
+assert_succeed "mise nix eval --dev-shell --json >../before"
 assert_contains "cat ../before" "flake-only-shell"
 assert_succeed "mise x -- true"
 assert_fail "test -e mise.toml"
@@ -72,7 +72,7 @@ assert_succeed "cmp flake.nix ../source"
 assert_succeed "cmp flake.lock ../pins"
 assert_succeed "mise lock"
 cp mise.lock ../mise-pins
-assert_succeed "mise flake resolve --dev-shell --json >../after"
+assert_succeed "mise nix eval --dev-shell --json >../after"
 assert_succeed "cmp ../before ../after"
 assert_succeed "cmp mise.lock ../mise-pins"
 assert_succeed "cmp flake.lock ../pins"

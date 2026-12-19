@@ -11,14 +11,14 @@ use eyre::Result;
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
-    example("mise flake resolve '.#demo' --app", help = "Inspect an app"),
-    example("mise flake resolve", help = "Resolve the default package"),
+    example("mise nix eval '.#demo' --app", help = "Inspect an app"),
+    example("mise nix eval", help = "Resolve the default package"),
     example(
-        "mise flake resolve '.#ci' --dev-shell --json",
+        "mise nix eval '.#ci' --dev-shell --json",
         help = "Inspect a named development shell"
     )
 )]
-pub(super) struct Resolve {
+pub(super) struct Eval {
     #[usage(flatten)]
     source: super::Source,
 
@@ -42,7 +42,7 @@ pub(super) struct Resolve {
     json: bool,
 }
 
-impl Resolve {
+impl Eval {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) async fn run(self) -> Result<()> {
         use crate::backend::nix_flake::{Target, resolve};

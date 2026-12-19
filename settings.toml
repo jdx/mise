@@ -2548,8 +2548,8 @@ type = "Path"
 default = true
 description = "Build Nix flake outputs and dev shell inputs that the signed cache lacks."
 docs = """
-Requires `experimental = true`. Like Nix, `mise flake build`, `mise flake run`
-and `mise flake develop` install what the signed Nix cache has and build the
+Requires `experimental = true`. Like Nix, `mise nix build`, `mise nix run`
+and `mise nix dev` install what the signed Nix cache has and build the
 rest locally. Builds run with no network, credentials or home directory, in
 Bubblewrap on Linux and under Seatbelt on macOS. Uncached fixed outputs, such
 as source tarballs, are downloaded over HTTPS and checked against their

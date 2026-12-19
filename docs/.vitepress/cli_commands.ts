@@ -750,23 +750,6 @@ export const commands: { [key: string]: Command } = {
   exec: {
     hide: false,
   },
-  flake: {
-    hide: false,
-    subcommands: {
-      build: {
-        hide: false,
-      },
-      develop: {
-        hide: false,
-      },
-      resolve: {
-        hide: false,
-      },
-      run: {
-        hide: false,
-      },
-    },
-  },
   fmt: {
     hide: false,
   },
@@ -869,9 +852,24 @@ export const commands: { [key: string]: Command } = {
   nix: {
     hide: false,
     subcommands: {
+      build: {
+        hide: false,
+      },
+      dev: {
+        hide: false,
+      },
+      eval: {
+        hide: false,
+      },
+      run: {
+        hide: false,
+      },
       store: {
         hide: false,
         subcommands: {
+          gc: {
+            hide: false,
+          },
           repair: {
             hide: false,
           },

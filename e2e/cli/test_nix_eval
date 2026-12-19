@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+
+detect_platform
+case "$MISE_PLATFORM" in
+  linux-x64) system=x86_64-linux ;;
+  linux-arm64) system=aarch64-linux ;;
+  macos-x64) system=x86_64-darwin ;;
+  macos-arm64) system=aarch64-darwin ;;
+  *) exit 0 ;;
+esac
+require_cmd git
+export MISE_EXPERIMENTAL=1 MISE_OFFLINE=1 MISE_LOCKFILE=1
+chmod 700 "$HOME"
+export MISE_CACHE_DIR="$PWD/cache"
+mkdir -p repo/src
+cd repo
+git init -q
+cat >flake.nix <<'NIX'
+{
+  outputs = { self }:
+    let
+      pkg = name: derivation {
+        inherit name;
+        system = "HOST_SYSTEM";
+        builder = "/never-built";
+        shellHook = "touch hook-ran";
+      };
+    in {
+      apps.HOST_SYSTEM.default = {
+        type = "app";
+        program = "${pkg "starter"}/bin/start";
+      };
+      apps.HOST_SYSTEM.demo = {
+        type = "app";
+        program = "${pkg "demo"}/bin/demo";
+      };
+      apps.HOST_SYSTEM.bad = {
+        type = "app";
+        program = "/bin/false";
+      };
+      packages.HOST_SYSTEM.default = pkg "flake-tool";
+      packages.HOST_SYSTEM.other = pkg "other-tool";
+      packages.HOST_SYSTEM.headers = derivation {
+        name = "headers";
+        system = "HOST_SYSTEM";
+        builder = "/never-built";
+        outputs = [ "dev" ];
+      };
+      devShells.HOST_SYSTEM.default = pkg "default-shell";
+      devShells.HOST_SYSTEM.ci = pkg "ci-shell";
+    };
+}
+NIX
+sed "s/HOST_SYSTEM/$system/g" flake.nix >../fixture
+cp ../fixture flake.nix
+export MISE_TRUSTED_CONFIG_PATHS="" MISE_YES=0
+unset CI GITHUB_ACTIONS GITHUB_ACTION
+assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise nix eval" "not in the Git index"
+git add flake.nix
+assert_fail_contains "mise nix eval" "untrusted flake project"
+assert_fail_contains "mise nix build" "untrusted flake project"
+assert_fail_contains "mise nix build --no-build" "untrusted flake project"
+assert_fail_contains "mise nix run .#demo -- --flag" "untrusted flake project"
+assert_fail_contains "mise nix dev .#ci -- true" "untrusted flake project"
+if [[ $MISE_PLATFORM == linux-* ]]; then
+  assert_fail_contains "mise nix run .#demo --no-build -- --help" "untrusted flake project"
+  assert_fail_contains "mise nix run --sandbox --no-build .#demo" "untrusted flake project"
+  assert_fail_contains "mise nix dev --snapshot .#ci -- true" "untrusted flake project"
+  assert_fail_contains "mise nix dev --with-packages .#ci -- true" "untrusted flake project"
+fi
+assert_succeed "mise trust ."
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise nix eval" "experimental"
+assert_fail_contains "MISE_SAFE=1 mise nix eval" "safe mode"
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise nix run .#demo" "experimental"
+assert_fail_contains "MISE_SAFE=1 mise nix run .#demo" "safe mode"
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise nix build" "experimental"
+assert_fail_contains "MISE_SAFE=1 mise nix build" "safe mode"
+assert_fail_contains "MISE_SAFE=1 mise nix build --no-build" "safe mode"
+# Reach the checkout boundary check even under a group-writable umask.
+chmod 700 . ..
+assert_fail_contains "MISE_NIX_ROOT=$PWD/private mise nix build" "must be separate"
+assert_fail "test -e private"
+assert_fail_contains "mise nix build .#other --output dev" "Select --output"
+assert_fail_contains "cd src && mise nix build" "missing signed flake build receipt"
+assert_fail_contains "cd src && mise nix build --no-build" "missing signed flake build receipt"
+assert_fail_contains "mise nix build .#other --output out --no-build" "other-tool"
+if [[ $MISE_PLATFORM == linux-* ]]; then
+  assert_fail_contains "mise nix build .#headers" "missing signed flake build receipt"
+  assert_fail_contains "mise nix build .#headers --output dev" "missing signed flake build receipt"
+  assert_fail_contains "mise nix build --no-build --public-go-module example.org/lib@v1.2.3" "cannot be used with"
+  assert_fail_contains "mise nix build --public-go-module example.org/lib@latest" "invalid public Go module"
+  assert_fail_contains "mise nix build --public-go-module example.org/lib@v1.2.3 --public-go-module example.org/Other@v1.2.4" "missing signed flake build receipt"
+fi
+assert_fail "test -e result || test -L result"
+assert_fail "mise nix run .#bad"
+assert_fail_contains "cd src && mise nix run --no-build -- --flag" "missing signed flake app receipt"
+assert_fail_contains "mise nix run --no-build" "missing signed flake app receipt"
+if [[ $MISE_PLATFORM == linux-* ]]; then
+  assert_fail_contains "mise nix run --sandbox --no-build .#demo -- --help" "missing signed sandboxed app receipt"
+  assert_fail_contains "MISE_SAFE=1 mise nix run --sandbox" "safe mode"
+  assert_fail_contains "MISE_SAFE=1 mise nix run --no-build" "safe mode"
+  assert_fail_contains "MISE_SAFE=1 mise nix run --sandbox --no-build" "safe mode"
+  assert_fail_contains "mise nix run --sandbox .#demo -- --help" "no independent local build pin"
+  assert_fail_contains "mise nix run --sandbox .#demo -- --no-build" "no independent local build pin"
+else
+  assert_fail_contains "mise nix run --sandbox" "sandboxed Nix apps require Linux"
+fi
+# Local builds are the default on both platforms: offline, with nothing
+# built before, an app fails for want of a local pin. Arguments after --
+# belong to the app.
+assert_fail_contains "mise nix run .#demo -- --help" "missing signed flake build receipt"
+assert_fail_contains "mise nix run .#demo -- --no-build" "missing signed flake build receipt"
+assert_fail_contains "MISE_SAFE=1 mise nix dev . -- true" "safe mode"
+assert_fail_contains "MISE_SAFE=1 mise nix dev --snapshot -- true" "safe mode"
+assert_fail_contains "mise nix dev --snapshot --no-build -- true" "missing signed development shell receipt"
+# src exists on disk but has no tracked contents. Never silently mount the live checkout.
+assert_fail_contains "cd src && mise nix dev --snapshot .#ci -- true" "working directory is missing from the flake snapshot"
+assert_fail "mise nix dev --snapshot --"
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise nix dev . -- true" "experimental"
+assert_fail "mise nix dev .#missing -- true"
+# Shells take the reviewed Go approvals of builds, checked before evaluation.
+assert_fail_contains "mise nix dev --no-build --public-go-module example.org/lib@v1.2.3 -- true" "cannot be used with"
+assert_fail_contains "mise nix dev --public-go-module example.org/lib@latest -- true" "invalid public Go module"
+assert_fail_contains "mise nix dev --public-go-sum 00 -- true" "64 hex digits"
+assert_fail_contains "mise nix dev --no-build . -- true" "missing signed development shell receipt"
+assert_fail_contains "cd src && mise nix dev --no-build .#ci -- true" "missing signed development shell receipt"
+assert_fail_contains "cd src && mise nix dev --no-build -- jq --version" "missing signed development shell receipt"
+assert_fail "mise nix dev .#ci"
+assert_fail "mise nix dev --"
+if [[ $MISE_PLATFORM == macos-* ]]; then
+  assert_fail_contains "mise nix dev -- /bin/sh" "use an executable name"
+else
+  # Local builds are the default: offline, with nothing built before, the
+  # shell fails for want of a local pin rather than of a signed one.
+  assert_fail_contains "mise nix dev . -- true" "no independent local build pin"
+fi
+assert_contains "mise nix eval" "flake-tool"
+assert_contains "mise nix eval .#other" "other-tool"
+assert_contains "mise nix eval --app" "starter/bin/start"
+assert_contains "mise nix eval .#demo --app --json" "demo/bin/demo"
+assert_contains "mise nix eval .#other --app" "other-tool/bin/other-tool"
+assert_fail "mise nix eval .#bad --app"
+assert_fail "mise nix eval --app --dev-shell"
+assert_contains "mise nix eval --dev-shell" "default-shell"
+assert_contains "cd src && mise nix eval .#ci --dev-shell --json" "devShells.$system.ci"
+assert_fail "mise nix eval .#missing --dev-shell"
+assert_fail "test -e flake.lock"
+assert_fail "test -e mise.toml"
+assert_fail "test -e mise.lock"
+
+# A Git flake ignores an untracked lock. An explicit path source includes it.
+echo 'broken' >flake.lock
+assert_contains "mise nix eval" "flake-tool"
+assert_fail "mise nix eval path:."
+git add flake.lock
+assert_fail "mise nix eval"
+echo '{"version":7,"root":"root","nodes":{"root":{"inputs":{}}}}' >flake.lock
+cp flake.lock ../pins
+assert_succeed "mise nix eval .#ci --dev-shell >../before"
+printf '[tasks.test]\nrun = "echo ok"\n' >mise.toml
+assert_succeed "mise nix eval .#ci --dev-shell >../after"
+assert_fail_contains "mise nix build" "missing signed flake build receipt"
+if [[ $MISE_PLATFORM == linux-* ]]; then
+  assert_fail_contains "mise nix dev --with-packages .#ci -- true" "single trusted project"
+  assert_fail_contains "mise nix dev --with-packages --shell-hook .#ci -- true" "cannot be combined"
+  assert_fail_contains "mise nix dev --with-packages --snapshot .#ci -- true" "cannot be combined"
+  # Passing a flag to the command must not opt the shell into project packages.
+  assert_fail_contains "mise nix dev .#ci -- true --with-packages" "no independent local build pin"
+else
+  assert_fail_contains "mise nix dev --with-packages .#ci -- true" "requires Linux"
+fi
+assert_succeed "cmp ../before ../after"
+assert_succeed "cmp ../pins flake.lock"
+assert_succeed "cmp ../fixture flake.nix"
+assert_fail "test -e mise.lock"
+assert_fail "test -e hook-ran"
+
+# Locking a mise tool must not replace the flake pins or consult the network.
+printf '[tools]\nage = "latest"\n' >>mise.toml
+cat >mise.lock <<'TOML'
+lockfile_version = 2
+[[tools.age]]
+version = "1.4.0"
+backend = "aqua:FiloSottile/age"
+specifiers = ["latest"]
+TOML
+cp mise.lock ../mise-pins
+assert_succeed "mise nix eval .#ci --dev-shell >../with-tool"
+assert_succeed "cmp ../before ../with-tool"
+assert_succeed "cmp ../pins flake.lock"
+assert_succeed "cmp ../mise-pins mise.lock"
+assert_fail "test -e hook-ran"
+
+# A nested Git flake uses the lock beside it and the whole indexed source.
+mkdir -p nested/deeper
+echo '"from-parent"' >name.nix
+cat >nested/flake.nix <<'NIX'
+{
+  outputs = { self }: {
+    packages.HOST_SYSTEM.default = derivation {
+      name = import ../name.nix;
+      system = "HOST_SYSTEM";
+      builder = "/never-built";
+    };
+  };
+}
+NIX
+sed "s/HOST_SYSTEM/$system/g" nested/flake.nix >../nested-fixture
+cp ../nested-fixture nested/flake.nix
+cp ../pins nested/flake.lock
+git add name.nix nested/flake.nix nested/flake.lock
+echo 'invalid root lock' >flake.lock
+assert_contains "cd nested/deeper && mise nix eval" "from-parent"
+assert_contains "mise nix eval ./nested" "from-parent"
+assert_fail_contains "mise nix eval path:./nested" "untrusted flake project"
+assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD/nested mise nix eval path:./nested" "invalid virtual source path"
+assert_succeed "cmp ../pins nested/flake.lock"
+assert_succeed "cmp ../mise-pins mise.lock"
+assert_fail "test -e nested/mise.lock"
+
+# A flake can suggest caches, but it cannot authorize them. Only setting
+# names are suitable for diagnostics. Keep JSON on stdout machine-readable.
+cat >nested/flake.nix <<'NIX'
+{
+  nixConfig = {
+    extra-substituters = [ "https://untrusted-cache.invalid" ];
+    extra-trusted-public-keys = [ "untrusted-key.invalid:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" ];
+  };
+  outputs = { self }: {
+    packages.HOST_SYSTEM.default = derivation {
+      name = "local-only";
+      system = "HOST_SYSTEM";
+      builder = "/never-built";
+    };
+  };
+}
+NIX
+sed "s/HOST_SYSTEM/$system/g" nested/flake.nix >../hinted-flake
+cp ../hinted-flake nested/flake.nix
+assert_succeed "mise nix eval ./nested --json >../result.json 2>../ignored"
+assert_contains "cat ../ignored" "Ignored untrusted flake settings extra-substituters, extra-trusted-public-keys"
+assert_fail "grep -E 'untrusted-(cache|key)\.invalid' ../ignored ../result.json"
+assert_contains "cat ../result.json" "local-only"
+assert_fail "grep 'Ignored untrusted' ../result.json"
+assert_succeed "cmp ../pins nested/flake.lock"
+assert_succeed "cmp ../mise-pins mise.lock"
