@@ -1996,6 +1996,11 @@ Each entry takes:
   command then prints only the password. Without it the command prints
   `user:password`.
 
+For `pypi:` tools, a `basic` credential for the index's host is also given to uv,
+as the user name and password of the index URL in uv's environment, so a mirror
+set with [`pypi.registry_url`](#pypi.registry_url) works for installs and
+locks. uv cannot be given a bearer token this way.
+
 A command that fails or prints nothing sends no credential, and the request goes
 out as it would without one. A URL that names its own `user:password` keeps it.
 Only a global or system config file can set `http.credentials`; a project's

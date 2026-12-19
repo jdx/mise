@@ -13,6 +13,12 @@ use mise_settings::{HttpCredential, HttpCredentialScheme, Settings};
 use reqwest::header::HeaderValue;
 use url::Url;
 
+/// What a `http.credentials` entry resolved to, before it is a header.
+enum Secret {
+    Bearer(String),
+    Basic { login: String, password: String },
+}
+
 /// The `Authorization` header `http.credentials` configures for `url`, if it
 /// has an entry for the URL's host and the entry yields a secret.
 pub(crate) fn authorization(url: &Url) -> Option<HeaderValue> {
@@ -32,11 +38,55 @@ fn authorization_matching(url: &Url, exact_port: bool) -> Option<HeaderValue> {
     if url.password().is_some() {
         return None;
     }
+    let (key, secret) = secret(url, exact_port)?;
+    match secret {
+        // A bearer token is no one's login, so a URL that names a user is asking for that
+        // user's Basic login, which a bearer entry cannot supply.
+        Secret::Bearer(_) if !url.username().is_empty() => None,
+        Secret::Bearer(token) => bearer(&key, &token),
+        Secret::Basic { login, password } => netrc_authorization(url, &login, &password),
+    }
+}
+
+/// The HTTP Basic login `http.credentials` configures for `url`, for a tool
+/// that sends the request itself, such as uv given a package index. It is
+/// `None` where [`authorization`] would send nothing: no entry, a bearer
+/// credential (a child tool cannot be told to send one), a password already in the
+/// URL, a login for another user than the one the URL names, or a host whose
+/// credentials a project's config must not reach (safe mode, like a netrc login).
+pub fn basic_login(url: &Url) -> Option<(String, String)> {
+    if url.password().is_some() {
+        return None;
+    }
+    if crate::untrusted_hosts::netrc_denied(url) {
+        return None;
+    }
+    match secret(url, false)? {
+        // A URL that names a user takes the entry only for that user, as for a request of
+        // mise's own; the password completes the login the URL started.
+        (_, Secret::Basic { login, password })
+            if url.username().is_empty()
+                || urlencoding::decode(url.username()).ok().as_deref() == Some(login.as_str()) =>
+        {
+            Some((login, password))
+        }
+        (_, Secret::Basic { .. }) => None,
+        (key, Secret::Bearer(_)) => {
+            debug!(
+                "http.credentials for {key} is a bearer credential, which a child tool cannot be given; use scheme = \"basic\""
+            );
+            None
+        }
+    }
+}
+
+fn secret(url: &Url, exact_port: bool) -> Option<(String, Secret)> {
     let host = url.host_str()?;
     let settings = Settings::get();
     let credentials = settings.http.credentials.as_ref()?;
     let (key, credential) = find_entry(credentials, host, url.port_or_known_default(), exact_port)?;
-    resolve(key, credential, host, url)
+    let secret = resolve(key, credential, host, url)?;
+    Some((key.to_string(), secret))
 }
 
 /// The entry for `host`. A `host:port` key for the request's port comes first,
@@ -62,7 +112,7 @@ fn find_entry<'a>(
     }
 }
 
-fn resolve(key: &str, credential: &HttpCredential, host: &str, url: &Url) -> Option<HeaderValue> {
+fn resolve(key: &str, credential: &HttpCredential, host: &str, url: &Url) -> Option<Secret> {
     if credential.command.is_none() && !credential.git_credentials {
         warn_once!(
             "http.credentials for {key} sets neither `command` nor `git_credentials`, so mise sends it no credential"
@@ -75,16 +125,19 @@ fn resolve(key: &str, credential: &HttpCredential, host: &str, url: &Url) -> Opt
     if let Some(command) = &credential.command
         && let Some(output) = tokens::get_credential_command_token("http", command, key)
     {
-        return from_command(key, credential, &output, url);
+        return from_command(key, credential, output);
     }
     if credential.git_credentials
         && let Some(git) =
             tokens::get_git_credential("http", host, Some(url), url_username(url).as_deref())
     {
         return match credential.scheme.unwrap_or(HttpCredentialScheme::Basic) {
-            HttpCredentialScheme::Bearer => bearer(key, &git.password),
+            HttpCredentialScheme::Bearer => Some(Secret::Bearer(git.password)),
             HttpCredentialScheme::Basic => match git.username {
-                Some(username) => netrc_authorization(url, &username, &git.password),
+                Some(login) => Some(Secret::Basic {
+                    login,
+                    password: git.password,
+                }),
                 None => {
                     debug!("git credential fill for {key} returned no user name for HTTP Basic");
                     None
@@ -105,29 +158,27 @@ fn url_username(url: &Url) -> Option<String> {
         .map(|name| name.into_owned())
 }
 
-fn from_command(
-    key: &str,
-    credential: &HttpCredential,
-    output: &str,
-    url: &Url,
-) -> Option<HeaderValue> {
+fn from_command(key: &str, credential: &HttpCredential, output: String) -> Option<Secret> {
     match credential.scheme.unwrap_or(HttpCredentialScheme::Bearer) {
-        HttpCredentialScheme::Bearer => bearer(key, output),
-        HttpCredentialScheme::Basic => {
-            let (login, password) = match &credential.username {
-                Some(username) => (username.as_str(), output),
-                None => match output.split_once(':') {
-                    Some(pair) => pair,
-                    None => {
-                        warn_once!(
-                            "http.credentials command for {key} uses scheme = \"basic\", so it must print `user:password`, or set `username` and print only the password"
-                        );
-                        return None;
-                    }
-                },
-            };
-            netrc_authorization(url, login, password)
-        }
+        HttpCredentialScheme::Bearer => Some(Secret::Bearer(output)),
+        HttpCredentialScheme::Basic => match &credential.username {
+            Some(login) => Some(Secret::Basic {
+                login: login.clone(),
+                password: output,
+            }),
+            None => match output.split_once(':') {
+                Some((login, password)) => Some(Secret::Basic {
+                    login: login.to_string(),
+                    password: password.to_string(),
+                }),
+                None => {
+                    warn_once!(
+                        "http.credentials command for {key} uses scheme = \"basic\", so it must print `user:password`, or set `username` and print only the password"
+                    );
+                    None
+                }
+            },
+        },
     }
 }
 
@@ -314,6 +365,41 @@ mod command_tests {
         });
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn basic_login_is_for_basic_credentials_without_a_url_login() {
+        let basic = HttpCredential {
+            scheme: Some(HttpCredentialScheme::Basic),
+            ..command("printf alice:pw1")
+        };
+        with_credentials(
+            &[
+                ("login-basic.example.com", basic),
+                ("login-bearer.example.com", command("printf tok")),
+            ],
+            || {
+                let login = |url: &str| basic_login(&Url::parse(url).unwrap());
+                assert_eq!(
+                    login("https://login-basic.example.com/simple/"),
+                    Some(("alice".to_string(), "pw1".to_string()))
+                );
+                // another host, a bearer credential, and a URL with its own login
+                assert_eq!(login("https://other.example.com/simple/"), None);
+                assert_eq!(login("https://login-bearer.example.com/simple/"), None);
+                assert_eq!(login("https://bob@login-basic.example.com/simple/"), None);
+                assert_eq!(login("https://bob:x@login-basic.example.com/simple/"), None);
+                // a URL that names this entry's user gets its password
+                assert_eq!(
+                    login("https://alice@login-basic.example.com/simple/"),
+                    Some(("alice".to_string(), "pw1".to_string()))
+                );
+                // safe mode: a host a project named
+                crate::untrusted_hosts::deny_netrc_for_url("https://login-basic.example.com/x");
+                assert_eq!(login("https://login-basic.example.com/simple/"), None);
+            },
+        );
+    }
+
     #[test]
     fn a_same_host_port_rewrite_takes_the_entry_for_the_new_port() {
         with_credentials(
@@ -440,6 +526,20 @@ mod command_tests {
             );
             assert_eq!(header("http://rewritten.example.com/elsewhere"), None);
         });
+    }
+
+    #[test]
+    fn a_bearer_entry_is_not_sent_for_a_url_that_names_a_user() {
+        with_credentials(
+            &[("bearer-user.example.com", command("printf tok"))],
+            || {
+                assert_eq!(
+                    header("https://bearer-user.example.com/x").as_deref(),
+                    Some("Bearer tok")
+                );
+                assert_eq!(header("https://bob@bearer-user.example.com/x"), None);
+            },
+        );
     }
 
     /// A rewrite of the same host to another port: only an entry that names the port is sent,

@@ -65,7 +65,7 @@ pub mod gitlab;
 pub mod gpg;
 pub mod hash;
 pub mod http;
-mod http_credentials;
+pub mod http_credentials;
 pub mod ini_merge;
 pub mod inline_command;
 pub mod jobs;
