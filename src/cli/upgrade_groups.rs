@@ -1221,12 +1221,39 @@ async fn publish_job(
         bump: group.bump || group.pin,
         pin: group.pin,
         requirement_only,
-        minimum_release_age,
         skills: ctx.skills_group.as_deref() == Some(name),
         jobs: ctx.args.jobs,
         raw: ctx.args.raw,
     });
-    super::upgrade_pr::run(opts, Box::pin(upgrade.run_tools())).await
+    // The group's age applies below a tool's own minimum_release_age, not as
+    // --minimum-release-age does, which would override it. It is set only
+    // while the group's tools upgrade, not while the publisher reads the
+    // versions before and after, which may include tools of other groups.
+    let tools = async move {
+        let _age = minimum_release_age.map(GroupReleaseAge::set);
+        upgrade.run_tools().await
+    };
+    super::upgrade_pr::run(opts, Box::pin(tools)).await
+}
+
+/// The release age a group gives its tools while they upgrade, put back as
+/// it was when dropped.
+struct GroupReleaseAge {
+    previous: Option<String>,
+}
+
+impl GroupReleaseAge {
+    fn set(age: String) -> Self {
+        Self {
+            previous: crate::install_before::set_group_minimum_release_age(Some(age)),
+        }
+    }
+}
+
+impl Drop for GroupReleaseAge {
+    fn drop(&mut self) {
+        crate::install_before::set_group_minimum_release_age(self.previous.take());
+    }
 }
 
 /// Runs the group `name` in `dir` through a child mise, which reads that

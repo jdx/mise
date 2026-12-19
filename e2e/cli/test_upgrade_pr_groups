@@ -559,6 +559,33 @@ git push -q -f "$REMOTE" HEAD:main
 assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --group major 2>&1" "changed no config or lockfile"
 assert "cat .dummy-version" "1"
 
+# A tool's own minimum_release_age wins over its group's release age. The
+# dummy plugin dates no release, so mise names the cutoff it could not check
+# for each version it installs under one. sameage is the dummy plugin under another name.
+cp -RL "$MISE_DATA_DIR/plugins/dummy" "$MISE_DATA_DIR/plugins/sameage"
+cat >mise.toml <<'TOML'
+[tools]
+dummy = { version = "1.0.0", minimum_release_age = "0s" }
+sameage = "1.0.0"
+
+[upgrade_prs]
+minimum_release_age = "7d"
+
+[upgrade_prs.groups.tools]
+tools = ["*"]
+TOML
+mise lock
+sed 's/"1.0.0"/"1"/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+git add -A
+git commit -qm "release ages"
+git push -q -f "$REMOTE" HEAD:main
+out=$(mise upgrade --pr --group tools 2>&1)
+assert_contains "echo '$out'" "asdf:sameage@1.1.0 has no release date"
+assert_not_contains "echo '$out'" "asdf:dummy@1.1.0 has no release date"
+assert_contains "git -C \"$REMOTE\" show mise/upgrade-tools:mise.lock" 'version = "1.1.0"'
+assert_empty "git status --porcelain"
+
 # A group's dir must be in this repository: its pull request goes to it.
 git init -q other
 cat >>mise.toml <<'TOML'

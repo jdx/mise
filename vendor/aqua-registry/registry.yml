@@ -7571,6 +7571,24 @@ packages:
           - goos: windows
             format: zip
   - type: github_release
+    repo_owner: MustacheCase
+    repo_name: zanadir
+    description: "Open-source CI/CD security tool: finds the security checks your pipeline is missing, and the ones that can never fail the build. CLI, GitHub Action, Claude Code plugin and MCP server. GitHub Actions, GitLab CI and more"
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 0.14.1")
+        no_asset: true
+      - version_constraint: "true"
+        asset: zanadir_{{.Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
+  - type: github_release
     repo_owner: Myriad-Dreamin
     repo_name: tinymist
     description: Tinymist [ˈtaɪni mɪst] is an integrated language service for Typst [taɪpst]
@@ -40438,6 +40456,39 @@ packages:
         supported_envs:
           - darwin
           - amd64
+  - type: github_release
+    repo_owner: dspv
+    repo_name: caprock
+    description: Dashboard for Claude Code and other coding agents - live sessions and their cost
+    files:
+      - name: caprock
+      - name: caprock-hook
+      - name: caprock-pty-host
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("< 0.103.0")
+        asset: caprock_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        files:
+          - name: caprock
+          - name: caprock-hook
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
+      - version_constraint: "true"
+        asset: caprock_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
   - type: github_release
     repo_owner: dstotijn
     repo_name: hetty
