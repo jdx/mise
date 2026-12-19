@@ -759,80 +759,126 @@ fn run_tool(program: &str, args: &[&str]) -> Result<()> {
 /// Replaces `/etc/hosts` with `content`, so a failed write never leaves it half written.
 ///
 /// A regular file is replaced by a new one with the same owner and mode. `/etc/hosts` is often a
-/// bind mount, as in a container, which a rename cannot replace, and a link may point anywhere:
-/// those are written in place, after keeping a copy of the old content next to them.
+/// bind mount, as in a container, which a rename cannot replace, `/etc` may be read-only while
+/// the mount is not, and a link may point anywhere: those are written in place, after keeping a
+/// copy of the old content in `/etc/hosts.mise-bak`, or in a temporary file when `/etc` cannot
+/// hold one.
 #[cfg(target_os = "linux")]
 fn replace_hosts(path: &Path, content: &str) -> Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => Some(metadata),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => return Err(eyre!("cannot read {}: {err}", path.display())),
     };
-    if metadata.as_ref().is_none_or(|metadata| metadata.is_file()) {
-        let dir = path.parent().unwrap_or(Path::new("/"));
-        let mut temp = tempfile::Builder::new()
-            .prefix(".hosts.mise-")
-            .tempfile_in(dir)
-            .map_err(|err| eyre!("cannot write {}: {err}", path.display()))?;
-        let mode = metadata
-            .as_ref()
-            .map_or(0o644, |metadata| metadata.mode() & 0o7777);
-        let written = temp
-            .write_all(content.as_bytes())
-            .and_then(|()| {
-                temp.as_file()
-                    .set_permissions(std::fs::Permissions::from_mode(mode))
-            })
-            .and_then(|()| match &metadata {
-                Some(metadata) => std::os::unix::fs::fchown(
-                    temp.as_file(),
-                    Some(metadata.uid()),
-                    Some(metadata.gid()),
-                ),
-                None => Ok(()),
-            })
-            .and_then(|()| temp.as_file().sync_all());
-        written.map_err(|err| eyre!("cannot write {}: {err}", path.display()))?;
-        match temp.persist(path) {
-            Ok(_) => return Ok(()),
-            // a mount point, or another file system
-            Err(err)
-                if [nix::errno::Errno::EBUSY, nix::errno::Errno::EXDEV]
-                    .iter()
-                    .any(|errno| err.error.raw_os_error() == Some(*errno as i32)) => {}
-            Err(err) => return Err(eyre!("cannot replace {}: {}", path.display(), err.error)),
-        }
+    if metadata.as_ref().is_none_or(|metadata| metadata.is_file())
+        && replace_by_rename(path, metadata.as_ref(), content)?
+    {
+        return Ok(());
     }
-    let backup = path.with_file_name("hosts.mise-bak");
-    std::fs::copy(path, &backup).map_err(|err| {
-        eyre!(
-            "cannot copy {} to {}: {err}",
-            path.display(),
-            backup.display()
-        )
-    })?;
+    let backup = match std::fs::read(path) {
+        Ok(old) => Some(keep_backup(path, &old)?),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(eyre!("cannot read {}: {err}", path.display())),
+    };
     let written = std::fs::OpenOptions::new()
         .write(true)
+        .create(true)
         .truncate(true)
         .open(path)
         .and_then(|mut file| {
             file.write_all(content.as_bytes())?;
             file.sync_all()
         });
-    match written {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&backup);
+    match (written, backup) {
+        (Ok(()), backup) => {
+            if let Some(backup) = backup {
+                let _ = std::fs::remove_file(backup);
+            }
             Ok(())
         }
-        Err(err) => Err(eyre!(
+        (Err(err), Some(backup)) => Err(eyre!(
             "cannot write {}: {err}; its previous content is in {}",
             path.display(),
             backup.display()
         )),
+        (Err(err), None) => Err(eyre!("cannot write {}: {err}", path.display())),
     }
+}
+
+/// Writes `content` to a new file next to `path` and renames it over `path`. `false` when that
+/// cannot work here, so the caller writes in place: the directory is read-only, or `path` is a
+/// mount point or on another file system.
+#[cfg(target_os = "linux")]
+fn replace_by_rename(
+    path: &Path,
+    metadata: Option<&std::fs::Metadata>,
+    content: &str,
+) -> Result<bool> {
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir = path.parent().unwrap_or(Path::new("/"));
+    let mut temp = match tempfile::Builder::new()
+        .prefix(".hosts.mise-")
+        .tempfile_in(dir)
+    {
+        Ok(temp) => temp,
+        Err(err) => {
+            debug!("cannot replace {} by a rename: {err}", path.display());
+            return Ok(false);
+        }
+    };
+    let mode = metadata.map_or(0o644, |metadata| metadata.mode() & 0o7777);
+    let written = temp
+        .write_all(content.as_bytes())
+        .and_then(|()| {
+            temp.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(mode))
+        })
+        .and_then(|()| match metadata {
+            Some(metadata) => std::os::unix::fs::fchown(
+                temp.as_file(),
+                Some(metadata.uid()),
+                Some(metadata.gid()),
+            ),
+            None => Ok(()),
+        })
+        .and_then(|()| temp.as_file().sync_all());
+    written.map_err(|err| eyre!("cannot write {}: {err}", path.display()))?;
+    match temp.persist(path) {
+        Ok(_) => Ok(true),
+        Err(err)
+            if [nix::errno::Errno::EBUSY, nix::errno::Errno::EXDEV]
+                .iter()
+                .any(|errno| err.error.raw_os_error() == Some(*errno as i32)) =>
+        {
+            Ok(false)
+        }
+        Err(err) => Err(eyre!("cannot replace {}: {}", path.display(), err.error)),
+    }
+}
+
+/// Keeps `old`, the content of `path`, in `hosts.mise-bak` next to it, or in a new temporary file
+/// when that directory cannot hold it.
+#[cfg(target_os = "linux")]
+fn keep_backup(path: &Path, old: &[u8]) -> Result<std::path::PathBuf> {
+    let backup = path.with_file_name("hosts.mise-bak");
+    if std::fs::write(&backup, old).is_ok() {
+        return Ok(backup);
+    }
+    let mut temp = tempfile::Builder::new()
+        .prefix("hosts.mise-bak-")
+        .tempfile()
+        .map_err(|err| eyre!("cannot keep a copy of {}: {err}", path.display()))?;
+    std::io::Write::write_all(&mut temp, old)
+        .and_then(|()| temp.as_file().sync_all())
+        .map_err(|err| eyre!("cannot keep a copy of {}: {err}", path.display()))?;
+    let (_, backup) = temp
+        .keep()
+        .map_err(|err| eyre!("cannot keep a copy of {}: {}", path.display(), err.error))?;
+    Ok(backup)
 }
 
 #[cfg(test)]
@@ -1078,5 +1124,22 @@ mod tests {
             "127.0.1.1\telm\n"
         );
         assert!(!dir.path().join("hosts.mise-bak").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hosts_in_a_read_only_directory_is_written_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let etc = dir.path().join("etc");
+        std::fs::create_dir(&etc).unwrap();
+        let hosts = etc.join("hosts");
+        std::fs::write(&hosts, "127.0.0.1\tlocalhost\n").unwrap();
+        std::fs::set_permissions(&etc, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = replace_hosts(&hosts, "127.0.1.1\telm\n");
+        std::fs::set_permissions(&etc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        result.unwrap();
+        assert_eq!(std::fs::read_to_string(&hosts).unwrap(), "127.0.1.1\telm\n");
+        assert_eq!(std::fs::read_dir(&etc).unwrap().count(), 1);
     }
 }

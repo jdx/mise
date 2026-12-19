@@ -86,9 +86,9 @@ the name the machine already uses if you want no change on an existing machine.
 declared zone's file.
 
 mise replaces `/etc/hosts` with a new file, so a failed write leaves the old one
-in place. When `/etc/hosts` is a mount point, as in a container, or a link, mise
-writes it in place, and keeps the old content in `/etc/hosts.mise-bak` until the
-write succeeds.
+in place. When `/etc/hosts` is a mount point, as in a container, a link, or in a
+read-only `/etc`, mise writes it in place, and keeps the old content in
+`/etc/hosts.mise-bak`, or a temporary file, until the write succeeds.
 
 ::: tip Cloud images
 cloud-init sets the hostname from the provider's metadata on every boot unless
