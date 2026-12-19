@@ -258,8 +258,10 @@ These entries never create, replace, or remove the file:
 
 `notify` fires when mise changes the file's permissions.
 
-A mode change to a file you own runs as you. A declared `owner` or `group`, or
-a mode change to another user's file, runs as root. On Linux and macOS, the
+A mode change to a file you own runs as you, and so does a declared `owner` or
+`group` you can give the file yourself (see
+[How mise applies changes](#how-mise-applies-changes)). Any other declared
+`owner` or `group`, or a mode change to another user's file, runs as root. On Linux and macOS, the
 owner of a file can change its mode without `sudo` even when they cannot read
 it; other Unix systems may retry that change through `sudo`. Where root would
 cross an untrusted symlink, as described in
@@ -468,7 +470,9 @@ sets no bit only root may set (the sticky bit on a file, or setgid without a
 it that exists are already yours. So an entry such as
 `[bootstrap.files."~/.local/bin/tool"]` with `owner = "<you>"` applies without
 `sudo`, even with no terminal to ask for a password, while a file in `/etc`
-still asks for it. mise asks for `sudo` only when at least one change needs it.
+still asks for it. mise asks for `sudo` only when at least one change needs it,
+and when a change is known to need it, mise checks that `sudo` can run before it
+changes anything as you.
 If you cannot read a target or search one of its parent
 directories, mise inspects it through `sudo` too. File content reaches the
 elevated helper on standard input, never on its command line. Set

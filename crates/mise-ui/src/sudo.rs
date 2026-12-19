@@ -804,6 +804,12 @@ pub fn ensure_sudo_available(manual_cmd: &str) -> Result<()> {
     )
 }
 
+/// Fail now, before anything changes, if mise's privileged helper could not
+/// be elevated: the same check [`run_with_input`] makes when it starts it.
+pub fn ensure_helper_elevation_available() -> Result<()> {
+    ensure_stdin_elevation_available()
+}
+
 /// Like [`ensure_elevation_available`] for helpers that read their payload
 /// from stdin. The helper cannot be run on its own, so the hint is to rerun
 /// the mise command that needs it as root instead of printing its argv.

@@ -1468,6 +1468,18 @@ impl PrivilegedPlan {
     /// Apply the plan, as the current user until a change needs root, and the
     /// rest through the privileged helper.
     pub(crate) fn run(self) -> Result<()> {
+        // When a change is known to need root, find out whether sudo can run
+        // before changing anything as the user: a file written first and a
+        // refusal after it would leave the file changed without the services
+        // it notifies ever being told.
+        if !is_root() {
+            for action in &self.actions {
+                if action.requires_preemptive_elevation()? {
+                    crate::sudo::ensure_helper_elevation_available()?;
+                    break;
+                }
+            }
+        }
         let privileged_plan = self.apply_until_elevation_required()?;
         if privileged_plan.actions.is_empty() {
             return Ok(());
@@ -1873,8 +1885,8 @@ impl PrivilegedAction {
     fn requires_preemptive_elevation(&self) -> Result<bool> {
         match self {
             // An ownership change the current user cannot make goes to root
-            // before anything is created or replaced, rather than failing at
-            // set_metadata() partway through.
+            // before anything is created or replaced, rather than failing
+            // partway through when its metadata is set.
             Self::WriteFile {
                 path,
                 owner,
@@ -2826,9 +2838,12 @@ fn directory_change_needs_sudo(
         );
     };
     Ok(match (request.check_metadata, *kind) {
+        // Apply opens the directory for reading before changing it.
         (true, ManagedPathKind::Directory) => {
             !metadata_matches
-                && (ownership_needs_root()? || entry.is_none_or(|entry| entry.uid != uid))
+                && (ownership_needs_root()?
+                    || entry.is_none_or(|entry| entry.uid != uid)
+                    || nix::unistd::access(path, nix::unistd::AccessFlags::R_OK).is_err())
         }
         // Another entry type is replaced as root, or refused without replace.
         (true, _) => true,
@@ -3165,24 +3180,6 @@ fn lookup_group(name: &str) -> Result<Option<u32>> {
         .and_then(|group| usable_id(group.gid.as_raw())))
 }
 
-#[cfg(unix)]
-fn set_metadata(path: &Path, owner: Option<&str>, group: Option<&str>, mode: u32) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let uid = owner
-        .map(resolve_user)
-        .transpose()?
-        .map(nix::unistd::Uid::from_raw);
-    let gid = group
-        .map(resolve_group)
-        .transpose()?
-        .map(nix::unistd::Gid::from_raw);
-    nix::unistd::chown(path, uid, gid)?;
-    // chown may clear setuid/setgid bits, so apply the requested mode last.
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
-    Ok(())
-}
-
 #[cfg(not(unix))]
 fn set_metadata(
     _path: &Path,
@@ -3223,6 +3220,11 @@ fn write_file(
     // particular, a metadata permission error must leave the old path intact.
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     temporary.write_all(content)?;
+    // Through the descriptor, not the name: in a directory others can write,
+    // the name could be swapped for a symlink to another file of the user's.
+    #[cfg(unix)]
+    set_descriptor_metadata(temporary.as_file(), owner, group, Some(mode))?;
+    #[cfg(not(unix))]
     set_metadata(temporary.path(), owner, group, mode)?;
     temporary.as_file_mut().sync_all()?;
     match fs::symlink_metadata(path) {
@@ -4823,6 +4825,32 @@ mod tests {
         edit_block(&path, &block, "export A=1\n", None, None, None).unwrap();
         assert!(fs::read_to_string(&path).unwrap().contains("export A=1"));
         assert_eq!(fs::metadata(&path).unwrap().gid(), egid.as_raw());
+    }
+
+    /// Apply opens a directory for reading before changing its mode, so the
+    /// owner of a directory it cannot read needs sudo for that change.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_own_directory_mode_change_needs_sudo() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("unreadable");
+        fs::create_dir(&path).unwrap();
+        let mut request = directory(path.to_str().unwrap(), ManagedState::Present);
+        request.mode = 0o700;
+        for (current, needs_sudo) in [(0o300, true), (0o500, false)] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(current)).unwrap();
+            let mut directories = vec![request.clone()];
+            inspect_paths(&mut [], &mut directories).unwrap();
+            let plan = directories[0].plan().unwrap();
+            assert_eq!(plan.action, ResourceAction::Update, "{current:o}");
+            assert_eq!(plan.needs_sudo, needs_sudo, "{current:o}");
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     /// A change on a path at, inside, or above one that goes through sudo
