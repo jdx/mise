@@ -137,6 +137,79 @@ fn signed_group_replay_and_private_discovery() -> Result<()> {
         &client,
         |name| Ok(cache[name].as_slice()),
     )?;
+    // Both the dev and out roots must survive once the install guards drop.
+    use mise_pkg::nix::gc::{Entry, Inventory, Reason, Registry, RootKind};
+    let objects = outputs
+        .iter()
+        .map(|output| {
+            Ok(output
+                .resolve(&client, |key| Ok(cache[key].as_slice()))?
+                .remove(0))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let entries = objects
+        .iter()
+        .map(|object| Entry {
+            object,
+            unreferenced_since: None,
+        })
+        .collect::<Vec<_>>();
+    let inventory = Inventory {
+        entries: &entries,
+        roots: &[],
+        complete: true,
+    };
+    let registry = Registry::open(&parent.join("store"))?;
+    let snapshot = || registry.plan(&inventory, 1, 0);
+    let plan = snapshot()?;
+    assert_eq!(plan.objects.len(), 2);
+    for decision in plan.objects {
+        assert!(
+            decision
+                .reasons
+                .iter()
+                .any(|r| matches!(r, Reason::Root(root)
+            if root.kind == RootKind::Receipt && root.store_path == decision.object.store_path))
+        );
+    }
+    materialize(
+        &parent,
+        &parent.join("store"),
+        &group,
+        &outputs,
+        &client,
+        |_| -> io::Result<&[u8]> { panic!("warm group must not fetch") },
+    )?;
+    // A separate fixture has no other readers or damaged generations.
+    // Unpublish the trusted receipt durably before releasing its two owners.
+    let isolated = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let other = isolated.path().canonicalize()?;
+    let store = other.join("store");
+    materialize(&other, &store, &group, &outputs, &client, |key| {
+        Ok(cache[key].as_slice())
+    })?;
+    assert!(read(&other, &group)?.is_some());
+    let path = receipt_path(&other, &group)?;
+    let published: Receipt = serde_json::from_reader(File::open(&path)?)?;
+    let retirement = gc::Retirement::load(&published.root, &client)?.unwrap();
+    fs::rename(path, other.join("unpublished"))?;
+    gc::sync_dir(&other)?;
+    retirement.finish()?;
+    assert!(
+        Registry::open(&store)?
+            .plan(&inventory, 1, 0)?
+            .objects
+            .iter()
+            .all(|d| d.is_candidate())
+    );
+    for entry in walkdir::WalkDir::new(&other) {
+        let entry = entry?;
+        if entry.file_type().is_dir() {
+            fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o700))?;
+        }
+    }
     let mut env = mise_util::testing::EnvVarGuard::new();
     env.set("MISE_NIX_ROOT", &parent)
         .set("MISE_NIXPKGS_NAR_HASH", &sri)
@@ -242,6 +315,8 @@ fn signed_group_replay_and_private_discovery() -> Result<()> {
     assert_eq!(original, fs::read(&metadata)?);
     assert!(root.join("changed").is_file());
     install()?;
+    assert!(snapshot()?.objects.iter().all(|d| !d.is_candidate()));
+    assert!(root.join(gc::RECORD).is_file());
     let repaired = super::environment(&group, &requests)?;
     assert_ne!(repaired.pkg_config_dirs, environment.pkg_config_dirs);
     assert!(root.join("changed").is_file());
@@ -251,7 +326,23 @@ fn signed_group_replay_and_private_discovery() -> Result<()> {
     assert!(super::environment(&group, &requests).is_err());
     install()?;
     let receipt: Receipt = serde_json::from_slice(&fs::read(&metadata)?)?;
-    crate::file::remove_all(&receipt.root)?;
+    // A missing marker allows a fresh installation, but never authorizes
+    // reusing or deleting the old directory. A dangling symlink is foreign.
+    let lost = receipt.root.join(".mise-package");
+    fs::remove_file(&lost)?;
+    std::os::unix::fs::symlink("missing", &lost)?;
+    assert!(install().is_err());
+    assert!(lost.is_symlink());
+    fs::remove_file(&lost)?;
+    assert!(!installed(&group)?);
+    assert!(super::environment(&group, &requests).is_err());
+    install()?;
+    let fresh: Receipt = serde_json::from_slice(&fs::read(&metadata)?)?;
+    assert_ne!(fresh.root, receipt.root);
+    assert!(receipt.root.is_dir());
+    assert!(!lost.exists());
+    assert!(super::environment(&group, &requests).is_ok());
+    crate::file::remove_all(&fresh.root)?;
     assert!(super::environment(&group, &requests).is_err());
     install()?;
     assert!(super::environment(&group, &requests).is_ok());

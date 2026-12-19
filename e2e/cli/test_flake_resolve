@@ -52,27 +52,46 @@ unset CI GITHUB_ACTIONS GITHUB_ACTION
 assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise flake resolve" "not in the Git index"
 git add flake.nix
 assert_fail_contains "mise flake resolve" "untrusted flake project"
+assert_fail_contains "mise flake build" "untrusted flake project"
+assert_fail_contains "mise flake build --build-local" "untrusted flake project"
 assert_fail_contains "mise flake run .#demo -- --flag" "untrusted flake project"
-if [[ $MISE_PLATFORM == linux-* ]]; then
-  assert_fail_contains "mise flake develop .#ci -- true" "untrusted flake project"
-fi
+assert_fail_contains "mise flake develop .#ci -- true" "untrusted flake project"
 assert_succeed "mise trust ."
 assert_fail_contains "MISE_EXPERIMENTAL=0 mise flake resolve" "experimental"
 assert_fail_contains "MISE_SAFE=1 mise flake resolve" "safe mode"
 assert_fail_contains "MISE_EXPERIMENTAL=0 mise flake run .#demo" "experimental"
 assert_fail_contains "MISE_SAFE=1 mise flake run .#demo" "safe mode"
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise flake build" "experimental"
+assert_fail_contains "MISE_SAFE=1 mise flake build" "safe mode"
+assert_fail_contains "MISE_SAFE=1 mise flake build --build-local" "safe mode"
+# Reach the checkout boundary check even under a group-writable umask.
+chmod 700 . ..
+assert_fail_contains "MISE_NIX_ROOT=$PWD/private mise flake build" "must be separate"
+assert_fail "test -e private"
+assert_fail_contains "mise flake build .#other --output dev" "Select --output"
+assert_fail_contains "cd src && mise flake build" "missing signed flake build receipt"
+assert_fail_contains "cd src && mise flake build --build-local" "missing signed flake build receipt"
+assert_fail_contains "mise flake build .#other --output out" "other-tool"
+assert_fail "test -e result || test -L result"
 assert_fail "mise flake run .#bad"
 assert_fail_contains "cd src && mise flake run -- --flag" "missing signed flake app receipt"
 assert_fail_contains "mise flake run" "missing signed flake app receipt"
 if [[ $MISE_PLATFORM == linux-* ]]; then
-  assert_fail_contains "MISE_SAFE=1 mise flake develop . -- true" "safe mode"
-  assert_fail_contains "MISE_EXPERIMENTAL=0 mise flake develop . -- true" "experimental"
-  assert_fail "mise flake develop .#missing -- true"
-  assert_fail_contains "mise flake develop . -- true" "missing signed development shell receipt"
-  assert_fail_contains "cd src && mise flake develop .#ci -- true" "missing signed development shell receipt"
-  assert_fail_contains "cd src && mise flake develop -- jq --version" "missing signed development shell receipt"
-  assert_fail "mise flake develop .#ci"
-  assert_fail "mise flake develop --"
+  assert_fail_contains "mise flake run --sandbox .#demo -- --help" "missing signed sandboxed app receipt"
+  assert_fail_contains "MISE_SAFE=1 mise flake run --sandbox" "safe mode"
+else
+  assert_fail_contains "mise flake run --sandbox" "sandboxed Nix apps require Linux"
+fi
+assert_fail_contains "MISE_SAFE=1 mise flake develop . -- true" "safe mode"
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise flake develop . -- true" "experimental"
+assert_fail "mise flake develop .#missing -- true"
+assert_fail_contains "mise flake develop . -- true" "missing signed development shell receipt"
+assert_fail_contains "cd src && mise flake develop .#ci -- true" "missing signed development shell receipt"
+assert_fail_contains "cd src && mise flake develop -- jq --version" "missing signed development shell receipt"
+assert_fail "mise flake develop .#ci"
+assert_fail "mise flake develop --"
+if [[ $MISE_PLATFORM == macos-* ]]; then
+  assert_fail_contains "mise flake develop -- /bin/sh" "use an executable name"
 fi
 assert_contains "mise flake resolve" "flake-tool"
 assert_contains "mise flake resolve .#other" "other-tool"
@@ -99,6 +118,7 @@ cp flake.lock ../pins
 assert_succeed "mise flake resolve .#ci --dev-shell >../before"
 printf '[tasks.test]\nrun = "echo ok"\n' >mise.toml
 assert_succeed "mise flake resolve .#ci --dev-shell >../after"
+assert_fail_contains "mise flake build" "missing signed flake build receipt"
 assert_succeed "cmp ../before ../after"
 assert_succeed "cmp ../pins flake.lock"
 assert_succeed "cmp ../fixture flake.nix"

@@ -395,10 +395,16 @@ pub struct NixRoot {
 // A missing directory followed by ".." can turn recursive creation into
 // a write inside the checkout even when the final path is elsewhere.
 pub(super) fn outside_project(project: &Path, path: &Path) -> Result<bool> {
-    Ok(!path
-        .components()
-        .any(|c| c == std::path::Component::ParentDir)
-        && !NixStoreRemoval::contains(project, path)?)
+    // Resolve through the last ".." before allowing a missing suffix.
+    // The OS must follow symlinks here, not a lexical path normalizer.
+    if let Some(parent) = path
+        .ancestors()
+        .find(|ancestor| ancestor.components().next_back() == Some(std::path::Component::ParentDir))
+        && !parent.try_exists()?
+    {
+        return Ok(false);
+    }
+    Ok(!NixStoreRemoval::contains(project, path)?)
 }
 
 impl NixRoot {

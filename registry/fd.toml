@@ -1,4 +1,11 @@
-backends = ["aqua:sharkdp/fd", "cargo:fd-find"]
+backends = [
+  "aqua:sharkdp/fd",
+  "cargo:fd-find",
+  { full = "nix:fd", platforms = [
+    "linux-x64",
+    "macos-arm64",
+  ] },
+]
 description = "A simple, fast and user-friendly alternative to 'find'"
 test = { cmd = "fd --version", expected = "fd {{version}}" }
 version_order = "semver"

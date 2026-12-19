@@ -169,3 +169,25 @@ fn preview_checks_the_resolved_parent_without_creating_data() -> Result<()> {
     assert!(planned_data_root(&base.join("dangling/d"), limit).is_err());
     Ok(())
 }
+
+#[test]
+fn parent_components_must_resolve_before_creating_external_storage() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let project = root.join("project");
+    fs::create_dir_all(project.join("sub"))?;
+    symlink(project.join("sub"), root.join("alias"))?;
+
+    assert!(outside_project(&project, &project.join("../new/cache"))?);
+    assert!(outside_project(
+        &project,
+        &root.join("alias/../../external")
+    )?);
+    assert!(!outside_project(&project, &root.join("alias/../cache"))?);
+    assert!(!outside_project(
+        &project,
+        &project.join("missing/../../external")
+    )?);
+    assert!(!project.join("missing").exists());
+    Ok(())
+}

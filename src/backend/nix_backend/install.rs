@@ -1,12 +1,12 @@
 use super::catalog::Pin;
 use super::roots::{self, ID_LEN, private, validate_root};
-use super::{CACHE, Output};
+use super::{CACHE, Output, gc};
 use crate::config::{Settings, SettingsExt};
 use eyre::{Result, ensure, eyre};
 use futures_util::TryStreamExt;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -30,13 +30,12 @@ pub(super) fn download(client: &reqwest::Client, origin: &str, key: &str) -> io:
     }) {
         return Err(io::Error::other("invalid Nix binary cache key"));
     }
+    send(client.get(format!("{origin}/{key}")))
+}
+
+pub(super) fn send(request: reqwest::RequestBuilder) -> io::Result<Reader> {
     let response = tokio::runtime::Handle::current()
-        .block_on(
-            client
-                .get(format!("{origin}/{key}"))
-                .header("Accept-Encoding", "identity")
-                .send(),
-        )
+        .block_on(request.header("Accept-Encoding", "identity").send())
         .map_err(io::Error::other)?;
     if response.status() != reqwest::StatusCode::OK {
         return Err(io::Error::other(HttpStatus(response.status())));
@@ -45,14 +44,16 @@ pub(super) fn download(client: &reqwest::Client, origin: &str, key: &str) -> io:
     Ok(Box::new(SyncIoBridge::new(StreamReader::new(stream))))
 }
 
+pub(super) fn client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_gzip()
+        .no_zstd()
+        .timeout(Settings::get().http_download_timeout())
+}
+
 pub(super) fn client() -> Result<reqwest::Client> {
-    Ok(mise_tls::build_client(|| {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_gzip()
-            .no_zstd()
-            .timeout(Settings::get().http_download_timeout())
-    })?)
+    Ok(mise_tls::build_client(client_builder)?)
 }
 
 /// Fixed-origin binary cache transport for synchronous mise-pkg callbacks.
@@ -90,7 +91,8 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
     owner.persist(prefix.path().join(".owner"))?;
     // Transfer cleanup to the slot before materializing read-only files.
     // TempDir cannot reliably remove those on failure.
-    let payload = prefix.keep().join("r");
+    let prefix = prefix.keep();
+    let payload = prefix.join("r");
     fs::DirBuilder::new().mode(0o700).create(&payload)?;
     let cache = NixCache::new()?;
     // Only save metadata after verification. Recheck signatures and the
@@ -101,22 +103,23 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
         Err(e) => return Err(e.into()),
     };
-    let fetch = |key: &str| -> io::Result<Reader> {
-        if !key.ends_with(".narinfo") {
-            return cache.fetch(key);
-        }
-        if !infos.contains_key(key) {
-            let mut text = String::new();
-            cache.fetch(key)?.take(65537).read_to_string(&mut text)?;
-            infos.insert(key.to_owned(), text);
-        }
-        Ok(Box::new(Cursor::new(infos[key].clone())))
-    };
     let store = root.join("store");
     let client = Default::default();
+    let registry = gc::registry(&store)?;
+    let (path, indexed) = match &pin {
+        Pin::Indexed(pin) => {
+            pin.check_prefix(&payload)?;
+            (&pin.record().resolution.store_path, Some(pin.record()))
+        }
+        Pin::Native(tool) => (&tool.output().record().store_path, None),
+    };
+    let install = gc::install(&registry, &client, path, indexed, &mut infos, |key| {
+        cache.fetch(key)
+    })?;
+    let replay = |key: &str| gc::replay(&infos, key);
     let report = match pin {
-        Pin::Indexed(pin) => pin.install(&client, &store, &payload, fetch)?,
-        Pin::Native(tool) => tool.install(&client, &store, &payload, fetch)?,
+        Pin::Indexed(pin) => pin.install(&client, &store, &payload, replay)?,
+        Pin::Native(tool) => tool.install(&client, &store, &payload, replay)?,
     };
     let pending = tempfile::NamedTempFile::new_in(&root)?;
     serde_json::to_writer(&pending, &infos)?;
@@ -129,11 +132,21 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
     ensure!(bin.is_dir(), "Nix output has no bin directory");
     File::create_new(slot.join(".mise-nix-record"))?
         .write_all(super::catalog::receipt(&output.lock())?.as_bytes())?;
-    symlink(bin, slot.join("bin"))?;
-    Ok(())
+    gc::publish(&registry, &[install], &infos, &prefix, || {
+        symlink(bin, slot.join("bin"))?;
+        Ok(())
+    })
 }
 
 pub(super) fn check_uninstall(slot: &Path) -> Result<Option<PathBuf>> {
+    let prefix = owned_prefix(slot)?;
+    if let Some(path) = &prefix {
+        gc::Retirement::load(path, &Default::default())?;
+    }
+    Ok(prefix)
+}
+
+fn owned_prefix(slot: &Path) -> Result<Option<PathBuf>> {
     let prefix = match fs::read_link(slot.join(".mise-nix")) {
         Ok(path) => path,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -167,20 +180,27 @@ pub(super) fn check_uninstall(slot: &Path) -> Result<Option<PathBuf>> {
 }
 
 pub(super) fn uninstall(slot: &Path) -> Result<()> {
-    if let Some(prefix) = check_uninstall(slot)? {
-        remove_copy(&prefix)?;
+    if let Some(prefix) = owned_prefix(slot)? {
+        remove_copy(&prefix, &Default::default())?;
     }
     Ok(())
 }
 
 // Only called after check_prefix. Leave the ownership proof intact until
 // every payload entry (including any interrupted relocation) is gone.
-fn remove_copy(prefix: &Path) -> Result<()> {
+fn remove_copy(prefix: &Path, client: &mise_pkg::nix::Client) -> Result<()> {
+    let retirement = gc::Retirement::load(prefix, client)?;
     for entry in prefix.read_dir()? {
         let entry = entry?;
-        if entry.file_name() != ".owner" {
+        if entry.file_name() != ".owner" && entry.file_name() != gc::RECORD {
             crate::file::remove_all(entry.path())?;
         }
+    }
+    if let Some(retirement) = retirement {
+        // The slot link no longer resolves. Persist that fact first.
+        gc::sync_dir(prefix)?;
+        retirement.finish()?;
+        fs::remove_file(prefix.join(gc::RECORD))?;
     }
     fs::remove_file(prefix.join(".owner"))?;
     fs::remove_dir(prefix)?;
@@ -241,9 +261,135 @@ mod tests {
         assert!(check_prefix(root, &link, slot).is_err());
         assert!(prefix.exists());
         check_prefix(root, &prefix, slot)?;
-        remove_copy(&prefix)?;
+        remove_copy(&prefix, &Default::default())?;
         assert!(!prefix.exists());
         assert!(link.is_symlink());
+        Ok(())
+    }
+    #[test]
+    fn gc_receipts_survive_failed_publication_and_retire_only_the_owned_copy() -> Result<()> {
+        use base64::{Engine, prelude::BASE64_STANDARD};
+        use ed25519_dalek::{Signer, SigningKey};
+        use mise_pkg::nix::{
+            Client,
+            gc::{Entry, Inventory, Registry},
+        };
+        let temp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let parent = temp.path().canonicalize()?;
+        let store = parent.join("store");
+        let registry = gc::registry(&store)?;
+        let path = "/nix/store/00000000000000000000000000000000-example";
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let client = Client::new(&format!(
+            "test:{}",
+            BASE64_STANDARD.encode(key.verifying_key().to_bytes())
+        ))?;
+        let mut nar = Vec::new();
+        for token in [
+            "nix-archive-1",
+            "(",
+            "type",
+            "regular",
+            "contents",
+            "data",
+            ")",
+        ] {
+            nar.extend_from_slice(&(token.len() as u64).to_le_bytes());
+            nar.extend_from_slice(token.as_bytes());
+            nar.resize(nar.len().next_multiple_of(8), 0);
+        }
+        let hash = "sha256:1wqx8a5qs99r29xk5zqwq3gbm4f9ffq1g54wj3qwjckia6036l2m";
+        let size = nar.len();
+        let sig = key.sign(format!("1;{path};{hash};{size};").as_bytes());
+        let info = format!(
+            "StorePath: {path}\nURL: nar/{}.nar\nCompression: none\nFileHash: {hash}\nFileSize: {size}\nNarHash: {hash}\nNarSize: {size}\nReferences: \nSig: test:{}\n",
+            &hash[7..],
+            BASE64_STANDARD.encode(sig.to_bytes())
+        );
+        let object = client.resolve(path, |_| Ok(info.as_bytes()))?.remove(0);
+        let candidate = || -> Result<bool> {
+            let entries = [Entry {
+                object: &object,
+                unreferenced_since: None,
+            }];
+            let inventory = Inventory {
+                entries: &entries,
+                roots: &[],
+                complete: true,
+            };
+            Ok(Registry::open(&store)?.plan(&inventory, 1, 0)?.objects[0].is_candidate())
+        };
+        let slot = parent.join("slot");
+        let create = |name: &str, fail: bool| -> Result<PathBuf> {
+            let prefix = parent.join(name);
+            fs::DirBuilder::new().mode(0o700).create(&prefix)?;
+            fs::write(prefix.join(".owner"), slot.as_os_str().as_bytes())?;
+            fs::create_dir(prefix.join("r"))?;
+            let mut infos = gc::Infos::new();
+            let install = gc::install(&registry, &client, path, None, &mut infos, |key| {
+                Ok(if key.ends_with(".narinfo") {
+                    info.as_bytes()
+                } else {
+                    nar.as_slice()
+                })
+            })?;
+            gc::publish(&registry, &[install], &infos, &prefix, || {
+                assert!(!candidate()?);
+                ensure!(!fail, "slot already taken");
+                Ok(())
+            })?;
+            Ok(prefix)
+        };
+        assert!(
+            create("aa", true)
+                .unwrap_err()
+                .to_string()
+                .contains("slot already taken")
+        );
+        assert!(candidate()?);
+        let first = create("ab", false)?;
+        let second = create("cd", false)?;
+        let record = first.join(gc::RECORD);
+        let original = fs::read(&record)?;
+        fs::copy(second.join(gc::RECORD), &record)?;
+        assert!(remove_copy(&first, &client).is_err());
+        fs::write(&record, &original)?;
+        assert!(remove_copy(&first, &Client::default()).is_err());
+        assert!(first.join("r").exists());
+        check_prefix(&parent, &first, &slot)?;
+        remove_copy(&first, &client)?;
+        assert!(!candidate()?);
+        remove_copy(&second, &client)?;
+        assert!(candidate()?);
+        assert_eq!(
+            fs::read(store.join(path.strip_prefix("/nix/store/").unwrap()))?,
+            b"data"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gc_bootstrap_never_recreates_a_missing_store() -> Result<()> {
+        let root = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let store = root.path().join("store");
+        let lock = root.path().join(".mise-gc.lock");
+        let foreign = root.path().join("foreign");
+        fs::write(&foreign, "unrelated")?;
+        fs::hard_link(&foreign, &lock)?;
+        assert!(gc::registry(&store).is_err());
+        fs::remove_file(&lock)?;
+        std::thread::scope(|scope| {
+            let concurrent = scope.spawn(|| gc::registry(&store));
+            gc::registry(&store).unwrap();
+            concurrent.join().unwrap().unwrap();
+        });
+        fs::rename(&store, root.path().join("offline"))?;
+        assert!(gc::registry(&store).is_err());
+        assert!(!store.exists());
         Ok(())
     }
 }

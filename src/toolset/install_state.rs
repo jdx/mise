@@ -1099,7 +1099,7 @@ pub(crate) fn list_versions(short: &str) -> Vec<String> {
 /// others before they have a version link of their own. The result keeps the
 /// ordering rule everything here lists by.
 pub(crate) fn list_versions_for(ba: &BackendArg) -> Vec<String> {
-    let mut versions = list_versions(&ba.short);
+    let mut versions = list_versions(ba.install_short());
     let layout = crate::install_layout::resolver::installs_of(ba);
     if layout.is_empty() {
         return versions;
@@ -1154,7 +1154,7 @@ pub(crate) fn add_tool_version(ba: &BackendArg, install_path: &Path, version: &s
     } else {
         install_path.parent().map(Path::to_path_buf)
     };
-    let short = state_short(&ba.short).into_owned();
+    let short = state_short(ba.install_short()).into_owned();
     let full = state_short(&ba.full_without_opts()).into_owned();
     let explicit_backend = ba.records_explicit_backend();
     let opts = persistent_opts(ba);
@@ -1216,7 +1216,7 @@ pub(crate) fn add_tool_version(ba: &BackendArg, install_path: &Path, version: &s
         let scanned = if has_entry {
             None
         } else {
-            load_tool(&ba.short)
+            load_tool(ba.install_short())
         };
         let mut memo = INSTALL_STATE_TOOL_MEMO
             .lock()
@@ -1294,16 +1294,16 @@ pub(crate) fn write_backend_meta_to(ba: &BackendArg, path: &Path) -> Result<()> 
     let _lock = MANIFEST_LOCK.lock().expect("MANIFEST_LOCK lock failed");
     let mut manifest = read_manifest_from(path);
     let manifest_tool = ManifestTool {
-        short: state_short(&ba.short).into_owned(),
+        short: state_short(ba.install_short()).into_owned(),
         full: Some(full),
         explicit_backend: explicit,
         opts: opts_map,
     };
     manifest.insert(
-        crate::backend::tool_directory_name(&ba.short),
+        crate::backend::tool_directory_name(ba.install_short()),
         manifest_tool.clone(),
     );
-    if let Some(named) = credential_named_dir(&ba.short)
+    if let Some(named) = credential_named_dir(ba.install_short())
         && let Some(installs_dir) = path.parent()
         && installs_dir.join(&named).symlink_metadata().is_err()
     {
@@ -1311,7 +1311,7 @@ pub(crate) fn write_backend_meta_to(ba: &BackendArg, path: &Path) -> Result<()> 
     }
     write_manifest_to(path, &manifest)?;
     if let Some(installs_dir) = path.parent() {
-        let tool_manifest = tool_manifest_path(installs_dir, &ba.short);
+        let tool_manifest = tool_manifest_path(installs_dir, ba.install_short());
         if tool_manifest.parent().is_some_and(|p| p.exists()) {
             write_tool_manifest_to(&tool_manifest, &manifest_tool)?;
         }

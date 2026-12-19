@@ -1,3 +1,10 @@
-backends = ["aqua:sharkdp/hyperfine", "cargo:hyperfine"]
+backends = [
+  "aqua:sharkdp/hyperfine",
+  "cargo:hyperfine",
+  { full = "nix:hyperfine", platforms = [
+    "linux-x64",
+    "macos-arm64",
+  ] },
+]
 description = "A command-line benchmarking tool"
 version_order = "semver"

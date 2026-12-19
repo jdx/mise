@@ -122,7 +122,7 @@ pub(super) fn attach(
         }
     }
     let modified = commit.time()?.seconds.try_into()?;
-    let source = LargeSource::verify(snapshot.nar(), snapshot.nar_hash())?;
+    let source = snapshot.source()?;
     if replaced_gitlink || tree_id(&source, commit.id.kind(), &links)? != commit.tree_id()?.detach()
     {
         return Ok(snapshot.with_dirty_git_revision(&revision, modified)?);

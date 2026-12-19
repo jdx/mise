@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+
+export MISE_EXPERIMENTAL=1 MISE_OFFLINE=1
+assert_not_contains "mise registry jq" "nix:jq"
+export MISE_NIX_PREFER=1
+assert_not_contains "MISE_EXPERIMENTAL=0 mise registry jq" "nix:jq"
+assert_not_contains "MISE_DISABLE_BACKENDS=nix mise registry jq" "nix:jq"
+assert_not_contains "MISE_OS=windows MISE_ARCH=x64 mise registry jq" "nix:jq"
+assert_not_contains "MISE_OS=linux MISE_ARCH=arm64 mise registry jq" "nix:jq"
+assert_contains "MISE_OS=linux MISE_ARCH=x64 mise registry jq" "nix:jq aqua:jqlang/jq"
+assert_contains "MISE_OS=macos MISE_ARCH=arm64 mise registry fd" "nix:fd aqua:sharkdp/fd"
+assert "MISE_BACKENDS_JQ=github:jqlang/jq mise registry jq" "github:jqlang/jq"
+
+detect_platform
+if [[ $MISE_PLATFORM != linux-x64 && $MISE_PLATFORM != macos-arm64 ]]; then
+  exit 0
+fi
+# shellcheck source=e2e/fixtures/nixpkgs.sh
+source "$ROOT/e2e/fixtures/nixpkgs.sh"
+assert "mise latest jq" "1.8.2"
+assert "MISE_NIX_PREFER=0 mise latest nix:jq" "1.8.2"
+
+# Project settings opt in just like the environment variable. The chosen
+# backend is part of the lock even when a collaborator has other preferences.
+unset MISE_NIX_PREFER
+export MISE_LOCKFILE=1
+cat >mise.toml <<'TOML'
+[settings]
+nix.prefer = true
+[tools]
+jq = "1.8.2"
+TOML
+assert_succeed 'mise lock --platform linux-x64,macos-arm64'
+assert_contains 'cat mise.lock' 'backend = "nix:jq"'
+assert_contains 'cat mise.lock' 'nix_record = "nixpkgs-v1-sha256:'
+cp mise.lock original.lock
+printf '[tools]\njq = "1.8.2"\n' >mise.toml
+assert_succeed 'MISE_NIX_PREFER=0 mise lock --check'
+assert_succeed 'cmp original.lock mise.lock'
+
+# Never treat an Aqua version slot as a Nix installation, or vice versa.
+export MISE_INSTALLS_DIR="$PWD/isolated-installs"
+mkdir -p "$MISE_INSTALLS_DIR/jq/1.8.2/bin"
+assert_fail_contains "mise where jq@1.8.2" "not installed"
+mkdir -p "$MISE_INSTALLS_DIR/nix-jq/1.8.2/"{bin,.mise-nix}
+assert "mise where jq@1.8.2" "$MISE_INSTALLS_DIR/nix-jq/1.8.2"
+mv mise.lock nix.lock
+assert "mise where jq@1.8.2" "$MISE_INSTALLS_DIR/jq/1.8.2"
+assert "MISE_NIX_PREFER=1 mise where jq@1.8.2" "$MISE_INSTALLS_DIR/nix-jq/1.8.2"
+
+# A bare alias uses the same registry choice under its own config name.
+cat >mise.toml <<'TOML'
+[tool_alias]
+myjq = "jq"
+[tools]
+myjq = "1.8.2"
+TOML
+mkdir -p "$MISE_INSTALLS_DIR/myjq/1.8.2/bin"
+assert "MISE_NIX_PREFER=1 mise where myjq@1.8.2" "$MISE_INSTALLS_DIR/nix-jq/1.8.2"
+assert "MISE_NIX_PREFER=0 mise where myjq@1.8.2" "$MISE_INSTALLS_DIR/myjq/1.8.2"

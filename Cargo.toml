@@ -315,7 +315,7 @@ zipsign-api = { version = "0.3", optional = true }
 mise-pkg-index = { version = "0.0.2", git = "https://github.com/jdx/mise-pkg", rev = "dee1a1899d2de0100eaa8457196d71141c030c92" }
 mise-pkg-nix-build = { version = "0.0.2", git = "https://github.com/jdx/mise-pkg", rev = "dee1a1899d2de0100eaa8457196d71141c030c92" }
 mise-pkg-store = { version = "0.0.2", git = "https://github.com/jdx/mise-pkg", rev = "dee1a1899d2de0100eaa8457196d71141c030c92" }
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 tokio-util = { version = "0.7", features = ["io-util"] }
 
 [target.'cfg(unix)'.dependencies]
