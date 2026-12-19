@@ -145,7 +145,8 @@ terminal, ssh can still ask for the key's passphrase. A dry run shows step 2's
 plan and what would follow; the rest cannot be
 previewed until the account exists. `--initial-user` cannot be combined with
 `--adopt`, `--ask-sudo-password`, or `--sudo-askpass`, and `--only` or
-`--skip` must keep the `accounts` and `ssh` parts. Step 2 always uploads
+`--skip` must keep the `accounts` and `ssh` parts. mise picks the account for
+each step itself, so `ssh_options` and `--ssh-option` cannot set `User`. Step 2 always uploads
 mise for itself, whatever `remote_mise`, `bootstrap_command`, or
 `install_mise` say, since those would install it for `root`.
 

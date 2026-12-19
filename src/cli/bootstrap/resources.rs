@@ -44,7 +44,7 @@ pub(super) struct BootstrapAccountsApply {
     #[usage(long, short)]
     yes: bool,
 
-    /// Leave this user as it is, whatever `[bootstrap.users]` declares for it; repeat for more
+    /// Skip this user's `[bootstrap.users]` entry; repeat for more. Groups are still applied, so a group declared absent can still drop the user from it
     #[usage(long, value_name = "USER")]
     except_user: Vec<String>,
 }

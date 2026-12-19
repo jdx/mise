@@ -136,6 +136,21 @@ fn read(prompt: bool) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?)
 }
 
+/// Removes the file `$1` when it holds exactly `$2`, the grant mise wrote,
+/// and refuses (exit 3) to remove anything else; with `$3` set to `ours`,
+/// anything else is left without an error, for a grant that may never have
+/// been written. Run as root; the check and the removal are one step, so a file put there
+/// after mise looked is never removed unchecked.
+pub(crate) const REMOVE_SCRIPT: &str = r#"f=$1
+test -e "$f" || exit 0
+current=$(cat -- "$f" && echo x) || exit 1
+if test "$current" != "${2}x"; then
+  test "${3:-}" = ours && exit 0
+  echo "$f is not the grant mise wrote; leaving it" >&2
+  exit 3
+fi
+rm -f -- "$f""#;
+
 /// One line about what [`find`] found, for status output.
 pub fn describe(found: &Found) -> String {
     match found {
@@ -170,14 +185,21 @@ pub fn clean_up(dry_run: bool) -> Result<()> {
     warn!(
         "removing {PATH}, which a `mise bootstrap remote --initial-user` run left behind and which lets {user} sudo without a password"
     );
-    if std::fs::remove_file(PATH).is_err() {
-        mise_ui::sudo::run(
-            "rm",
-            &["-f".to_string(), "--".to_string(), PATH.to_string()],
-            &[],
-        )?;
+    // checked again as it is removed: a file someone put there since is kept
+    let args = ["-c", REMOVE_SCRIPT, "sh", PATH, &content(user)].map(String::from);
+    let status = if mise_ui::sudo::is_root() {
+        std::process::Command::new("sh").args(&args).status()?
+    } else {
+        mise_ui::sudo::output("sh", &args, &[])?.status
+    };
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(3) => {
+            warn!("{PATH} changed while mise was removing it; mise leaves it alone");
+            Ok(())
+        }
+        _ => eyre::bail!("could not remove {PATH} ({status})"),
     }
-    Ok(())
 }
 
 #[cfg(test)]

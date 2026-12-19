@@ -75,7 +75,25 @@ pub fn check(host: &RemoteHost, initial_user: &str) -> Result<()> {
             "--initial-user needs a plain account name as the host's user, got '{user}': letters, digits, `_`, `.` and `-`, starting with a letter or `_`"
         );
     }
+    // ssh keeps the first `User` it reads, so one in the options would log
+    // every step in as that account, whichever user the step means
+    if host.ssh_options.iter().any(|option| names_user(option)) {
+        bail!(
+            "--initial-user picks the account for each step itself, so [bootstrap.remote.hosts.{}] ssh_options and --ssh-option cannot set `User`",
+            host.name
+        );
+    }
     Ok(())
+}
+
+/// Whether an OpenSSH `-o` option sets `User`, as `User=x` or `User x`.
+fn names_user(option: &str) -> bool {
+    let key = option
+        .trim_start()
+        .split(|c: char| c == '=' || c.is_whitespace())
+        .next()
+        .unwrap_or_default();
+    key.eq_ignore_ascii_case("user")
 }
 
 /// A connection to `host` as `user` that shares nothing with another one:
@@ -147,19 +165,7 @@ visudo -c -q -f "$tmp" >&2
 # a link, unlike mv, never replaces a file someone else put there
 ln -- "$tmp" "$dir/mise-first-run" 2>/dev/null || { echo "$dir/mise-first-run already exists and is not mise's; mise leaves it alone, so move it aside and run again" >&2; exit 1; }"#;
 
-/// Removes the file `$1` when it holds exactly `$2`, the grant mise wrote,
-/// and refuses (exit 3) to remove anything else; with `$3` set to `ours`,
-/// anything else is left without an error, for a grant that may never have
-/// been written. Run as root.
-const REVOKE_SCRIPT: &str = r#"f=$1
-test -e "$f" || exit 0
-current=$(cat -- "$f" && echo x) || exit 1
-if test "$current" != "${2}x"; then
-  test "${3:-}" = ours && exit 0
-  echo "$f is not the grant mise wrote; leaving it" >&2
-  exit 3
-fi
-rm -f -- "$f""#;
+use crate::first_run_grant::REMOVE_SCRIPT as REVOKE_SCRIPT;
 
 /// Hand `host` over from `initial_user` to its inventory user; see the
 /// module documentation.
@@ -311,13 +317,32 @@ pub(crate) async fn hand_over(
                 initial.destination()
             );
         }
-        if verify
-            .output_async(&["sh", "-c", SUDO_CHECK_SCRIPT])
+        if let Ok(found) = verify
+            .output_async(&["sh", "-c", PROBE_SCRIPT, "sh", GRANT_PATH])
             .await
-            .is_ok()
         {
             info!("{}: {} can log in and sudo", host.name, host.destination());
-            return Ok(FirstRun::HandedOver { grant: None });
+            // as in the first probe: a grant an earlier run left may be the
+            // sudo it has, so this run keeps it and removes it at the end
+            let left = first_run_grant::grantee(&found) == Some(user);
+            return Ok(FirstRun::HandedOver {
+                grant: left.then_some(found),
+            });
+        }
+        // never take over a file someone else put there; a check before the
+        // grant step, which only marks the grant as this run's to remove
+        // once it starts writing
+        let existing = session
+            .output_async(&elevated(
+                is_root,
+                &["sh", "-c", r#"test -e "$1" || test -L "$1" && echo exists; exit 0"#, "sh", GRANT_PATH],
+            ))
+            .await?;
+        if existing.trim() == "exists" {
+            bail!(
+                "{GRANT_PATH} already exists and does not let {user} sudo; mise leaves it alone, so move it aside and run again. {} can still log in",
+                initial.destination()
+            );
         }
         info!(
             "{}: letting {user} sudo without a password for this run ({GRANT_PATH})",
@@ -432,6 +457,15 @@ mod tests {
         let error = check(&host(Some("root")), "root").unwrap_err().to_string();
         assert!(error.contains("is the host's own user"), "{error}");
         assert!(check(&host(Some("jdx")), "-oProxyCommand=x").is_err());
+        for option in ["User=root", "user root", " USER=root"] {
+            let mut overridden = host(Some("jdx"));
+            overridden.ssh_options = vec![option.to_string()];
+            let error = check(&overridden, "root").unwrap_err().to_string();
+            assert!(error.contains("cannot set `User`"), "{option}: {error}");
+        }
+        let mut other = host(Some("jdx"));
+        other.ssh_options = vec!["UserKnownHostsFile=/dev/null".to_string()];
+        assert!(check(&other, "root").is_ok());
     }
 
     #[test]

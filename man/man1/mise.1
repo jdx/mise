@@ -1897,7 +1897,7 @@ Show what would change without changing anything
 Skip the confirmation prompt
 .TP
 \fB\-\-except\-user\fR \fI<USER>\fR
-Leave this user as it is, whatever `[bootstrap.users]` declares for it; repeat for more
+Skip this user's `[bootstrap.users]` entry; repeat for more. Groups are still applied, so a group declared absent can still drop the user from it
 .TP
 \fB\-h, \-\-help\fR
 Print help

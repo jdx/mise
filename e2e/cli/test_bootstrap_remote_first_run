@@ -117,6 +117,8 @@ assert_fail "mise bootstrap remote box --initial-user starter --ask-sudo-passwor
 # The first run applies accounts and keys, so the selection has to keep them.
 assert_fail_contains "mise bootstrap remote box --initial-user starter --skip ssh --dry-run" "so --only and --skip must keep it"
 assert_fail_contains "mise bootstrap remote box --initial-user starter --only files --dry-run" "--initial-user applies the accounts part"
+# A `User` option would log every step in as that account.
+assert_fail_contains "mise bootstrap remote box --initial-user starter --ssh-option User=root --dry-run" 'cannot set `User`'
 assert_not_contains "cat $ssh_log 2>/dev/null || true" "box.test"
 
 # The dry run shows the first run's plan, as the initial account, and what
