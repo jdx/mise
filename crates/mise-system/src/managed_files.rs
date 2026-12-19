@@ -863,6 +863,21 @@ impl ManagedFileRequest {
             .with_needs_sudo(needs_sudo))
     }
 
+    fn batch_change(&self, plan: &ResourcePlan) -> Result<BatchChange> {
+        Ok(BatchChange {
+            path: self.path.clone(),
+            creates: plan.action == ResourceAction::Create,
+            creates_directory: false,
+            needs_sudo: plan.needs_sudo,
+            needs_sudo_in_new_directory: declared_identity_needs_privilege(
+                self.owner.as_deref(),
+                self.group.as_deref(),
+                self.mode,
+                false,
+            )?,
+        })
+    }
+
     fn inspection_request(&self) -> PrivilegedPathInspection {
         PrivilegedPathInspection {
             path: self.path.clone(),
@@ -1091,6 +1106,22 @@ impl ManagedDirectoryRequest {
             .with_needs_sudo(needs_sudo))
     }
 
+    fn batch_change(&self, plan: &ResourcePlan) -> Result<BatchChange> {
+        let creates = plan.action == ResourceAction::Create;
+        Ok(BatchChange {
+            path: self.path.clone(),
+            creates,
+            creates_directory: creates && self.state == ManagedState::Present,
+            needs_sudo: plan.needs_sudo,
+            needs_sudo_in_new_directory: declared_identity_needs_privilege(
+                self.owner.as_deref(),
+                self.group.as_deref(),
+                Some(self.mode),
+                true,
+            )?,
+        })
+    }
+
     fn inspection_request(&self) -> PrivilegedPathInspection {
         PrivilegedPathInspection {
             path: self.path.clone(),
@@ -1159,68 +1190,93 @@ impl ManagedDirectoryRequest {
 }
 
 impl PrivilegedPlan {
-    /// Apply actions as the current user, and return the ones left for the
-    /// privileged helper, in order: those that need root
-    /// (`requires_preemptive_elevation`, sent without a first attempt since
-    /// they could change something before a permission error), those the user
-    /// is refused, and those on a path at, inside, or above one of those,
-    /// which must run after it (see [`runs_with_sudo`]).
+    /// Apply actions as the current user until elevation is required. Actions
+    /// that could mutate state before reporting a permission error are sent to
+    /// the privileged helper without first attempting them. Everything from
+    /// that action on goes to the helper, in order, since a later action may
+    /// depend on it in ways its path does not show (a parent it creates, or a
+    /// symlinked spelling of one).
     fn apply_until_elevation_required(self) -> Result<Self> {
-        let mut deferred: Vec<PrivilegedAction> = vec![];
-        for action in self.actions {
-            let follows_deferred = action.path().is_some_and(|path| {
-                deferred
-                    .iter()
-                    .filter_map(PrivilegedAction::path)
-                    .any(|earlier| paths_overlap(path, earlier))
-            });
-            if follows_deferred || action.requires_preemptive_elevation()? {
-                deferred.push(action);
-                continue;
+        let mut actions = self.actions.into_iter();
+        while let Some(action) = actions.next() {
+            if action.requires_preemptive_elevation()? {
+                return Ok(Self {
+                    actions: std::iter::once(action).chain(actions).collect(),
+                });
             }
             match action.apply() {
                 Ok(()) => {}
-                Err(error) if is_permission_denied(&error) => deferred.push(action),
+                Err(error) if is_permission_denied(&error) => {
+                    return Ok(Self {
+                        actions: std::iter::once(action).chain(actions).collect(),
+                    });
+                }
                 Err(error) => return Err(error),
             }
         }
-        Ok(Self { actions: deferred })
+        Ok(Self::default())
     }
 }
 
-/// Whether two changed paths are the same or one contains the other, so the
-/// later change has to run after the earlier one.
-fn paths_overlap(a: &Path, b: &Path) -> bool {
-    a.starts_with(b) || b.starts_with(a)
+/// One change of a batch, as [`runs_with_sudo`] sees it.
+#[derive(Clone, Debug)]
+struct BatchChange {
+    path: PathBuf,
+    /// The change creates the path.
+    creates: bool,
+    /// The change creates a directory.
+    creates_directory: bool,
+    /// Whether the change needs sudo, judged by what is on disk now.
+    needs_sudo: bool,
+    /// Whether it needs sudo once its parent is a directory the user
+    /// created; see [`declared_identity_needs_privilege`].
+    needs_sudo_in_new_directory: bool,
 }
 
-/// Which of these changes, in apply order, go through sudo: each that needs it
-/// on its own, and each on a path at, inside, or above an earlier one that goes
-/// through sudo, which [`PrivilegedPlan::apply_until_elevation_required`] keeps
-/// after it in the privileged batch.
-fn runs_with_sudo<'a>(changes: impl IntoIterator<Item = (Option<&'a Path>, bool)>) -> Vec<bool> {
-    let mut elevated: Vec<&Path> = vec![];
+/// Which of one batch's changes, in apply order, go through sudo: the first
+/// that needs it and every change after it, which
+/// [`PrivilegedPlan::apply_until_elevation_required`] sends to the privileged
+/// helper with it. A change inside a directory an earlier change creates as
+/// the user is judged as apply will see it, with that directory in place.
+fn runs_with_sudo(changes: &[BatchChange]) -> Vec<bool> {
+    let mut created: Vec<&Path> = vec![];
+    let mut elevated = false;
     changes
-        .into_iter()
-        .map(|(path, needs_sudo)| {
-            let runs = needs_sudo
-                || path.is_some_and(|path| {
-                    elevated.iter().any(|earlier| paths_overlap(path, earlier))
-                });
-            if runs && let Some(path) = path {
-                elevated.push(path);
+        .iter()
+        .map(|change| {
+            let in_new_directory = change.creates
+                && created
+                    .iter()
+                    .any(|created| change.path != *created && change.path.starts_with(created));
+            elevated |= if in_new_directory {
+                change.needs_sudo_in_new_directory
+            } else {
+                change.needs_sudo
+            };
+            if !elevated && change.creates_directory {
+                created.push(&change.path);
             }
-            runs
+            elevated
         })
         .collect()
 }
 
+/// How the files and directories a plan describes are applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplyBatches {
+    /// All at once, as `mise bootstrap files apply` does.
+    One,
+    /// One batch per [`ManagedFilePhase`], as `mise bootstrap` does.
+    PerPhase,
+}
+
 /// The plans of `files` and `directories`, in that order, with each change
-/// marked that apply makes through sudo, counting the changes that follow an
-/// earlier one into the privileged batch (see [`runs_with_sudo`]).
+/// marked that apply makes through sudo, counting the changes that follow one
+/// into the privileged batch (see [`runs_with_sudo`]).
 pub fn plans(
     files: &[ManagedFileRequest],
     directories: &[ManagedDirectoryRequest],
+    batches: ApplyBatches,
 ) -> Result<(Vec<ResourcePlan>, Vec<ResourcePlan>)> {
     let mut file_plans = files
         .iter()
@@ -1230,41 +1286,60 @@ pub fn plans(
         .iter()
         .map(ManagedDirectoryRequest::plan)
         .collect::<Result<Vec<_>>>()?;
-    // Apply order: present directories from the top down, files, then absent
-    // directories from the bottom up.
-    let mut order = (0..directories.len())
-        .filter(|&index| directories[index].state == ManagedState::Present)
-        .collect::<Vec<_>>();
-    order.sort_by_key(|&index| directories[index].path.components().count());
-    let mut entries = order.into_iter().map(Err).collect::<Vec<_>>();
-    entries.extend((0..files.len()).map(Ok));
-    let mut absent = (0..directories.len())
-        .filter(|&index| directories[index].state == ManagedState::Absent)
-        .collect::<Vec<_>>();
-    absent.sort_by_key(|&index| std::cmp::Reverse(directories[index].path.components().count()));
-    entries.extend(absent.into_iter().map(Err));
-    let changes = entries
-        .iter()
-        .map(|entry| {
-            let (path, plan) = match *entry {
-                Ok(index) => (&files[index].path, &file_plans[index]),
-                Err(index) => (&directories[index].path, &directory_plans[index]),
-            };
-            plan.action
-                .is_change()
-                .then_some((Some(path.as_path()), plan.needs_sudo))
-        })
-        .collect::<Vec<_>>();
-    let runs = runs_with_sudo(changes.iter().flatten().copied());
-    let mut runs = runs.into_iter();
-    for (entry, change) in entries.iter().zip(&changes) {
-        if change.is_none() {
-            continue;
-        }
-        let needs_sudo = runs.next().unwrap_or_default();
-        match *entry {
-            Ok(index) => file_plans[index].needs_sudo = needs_sudo,
-            Err(index) => directory_plans[index].needs_sudo = needs_sudo,
+    let phases = match batches {
+        ApplyBatches::One => vec![None],
+        ApplyBatches::PerPhase => vec![
+            Some(ManagedFilePhase::PrePackages),
+            Some(ManagedFilePhase::PostPackages),
+        ],
+    };
+    for phase in phases {
+        let in_batch =
+            |entry_phase: ManagedFilePhase| phase.is_none_or(|phase| phase == entry_phase);
+        // Apply order: present directories from the top down, files, then
+        // absent directories from the bottom up.
+        let mut present = (0..directories.len())
+            .filter(|&index| {
+                directories[index].state == ManagedState::Present
+                    && in_batch(directories[index].phase)
+            })
+            .collect::<Vec<_>>();
+        present.sort_by_key(|&index| directories[index].path.components().count());
+        let mut absent = (0..directories.len())
+            .filter(|&index| {
+                directories[index].state == ManagedState::Absent
+                    && in_batch(directories[index].phase)
+            })
+            .collect::<Vec<_>>();
+        absent
+            .sort_by_key(|&index| std::cmp::Reverse(directories[index].path.components().count()));
+        let entries = present
+            .into_iter()
+            .map(Err)
+            .chain(
+                (0..files.len())
+                    .filter(|&index| in_batch(files[index].phase))
+                    .map(Ok),
+            )
+            .chain(absent.into_iter().map(Err))
+            .filter(|entry| match *entry {
+                Ok(index) => file_plans[index].action.is_change(),
+                Err(index) => directory_plans[index].action.is_change(),
+            })
+            .collect::<Vec<_>>();
+        let changes = entries
+            .iter()
+            .map(|entry| match *entry {
+                Ok(index) => files[index].batch_change(&file_plans[index]),
+                Err(index) => directories[index].batch_change(&directory_plans[index]),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let runs = runs_with_sudo(&changes);
+        for (entry, needs_sudo) in entries.into_iter().zip(runs) {
+            match entry {
+                Ok(index) => file_plans[index].needs_sudo = needs_sudo,
+                Err(index) => directory_plans[index].needs_sudo = needs_sudo,
+            }
         }
     }
     Ok((file_plans, directory_plans))
@@ -1352,7 +1427,7 @@ pub(crate) fn apply_labeled(
         }
         if let Some(action) = directory.operation()? {
             plan.actions.push(action);
-            needs_sudo.push(resource.needs_sudo);
+            needs_sudo.push(directory.batch_change(&resource)?);
             report
                 .notified_services
                 .notify_directory(&directory.path, &directory.notify);
@@ -1385,7 +1460,7 @@ pub(crate) fn apply_labeled(
         }
         if let Some(action) = file.operation()? {
             plan.actions.push(action);
-            needs_sudo.push(resource.needs_sudo);
+            needs_sudo.push(file.batch_change(&resource)?);
             report
                 .notified_services
                 .notify_file(&file.path, &file.notify);
@@ -1404,19 +1479,14 @@ pub(crate) fn apply_labeled(
         }
         if let Some(action) = directory.operation()? {
             plan.actions.push(action);
-            needs_sudo.push(resource.needs_sudo);
+            needs_sudo.push(directory.batch_change(&resource)?);
             report
                 .notified_services
                 .notify_directory(&directory.path, &directory.notify);
         }
     }
     if dry_run {
-        let needs_sudo = runs_with_sudo(
-            plan.actions
-                .iter()
-                .map(PrivilegedAction::path)
-                .zip(needs_sudo),
-        );
+        let needs_sudo = runs_with_sudo(&needs_sudo);
         for (action, needs_sudo) in plan.actions.iter().zip(needs_sudo) {
             let description = action.description();
             if needs_sudo && elevate {
@@ -1473,10 +1543,16 @@ impl PrivilegedPlan {
         // refusal after it would leave the file changed without the services
         // it notifies ever being told.
         if !is_root() {
+            let mut created = vec![];
             for action in &self.actions {
-                if action.requires_preemptive_elevation()? {
+                if action.requires_preemptive_elevation_after(&created)? {
                     crate::sudo::ensure_helper_elevation_available()?;
                     break;
+                }
+                if let PrivilegedAction::CreateDirectory { path, .. } = action
+                    && fs::symlink_metadata(path).is_err()
+                {
+                    created.push(path.clone());
                 }
             }
         }
@@ -1947,19 +2023,53 @@ impl PrivilegedAction {
         }
     }
 
-    /// The path the action changes, if it changes one.
-    fn path(&self) -> Option<&Path> {
-        match self {
-            Self::WriteFile { path, .. }
-            | Self::EditBlock { path, .. }
-            | Self::RemoveFile { path }
-            | Self::SetFileMetadata { path, .. }
-            | Self::CreateDirectory { path, .. }
-            | Self::RemoveDirectory { path, .. } => Some(path),
-            Self::WriteSystemPreferences { .. }
-            | Self::SetPower { .. }
-            | Self::SetSpotlightIndexing { .. } => None,
+    /// [`Self::requires_preemptive_elevation`] before the batch runs, where
+    /// `created` are the directories earlier actions create as the user: a
+    /// path inside one depends only on the identity it declares.
+    fn requires_preemptive_elevation_after(&self, created: &[PathBuf]) -> Result<bool> {
+        let declared = match self {
+            Self::WriteFile {
+                path,
+                owner,
+                group,
+                mode,
+                ..
+            } => Some((path, owner, group, Some(*mode), false)),
+            Self::EditBlock {
+                path,
+                owner,
+                group,
+                mode,
+                ..
+            }
+            | Self::SetFileMetadata {
+                path,
+                owner,
+                group,
+                mode,
+            } => Some((path, owner, group, *mode, false)),
+            Self::CreateDirectory {
+                path,
+                owner,
+                group,
+                mode,
+                ..
+            } => Some((path, owner, group, Some(*mode), true)),
+            _ => None,
+        };
+        if let Some((path, owner, group, mode, directory)) = declared
+            && created
+                .iter()
+                .any(|created| path != created && path.starts_with(created))
+        {
+            return declared_identity_needs_privilege(
+                owner.as_deref(),
+                group.as_deref(),
+                mode,
+                directory,
+            );
         }
+        self.requires_preemptive_elevation()
     }
 
     fn description(&self) -> String {
@@ -2035,6 +2145,35 @@ fn declared_ownership_needs_privilege(
     if owner.is_none() && group.is_none() {
         return Ok(false);
     }
+    if declared_identity_needs_privilege(owner, group, mode, directory)? {
+        return Ok(true);
+    }
+    let uid = nix::unistd::geteuid();
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.uid() != uid.as_raw() => return Ok(true),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return Ok(true),
+        Err(error) => return Err(error.into()),
+    }
+    Ok(nearest_existing_ancestor_owner(path)? != Some(uid.as_raw()))
+}
+
+/// The part of [`declared_ownership_needs_privilege`] that does not depend on
+/// what is on disk: whether the current user can give a path the declared
+/// owner, group and mode at all. It decides alone for a path inside a
+/// directory that apply creates as the user earlier in the same batch, which
+/// will be the user's.
+#[cfg(unix)]
+fn declared_identity_needs_privilege(
+    owner: Option<&str>,
+    group: Option<&str>,
+    mode: Option<u32>,
+    directory: bool,
+) -> Result<bool> {
+    if owner.is_none() && group.is_none() {
+        return Ok(false);
+    }
     let uid = nix::unistd::geteuid();
     if uid.is_root() {
         return Ok(true);
@@ -2057,22 +2196,22 @@ fn declared_ownership_needs_privilege(
             return Ok(true);
         }
     }
-    if mode.is_some_and(|mode| mode_needs_privilege(mode, directory, group.is_some())) {
-        return Ok(true);
-    }
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.uid() != uid.as_raw() => return Ok(true),
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return Ok(true),
-        Err(error) => return Err(error.into()),
-    }
-    Ok(nearest_existing_ancestor_owner(path)? != Some(uid.as_raw()))
+    Ok(mode.is_some_and(|mode| mode_needs_privilege(mode, directory, group.is_some())))
 }
 
 #[cfg(not(unix))]
 fn declared_ownership_needs_privilege(
     _path: &Path,
+    owner: Option<&str>,
+    group: Option<&str>,
+    _mode: Option<u32>,
+    _directory: bool,
+) -> Result<bool> {
+    Ok(owner.is_some() || group.is_some())
+}
+
+#[cfg(not(unix))]
+fn declared_identity_needs_privilege(
     owner: Option<&str>,
     group: Option<&str>,
     _mode: Option<u32>,
@@ -3359,17 +3498,36 @@ fn read_file_for_edit(path: &Path) -> Result<Option<(String, EntryMetadata)>> {
     use std::io::Read;
 
     if !runs_as_root() {
-        let metadata = match fs::symlink_metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
+        // Read through one no-follow descriptor, so the file cannot be
+        // swapped for a symlink to another of the user's files between the
+        // check and the read.
+        let file = match nix::fcntl::open(
+            path,
+            OFlag::O_RDONLY
+                | OFlag::O_NOFOLLOW
+                | OFlag::O_NONBLOCK
+                | OFlag::O_NOCTTY
+                | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(file) => file,
+            Err(nix::errno::Errno::ENOENT) => return Ok(None),
+            Err(nix::errno::Errno::ELOOP) => {
+                bail!("refusing to edit non-file path: {}", path.display())
+            }
+            Err(error) => {
+                return Err(error).wrap_err_with(|| format!("failed to read {}", path.display()));
+            }
         };
-        if !metadata.file_type().is_file() {
+        let entry = EntryMetadata::from_stat(&nix::sys::stat::fstat(&file)?);
+        if entry.kind != ManagedPathKind::File {
             bail!("refusing to edit non-file path: {}", path.display());
         }
-        let text = fs::read_to_string(path)
+        let mut text = String::new();
+        fs::File::from(file)
+            .read_to_string(&mut text)
             .wrap_err_with(|| format!("failed to read {}", path.display()))?;
-        return Ok(Some((text, EntryMetadata::from_metadata(&metadata))));
+        return Ok(Some((text, entry)));
     }
     let (parent, name) = open_parent_strictly(path)?;
     let entry = match fstatat(&parent, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
@@ -4734,7 +4892,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn permission_failure_defers_only_overlapping_actions() {
+    fn permission_failure_preserves_remaining_action_order() {
         use std::os::unix::fs::PermissionsExt;
 
         // Root can write through the mode restriction used to induce EACCES.
@@ -4746,8 +4904,7 @@ mod tests {
         let first = temp.path().join("first");
         let blocked_parent = temp.path().join("blocked");
         let blocked = blocked_parent.join("second");
-        let unrelated = temp.path().join("third");
-        let inside = blocked_parent.join("fourth");
+        let remaining = temp.path().join("third");
         fs::create_dir(&blocked_parent).unwrap();
         fs::set_permissions(&blocked_parent, fs::Permissions::from_mode(0o555)).unwrap();
 
@@ -4763,16 +4920,7 @@ mod tests {
             actions: vec![
                 write(first.clone()),
                 write(blocked.clone()),
-                write(unrelated.clone()),
-                // the directory goes to root after the refused write inside it
-                PrivilegedAction::CreateDirectory {
-                    path: blocked_parent.clone(),
-                    owner: None,
-                    group: None,
-                    mode: 0o755,
-                    replace: false,
-                },
-                write(inside.clone()),
+                write(remaining.clone()),
             ],
         }
         .apply_until_elevation_required()
@@ -4781,16 +4929,17 @@ mod tests {
         // Let TempDir clean up even if an assertion below fails.
         fs::set_permissions(&blocked_parent, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(first.is_file());
-        // A change on an unrelated path still runs as the user.
-        assert!(unrelated.is_file());
         assert!(!blocked.exists());
-        assert!(!inside.exists());
-        let pending = pending
-            .actions
-            .iter()
-            .map(|action| action.path().unwrap().to_path_buf())
-            .collect::<Vec<_>>();
-        assert_eq!(pending, vec![blocked, blocked_parent, inside]);
+        assert!(!remaining.exists());
+        assert_eq!(pending.actions.len(), 2);
+        assert!(matches!(
+            &pending.actions[0],
+            PrivilegedAction::WriteFile { path, .. } if path == &blocked
+        ));
+        assert!(matches!(
+            &pending.actions[1],
+            PrivilegedAction::WriteFile { path, .. } if path == &remaining
+        ));
     }
 
     /// A block edit keeps the file's group even where the replacement would
@@ -4853,25 +5002,85 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
-    /// A change on a path at, inside, or above one that goes through sudo
-    /// follows it into the privileged batch, so plans mark it too.
+    /// A change after one that goes through sudo goes with it, so plans
+    /// mark it too. A change inside a directory created earlier as the user
+    /// is judged with that directory in place.
     #[test]
-    fn changes_overlapping_a_sudo_change_are_marked() {
-        let path = Path::new;
+    fn changes_after_a_sudo_change_are_marked() {
+        let change = |path: &str, needs_sudo: bool, in_new_directory: bool| BatchChange {
+            path: PathBuf::from(path),
+            creates: true,
+            creates_directory: false,
+            needs_sudo,
+            needs_sudo_in_new_directory: in_new_directory,
+        };
+        let directory = |path: &str, needs_sudo: bool| BatchChange {
+            creates_directory: true,
+            ..change(path, needs_sudo, needs_sudo)
+        };
         assert_eq!(
-            runs_with_sudo([
-                (Some(path("/home/me/a")), false),
-                (Some(path("/opt/tool")), true),
-                (Some(path("/opt/tool/bin/run")), false),
-                (Some(path("/home/me/b")), false),
-                (None, false),
-                (Some(path("/opt")), false),
-                (Some(path("/opt-other")), false),
+            runs_with_sudo(&[
+                change("/a", false, false),
+                change("/b", true, true),
+                change("/c", false, false),
             ]),
-            vec![false, true, true, false, false, true, false]
+            vec![false, true, true]
+        );
+        // Under /root-owned/new, which the user creates, a file the user may
+        // own needs no sudo, though the parent on disk now is root's.
+        assert_eq!(
+            runs_with_sudo(&[
+                directory("/root-owned/new", false),
+                change("/root-owned/new/file", true, false),
+                change("/root-owned/other", true, false),
+            ]),
+            vec![false, false, true]
+        );
+        // A directory created through sudo is no help.
+        assert_eq!(
+            runs_with_sudo(&[
+                directory("/root-owned/new", true),
+                change("/root-owned/new/file", true, false),
+            ]),
+            vec![true, true]
         );
     }
 
+    /// Before anything runs, a write inside a directory the batch creates as
+    /// the user depends only on the owner and group it declares, not on the
+    /// root-owned directory above it now.
+    #[cfg(unix)]
+    #[test]
+    fn preemptive_elevation_counts_directories_created_earlier() {
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let (owner, group) = current_owner_and_group();
+        let directory = PathBuf::from("/mise-test-missing-directory");
+        let write = |owner: &str| PrivilegedAction::WriteFile {
+            path: directory.join("file"),
+            content: String::new(),
+            owner: Some(owner.to_string()),
+            group: Some(group.clone()),
+            mode: 0o644,
+            replace: false,
+        };
+        assert!(write(&owner).requires_preemptive_elevation().unwrap());
+        assert!(
+            !write(&owner)
+                .requires_preemptive_elevation_after(std::slice::from_ref(&directory))
+                .unwrap()
+        );
+        assert!(
+            write("root")
+                .requires_preemptive_elevation_after(std::slice::from_ref(&directory))
+                .unwrap()
+        );
+    }
+
+    /// Plans mark the changes that follow a sudo change into its batch: all
+    /// later ones for `mise bootstrap files apply`, only those in the same
+    /// phase for `mise bootstrap`, which applies each phase on its own.
     #[cfg(unix)]
     #[test]
     fn plans_mark_changes_batched_after_a_sudo_change() {
@@ -4882,14 +5091,25 @@ mod tests {
         let path = |name: &str| temp.path().join(name).to_string_lossy().to_string();
         let mut root_directory = directory(&path("root-owned"), ManagedState::Present);
         root_directory.owner = Some("root".to_string());
-        let inside = file(&path("root-owned/inside"), ManagedState::Present);
-        let unrelated = file(&path("unrelated"), ManagedState::Present);
-        let mut files = vec![inside, unrelated];
+        root_directory.phase = ManagedFilePhase::PrePackages;
+        let mut same_phase = file(&path("same-phase"), ManagedState::Present);
+        same_phase.phase = ManagedFilePhase::PrePackages;
+        let mut later_phase = file(&path("later-phase"), ManagedState::Present);
+        later_phase.phase = ManagedFilePhase::PostPackages;
+        let mut files = vec![same_phase, later_phase];
         let mut directories = vec![root_directory];
         inspect_paths(&mut files, &mut directories).unwrap();
-        // On its own, the file inside would be written as the user.
+        // On their own, the files would be written as the user.
         assert!(!files[0].plan().unwrap().needs_sudo);
-        let (file_plans, directory_plans) = plans(&files, &directories).unwrap();
+        assert!(!files[1].plan().unwrap().needs_sudo);
+
+        let (file_plans, directory_plans) = plans(&files, &directories, ApplyBatches::One).unwrap();
+        assert!(directory_plans[0].needs_sudo);
+        assert!(file_plans[0].needs_sudo);
+        assert!(file_plans[1].needs_sudo);
+
+        let (file_plans, directory_plans) =
+            plans(&files, &directories, ApplyBatches::PerPhase).unwrap();
         assert!(directory_plans[0].needs_sudo);
         assert!(file_plans[0].needs_sudo);
         assert!(!file_plans[1].needs_sudo);

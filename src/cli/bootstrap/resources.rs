@@ -627,7 +627,11 @@ impl BootstrapFilesStatus {
             // not created yet as pending, as a dry run does.
             true,
         )?;
-        let (file_plans, mut resources) = system::managed_files::plans(&files, &directories)?;
+        let (file_plans, mut resources) = system::managed_files::plans(
+            &files,
+            &directories,
+            system::managed_files::ApplyBatches::One,
+        )?;
         resources.extend(file_plans);
         resources.append(&mut unavailable);
         let missing = resources

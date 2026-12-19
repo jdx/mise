@@ -148,7 +148,11 @@ pub async fn plan(
         .iter()
         .map(|directory| (directory.path.clone(), directory.state))
         .collect::<std::collections::HashMap<_, _>>();
-    let (file_plans, directory_plans) = super::managed_files::plans(&files, &directories)?;
+    let (file_plans, directory_plans) = super::managed_files::plans(
+        &files,
+        &directories,
+        super::managed_files::ApplyBatches::PerPhase,
+    )?;
     for (directory, resource) in directories.iter().zip(directory_plans) {
         plan.insert(resource)?;
         plan.add_account_dependencies(

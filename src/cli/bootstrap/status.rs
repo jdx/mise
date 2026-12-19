@@ -308,7 +308,11 @@ impl BootstrapStatus {
         mut unavailable: Vec<system::resources::ResourcePlan>,
         report: &mut BootstrapStatusReport,
     ) -> Result<()> {
-        let (file_plans, mut resources) = system::managed_files::plans(&files, &directories)?;
+        let (file_plans, mut resources) = system::managed_files::plans(
+            &files,
+            &directories,
+            system::managed_files::ApplyBatches::PerPhase,
+        )?;
         resources.extend(file_plans);
         resources.append(&mut unavailable);
         for resource in &resources {
