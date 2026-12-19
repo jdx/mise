@@ -44,6 +44,8 @@ source_code_link_template #"""
 {%- set path = "cli/bootstrap.rs" -%}
 {%- elif path == "packages" or path is starting_with(pat="packages/") -%}
 {%- set path = "cli/packages/mod.rs" -%}
+{%- elif path == "nix/store" or path is starting_with(pat="nix/store/") -%}
+{%- set path = "cli/nix/store.rs" -%}
 {%- elif path == "tasks/run" -%}
 {%- set path = "cli/run.rs" -%}
 {%- elif cmd.subcommands | length > 0 -%}
@@ -6206,11 +6208,11 @@ See https://mise.jdx.dev/mcp.html for client configuration and access controls.
     flag "-h --help" help="Print help" action=help builtin=#true
     example "mise --cd /path/to/project mcp" help="Serve a project from another directory, as an MCP client config does"
 }
-cmd nix subcommand_required=#true help="[experimental] Manage the Nix store mise keeps for Nix tools" {
+cmd nix subcommand_required=#true help="[experimental] Manage the Nix store mise keeps for Nix tools" effect=read {
     flag "-h --help" help="Print help" action=help builtin=#true
-    cmd store subcommand_required=#true help="[experimental] Check and repair objects in mise's Nix store" {
+    cmd store subcommand_required=#true help="[experimental] Check and repair objects in mise's Nix store" effect=read {
         flag "-h --help" help="Print help" action=help builtin=#true
-        cmd repair help="[experimental] Set aside a store object that no longer matches its signed hash" {
+        cmd repair help="[experimental] Set aside a store object that no longer matches its signed hash" effect=destructive {
             long_help #"""
 [experimental] Set aside a store object that no longer matches its signed hash
 

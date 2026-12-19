@@ -6,7 +6,8 @@ description: "[experimental] Check and repair objects in mise's Nix store"
 # `mise nix store`
 
 - **Usage:** `mise nix store <SUBCOMMAND>`
-- **Source code:** [`src/cli/nix/mod.rs`](https://github.com/jdx/mise/blob/main/src/cli/nix/mod.rs)
+- **Effect:** read-only
+- **Source code:** [`src/cli/nix/store.rs`](https://github.com/jdx/mise/blob/main/src/cli/nix/store.rs)
 
 [experimental] Check and repair objects in mise's Nix store
 

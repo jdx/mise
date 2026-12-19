@@ -6,7 +6,8 @@ description: "[experimental] Set aside a store object that no longer matches its
 # `mise nix store repair`
 
 - **Usage:** `mise nix store repair <PATH>`
-- **Source code:** [`src/cli/nix/store/repair.rs`](https://github.com/jdx/mise/blob/main/src/cli/nix/store/repair.rs)
+- **Effect:** destructive — may delete or irreversibly overwrite
+- **Source code:** [`src/cli/nix/store.rs`](https://github.com/jdx/mise/blob/main/src/cli/nix/store.rs)
 
 [experimental] Set aside a store object that no longer matches its signed hash
 
