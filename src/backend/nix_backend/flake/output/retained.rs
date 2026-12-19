@@ -2,7 +2,7 @@
 //! from a path already handed to a caller, or delete a failed candidate.
 use super::roots;
 use std::path::Path;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 use {
     super::{Prefix, Runtime},
     eyre::{Result, ensure},
@@ -40,14 +40,14 @@ pub(in super::super) fn supported(prefix: &Path) -> bool {
     {
         rustix::fs::llistxattr(prefix, &mut [0; 1][..]) == Ok(0)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(nix_store))]
     {
         let _ = prefix;
         false
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 pub(super) fn candidate(root: &Path, id: &str, logical: &str, cache: &Runtime) -> Result<Prefix> {
     use std::fs::{self, File};
     use std::io::Read;

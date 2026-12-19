@@ -1,17 +1,17 @@
 //! Dispatch one effective scope as a unit. Only the tagged group is portable.
 //! The provider's installation inputs live for the duration of the plan.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 use super::nix;
 use super::{NativeLock, Roots, package_name, spec};
 use eyre::{Result, bail, ensure};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 use mise_pkg::nix::nixpkgs::Record;
 use mise_pkg_core::{PackageRequest, Provider};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 // Hosts without the evaluator must still preserve other platforms' pins.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(nix_store))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Record {
@@ -147,9 +147,9 @@ impl Group {
     pub(super) fn compatible_source(&self) -> Result<bool> {
         match self {
             Self::Conda(group) => super::conda::same_channel(group),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(nix_store)]
             Self::Nix(group) => nix::same_source(group),
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(not(nix_store))]
             Self::Nix(_) => bail!("Nix packages require Linux or macOS"),
         }
     }
@@ -170,9 +170,9 @@ impl NativeLock {
     pub(super) fn verify_for_lock_check(&self, _path: &std::path::Path) -> Result<()> {
         let requests = self.requests()?;
         match &self.group {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(nix_store)]
             Group::Nix(group) => nix::resolve(&requests, Some(group), None).map(|_| ()),
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(not(nix_store))]
             Group::Nix(_) => bail!("Nix packages require Linux or macOS"),
             #[cfg(unix)]
             Group::Conda(group) => super::conda::check_lock(group, &requests),
@@ -201,9 +201,9 @@ impl NativeLock {
             Group::Conda(group) => Ok(mise_pkg_env::from_output_roots([
                 super::conda::installed_for(group, &self.requests()?)?,
             ])?),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(nix_store)]
             Group::Nix(group) => nix::environment(group, &self.requests()?),
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(not(nix_store))]
             Group::Nix(_) => bail!("Nix packages require Linux or macOS"),
         }
         #[cfg(not(unix))]
@@ -220,7 +220,7 @@ pub(super) struct Resolution {
 #[cfg(unix)]
 enum Inputs {
     Conda(Vec<rattler_conda_types::RepoDataRecord>),
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_store)]
     Nix(Vec<mise_pkg::nix::nixpkgs::Output>),
 }
 
@@ -233,7 +233,7 @@ impl Resolution {
                     .await
                     .map(|_| ())
             }
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(nix_store)]
             (Group::Nix(group), Inputs::Nix(outputs)) => nix::install(group, outputs),
             _ => bail!("mismatched native package inputs"),
         }
@@ -244,7 +244,7 @@ impl Resolution {
             (Group::Conda(group), Inputs::Conda(records)) => {
                 super::conda::installed(group, records)
             }
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(nix_store)]
             (Group::Nix(group), Inputs::Nix(_)) => nix::installed(group),
             _ => bail!("mismatched native package inputs"),
         }
@@ -271,7 +271,7 @@ pub(super) async fn resolve(
             let (group, records) = super::conda::resolve(&requests, locked, before_date).await?;
             (Group::Conda(group), Inputs::Conda(records))
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(nix_store)]
         Provider::Nix => {
             let locked = match locked {
                 Some(Group::Nix(group)) => Some(group),
@@ -280,7 +280,7 @@ pub(super) async fn resolve(
             let (group, outputs) = nix::resolve(&requests, locked, before_date)?;
             (Group::Nix(group), Inputs::Nix(outputs))
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(nix_store))]
         Provider::Nix => bail!("Nix packages require Linux or macOS"),
         Provider::Brew => bail!("native package provider is not available"),
     };

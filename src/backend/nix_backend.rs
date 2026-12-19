@@ -15,25 +15,25 @@ use crate::lockfile::PlatformInfo;
 use crate::toolset::{ToolVersion, ToolVersionOptions};
 
 mod catalog;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 pub mod flake;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 mod hosted;
 use catalog::{CatalogVersions, Output};
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 pub(crate) mod gc;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 mod install;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 pub(crate) mod nixpkgs;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 mod roots;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 pub use install::NixCache;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 pub use roots::{NixRoot, NixStoreRemoval};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 pub(crate) use roots::{hint_short_root, private};
 
 const CACHE: &str = "https://cache.nixos.org";
@@ -89,7 +89,7 @@ impl NixBackend {
         Ok(matches)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_store)]
     async fn output(&self, tv: &ToolVersion, platform: &str) -> Result<Output> {
         Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
         Output::cached(
@@ -249,7 +249,7 @@ impl Backend for NixBackend {
             // Never manufacture a missing --locked entry.
             tv.lock_platforms.insert(platform, output.lock());
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(nix_store)]
         if !_ctx.dry_run {
             roots::prepare_data()?;
             roots::installation_root(&output, false)?;
@@ -257,13 +257,13 @@ impl Backend for NixBackend {
         Ok(tv)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_store)]
     async fn verify_install_feasible(&self, _ctx: &InstallContext, tv: &ToolVersion) -> Result<()> {
         roots::installation_root(&self.output(tv, &self.get_platform_key()).await?, true)?;
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_store)]
     fn lock_install_publication(&self) -> Result<Option<std::fs::File>> {
         roots::lock_publication(&crate::dirs::DATA.canonicalize()?).map(Some)
     }
@@ -273,7 +273,7 @@ impl Backend for NixBackend {
         _ctx: &InstallContext,
         tv: ToolVersion,
     ) -> Result<ToolVersion> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(nix_store)]
         {
             let mut tv = tv;
             let platform = self.get_platform_key();
@@ -287,11 +287,11 @@ impl Backend for NixBackend {
             tv.lock_platforms.insert(platform, lock);
             Ok(tv)
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(nix_store))]
         eyre::bail!("cannot install {tv} on this host")
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_store)]
     async fn verify_install(&self, _ctx: &InstallContext, tv: &ToolVersion) -> Result<()> {
         // Hooks run without the publication lock. In particular, an external
         // installs directory may have survived removal of the managed store.
@@ -302,7 +302,7 @@ impl Backend for NixBackend {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_store)]
     fn check_install_resources(&self, tv: &ToolVersion) -> Result<()> {
         // A wrong override or ownership mismatch must leave the existing
         // installation usable. Check before marking it incomplete.
@@ -310,7 +310,7 @@ impl Backend for NixBackend {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_store)]
     fn cleanup_install_resources(&self, tv: &ToolVersion) -> Result<()> {
         install::uninstall(&tv.install_path())
     }

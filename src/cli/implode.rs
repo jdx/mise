@@ -2,7 +2,7 @@ use std::path::Path;
 
 use eyre::Result;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 use crate::backend::NixStoreRemoval;
 use crate::config::Settings;
 use crate::file::remove_all;
@@ -54,7 +54,7 @@ impl Implode {
         files.insert(system_data);
         // Check for an overlapping custom store before deleting anything.
         // Another data directory can depend on the same private store.
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(nix_store)]
         if let Some(root) = std::env::var_os("MISE_NIX_ROOT") {
             let root = Path::new(&root);
             for dir in files.iter().filter(|d| d.exists()) {
@@ -67,13 +67,13 @@ impl Implode {
                 );
             }
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(nix_store)]
         let data_lock = (!self.dry_run && dirs::DATA.is_dir())
             .then(|| NixStoreRemoval::lock_data(&dirs::DATA.canonicalize()?))
             .transpose()?;
         // Visit the short store before its data directory, rechecking
         // ownership after the prompt. Never send it to generic removal.
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(nix_store)]
         if let Some(store) = NixStoreRemoval::discover()
             && !files.iter().any(|dir| store.path().starts_with(dir))
         {
@@ -90,14 +90,14 @@ impl Implode {
             if !self.dry_run && !self.confirm_remove(f)? {
                 continue;
             }
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(nix_store)]
             let (_tree, mounted) = if f.is_dir() {
                 NixStoreRemoval::prepare_tree(f, data_lock.as_ref(), self.dry_run)?
             } else {
                 NixStoreRemoval::protect_custom(f)?;
                 (None, false)
             };
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(nix_store)]
             if mounted {
                 if self.dry_run {
                     miseprintln!("empty mounted directory {}", f.display());

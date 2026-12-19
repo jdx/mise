@@ -43,7 +43,7 @@ pub(super) struct Run {
 }
 
 impl Run {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_store)]
     pub(super) async fn run(self) -> Result<()> {
         let config = crate::config::Config::get().await?;
         let status = crate::backend::nix_flake::run(
@@ -57,13 +57,15 @@ impl Run {
         super::exit_status(status)
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(nix_store))]
     pub(super) async fn run(self) -> Result<()> {
-        eyre::bail!("running Nix flake apps requires Linux or macOS")
+        eyre::bail!(
+            "running Nix flake apps requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
+        )
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, nix_store, target_os = "linux"))]
 #[test]
 fn local_app_permissions_end_at_double_dash() {
     use crate::cli::{Cli, Commands};

@@ -120,12 +120,14 @@ impl Prune {
                 self.installed_tool.as_ref().is_none_or(Vec::is_empty),
                 "--nix-store does not accept tool names"
             );
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(nix_store)]
             return crate::file::run_blocking(|| {
                 crate::backend::NixRoot::prune_store(self.dry_run)
             });
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            eyre::bail!("Nix store cleanup requires Linux or macOS");
+            #[cfg(not(nix_store))]
+            eyre::bail!(
+                "Nix store cleanup requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
+            );
         }
         if self.monorepo {
             eyre::bail!("--monorepo is not supported by mise prune yet");

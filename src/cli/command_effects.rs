@@ -432,11 +432,11 @@ pub(super) const PLATFORM_EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("bootstrap packages brew untap", Write),
     #[cfg(debug_assertions)]
     ("render-help", Write),
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_store)]
     ("nix store setup", Write),
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_store)]
     ("nix store status", Read),
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_store)]
     ("nix store teardown", Destructive),
 ];
 

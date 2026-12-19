@@ -16,11 +16,11 @@ pub mod activation;
 mod conda;
 #[cfg(unix)]
 mod fingerprint;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 mod nix;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 pub(crate) use nix::collection_receipt;
-#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+#[cfg(all(test, nix_store, target_os = "linux", target_env = "gnu"))]
 pub(crate) use nix::install_shell_group;
 mod plan;
 mod provider;
@@ -373,7 +373,7 @@ impl Scope {
 
 /// An explicit flake invocation must not inherit another project's packages,
 /// overlays, global defaults or any task group.
-#[cfg(target_os = "linux")]
+#[cfg(all(nix_store, target_os = "linux"))]
 pub(crate) fn develop_libraries(
     config: &Config,
     project: &Path,

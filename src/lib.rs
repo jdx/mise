@@ -69,6 +69,7 @@ pub mod install_layout;
 pub mod install_tree;
 pub mod jobs;
 #[cfg(target_os = "linux")]
+#[cfg_attr(not(nix_store), allow(dead_code))]
 mod linux_mounts;
 pub mod lock_file;
 pub mod lockfile;

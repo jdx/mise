@@ -156,9 +156,7 @@ mise-tls = { path = "crates/mise-tls", version = "0.1", default-features = false
 mise-settings = { path = "crates/mise-settings", version = "2026" }
 mise-daemons = { path = "crates/mise-daemons", version = "0.1" }
 mise-lsp = { path = "crates/mise-lsp", version = "0.1" }
-mise-pkg = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "ce0f7b2f39331b8c7710bf05cf513d6f9932d9c9", features = [
-  "nix-eval",
-] }
+mise-pkg = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "ce0f7b2f39331b8c7710bf05cf513d6f9932d9c9" }
 mise-pkg-conda = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "ce0f7b2f39331b8c7710bf05cf513d6f9932d9c9" }
 mise-pkg-core = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "ce0f7b2f39331b8c7710bf05cf513d6f9932d9c9" }
 mise-pkg-env = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "ce0f7b2f39331b8c7710bf05cf513d6f9932d9c9" }
@@ -312,9 +310,9 @@ tar = { version = "0.4", optional = true }
 zipsign-api = { version = "0.3", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-mise-pkg-index = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "ce0f7b2f39331b8c7710bf05cf513d6f9932d9c9" }
-mise-pkg-nix-build = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "ce0f7b2f39331b8c7710bf05cf513d6f9932d9c9" }
-mise-pkg-store = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "ce0f7b2f39331b8c7710bf05cf513d6f9932d9c9" }
+mise-pkg-index = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "ce0f7b2f39331b8c7710bf05cf513d6f9932d9c9", optional = true }
+mise-pkg-nix-build = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "ce0f7b2f39331b8c7710bf05cf513d6f9932d9c9", optional = true }
+mise-pkg-store = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "ce0f7b2f39331b8c7710bf05cf513d6f9932d9c9", optional = true }
 rustix = { version = "1", features = ["fs", "process"] }
 tokio-util = { version = "0.7", features = ["io-util"] }
 
@@ -385,7 +383,15 @@ junction = "2"
 
 [features]
 self_update = ["dep:self-replace", "dep:tar", "dep:zipsign-api"]
-default = ["native-tls", "vfox/vendored-lua", "self_update"]
+default = ["native-tls", "vfox/vendored-lua", "self_update", "nix"]
+# The Nix backend (mise-pkg's store, builder and evaluator). It only runs on
+# Linux and macOS. Release builds turn it on in scripts/build-tarball.sh.
+nix = [
+  "mise-pkg/nix-eval",
+  "dep:mise-pkg-index",
+  "dep:mise-pkg-nix-build",
+  "dep:mise-pkg-store",
+]
 native-tls = [
   "gix/blocking-http-transport-reqwest-native-tls",
   "reqwest/native-tls",

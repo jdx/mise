@@ -70,7 +70,7 @@ pub(crate) mod lock_scratch;
 mod lookup;
 pub mod mise_bins;
 pub(crate) mod nix_backend;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 pub use nix_backend::{NixCache, NixRoot, NixStoreRemoval, flake as nix_flake};
 pub(crate) mod npm;
 pub(crate) mod npm_provenance;
