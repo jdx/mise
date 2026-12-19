@@ -1,5 +1,51 @@
 # Changelog
 
+## [2026.12.13](https://github.com/jdx/mise/releases/tag/v2026.12.13) - 2026-12-19
+
+### 🚀 Features
+
+- **(bootstrap)** run the terminate_process post-install step for brew formulae by @jdx in [#17130](https://github.com/jdx/mise/pull/17130)
+- **(config)** add prompt setting to fail instead of asking by @jdx in [#17104](https://github.com/jdx/mise/pull/17104)
+- **(deps)** open a pull request for any dependency upgrade provider by @jdx in [#17062](https://github.com/jdx/mise/pull/17062)
+- **(upgrade)** close stale upgrade pull requests and keep human commits by @jdx in [#17076](https://github.com/jdx/mise/pull/17076)
+- **(upgrade)** group upgrade pull requests in mise.toml by @jdx in [#17133](https://github.com/jdx/mise/pull/17133)
+- **(upgrade)** add a rebase box to upgrade pull requests and a group-aware workflow by @jdx in [#17154](https://github.com/jdx/mise/pull/17154)
+
+### 🐛 Bug Fixes
+
+- **(dotfiles)** publish a templated path under a *_key name by @jdx in [#17129](https://github.com/jdx/mise/pull/17129)
+- **(install)** keep the receipt off PATH for single-binary installs in the identity layout by @jdx in [#17153](https://github.com/jdx/mise/pull/17153)
+- **(registry)** stop latest at a backend's max_version, cap jactionlint at 2.x by @jdx in [#17151](https://github.com/jdx/mise/pull/17151)
+- **(registry)** keep gh's credential helper path stable across upgrades by @jdx in [#17156](https://github.com/jdx/mise/pull/17156)
+- **(registry)** match betterleaks --version output without the "betterleaks version" prefix by @jdx in [#17157](https://github.com/jdx/mise/pull/17157)
+- **(self-update)** retry connection resets while downloading the release archive by @jdx in [#17131](https://github.com/jdx/mise/pull/17131)
+- **(skills)** list .github on api.github.com when mise-versions refuses it by @jdx in [#17102](https://github.com/jdx/mise/pull/17102)
+
+### 📚 Documentation
+
+- **(shell-setup)** use CurrentUserAllHosts for the PowerShell profile by @jdx in [#17128](https://github.com/jdx/mise/pull/17128)
+
+### ⚡ Performance
+
+- **(task)** walk the tree once for all of a task's source globs by @jdx in [#17134](https://github.com/jdx/mise/pull/17134)
+
+### 📦 Registry
+
+- add a Windows backend for perl by @jdx in [#17103](https://github.com/jdx/mise/pull/17103)
+- put only 7zip and upx binaries on PATH by @jdx in [#17139](https://github.com/jdx/mise/pull/17139)
+
+### Chore
+
+- replace jactionlint with arbitre by @jdx in [#17140](https://github.com/jdx/mise/pull/17140)
+- use the hk arbitre builtin by @jdx in [#17163](https://github.com/jdx/mise/pull/17163)
+
+### 📦 Aqua Registry Updates
+
+#### New Packages (2)
+
+- [`MustacheCase/zanadir`](https://github.com/MustacheCase/zanadir)
+- [`dspv/caprock`](https://github.com/dspv/caprock)
+
 ## [2026.12.12](https://github.com/jdx/mise/releases/tag/v2026.12.12) - 2026-12-18
 
 ### 🚀 Features
