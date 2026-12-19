@@ -1,0 +1,161 @@
+---
+description: "Keep tools, lockfiles and project dependencies current with pull requests that mise opens itself, in place of Renovate or Dependabot."
+---
+
+# Automated update pull requests <Badge type="warning" text="experimental" />
+
+`mise upgrade --pr` upgrades a project's tools and dependencies and opens a
+GitHub pull request with the result. Run on a schedule, it does the job of
+Renovate or Dependabot for everything a `mise.toml` project depends on, with
+the policy in `mise.toml` and the work done by a GitHub Actions workflow in
+your own repository.
+
+::: warning Experimental
+Update pull requests are experimental. Enable them with `experimental = true`
+under `[settings]`, or with `MISE_EXPERIMENTAL=1`. The configuration and the
+generated workflow can change between releases.
+:::
+
+## Why mise
+
+- **It relocks the way mise locks.** A tool upgrade rewrites `mise.lock` as
+  `mise lock` would, with the URLs, checksums and provenance of every platform
+  the lockfile covers. A bot that edits `mise.toml` or `mise.lock` from the
+  outside cannot.
+- **Tools and dependencies together.** The same run updates the
+  [project dependencies](/dev-tools/deps.html#upgrade) mise knows: Cargo, npm,
+  Go modules, Bundler, uv, GitHub Actions, Docker images, and any ecosystem a
+  project adds with a [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade)
+  command.
+- **One policy file.** Which updates go together, how old a release must be,
+  and which updates get pull requests of their own live in `mise.toml`, next to
+  the tools they describe.
+- **No hosted app.** The workflow runs in your repository with the token you
+  give it. Nothing outside it reads your code or holds credentials for it.
+- **Release age by default.** `minimum_release_age` keeps a release out until
+  it is old enough, for tools and dependencies alike, with per-group and
+  per-package exceptions.
+
+## Quick start
+
+Generate the workflow, review it, and commit it:
+
+```sh
+mise settings experimental=true
+mise generate github-action --upgrade-pr --write
+```
+
+This writes `.github/workflows/mise-upgrade.yml`, which runs every Monday and
+opens one pull request, on the `mise/upgrade` branch, that moves every tool in
+`mise.toml` to its newest version and relocks `mise.lock`. Add `--deps` to
+include the project's dependencies, and `--task test` to run a task before the
+pull request is opened. Later runs update the same pull request, close it once
+there is nothing left to update, and leave it alone if someone pushes their own
+commits to it.
+
+Pull requests made with the workflow's own token do not start CI. To have CI
+run on them, store a GitHub App token or a fine-grained personal access token
+as a repository secret and name it:
+
+```sh
+mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN --write
+```
+
+[Upgrade pull requests](/dev-tools/mise-lock.html#upgrade-pull-requests)
+covers what the command commits, how it treats your commits, and the
+permissions the workflow needs.
+
+## Split updates into groups
+
+A single pull request for everything is the simplest to keep up to date, since
+every update shares `mise.toml` and `mise.lock`. When some updates should land
+on their own, describe groups in `mise.toml`. Each group opens its own pull
+request on `mise/upgrade-<group>`:
+
+```toml
+[settings]
+experimental = true
+
+[upgrade_prs]
+minimum_release_age = "7d"
+
+# Every tool, within the version each one asks for.
+[upgrade_prs.groups.tools]
+tools = ["*"]
+
+# A new Node.js major, such as node = "24" becoming "26", on its own.
+[upgrade_prs.groups.node-major]
+tools = ["node"]
+bump = true
+
+# Every crate, with each breaking update in a pull request of its own.
+[upgrade_prs.groups.cargo]
+cargo = ["*"]
+bump = true
+breaking = "separate"
+
+[upgrade_prs.groups.actions]
+github-actions = ["*"]
+```
+
+With groups, the generated workflow runs `mise upgrade --pr` without `--bump`
+or `--deps`, since each group says what it updates and how, and
+`--daily-group` runs some of them every day. Preview the pull requests the
+groups would open with:
+
+```sh
+mise upgrade --pr --dry-run
+```
+
+[Pull request groups](/dev-tools/mise-lock.html#upgrade-pull-request-groups)
+lists every key and how groups share tools and packages.
+
+## Rebase a pull request
+
+Each pull request mise opens has a box in its description. Ticking it has the
+workflow redo that pull request from the latest base branch, replacing any
+commits pushed to its branch. See
+[Rebasing a pull request](/dev-tools/mise-lock.html#rebasing-upgrade-pull-requests).
+
+## Coming from Renovate
+
+| Renovate                                 | mise                                                                                                               |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `packageRules` with `groupName`          | A group under `[upgrade_prs.groups]`                                                                               |
+| `matchPackageNames`                      | Globs under the provider's key, such as `cargo = ["serde*"]`, or `tools = [...]`                                   |
+| `matchManagers`                          | The provider key: `cargo`, `npm`, `go`, `bundler`, `uv`, `github-actions`, `docker`, a custom provider, or `tools` |
+| `minimumReleaseAge`                      | `minimum_release_age`, for all groups or per group; `age_exclude` exempts packages                                 |
+| `rangeStrategy: "bump"`                  | `bump = true`                                                                                                      |
+| `rangeStrategy: "pin"`                   | `pin = true` (tools)                                                                                               |
+| Major updates in their own pull requests | `breaking = "separate"` for packages; a second group with `bump = true` for a tool                                 |
+| `ignoreDeps`                             | `exclude_tools` for tools, `exclude_packages` for actions and images                                               |
+| `ignorePaths`                            | `exclude_paths` (Docker)                                                                                           |
+| `lockFileMaintenance`                    | A group without `bump` that takes a provider whole, such as `cargo = ["*"]`                                        |
+| `schedule`                               | The workflow's `cron`, and `--daily-group` for groups that run more often                                          |
+| `postUpgradeTasks`                       | `verify`, a task that must pass before the pull request is opened; it checks the update and cannot add files       |
+| The rebase checkbox                      | The rebase box in each pull request's description                                                                  |
+| Custom managers (`regexManagers`)        | A [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider, named in a group like any other                |
+
+## Coming from Dependabot
+
+| Dependabot                      | mise                                                          |
+| ------------------------------- | ------------------------------------------------------------- |
+| `package-ecosystem`             | The provider key of a group, such as `npm = ["*"]`            |
+| `directory`                     | `dir`, the directory a group runs in                          |
+| `schedule.interval`             | The workflow's `cron`                                         |
+| `groups`                        | Groups under `[upgrade_prs.groups]`                           |
+| `ignore`                        | `exclude_tools`, or `exclude_packages` for actions and images |
+| `cooldown`                      | `minimum_release_age`                                         |
+| `versioning-strategy: increase` | `bump = true`                                                 |
+
+## What it does not do
+
+- It opens pull requests on GitHub (github.com or GitHub Enterprise Server)
+  only.
+- It does not merge them. Use branch protection and GitHub's auto-merge if you
+  want that.
+- There is no dependency dashboard: `mise upgrade --pr --dry-run --json` lists
+  what each group would open.
+- GitHub starts no workflow for a pull request with merge conflicts, so its
+  rebase box does nothing until the next scheduled run, which rebuilds it from
+  the latest base anyway.

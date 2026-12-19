@@ -283,7 +283,7 @@ MISE_SAFE=1 mise lock --bump --json
 
 `mise upgrade --pr` upgrades the project's tools and opens a GitHub pull request
 with the result, so a repository can keep `mise.toml` and `mise.lock` current
-without Renovate or Dependabot. Every backend mise can lock is relocked the way
+without Renovate or Dependabot ([overview and migration](/dev-tools/upgrade-prs.html)). Every backend mise can lock is relocked the way
 `mise lock` would, which tools that edit `mise.lock` from outside cannot do.
 
 ```sh
