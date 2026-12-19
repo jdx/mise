@@ -72,10 +72,20 @@ pub(crate) fn sync_dir(path: &Path) -> Result<()> {
 }
 
 pub(crate) fn registry(store: &Path) -> Result<Registry> {
-    registry_with(store, super::roots::automatic::enroll)
+    registry_with(
+        store,
+        super::roots::automatic::manages,
+        super::roots::automatic::enroll,
+    )
 }
 
-pub(super) fn registry_with(store: &Path, on_create: impl FnOnce(&Path)) -> Result<Registry> {
+/// `links` decides whether a fresh store lets prefixes hard-link its
+/// files. Only a root where mise creates and removes every prefix may.
+pub(super) fn registry_with(
+    store: &Path,
+    links: impl FnOnce(&Path) -> bool,
+    on_create: impl FnOnce(&Path),
+) -> Result<Registry> {
     let parent = store
         .parent()
         .ok_or_else(|| eyre!("missing Nix store parent"))?;
@@ -114,6 +124,11 @@ pub(super) fn registry_with(store: &Path, on_create: impl FnOnce(&Path)) -> Resu
                 Err(e) => return Err(e.into()),
             };
             let registry = Registry::initialize(store)?;
+            // Opt in before the marker. Linking only saves space, so a crash
+            // in between leaves a store that copies, never one that breaks.
+            if fresh && links(parent) {
+                registry.enable_links()?;
+            }
             File::create_new(marker)?.sync_all()?;
             sync_dir(parent)?;
             if fresh {
@@ -136,8 +151,8 @@ pub(crate) fn install<'a, 'r, R: Read + 'r>(
     mut fetch: impl FnMut(&str) -> io::Result<R>,
 ) -> Result<LeasedInstall<'a>> {
     let root_key = mise_pkg::narinfo_path(root).ok_or_else(|| eyre!("invalid Nix root"))?;
-    Ok(
-        registry.install(client, root, |key| -> io::Result<Box<dyn Read + 'r>> {
+    registry
+        .install(client, root, |key| -> io::Result<Box<dyn Read + 'r>> {
             if !key.ends_with(".narinfo") {
                 return Ok(Box::new(fetch(key)?));
             }
@@ -153,8 +168,33 @@ pub(crate) fn install<'a, 'r, R: Read + 'r>(
                 ));
             }
             Ok(Box::new(io::Cursor::new(infos[key].clone())))
-        })?,
-    )
+        })
+        .map_err(name_repair)
+}
+
+/// mise-pkg names its own API when an edit through a prefix link damaged a
+/// store object. Name the mise command that repairs it instead.
+pub(crate) fn name_repair<E>(error: E) -> eyre::Report
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    const DAMAGED: &str = " no longer matches its signed hash";
+    const FIX: &str =
+        "Repair it with Registry::repair, then reinstall it and the prefixes that link it";
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    while let Some(current) = cause {
+        let text = current.to_string();
+        if let Some((before, _)) = text.split_once(DAMAGED)
+            && text.contains(FIX)
+        {
+            let path = before.rsplit(' ').next().unwrap_or(before);
+            let command =
+                format!("Run `mise nix store repair {path}`, then reinstall the tools it lists");
+            return eyre!(text.replace(FIX, &command));
+        }
+        cause = current.source();
+    }
+    error.into()
 }
 
 // Reuse the exact verified metadata for the existing higher-level relocation

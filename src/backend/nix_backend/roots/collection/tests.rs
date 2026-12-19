@@ -446,13 +446,23 @@ fn bootstrap_only_enrolls_a_new_store_once() -> Result<()> {
         if preexisting {
             fs::DirBuilder::new().mode(0o700).create(&store)?;
         }
-        gc::registry_with(&store, |path| automatic::enroll_fresh(&data, path).unwrap())?;
+        gc::registry_with(
+            &store,
+            |_| true,
+            |path| automatic::enroll_fresh(&data, path).unwrap(),
+        )?;
+        // Only a store mise created lets prefixes link its files.
+        assert_eq!(Registry::open(&store)?.links_enabled()?, !preexisting);
         let marker = root.join(automatic::MARKER);
         assert_eq!(marker.exists(), !preexisting);
         if !preexisting {
             fs::remove_file(&marker)?;
         }
-        gc::registry_with(&store, |_| panic!("must not adopt or reenroll on restart"))?;
+        gc::registry_with(
+            &store,
+            |_| panic!("must not opt in on restart"),
+            |_| panic!("must not adopt or reenroll on restart"),
+        )?;
         assert!(!marker.exists());
     }
     Ok(())

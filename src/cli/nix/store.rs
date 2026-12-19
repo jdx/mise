@@ -1,0 +1,53 @@
+use eyre::Result;
+
+/// [experimental] Check and repair objects in mise's Nix store
+#[derive(Debug, usage_rs::Args)]
+pub(super) struct Store {
+    #[usage(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, usage_rs::Subcommands)]
+enum Command {
+    Repair(Repair),
+}
+
+impl Store {
+    pub(super) fn run(self) -> Result<()> {
+        match self.command {
+            Command::Repair(cmd) => cmd.run(),
+        }
+    }
+}
+
+/// [experimental] Set aside a store object that no longer matches its signed hash
+///
+/// Tool installs hard-link files that relocation left unchanged from mise's
+/// Nix store, so editing an installed file can change the store object too.
+/// mise then refuses the object and names this command. It moves the
+/// damaged object out of the store and lists the installs that still share
+/// its files. Reinstall those with `mise install --force`.
+///
+/// Stop other mise commands first: repair waits for no install or flake
+/// workload and fails while one holds the store.
+#[derive(Debug, usage_rs::Args)]
+#[usage(verbatim_doc_comment)]
+struct Repair {
+    /// The store path from the error, as /nix/store/... or in mise's store
+    #[usage(value_name = "PATH")]
+    path: String,
+}
+
+impl Repair {
+    fn run(self) -> Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return crate::file::run_blocking(move || {
+            crate::backend::NixRoot::repair_store_object(&self.path)
+        });
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        eyre::bail!(
+            "cannot repair {}: the Nix store requires Linux or macOS",
+            self.path
+        );
+    }
+}

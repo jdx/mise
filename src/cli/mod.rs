@@ -91,6 +91,7 @@ mod ls;
 mod ls_remote;
 mod lsp;
 mod mcp;
+mod nix;
 mod oci;
 mod outdated;
 mod packages;
@@ -383,6 +384,7 @@ pub(crate) enum Commands {
     LsRemote(ls_remote::LsRemote),
     Lsp(lsp::Lsp),
     Mcp(mcp::Mcp),
+    Nix(nix::Nix),
     Oci(oci::Oci),
     Packages(packages::Packages),
     Packslip(packslip::Packslip),
@@ -601,6 +603,7 @@ impl Commands {
             Self::LsRemote(cmd) => Box::pin(cmd.run()),
             Self::Lsp(cmd) => Box::pin(cmd.run()),
             Self::Mcp(cmd) => Box::pin(cmd.run()),
+            Self::Nix(cmd) => Box::pin(cmd.run()),
             Self::Oci(cmd) => Box::pin(cmd.run()),
             Self::Packages(cmd) => Box::pin(cmd.run()),
             Self::Packslip(cmd) => Box::pin(cmd.run()),
