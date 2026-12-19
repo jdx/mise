@@ -156,6 +156,10 @@ enum AccountAction {
         hidden: Option<bool>,
         #[serde(default)]
         subordinate_ids: Vec<(subordinate_ids::Kind, IdRange)>,
+        /// The plan declares sub-IDs, so `useradd` gives this user no
+        /// default ranges and mise gives them after every other change.
+        #[serde(default)]
+        defer_default_subordinate_ids: bool,
     },
     UpdateUser {
         name: String,
@@ -199,6 +203,12 @@ enum AccountStep {
     SubordinateIds {
         user: String,
         ranges: Vec<(subordinate_ids::Kind, IdRange)>,
+    },
+    /// Give a new user the default range `useradd` would have, for each of
+    /// `kinds`. Runs after every other step of the plan. Linux only.
+    DefaultSubordinateIds {
+        user: String,
+        kinds: Vec<subordinate_ids::Kind>,
     },
 }
 
@@ -1029,6 +1039,7 @@ impl UserRequest {
                 primary_gid: self.primary_gid,
                 hidden: self.hidden,
                 subordinate_ids: self.declared_subordinate_ids(),
+                defer_default_subordinate_ids: false,
             })),
             ResourceAction::Update => Ok(Some(AccountAction::UpdateUser {
                 name: self.name.clone(),
@@ -1375,12 +1386,12 @@ fn validate_account_path(name: &str, field: &str, path: &std::path::Path) -> Res
     Ok(())
 }
 
-/// The order users are applied in. Users removed to free a sub-ID range for
-/// another go first, then each user that releases a range before the user
-/// that takes it over. Then users that declare sub-IDs go before the others:
-/// `useradd` gives every other new user a default range from the free space,
-/// which could otherwise take a range declared for a user created later or
-/// released earlier in this run. Other removals come last.
+/// The order users are applied in: as declared, except that users removed to
+/// free a sub-ID range for another go first, and a user that releases a
+/// range goes before the user that takes it over. Other removals come last.
+/// New users' default sub-ID ranges wait until the end of the plan (see
+/// `defer_default_subordinate_ids`), so the order cannot hand one a range
+/// that another user declares.
 fn user_order(users: &[UserRequest]) -> Vec<&UserRequest> {
     let releasers = users
         .iter()
@@ -1390,7 +1401,6 @@ fn user_order(users: &[UserRequest]) -> Vec<&UserRequest> {
         .iter()
         .filter(|user| user.state == AccountState::Present)
         .collect::<Vec<_>>();
-    remaining.sort_by_key(|user| user.subordinate_ids.is_empty());
     let mut order = users
         .iter()
         .filter(|user| user.state == AccountState::Absent && releasers.contains(user.name.as_str()))
@@ -1458,6 +1468,20 @@ pub fn apply(requests: &AccountRequests, dry_run: bool, yes: bool) -> Result<boo
             &mut actions,
             &mut unknown,
         )?;
+    }
+    // A plain `useradd` gives a new user default ranges from the free space,
+    // which could take one that another user in this plan declares or frees.
+    // So when the plan declares any, every new user gets its defaults last.
+    if actions.iter().any(AccountAction::sets_subordinate_ids) {
+        for action in &mut actions {
+            if let AccountAction::CreateUser {
+                defer_default_subordinate_ids,
+                ..
+            } = action
+            {
+                *defer_default_subordinate_ids = true;
+            }
+        }
     }
     if dry_run {
         let has_unknown = !unknown.is_empty();
@@ -1539,14 +1563,21 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
     // Every Linux run takes it, since a plain `useradd` also writes a
     // default range.
     let _lock = mise_util::lock_file::LockFile::at(Path::new(ACCOUNTS_LOCK)).lock()?;
+    // Default sub-ID ranges for new users, given once every declared range
+    // is in place.
+    let mut linux_defaults = vec![];
     let result = plan
         .actions
         .into_iter()
         .try_for_each(|action| match plan.platform {
-            Platform::Linux => action
-                .linux_steps()
-                .into_iter()
-                .try_for_each(AccountStep::run),
+            Platform::Linux => {
+                let (defaults, steps): (Vec<_>, Vec<_>) = action
+                    .linux_steps()
+                    .into_iter()
+                    .partition(|step| matches!(step, AccountStep::DefaultSubordinateIds { .. }));
+                linux_defaults.extend(defaults);
+                steps.into_iter().try_for_each(AccountStep::run)
+            }
             Platform::Macos => {
                 let mut wrote_record = false;
                 let mut new_home = None;
@@ -1578,7 +1609,8 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
                     result => result,
                 }
             }
-        });
+        })
+        .and_then(|()| linux_defaults.into_iter().try_for_each(AccountStep::run));
     if plan.platform == Platform::Macos {
         // Later parts of this run, such as files owned by a new account, look
         // the account up by name; do not let a cached miss answer them.
@@ -1590,6 +1622,18 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
 }
 
 impl AccountAction {
+    fn sets_subordinate_ids(&self) -> bool {
+        match self {
+            Self::CreateUser {
+                subordinate_ids, ..
+            }
+            | Self::UpdateUser {
+                subordinate_ids, ..
+            } => !subordinate_ids.is_empty(),
+            _ => false,
+        }
+    }
+
     fn description(&self) -> String {
         match self {
             Self::CreateGroup { name, .. } => format!("create group {name}"),
@@ -1624,7 +1668,29 @@ impl AccountAction {
             }),
             _ => None,
         };
-        std::iter::once(self.linux_step()).chain(ranges).collect()
+        let defaults = match &self {
+            Self::CreateUser {
+                name,
+                subordinate_ids,
+                system: false,
+                defer_default_subordinate_ids: true,
+                ..
+            } => {
+                let kinds = [subordinate_ids::Kind::Uid, subordinate_ids::Kind::Gid]
+                    .into_iter()
+                    .filter(|kind| !subordinate_ids.iter().any(|(declared, _)| declared == kind))
+                    .collect::<Vec<_>>();
+                (!kinds.is_empty()).then(|| AccountStep::DefaultSubordinateIds {
+                    user: name.clone(),
+                    kinds,
+                })
+            }
+            _ => None,
+        };
+        std::iter::once(self.linux_step())
+            .chain(ranges)
+            .chain(defaults)
+            .collect()
     }
 
     fn linux_step(self) -> AccountStep {
@@ -1657,12 +1723,20 @@ impl AccountAction {
                 primary_gid: _,
                 hidden: _,
                 subordinate_ids,
+                defer_default_subordinate_ids,
             } => {
                 let mut args = vec![];
-                // Skip useradd's default range of each declared kind; the
+                // Skip useradd's default range of each declared kind, or of
+                // both when mise gives the defaults itself at the end; the
                 // step after this one adds the declared range instead.
-                for (kind, _) in subordinate_ids {
-                    args.extend(["-K".to_string(), format!("{}=0", kind.useradd_count_key())]);
+                for kind in [subordinate_ids::Kind::Uid, subordinate_ids::Kind::Gid] {
+                    if defer_default_subordinate_ids
+                        || subordinate_ids
+                            .iter()
+                            .any(|(declared, _)| *declared == kind)
+                    {
+                        args.extend(["-K".to_string(), format!("{}=0", kind.useradd_count_key())]);
+                    }
                 }
                 if system {
                     args.push("--system".to_string());
@@ -1796,6 +1870,7 @@ impl AccountAction {
                 system: _,
                 // Planning refuses sub-IDs on macOS.
                 subordinate_ids: _,
+                defer_default_subordinate_ids: _,
             } => {
                 let uid = uid.ok_or_else(|| eyre!("bootstrap user '{name}' needs uid on macOS"))?;
                 let gid = primary_gid
@@ -2051,6 +2126,14 @@ impl AccountStep {
         match self {
             Self::Run { program, args } => format!("{program} {}", args.join(" ")),
             Self::CreateHome { path, .. } => format!("creating home {}", path.display()),
+            Self::DefaultSubordinateIds { user, kinds } => format!(
+                "giving {user} default {}",
+                kinds
+                    .iter()
+                    .map(|kind| kind.key())
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            ),
             Self::SubordinateIds { user, ranges } => format!(
                 "setting {} for {user}",
                 ranges
@@ -2075,6 +2158,12 @@ impl AccountStep {
             Self::SubordinateIds { user, ranges } => {
                 subordinate_ids::apply(&user, &ranges, &|args| run_account_command("usermod", args))
                     .map(|()| None)
+            }
+            Self::DefaultSubordinateIds { user, kinds } => {
+                subordinate_ids::apply_defaults(&user, &kinds, &|args| {
+                    run_account_command("usermod", args)
+                })
+                .map(|()| None)
             }
         }
     }
@@ -3035,7 +3124,7 @@ mod tests {
             ),
             "{plan:?}"
         );
-        assert_eq!(names(user_order(&users)), ["old", "example", "plain"]);
+        assert_eq!(names(user_order(&users)), ["old", "plain", "example"]);
 
         // An owner that is already gone frees nothing: its line stays.
         let mut users = vec![
@@ -3094,6 +3183,66 @@ mod tests {
         let plan = request.plan();
         assert_eq!(plan.action, ResourceAction::Unknown, "{plan:?}");
         assert!(plan.current.contains("for UID 1500 by number"), "{plan:?}");
+    }
+
+    fn deferred(request: &UserRequest) -> Vec<AccountStep> {
+        let mut action = request.action().unwrap().unwrap();
+        if let AccountAction::CreateUser {
+            defer_default_subordinate_ids,
+            ..
+        } = &mut action
+        {
+            *defer_default_subordinate_ids = true;
+        }
+        action.linux_steps()
+    }
+
+    #[test]
+    fn new_users_get_default_ranges_after_the_declared_ones() {
+        let useradd = run(
+            "useradd",
+            &[
+                "-K",
+                "SUB_UID_COUNT=0",
+                "-K",
+                "SUB_GID_COUNT=0",
+                "--gid",
+                "example",
+                "--no-create-home",
+                "example",
+            ],
+        );
+        // A user with only sub-UIDs gets its sub-GIDs by default, last.
+        let declared = user_with_subuids(UserInspection::Missing, "");
+        assert_eq!(
+            deferred(&declared),
+            vec![
+                useradd.clone(),
+                AccountStep::SubordinateIds {
+                    user: "example".to_string(),
+                    ranges: vec![(subordinate_ids::Kind::Uid, RANGE)],
+                },
+                AccountStep::DefaultSubordinateIds {
+                    user: "example".to_string(),
+                    kinds: vec![subordinate_ids::Kind::Gid],
+                },
+            ]
+        );
+        let plain = user(Platform::Linux, UserInspection::Missing);
+        assert_eq!(
+            deferred(&plain),
+            vec![
+                useradd,
+                AccountStep::DefaultSubordinateIds {
+                    user: "example".to_string(),
+                    kinds: vec![subordinate_ids::Kind::Uid, subordinate_ids::Kind::Gid],
+                },
+            ]
+        );
+        // useradd gives a system user none, so mise does not either.
+        let mut system = user(Platform::Linux, UserInspection::Missing);
+        system.system = true;
+        assert_eq!(deferred(&system).len(), 1);
     }
 
     #[test]

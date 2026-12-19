@@ -102,8 +102,8 @@ assert_fail "mise bootstrap accounts apply --yes" "refusing unsafe change"
 sudo sed -i "/^$other:/d" /etc/subuid
 
 # A user declared after one that useradd gives a default range still gets its
-# own, even when that default would have been the same range: users with
-# sub-IDs are created first.
+# own, even when that default would have been the same range: the other new
+# user gets its default once the declared ranges are in place.
 sudo userdel "$user"
 lowest_free() {
   sort -t: -k2,2n "$1" | awk -F: -v cur=100000 '$2 + $3 > cur { if ($2 - cur >= 65536) exit; cur = $2 + $3 } END { print cur }'
@@ -123,7 +123,8 @@ subgids = { start = $(lowest_free /etc/subgid), count = 65536 }
 EOF
 assert_succeed "mise bootstrap accounts apply --yes"
 assert "grep -c '^$user:' /etc/subuid" "1"
-assert_succeed "grep -q '^$other:' /etc/subuid"
+assert "grep -c '^$other:' /etc/subuid" "1"
+assert "grep -c '^$other:' /etc/subgid" "1"
 sudo userdel "$other"
 
 # Two declared users cannot share a range.

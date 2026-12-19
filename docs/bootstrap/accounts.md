@@ -100,9 +100,13 @@ subgids = { start = 1000000, count = 2097152 }
 
 - The declared range becomes the user's only range in that file. mise removes
   the user's other lines, because the kernel refuses a container ID map that
-  spans two ranges. A new user gets no default range from `useradd` for a kind
-  it declares, and users that declare ranges are created before the others, so
-  another new user's default range cannot take a declared one.
+  spans two ranges. When a run declares any range, `useradd` gives the users it
+  creates no default ranges. Once every declared range is in place, mise gives
+  each new non-system user the default range `useradd` would have given for
+  each kind it does not declare. It uses the first free range that fits
+  `SUB_UID_MIN`, `SUB_UID_MAX`, and `SUB_UID_COUNT` (or the `SUB_GID_` keys)
+  from `/etc/login.defs`. So a new user's default cannot take a declared
+  range.
 - A range that overlaps another user's line in the file is reported as
   `unknown`, and apply fails. Two declared users cannot have overlapping ranges
   of the same kind.

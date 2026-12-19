@@ -48,6 +48,14 @@ impl Kind {
         }
     }
 
+    /// The login.defs keys for the first and last ID of default ranges.
+    fn login_defs_bounds(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Uid => ("SUB_UID_MIN", "SUB_UID_MAX"),
+            Self::Gid => ("SUB_GID_MIN", "SUB_GID_MAX"),
+        }
+    }
+
     fn del_flag(self) -> &'static str {
         match self {
             Self::Uid => "--del-subuids",
@@ -365,19 +373,21 @@ pub fn apply(
         .iter()
         .map(|declared| (declared.kind, &declared.inspection, declared.desired))
         .collect::<Vec<_>>();
+    // Warn as soon as the first call has changed an existing range, rather
+    // than after the whole plan, so nothing that fails later can swallow it:
+    // the next run sees the user's old range gone and has nothing to say.
+    let replaces = inspections
+        .iter()
+        .any(|declared| !declared.converged() && !declared.inspection.own.is_empty());
+    let mut warned = false;
     for args in usermod_calls(user, &changes) {
         run_usermod(&args)?;
-    }
-    // Warn here rather than after the whole plan, so a later action that
-    // fails cannot swallow it: the next run sees the range in place and has
-    // nothing left to say.
-    if inspections
-        .iter()
-        .any(|declared| !declared.converged() && !declared.inspection.own.is_empty())
-    {
-        warn!(
-            "user {user}'s sub-UIDs or sub-GIDs changed; rootless container storage made under the old ranges needs `podman system migrate` as {user}, and images or containers may need `podman system reset`"
-        );
+        if replaces && !warned {
+            warned = true;
+            warn!(
+                "user {user}'s sub-UIDs or sub-GIDs changed; rootless container storage made under the old ranges needs `podman system migrate` as {user}, and images or containers may need `podman system reset`"
+            );
+        }
     }
     for (kind, range) in desired {
         let declared = Declared {
@@ -397,6 +407,103 @@ pub fn apply(
         }
     }
     Ok(())
+}
+
+/// `useradd`'s defaults for new ranges: the first and last ID it may hand
+/// out and how many IDs each new user gets, from `/etc/login.defs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Defaults {
+    pub min: u64,
+    pub max: u64,
+    pub count: u64,
+}
+
+impl Defaults {
+    pub fn parse(kind: Kind, login_defs: &str) -> Self {
+        let (min_key, max_key) = kind.login_defs_bounds();
+        let value = |key: &str, default: u64| {
+            // The last setting wins, as in shadow-utils.
+            login_defs
+                .lines()
+                .rev()
+                .find_map(|line| {
+                    let mut fields = line.split_whitespace();
+                    (fields.next()? == key).then(|| fields.next()?.parse::<u64>().ok())?
+                })
+                .unwrap_or(default)
+        };
+        Self {
+            min: value(min_key, 100000),
+            max: value(max_key, 600100000),
+            count: value(kind.useradd_count_key(), 65536),
+        }
+    }
+
+    /// The first range of `count` IDs between `min` and `max` that no line
+    /// holds, found as `useradd` finds a new user's range.
+    pub fn free_range(self, entries: &[Entry]) -> Option<IdRange> {
+        if self.count == 0 {
+            return None;
+        }
+        let mut ranges = entries.iter().map(|entry| entry.range).collect::<Vec<_>>();
+        ranges.sort_by_key(|range| range.start);
+        let mut start = self.min;
+        for range in ranges {
+            if range.last() < start {
+                continue;
+            }
+            if range.start >= start.checked_add(self.count)? {
+                break;
+            }
+            start = range.last().checked_add(1)?;
+        }
+        let range = IdRange {
+            start,
+            count: self.count,
+        };
+        (range.last() <= self.max).then_some(range)
+    }
+}
+
+/// Run as root after every other account change in a plan that declares
+/// sub-IDs: give a user created in it the default range `useradd` would
+/// have given it for each kind in `kinds`. mise turned those defaults off
+/// for the `useradd` itself, so they could not take a range that another
+/// user in the plan declares. Like `useradd`, it skips a kind whose file is
+/// missing or whose login.defs count is 0.
+pub fn apply_defaults(
+    user: &str,
+    kinds: &[Kind],
+    run_usermod: &dyn Fn(&[String]) -> Result<()>,
+) -> Result<()> {
+    let login_defs = std::fs::read_to_string("/etc/login.defs").unwrap_or_default();
+    let mut args = vec![];
+    for kind in kinds {
+        if !kind.path().exists() {
+            continue;
+        }
+        let defaults = Defaults::parse(*kind, &login_defs);
+        if defaults.count == 0 {
+            continue;
+        }
+        let entries = read(*kind)?;
+        if entries.iter().any(|entry| entry.owner == user) {
+            continue;
+        }
+        let range = defaults.free_range(&entries).ok_or_else(|| {
+            eyre::eyre!(
+                "no free range of {} IDs left in {} for user {user}",
+                defaults.count,
+                kind.path().display()
+            )
+        })?;
+        args.extend([kind.add_flag().to_string(), range.to_string()]);
+    }
+    if args.is_empty() {
+        return Ok(());
+    }
+    args.push(user.to_string());
+    run_usermod(&args)
 }
 
 fn create_if_missing(path: &Path) -> Result<()> {
@@ -515,6 +622,57 @@ mod tests {
             range(1000000, 2097152),
         );
         assert_eq!(touching.conflict, None);
+    }
+
+    #[test]
+    fn defaults_follow_login_defs() {
+        let defs = "# comment\nSUB_UID_MIN 200000\nSUB_UID_COUNT\t1000\nSUB_GID_MAX 5\n";
+        assert_eq!(
+            Defaults::parse(Kind::Uid, defs),
+            Defaults {
+                min: 200000,
+                max: 600100000,
+                count: 1000
+            }
+        );
+        assert_eq!(
+            Defaults::parse(Kind::Gid, defs),
+            Defaults {
+                min: 100000,
+                max: 5,
+                count: 65536
+            }
+        );
+    }
+
+    #[test]
+    fn default_ranges_take_the_first_gap_that_fits() {
+        let defaults = Defaults {
+            min: 100000,
+            max: 600100000,
+            count: 65536,
+        };
+        assert_eq!(defaults.free_range(&[]), Some(range(100000, 65536)));
+        // A gap too small is skipped, ranges below min do not matter, and
+        // file order does not either.
+        let entries = parse("b:200000:65536\na:100000:65536\nlow:1:10\n");
+        assert_eq!(defaults.free_range(&entries), Some(range(265536, 65536)));
+        let entries = parse("a:100000:65536\nb:231072:65536\n");
+        assert_eq!(defaults.free_range(&entries), Some(range(165536, 65536)));
+        // Nothing fits below max.
+        let full = Defaults {
+            max: 165535,
+            ..defaults
+        };
+        assert_eq!(full.free_range(&parse("a:100000:10\n")), None);
+        assert_eq!(
+            Defaults {
+                count: 0,
+                ..defaults
+            }
+            .free_range(&[]),
+            None
+        );
     }
 
     #[test]
