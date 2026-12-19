@@ -127,6 +127,17 @@ pub(crate) fn hostname_changed(hostname: &str) {
     }
 }
 
+/// Runs `f` with templates seeing `hostname`, as they will once `[bootstrap.settings.host]` has
+/// renamed the machine, then puts the running name back. Checks that run before the rename use
+/// it to render the templates the run renders after it.
+pub fn with_hostname<T>(hostname: &str, f: impl FnOnce() -> T) -> T {
+    let saved = HOST.read().unwrap_or_else(|err| err.into_inner()).clone();
+    hostname_changed(hostname);
+    let out = f();
+    *HOST.write().unwrap_or_else(|err| err.into_inner()) = saved;
+    out
+}
+
 fn current_user() -> String {
     #[cfg(unix)]
     if let Ok(Some(user)) = nix::unistd::User::from_uid(nix::unistd::getuid()) {

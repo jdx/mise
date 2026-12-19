@@ -360,16 +360,20 @@ pub fn apply(settings: &HostSettings, dry_run: bool) -> Result<Vec<KeyStatus>> {
         );
     }
     let mut changed = vec![];
+    let mut refused = false;
     for status in status(settings) {
         match &status.state {
             KeyState::Set => info!("host: {} already {}", status.key, status.desired),
             KeyState::Unknown(reason) if !dry_run => {
                 bail!("[bootstrap.settings.host] {}: {reason}", status.key)
             }
-            KeyState::Unknown(reason) => warn!(
-                "host: would not set {} to {}: {reason}",
-                status.key, status.desired
-            ),
+            KeyState::Unknown(reason) => {
+                refused = true;
+                warn!(
+                    "host: would not set {} to {}: {reason}",
+                    status.key, status.desired
+                )
+            }
             KeyState::Differs => {
                 info!(
                     "host: {}{} {} -> {}",
@@ -383,8 +387,9 @@ pub fn apply(settings: &HostSettings, dry_run: bool) -> Result<Vec<KeyStatus>> {
         }
     }
     if dry_run {
-        // the rest of the dry run previews what the apply would render, with the new name
-        if let Some(hostname) = changed_settings(&changed).hostname {
+        // the rest of the dry run previews what the apply renders after the rename; nothing after
+        // this step renders the host section again. A refused key means the apply changes nothing.
+        if let Some(hostname) = changed_settings(&changed).hostname.filter(|_| !refused) {
             crate::host_context::hostname_changed(&hostname);
         }
         return Ok(changed);
@@ -411,6 +416,25 @@ pub fn apply(settings: &HostSettings, dry_run: bool) -> Result<Vec<KeyStatus>> {
         }
     }
     Ok(changed)
+}
+
+/// The hostname `apply` would set: none when the hostname already matches, when a key cannot be
+/// read (the apply refuses before writing), or when host settings cannot be applied here.
+pub fn planned_hostname(settings: &HostSettings) -> Option<String> {
+    if settings.hostname.is_none() || !is_available() {
+        return None;
+    }
+    let statuses = status(settings);
+    if statuses
+        .iter()
+        .any(|status| matches!(status.state, KeyState::Unknown(_)))
+    {
+        return None;
+    }
+    statuses
+        .into_iter()
+        .find(|status| status.key == "hostname" && status.state == KeyState::Differs)
+        .map(|status| status.desired)
 }
 
 fn changed_settings(changed: &[KeyStatus]) -> HostSettings {

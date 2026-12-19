@@ -125,3 +125,11 @@ rm sudo.stdin
 assert_succeed 'mise bootstrap --yes --only files'
 assert_not_contains 'cat sudo.stdin 2>/dev/null' 'set_hostname'
 assert_not_contains 'cat sudo.stdin 2>/dev/null' 'set_timezone'
+
+# dotfiles are written after the host step, so their check before any change
+# renders them with the name it sets, as a dry run previews them
+echo '{% if bootstrap.host.hostname != "mise-e2e-host" %}{{ throw(message="not renamed yet") }}{% endif %}renamed' >named.tmpl
+printf '[dotfiles]\n"~/.named" = { source = "%s/named.tmpl", mode = "template" }\n' "$PWD" >"$MISE_CONFIG_DIR/config.toml"
+assert_succeed 'mise bootstrap --dry-run --only settings,dotfiles'
+assert_fail 'mise bootstrap --yes --only settings,dotfiles' 'after setting it to mise-e2e-host'
+assert_fail 'test -e ~/.named'

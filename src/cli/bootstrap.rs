@@ -762,25 +762,25 @@ impl Bootstrap {
         if !self.dry_run {
             last_applied_record::capture_steps(&config, &secrets, &skip).await;
         }
+        // rendered once, here, and applied after every check below
+        let host_settings = if skip.contains(&BootstrapPart::Settings) || in_user_part {
+            None
+        } else {
+            Some(system::host_settings::from_config(&config)?).filter(|host| !host.is_empty())
+        };
         if !self.dry_run && !skip.contains(&BootstrapPart::Dotfiles) {
             let files = system::files::files_from_config(&config)?;
-            system::files::preflight_templates(&config, &files, &secrets)?;
-        }
-        // before system files are rendered, so a template that names the host renders once, with
-        // the new name, and so the rest of the run, its logs, and the services it starts see the
-        // machine's own name and timezone
-        if skip.contains(&BootstrapPart::Settings) {
-            debug!("bootstrap: host settings skipped");
-        } else if in_user_part {
-            debug!("bootstrap: host settings are applied by the root bootstrap");
-        } else {
-            let host = system::host_settings::from_config(&config)?;
-            if !host.is_empty() {
-                info!("bootstrap: host");
-                system::host_settings::apply(&host, self.dry_run)?;
+            // dotfiles are rendered after the host step, so check them with the name it sets
+            match host_settings
+                .as_ref()
+                .and_then(system::host_settings::planned_hostname)
+            {
+                Some(hostname) => system::host_context::with_hostname(&hostname, || {
+                    system::files::preflight_templates(&config, &files, &secrets)
+                })?,
+                None => system::files::preflight_templates(&config, &files, &secrets)?,
             }
         }
-
         // a dry run changes nothing, so a template whose secret is unavailable
         // is reported as not inspected, as `mise bootstrap plan` does
         let mut not_inspected_files = vec![];
@@ -909,6 +909,19 @@ impl Bootstrap {
         let mut notified_services = system::services::ServiceNotifications::default();
         let mut dry_run_config_files = None;
         let mut post_packages_ran = false;
+
+        // first of the changes, after every check above, so the rest of the run, its logs, and the
+        // services it starts see the machine's own name and timezone. Files, services and Compose
+        // prepared above were rendered with the name the run started with; dotfiles and hooks
+        // render when they run, after this.
+        if skip.contains(&BootstrapPart::Settings) {
+            debug!("bootstrap: host settings skipped");
+        } else if in_user_part {
+            debug!("bootstrap: host settings are applied by the root bootstrap");
+        } else if let Some(host) = &host_settings {
+            info!("bootstrap: host");
+            system::host_settings::apply(host, self.dry_run)?;
+        }
 
         let allow_pending_accounts = if let Some(accounts) = managed_accounts {
             if accounts.groups.is_empty() && accounts.users.is_empty() {

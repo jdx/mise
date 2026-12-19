@@ -56,12 +56,17 @@ timezone = "UTC"
 running hostname, and a hostname template that renders that name leaves the
 hostname alone: it does not copy a temporary running name into
 `/etc/hostname`, or on macOS over the computer's other names. The timezone is
-still set. Templates that run after the hostname changes, such as
-[system files](/bootstrap/files.html) and hooks, see the new name in
-`bootstrap.host.hostname`, and so do those a dry run previews. A config root whose template leaves the hostname alone
-and another root that sets one are an error. A host's
+still set. A config root whose template leaves the hostname alone and another
+root that sets one are an error. A host's
 [`vars`](/bootstrap/remote.html#per-host-values) work too, such as
 <code v-pre>{{ bootstrap.host.vars.hostname | default(value=bootstrap.host.name) }}</code>.
+
+Dotfiles and hooks render when they run, so those after the host step see the
+new name in `bootstrap.host.hostname`, and so does a dry run's preview of them.
+[System files](/bootstrap/files.html), services and
+Compose projects are rendered and checked before anything changes, so on the run
+that renames the machine they still see the old one. In those templates, use
+`bootstrap.host.name` or the hostname itself.
 
 ## Linux
 
