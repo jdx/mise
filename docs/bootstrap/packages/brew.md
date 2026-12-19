@@ -345,8 +345,8 @@ skips each with a warning. It then runs the
 formula's declarative `post_install_steps` from the Homebrew API, which is how
 `ca-certificates` builds `etc/ca-certificates/cert.pem` and `openssl@4` links
 its `cert.pem` to it. mise implements the generic step types (`symlink`,
-`copy`, `move`, `remove`, `mkdir_p`, `touch`, `write`, `set_permissions` and
-`run`). It skips a step for a tool-specific type, such as
+`copy`, `move`, `remove`, `mkdir_p`, `touch`, `write`, `set_permissions`,
+`terminate_process` and `run`). It skips a step for a tool-specific type, such as
 `compile_gsettings_schemas`, and warns; run `brew postinstall <formula>` if you
 have Homebrew and the formula needs it. A failing step is a warning, not an
 install failure, as in Homebrew.

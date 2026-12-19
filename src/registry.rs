@@ -1115,6 +1115,13 @@ impl RegistryTool {
         }
     }
 
+    /// Whether any entry bounds the versions its backend serves.
+    pub(crate) fn has_version_bounds(&self) -> bool {
+        self.backends
+            .iter()
+            .any(|rb| rb.min_version.is_some() || rb.max_version.is_some())
+    }
+
     /// Whether any entry naming `full` serves `version`. A backend the
     /// registry does not list (an override, say) serves every version.
     pub(crate) fn backend_supports_version(&self, full: &str, version: &str) -> bool {
