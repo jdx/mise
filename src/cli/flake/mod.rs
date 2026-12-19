@@ -50,18 +50,12 @@ impl Source {
             self.build_import.is_empty() || !no_build && Settings::get().nix.local_builds,
             "--build-import can build its generator locally, which --no-build and nix.local_builds = false disallow"
         );
-        Ok(self.into())
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-impl From<Source> for crate::backend::nix_flake::Request {
-    fn from(source: Source) -> Self {
-        Self {
-            reference: source.reference.unwrap_or_default(),
-            large_eval: source.large_eval,
-            build_import: source.build_import,
-        }
+        Ok(crate::backend::nix_flake::Request {
+            reference: self.reference.unwrap_or_default(),
+            large_eval: self.large_eval,
+            build_import: self.build_import,
+            downloads: crate::backend::nix_flake::local_builds_enabled(no_build),
+        })
     }
 }
 

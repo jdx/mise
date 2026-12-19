@@ -6,6 +6,7 @@ description: "[experimental] Manage the Nix store mise keeps for Nix tools"
 # `mise nix`
 
 - **Usage:** `mise nix <SUBCOMMAND>`
+- **Effect:** read-only
 - **Source code:** [`src/cli/nix/mod.rs`](https://github.com/jdx/mise/blob/main/src/cli/nix/mod.rs)
 
 [experimental] Manage the Nix store mise keeps for Nix tools

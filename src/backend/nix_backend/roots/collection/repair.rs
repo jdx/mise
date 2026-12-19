@@ -1,7 +1,7 @@
 //! Prefixes may hard-link unchanged files from their store. Editing one
 //! through a prefix changes the store object too. Repair moves such an
 //! object aside and names the installs that still share its files.
-use super::{Stores, check_volume, short_root};
+use super::{Purpose, Stores, short_root};
 use crate::backend::nix_backend::{NixRoot, gc};
 use crate::config::Settings;
 use crate::dirs;
@@ -24,8 +24,12 @@ impl NixRoot {
         );
         let name = object_name(path)?;
         let client = Client::default();
-        let stores = Stores::lock(&dirs::DATA, &short_root()?, &client, check_volume)?;
+        let stores = Stores::lock(&dirs::DATA, &short_root()?, &client, Purpose::Repair)?;
         let mut found = false;
+        // An older store may copy into prefixes while a newer one links the
+        // same object, so a store that cannot repair does not end the search.
+        let mut copying = Vec::new();
+        let mut repairable = false;
         for store in &stores.managed {
             let objects = store.registry.objects(&client).map_err(gc::name_repair)?;
             let Some(object) = objects
@@ -38,7 +42,15 @@ impl NixRoot {
             let tree = store.path.join("store").join(name);
             // Read the inodes first: repair moves the tree out of the store.
             let inodes = inodes(&tree)?;
-            match store.registry.repair(object) {
+            let repaired = match store.registry.repair(object) {
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                    copying.push(store.path.display().to_string());
+                    continue;
+                }
+                repaired => repaired,
+            };
+            repairable = true;
+            match repaired {
                 Ok(false) => info!("{} matches its signed hash", tree.display()),
                 Ok(true) => {
                     info!("moved the damaged {} aside", tree.display());
@@ -52,10 +64,6 @@ impl NixRoot {
                         }
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::Unsupported => bail!(
-                    "{} does not link prefixes to its store. Reinstall the tools that use it",
-                    store.path.display()
-                ),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     bail!("cannot repair {} now: {e}", tree.display())
                 }
@@ -63,6 +71,11 @@ impl NixRoot {
             }
         }
         ensure!(found, "{name} is not an object of a managed Nix store");
+        ensure!(
+            repairable,
+            "{} does not link prefixes to its store. Reinstall the tools that use it",
+            copying.join(" and ")
+        );
         Ok(())
     }
 }
