@@ -7257,8 +7257,10 @@ Offline, an earlier local build is verified and reused without building.
 Prints the absolute path of a private copy that remains available after
 mise exits. On supported Linux filesystems and on macOS, repeated builds
 of a cached output verify and reuse a signed copy. Changes to a retained
-copy stop the build. Requires a trusted flake on Linux or macOS. No hooks
-or result links are used.
+copy stop the build. When the host has labeled the copy so it cannot be
+verified (macOS provenance, an SELinux label), the build makes a fresh
+copy at a new path instead, and the labeled one is never used. Requires a
+trusted flake on Linux or macOS. No hooks or result links are used.
 .PP
 \fBUsage:\fR mise flake build [OPTIONS] [<FLAKE>]
 .PP

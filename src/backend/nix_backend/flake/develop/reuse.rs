@@ -63,7 +63,8 @@ pub(super) fn reusing<T>(
         return run(None);
     }
     // No other run holds the lock, so a marker is from a run that stopped
-    // before removing it. Its command may still be running.
+    // before removing it. Its command may still be running. A scan that
+    // cannot tell counts as one.
     if let Some(unfinished) = unfinished(root) {
         warn!(
             "kept development shell inputs may still be in use by an interrupted run \
@@ -129,9 +130,18 @@ fn unmark(marker: &Path) {
     }
 }
 
+/// A marker an earlier run left, or the marker directory itself when it
+/// cannot be read. Only a missing or empty directory allows replacement.
 fn unfinished(root: &Path) -> Option<PathBuf> {
-    let mut runs = root.join(SHELL_RUNS).read_dir().ok()?;
-    runs.find_map(|entry| entry.ok().map(|entry| entry.path()))
+    let runs = root.join(SHELL_RUNS);
+    let mut entries = match runs.read_dir() {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(runs),
+    };
+    entries
+        .next()
+        .map(|entry| entry.map_or_else(|_| runs.clone(), |entry| entry.path()))
 }
 
 fn populated(inputs: &Path) -> bool {
@@ -289,6 +299,22 @@ mod tests {
             ]
         );
         assert!(unfinished(root.path()).is_none());
+    }
+
+    #[test]
+    fn an_unreadable_marker_directory_keeps_the_inputs() {
+        let root = root();
+        let inputs = root.path().join(SHELL_INPUTS);
+        let mut runs = Vec::new();
+        reusing(root.path(), shell("a", &mut runs)).unwrap();
+        // Not a directory, so it cannot be listed (or hold a new marker).
+        let markers = root.path().join(SHELL_RUNS);
+        fs::remove_dir(&markers).unwrap();
+        fs::write(&markers, "").unwrap();
+        assert_eq!(unfinished(root.path()), Some(markers));
+        reusing(root.path(), shell("b", &mut runs)).unwrap();
+        assert_eq!(fs::read_to_string(inputs.join("closure")).unwrap(), "a");
+        assert_eq!(runs, vec![Some(inputs), None]);
     }
 
     #[test]

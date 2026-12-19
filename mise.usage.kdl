@@ -4698,8 +4698,10 @@ Offline, an earlier local build is verified and reused without building.
 Prints the absolute path of a private copy that remains available after
 mise exits. On supported Linux filesystems and on macOS, repeated builds
 of a cached output verify and reuse a signed copy. Changes to a retained
-copy stop the build. Requires a trusted flake on Linux or macOS. No hooks
-or result links are used.
+copy stop the build. When the host has labeled the copy so it cannot be
+verified (macOS provenance, an SELinux label), the build makes a fresh
+copy at a new path instead, and the labeled one is never used. Requires a
+trusted flake on Linux or macOS. No hooks or result links are used.
 """#
         flag --large-eval help="Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply."
         flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
