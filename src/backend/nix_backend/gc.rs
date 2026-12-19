@@ -28,14 +28,31 @@ pub(crate) fn load_infos(path: &Path) -> Result<Infos> {
     }
 }
 
+/// Callers hold the lock for `path`. The staging file has a fixed sidecar
+/// name (64 hex digits), so one left by an interrupted write neither blocks
+/// cleanup nor piles up: the next save overwrites it.
 pub(crate) fn save_infos(path: &Path, infos: &Infos) -> Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| eyre!("invalid Nix metadata path"))?;
-    let pending = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(&pending, infos)?;
-    pending.persist(path)?;
+    let pending = pending_infos(path)?;
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&pending)?;
+    serde_json::to_writer(&file, infos)?;
+    file.sync_all()?;
+    fs::rename(&pending, path)?;
     Ok(())
+}
+
+pub(crate) fn pending_infos(path: &Path) -> Result<PathBuf> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        eyre::bail!("invalid Nix metadata path {}", path.display());
+    };
+    Ok(parent.join(format!(
+        "{}.json",
+        crate::hash::hash_sha256_to_str(&format!("pending:{}", name.to_string_lossy()))
+    )))
 }
 
 pub(crate) fn sync_dir(path: &Path) -> Result<()> {
