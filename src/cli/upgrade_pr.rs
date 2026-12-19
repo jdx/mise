@@ -1427,7 +1427,7 @@ where
         }
     }
     git.push(repo, &commit, &target.branch, tip.as_deref())?;
-    repo.open_or_update(&target.branch, &target.base, &title, &body)
+    repo.open_or_update(&target.branch, &target.base, &title, &body, opts.rebase)
         .await
         .map(Some)
 }
@@ -2334,8 +2334,19 @@ impl GithubRepo {
         base: &str,
         title: &str,
         body: &str,
+        rebase: Option<u64>,
     ) -> Result<PullRequest> {
-        if let Some(existing) = self.open_pull(branch, base).await? {
+        let existing = self.open_pull(branch, base).await?;
+        // A rebase redoes its own pull request: one that closed since the
+        // push gets no other in its place.
+        if let Some(number) = rebase
+            && existing.as_ref().map(|pr| pr.number) != Some(number)
+        {
+            bail!(
+                "pull request #{number} closed while it was rebased, so no pull request was opened or updated; {branch} already holds the rebased commit"
+            );
+        }
+        if let Some(existing) = existing {
             // A pull request someone else opened keeps its title and
             // description, so mise never marks one as its own.
             if !existing.is_mise() {

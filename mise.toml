@@ -17,7 +17,7 @@ cargo-insta = "latest"
 git-cliff = "latest"
 gh = "latest"
 hk = { version = "latest", minimum_release_age = "0s" }
-arbitre = "latest"
+arbitre = { version = "latest", minimum_release_age = "0s" }
 # Refreshes .github/workflows/actions.lock when the actions group updates the workflows.
 gh-actions-lock = "0.5.1"
 jq = "latest"
