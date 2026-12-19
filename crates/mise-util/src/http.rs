@@ -4353,6 +4353,22 @@ pub fn rewritten_request_netrc_headers(request: &Url, named: &Url) -> HeaderMap 
     apply_url_replacements(&mut mirror);
     if mirror.host() != named.host() && request.origin() == mirror.origin() {
         replacement_netrc_headers(request)
+    } else if mirror.host() == named.host()
+        && request.origin() == mirror.origin()
+        && !same_server(named, request)
+    {
+        // A rewrite to another port or scheme of the same host reaches another server, which
+        // takes no netrc login and only an `http.credentials` entry that names its port, and
+        // nothing in the clear for a request that was for HTTPS, as in the shared client.
+        let mut headers = HeaderMap::new();
+        if !(named.scheme() == "https" && request.scheme() == "http")
+            && request.password().is_none()
+            && !crate::untrusted_hosts::netrc_denied(request)
+            && let Some(value) = crate::http_credentials::port_authorization(request)
+        {
+            headers.insert(AUTHORIZATION, value);
+        }
+        headers
     } else if mirror.scheme() == "https" && request.scheme() == "http" {
         // A redirect from an HTTPS download to HTTP (the URL after the operator's replacements,
         // which is the one the first request goes to): the server chose that, so no credential

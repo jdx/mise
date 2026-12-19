@@ -37,7 +37,14 @@ impl<T> Default for KeyedCache<T> {
 }
 
 impl<T: Clone> KeyedCache<T> {
+    #[cfg(test)]
     fn get_or_compute(&self, key: &str, compute: impl FnOnce() -> T) -> T {
+        self.get_or_compute_if(key, || (compute(), true))
+    }
+
+    /// Like [`Self::get_or_compute`], keeping the result only when `compute` says to: a helper
+    /// that stalled may answer once it recovers, so that miss is not remembered.
+    fn get_or_compute_if(&self, key: &str, compute: impl FnOnce() -> (T, bool)) -> T {
         let slot = self
             .0
             .lock()
@@ -46,7 +53,14 @@ impl<T: Clone> KeyedCache<T> {
             .or_default()
             .clone();
         let mut slot = slot.lock().expect("credential cache entry poisoned");
-        slot.get_or_insert_with(compute).clone()
+        if let Some(value) = slot.as_ref() {
+            return value.clone();
+        }
+        let (value, keep) = compute();
+        if keep {
+            *slot = Some(value.clone());
+        }
+        value
     }
 }
 
@@ -130,18 +144,22 @@ pub fn get_credential_command_token(provider: &str, cmd: &str, host: &str) -> Op
         );
     }
 
-    CREDENTIAL_COMMAND_CACHE.get_or_compute(&format!("{provider}:{host}"), || {
+    CREDENTIAL_COMMAND_CACHE.get_or_compute_if(&format!("{provider}:{host}"), || {
         run_credential_command(provider, cmd, host)
     })
 }
 
-fn run_credential_command(provider: &str, cmd: &str, host: &str) -> Option<String> {
-    let mut command = credential_command_process(provider, cmd, host)?;
+fn run_credential_command(provider: &str, cmd: &str, host: &str) -> (Option<String>, bool) {
+    let Some(mut command) = credential_command_process(provider, cmd, host) else {
+        return (None, true);
+    };
     command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let result = output_with_deadline(command, None, HELPER_DEADLINE).and_then(|output| {
+    let ran = run_with_deadline(command, None, HELPER_DEADLINE);
+    let keep = !matches!(ran, Err(HelperStop::TimedOut));
+    let result = ran.ok().and_then(|output| {
         if !output.status.success() {
             if let Ok(err) = String::from_utf8(output.stderr)
                 && !err.trim().is_empty()
@@ -164,7 +182,7 @@ fn run_credential_command(provider: &str, cmd: &str, host: &str) -> Option<Strin
             "not found"
         }
     );
-    result
+    (result, keep)
 }
 
 /// How long a credential helper may run. A stuck keychain or a command waiting on a prompt
@@ -172,22 +190,47 @@ fn run_credential_command(provider: &str, cmd: &str, host: &str) -> Option<Strin
 /// the same entry, from ever being sent.
 const HELPER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Run `command` (already given its stdio) with `input` on its stdin, and collect its output,
-/// or kill it and return `None` once `deadline` has passed.
+/// Why a helper gave no output.
+#[derive(Debug, PartialEq)]
+enum HelperStop {
+    /// It was still running at its deadline and was stopped.
+    TimedOut,
+    /// It could not be started, or its output could not be read.
+    Failed,
+}
+
+/// [`run_with_deadline`] for a caller that does not care why there is no output.
+#[cfg(test)]
 fn output_with_deadline(
-    mut command: std::process::Command,
+    command: std::process::Command,
     input: Option<&[u8]>,
     deadline: std::time::Duration,
 ) -> Option<std::process::Output> {
+    run_with_deadline(command, input, deadline).ok()
+}
+
+/// Run `command` (already given its stdio) with `input` on its stdin, and collect its output,
+/// or kill it and report [`HelperStop::TimedOut`] once `deadline` has passed.
+fn run_with_deadline(
+    mut command: std::process::Command,
+    input: Option<&[u8]>,
+    deadline: std::time::Duration,
+) -> Result<std::process::Output, HelperStop> {
+    use HelperStop::Failed;
     use std::io::{Read, Write};
     if input.is_some() {
         command.stdin(std::process::Stdio::piped());
     }
     prepare_noninteractive_child(&mut command);
-    let mut child = command.spawn().ok()?;
+    let mut child = command.spawn().map_err(|_| Failed)?;
     let _running_pid = RunningPidGuard::new(Some(child.id()));
     if let Some(input) = input {
-        child.stdin.take()?.write_all(input).ok()?;
+        child
+            .stdin
+            .take()
+            .ok_or(Failed)?
+            .write_all(input)
+            .map_err(|_| Failed)?;
     }
     // Read each pipe on its own thread so a full pipe never stalls the helper. The bytes go
     // into a buffer the reader and this function share, so what a helper wrote before it
@@ -228,9 +271,9 @@ fn output_with_deadline(
             Ok(None) => {
                 debug!("credential helper did not finish within {deadline:?}; stopping it");
                 stop(&mut child);
-                return None;
+                return Err(HelperStop::TimedOut);
             }
-            Err(_) => return None,
+            Err(_) => return Err(Failed),
         }
     };
     // A helper's own child can hold the pipe open after the helper exits: wait a moment for
@@ -247,7 +290,7 @@ fn output_with_deadline(
         }
         std::mem::take(&mut *drained.0.lock().unwrap())
     };
-    Some(std::process::Output {
+    Ok(std::process::Output {
         status,
         stdout: collect(stdout),
         stderr: collect(stderr),
@@ -419,7 +462,7 @@ pub fn get_git_credential(
         Some(name) => format!("{provider}:{protocol}://{name}@{host}"),
         None => format!("{provider}:{protocol}://{host}"),
     };
-    GIT_CREDENTIAL_CACHE.get_or_compute(&cache_key, || {
+    GIT_CREDENTIAL_CACHE.get_or_compute_if(&cache_key, || {
         run_git_credential_fill(provider, protocol, &host, username)
     })
 }
@@ -429,7 +472,7 @@ fn run_git_credential_fill(
     protocol: &str,
     host: &str,
     username: Option<&str>,
-) -> Option<GitCredential> {
+) -> (Option<GitCredential>, bool) {
     let path_without_shims = path_env_without_shims();
     let input = match username {
         Some(name) => format!("protocol={protocol}\nhost={host}\nusername={name}\n\n"),
@@ -447,24 +490,25 @@ fn run_git_credential_fill(
     // shell command chosen by that project; use only the user's own helpers.
     crate::git::detach_git_command(&mut command);
     prepare_noninteractive_child(&mut command);
-    let result =
-        output_with_deadline(command, Some(input.as_bytes()), HELPER_DEADLINE).and_then(|output| {
-            if !output.status.success() {
-                return None;
-            }
-            let stdout = String::from_utf8(output.stdout).ok()?;
-            let field = |name: &str| {
-                stdout
-                    .lines()
-                    .find_map(|line| line.strip_prefix(name))
-                    .map(str::to_string)
-            };
-            Some(GitCredential {
-                // An empty user name is the answer for a helper that stores a bare token.
-                username: field("username="),
-                password: field("password=").filter(|password| !password.is_empty())?,
-            })
-        });
+    let ran = run_with_deadline(command, Some(input.as_bytes()), HELPER_DEADLINE);
+    let keep = !matches!(ran, Err(HelperStop::TimedOut));
+    let result = ran.ok().and_then(|output| {
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8(output.stdout).ok()?;
+        let field = |name: &str| {
+            stdout
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .map(str::to_string)
+        };
+        Some(GitCredential {
+            // An empty user name is the answer for a helper that stores a bare token.
+            username: field("username="),
+            password: field("password=").filter(|password| !password.is_empty())?,
+        })
+    });
 
     trace!(
         "{provider} git credential fill for {protocol}://{host}: {}",
@@ -474,7 +518,7 @@ fn run_git_credential_fill(
             "not found"
         }
     );
-    result
+    (result, keep)
 }
 
 /// Build an `Authorization: Bearer <token>` header value.
@@ -659,6 +703,15 @@ mod tests {
         let output =
             output_with_deadline(command, None, std::time::Duration::from_secs(10)).unwrap();
         assert_eq!(output.stdout, b"token");
+    }
+
+    /// A helper that stalled may answer once it recovers, so that miss is not remembered.
+    #[test]
+    fn a_result_marked_not_to_keep_is_computed_again() {
+        let cache: KeyedCache<u32> = Default::default();
+        assert_eq!(cache.get_or_compute_if("k", || (1, false)), 1);
+        assert_eq!(cache.get_or_compute_if("k", || (2, true)), 2);
+        assert_eq!(cache.get_or_compute_if("k", || unreachable!()), 2);
     }
 
     /// A helper that stalls holds up its own key and no other.
