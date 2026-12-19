@@ -195,13 +195,19 @@ pub fn approve_hook(root: &Path, attribute: &str, hook: &str) -> Result<()> {
     {
         return Ok(());
     }
-    let answer = prompt::confirm(format!(
+    // The `yes` setting answers for the user, as it does for trust, but
+    // never in paranoid mode.
+    let answer = if Settings::get().yes && !paranoid {
+        Confirmation::Yes
+    } else {
+        prompt::confirm(format!(
         "The shellHook of {path}#{attribute} runs on this host with your permissions, \
          network and files ({lines} lines, sha256 {short}). Run it?",
         path = style::epath(root),
         lines = hook.lines().count(),
         short = &digest[..12],
-    ))?;
+    ))?
+    };
     ensure!(
         answer == Confirmation::Yes,
         "the shellHook of {}#{attribute} is not approved. Run the command on a terminal to \

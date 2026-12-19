@@ -106,7 +106,7 @@ pub async fn prepare_layer(
             );
             Ok(FlakeLayer {
                 env: Arc::new(FlakeEnv {
-                    root: project.root.clone(),
+                    root: anchor(&project.root.join(&project.flake_dir)),
                     variables: env.variables,
                     trusted: hook,
                 }),
@@ -119,6 +119,24 @@ pub async fn prepare_layer(
         },
     )
     .await
+}
+
+/// Where the project's configs start, for the precedence split: the root of
+/// the Git worktree that holds the flake, or the flake's own directory
+/// outside Git. It depends only on where the flake is, never on whether
+/// `--flake=PATH`, a key or discovery selected it.
+fn anchor(flake_dir: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    let device = std::fs::metadata(flake_dir).map(|m| m.dev()).ok();
+    for dir in flake_dir.ancestors() {
+        if std::fs::metadata(dir).map(|m| m.dev()).ok() != device {
+            break;
+        }
+        if std::fs::symlink_metadata(dir.join(".git")).is_ok() {
+            return dir.to_path_buf();
+        }
+    }
+    flake_dir.to_path_buf()
 }
 
 #[cfg(target_os = "linux")]

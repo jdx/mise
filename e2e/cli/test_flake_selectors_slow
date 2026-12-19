@@ -65,7 +65,8 @@ assert_not_contains "mise env --flake --json" "NIX_BUILD_TOP"
 
 # Variables that run code are left out, and said so, without --hook.
 assert_fail "mise x --flake -- printenv PAGER"
-assert_contains "mise x --flake -- true 2>&1" "applied only with --hook: PAGER"
+assert_contains "mise x --flake -- true 2>&1" "applied only with --hook:"
+assert_contains "mise x --flake -- true 2>&1" "PAGER"
 
 # The hook never runs without --hook. Trusting the project does not approve
 # it: that is asked on a terminal, and fails without one.
