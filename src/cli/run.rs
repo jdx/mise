@@ -556,6 +556,9 @@ pub(crate) struct Run {
     #[usage(skip)]
     pub context_builder: crate::task::task_context_builder::TaskContextBuilder,
 
+    #[usage(flatten)]
+    pub flake: crate::cli::flake_args::FlakeArgs,
+
     #[usage(skip)]
     pub executor: Option<crate::task::task_executor::TaskExecutor>,
 
@@ -1914,6 +1917,18 @@ impl Run {
         } else {
             Vec::new()
         };
+
+        // Every task gets the flake layer, between the outer and the
+        // project's tools. Its inputs stay in place until the run ends.
+        eyre::ensure!(
+            !self.flake.hook,
+            "--hook is not supported by mise run yet: use mise x --flake --hook -- mise run"
+        );
+        let _flake = self.flake.prepare(&config).await?;
+        if let Some(layer) = &_flake {
+            crate::cli::flake_args::apply(layer, &mut ts);
+            self.context_builder.flake = Some(crate::cli::flake_args::env(layer));
+        }
 
         // Run auto-enabled deps steps (unless --no-deps)
         if let Some(engine) = deps_engine {

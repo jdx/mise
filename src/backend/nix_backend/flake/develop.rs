@@ -15,8 +15,12 @@ use std::sync::Arc;
 
 #[cfg(target_os = "macos")]
 mod darwin;
+mod layer;
 #[cfg(any(target_os = "macos", test))]
 mod reuse;
+mod slots;
+
+pub use layer::{FlakeLayer, prepare_layer};
 
 /// Per-invocation opt-ins. None are persisted in the shell receipt.
 #[derive(Clone, Copy, Default)]
@@ -137,32 +141,42 @@ pub async fn develop(
                 cwd: &cwd,
                 options,
             }
-            .run(&args, &client, Settings::get().offline(), {
-                let mut transport = runtime::transport();
-                let closure = &resolved.closure;
-                // Without local builds, a shell needs every input signed.
-                // Name the one that is not. A local plan keeps the miss.
-                move |key: &str| {
-                    transport(key).map_err(|err| {
-                        if options.build_local {
-                            return super::output::cache_error(key, err);
-                        }
-                        match super::output::is_miss(key, &err)
-                            .then(|| super::output::describe_miss(closure, key))
-                            .flatten()
-                        {
-                            Some(what) => io::Error::other(format!(
-                                "{what} is missing from the signed cache, and {}",
-                                super::build::no_local_builds_reason()
-                            )),
-                            None => err,
-                        }
-                    })
-                }
-            })
+            .run(
+                &args,
+                &client,
+                Settings::get().offline(),
+                signed_transport(&resolved.closure, options.build_local),
+            )
         },
     )
     .await
+}
+
+/// The binary cache transport for a shell's inputs. Without local builds, a
+/// shell needs every input signed: name the one that is not. A local plan
+/// keeps the miss.
+fn signed_transport(
+    closure: &mise_pkg_nix_build::FlakeClosure,
+    build_local: bool,
+) -> impl FnMut(&str) -> io::Result<Box<dyn Read>> + '_ {
+    let mut transport = runtime::transport();
+    move |key: &str| {
+        transport(key).map_err(|err| {
+            if build_local {
+                return super::output::cache_error(key, err);
+            }
+            match super::output::is_miss(key, &err)
+                .then(|| super::output::describe_miss(closure, key))
+                .flatten()
+            {
+                Some(what) => io::Error::other(format!(
+                    "{what} is missing from the signed cache, and {}",
+                    super::build::no_local_builds_reason()
+                )),
+                None => err,
+            }
+        })
+    }
 }
 
 struct Session<'a> {
@@ -202,7 +216,6 @@ impl Session<'_> {
         offline: bool,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<ExitStatus> {
-        let closure = &self.resolved.closure;
         let relative = self
             .cwd
             .strip_prefix(&self.project.root)
@@ -223,65 +236,8 @@ impl Session<'_> {
         } else {
             None
         };
-        // Only plans over the runtime store can run in place in the user's
-        // /nix/store. Local builds keep their own generation stores.
         #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
-        let (plan, lease, in_system_store) = {
-            let cache = Runtime::open(self.root, &format!("shell:{}", closure.drv_path))?;
-            let system = cache.in_system_store();
-            // Local plans keep the shared lease but release the runtime
-            // writer lock: their per-selection pin lock serializes them, and
-            // other flake commands need not wait for downloads and builds.
-            if let Some(receipt) = cache.read::<DevShellReceipt>()? {
-                let plan = receipt.replay(self.snapshot, closure, client, &cache.store)?;
-                (plan, cache.lease, system)
-            } else if offline && self.options.build_local {
-                // Offline, only an earlier local build can supply the shell.
-                let lease = cache.into_lease();
-                (
-                    self.local_plan(client, offline, &lease, fetch)?,
-                    lease,
-                    false,
-                )
-            } else {
-                ensure!(
-                    !offline,
-                    "missing signed development shell receipt in offline mode"
-                );
-                check_sandbox().wrap_err("checking development shell sandbox")?;
-                // Substitute first, as Nix does: a fully signed shell needs
-                // no local pin. Fall back to local builds only after the
-                // signed cache definitely lacks an input.
-                let mut fetch = fetch;
-                let mut missed = false;
-                let signed = self.snapshot.dev_shell_recorded(
-                    closure,
-                    client,
-                    &cache.store,
-                    |key: &str| {
-                        let result = fetch(key);
-                        missed |=
-                            matches!(&result, Err(err) if err.kind() == io::ErrorKind::NotFound);
-                        result
-                    },
-                );
-                match signed {
-                    Ok((plan, receipt)) => {
-                        cache.publish(&receipt)?;
-                        (plan, cache.lease, system)
-                    }
-                    Err(_) if missed && self.options.build_local => {
-                        let lease = cache.into_lease();
-                        (
-                            self.local_plan(client, offline, &lease, fetch)?,
-                            lease,
-                            false,
-                        )
-                    }
-                    Err(err) => return Err(err.into()),
-                }
-            }
-        };
+        let (plan, lease, in_system_store) = self.plan(client, offline, fetch)?;
         // Linux children mount the verbatim store and can outlive mise.
         // Darwin runs only from its own relocated scratch tree. Keep the
         // shared lease during staging without leaving a persistent marker.
@@ -330,6 +286,73 @@ impl Session<'_> {
         #[cfg(target_os = "macos")]
         drop(lease);
         Ok(status)
+    }
+}
+
+impl Session<'_> {
+    /// Replay the shell's recorded inputs, or substitute them, falling back
+    /// to local builds where allowed. Returns the plan, the store lease that
+    /// keeps its inputs, and whether the plan is over the user's /nix/store.
+    /// Only plans over the runtime store can run in place in the user's
+    /// /nix/store. Local builds keep their own generation stores.
+    fn plan<R: Read>(
+        &self,
+        client: &Client,
+        offline: bool,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<(mise_pkg_nix_build::DevShellPlan, Arc<runtime::Lease>, bool)> {
+        let closure = &self.resolved.closure;
+        let cache = Runtime::open(self.root, &format!("shell:{}", closure.drv_path))?;
+        let system = cache.in_system_store();
+        // Local plans keep the shared lease but release the runtime
+        // writer lock: their per-selection pin lock serializes them, and
+        // other flake commands need not wait for downloads and builds.
+        Ok(if let Some(receipt) = cache.read::<DevShellReceipt>()? {
+            let plan = receipt.replay(self.snapshot, closure, client, &cache.store)?;
+            (plan, cache.lease, system)
+        } else if offline && self.options.build_local {
+            // Offline, only an earlier local build can supply the shell.
+            let lease = cache.into_lease();
+            (
+                self.local_plan(client, offline, &lease, fetch)?,
+                lease,
+                false,
+            )
+        } else {
+            ensure!(
+                !offline,
+                "missing signed development shell receipt in offline mode"
+            );
+            check_sandbox().wrap_err("checking development shell sandbox")?;
+            // Substitute first, as Nix does: a fully signed shell needs
+            // no local pin. Fall back to local builds only after the
+            // signed cache definitely lacks an input.
+            let mut fetch = fetch;
+            let mut missed = false;
+            let signed =
+                self.snapshot
+                    .dev_shell_recorded(closure, client, &cache.store, |key: &str| {
+                        let result = fetch(key);
+                        missed |=
+                            matches!(&result, Err(err) if err.kind() == io::ErrorKind::NotFound);
+                        result
+                    });
+            match signed {
+                Ok((plan, receipt)) => {
+                    cache.publish(&receipt)?;
+                    (plan, cache.lease, system)
+                }
+                Err(_) if missed && self.options.build_local => {
+                    let lease = cache.into_lease();
+                    (
+                        self.local_plan(client, offline, &lease, fetch)?,
+                        lease,
+                        false,
+                    )
+                }
+                Err(err) => return Err(err.into()),
+            }
+        })
     }
 }
 

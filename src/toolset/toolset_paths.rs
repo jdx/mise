@@ -109,6 +109,34 @@ impl Toolset {
             .collect()
     }
 
+    /// [Self::list_paths] with a flake shell's entries between the project's
+    /// tools and the outer ones (see [super::FlakeEnv]).
+    pub(crate) async fn list_layered_paths(&self, config: &Arc<Config>) -> Vec<PathBuf> {
+        let Some(layer) = &self.flake else {
+            return self.list_paths(config).await;
+        };
+        let mut installed = self.list_current_installed_versions(config);
+        if let Err(err) = Self::sort_by_overrides(&mut installed) {
+            warn!("Error ordering tool paths: {err:#}");
+        }
+        let mut tools = Vec::new();
+        for (p, tv) in installed {
+            let outer = layer.is_outer(tv.request.source());
+            let mut new_paths = p.list_bin_paths(config, &tv).await.unwrap_or_else(|e| {
+                warn!("Error listing bin paths for {tv}: {e:#}");
+                Vec::new()
+            });
+            retain_path_entries(&tv, &mut new_paths);
+            tools.extend(
+                new_paths
+                    .into_iter()
+                    .filter(|p| p.parent().is_some())
+                    .map(|p| (p, outer)),
+            );
+        }
+        layer.layer_paths(tools)
+    }
+
     /// same as list_paths but includes config.list_paths, venv paths, and MISE_ADD_PATHs from self.env()
     pub async fn list_final_paths(
         &self,
@@ -132,7 +160,7 @@ impl Toolset {
         paths.extend(env_results.tool_add_paths);
 
         // 5. Tool paths
-        paths.extend(self.list_paths(config).await);
+        paths.extend(self.list_layered_paths(config).await);
 
         // 6. `_.path` entries with `position = "append"` go after the tool paths
         paths.extend(env_results.env_paths_append);
@@ -173,7 +201,7 @@ impl Toolset {
         tool_paths.extend(env_results.tool_add_paths);
 
         // Tool installation paths
-        tool_paths.extend(self.list_paths(config).await);
+        tool_paths.extend(self.list_layered_paths(config).await);
 
         // `_.path` entries with `position = "append"` follow the tool paths. They are filtered
         // against the original PATH like tool paths, so one the shell already has stays where

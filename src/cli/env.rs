@@ -79,6 +79,9 @@ pub(crate) struct Env {
     /// Print the PATH entries mise manages, in PATH order, one per line
     #[usage(long)]
     paths: bool,
+
+    #[usage(flatten)]
+    flake: crate::cli::flake_args::FlakeArgs,
 }
 
 impl Env {
@@ -102,6 +105,17 @@ impl Env {
             warn!("failed to create shims for lazy tools: {err:#}");
         }
         ts.notify_missing_versions(missing);
+
+        eyre::ensure!(
+            !self.flake.hook,
+            "--hook needs a command: use mise x or mise run"
+        );
+        // The printed values name the flake shell's kept inputs, which stay
+        // in place until another shell needs their slot.
+        let layer = self.flake.prepare(&config).await?;
+        if let Some(layer) = &layer {
+            crate::cli::flake_args::apply(layer, &mut ts);
+        }
 
         if self.paths {
             for path in ts.managed_path_entries(&config).await? {

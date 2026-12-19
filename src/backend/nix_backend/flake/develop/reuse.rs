@@ -150,43 +150,10 @@ fn populated(inputs: &Path) -> bool {
         .is_ok_and(|mut entries| entries.next().is_some())
 }
 
-// Replace whatever is there with an empty private directory. Only called
-// with the lock held exclusively.
-fn reset(inputs: &Path) -> io::Result<()> {
-    match inputs.symlink_metadata() {
-        Ok(meta) if meta.is_dir() && meta.uid() == nix::unistd::geteuid().as_raw() => {
-            crate::file::remove_all(inputs).map_err(io::Error::other)?;
-        }
-        Ok(_) => {
-            return Err(io::Error::other(format!(
-                "{} is not a private directory",
-                inputs.display()
-            )));
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
-    }
-    fs::DirBuilder::new().mode(0o700).create(inputs)
-}
+use super::slots::reset;
 
 fn lock_file(root: &Path) -> io::Result<File> {
-    let lock = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(root.join(SHELL_INPUTS_LOCK))?;
-    let meta = lock.metadata()?;
-    if !(meta.is_file()
-        && meta.nlink() == 1
-        && meta.mode() & 0o077 == 0
-        && meta.uid() == nix::unistd::geteuid().as_raw())
-    {
-        return Err(io::Error::other("invalid development shell inputs lock"));
-    }
-    Ok(lock)
+    super::slots::open_lock(&root.join(SHELL_INPUTS_LOCK))
 }
 
 #[cfg(test)]

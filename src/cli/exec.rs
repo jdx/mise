@@ -10,6 +10,7 @@ use eyre::{Result, eyre};
 use itertools::Itertools;
 
 use crate::args::ToolArg;
+use crate::cli::flake_args::{self, FlakeArgs, FlakeLayer};
 #[cfg(test)]
 use crate::cmd;
 use crate::config::{Config, Settings};
@@ -163,6 +164,9 @@ pub(crate) struct Exec {
     #[usage(long, conflicts = "secrets", verbatim_doc_comment)]
     pub secrets_all: bool,
 
+    #[usage(flatten)]
+    pub flake: FlakeArgs,
+
     /// A native shim is completing a word, which installs nothing. Set before a
     /// command wrapper rewrites `command`, which moves the completion arguments.
     #[usage(skip)]
@@ -246,6 +250,12 @@ impl Exec {
             ts = build(&config).await?;
         }
 
+        // The flake layer goes between the outer and the project's tools.
+        let layer = self.flake.prepare(&config).await?;
+        if let Some(layer) = &layer {
+            flake_args::apply(layer, &mut ts);
+        }
+
         self.native_shim_completion = self
             .command
             .as_deref()
@@ -275,6 +285,7 @@ impl Exec {
             resolve_options,
             has_explicit_latest,
             BTreeMap::new(),
+            layer,
         )
         .await
     }
@@ -324,6 +335,7 @@ impl Exec {
             ResolveOptions::default(),
             false,
             BTreeMap::new(),
+            None,
         )
         .await
     }
@@ -334,8 +346,15 @@ impl Exec {
         ts: Toolset,
         wrapper_env: BTreeMap<String, String>,
     ) -> eyre::Result<()> {
-        self.run_with_context(config, ts, ResolveOptions::default(), false, wrapper_env)
-            .await
+        self.run_with_context(
+            config,
+            ts,
+            ResolveOptions::default(),
+            false,
+            wrapper_env,
+            None,
+        )
+        .await
     }
 
     async fn run_with_context(
@@ -345,6 +364,7 @@ impl Exec {
         resolve_options: ResolveOptions,
         has_explicit_latest: bool,
         wrapper_env: BTreeMap<String, String>,
+        layer: Option<FlakeLayer>,
     ) -> eyre::Result<()> {
         let opts = InstallOptions {
             force: false,
@@ -550,6 +570,11 @@ impl Exec {
                 symlinked_allow_paths: vec![],
             },
         );
+        // The sandbox does not grant the flake shell's inputs yet.
+        eyre::ensure!(
+            layer.is_none() || !sandbox.is_active(),
+            "--flake cannot be combined with sandbox restrictions yet"
+        );
         let project_roots: Vec<&std::path::Path> =
             config.project_root.as_deref().into_iter().collect();
         sandbox.validate_connect_ports()?;
@@ -663,6 +688,27 @@ impl Exec {
             )
         });
         let skip_wrapper_dirs = is_running || !config_wraps_command(&config, &ts, &program)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(layer) = &layer {
+            if self.flake.hook
+                && let Some(hook) = layer.hook.as_deref()
+            {
+                // mise waits for the command instead of becoming it, and
+                // removes the hook's file after.
+                let mut full: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+                for key in &env_remove {
+                    full.remove(std::ffi::OsStr::new(key));
+                }
+                full.extend(env.iter().map(|(k, v)| (k.into(), v.into())));
+                let argv = std::iter::once(program.into())
+                    .chain(env::args_as_given(
+                        args.into_iter().map(Into::into).collect(),
+                    ))
+                    .collect();
+                return flake_args::run_with_hook(layer, hook, argv, full).await;
+            }
+            layer.keep_across_exec()?;
+        }
         time!("exec");
         // shell_body_mode: true only for the `-c`/`--command` path, where
         // parse_command synthesized `shell + [flags.., body]`. A positional

@@ -46,7 +46,7 @@ TIMED_OUT_STATUS=124
 setup_isolated_env() {
   # macOS's per-user TMPDIR can exceed Pitchfork's Unix socket path limit.
   # Nix has a fixed relocation budget even on Linux.
-  if [[ $(basename "$TEST") == test_nix* || ($(os) == "macos" && $(basename "$TEST") == test_daemons*) ]]; then
+  if [[ $(basename "$TEST") == test_nix* || $(basename "$TEST") == test_flake* || ($(os) == "macos" && $(basename "$TEST") == test_daemons*) ]]; then
     TEST_ISOLATED_DIR="$(mktemp --tmpdir=/tmp --directory "$(basename "$TEST").XXXXXX")"
   else
     TEST_ISOLATED_DIR="$(mktemp --tmpdir --directory "$(basename "$TEST").XXXXXX")"

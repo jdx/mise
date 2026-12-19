@@ -18,7 +18,7 @@ mod runtime;
 mod shallow;
 
 pub use build::{BuildOptions, build, local_builds_enabled};
-pub use develop::{DevelopOptions, GoApprovals, develop};
+pub use develop::{DevelopOptions, FlakeLayer, GoApprovals, develop, prepare_layer};
 #[cfg(target_os = "linux")]
 pub use run::cleanup::maybe_reap_workers;
 pub use run::run;
@@ -49,6 +49,9 @@ pub struct Request {
     /// --no-build or `nix.local_builds = false`: recorded fetches still
     /// replay, and anything else fails.
     pub downloads: bool,
+    /// Ask on a terminal to trust an untrusted project, as for a flake the
+    /// command line names with `--flake`.
+    pub prompt_trust: bool,
 }
 
 /// Logical identities from evaluation. The selection itself is not built.
@@ -150,6 +153,27 @@ pub async fn resolve(
     .await
 }
 
+/// Ask to trust `root` as `mise trust` would. Only outside paranoid mode,
+/// where trusting the directory is enough.
+fn trust_on_prompt(root: &Path) -> Result<bool> {
+    use crate::ui::prompt::{self, Confirmation};
+    use crate::ui::style;
+    if Settings::get().paranoid.config() {
+        return Ok(false);
+    }
+    let answer = prompt::confirm(format!(
+        "{} runs the stdenv setup of the flake in {path}, in a sandbox, and puts its \
+         development shell in this command's environment. Trust {path}?",
+        style::eyellow("mise"),
+        path = style::epath(root)
+    ))?;
+    if answer != Confirmation::Yes {
+        return Ok(false);
+    }
+    config_file::trust(root)?;
+    Ok(true)
+}
+
 async fn evaluate_with_trees<T: Send + 'static, A>(
     config: Arc<Config>,
     request: Request,
@@ -178,6 +202,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
             large_eval,
             build_import,
             downloads,
+            prompt_trust,
         } = request;
         ensure!(
             build_import.is_empty() || cfg!(target_os = "linux"),
@@ -201,7 +226,8 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
         let dir = Path::new(if path.is_empty() { "." } else { path });
         let project = project::Project::discover(dir, explicit.is_some(), |root| {
             ensure!(
-                config_file::is_project_dir_trusted(&config, root),
+                config_file::is_project_dir_trusted(&config, root)
+                    || (prompt_trust && trust_on_prompt(root)?),
                 "untrusted flake project at {}. Review the project, then {}",
                 root.display(),
                 config_file::project_dir_trust_hint(root)

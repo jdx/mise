@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+
+# `--flake` adds a flake's development shell to one command's environment,
+# as one layer: above the inherited environment and tools from global or
+# parent configs, below the project's tools and every [env]. Setup runs in
+# a sandbox and only its exports reach the command. The hook runs only with
+# --hook. An untrusted flake named on the command line asks on a terminal
+# and fails without one.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64 | macos-arm64) ;;
+  *) exit 0 ;;
+esac
+# Setup runs in Bubblewrap. CI containers usually cannot create its
+# namespaces, so check that a sandbox starts, not only that it exists.
+if [[ $MISE_PLATFORM_OS == linux ]] && ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: --flake needs a working Bubblewrap sandbox"
+  exit 0
+fi
+export MISE_EXPERIMENTAL=1 MISE_NIX_INDEX=hosted
+# Inputs relocate into the root, so it must be short. The harness directory
+# is too long.
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+export MISE_NIX_ROOT
+trap 'chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+chmod 700 "$MISE_DATA_DIR"
+mkdir project
+cd project
+# shellcheck source=e2e/fixtures/nix_flake_workflow.sh
+source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
+
+# Untrusted: no terminal, no layer, and the hint.
+assert_fail_contains "mise x --flake -- printenv MIXED </dev/null" "untrusted flake project"
+assert_fail_contains "mise x --flake -- printenv MIXED </dev/null" "mise trust"
+# On a terminal mise asks, and yes trusts the project as `mise trust` does.
+if [[ $MISE_PLATFORM_OS == linux ]]; then
+  tty_run() { printf 'y\n' | script -qec "$1" /dev/null; }
+else
+  tty_run() { printf 'y\n' | script -q /dev/null sh -c "$1"; }
+fi
+assert_contains "tty_run 'mise x --flake -- printenv MIXED'" "flake"
+assert "mise x --flake -- printenv MIXED </dev/null" "flake"
+
+# Flake only, no mise.toml: the shell's variables and PATH, from inputs kept
+# under the Nix root. Without --flake, or with --no-flake, nothing changes.
+assert_contains "mise x --flake -- sh -c 'command -v jq'" "$MISE_NIX_ROOT/"
+assert_contains "mise x --flake -- jq --version" "jq-"
+assert "mise x --flake=.#ci -- hello" "Hello, world!"
+assert_fail "mise x -- printenv MIXED"
+assert_fail "mise x --flake --no-flake -- printenv MIXED"
+assert "mise env --flake --json | jq -r .MIXED" "flake"
+# Setup's sandbox paths never reach the host.
+assert_not_contains "mise env --flake --json" '"/build'
+assert_not_contains "mise env --flake --json" "NIX_BUILD_TOP"
+
+# The hook never runs without --hook, and runs on the host with it.
+assert_fail "test -e hook-ran"
+assert "mise x --flake --hook -- printenv MIXED" "flake"
+assert_succeed "test -e hook-ran"
+rm hook-ran
+assert_fail_contains "mise env --flake --hook" "--hook needs a command"
+
+# A global tool is below the flake: the flake's jq wins.
+cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[tools]
+"nix:jq" = "1.8.2"
+TOML
+mise install
+assert_contains "mise x -- sh -c 'command -v jq'" "$MISE_DATA_DIR/"
+assert_contains "mise x --flake -- sh -c 'command -v jq'" "$MISE_NIX_ROOT/"
+rm "$MISE_CONFIG_DIR/config.toml"
+
+# The project's tools and [env] are above the flake, in commands and tasks.
+cat >mise.toml <<'TOML'
+[tools]
+"nix:jq" = "1.8.2"
+
+[env]
+MIXED = "mise"
+
+[tasks.show]
+run = 'echo "MIXED=$MIXED jq=$(command -v jq) cc=${NIX_CC:+set}"'
+TOML
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+mise install
+assert_contains "mise x --flake -- sh -c 'command -v jq'" "$MISE_DATA_DIR/"
+assert "mise x --flake -- printenv MIXED" "mise"
+assert_contains "mise x --flake -- printenv NIX_CC" "$MISE_NIX_ROOT/"
+assert_contains "mise run --flake show" "MIXED=mise jq=$MISE_DATA_DIR/"
+assert_contains "mise run --flake show" "cc=set"
+assert_not_contains "mise run show" "cc=set"
+assert_fail_contains "mise run --flake --hook show" "--hook is not supported by mise run yet"
+
+# Nothing was written to the checkout but the config.
+assert_empty "git status --porcelain --ignored --untracked-files=all -- . ':!mise.toml'"

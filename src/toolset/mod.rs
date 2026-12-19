@@ -14,6 +14,7 @@ use crate::{backend, parallel};
 pub use builder::{ConfigScope, ToolsetBuilder};
 use console::truncate_str;
 use eyre::{Result, WrapErr, bail};
+pub use flake_layer::FlakeEnv;
 use helpers::TVTuple;
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
@@ -57,6 +58,7 @@ pub(crate) use toolset_env::path_without_tools;
 
 mod builder;
 pub mod env_cache;
+mod flake_layer;
 mod helpers;
 mod install_options;
 pub mod install_state;
@@ -98,6 +100,8 @@ pub struct Toolset {
     /// Original declarations for tools whose active requests were replaced by an environment override.
     pre_env_requests: tool_request_set::RuntimeOptionCandidates,
     tera_ctx: OnceCell<tera::Context>,
+    /// A flake development shell applied between outer and project tools.
+    pub flake: Option<Arc<FlakeEnv>>,
 }
 
 impl Debug for Toolset {
@@ -107,6 +111,7 @@ impl Debug for Toolset {
             .field("versions", &self.versions)
             .field("source", &self.source)
             .field("tera_ctx", &self.tera_ctx)
+            .field("flake", &self.flake.as_ref().map(|layer| layer.root()))
             .finish()
     }
 }

@@ -55,6 +55,7 @@ impl Source {
             large_eval: self.large_eval,
             build_import: self.build_import,
             downloads: crate::backend::nix_flake::local_builds_enabled(no_build),
+            prompt_trust: false,
         })
     }
 }
@@ -71,7 +72,7 @@ impl Flake {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn exit_status(status: std::process::ExitStatus) -> Result<()> {
+pub(super) fn exit_status(status: std::process::ExitStatus) -> Result<()> {
     use std::os::unix::process::ExitStatusExt;
     if !status.success() {
         let code = status

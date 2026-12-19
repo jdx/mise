@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -56,6 +56,11 @@ pub(crate) async fn path_without_tools(config: &Arc<Config>) -> Result<String> {
 }
 
 impl Toolset {
+    /// A flake layer depends on a capture the env cache does not key on.
+    fn env_cache_enabled(&self) -> bool {
+        CachedEnv::is_enabled() && self.flake.is_none()
+    }
+
     /// PATH for an environment mise hands to a child process or prints (`mise x`,
     /// `mise run`, `mise env`): the pristine PATH with the given mise-managed paths
     /// ahead of it.
@@ -386,7 +391,7 @@ impl Toolset {
         config: &Arc<Config>,
     ) -> Result<(EnvMap, BTreeSet<String>, Vec<PathBuf>)> {
         // Try to load from cache if enabled
-        if CachedEnv::is_enabled()
+        if self.env_cache_enabled()
             && let Some(cached) = self.try_load_env_cache_full(config).await?
         {
             trace!("env_cache: using cached environment");
@@ -413,7 +418,7 @@ impl Toolset {
 
         // Save to cache if enabled and no uncacheable directives
         // Use save_env_cache_split to ensure cache is compatible with env_with_path_and_split
-        if CachedEnv::is_enabled() {
+        if self.env_cache_enabled() {
             if env_results.has_uncacheable {
                 debug!(
                     "env_cache: not caching the environment: it has decrypted or redacted values \
@@ -443,7 +448,7 @@ impl Toolset {
     /// for proper handling in hook_env.
     pub async fn env_with_path_and_split(&self, config: &Arc<Config>) -> Result<SplitEnv> {
         // Try to load from cache if enabled
-        if CachedEnv::is_enabled()
+        if self.env_cache_enabled()
             && let Some(cached) = self.try_load_env_cache_full(config).await?
         {
             trace!("env_cache: using cached environment with split paths");
@@ -479,7 +484,7 @@ impl Toolset {
         env.insert(PATH_KEY.to_string(), path_env.to_string());
 
         // Save to cache if enabled and no uncacheable directives
-        if CachedEnv::is_enabled() {
+        if self.env_cache_enabled() {
             if env_results.has_uncacheable {
                 debug!(
                     "env_cache: not caching the environment: it has decrypted or redacted values \
@@ -730,26 +735,45 @@ impl Toolset {
     /// tools-aware environment pass.
     pub(crate) async fn env(&self, config: &Arc<Config>) -> Result<(EnvMap, Vec<PathBuf>)> {
         time!("env start");
-        let entries = self
-            .env_from_tools(config)
-            .await
-            .into_iter()
-            .map(|(k, v, _)| (k, v))
-            .collect::<Vec<(String, String)>>();
+        let entries = self.env_from_tools(config).await;
 
         // Collect and process MISE_ADD_PATH values into paths
         let paths_to_add: Vec<PathBuf> = entries
             .iter()
-            .filter(|(k, _)| k == "MISE_ADD_PATH")
-            .flat_map(|(_, v)| env::split_paths(v))
+            .filter(|(k, _, _)| k == "MISE_ADD_PATH")
+            .flat_map(|(_, v, _)| env::split_paths(v))
             .collect();
 
-        let mut env: EnvMap = entries
-            .into_iter()
-            .filter(|(k, _)| k != "MISE_ADD_PATH")
-            .filter(|(k, _)| !k.starts_with("MISE_TOOL_OPTS__"))
-            .rev()
-            .collect();
+        let tool_env = |entries: Vec<(String, String, String)>| -> EnvMap {
+            entries
+                .into_iter()
+                .filter(|(k, _, _)| k != "MISE_ADD_PATH")
+                .filter(|(k, _, _)| !k.starts_with("MISE_TOOL_OPTS__"))
+                .map(|(k, v, _)| (k, v))
+                .rev()
+                .collect()
+        };
+        let mut env = match &self.flake {
+            None => tool_env(entries),
+            // Outer tools, then the flake shell, then the project's tools.
+            Some(layer) => {
+                let outer_tools: HashSet<String> = self
+                    .list_current_installed_versions(config)
+                    .into_iter()
+                    .filter(|(_, tv)| layer.is_outer(tv.request.source()))
+                    .map(|(b, _)| b.id().to_string())
+                    .collect();
+                let (outer, project): (Vec<_>, Vec<_>) = entries
+                    .into_iter()
+                    .partition(|(_, _, id)| outer_tools.contains(id));
+                let mut env = tool_env(outer);
+                let mut below = env::PRISTINE_ENV.clone();
+                below.extend(env.clone());
+                env.extend(layer.overrides(&below)?);
+                env.extend(tool_env(project));
+                env
+            }
+        };
 
         env.extend(config.env().await?.clone());
         if let Some(venv) = uv::uv_venv(config, self).await? {
@@ -814,7 +838,7 @@ impl Toolset {
         for p in &add_paths {
             path_env.add(p.clone());
         }
-        for p in self.list_paths(config).await {
+        for p in self.list_layered_paths(config).await {
             path_env.add(p);
         }
         for p in config.path_dirs_append().await?.clone() {

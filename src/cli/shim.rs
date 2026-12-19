@@ -125,6 +125,7 @@ pub(crate) async fn handle_shim() -> Result<()> {
         allow_env: vec![],
         secrets: vec![],
         secrets_all: false,
+        flake: Default::default(),
         native_shim_completion: false,
     };
     time!("shim exec");
