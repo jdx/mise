@@ -85,7 +85,9 @@ tools = ["*"]
 pin = true
 
 # Crate families released together, then jdx's own crates, which skip the
-# release age, then every other crate requirement, a breaking one on its own.
+# release age, then every other crate, a breaking requirement on its own. Each
+# group raises a requirement when a release needs it and also updates its
+# crates within their requirements, including the ones only Cargo.lock holds.
 [upgrade_prs.groups.cargo-usage]
 cargo = ["usage-*"]
 bump = true
@@ -119,10 +121,6 @@ minimum_release_age = "0s"
 cargo = ["*"]
 bump = true
 breaking = "separate"
-
-# The crates no requirement names, refreshed within what Cargo.lock allows.
-[upgrade_prs.groups.cargo-lock]
-cargo = ["*"]
 
 [upgrade_prs.groups.npm]
 npm = ["*"]

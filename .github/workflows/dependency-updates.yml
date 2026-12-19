@@ -28,11 +28,13 @@ concurrency:
 
 jobs:
   dependency-updates:
-    # A description edit runs only when it ticked the rebase box of a pull
-    # request mise opened from this repository. mise checks the box again.
+    # A schedule or a manual run publishes only from main. A description edit
+    # runs only when it ticked the rebase box of a pull request mise opened
+    # from this repository. mise checks the box again.
     if: >-
       github.repository == 'jdx/mise' && (
-        github.event_name != 'pull_request' || (
+        (github.event_name != 'pull_request' && github.ref == 'refs/heads/main') || (
+          github.event_name == 'pull_request' &&
           github.event.pull_request.head.repo.full_name == github.repository &&
           startsWith(github.event.pull_request.head.ref, 'mise/upgrade-') &&
           github.event.sender.type != 'Bot' &&
