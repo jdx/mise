@@ -12,6 +12,8 @@ use std::sync::Arc;
 
 mod lease;
 pub(super) use lease::Lease;
+#[cfg(target_os = "linux")]
+pub(super) use lease::Running;
 
 pub(super) fn transport() -> impl FnMut(&str) -> io::Result<Box<dyn Read>> {
     let mut cache = None;

@@ -57,6 +57,10 @@ fn raise_nofile_limit() {
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    if let Some(code) = crate::backend::nix_flake::maybe_reap_workers() {
+        return ExitCode::from(code);
+    }
     #[cfg(unix)]
     raise_nofile_limit();
     // First, while this is the only thread and before any command lookup has read it.

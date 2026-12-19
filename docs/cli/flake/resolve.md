@@ -12,7 +12,7 @@ description: "[experimental] Resolve a package, app or development shell to its 
 [experimental] Resolve a package, app or development shell to its Nix store paths
 
 Evaluates the local flake and its locked inputs for this host. Prints
-logical output paths without building them or running shell hooks.
+logical output paths without building the selected package or running shell hooks.
 Requires a trusted project on Linux or macOS. Verified public GitHub
 inputs and pinned nixpkgs release archives are cached outside the
 project for subsequent offline use.
@@ -22,8 +22,11 @@ Neither flake.lock nor mise.lock is written.
 - **`[FLAKE]`** — Local directory with an optional #name (defaults to the nearest flake)
 
 ## Flags
+- **`--large-eval`** — Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply.
+- **`--build-import <DRV^OUTPUT>`** — Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
 - **`--dev-shell`** — Select a development shell using the nix develop search order
 - **`--app`** — Show the logical program path for a flake app without running it
+- **`--allow-shallow-git <PIN>`** — Allow one pinned shallow Git tree for this whole root. Repeat up to 32 times with root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI from an independently verified source. Any code in the evaluation can read each approved tree. Repeat approvals for offline use.
 - **`--json`** — Include the selected attribute, system, derivation and all outputs in JSON
 - **`-h --help`** — Print help
 

@@ -408,6 +408,29 @@ pub(super) fn outside_project(project: &Path, path: &Path) -> Result<bool> {
 }
 
 impl NixRoot {
+    // Duplicate both existing shared locks for a deferred Linux cleanup.
+    // Reopening by name after exec would race with a waiting implode.
+    #[cfg(target_os = "linux")]
+    pub(super) fn removal_locks(&self) -> io::Result<[std::os::fd::OwnedFd; 2]> {
+        use rustix::io::fcntl_dupfd_cloexec;
+
+        // Keep out of the helper's stdio slots even if the caller closed one.
+        Ok([
+            fcntl_dupfd_cloexec(&self._publication, 3)?,
+            fcntl_dupfd_cloexec(&self._root, 3)?,
+        ])
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_guard(data: &Path, root: &Path) -> Result<Self> {
+        let publication = lock_publication(data)?;
+        Ok(Self {
+            path: root.to_owned(),
+            _root: lock_publication(root)?,
+            _publication: publication,
+        })
+    }
+
     /// Create the data directory and configured or managed short root as needed.
     pub fn prepare() -> Result<Self> {
         Self::prepare_checked(None)

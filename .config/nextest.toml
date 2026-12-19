@@ -8,6 +8,12 @@ slow-timeout = { period = "250ms", terminate-after = 4 }
 status-level = "all"
 retries = { backoff = "exponential", count = 4, delay = "1s", max-delay = "10s" }
 
+# These integration tests launch multiple processes in sequence. The
+# escalation and delayed-delivery cases alone need more than one second.
+[[profile.default.overrides]]
+filter = 'test(backend::nix_backend::flake::run::tests::interrupt::)'
+slow-timeout = { period = "2s", terminate-after = 5 }
+
 # This test checks that the remote cache client waits as long as `Retry-After`
 # asks, and one second is the shortest wait that header can express, so the
 # test sleeps for the whole ordinary ceiling by design.
@@ -186,6 +192,12 @@ slow-timeout = { period = "500ms", terminate-after = 4 }
 # a second one. A test whose own work is over budget still fails every attempt,
 # and a test that passes only on retry is still listed as FLAKY.
 retries = { backoff = "fixed", count = 2, delay = "3s" }
+
+# Configuring CMake after replaying signed package groups exceeded all
+# three 2s attempts on a shared Mac mini in run 50201243333.
+[[profile.ci-self-hosted-mac.overrides]]
+filter = 'test(=packages::nix::tests::signed_group_replay_and_private_discovery)'
+slow-timeout = { period = "2s", terminate-after = 5 }
 
 # These two are pure CPU work (one reads every Rust source file, the other
 # parses lists a few megabytes long) and take 0.8-0.9s on the Namespace runner.

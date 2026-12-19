@@ -80,6 +80,16 @@ fn git_request(
     {
         return Err(invalid());
     }
+    upload_pack(client, url, headers, body)
+}
+
+// Call only after the exact endpoint has been authorized for this fetcher.
+pub(super) fn upload_pack(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> io::Result<reqwest::RequestBuilder> {
     let mut request = match body {
         None => client.get(url),
         Some(bytes) => client.post(url).body(bytes.to_vec()),
@@ -91,7 +101,7 @@ fn git_request(
                 | ("Content-Type", "application/x-git-upload-pack-request")
                 | ("Accept", "application/x-git-upload-pack-result")
         ) {
-            return Err(invalid());
+            return Err(io::Error::other("invalid Git upload-pack headers"));
         }
         request = request.header(name, value);
     }

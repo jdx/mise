@@ -16,7 +16,7 @@ pub(in super::super) struct Lease {
 }
 
 impl Lease {
-    pub(super) fn acquire(store: &Path) -> Result<Self> {
+    pub(in super::super) fn acquire(store: &Path) -> Result<Self> {
         let directory = File::options()
             .read(true)
             .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
@@ -61,9 +61,32 @@ pub(in super::super) struct Running<'a> {
 }
 
 impl Running<'_> {
+    #[cfg(target_os = "linux")]
+    pub(in super::super) fn handoff(&self) -> std::io::Result<(&Path, File)> {
+        Ok((&self.path, self.file.try_clone()?))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in super::super) fn resume(
+        lease: &Lease,
+        file: File,
+        path: PathBuf,
+    ) -> Result<Running<'_>> {
+        let running = Running { lease, file, path };
+        running.check()?;
+        Ok(running)
+    }
+
     // Only after confirmed exit or a definite spawn failure. Refuse to
     // remove a different invocation's marker after a path substitution.
     pub(in super::super) fn finish(self) -> Result<()> {
+        self.check()?;
+        fs::remove_file(self.path)?;
+        self.lease.directory.sync_all()?;
+        Ok(())
+    }
+
+    fn check(&self) -> Result<()> {
         let held = self.file.metadata()?;
         let current = self.path.symlink_metadata()?;
         ensure!(
@@ -73,8 +96,6 @@ impl Running<'_> {
                 && current.ino() == held.ino(),
             "Nix runtime lease marker changed"
         );
-        fs::remove_file(self.path)?;
-        self.lease.directory.sync_all()?;
         Ok(())
     }
 }
