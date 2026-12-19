@@ -260,8 +260,17 @@ fn discover(root: &Path, count: usize) -> Result<PackageEnvironment> {
         })
         .cloned()
         .collect();
+    // Group installs write .pc files with runtime library paths here. It
+    // exists only when the group has .pc files. Groups installed before
+    // the overlay keep the outputs' own directories until reinstalled.
+    let overlay = root.join(mise_pkg::group::NIX_PKG_CONFIG_DIR);
+    let pkg_config_dirs = if overlay.is_dir() {
+        vec![overlay]
+    } else {
+        env.pkg_config_dirs
+    };
     Ok(PackageEnvironment {
-        pkg_config_dirs: env.pkg_config_dirs,
+        pkg_config_dirs,
         cmake_prefixes,
         ..Default::default()
     })
