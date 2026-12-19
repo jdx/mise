@@ -106,6 +106,9 @@ impl Teardown {
         }
         if plan.is_done() && !disable {
             println!("Nothing to remove");
+            for note in &plan.notes {
+                println!("Note: {note}");
+            }
             return Ok(());
         }
         if disable {
