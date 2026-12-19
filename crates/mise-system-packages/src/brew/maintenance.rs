@@ -156,9 +156,20 @@ pub fn linked_formulae(include_all: bool) -> Result<Vec<InstalledFormula>> {
 pub async fn prune_plan(
     configured: &[PackageRequest],
     tap_urls: &BTreeMap<String, String>,
-    formula_options: &BTreeMap<String, Vec<String>>,
+    formula_option_sets: &[BTreeMap<String, Vec<String>>],
 ) -> Result<PrunePlan> {
-    let keep = configured_package_closure(configured, tap_urls, formula_options).await?;
+    // Each config's selection decides its own dependencies, so what is kept is
+    // the union of the closures; no selection at all is the default build.
+    let defaults = [BTreeMap::new()];
+    let sets = if formula_option_sets.is_empty() {
+        &defaults[..]
+    } else {
+        formula_option_sets
+    };
+    let mut keep = HashSet::new();
+    for formula_options in sets {
+        keep.extend(configured_package_closure(configured, tap_urls, formula_options).await?);
+    }
     prune_plan_from_linked_formulae(&keep)
 }
 

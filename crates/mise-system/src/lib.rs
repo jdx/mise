@@ -735,10 +735,11 @@ pub struct PruneDeclarations {
     /// The brew tap URLs of every config, also for dependencies of a declared
     /// package.
     pub brew_taps: BTreeMap<String, String>,
-    /// The options every config selects for a brew formula, so the kept closure
-    /// is the one those builds resolve.
+    /// The options each config selects for brew formulae, one map per distinct
+    /// selection, so the kept closure is the one each of those builds resolves.
+    /// Never empty.
     #[cfg(unix)]
-    pub brew_formula_options: BTreeMap<String, Vec<String>>,
+    pub brew_formula_option_sets: Vec<BTreeMap<String, Vec<String>>>,
 }
 
 impl PruneDeclarations {
@@ -784,7 +785,7 @@ fn prune_declarations_from_config_files(
     brew_taps.extend(brew_taps_from_config_files(tracked));
     let mut requests: IndexMap<String, Vec<PackageRequest>> = IndexMap::new();
     #[cfg(unix)]
-    let mut brew_formula_options: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut brew_formula_option_sets: Vec<BTreeMap<String, Vec<String>>> = vec![];
     for (path, cf) in current.iter().chain(tracked) {
         cf.check_bootstrap_config()?;
         let file = ConfigMap::from_iter([(path.clone(), cf.clone())]);
@@ -793,19 +794,22 @@ fn prune_declarations_from_config_files(
         file_taps.extend(brew_taps_from_config_files(&file));
         let (mut by_mgr, file_options) =
             package_requests_from_config_files(&file, &file_taps, false);
-        // Projects can select different options for one formula; keeping the
-        // union keeps what any of them builds with.
+        // Projects can select different options for one formula, which turn
+        // its dependencies on and off, so each selection is resolved on its own.
         #[cfg(unix)]
-        for (formula, options) in file_options
-            .get("brew")
-            .and_then(|options| options.brew_formula_options())
-            .into_iter()
-            .flatten()
         {
-            let merged = brew_formula_options.entry(formula.clone()).or_default();
-            merged.extend(options.iter().cloned());
-            merged.sort();
-            merged.dedup();
+            let mut options: BTreeMap<String, Vec<String>> = file_options
+                .get("brew")
+                .and_then(|options| options.brew_formula_options())
+                .cloned()
+                .unwrap_or_default();
+            for selected in options.values_mut() {
+                selected.sort();
+                selected.dedup();
+            }
+            if !brew_formula_option_sets.contains(&options) {
+                brew_formula_option_sets.push(options);
+            }
         }
         #[cfg(not(unix))]
         let _ = file_options;
@@ -828,7 +832,7 @@ fn prune_declarations_from_config_files(
         requests,
         brew_taps: brew_taps.into_iter().collect(),
         #[cfg(unix)]
-        brew_formula_options,
+        brew_formula_option_sets,
     })
 }
 
@@ -3429,8 +3433,8 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
     }
 
     /// A kept formula is resolved with the options its config selects, since
-    /// they decide a tap formula's dependencies; projects that select
-    /// different options are both kept.
+    /// they decide a tap formula's dependencies; each config's selection is
+    /// kept apart, so one project's `without-` cannot drop another's dependency.
     #[cfg(unix)]
     #[test]
     fn prune_declarations_collect_formula_options_of_every_config() -> Result<()> {
@@ -3450,12 +3454,18 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
             "#,
         )])?;
         let declared = prune_declarations_from_config_files(&current, &tracked, &["brew"])?;
-        assert_eq!(
-            declared.brew_formula_options,
+        let widget = |options: &[&str]| {
             BTreeMap::from([(
                 "acme/tools/widget".to_string(),
-                vec!["with-fancy".to_string(), "without-libssl".to_string()]
+                options.iter().map(|o| o.to_string()).collect::<Vec<_>>(),
             )])
+        };
+        assert_eq!(
+            declared.brew_formula_option_sets,
+            vec![
+                widget(&["with-fancy"]),
+                widget(&["with-fancy", "without-libssl"])
+            ]
         );
         Ok(())
     }

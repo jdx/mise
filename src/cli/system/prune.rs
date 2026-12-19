@@ -490,7 +490,7 @@ async fn brew_plan(config: &BootstrapHostConfig) -> Result<brew::PrunePlan> {
     match brew::prune_plan(
         &configured,
         &declared.brew_taps,
-        &declared.brew_formula_options,
+        &declared.brew_formula_option_sets,
     )
     .await
     {
