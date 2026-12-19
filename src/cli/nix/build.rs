@@ -39,10 +39,14 @@ pub(super) struct Build {
     #[usage(long, value_name = "NAME")]
     output: Option<String>,
 
-    /// Also make a symlink at PATH to the built output, replacing an
-    /// existing symlink there. Nothing else is ever replaced.
+    /// Also make a symlink at PATH to the built output. Only a symlink
+    /// already at PATH is replaced; anything else there is refused.
     #[usage(short = 'o', long, value_name = "PATH")]
     out_link: Option<std::path::PathBuf>,
+
+    /// Set by the root -n. A build has no preview, so -o refuses it.
+    #[usage(skip)]
+    preview: bool,
 
     #[usage(flatten)]
     approvals: Approvals,
@@ -114,6 +118,10 @@ impl From<Approvals> for crate::backend::nix_flake::BuildOptions {
 impl Build {
     #[cfg(nix_store)]
     pub(super) async fn run(self) -> Result<()> {
+        eyre::ensure!(
+            !(self.preview && self.out_link.is_some()),
+            "mise nix build has no dry run, so -n cannot preview --out-link; run it without -n"
+        );
         let config = crate::config::Config::get().await?;
         let path = crate::backend::nix_flake::build(
             config,
@@ -137,12 +145,21 @@ impl Build {
     }
 }
 
+impl Build {
+    pub(super) fn inherit_dry_run(&mut self, dry_run: bool) {
+        self.preview |= dry_run;
+    }
+}
+
 /// Point `link` at `target`, replacing only a symlink that is already there.
 ///
-/// Nothing is checked and then renamed over, so a file another process puts
-/// at `link` meanwhile is never lost: a new link is created only where
-/// nothing is, and a replacement swaps atomically with what is there, then
-/// swaps back unless what it took out was a symlink.
+/// Anything else at `link` is refused before mise touches it. A new link is
+/// created only where nothing is, and an existing symlink is replaced by an
+/// atomic swap (RENAME_EXCHANGE on Linux, RENAME_SWAP on macOS), never by a
+/// rename over whatever is there. Only if another process puts something
+/// else at `link` between the check and the swap does that swap take it out;
+/// mise then swaps it back while `link` still holds the link it made, and
+/// otherwise names where it is rather than undo a newer change.
 #[cfg(nix_store)]
 fn out_link(target: &std::path::Path, link: &std::path::Path) -> Result<()> {
     use eyre::WrapErr;
@@ -154,29 +171,39 @@ fn out_link(target: &std::path::Path, link: &std::path::Path) -> Result<()> {
     let context = || format!("linking {}", link.display());
     let is_symlink =
         |path: &std::path::Path| path.symlink_metadata().is_ok_and(|meta| meta.is_symlink());
-    let name = link
-        .file_name()
-        .ok_or_else(|| eyre::eyre!("{} names no file", link.display()))?;
-    let mut temp = name.to_owned();
-    temp.push(format!(".mise-link-{}", std::process::id()));
-    let temp = link.with_file_name(temp);
-    // Each pass either finishes or saw `link` vanish after symlink() found it.
+    let swap = |from: &std::path::Path, to: &std::path::Path| {
+        renameat_with(CWD, from, CWD, to, RenameFlags::EXCHANGE).map_err(std::io::Error::from)
+    };
+    // A short sibling name, so a destination name near the length limit
+    // can still be replaced.
+    let temp = link.with_file_name(format!(".mise-link-{}", std::process::id()));
+    // Each pass either finishes or saw `link` vanish after finding it.
     for _ in 0..3 {
         match symlink(target, link) {
             Ok(()) => return Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(err).wrap_err_with(context),
         }
+        match link.symlink_metadata() {
+            Ok(meta) if meta.is_symlink() => {}
+            Ok(_) => eyre::bail!("{} exists and is not a symlink", link.display()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err).wrap_err_with(context),
+        }
+        // A link left by an earlier process with this pid is stale.
+        if is_symlink(&temp) {
+            std::fs::remove_file(&temp).wrap_err_with(context)?;
+        }
         symlink(target, &temp).wrap_err_with(context)?;
-        match renameat_with(CWD, &temp, CWD, link, RenameFlags::EXCHANGE) {
+        match swap(&temp, link) {
             Ok(()) => {}
-            Err(Errno::NOENT) => {
+            Err(err) if err.raw_os_error() == Some(Errno::NOENT.raw_os_error()) => {
                 let _ = std::fs::remove_file(&temp);
                 continue;
             }
             Err(err) => {
                 let _ = std::fs::remove_file(&temp);
-                return Err(std::io::Error::from(err)).wrap_err_with(|| {
+                return Err(err).wrap_err_with(|| {
                     format!(
                         "replacing {} atomically; remove it and run the build again",
                         link.display()
@@ -189,19 +216,22 @@ fn out_link(target: &std::path::Path, link: &std::path::Path) -> Result<()> {
             std::fs::remove_file(&temp).wrap_err_with(context)?;
             return Ok(());
         }
-        renameat_with(CWD, &temp, CWD, link, RenameFlags::EXCHANGE)
-            .map_err(std::io::Error::from)
-            .wrap_err_with(|| {
-                format!(
-                    "restoring {}; it was moved to {}",
-                    link.display(),
-                    temp.display()
-                )
+        // Something else arrived at `link` after the check. Put it back,
+        // unless `link` changed again since: never undo a newer save.
+        if std::fs::read_link(link).is_ok_and(|current| current == target) {
+            swap(&temp, link).wrap_err_with(|| {
+                format!("restoring {}; it is at {}", link.display(), temp.display())
             })?;
-        if is_symlink(&temp) {
-            let _ = std::fs::remove_file(&temp);
+            if is_symlink(&temp) {
+                let _ = std::fs::remove_file(&temp);
+            }
+            eyre::bail!("{} exists and is not a symlink", link.display());
         }
-        eyre::bail!("{} exists and is not a symlink", link.display());
+        eyre::bail!(
+            "{} changed while it was linked; what was there before is at {}",
+            link.display(),
+            temp.display()
+        );
     }
     eyre::bail!("{} kept changing while it was linked", link.display())
 }
@@ -233,6 +263,12 @@ fn out_link_replaces_only_a_symlink() -> Result<()> {
     assert!(out_link(&first, &sub).is_err());
     assert_eq!(std::fs::read_to_string(sub.join("inside"))?, "kept");
     assert_eq!(std::fs::read_dir(dir.path())?.count(), 3);
+    // A name at the length limit can be replaced too.
+    let long = dir.path().join("l".repeat(255));
+    out_link(&first, &long)?;
+    out_link(&second, &long)?;
+    assert_eq!(std::fs::read_link(&long)?, second);
+    assert_eq!(std::fs::read_dir(dir.path())?.count(), 4);
     Ok(())
 }
 
@@ -258,6 +294,26 @@ fn out_link_is_opt_in() {
             panic!("expected build");
         };
         assert_eq!(args.out_link.as_deref(), link.map(std::path::Path::new));
+    }
+}
+
+#[tokio::test]
+async fn root_preview_reaches_build() {
+    use crate::cli::{Cli, Commands};
+    for flag in ["-n", "--dry-run"] {
+        let argv = ["mise", flag, "nix", "build", "-o", "result"].map(std::ffi::OsStr::new);
+        let command = Cli::parse_from_argv(&argv)
+            .unwrap()
+            .get_command()
+            .await
+            .unwrap();
+        let Commands::Nix(nix) = command else {
+            panic!("expected nix");
+        };
+        let super::Command::Build(build) = nix.command else {
+            panic!("expected build");
+        };
+        assert!(build.preview, "{flag}");
     }
 }
 
