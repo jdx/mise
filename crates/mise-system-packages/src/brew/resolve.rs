@@ -223,7 +223,9 @@ pub(super) fn formulae_by_name(
     // tap reaches it through [`dependency`].
     for rf in closure {
         if let Some(moved_from) = rf.moved_from.as_deref() {
-            by_name.entry(Cow::Borrowed(moved_from)).or_insert(rf);
+            by_name
+                .entry(Cow::Owned(tap_spelling(moved_from)))
+                .or_insert(rf);
         }
     }
     by_name
@@ -241,14 +243,27 @@ pub(super) fn dependency<'a>(
     if let Some(found) = by_name.get(dep) {
         return Some(*found);
     }
+    if api::split_tap_name(dep).is_some() {
+        return by_name.get(tap_spelling(dep).as_str()).copied();
+    }
     let tap = dependent
         .tap
         .as_deref()
         .filter(|tap| *tap != "homebrew/core")?;
-    if api::split_tap_name(dep).is_some() {
-        return None;
-    }
-    by_name.get(format!("{tap}/{dep}").as_str()).copied()
+    by_name
+        .get(tap_spelling(&format!("{tap}/{dep}")).as_str())
+        .copied()
+}
+
+/// A tapped name with its tap spelled one way, as Homebrew's `Tap.fetch`
+/// matches taps: lowercase, and without the repository's `homebrew-` prefix.
+fn tap_spelling(name: &str) -> String {
+    let Some((owner, repo, formula)) = api::split_tap_name(name) else {
+        return name.to_string();
+    };
+    let repo = repo.to_lowercase();
+    let repo = repo.strip_prefix("homebrew-").unwrap_or(&repo);
+    format!("{}/{repo}/{formula}", owner.to_lowercase())
 }
 
 /// The `variations` entry that applies to what will actually be installed:
@@ -1317,6 +1332,26 @@ mod tests {
             Some("helper-ng")
         );
         assert!(dependency(&by_name, &dependent("other/tools"), "helper").is_none());
+        // tap names match in any case, with or without the `homebrew-` prefix
+        assert_eq!(
+            dependency(&by_name, &dependent("Old/homebrew-Tools"), "helper")
+                .map(|rf| rf.formula.name.as_str()),
+            Some("helper-ng")
+        );
+        assert_eq!(
+            dependency(&by_name, &dependent("new/tools"), "OLD/tools/helper")
+                .map(|rf| rf.formula.name.as_str()),
+            Some("helper-ng")
+        );
+        let mut respelled = closure[0].clone();
+        respelled.moved_from = Some("Old/homebrew-tools/helper".to_string());
+        let closure = [respelled];
+        let by_name = formulae_by_name(&closure);
+        assert_eq!(
+            dependency(&by_name, &dependent("old/tools"), "helper")
+                .map(|rf| rf.formula.name.as_str()),
+            Some("helper-ng")
+        );
 
         let options =
             BTreeMap::from([("old/tools/helper".to_string(), vec!["with-x".to_string()])]);
