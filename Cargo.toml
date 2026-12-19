@@ -156,12 +156,12 @@ mise-tls = { path = "crates/mise-tls", version = "0.1", default-features = false
 mise-settings = { path = "crates/mise-settings", version = "2026" }
 mise-daemons = { path = "crates/mise-daemons", version = "0.1" }
 mise-lsp = { path = "crates/mise-lsp", version = "0.1" }
-mise-pkg = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "79463e000530e13cccad9f389e66618d58d439d8", features = [
+mise-pkg = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "917d672c3b97f0949ddfe6f8cefaa6f45992c28c", features = [
   "nix-eval",
 ] }
-mise-pkg-conda = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "79463e000530e13cccad9f389e66618d58d439d8" }
-mise-pkg-core = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "79463e000530e13cccad9f389e66618d58d439d8" }
-mise-pkg-env = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "79463e000530e13cccad9f389e66618d58d439d8" }
+mise-pkg-conda = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "917d672c3b97f0949ddfe6f8cefaa6f45992c28c" }
+mise-pkg-core = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "917d672c3b97f0949ddfe6f8cefaa6f45992c28c" }
+mise-pkg-env = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "917d672c3b97f0949ddfe6f8cefaa6f45992c28c" }
 mise-oci = { path = "crates/mise-oci", version = "0.1" }
 mise-system = { path = "crates/mise-system", version = "0.1" }
 mise-config = { path = "crates/mise-config", version = "0.1" }
@@ -312,9 +312,9 @@ tar = { version = "0.4", optional = true }
 zipsign-api = { version = "0.3", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-mise-pkg-index = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "79463e000530e13cccad9f389e66618d58d439d8" }
-mise-pkg-nix-build = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "79463e000530e13cccad9f389e66618d58d439d8" }
-mise-pkg-store = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "79463e000530e13cccad9f389e66618d58d439d8" }
+mise-pkg-index = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "917d672c3b97f0949ddfe6f8cefaa6f45992c28c" }
+mise-pkg-nix-build = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "917d672c3b97f0949ddfe6f8cefaa6f45992c28c" }
+mise-pkg-store = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "917d672c3b97f0949ddfe6f8cefaa6f45992c28c" }
 rustix = { version = "1", features = ["fs"] }
 tokio-util = { version = "0.7", features = ["io-util"] }
 
