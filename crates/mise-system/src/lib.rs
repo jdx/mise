@@ -816,8 +816,10 @@ fn prune_declarations_from_config_files(
                 })
                 .cloned()
                 .collect();
-            if !present.is_empty() {
-                brew_groups.push((present, options));
+            // projects that repeat a declaration are resolved once
+            let group = (present, options);
+            if !group.0.is_empty() && !brew_groups.contains(&group) {
+                brew_groups.push(group);
             }
         }
         #[cfg(not(unix))]
@@ -3489,6 +3491,22 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
                 ),
             ]
         );
+        Ok(())
+    }
+
+    /// Projects that repeat a declaration and its options are resolved once.
+    #[cfg(unix)]
+    #[test]
+    fn prune_declarations_resolve_identical_brew_groups_once() -> Result<()> {
+        let toml = r#"
+            [bootstrap.packages]
+            "brew:acme/tools/widget" = { options = ["with-fancy"] }
+        "#;
+        let (_current_dir, current) = config_map_from_toml(&[("current.toml", toml)])?;
+        let (_tracked_dir, tracked) =
+            config_map_from_toml(&[("one.toml", toml), ("two.toml", toml)])?;
+        let declared = prune_declarations_from_config_files(&current, &tracked, &["brew"])?;
+        assert_eq!(declared.brew_groups.len(), 1);
         Ok(())
     }
 
