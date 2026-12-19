@@ -457,7 +457,9 @@ renamed over the target, so readers never see a partial file.
 
 Each change runs as you when it can, so paths you can write need no `sudo`.
 When the filesystem refuses a change with a permission error, mise retries it
-and the remaining changes in one batch through `sudo`. Some changes always use
+through `sudo`, in one batch with the other changes that need it and with any
+later change to a path inside or above it, which has to run after it. Changes
+to other paths still run as you. Some changes always use
 `sudo`: replacing a path of another type, recursive removal, and a declared
 `owner` or `group` that you cannot give the path yourself. A declared owner and
 group run as you when the owner is you, the group is one of yours, the mode

@@ -627,16 +627,8 @@ impl BootstrapFilesStatus {
             // not created yet as pending, as a dry run does.
             true,
         )?;
-        let mut resources = directories
-            .into_iter()
-            .map(|request| request.plan())
-            .collect::<Result<Vec<_>>>()?;
-        resources.extend(
-            files
-                .into_iter()
-                .map(|request| request.plan())
-                .collect::<Result<Vec<_>>>()?,
-        );
+        let (file_plans, mut resources) = system::managed_files::plans(&files, &directories)?;
+        resources.extend(file_plans);
         resources.append(&mut unavailable);
         let missing = resources
             .iter()
