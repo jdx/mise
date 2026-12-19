@@ -37,6 +37,13 @@ else
   rm "$override"
   assert_contains "MISE_NIX_SYSTEM_STORE=0 mise nix store setup --dry-run 2>&1" "MISE_NIX_SYSTEM_STORE environment variable turns nix.system_store off"
   assert_not_contains "MISE_NIX_SYSTEM_STORE= mise nix store setup --dry-run 2>&1" "turns nix.system_store off"
+  # A project config cannot set this global-only setting, and one that
+  # cannot be parsed blocks nothing.
+  printf '[settings]\nnix.system_store = false\njobs = "not-a-number"\n' >mise.toml
+  assert_contains "mise nix store setup --dry-run 2>&1" "Dry run: nothing was changed."
+  assert_not_contains "mise nix store setup --dry-run 2>&1" "turns nix.system_store off"
+  assert_contains "mise nix store teardown --dry-run 2>&1" "Nothing to remove"
+  rm mise.toml
   # A quoted dotted key is no setting, so setup still writes it.
   printf '[settings]\n"nix.system_store" = true\n' >"$config"
   assert_contains "mise nix store setup --dry-run" "then: set nix.system_store = true in $config"

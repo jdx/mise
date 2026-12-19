@@ -191,18 +191,32 @@ fn env_value() -> Option<bool> {
 /// The setting's value, and the source it comes from, with the global
 /// config file holding what `global` returns for it instead of its own
 /// value: setup's write, or teardown's unset. Sources are checked in
-/// precedence order: the environment, then every config file, highest
-/// first, as the settings loader reads them.
+/// precedence order: the environment, then every global config file,
+/// highest first, as the settings loader reads them. The setting is
+/// global-only, so the loader ignores it in any other config file, and it
+/// skips a file it cannot parse, so these are skipped here too.
 fn effective(global: impl Fn(&std::path::Path) -> Option<bool>) -> Result<Option<(String, bool)>> {
     if let Some(value) = env_value() {
         return Ok(Some((format!("the {ENV} environment variable"), value)));
     }
     let global_path = crate::config::global_config_path();
     for path in crate::config::ALL_TOML_CONFIG_FILES.iter() {
+        if !crate::config::is_global_config(path) {
+            continue;
+        }
         let value = if *path == global_path {
             global(path)
         } else {
-            Settings::parse_settings_file(path)?.nix.system_store
+            match Settings::parse_settings_file(path) {
+                Ok(settings) => settings.nix.system_store,
+                Err(err) => {
+                    warn!(
+                        "ignoring the settings in {}, which cannot be read: {err}",
+                        crate::file::display_path(path)
+                    );
+                    None
+                }
+            }
         };
         if let Some(value) = value {
             return Ok(Some((crate::file::display_path(path), value)));
