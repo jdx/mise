@@ -67,8 +67,8 @@ assert_contains "mise bootstrap plan" "overlaps $other's range 3910100000-391010
 assert_fail "mise bootstrap accounts apply --yes" "refusing unsafe change"
 assert "grep '^$user:' /etc/subuid" "$user:3910000000:131072"
 
-# A range freed in this run goes to its new owner only on the next run, and
-# the run still applies the removal that frees it.
+# A range that this run frees by removing its owner is handed over in the
+# same run: the removal goes first.
 sudo sed -i "/^$other:/d" /etc/subgid
 cat <<EOF >mise.toml
 [bootstrap.groups.$group]
@@ -89,11 +89,17 @@ state = "absent"
 group = "$group"
 subuids = { start = 3930000000, count = 10 }
 EOF
-assert_contains "mise bootstrap accounts apply --yes 2>&1" "which this run releases"
-assert_fail "getent passwd $other"
-assert "grep '^$user:' /etc/subuid" "$user:3910000000:131072"
+assert_contains "mise bootstrap plan" "which this run releases first"
 assert_succeed "mise bootstrap accounts apply --yes"
+assert_fail "getent passwd $other"
 assert "grep '^$user:' /etc/subuid" "$user:3930000000:10"
+
+# A line left behind by a user that no longer exists frees nothing.
+echo "$other:3940000000:10" | sudo tee -a /etc/subuid >/dev/null
+sed -i 's/3930000000/3940000000/' mise.toml
+assert_contains "mise bootstrap plan" "overlaps $other's range 3940000000-3940000009"
+assert_fail "mise bootstrap accounts apply --yes" "refusing unsafe change"
+sudo sed -i "/^$other:/d" /etc/subuid
 
 # A user declared after one that useradd gives a default range still gets its
 # own, even when that default would have been the same range: users with

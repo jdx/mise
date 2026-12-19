@@ -166,8 +166,9 @@ pub struct Inspection {
     pub numeric: Vec<Entry>,
     /// The first line of another owner whose range overlaps the declared one.
     pub conflict: Option<Entry>,
-    /// Whether this run frees `conflict`, by removing its owner or moving
-    /// it to another range. Planning sets it; the file cannot tell.
+    /// Whether this run frees `conflict` before this user's step, by removing
+    /// its owner or moving it to another range. Planning sets it; the file
+    /// cannot tell.
     pub conflict_released: bool,
 }
 
@@ -238,26 +239,14 @@ impl Declared {
     /// line even when the range is right.
     pub fn blocker(&self, renumbering: bool) -> Option<String> {
         let path = self.kind.path().display();
-        if let Some(entry) = &self.inspection.conflict {
-            let owner = if entry.owner.parse::<u32>().is_ok() {
-                format!("UID {}", entry.owner)
-            } else {
-                entry.owner.clone()
-            };
-            // mise does not hand a range to a new owner in the run that
-            // frees it: the old owner's containers keep using it until
-            // `podman system migrate`.
-            let released = if self.inspection.conflict_released {
-                format!(
-                    ", which this run releases; apply again once {owner}'s containers no longer use it"
-                )
-            } else {
-                String::new()
-            };
+        if let Some(entry) = &self.inspection.conflict
+            && !self.inspection.conflict_released
+        {
             return Some(format!(
-                "{} {} overlaps {owner}'s range {} in {path}{released}",
+                "{} {} overlaps {}'s range {} in {path}",
                 self.kind.key(),
                 self.desired,
+                describe_owner(&entry.owner),
                 entry.range,
             ));
         }
@@ -269,6 +258,32 @@ impl Declared {
             "{path} lists range {} for UID {} by number, which usermod cannot remove; delete that line by hand",
             entry.range, entry.owner
         ))
+    }
+}
+
+impl Declared {
+    /// For a plan: the range this user takes over from an owner that this
+    /// run removes or moves first.
+    pub fn handover(&self) -> Option<String> {
+        let entry = self.inspection.conflict.as_ref()?;
+        self.inspection.conflict_released.then(|| {
+            format!(
+                "{} {} takes over {}'s range {} in {}, which this run releases first",
+                self.kind.key(),
+                self.desired,
+                entry.owner,
+                entry.range,
+                self.kind.path().display()
+            )
+        })
+    }
+}
+
+fn describe_owner(owner: &str) -> String {
+    if owner.parse::<u32>().is_ok() {
+        format!("UID {owner}")
+    } else {
+        owner.to_string()
     }
 }
 

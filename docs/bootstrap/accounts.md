@@ -106,15 +106,19 @@ subgids = { start = 1000000, count = 2097152 }
 - A range that overlaps another user's line in the file is reported as
   `unknown`, and apply fails. Two declared users cannot have overlapping ranges
   of the same kind.
-- A range that the same run frees, by removing its owner or moving it to
-  another range, is not handed to its new owner in that run: the old owner's
-  containers keep using it until they are migrated. Apply skips the new owner
-  with a warning and still applies the removal or move; the next run gives it
-  the range.
+- A range that the same run frees can be handed over in that run: mise
+  removes its owner (an existing user declared `state = "absent"`; `userdel`
+  refuses while that user has processes) or moves its owner to another range
+  first, then gives the range to the new user. The plan says
+  `takes over ... which this run releases first`. A user that is already gone
+  frees nothing, so delete its leftover line by hand. Two users that swap ranges
+  stay `unknown`; move one of them to a free range first. A user that moves
+  keeps running containers on its old range until it migrates, so check that
+  before handing its range to someone else.
 - mise changes the files only through `usermod --del-subuids`, `--add-subuids`,
   `--del-subgids`, and `--add-subgids`, which lock them and rewrite them
-  atomically. Two runs of mise never change ranges at the same time, and right
-  before writing mise checks again that no other user holds the range.
+  atomically. Two runs of mise never change accounts at the same time, and
+  right before writing mise checks again that no other user holds the range.
 - A line that names the user's UID by number rather than its name counts as the
   user's, but `usermod` cannot delete it. When such a line would have to go, or
   the user's `uid` is about to change, the user is reported as `unknown` until
@@ -125,8 +129,7 @@ subgids = { start = 1000000, count = 2097152 }
   a user that already had one, the plan and apply say so, even when a later
   account change fails: run `podman system migrate` as that user, and
   `podman system reset` if its existing images or containers no longer start.
-  mise runs neither. Before giving a user's old range to another user, make
-  sure the old owner's containers have been migrated.
+  mise runs neither.
 
 `subuids` and `subgids` work only on Linux; on macOS they fail.
 
