@@ -746,7 +746,10 @@ fn should_copy_code() -> bool {
     }
     // --yes, MISE_YES and CI mean nobody is there to answer, and copying to the
     // clipboard is a side effect we should not assume consent for.
-    if Settings::get().yes || !(console::user_attended_stderr() && std::io::stdin().is_terminal()) {
+    if Settings::get().yes
+        || crate::env::prompts_disabled()
+        || !(console::user_attended_stderr() && std::io::stdin().is_terminal())
+    {
         return false;
     }
     demand::Confirm::new("Copy the code to your clipboard?")

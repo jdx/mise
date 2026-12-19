@@ -222,7 +222,7 @@ pub(crate) struct Run {
     ///
     /// Global tasks come from the global config, such as `~/.config/mise/config.toml`,
     /// and the global task directory, `~/.config/mise/tasks`.
-    #[usage(long, conflicts = ["affected", "tag", "no_global"])]
+    #[usage(long, short = 'g', conflicts = ["affected", "tag", "no_global"])]
     pub global: bool,
 
     /// Leave out the global tasks

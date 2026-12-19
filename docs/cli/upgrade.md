@@ -53,7 +53,7 @@ because later commands never prompt for a password; pass `--prune` or run
 
   Use it in scripts that check whether tools need upgrading.
 - **`--inactive`** — Also upgrade installed tools that the current config does not request
-- **`--global`** — Only upgrade tools defined in the global config
+- **`-g --global`** — Only upgrade tools defined in the global config
 
   Upgrades the requests in the global and system config (~/.config/mise/config.toml, /etc/mise/config.toml), even where a project config or a `MISE_<TOOL>_VERSION` environment variable sets its own version of the tool. It runs as if from outside any project, so project config, lockfiles, and `[env]` are neither read nor changed. Tools that update themselves, such as coding agents, run this instead of their own updater; see <https://mise.jdx.dev/dev-tools/self-updating-tools.html>
 - **`--local`** — Deprecated alias for --no-global
@@ -87,10 +87,19 @@ because later commands never prompt for a password; pass `--prune` or run
 
   Upgrades as usual, then commits what changed in the project's config files and lockfiles to the `mise/upgrade` branch (`--pr-branch`), pushes it to the `origin` remote, and opens a pull request against the current branch (`--pr-base`). The description lists each tool's old and new version, a link to the release notes where the backend knows one, and the advisories `mise audit` reports for the old version but not the new.
 
-  All upgrades go into one pull request. A later run force-pushes the same branch and rewrites the open pull request instead of opening another. Only project config is upgraded, as with `--no-global`, and the versions upgraded from stay installed: the checkout is left as it was, and the upgrade lives on the branch.
+  All upgrades go into one pull request. A later run force-pushes the same branch and rewrites the open pull request instead of opening another. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as a fix someone pushed or an amended commit with changed files, is left alone until it is deleted. An amend that changes only the message is replaced. Only project config is upgraded, as with `--no-global`, and the versions upgraded from stay installed: the checkout is left as it was, and the upgrade lives on the branch.
+
+  With `[upgrade_prs]` in mise.toml, each group there gets a pull request of its own on its own branch, and the tools and packages to upgrade, `--bump` and the release age come from the groups; see <https://mise.jdx.dev/dev-tools/mise-lock.html#upgrade-pull-request-groups>. A group that fails is reported and the others still run.
 
   Needs a clean working tree and a GitHub token (see <https://mise.jdx.dev/dev-tools/github-tokens.html>). Experimental.
+- **`--group <GLOB>`** — With --pr, run only the `[upgrade_prs]` groups whose names match this glob (repeatable)
+- **`--json`** — With --pr --dry-run, print the `[upgrade_prs]` groups' pull requests as JSON
+
+  Lists each pull request's group, branch, directory, tools and packages.
 - **`--pr-branch <BRANCH>`** — Branch to push the upgrade to [default: mise/upgrade]
+- **`--pr-rebase <NUMBER>`** — With --pr, redo this pull request from the latest commit of its base branch
+
+  This is what ticking the rebase box in an upgrade pull request's description asks for; the workflow `mise generate github-action --upgrade-pr` writes runs it. The pull request must be open, on a branch of this repository, opened by mise, with that box ticked, and the checkout must be at the latest commit of its base. Commits someone else pushed to its branch are replaced, and the box is unticked again. With `[upgrade_prs]`, only that pull request of the group its branch belongs to is updated; without, its branch must be the one --pr-branch names.
 - **`--pr-base <BRANCH>`** — Branch the pull request targets [default: the current branch]
 - **`--pr-verify <TASK>`** — Run this task after upgrading, and open no pull request if it fails
 
