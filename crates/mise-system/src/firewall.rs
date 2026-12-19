@@ -368,22 +368,10 @@ impl FirewallRequest {
             };
         };
         let mut covered = false;
-        for rule in rules.iter().filter(|rule| {
-            rule.state == FirewallRuleState::Present
-                && rule.direction == FirewallDirection::Incoming
-                && rule
-                    .protocol
-                    .is_none_or(|protocol| protocol == FirewallProtocol::Tcp)
-                && rule
-                    .port
-                    .is_none_or(|port| port.contains(connection.server_port))
-                && rule
-                    .source
-                    .is_none_or(|source| source.contains(&connection.peer))
-                && rule
-                    .destination
-                    .is_none_or(|destination| destination.contains(&connection.server))
-        }) {
+        for rule in rules
+            .iter()
+            .filter(|rule| rule.matches_connection(connection))
+        {
             if !rule.action.preserves_access() {
                 match backend {
                     Some(FirewallBackend::Nftables | FirewallBackend::Ufw) if !covered => bail!(
@@ -550,6 +538,24 @@ impl FirewallRequest {
 }
 
 impl FirewallRule {
+    /// Whether the rule matches the traffic of this SSH session.
+    fn matches_connection(&self, connection: &SshConnection) -> bool {
+        self.state == FirewallRuleState::Present
+            && self.direction == FirewallDirection::Incoming
+            && self
+                .protocol
+                .is_none_or(|protocol| protocol == FirewallProtocol::Tcp)
+            && self
+                .port
+                .is_none_or(|port| port.contains(connection.server_port))
+            && self
+                .source
+                .is_none_or(|source| source.contains(&connection.peer))
+            && self
+                .destination
+                .is_none_or(|destination| destination.contains(&connection.server))
+    }
+
     fn describe(&self) -> String {
         let mut parts = vec![
             match self.direction {
@@ -785,7 +791,12 @@ fn apply_privileged(request: &FirewallRequest) -> Result<()> {
     }
     let digest = request_digest(&effective, backend)?;
     match effective.state {
-        FirewallState::Enabled => apply_backend(backend, &effective, &digest)?,
+        FirewallState::Enabled => apply_backend(
+            backend,
+            &effective,
+            &digest,
+            request.ssh_connection.as_ref(),
+        )?,
         FirewallState::Disabled => disable_backend(backend)?,
         FirewallState::Absent => unreachable!(),
     }
@@ -1074,11 +1085,19 @@ fn fingerprint(body: &[u8]) -> String {
     hex::encode(Sha256::digest(body))
 }
 
-fn apply_backend(backend: FirewallBackend, request: &FirewallRequest, digest: &str) -> Result<()> {
+fn apply_backend(
+    backend: FirewallBackend,
+    request: &FirewallRequest,
+    digest: &str,
+    ssh_connection: Option<&SshConnection>,
+) -> Result<()> {
     match backend {
         FirewallBackend::Nftables => apply_nftables(request, digest),
         FirewallBackend::Firewalld => apply_firewalld(request, digest),
-        FirewallBackend::Ufw => apply_ufw(request),
+        FirewallBackend::Ufw => {
+            let ufw = mise_util::file::which("ufw").ok_or_else(|| eyre!("ufw not found"))?;
+            apply_ufw(&ufw, request, ssh_connection)
+        }
         FirewallBackend::Auto => unreachable!(),
     }
 }
@@ -1524,12 +1543,15 @@ fn remove_firewalld() -> Result<()> {
     Ok(())
 }
 
-fn apply_ufw(request: &FirewallRequest) -> Result<()> {
-    let ufw = mise_util::file::which("ufw").ok_or_else(|| eyre!("ufw not found"))?;
+fn apply_ufw(
+    ufw: &Path,
+    request: &FirewallRequest,
+    ssh_connection: Option<&SshConnection>,
+) -> Result<()> {
     if request.exclusive {
-        run(&ufw, &UFW_RESET_ARGS)?;
+        run(ufw, &UFW_RESET_ARGS)?;
     } else {
-        let existing = ufw_added_rules()?;
+        let existing = ufw_added_rules_at(ufw)?;
         let nonce = mise_util::rand::random_string(8);
         let transition = request
             .rules
@@ -1547,25 +1569,25 @@ fn apply_ufw(request: &FirewallRequest) -> Result<()> {
         // bootstrap. A unique transition marker also lets a later run safely
         // recover after interruption at any point in this sequence: it stages
         // another complete replacement before cleaning up either marker set.
-        add_ufw_rules(&ufw, &transition)?;
-        remove_ufw_rules(&ufw, &existing)?;
+        add_ufw_rules(ufw, &transition)?;
+        remove_ufw_rules(ufw, &existing)?;
         let stable = request
             .rules
             .iter()
             .map(render_ufw_rule)
             .collect::<Vec<_>>();
-        add_ufw_rules(&ufw, &stable)?;
-        remove_ufw_commands(&ufw, &transition)?;
-        reorder_ufw_rules(&ufw, request)?;
-        return finish_ufw_apply(&ufw, request);
+        add_ufw_rules(ufw, &stable)?;
+        remove_ufw_commands(ufw, &transition)?;
+        reorder_ufw_rules(ufw, request, ssh_connection)?;
+        return finish_ufw_apply(ufw, request);
     }
     let stable = request
         .rules
         .iter()
         .map(render_ufw_rule)
         .collect::<Vec<_>>();
-    add_ufw_rules(&ufw, &stable)?;
-    finish_ufw_apply(&ufw, request)
+    add_ufw_rules(ufw, &stable)?;
+    finish_ufw_apply(ufw, request)
 }
 
 fn finish_ufw_apply(ufw: &Path, request: &FirewallRequest) -> Result<()> {
@@ -1678,15 +1700,22 @@ fn ufw_owned_comment(comment: &str) -> bool {
         && validate_name(name).is_ok()
 }
 
-/// Puts mise's UFW rules in the request's order. UFW knows a rule by
-/// everything but its comment: adding one that exists only updates the comment
-/// and leaves it where it was, so the steps above never move a rule. Each rule
-/// after the longest leading run of the request that is already in order is
-/// deleted and appended again, in order. While a rule is moved it is briefly
-/// absent; established connections, such as the SSH session running mise,
-/// stay open through UFW's own rules.
-fn reorder_ufw_rules(ufw: &Path, request: &FirewallRequest) -> Result<()> {
-    let current = ufw_added_rules()?
+/// Puts mise's UFW rules in the request's order.
+///
+/// UFW knows a rule by everything but its comment: adding one that exists only
+/// updates the comment and leaves it where it was, so the steps above never
+/// move a rule, and the only way to move one is to delete it and add it again.
+/// The longest run of rules already in the request's order stays in place, and
+/// each other rule is deleted and inserted again before the next rule of that
+/// run. While a rule moves it is absent, so the run always holds the first
+/// rule that lets the SSH session running mise in: that rule is never
+/// deleted, and a remote host stays reachable even if the apply dies midway.
+fn reorder_ufw_rules(
+    ufw: &Path,
+    request: &FirewallRequest,
+    ssh_connection: Option<&SshConnection>,
+) -> Result<()> {
+    let current = ufw_added_rules_at(ufw)?
         .iter()
         .filter_map(|line| line.strip_prefix("ufw "))
         .filter_map(|line| shell_words::split(line).ok())
@@ -1701,15 +1730,118 @@ fn reorder_ufw_rules(ufw: &Path, request: &FirewallRequest) -> Result<()> {
         .iter()
         .map(|rule| rule.name.as_str())
         .collect::<Vec<_>>();
-    let in_order = ufw_rules_in_order(&current, &desired);
-    for rule in &request.rules[in_order..] {
+    let active = ufw_active_at(ufw);
+    let in_place = if active {
+        let pinned = ssh_connection
+            .and_then(|connection| ufw_session_rule(&request.rules, connection))
+            .map(|rule| rule.name.as_str());
+        ufw_rules_in_place(&current, &desired, pinned)
+    } else {
+        // An inactive UFW filters nothing, so rules can move to the end
+        // without positions, which `ufw status numbered` only shows when
+        // active.
+        let in_order = ufw_rules_in_order(&current, &desired);
+        (0..desired.len()).map(|index| index < in_order).collect()
+    };
+    for (index, rule) in request.rules.iter().enumerate() {
+        if in_place[index] {
+            continue;
+        }
         let command = render_ufw_rule(rule);
         let mut delete = vec!["--force".to_string(), "delete".to_string()];
         delete.extend(command.iter().cloned());
         run_owned(ufw, &delete)?;
-        run_owned(ufw, &command)?;
+        let before = desired[index + 1..]
+            .iter()
+            .zip(&in_place[index + 1..])
+            .find(|(_, in_place)| **in_place)
+            .map(|(name, _)| *name);
+        let position = match before {
+            Some(name) if active => ufw_rule_position(ufw, name)?,
+            _ => None,
+        };
+        let mut add = match position {
+            Some(position) => vec!["insert".to_string(), position.to_string()],
+            None => vec![],
+        };
+        add.extend(command);
+        run_owned(ufw, &add).wrap_err_with(|| {
+            format!(
+                "UFW rule '{}' was deleted to move it and could not be added back; it stays absent until the next `mise bootstrap firewall apply` restores it",
+                rule.name
+            )
+        })?;
     }
     Ok(())
+}
+
+/// The first rule that lets the SSH session in, which the lockout check
+/// requires to come before any rule that blocks it.
+fn ufw_session_rule<'a>(
+    rules: &'a [FirewallRule],
+    connection: &SshConnection,
+) -> Option<&'a FirewallRule> {
+    rules.iter().find(|rule| {
+        rule.matches_connection(connection)
+            && rule.action.preserves_access()
+            && rule.interface.is_none()
+    })
+}
+
+/// Which desired rules stay in place: the longest run of rules in the same
+/// order in both lists, through `pinned` when it is present.
+fn ufw_rules_in_place(current: &[String], desired: &[&str], pinned: Option<&str>) -> Vec<bool> {
+    let mut in_place = vec![false; desired.len()];
+    let found = pinned.and_then(|pinned| {
+        Some((
+            current.iter().position(|name| name == pinned)?,
+            desired.iter().position(|name| *name == pinned)?,
+        ))
+    });
+    match found {
+        Some((current_index, desired_index)) => {
+            longest_common_run(
+                &current[..current_index],
+                &desired[..desired_index],
+                &mut in_place[..desired_index],
+            );
+            in_place[desired_index] = true;
+            longest_common_run(
+                &current[current_index + 1..],
+                &desired[desired_index + 1..],
+                &mut in_place[desired_index + 1..],
+            );
+        }
+        None => longest_common_run(current, desired, &mut in_place),
+    }
+    in_place
+}
+
+/// Marks the desired rules of a longest common subsequence of both lists.
+fn longest_common_run(current: &[String], desired: &[&str], marks: &mut [bool]) {
+    let (rows, columns) = (current.len(), desired.len());
+    let mut lengths = vec![vec![0usize; columns + 1]; rows + 1];
+    for row in (0..rows).rev() {
+        for column in (0..columns).rev() {
+            lengths[row][column] = if current[row] == desired[column] {
+                lengths[row + 1][column + 1] + 1
+            } else {
+                lengths[row + 1][column].max(lengths[row][column + 1])
+            };
+        }
+    }
+    let (mut row, mut column) = (0, 0);
+    while row < rows && column < columns {
+        if current[row] == desired[column] {
+            marks[column] = true;
+            row += 1;
+            column += 1;
+        } else if lengths[row + 1][column] >= lengths[row][column + 1] {
+            row += 1;
+        } else {
+            column += 1;
+        }
+    }
 }
 
 /// How many of the desired rules, from the first, already appear in that
@@ -1728,10 +1860,53 @@ fn ufw_rules_in_order(current: &[String], desired: &[&str]) -> usize {
     desired.len()
 }
 
-fn ufw_added_rules() -> Result<Vec<String>> {
-    let output = command_output("ufw", &["show", "added"])?;
+fn ufw_active_at(ufw: &Path) -> bool {
+    command_output_path(ufw, &["status"]).is_ok_and(|output| {
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line.trim() == "Status: active")
+    })
+}
+
+/// The number `ufw insert` takes to put a rule before mise's rule `name`.
+/// `ufw insert` places the IPv6 copy before the IPv6 copy of that rule too.
+fn ufw_rule_position(ufw: &Path, name: &str) -> Result<Option<usize>> {
+    let output = command_output_path(ufw, &["status", "numbered"])?;
     if !output.status.success() {
-        return Err(command_error("ufw", &["show", "added"], &output));
+        return Err(command_error(
+            &ufw.display().to_string(),
+            &["status", "numbered"],
+            &output,
+        ));
+    }
+    let comment = format!("# mise:{name}");
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.ends_with(&comment))
+        .find_map(|line| {
+            line.strip_prefix('[')?
+                .split_once(']')?
+                .0
+                .trim()
+                .parse()
+                .ok()
+        }))
+}
+
+fn ufw_added_rules() -> Result<Vec<String>> {
+    let ufw = mise_util::file::which("ufw").ok_or_else(|| eyre!("ufw not found"))?;
+    ufw_added_rules_at(&ufw)
+}
+
+fn ufw_added_rules_at(ufw: &Path) -> Result<Vec<String>> {
+    let output = command_output_path(ufw, &["show", "added"])?;
+    if !output.status.success() {
+        return Err(command_error(
+            &ufw.display().to_string(),
+            &["show", "added"],
+            &output,
+        ));
     }
     Ok(String::from_utf8(output.stdout)?
         .lines()
@@ -2389,6 +2564,92 @@ mod tests {
         assert_eq!(ufw_rules_in_order(&current, &["ssh", "new", "extra"]), 1);
         assert_eq!(ufw_rules_in_order(&current, &["extra", "ssh"]), 1);
         assert_eq!(ufw_rules_in_order(&[], &["ssh"]), 0);
+    }
+
+    #[test]
+    fn ufw_keeps_the_session_rule_in_place() {
+        let current = ["ssh", "deny-8000"].map(str::to_string);
+        // the longest run would keep deny-8000 and move ssh
+        assert_eq!(
+            ufw_rules_in_place(&current, &["deny-8000", "ssh"], None),
+            [true, false]
+        );
+        assert_eq!(
+            ufw_rules_in_place(&current, &["deny-8000", "ssh"], Some("ssh")),
+            [false, true]
+        );
+        let current = ["allow-range", "ssh", "deny-8000", "extra"].map(str::to_string);
+        assert_eq!(
+            ufw_rules_in_place(
+                &current,
+                &["ssh", "deny-8000", "extra", "allow-range"],
+                Some("ssh")
+            ),
+            [true, true, true, false]
+        );
+    }
+
+    /// A stand-in for `ufw` that, like UFW 0.36, knows a rule by everything
+    /// but its comment, ignores a delete whose comment differs, and inserts
+    /// at a position. Adding the rule named in `fail` fails once it is gone.
+    const FAKE_UFW: &str = r#"#!/bin/sh
+dir=$(dirname "$0"); db="$dir/rules"; touch "$db"
+case "$1" in
+show) echo "Added user rules (see 'ufw status' for running firewall):"; sed 's/^/ufw /' "$db"; exit 0 ;;
+status) echo "Status: active"; if [ "$2" = numbered ]; then awk '{ c = $0; sub(/.* comment /, "", c); printf "[%2d] rule # %s\n", NR, c }' "$db"; fi; exit 0 ;;
+default|enable) exit 0 ;;
+--force)
+  if [ "$2" = delete ]; then
+    shift 2; line="$*"
+    if grep -qxF -- "$line" "$db"; then grep -vxF -- "$line" "$db" > "$db.new"; mv "$db.new" "$db"; else echo "Could not delete non-existent rule"; fi
+  elif [ "$2" = reset ]; then : > "$db"; fi
+  exit 0 ;;
+esac
+position=
+if [ "$1" = insert ]; then position=$2; shift 2; fi
+line="$*"; spec="${line% comment *}"
+if awk -v s="$spec comment " 'index($0, s) == 1 { found = 1 } END { exit !found }' "$db"; then
+  awk -v s="$spec comment " -v l="$line" 'index($0, s) == 1 { print l; next } { print }' "$db" > "$db.new"; mv "$db.new" "$db"; exit 0
+fi
+if [ -f "$dir/fail" ] && [ "$line" = "$(cat "$dir/fail")" ]; then echo "ERROR: injected failure" >&2; exit 1; fi
+if [ -n "$position" ]; then
+  awk -v p="$position" -v l="$line" 'NR == p { print l } { print } END { if (NR < p) print l }' "$db" > "$db.new"; mv "$db.new" "$db"
+else echo "$line" >> "$db"; fi
+"#;
+
+    #[test]
+    fn a_failed_ufw_move_keeps_the_session_rule_and_the_next_apply_converges() {
+        let dir = tempfile::tempdir().unwrap();
+        let ufw = dir.path().join("ufw");
+        fs::write(&ufw, FAKE_UFW).unwrap();
+        fs::set_permissions(&ufw, fs::Permissions::from_mode(0o755)).unwrap();
+        let rules = || {
+            fs::read_to_string(dir.path().join("rules"))
+                .unwrap()
+                .lines()
+                .map(|line| line.rsplit_once(" comment ").unwrap().1.to_string())
+                .collect::<Vec<_>>()
+        };
+        let mut request = request_with_ssh(None);
+        let connection = request.ssh_connection.clone().unwrap();
+        let deny = port_rule("deny-8000", FirewallAction::Deny, 8000, 8000);
+        request.rules.push(deny.clone());
+        apply_ufw(&ufw, &request, Some(&connection)).unwrap();
+        assert_eq!(rules(), ["mise:ssh", "mise:deny-8000"]);
+
+        // moving the deny ahead of ssh fails after the delete
+        request.rules.reverse();
+        fs::write(dir.path().join("fail"), render_ufw_rule(&deny).join(" ")).unwrap();
+        let error = apply_ufw(&ufw, &request, Some(&connection)).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("UFW rule 'deny-8000' was deleted"),
+            "{error:#}"
+        );
+        assert_eq!(rules(), ["mise:ssh"]);
+
+        fs::remove_file(dir.path().join("fail")).unwrap();
+        apply_ufw(&ufw, &request, Some(&connection)).unwrap();
+        assert_eq!(rules(), ["mise:deny-8000", "mise:ssh"]);
     }
 
     #[test]
