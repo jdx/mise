@@ -44,6 +44,8 @@ source_code_link_template #"""
 {%- set path = "cli/bootstrap.rs" -%}
 {%- elif path == "packages" or path is starting_with(pat="packages/") -%}
 {%- set path = "cli/packages/mod.rs" -%}
+{%- elif path == "nix/store" or path is starting_with(pat="nix/store/") -%}
+{%- set path = "cli/nix/store.rs" -%}
 {%- elif path == "tasks/run" -%}
 {%- set path = "cli/run.rs" -%}
 {%- elif cmd.subcommands | length > 0 -%}
@@ -4696,8 +4698,10 @@ Offline, an earlier local build is verified and reused without building.
 Prints the absolute path of a private copy that remains available after
 mise exits. On supported Linux filesystems and on macOS, repeated builds
 of a cached output verify and reuse a signed copy. Changes to a retained
-copy stop the build. Requires a trusted flake on Linux or macOS. No hooks
-or result links are used.
+copy stop the build. When the host has labeled the copy so it cannot be
+verified (macOS provenance, an SELinux label), the build makes a fresh
+copy at a new path instead, and the labeled one is never used. Requires a
+trusted flake on Linux or macOS. No hooks or result links are used.
 """#
         flag --large-eval help="Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply."
         flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
@@ -6220,13 +6224,13 @@ See https://mise.jdx.dev/mcp.html for client configuration and access controls.
     flag "-h --help" help="Print help" action=help builtin=#true
     example "mise --cd /path/to/project mcp" help="Serve a project from another directory, as an MCP client config does"
 }
-cmd nix subcommand_required=#true help="[experimental] Manage the Nix store mise keeps for Nix tools" {
+cmd nix subcommand_required=#true help="[experimental] Manage the Nix store mise keeps for Nix tools" effect=read {
     flag "-h --help" help="Print help" action=help builtin=#true
-    cmd store subcommand_required=#true help="[experimental] Check and repair objects in mise's Nix store" {
+    cmd store subcommand_required=#true help="[experimental] Check and repair objects in mise's Nix store" effect=read {
         flag "-h --help" help="Print help" action=help builtin=#true
-        cmd repair help="[experimental] Set aside a store object that no longer matches its signed hash" {
+        cmd repair help="[experimental] Set aside a damaged Nix store object" effect=destructive {
             long_help #"""
-[experimental] Set aside a store object that no longer matches its signed hash
+[experimental] Set aside a damaged Nix store object
 
 Tool installs hard-link files that relocation left unchanged from mise's
 Nix store, so editing an installed file can change the store object too.

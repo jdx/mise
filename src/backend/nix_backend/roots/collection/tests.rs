@@ -47,7 +47,12 @@ impl Fixture {
 
     // Exercise the transaction on disposable files even on CI's tmpfs.
     fn lock(&self) -> Result<Stores> {
-        Stores::lock(&self.data, &self.short, &self.client, |_, _| Ok(()))
+        Stores::lock(
+            &self.data,
+            &self.short,
+            &self.client,
+            Purpose::Cleanup(|_, _| Ok(())),
+        )
     }
 
     fn collect(&self, now: u64) -> Result<usize> {
@@ -529,6 +534,23 @@ fn automatic_rechecks_each_candidate_and_never_uses_a_skipped_scan() -> Result<(
     fs::remove_file(store.join("unknown-0"))?;
     assert!(f.automatic(created + DAY * 9).is_err());
     assert!(store.join("unknown-1").exists());
+    assert_eq!(fs::read(&f.payload)?, b"data");
+    Ok(())
+}
+
+#[test]
+fn repair_locks_without_the_receipts_cleanup_needs() -> Result<()> {
+    let f = Fixture::new()?;
+    // A package group that no longer verifies blocks cleanup, not repair.
+    fs::write(f.short.join("package-edited.json"), b"broken")?;
+    assert!(f.lock().is_err());
+    let stores = Stores::lock(&f.data, &f.short, &f.client, Purpose::Repair)?;
+    let store = &stores.managed[0];
+    assert!(store.receipts.is_none());
+    // Without its receipts a store must never clean.
+    assert!(store.preview(&f.client, 1).is_err());
+    assert!(store.reclaim(&f.client, 2 * GRACE).is_err());
+    drop(stores);
     assert_eq!(fs::read(&f.payload)?, b"data");
     Ok(())
 }

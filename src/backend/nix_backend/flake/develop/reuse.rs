@@ -7,12 +7,18 @@ use mise_pkg_nix_build::BuildError;
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-// Shorter than the scratch prefix each fresh relocation uses, so any shell
-// that relocates there fits here too.
+// Each byte counts against every embedded store path. A fresh relocation
+// goes to <root>/.dXXXX/dYYYYYY/s (the scratch below the root, then
+// mise-pkg's own), so any shell that relocates there fits here too.
 const SHELL_INPUTS: &str = "runtime/shell";
+const _: () = assert!("/runtime/shell".len() <= "/.dXXXX/dYYYYYY/s".len());
 const SHELL_INPUTS_LOCK: &str = "runtime/shell.lock";
+// One marker per run that may have a command using the kept inputs. The
+// lock goes when mise exits, but a killed launcher can leave its command
+// running, so a marker it never removed keeps the inputs from replacement.
+const SHELL_RUNS: &str = "runtime/shell.runs";
 
 /// Run with the kept inputs when they are free to use, else with `None`,
 /// which relocates fresh inputs for this run only. Never waits: a run that
@@ -32,7 +38,12 @@ pub(super) fn reusing<T>(
     };
     if lock.try_lock_shared().is_ok() {
         if populated(&inputs) {
-            match run(Some(&inputs)) {
+            let Some(marker) = mark(root) else {
+                return run(None);
+            };
+            let result = run(Some(&inputs));
+            unmark(&marker);
+            match result {
                 // Verification fails before the command starts. The inputs
                 // belong to another shell, or an earlier run was interrupted.
                 Err(BuildError::Io(err)) if err.kind() != io::ErrorKind::Unsupported => {
@@ -51,11 +62,86 @@ pub(super) fn reusing<T>(
     if lock.try_lock().is_err() {
         return run(None);
     }
+    // No other run holds the lock, so a marker is from a run that stopped
+    // before removing it. Its command may still be running. A scan that
+    // cannot tell counts as one.
+    if let Some(unfinished) = unfinished(root) {
+        warn!(
+            "kept development shell inputs may still be in use by an interrupted run \
+             ({}). Relocating for this run only. If no `mise flake develop` command \
+             is still running, remove that file",
+            unfinished.display()
+        );
+        return run(None);
+    }
+    let Some(marker) = mark(root) else {
+        return run(None);
+    };
     if let Err(err) = reset(&inputs) {
+        unmark(&marker);
         warn!("relocating development shell inputs for this run only: {err}");
         return run(None);
     }
-    run(Some(&inputs))
+    let result = run(Some(&inputs));
+    unmark(&marker);
+    result
+}
+
+/// Record that this run may use the kept inputs, or `None` to relocate
+/// fresh inputs instead. Only called with the lock held.
+fn mark(root: &Path) -> Option<PathBuf> {
+    let marked = (|| {
+        let runs = root.join(SHELL_RUNS);
+        match fs::DirBuilder::new().mode(0o700).create(&runs) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+        let meta = runs.symlink_metadata()?;
+        if !(meta.is_dir()
+            && meta.mode() & 0o077 == 0
+            && meta.uid() == nix::unistd::geteuid().as_raw())
+        {
+            return Err(io::Error::other(format!(
+                "{} is not a private directory",
+                runs.display()
+            )));
+        }
+        let (_, path) = tempfile::Builder::new()
+            .prefix("run-")
+            .tempfile_in(&runs)?
+            .keep()
+            .map_err(|err| err.error)?;
+        Ok(path)
+    })();
+    marked
+        .inspect_err(|err| debug!("development shell inputs are not kept: {err}"))
+        .ok()
+}
+
+/// Only after the run returned: its command has exited or never started.
+fn unmark(marker: &Path) {
+    if let Err(err) = fs::remove_file(marker) {
+        warn!(
+            "cannot remove {}, so the kept development shell inputs will not be \
+             replaced until it is removed: {err}",
+            marker.display()
+        );
+    }
+}
+
+/// A marker an earlier run left, or the marker directory itself when it
+/// cannot be read. Only a missing or empty directory allows replacement.
+fn unfinished(root: &Path) -> Option<PathBuf> {
+    let runs = root.join(SHELL_RUNS);
+    let mut entries = match runs.read_dir() {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(runs),
+    };
+    entries
+        .next()
+        .map(|entry| entry.map_or_else(|_| runs.clone(), |entry| entry.path()))
 }
 
 fn populated(inputs: &Path) -> bool {
@@ -177,6 +263,58 @@ mod tests {
         let inputs = root.path().join(SHELL_INPUTS);
         assert_eq!(fs::read_to_string(inputs.join("closure")).unwrap(), "a");
         assert_eq!(runs, vec![Some(inputs.clone()), None, Some(inputs), None]);
+    }
+
+    #[test]
+    fn inputs_an_interrupted_run_may_still_use_are_not_replaced() {
+        let root = root();
+        let inputs = root.path().join(SHELL_INPUTS);
+        let mut runs = Vec::new();
+        reusing(root.path(), shell("a", &mut runs)).unwrap();
+        // Finished runs leave no marker.
+        assert!(unfinished(root.path()).is_none());
+        // A launcher killed while its command ran leaves its marker, and
+        // releases the lock.
+        let marker = mark(root.path()).unwrap();
+        // The same shell still verifies and shares the inputs.
+        reusing(root.path(), shell("a", &mut runs)).unwrap();
+        // Another shell relocates for itself instead of replacing them.
+        reusing(root.path(), shell("b", &mut runs)).unwrap();
+        assert_eq!(fs::read_to_string(inputs.join("closure")).unwrap(), "a");
+        assert_eq!(unfinished(root.path()), Some(marker.clone()));
+        // Once the marker is removed, the inputs can be replaced.
+        fs::remove_file(&marker).unwrap();
+        reusing(root.path(), shell("b", &mut runs)).unwrap();
+        assert_eq!(fs::read_to_string(inputs.join("closure")).unwrap(), "b");
+        let some = Some(inputs.clone());
+        assert_eq!(
+            runs,
+            vec![
+                some.clone(),
+                some.clone(),
+                some.clone(),
+                None,
+                some.clone(),
+                some
+            ]
+        );
+        assert!(unfinished(root.path()).is_none());
+    }
+
+    #[test]
+    fn an_unreadable_marker_directory_keeps_the_inputs() {
+        let root = root();
+        let inputs = root.path().join(SHELL_INPUTS);
+        let mut runs = Vec::new();
+        reusing(root.path(), shell("a", &mut runs)).unwrap();
+        // Not a directory, so it cannot be listed (or hold a new marker).
+        let markers = root.path().join(SHELL_RUNS);
+        fs::remove_dir(&markers).unwrap();
+        fs::write(&markers, "").unwrap();
+        assert_eq!(unfinished(root.path()), Some(markers));
+        reusing(root.path(), shell("b", &mut runs)).unwrap();
+        assert_eq!(fs::read_to_string(inputs.join("closure")).unwrap(), "a");
+        assert_eq!(runs, vec![Some(inputs), None]);
     }
 
     #[test]

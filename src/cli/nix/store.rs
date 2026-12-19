@@ -20,7 +20,7 @@ impl Store {
     }
 }
 
-/// [experimental] Set aside a store object that no longer matches its signed hash
+/// [experimental] Set aside a damaged Nix store object
 ///
 /// Tool installs hard-link files that relocation left unchanged from mise's
 /// Nix store, so editing an installed file can change the store object too.

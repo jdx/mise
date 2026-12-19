@@ -36,7 +36,8 @@ impl NixRoot {
             "cannot collect a custom MISE_NIX_ROOT"
         );
         let client = Client::default();
-        let stores = Stores::lock(&dirs::DATA, &short_root()?, &client, check_volume)?;
+        let purpose = Purpose::Cleanup(check_volume);
+        let stores = Stores::lock(&dirs::DATA, &short_root()?, &client, purpose)?;
         if stores.managed.is_empty() {
             info!("No managed Nix store found");
         }
@@ -77,6 +78,19 @@ fn exclusive(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+/// What a caller locks the stores for.
+#[derive(Clone, Copy)]
+enum Purpose {
+    /// Cleanup trusts inode numbers across runs, so it checks the volume
+    /// (tests pass a check that accepts their tmpfs), and it needs every
+    /// receipt as a root.
+    Cleanup(fn(&Path, &File) -> Result<()>),
+    /// Repair takes the same locks to set one object aside. It reads no
+    /// receipts, so an edited package group elsewhere cannot block it, and
+    /// compares inodes only within one run, so any volume will do.
+    Repair,
+}
+
 #[derive(Default)]
 struct Stores {
     managed: Vec<Store>,
@@ -87,12 +101,7 @@ impl Stores {
     // Match publication and implode order. Lock and validate BOTH possible
     // locations before starting. Never bootstrap a registry or follow a link
     // supplied by the data directory to discover another cleanup target.
-    fn lock(
-        data: &Path,
-        short: &Path,
-        client: &Client,
-        volume: fn(&Path, &File) -> Result<()>,
-    ) -> Result<Self> {
+    fn lock(data: &Path, short: &Path, client: &Client, purpose: Purpose) -> Result<Self> {
         if !present(data)? {
             return Ok(Self::default());
         }
@@ -111,10 +120,10 @@ impl Stores {
                 "unexpected Nix store link"
             );
         } else if present(&catalog)? {
-            managed.extend(Store::open(&data, &catalog, client, volume)?);
+            managed.extend(Store::open(&data, &catalog, client, purpose)?);
         }
         if present(short)? {
-            managed.extend(Store::open(&data, short, client, volume)?);
+            managed.extend(Store::open(&data, short, client, purpose)?);
         }
         Ok(Self {
             managed,
@@ -126,31 +135,35 @@ impl Stores {
 struct Store {
     path: PathBuf,
     registry: Registry,
-    receipts: Vec<Object>,
+    /// None when locked for repair, which must never reclaim.
+    receipts: Option<Vec<Object>>,
     _runtime: Option<File>,
     _parent: File,
 }
 
 impl Store {
-    fn open(
-        data: &Path,
-        path: &Path,
-        client: &Client,
-        volume: fn(&Path, &File) -> Result<()>,
-    ) -> Result<Option<Self>> {
+    fn open(data: &Path, path: &Path, client: &Client, purpose: Purpose) -> Result<Option<Self>> {
         validate_root(path)?;
         let parent = exclusive(path)?;
+        let volume = match purpose {
+            Purpose::Cleanup(volume) => Some(volume),
+            Purpose::Repair => None,
+        };
         if !Self::validate(data, path, volume, &parent)? {
             lock_runtime(path)?;
             return Ok(None);
         }
-        Self::locked(path, client, parent, None).map(Some)
+        match purpose {
+            Purpose::Cleanup(_) => Self::locked(path, client, parent, None),
+            Purpose::Repair => Self::unscanned(path, parent),
+        }
+        .map(Some)
     }
 
     fn validate(
         data: &Path,
         path: &Path,
-        volume: fn(&Path, &File) -> Result<()>,
+        volume: Option<fn(&Path, &File) -> Result<()>>,
         parent: &File,
     ) -> Result<bool> {
         ensure!(
@@ -168,7 +181,9 @@ impl Store {
         if !present(&marker)? && !present(&store)? {
             return Ok(false);
         }
-        volume(path, parent)?;
+        if let Some(volume) = volume {
+            volume(path, parent)?;
+        }
         let meta = marker
             .symlink_metadata()
             .wrap_err_with(|| format!("cannot verify {}", marker.display()))?;
@@ -188,30 +203,40 @@ impl Store {
         parent: File,
         deadline: Option<Instant>,
     ) -> Result<Self> {
+        let mut store = Self::unscanned(path, parent)?;
+        let receipts = receipts::scan(path, client, deadline)
+            .wrap_err_with(|| format!("cannot verify Nix owners at {}", path.display()))?;
+        store.receipts = Some(receipts);
+        Ok(store)
+    }
+
+    /// Locked, with the registry open, but without reading any receipt.
+    fn unscanned(path: &Path, parent: File) -> Result<Self> {
         let runtime = lock_runtime(path)?;
         let store = path.join("store");
         let registry = Registry::open(&store)
             .wrap_err_with(|| format!("cannot open Nix registry at {}", store.display()))?;
-        let receipts = receipts::scan(path, client, deadline)
-            .wrap_err_with(|| format!("cannot verify Nix owners at {}", path.display()))?;
         Ok(Self {
             path: path.to_owned(),
             registry,
-            receipts,
+            receipts: None,
             _runtime: runtime,
             _parent: parent,
         })
     }
 
-    fn roots(&self) -> Vec<Root<'_>> {
-        self.receipts
+    fn roots(&self) -> io::Result<Vec<Root<'_>>> {
+        let receipts = self.receipts.as_ref().ok_or_else(|| {
+            io::Error::other("the Nix store was locked without its receipts, so cannot be cleaned")
+        })?;
+        Ok(receipts
             .iter()
             .map(|object| Root {
                 kind: RootKind::Receipt,
                 store_path: &object.store_path,
                 nar_hash: &object.nar_hash,
             })
-            .collect()
+            .collect())
     }
 
     // with_candidates advances grace. A dry run must leave no history, so
@@ -230,7 +255,7 @@ impl Store {
             .collect();
         let inventory = Inventory {
             entries: &entries,
-            roots: &self.roots(),
+            roots: &self.roots()?,
             complete: true,
         };
         Ok(registry
@@ -250,7 +275,7 @@ impl Store {
         // authenticates inventory, pins, applications and leases under its
         // own exclusive lock. Never pass a preview to the writer.
         Ok(registry
-            .reclaim(client, now, GRACE, limit, || Ok(self.roots()))
+            .reclaim(client, now, GRACE, limit, || self.roots())
             .map_err(crate::backend::nix_backend::gc::name_repair)?
             .objects)
     }

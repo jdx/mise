@@ -8,6 +8,11 @@ case "$MISE_PLATFORM" in
   *) exit 0 ;;
 esac
 require_cmd python3
+# Only debug builds serve https://fixture.invalid. Release runs skip.
+if [[ "$(mise --version)" != *-DEBUG* ]]; then
+  echo "skipping: the fetch fixture needs a debug build of mise"
+  exit 0
+fi
 export MISE_EXPERIMENTAL=1 MISE_CACHE_DIR="$PWD/cache"
 mkdir fixtures project
 fixtures="$PWD/fixtures"
@@ -66,8 +71,10 @@ printf '{"nodes":{"root":{}},"root":"root","version":7}' >flake.lock
 hash=$(tarball_hash data.tar.gz 42)
 write_flake "{ url = \"https://fixture.invalid/data.tar.gz\"; sha256 = \"$hash\"; }"
 
-# Nothing is recorded yet, so offline evaluation cannot fetch it.
+# Nothing is recorded yet, so offline evaluation cannot fetch it. Neither
+# can evaluation with local builds and their downloads turned off.
 assert_fail_contains "MISE_OFFLINE=1 mise flake resolve path:." "disabled in offline mode"
+assert_fail_contains "MISE_NIX_LOCAL_BUILDS=0 MISE_NIX_FETCH_FIXTURES=$fixtures mise flake resolve path:." "--no-build"
 
 # Online, the locked fetch is downloaded, checked against its hash and recorded.
 assert_contains "MISE_NIX_FETCH_FIXTURES=$fixtures mise flake resolve path:." "fetched-42"
@@ -75,6 +82,7 @@ assert_contains "MISE_NIX_FETCH_FIXTURES=$fixtures mise flake resolve path:." "f
 # Offline replay uses the recorded fetch, with the fixture gone.
 mv "$fixtures/data.tar.gz" ../served.tar.gz
 assert_contains "MISE_OFFLINE=1 mise flake resolve path:." "fetched-42"
+assert_contains "MISE_NIX_LOCAL_BUILDS=0 mise flake resolve path:." "fetched-42"
 
 # Served bytes that do not match the locked hash are refused.
 other=$(tarball_hash other.tar.gz 43)

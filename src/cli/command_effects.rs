@@ -307,6 +307,11 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("ls", Read),
     ("ls-remote", Read),
     ("lsp", Read),
+    ("nix", Read),
+    ("nix store", Read),
+    // Moves a damaged object out of the store; the installs that link it
+    // need a reinstall.
+    ("nix store repair", Destructive),
     ("oci", Read),
     ("oci build", Write),
     ("oci push", Write),

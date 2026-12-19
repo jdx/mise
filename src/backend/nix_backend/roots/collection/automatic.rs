@@ -172,7 +172,7 @@ pub(super) fn run(
     );
     validate_root(root)?;
     let parent = exclusive(root)?;
-    if !Store::validate(data, root, volume, &parent)? {
+    if !Store::validate(data, root, Some(volume), &parent)? {
         return Ok(0);
     }
     let mut file = File::options()

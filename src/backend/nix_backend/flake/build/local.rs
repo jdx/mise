@@ -175,6 +175,13 @@ impl Local<'_> {
         let recorded = match self.go {
             #[cfg(target_os = "linux")]
             _ if vendor.is_some() => {
+                // mise-pkg plans vendored Go modules without the sources
+                // evaluation fetched, so the build could not find them.
+                ensure!(
+                    self.fetched.fetched().next().is_none(),
+                    "--go-vendor cannot build a flake whose evaluation fetched sources itself \
+                     (fetchTarball, fetchTree)"
+                );
                 let v = vendor.as_mut().expect("checked by the guard");
                 // Planning can launch bin/go. Keep its generation and GC
                 // blocker if the supervisor cannot confirm completion.

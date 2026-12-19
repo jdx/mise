@@ -16,13 +16,39 @@ pub(super) type Sender = Box<dyn FnMut(&Request<'_>) -> io::Result<Box<dyn Read>
 /// The trees one resolution fetched, kept for planning its local builds.
 pub(super) type Fetches<'a> = LockedFetches<'a, Sender>;
 
+/// What the fetcher may do when a fetch has no recording in the cache.
+/// Recorded fetches always replay, offline too.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Mode {
+    offline: bool,
+    downloads: bool,
+}
+
+impl Mode {
+    /// `downloads` is false with --no-build or `nix.local_builds = false`.
+    pub(super) fn new(offline: bool, downloads: bool) -> Self {
+        Self { offline, downloads }
+    }
+
+    fn refusal(self, url: &str) -> Option<io::Error> {
+        let message = if self.offline {
+            format!("fetching {url} for flake evaluation is disabled in offline mode")
+        } else if !self.downloads {
+            format!(
+                "fetching {url} for flake evaluation is disabled: like other downloads for \
+                 local builds, {}",
+                super::build::no_local_builds_reason()
+            )
+        } else {
+            return None;
+        };
+        Some(io::Error::other(message))
+    }
+}
+
 /// The fetcher for one resolution. Cached fetches replay offline.
-pub(super) fn locked(cache: &Cache, offline: bool) -> Fetches<'_> {
-    LockedFetches::new(
-        cache,
-        LockedFetchPolicy::default(),
-        Box::new(sender(offline)),
-    )
+pub(super) fn locked(cache: &Cache, mode: Mode) -> Fetches<'_> {
+    LockedFetches::new(cache, LockedFetchPolicy::default(), Box::new(sender(mode)))
 }
 
 /// Offline fetches with nothing cached, for tests that evaluate nothing
@@ -31,27 +57,27 @@ pub(super) fn locked(cache: &Cache, offline: bool) -> Fetches<'_> {
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 pub(super) fn none() -> &'static Fetches<'static> {
     let cache = Box::leak(Box::new(Cache::missing()));
-    Box::leak(Box::new(locked(cache, true)))
+    Box::leak(Box::new(locked(cache, Mode::new(true, true))))
 }
 
-fn sender(offline: bool) -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>> {
-    let mut transport = Transport::new(offline);
+fn sender(mode: Mode) -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>> {
+    let mut transport = Transport::new(mode);
     move |request| transport.send(request.url, request.headers, request.body)
 }
 
 /// mise-pkg evaluates, and so calls this, on a thread of its own. Keep the
 /// runtime mise built the fetcher on, since downloads block on it.
 struct Transport {
-    client: Option<reqwest::Client>,
-    offline: bool,
+    clients: Clients,
+    mode: Mode,
     runtime: Option<tokio::runtime::Handle>,
 }
 
 impl Transport {
-    fn new(offline: bool) -> Self {
+    fn new(mode: Mode) -> Self {
         Self {
-            client: None,
-            offline,
+            clients: Clients::default(),
+            mode,
             runtime: tokio::runtime::Handle::try_current().ok(),
         }
     }
@@ -63,21 +89,27 @@ impl Transport {
         body: Option<&[u8]>,
     ) -> io::Result<Box<dyn Read>> {
         let _runtime = self.runtime.as_ref().map(tokio::runtime::Handle::enter);
-        send(&mut self.client, self.offline, url, headers, body)
+        send(&mut self.clients, self.mode, url, headers, body)
     }
 }
 
+/// Built on first use. Git requests get a client of their own, because a
+/// redirect policy sees only URLs, not which request it is redirecting.
+#[derive(Default)]
+struct Clients {
+    plain: Option<reqwest::Client>,
+    git: Option<reqwest::Client>,
+}
+
 fn send(
-    client: &mut Option<reqwest::Client>,
-    offline: bool,
+    clients: &mut Clients,
+    mode: Mode,
     url: &str,
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
 ) -> io::Result<Box<dyn Read>> {
-    if offline {
-        return Err(io::Error::other(format!(
-            "fetching {url} for flake evaluation is disabled in offline mode"
-        )));
+    if let Some(refusal) = mode.refusal(url) {
+        return Err(refusal);
     }
     let parsed = reqwest::Url::parse(url).map_err(io::Error::other)?;
     #[cfg(debug_assertions)]
@@ -94,26 +126,45 @@ fn send(
         )));
     }
     check_destination(&parsed).map_err(io::Error::other)?;
-    let client = match client.as_ref() {
-        Some(client) => client,
-        None => client.insert(guarded_client()?),
-    };
     if headers.is_empty() && body.is_none() {
+        let client = match clients.plain.as_ref() {
+            Some(client) => client,
+            None => clients.plain.insert(guarded(false)?),
+        };
         return install::send(client.get(parsed));
     }
     // Git smart HTTP: only the two read-only upload-pack endpoints, with
     // the protocol headers mise-pkg sets.
-    let endpoint = match body {
-        None => {
-            parsed.path().ends_with("/info/refs")
-                && parsed.query() == Some("service=git-upload-pack")
-        }
-        Some(_) => parsed.path().ends_with("/git-upload-pack") && parsed.query().is_none(),
+    let expected = match body {
+        None => GitEndpoint::Refs,
+        Some(_) => GitEndpoint::UploadPack,
     };
-    if !endpoint {
+    if git_endpoint(&parsed) != Some(expected) {
         return Err(io::Error::other(format!("unexpected Git request to {url}")));
     }
+    let client = match clients.git.as_ref() {
+        Some(client) => client,
+        None => clients.git.insert(guarded(true)?),
+    };
     install::send(inputs::upload_pack(client, url, headers, body)?)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GitEndpoint {
+    /// `GET .../info/refs?service=git-upload-pack`
+    Refs,
+    /// `POST .../git-upload-pack`
+    UploadPack,
+}
+
+fn git_endpoint(url: &reqwest::Url) -> Option<GitEndpoint> {
+    if url.path().ends_with("/info/refs") && url.query() == Some("service=git-upload-pack") {
+        Some(GitEndpoint::Refs)
+    } else if url.path().ends_with("/git-upload-pack") && url.query().is_none() {
+        Some(GitEndpoint::UploadPack)
+    } else {
+        None
+    }
 }
 
 /// Debug builds only: serve `https://fixture.invalid/<name>` from the file
@@ -140,17 +191,30 @@ fn fixture(url: &reqwest::Url) -> Option<io::Result<Box<dyn Read>>> {
 /// public addresses, and proxies are not used, so the check cannot be
 /// bypassed by a proxy that resolves the name itself.
 pub(super) fn guarded_client() -> io::Result<reqwest::Client> {
+    guarded(false)
+}
+
+/// `git` is true for the client that sends Git smart-HTTP requests.
+fn guarded(git: bool) -> io::Result<reqwest::Client> {
     mise_tls::build_client(|| {
         install::client_builder()
             .https_only(true)
             .no_proxy()
             .dns_resolver(PublicOnly)
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                // At most five hops, never to the Go module proxy.
-                if let Err(reason) =
-                    super::runtime::redirect(attempt.url(), attempt.previous().len())
-                {
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                // At most five hops, never to the Go module proxy. previous()
+                // holds the original URL and every hop followed before this one.
+                let followed = attempt.previous().len().saturating_sub(1);
+                if let Err(reason) = super::runtime::redirect(attempt.url(), followed) {
                     return attempt.error(reason);
+                }
+                // A 307 or 308 resends a Git request's method and body, so
+                // every hop must be the same read-only endpoint.
+                if git
+                    && attempt.previous().first().and_then(git_endpoint)
+                        != git_endpoint(attempt.url())
+                {
+                    return attempt.error("a Git request was redirected away from upload-pack");
                 }
                 match check_destination(attempt.url()) {
                     Ok(()) => attempt.follow(),
@@ -212,7 +276,7 @@ pub(super) fn is_public(ip: IpAddr) -> bool {
                 return public_v4(v4);
             }
             let s = ip.segments();
-            // NAT64 (64:ff9b::/96) embeds an IPv4 address.
+            // Well-known NAT64 (64:ff9b::/96) embeds an IPv4 address.
             if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
                 let [a, b] = s[6].to_be_bytes();
                 let [c, d] = s[7].to_be_bytes();
@@ -225,6 +289,10 @@ pub(super) fn is_public(ip: IpAddr) -> bool {
                 || (s[0] & 0xffc0) == 0xfe80 // link-local
                 || (s[0] & 0xffc0) == 0xfec0 // site-local
                 || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation
+                || (s[0] == 0x3fff && s[1] < 0x1000) // documentation (RFC 9637)
+                || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0) // benchmarking
+                || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 1) // local-use NAT64
+                || (s[0] == 0x0100 && s[1..4] == [0, 0, 0]) // discard-only
                 || s[..6] == [0, 0, 0, 0, 0, 0]) // IPv4-compatible
         }
     }
@@ -259,7 +327,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let mut transport = runtime.block_on(async { Transport::new(false) });
+        let mut transport = runtime.block_on(async { Transport::new(Mode::new(false, true)) });
         let result = std::thread::spawn(move || {
             // localhost passes the URL checks, so the request reaches the
             // resolver, which refuses it without using the network.
@@ -288,6 +356,11 @@ mod tests {
             "2606:4700::1111",
             "::ffff:8.8.8.8",
             "64:ff9b::808:808",
+            // Just outside each special-use range below.
+            "64:ff9b:2::1",
+            "2001:3::1",
+            "3fff:1000::1",
+            "100:0:0:1::1",
         ] {
             assert!(is_public(ip.parse().unwrap()), "{ip}");
         }
@@ -312,9 +385,33 @@ mod tests {
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
             "64:ff9b::a00:1",
+            "64:ff9b:1::a00:1",
+            "64:ff9b:1:ffff::1",
+            "2001:2::1",
+            "2001:2:0:ffff::1",
+            "3fff::1",
+            "3fff:fff::1",
+            "100::1",
             "::10.0.0.1",
         ] {
             assert!(!is_public(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn git_endpoints_are_the_two_read_only_upload_pack_urls() {
+        let endpoint = |url: &str| git_endpoint(&reqwest::Url::parse(url).unwrap());
+        let refs = "https://example.com/repo.git/info/refs?service=git-upload-pack";
+        assert_eq!(endpoint(refs), Some(GitEndpoint::Refs));
+        let pack = "https://mirror.example/repo.git/git-upload-pack";
+        assert_eq!(endpoint(pack), Some(GitEndpoint::UploadPack));
+        for other in [
+            "https://example.com/repo.git/info/refs?service=git-receive-pack",
+            "https://example.com/repo.git/git-receive-pack",
+            "https://example.com/repo.git/git-upload-pack?x=1",
+            "https://example.com/collect",
+        ] {
+            assert_eq!(endpoint(other), None, "{other}");
         }
     }
 
@@ -348,12 +445,12 @@ mod tests {
     }
 
     #[test]
-    fn offline_and_unexpected_requests_never_reach_the_network() {
-        let mut client = None;
-        let mut fail =
-            |url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, offline| match send(
-                &mut client,
-                offline,
+    fn offline_disabled_and_unexpected_requests_never_reach_the_network() {
+        let mut clients = Clients::default();
+        let mut send_in =
+            |mode, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>| match send(
+                &mut clients,
+                mode,
                 url,
                 headers,
                 body,
@@ -361,7 +458,24 @@ mod tests {
                 Ok(_) => panic!("{url} was sent"),
                 Err(err) => err.to_string(),
             };
-        assert!(fail("https://example.com/a.tar.gz", &[], None, true).contains("offline"));
+        let err = send_in(
+            Mode::new(true, true),
+            "https://example.com/a.tar.gz",
+            &[],
+            None,
+        );
+        assert!(err.contains("disabled in offline mode"), "{err}");
+        // --no-build and nix.local_builds = false stop downloads too.
+        let err = send_in(
+            Mode::new(false, false),
+            "https://example.com/a.tar.gz",
+            &[],
+            None,
+        );
+        assert!(err.contains("--no-build"), "{err}");
+        let mut fail = |url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, offline| {
+            send_in(Mode::new(offline, true), url, headers, body)
+        };
         assert!(fail("http://example.com/a.tar.gz", &[], None, false).contains("HTTPS"));
         let err = fail("https://Proxy.Golang.org./x/@v/list", &[], None, false);
         assert!(err.contains("Go module approval"), "{err}");
@@ -375,6 +489,7 @@ mod tests {
             false,
         );
         assert!(err.contains("unexpected Git request"), "{err}");
-        assert!(client.is_some());
+        // Every refusal came before a client was built.
+        assert!(clients.plain.is_none() && clients.git.is_none());
     }
 }
