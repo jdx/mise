@@ -3197,33 +3197,28 @@ fn resolve_managers(
     }
     // A source declared absent is often what is left once its packages are
     // gone from the config, so a whole-config run removes it even when no apt
-    // package is declared. A run for named packages leaves it alone.
+    // package is declared. Present sources still wait for a package that needs
+    // them, and a run for named packages leaves sources alone.
     if !strict
-        && let Some(options) = manager_options.shift_remove("apt")
-        && removes_apt_sources(&options)
+        && let Some(ManagerPackageOptions::Apt { sources }) = manager_options.shift_remove("apt")
         && let Some(manager) = managers.get("apt")
     {
-        out.push(ManagerPackages {
-            manager: manager.clone(),
-            requests: vec![],
-            options,
-            disabled: enabled
-                .as_ref()
-                .is_some_and(|e| !e.iter().any(|m| m == "apt")),
-        });
+        let absent = sources
+            .into_iter()
+            .filter(|source| source.kind == packages::apt_sources::AptSourceKind::Absent)
+            .collect::<Vec<_>>();
+        if !absent.is_empty() {
+            out.push(ManagerPackages {
+                manager: manager.clone(),
+                requests: vec![],
+                options: ManagerPackageOptions::Apt { sources: absent },
+                disabled: enabled
+                    .as_ref()
+                    .is_some_and(|e| !e.iter().any(|m| m == "apt")),
+            });
+        }
     }
     Ok(out)
-}
-
-/// Whether `options` declare an apt source absent.
-fn removes_apt_sources(options: &ManagerPackageOptions) -> bool {
-    matches!(
-        options,
-        ManagerPackageOptions::Apt { sources }
-            if sources
-                .iter()
-                .any(|source| source.kind == packages::apt_sources::AptSourceKind::Absent)
-    )
 }
 
 #[cfg(test)]
@@ -4467,7 +4462,11 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
         let ManagerPackageOptions::Apt { sources } = &apt_only_sources.options else {
             panic!("expected apt sources");
         };
-        assert_eq!(sources.len(), 2);
+        // only the absent one: git-core is not added without a package from it
+        assert_eq!(
+            sources.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["gone"]
+        );
         // sources alone add nothing until a package needs them, as before
         assert!(
             apt(r#"

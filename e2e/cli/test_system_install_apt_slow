@@ -135,6 +135,8 @@ cat <<EOF2 >mise.toml
 gone = { state = "absent" }
 handmade = { state = "absent" }
 never-added = { state = "absent" }
+# present sources still wait for a package that needs them
+vendor = { uris = "https://example.com/apt", key = "https://example.com/key.asc", fingerprint = "9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88" }
 EOF2
 mise bootstrap packages apply --dry-run >dry-run.log 2>&1
 cat dry-run.log
@@ -143,6 +145,7 @@ assert_contains "cat dry-run.log" "remove /etc/apt/keyrings/mise-gone.gpg"
 assert_contains "cat dry-run.log" "which mise did not write"
 assert_not_contains "cat dry-run.log" "remove /etc/apt/sources.list.d/mise-handmade.sources"
 assert_not_contains "cat dry-run.log" "never-added"
+assert_not_contains "cat dry-run.log" "mise-vendor"
 assert_succeed "test -e /etc/apt/sources.list.d/mise-gone.sources"
 assert_succeed "mise bootstrap packages apply --yes"
 assert_fail "test -e /etc/apt/sources.list.d/mise-gone.sources"

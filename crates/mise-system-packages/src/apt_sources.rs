@@ -652,6 +652,9 @@ pub(crate) async fn apply(sources: &[AptSource], dry_run: bool, ask: bool) -> Re
     }
     let release = Release::read();
     let mut apt_checked = false;
+    // set when apt cannot read inline keys: present sources are then left
+    // alone, but absent ones are still removed
+    let mut apt_too_old = false;
     let mut declared = vec![];
     let mut pending = vec![];
     let mut removals = vec![];
@@ -679,6 +682,9 @@ pub(crate) async fn apply(sources: &[AptSource], dry_run: bool, ask: bool) -> Re
                 continue;
             }
         };
+        if apt_too_old {
+            continue;
+        }
         // only a source that applies here needs an inline key; a PPA skipped
         // on Debian must not fail on an old apt
         if !apt_checked {
@@ -694,7 +700,8 @@ pub(crate) async fn apply(sources: &[AptSource], dry_run: bool, ask: bool) -> Re
                         "{found} cannot be relied on to read signing keys embedded in a source \
                          file; [bootstrap.apt.sources] needs apt 2.4 or newer"
                     ));
-                    return Ok(applied);
+                    apt_too_old = true;
+                    continue;
                 }
             }
         }

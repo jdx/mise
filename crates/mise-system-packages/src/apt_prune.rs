@@ -120,21 +120,28 @@ pub(crate) fn remove_names_args(names: impl IntoIterator<Item = String>) -> Vec<
 /// needs no root.
 pub(crate) async fn removed_besides(names: &[String]) -> Result<Vec<PrunePackage>> {
     let removal = simulate(&remove_names_args(names.iter().cloned())).await?;
-    Ok(besides(removal, names))
+    let native = output("dpkg", &["--print-architecture".to_string()]).await?;
+    Ok(besides(removal, names, native.trim()))
 }
 
-/// The entries of `removal` that none of `names` asked for. apt prints a
-/// package of the native architecture without its `:arch`, so a name and its
-/// bare form both match.
-fn besides(removal: Vec<PrunePackage>, names: &[String]) -> Vec<PrunePackage> {
-    let bare = |name: &str| name.split(':').next().unwrap_or(name).to_string();
+/// The entries of `removal` that none of `names` asked for, architecture
+/// included. apt prints a package of the native architecture, or of `all`,
+/// without its `:arch`, and a name without one asks for the native
+/// architecture, so `libfoo` and `libfoo:<native>` are the same package while
+/// `libfoo:i386` is another.
+fn besides(removal: Vec<PrunePackage>, names: &[String], native: &str) -> Vec<PrunePackage> {
+    let qualified = |name: &str| match name.split_once(':') {
+        None => format!("{name}:{native}"),
+        Some((bare, "all")) => format!("{bare}:{native}"),
+        Some(_) => name.to_string(),
+    };
     let asked = names
         .iter()
-        .flat_map(|name| [name.clone(), bare(name)])
+        .map(|name| qualified(name))
         .collect::<HashSet<_>>();
     removal
         .into_iter()
-        .filter(|p| !asked.contains(&p.name) && !asked.contains(&bare(&p.name)))
+        .filter(|p| !asked.contains(&qualified(&p.name)))
         .collect()
 }
 
@@ -298,12 +305,19 @@ mod tests {
         )
         .unwrap();
         let names = ["tailscale", "gcc:arm64", "libfoo:amd64"].map(str::to_string);
-        assert_eq!(
-            besides(removal, &names)
+        let besides_names = |removal: Vec<PrunePackage>, names: &[String]| {
+            besides(removal, names, "amd64")
                 .into_iter()
                 .map(|p| p.name)
-                .collect::<Vec<_>>(),
-            ["app"]
-        );
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(besides_names(removal, &names), ["app"]);
+        // another architecture of a declared name is another package
+        let removal = parse_simulation(
+            "Remv libfoo [1.0]\nRemv libfoo:i386 [1.0]\nRemv gcc [13.2.0-7]\nRemv gcc:arm64 [13.2.0-7]\n",
+        )
+        .unwrap();
+        let names = ["libfoo", "gcc:arm64"].map(str::to_string);
+        assert_eq!(besides_names(removal, &names), ["gcc", "libfoo:i386"]);
     }
 }
