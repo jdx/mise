@@ -97,6 +97,10 @@ impl TaskExecutor {
             task.name,
             env_render_start.elapsed().as_millis()
         );
+        // An explicit flake shell goes above the task's own environment.
+        if let Some(layer) = &self.context_builder.flake {
+            layer.apply(&mut env, &mut env_remove)?;
+        }
 
         let mut nested_mise_diff_exclude_keys: HashSet<String> = task_env
             .iter()

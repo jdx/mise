@@ -4569,10 +4569,10 @@ Values are quoted and escaped where needed so mise reads them back unchanged. To
 
 FLAKE is a local directory with an optional #name, as for `mise flake
 develop`. Without a value, the nearest flake's default shell. Its
-stdenv setup runs once in a sandbox, and what it exports becomes a
-layer above the inherited environment and tools from global or parent
-configs, and below this project's tools and every [env]. The shell
-hook does not run unless --hook is given.
+stdenv setup runs once in a sandbox, and what it exports becomes the
+top layer of the environment: its variables win over every tool,
+[env] and task variable, and its PATH entries come first. The shell
+hook does not run unless `mise x` is given --hook.
 """#
         arg "[FLAKE]" required=#false var_min=0 var_max=1
     }
@@ -4581,8 +4581,10 @@ hook does not run unless --hook is given.
         long_help #"""
 [experimental] Run the flake shell's hook on the host before the command
 
-The hook is project code. It runs with your permissions, files and
-network, in bash, and what it exports reaches the command.
+Only `mise x` runs the hook. For tasks, use
+`mise x --flake --hook -- mise run TASK`. The hook is project code. It
+runs with your permissions, files and network, in bash, after you
+approve its exact text, and what it exports reaches the command.
 """#
     }
     flag "-h --help" help="Print help" action=help builtin=#true
@@ -4697,10 +4699,10 @@ SystemRoot and TEMP.
 
 FLAKE is a local directory with an optional #name, as for `mise flake
 develop`. Without a value, the nearest flake's default shell. Its
-stdenv setup runs once in a sandbox, and what it exports becomes a
-layer above the inherited environment and tools from global or parent
-configs, and below this project's tools and every [env]. The shell
-hook does not run unless --hook is given.
+stdenv setup runs once in a sandbox, and what it exports becomes the
+top layer of the environment: its variables win over every tool,
+[env] and task variable, and its PATH entries come first. The shell
+hook does not run unless `mise x` is given --hook.
 """#
         arg "[FLAKE]" required=#false var_min=0 var_max=1
     }
@@ -4709,8 +4711,10 @@ hook does not run unless --hook is given.
         long_help #"""
 [experimental] Run the flake shell's hook on the host before the command
 
-The hook is project code. It runs with your permissions, files and
-network, in bash, and what it exports reaches the command.
+Only `mise x` runs the hook. For tasks, use
+`mise x --flake --hook -- mise run TASK`. The hook is project code. It
+runs with your permissions, files and network, in bash, after you
+approve its exact text, and what it exports reaches the command.
 """#
     }
     flag "-h --help" help="Print help" action=help builtin=#true
@@ -7686,10 +7690,10 @@ Set `task.timings = true` to show it by default.
 
 FLAKE is a local directory with an optional #name, as for `mise flake
 develop`. Without a value, the nearest flake's default shell. Its
-stdenv setup runs once in a sandbox, and what it exports becomes a
-layer above the inherited environment and tools from global or parent
-configs, and below this project's tools and every [env]. The shell
-hook does not run unless --hook is given.
+stdenv setup runs once in a sandbox, and what it exports becomes the
+top layer of the environment: its variables win over every tool,
+[env] and task variable, and its PATH entries come first. The shell
+hook does not run unless `mise x` is given --hook.
 """#
         arg "[FLAKE]" required=#false var_min=0 var_max=1
     }
@@ -7698,8 +7702,10 @@ hook does not run unless --hook is given.
         long_help #"""
 [experimental] Run the flake shell's hook on the host before the command
 
-The hook is project code. It runs with your permissions, files and
-network, in bash, and what it exports reaches the command.
+Only `mise x` runs the hook. For tasks, use
+`mise x --flake --hook -- mise run TASK`. The hook is project code. It
+runs with your permissions, files and network, in bash, after you
+approve its exact text, and what it exports reaches the command.
 """#
     }
     mount run="mise tasks --usage" synopsis="[TASK] [ARGS]…"
@@ -9349,10 +9355,10 @@ Set `task.timings = true` to show it by default.
 
 FLAKE is a local directory with an optional #name, as for `mise flake
 develop`. Without a value, the nearest flake's default shell. Its
-stdenv setup runs once in a sandbox, and what it exports becomes a
-layer above the inherited environment and tools from global or parent
-configs, and below this project's tools and every [env]. The shell
-hook does not run unless --hook is given.
+stdenv setup runs once in a sandbox, and what it exports becomes the
+top layer of the environment: its variables win over every tool,
+[env] and task variable, and its PATH entries come first. The shell
+hook does not run unless `mise x` is given --hook.
 """#
             arg "[FLAKE]" required=#false var_min=0 var_max=1
         }
@@ -9361,8 +9367,10 @@ hook does not run unless --hook is given.
             long_help #"""
 [experimental] Run the flake shell's hook on the host before the command
 
-The hook is project code. It runs with your permissions, files and
-network, in bash, and what it exports reaches the command.
+Only `mise x` runs the hook. For tasks, use
+`mise x --flake --hook -- mise run TASK`. The hook is project code. It
+runs with your permissions, files and network, in bash, after you
+approve its exact text, and what it exports reaches the command.
 """#
         }
         mount run="mise tasks --usage" synopsis="[TASK] [ARGS]…"

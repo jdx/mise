@@ -1476,6 +1476,10 @@ impl Run {
             (self.shell.is_some(), "--shell"),
             (self.outputs_archive.is_some(), "--outputs-archive"),
             (self.remote_worker, "--remote-worker"),
+            (
+                self.flake.selected().is_some(),
+                "--flake: a flake shell's inputs stay on this machine",
+            ),
         ];
         if let Some((_, what)) = unsupported.iter().find(|(given, _)| *given) {
             bail!("--on cannot be combined with {what}");
@@ -1918,16 +1922,24 @@ impl Run {
             Vec::new()
         };
 
-        // Every task gets the flake layer, between the outer and the
-        // project's tools. Its inputs stay in place until the run ends.
+        // Every task gets the flake shell as the top layer of its
+        // environment. Its inputs stay in place until the run ends, and
+        // every task inherits their lock in case mise exits first. A dry run
+        // builds and captures nothing.
         eyre::ensure!(
             !self.flake.hook,
             "--hook is not supported by mise run yet: use mise x --flake --hook -- mise run"
         );
-        let _flake = self.flake.prepare(&config).await?;
+        let _flake = if self.dry_run {
+            None
+        } else {
+            self.flake.prepare(&config).await?
+        };
         if let Some(layer) = &_flake {
             crate::cli::flake_args::apply(layer, &mut ts);
             self.context_builder.flake = Some(crate::cli::flake_args::env(layer));
+            #[cfg(nix_store)]
+            layer.share_with_children()?;
         }
 
         // Run auto-enabled deps steps (unless --no-deps)
