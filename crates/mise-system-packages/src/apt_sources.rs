@@ -761,11 +761,12 @@ pub(crate) async fn apply(sources: &[AptSource], dry_run: bool, ask: bool) -> Re
             let paths = r.paths();
             let mut args = vec!["-f".to_string(), "--".to_string()];
             args.extend(paths.iter().map(|path| path.display().to_string()));
-            match sudo::run("rm", &args, &[]) {
-                Ok(()) => {
-                    changed |= r.file;
-                    info!("apt: removed source {}", r.source.name);
-                }
+            let result = sudo::run("rm", &args, &[]);
+            // rm may delete the source file and then fail on the keyring;
+            // apt's lists still need the refresh for the file that went
+            changed |= r.file && !r.source.sources_path().exists();
+            match result {
+                Ok(()) => info!("apt: removed source {}", r.source.name),
                 Err(err) => applied
                     .failures
                     .push(err.wrap_err(format!("removing apt source {}", r.source.name))),

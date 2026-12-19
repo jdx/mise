@@ -332,6 +332,30 @@ fn parse_policy_origins(output: &str) -> HashMap<String, PolicyOrigins> {
     policies
 }
 
+/// The machine's native dpkg architecture, or `None` where dpkg cannot say.
+static NATIVE_ARCH: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
+    let output = std::process::Command::new("dpkg")
+        .arg("--print-architecture")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let arch = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!arch.is_empty()).then_some(arch)
+});
+
+/// The package a name declares: `name:<native>` and `name:all` are the
+/// package `name` declares, while another architecture is another package.
+/// Names are case-sensitive.
+fn apt_identity(name: &str, native: Option<&str>) -> String {
+    match (name.split_once(':'), native) {
+        (Some((bare, "all")), _) => bare.to_string(),
+        (Some((bare, arch)), Some(native)) if arch == native => bare.to_string(),
+        _ => name.to_string(),
+    }
+}
+
 /// `name` may carry an architecture qualifier (`gcc:arm64`); dpkg-query
 /// reports the bare package name
 fn dpkg_name(name: &str) -> &str {
@@ -420,6 +444,15 @@ impl SystemPackageManager for AptManager {
 
     fn is_available(&self) -> bool {
         cfg!(target_os = "linux") && mise_util::file::which("apt-get").is_some()
+    }
+
+    /// `curl` and `curl:<native arch>` are one package, so a config that
+    /// declares one present and the other absent is rejected rather than
+    /// installing and removing it on alternate runs.
+    fn package_identity(&self, name: &str) -> Option<String> {
+        // only a qualified name needs the native architecture
+        let native = name.contains(':').then(|| NATIVE_ARCH.as_deref()).flatten();
+        Some(apt_identity(name, native))
     }
 
     fn unavailable_reason(&self) -> String {
@@ -692,6 +725,30 @@ mod tests {
             tap_url: None,
             desired: crate::PackageDesiredState::Present,
         }
+    }
+
+    #[test]
+    fn native_qualified_names_are_the_bare_package() {
+        let id = |name| apt_identity(name, Some("amd64"));
+        assert_eq!(id("curl:amd64"), "curl");
+        assert_eq!(id("curl:all"), "curl");
+        assert_eq!(id("curl"), "curl");
+        assert_eq!(id("curl:i386"), "curl:i386");
+        assert_eq!(id("Curl"), "Curl");
+        // without dpkg, a qualified name stays as written
+        assert_eq!(apt_identity("curl:amd64", None), "curl:amd64");
+        let pkgs = [
+            req("curl", None),
+            PackageRequest {
+                desired: crate::PackageDesiredState::Absent,
+                ..req("curl:amd64", None)
+            },
+        ];
+        let identities = pkgs
+            .iter()
+            .map(|p| apt_identity(&p.name, Some("amd64")))
+            .collect::<Vec<_>>();
+        assert_eq!(identities[0], identities[1]);
     }
 
     const GIT_POLICY: &str = "\

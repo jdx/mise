@@ -3140,6 +3140,11 @@ fn resolve_managers(
         }
     }
     let ResolveOpts { strict } = opts;
+    // a run for named packages adds the sources they may come from, but does
+    // not remove sources: that is left to a run of the whole config
+    if strict && let Some(ManagerPackageOptions::Apt { sources }) = manager_options.get_mut("apt") {
+        sources.retain(|source| source.kind != packages::apt_sources::AptSourceKind::Absent);
+    }
     let enabled = mise_settings::Settings::get()
         .system_packages
         .managers
@@ -4466,6 +4471,26 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
         assert_eq!(
             sources.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
             ["gone"]
+        );
+        // a run for a named apt package adds sources but removes none
+        let (_dir, config_files) = config_map_from_toml(&[(
+            "mise.toml",
+            r#"
+                [bootstrap.apt.sources]
+                gone = { state = "absent" }
+                git-core = { ppa = "git-core/ppa" }
+            "#,
+        )])?;
+        let named = packages_from_specs_with_config_files(&["apt:git".to_string()], &config_files)?
+            .into_iter()
+            .find(|mp| mp.manager.name() == "apt")
+            .expect("apt runs for apt:git");
+        let ManagerPackageOptions::Apt { sources } = &named.options else {
+            panic!("expected apt sources");
+        };
+        assert_eq!(
+            sources.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["git-core"]
         );
         // sources alone add nothing until a package needs them, as before
         assert!(
