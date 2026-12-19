@@ -100,7 +100,7 @@ pub struct Toolset {
     /// Original declarations for tools whose active requests were replaced by an environment override.
     pre_env_requests: tool_request_set::RuntimeOptionCandidates,
     tera_ctx: OnceCell<tera::Context>,
-    /// A flake development shell applied between outer and project tools.
+    /// An explicitly selected flake development shell, the top layer.
     pub flake: Option<Arc<FlakeEnv>>,
 }
 
