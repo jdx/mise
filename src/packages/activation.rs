@@ -6,7 +6,7 @@ use eyre::{Result, eyre};
 use std::collections::BTreeSet;
 use std::path::Path;
 
-const DISCOVERY_PATHS: [&str; 2] = ["PKG_CONFIG_PATH", "CMAKE_PREFIX_PATH"];
+const DISCOVERY_PATHS: [&str; 3] = mise_pkg_env::VARIABLES;
 
 /// A shim inherits the selected package paths. Record just those managed
 /// values so a nested explicit exec can restore the pristine environment.
@@ -51,7 +51,7 @@ fn discovery_paths(
     };
     // Both launchers inherit the live process env. Reversing __MISE_DIFF
     // only changes the pristine map, so explicitly undo outer discovery paths
-    // even if this child has no packages or contributes only one of the two.
+    // even if this child has no packages or contributes only some of them.
     for key in DISCOVERY_PATHS {
         if !paths.contains_key(key)
             && parent.new.contains_key(key)
