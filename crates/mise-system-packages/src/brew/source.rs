@@ -1517,7 +1517,7 @@ end
         mise_util::file::write(&shim, SHIM_RB)?;
         mise_util::file::write(
             &formula_rb,
-            "class Example < Formula\n  option \"with-fancy\"\n  uses_from_macos \"zlib\" => :recommended\n  FANCY = build.with?(\"fancy\")\n  ZLIB = build.with?(\"zlib\")\n  def install\n    (prefix/\"fancy\").write(FANCY.to_s)\n    (prefix/\"zlib\").write(ZLIB.to_s)\n  end\nend\n",
+            "class Example < Formula\n  option \"with-fancy\"\n  uses_from_macos \"zlib\" => :recommended\n  uses_from_macos \"bzip2\", { since: :catalina }\n  uses_from_macos \"expat\", since: :catalina\n  FANCY = build.with?(\"fancy\")\n  ZLIB = build.with?(\"zlib\")\n  def install\n    (prefix/\"fancy\").write(FANCY.to_s)\n    (prefix/\"zlib\").write(ZLIB.to_s)\n  end\nend\n",
         )?;
         for (options, expected) in [("", "false"), ("with-fancy", "true")] {
             let output = std::process::Command::new(&ruby)
