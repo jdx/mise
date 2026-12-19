@@ -148,16 +148,21 @@ UFW checks incoming and outgoing rules separately, so mise orders each
 direction on its own. It moves its rules within UFW's rule files
 (`/etc/ufw/user.rules` for IPv4 and `user6.rules` for IPv6), each into a place
 one of its rules held, so rules it does not manage keep their places. A rule
-you edit goes back between the same rules as before. While it does this, mise
-holds UFW's own lock, so a `ufw` command run meanwhile waits rather than
-having its change overwritten; a hand edit of those files is not covered. mise
-loads each file with `iptables-restore -n`, which replaces that address
-family's UFW chains in one transaction. If the IPv6 load fails, mise loads the
-IPv4 rules back in their previous order, so the two families never disagree,
-and writes neither file. An order that would move one of mise's rules past a
-rule mise does not manage could change what either rule lets in, so the apply
-refuses it before changing anything, and `--dry-run` shows only that refusal.
-With `IPV6=no` in `/etc/default/ufw`, mise checks only the IPv4 rules.
+you edit goes back between the same rules as before, and a rule another `ufw`
+command adds during the apply stays behind mise's rules. While it rewrites the
+files, mise holds UFW's own lock, so a `ufw` command run meanwhile waits rather
+than having its change overwritten; a hand edit of those files is not covered.
+mise loads each file with `iptables-restore -n`, which replaces that address
+family's UFW chains in one transaction, and writes the files only after every
+family has loaded. If a load or a file write fails, mise loads and writes back
+the previous order of every family it had changed, so the two families, and
+UFW's live rules and its files, never disagree. If that fails too, the error
+says so, and `ufw reload` loads the order in the files. An order that would
+move one of mise's rules past a rule mise does not manage could change what
+either rule lets in, so the apply refuses it before changing anything, and
+`--dry-run` shows only that refusal. A switch from another backend to UFW
+checks this before it removes the other backend's rules. With `IPV6=no` in
+`/etc/default/ufw`, mise checks only the IPv4 rules.
 
 firewalld checks every deny and reject rule in a policy before
 any allow rule, whatever the order. When a rule needs a feature the chosen
