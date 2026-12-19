@@ -104,7 +104,7 @@ and firewalld validates its permanent configuration before mise reloads it.
 Each backend has a systemd unit that loads its rules at boot:
 `mise-bootstrap-firewall.service` for nftables, which mise writes, and
 `firewalld.service` and `ufw.service`, which the packages ship. An apply that
-enables the firewall also enables and starts that unit, so
+enables the firewall also enables and starts or reloads that unit, so
 `systemctl is-active` on it says whether the rules are loaded and they load
 again after a reboot. Starting it leaves no gap: the nftables unit loads the
 same ruleset again in one transaction, and the others do nothing while their

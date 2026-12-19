@@ -22,6 +22,10 @@ pub use mise_config::firewall::{
 const STATE_PATH: &str = "/var/lib/mise/bootstrap/firewall.json";
 /// Held for a whole apply, so that two applies never interleave their steps.
 const LOCK_PATH: &str = "/var/lib/mise/bootstrap/firewall.lock";
+/// Names a backend's own boot unit that was not enabled until mise enabled
+/// it, so that removing the firewall disables it again. It is written before
+/// the apply that enables the unit, so a failed apply cannot lose it.
+const ENABLED_UNIT_PATH: &str = "/var/lib/mise/bootstrap/firewall-enabled-unit";
 const NFT_TABLE: &str = "mise_bootstrap";
 const NFT_STATELESS_LIST_ARGS: [&str; 5] = ["--stateless", "list", "table", "inet", NFT_TABLE];
 const NFT_RULES_PATH: &str = "/etc/mise/bootstrap/firewall.nft";
@@ -164,10 +168,6 @@ struct FirewallStateFile {
     #[serde(default)]
     live_fingerprint: Option<String>,
     request: FirewallRequest,
-    /// The backend's own boot unit, when it was not enabled until mise
-    /// enabled it, so that removing the firewall disables it again.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    enabled_unit: Option<String>,
 }
 
 pub fn prepare_request_from_config(config: &Config) -> Result<Option<FirewallRequest>> {
@@ -793,9 +793,7 @@ fn inspect_privileged(request: &FirewallRequest) -> FirewallInspection {
             // a leftover nftables unit or table from an apply that never
             // saved its record loads the rules again at boot, whichever
             // backend is in use now
-            FirewallState::Absent => {
-                !managed && (backend == FirewallBackend::Nftables || !nftables_leftover())
-            }
+            FirewallState::Absent => !managed && !nftables_leftover(),
             FirewallState::Disabled => state.as_ref().is_some_and(|state| {
                 state.backend == backend
                     && state.digest == expected_digest
@@ -848,32 +846,27 @@ fn apply_privileged(request: &FirewallRequest) -> Result<()> {
         && state.backend != backend
     {
         remove_backend(state.backend, true)?;
-        restore_boot_unit(state);
+        restore_boot_unit(state.backend);
     }
     if request.state == FirewallState::Absent {
         remove_backend(backend, true)?;
         if backend != FirewallBackend::Nftables && nftables_leftover() {
             remove_nftables(true)?;
         }
-        if let Some(state) = state.as_ref().filter(|state| state.backend == backend) {
-            restore_boot_unit(state);
-        }
+        restore_boot_unit(backend);
         remove_state()?;
         return Ok(());
     }
     // a unit that does not start at boot until this apply enables it is
     // mise's to disable again on removal
-    let enabled_unit = state
-        .as_ref()
-        .filter(|state| state.backend == backend)
-        .and_then(|state| state.enabled_unit.clone())
-        .or_else(|| {
-            (effective.state == FirewallState::Enabled && backend != FirewallBackend::Nftables)
-                .then(|| boot_unit_state(backend))
-                .flatten()
-                .filter(|unit| unit.known() && !unit.starts_at_boot())
-                .map(|unit| unit.name)
-        });
+    if effective.state == FirewallState::Enabled
+        && backend != FirewallBackend::Nftables
+        && let Some(unit) = boot_unit_state(backend)
+        && unit.known()
+        && !unit.starts_at_boot()
+    {
+        write_atomic(Path::new(ENABLED_UNIT_PATH), unit.name.as_bytes(), 0o600)?;
+    }
     let digest = request_digest(&effective, backend)?;
     match effective.state {
         FirewallState::Enabled => apply_backend(backend, &effective, &digest)?,
@@ -890,22 +883,28 @@ fn apply_privileged(request: &FirewallRequest) -> Result<()> {
         digest,
         live_fingerprint,
         request: effective,
-        enabled_unit,
     })
 }
 
 /// Disables a backend's own boot unit again when mise enabled it, so that
 /// removing the firewall leaves the unit as mise found it. The rules are gone
 /// by then, so a failure only warns.
-fn restore_boot_unit(state: &FirewallStateFile) {
-    let Some(unit) = &state.enabled_unit else {
+fn restore_boot_unit(backend: FirewallBackend) {
+    let Some(unit) = boot_unit(backend) else {
         return;
     };
+    let path = Path::new(ENABLED_UNIT_PATH);
+    if fs::read_to_string(path).ok().as_deref().map(str::trim) != Some(unit) {
+        return;
+    }
     let result = mise_util::file::which("systemctl")
         .ok_or_else(|| eyre!("systemctl not found"))
         .and_then(|systemctl| run(&systemctl, &["disable", "--", unit]));
-    if let Err(error) = result {
-        warn!("could not disable {unit}, which mise enabled: {error:#}");
+    match result {
+        Ok(()) => {
+            let _ = fs::remove_file(path);
+        }
+        Err(error) => warn!("could not disable {unit}, which mise enabled: {error:#}"),
     }
 }
 
@@ -1222,8 +1221,10 @@ fn disable_backend(backend: FirewallBackend) -> Result<()> {
 /// The rules replace the table in one transaction, so the old rules stay in
 /// force until the new ones are. mise loads the bytes it checked, and only then
 /// publishes them as the rules file that the unit loads at boot and on a
-/// reload, so a reload never loads rules an apply has not loaded. Starting the
-/// unit afterwards swaps the table for an identical one without a gap.
+/// reload, so a reload never loads rules an apply has not loaded. Reloading
+/// the unit afterwards, or starting it, loads the published file last, so a
+/// reload that read the old file in between cannot outlast the apply; it swaps
+/// the table for an identical one without a gap.
 fn apply_nftables(request: &FirewallRequest, digest: &str) -> Result<()> {
     let nft = mise_util::file::which("nft").ok_or_else(|| eyre!("nft not found"))?;
     let systemctl = mise_util::file::which("systemctl")
@@ -1235,7 +1236,8 @@ fn apply_nftables(request: &FirewallRequest, digest: &str) -> Result<()> {
     let unit = render_nftables_unit(&nft);
     write_atomic(Path::new(NFT_UNIT_PATH), unit.as_bytes(), 0o644)?;
     run(&systemctl, &["daemon-reload"])?;
-    run(&systemctl, &["enable", "--now", NFT_UNIT])
+    run(&systemctl, &["enable", NFT_UNIT])?;
+    run(&systemctl, &["reload-or-restart", NFT_UNIT])
 }
 
 fn remove_nftables(purge: bool) -> Result<()> {
@@ -2127,24 +2129,28 @@ fn effective_preview_commands(
             FirewallBackend::Auto => unreachable!(),
         },
     }
+    let systemctl = |args: &[&str]| {
+        std::iter::once("systemctl")
+            .chain(args.iter().copied())
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
     if effective.state == FirewallState::Enabled {
-        let start = match (backend, unit) {
-            (FirewallBackend::Nftables, _) => Some(NFT_UNIT),
+        match (backend, unit) {
+            // the unit loads the published rules file last
+            (FirewallBackend::Nftables, _) => {
+                commands.push(systemctl(&["enable", NFT_UNIT]));
+                commands.push(systemctl(&["reload-or-restart", NFT_UNIT]));
+            }
             (_, Some(unit)) if !unit.running() || !unit.starts_at_boot() => {
-                Some(unit.name.as_str())
+                // firewalld has to run before firewall-cmd can configure it,
+                // and is enabled at boot once its policies are in force
+                if backend == FirewallBackend::Firewalld && !unit.running() {
+                    commands.insert(0, systemctl(&["start", &unit.name]));
+                }
+                commands.push(systemctl(&["enable", "--now", &unit.name]));
             }
-            _ => None,
-        };
-        if let Some(start) = start {
-            let command = ["systemctl", "enable", "--now", start]
-                .map(str::to_string)
-                .to_vec();
-            // firewalld has to run before firewall-cmd can configure it
-            if backend == FirewallBackend::Firewalld {
-                commands.insert(0, command);
-            } else {
-                commands.push(command);
-            }
+            _ => {}
         }
     }
     commands
@@ -2541,7 +2547,6 @@ mod tests {
             digest: "old".to_string(),
             live_fingerprint: None,
             request: current.clone(),
-            enabled_unit: None,
         };
         let mut desired = current;
         desired.rules.clear();
@@ -2790,9 +2795,16 @@ mod tests {
     fn preview_starts_the_boot_unit() {
         let request = request_with_ssh(None);
         let commands = effective_preview_commands(&request, FirewallBackend::Nftables, None);
+        let tail = commands[commands.len() - 2..]
+            .iter()
+            .map(|command| command.join(" "))
+            .collect::<Vec<_>>();
         assert_eq!(
-            commands.last().unwrap().join(" "),
-            "systemctl enable --now mise-bootstrap-firewall.service"
+            tail,
+            [
+                "systemctl enable mise-bootstrap-firewall.service",
+                "systemctl reload-or-restart mise-bootstrap-firewall.service"
+            ]
         );
         let stopped = BootUnitState {
             name: FIREWALLD_UNIT.to_string(),
@@ -2801,10 +2813,19 @@ mod tests {
         };
         let commands =
             effective_preview_commands(&request, FirewallBackend::Firewalld, Some(&stopped));
+        // running firewalld is enabled at boot only after its policies
+        assert!(commands[0][0] == "firewall-cmd", "{commands:?}");
         assert_eq!(
-            commands[0].join(" "),
+            commands.last().unwrap().join(" "),
             "systemctl enable --now firewalld.service"
         );
+        let stopped = BootUnitState {
+            active: "inactive".to_string(),
+            ..stopped
+        };
+        let commands =
+            effective_preview_commands(&request, FirewallBackend::Firewalld, Some(&stopped));
+        assert_eq!(commands[0].join(" "), "systemctl start firewalld.service");
     }
 
     #[test]
@@ -3096,7 +3117,6 @@ mod tests {
             digest: "old".to_string(),
             live_fingerprint: None,
             request: current.clone(),
-            enabled_unit: None,
         };
         let mut desired = current;
         desired.ssh_connection = None;
@@ -3219,7 +3239,6 @@ mod tests {
             digest: "old".to_string(),
             live_fingerprint: None,
             request: inherited,
-            enabled_unit: None,
         };
         let mut desired = request_with_ssh(None);
         desired.rules.clear();
