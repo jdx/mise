@@ -181,6 +181,9 @@ impl Set {
         if let Some(mut env_vars) = self.env_vars.take() {
             // Prompt for values if requested
             if self.prompt {
+                if mise_util::env::prompts_disabled() {
+                    bail!("--prompt needs a prompt, but `prompt` is disabled");
+                }
                 let theme = crate::ui::theme::get_theme();
                 for ev in &mut env_vars {
                     if ev.value.is_none() {

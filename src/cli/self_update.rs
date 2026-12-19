@@ -1136,6 +1136,8 @@ impl SelfUpdate {
             .connect_timeout(settings.http_timeout())
             .read_timeout(settings.http_timeout())
             .timeout(settings.http_download_timeout())
+            .http2_initial_stream_window_size(32 * 1024 * 1024)
+            .http2_initial_connection_window_size(64 * 1024 * 1024)
             // Every decoder, not only the two mise's own Cargo.toml asks reqwest
             // for: other dependencies enable brotli and deflate, and a decoder
             // that is compiled in is on by default. A few hundred bytes from the
@@ -1153,17 +1155,37 @@ impl SelfUpdate {
         url: &str,
         path: &Path,
     ) -> Result<()> {
-        use tokio::io::AsyncWriteExt;
         debug!("GET {url}");
         let mut headers = Self::request_headers(source, url)?;
         headers.insert(reqwest::header::ACCEPT, "application/octet-stream".parse()?);
-        let mut response = Self::get_checked(client, url, headers).await?;
         let progress =
             crate::ui::multi_progress_report::MultiProgressReport::get().add("self-update");
         progress.set_message("downloading release".into());
-        if let Some(length) = response.content_length() {
-            progress.set_length(length);
-        }
+        let parsed = url::Url::parse(url)?;
+        // The body is part of the attempt: a connection reset while streaming
+        // retries the whole download instead of failing after the headers.
+        crate::http::retry_async("GET", &parsed, || async {
+            progress.set_position(0);
+            Self::download_archive_once(client, url, &headers, path, progress.as_ref()).await
+        })
+        .await?;
+        progress.finish();
+        Ok(())
+    }
+
+    async fn download_archive_once(
+        client: &reqwest::Client,
+        url: &str,
+        headers: &reqwest::header::HeaderMap,
+        path: &Path,
+        progress: &dyn crate::ui::progress_report::SingleReport,
+    ) -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        // No `get_checked` here: the caller's retry loop owns retries.
+        let mut response = client.get(url).headers(headers.clone()).send().await?;
+        crate::http::check_status(&response)?;
+        // Set every attempt so a retry without Content-Length drops a stale total.
+        progress.set_length(response.content_length().unwrap_or(0));
         let too_large = || {
             eyre::eyre!(
                 "self-update archive exceeds {} MiB",
@@ -1187,7 +1209,6 @@ impl SelfUpdate {
             progress.inc(chunk.len() as u64);
         }
         file.flush().await?;
-        progress.finish();
         Ok(())
     }
 

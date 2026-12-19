@@ -219,7 +219,7 @@ sources = ["Cargo.toml", "Cargo.lock"]
 ```toml
 # Optional installation hook, independent of the built-in upgrade command
 [deps.github-actions]
-run = "jactionlint"
+run = "arbitre"
 sources = [".github/workflows/*.yml"]
 ```
 

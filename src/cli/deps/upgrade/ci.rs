@@ -3,7 +3,7 @@
 mod actions;
 mod docker;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use eyre::{Result, bail};
@@ -97,21 +97,76 @@ fn cutoff(opts: &DepsUpgrade) -> Result<Option<Timestamp>> {
     crate::install_before::resolve_cli_minimum_release_age(opts.minimum_release_age.as_deref())
 }
 
-pub(super) async fn run(opts: &DepsUpgrade) -> Result<()> {
+async fn plan(opts: &DepsUpgrade) -> Result<Plan> {
     Settings::get().ensure_experimental("project dependency upgrades")?;
     Settings::ensure_not_safe("project dependency upgrades")?;
+    let root = dunce::canonicalize(".")?;
+    if opts.provider.as_deref() == Some("docker") {
+        docker::plan(&root, opts).await
+    } else {
+        actions::plan(&root, opts).await
+    }
+}
+
+/// The names of the images or actions the update could move: read from the
+/// files for docker, and from a full preview for github-actions, which only
+/// arbitre can read.
+pub(super) async fn names(opts: &DepsUpgrade) -> Result<BTreeSet<String>> {
+    if opts.provider.as_deref() == Some("docker") {
+        Settings::get().ensure_experimental("project dependency upgrades")?;
+        return docker::names(&dunce::canonicalize(".")?, opts);
+    }
+    Ok(plan(opts)
+        .await?
+        .changes
+        .into_iter()
+        .map(|change| change.name)
+        .collect())
+}
+
+/// Plans the update without printing or writing it, for a pull request
+/// group: each change with whether it is breaking, and the edits to write.
+pub(super) async fn plan_group(
+    opts: &DepsUpgrade,
+) -> Result<(Vec<(super::PlannedChange, bool)>, super::Planned)> {
+    let plan = plan(opts).await?;
+    let changes = plan
+        .changes
+        .into_iter()
+        .filter(|change| !change.deferred)
+        .map(|change| {
+            let breaking = change.breaking;
+            (change.into_planned(), breaking)
+        })
+        .collect::<Vec<_>>();
+    let planned = super::Planned::files(
+        changes.iter().map(|(change, _)| change.clone()).collect(),
+        plan.edits,
+    );
+    Ok((changes, planned))
+}
+
+impl Change {
+    fn into_planned(self) -> super::PlannedChange {
+        super::PlannedChange {
+            path: self.path,
+            name: self.name,
+            from: self.from,
+            to: self.to,
+        }
+    }
+}
+
+/// Plans and prints the update. With `--pr` it returns the edits for the
+/// pull request to write; otherwise it writes them, or only previews.
+pub(super) async fn run(opts: &DepsUpgrade) -> Result<Option<super::Planned>> {
     if opts.json && !opts.dry_run {
         bail!("--json requires --dry-run")
     }
-    let root = dunce::canonicalize(".")?;
-    let plan = if opts.provider.as_deref() == Some("docker") {
-        docker::plan(&root, opts).await?
-    } else {
-        actions::plan(&root, opts).await?
-    };
+    let plan = plan(opts).await?;
     if opts.json {
         miseprintln!("{}", serde_json::to_string(&plan.changes)?);
-        return Ok(());
+        return Ok(None);
     }
     for change in &plan.changes {
         if change.deferred {
@@ -130,8 +185,18 @@ pub(super) async fn run(opts: &DepsUpgrade) -> Result<()> {
             change.to
         );
     }
-    if !opts.dry_run {
-        bump::commit(&plan.edits)?;
+    if opts.dry_run {
+        return Ok(None);
     }
-    Ok(())
+    if opts.pr {
+        let changes = plan
+            .changes
+            .into_iter()
+            .filter(|change| !change.deferred)
+            .map(Change::into_planned)
+            .collect();
+        return Ok(Some(super::Planned::files(changes, plan.edits)));
+    }
+    bump::commit(&plan.edits)?;
+    Ok(None)
 }

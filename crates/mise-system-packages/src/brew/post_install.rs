@@ -27,6 +27,35 @@ impl std::fmt::Display for Unsupported {
 
 impl std::error::Error for Unsupported {}
 
+/// `killall` or `pkill` found no process to signal
+#[derive(Debug)]
+struct NoMatch;
+
+impl std::fmt::Display for NoMatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no matching process")
+    }
+}
+
+impl std::error::Error for NoMatch {}
+
+/// What `pkill` (nothing), macOS `killall`, psmisc `killall` and BusyBox
+/// `killall` print when no process matched.
+fn is_no_match_diagnostic(stderr: &str) -> bool {
+    // every line must be a no-match line: psmisc killall can print a
+    // permission error and then "no process found"
+    stderr.lines().map(str::trim).all(|line| {
+        let line = line.to_ascii_lowercase();
+        line.is_empty()
+            // macOS killall
+            || line.starts_with("no matching process")
+            // psmisc and BusyBox killall: "<name>: no process found"
+            || ["no process found", "no process killed"]
+                .iter()
+                .any(|msg| line == *msg || line.ends_with(&format!(": {msg}")))
+    })
+}
+
 fn unsupported<T>(what: impl Into<String>) -> Result<T> {
     Err(Unsupported(what.into()).into())
 }
@@ -438,7 +467,115 @@ impl Context<'_> {
             "set_permissions" => self.set_permissions(step)?,
             "write" => self.write(step)?,
             "run" => self.run(step)?,
+            "terminate_process" => self.terminate_process(step)?,
             other => return unsupported(format!("`{other}` is not implemented")),
+        }
+        Ok(())
+    }
+
+    /// Like brew's `run_terminate_process`: `killall <name>`, or `pkill -f
+    /// <name>` for `match: "full"`, retried once a second for `attempts`
+    /// tries. Unless `must_succeed`, running out of attempts only warns.
+    fn terminate_process(&self, step: &Value) -> Result<()> {
+        self.terminate_process_with(
+            step,
+            |command, args, sudo| {
+                if sudo {
+                    mise_ui::sudo::run(command, args, &[])
+                } else {
+                    // capture output so the "nothing matched" diagnostic stays quiet
+                    let output = std::process::Command::new(command)
+                        .args(args)
+                        .stdin(std::process::Stdio::null())
+                        // the diagnostics are matched in English
+                        .env("LC_ALL", "C")
+                        .env_remove("LANGUAGE")
+                        .output()
+                        .wrap_err_with(|| format!("failed to run {command}"))?;
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let stderr = stderr.trim();
+                    if output.status.success() {
+                        // some matches may not have been signalled
+                        if !stderr.is_empty() {
+                            warn!("{command}: {stderr}");
+                        }
+                        Ok(())
+                    } else if output.status.code() == Some(1) && is_no_match_diagnostic(stderr) {
+                        Err(NoMatch.into())
+                    } else {
+                        bail!("{command} exited with {}: {stderr}", output.status)
+                    }
+                }
+            },
+            std::thread::sleep,
+        )
+    }
+
+    fn terminate_process_with(
+        &self,
+        step: &Value,
+        mut run: impl FnMut(&str, &[String], bool) -> Result<()>,
+        mut sleep: impl FnMut(std::time::Duration),
+    ) -> Result<()> {
+        let name = step
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| eyre!("`terminate_process` needs a `name`"))?;
+        let name = self.expand(name)?;
+        let (command, args) = match step.get("match").and_then(Value::as_str) {
+            None | Some("name") => ("/usr/bin/killall", vec![name]),
+            Some("full") => ("/usr/bin/pkill", vec!["-f".to_string(), name]),
+            Some(other) => bail!("unknown `match` {other:?}"),
+        };
+        let attempts = match step.get("attempts") {
+            None => 1,
+            Some(v) => v
+                .as_u64()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| eyre!("`attempts` must be a positive integer"))?,
+        };
+        let sudo = flag(step, "sudo");
+        let must_succeed = flag(step, "must_succeed");
+        for notice in step
+            .get("notices")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let notice = notice.as_str().ok_or_else(|| eyre!("non-string notice"))?;
+            miseprintln!("{}", self.expand(notice)?);
+        }
+        let mut last_error = None;
+        for attempt in 0..attempts {
+            let result = run(command, &args, sudo);
+            match result {
+                Ok(()) => return Ok(()),
+                Err(err) => last_error = Some(err),
+            }
+            if attempt + 1 < attempts {
+                sleep(std::time::Duration::from_secs(1));
+            }
+        }
+        // killall and pkill exit 1 when nothing matches, which just means the
+        // process is not running. Under sudo the status is the elevator's too
+        // (a refused password, say), so every failure is reported there.
+        let quiet = !sudo
+            && last_error
+                .as_ref()
+                .is_some_and(|err| err.downcast_ref::<NoMatch>().is_some());
+        if !quiet {
+            if let Some(message) = step.get("failure_message").and_then(Value::as_str) {
+                warn!("{}", self.expand(message)?);
+            } else if !must_succeed && let Some(err) = &last_error {
+                warn!(
+                    "brew:{}: `terminate_process` {command} failed: {err:#}",
+                    self.name
+                );
+            }
+        }
+        if must_succeed {
+            return Err(last_error.unwrap_or_else(|| eyre!("failed to terminate process")));
         }
         Ok(())
     }
@@ -943,6 +1080,108 @@ mod tests {
         assert!(c.spec(&json!({"path": "relative"})).is_err());
         let err = c.expand("{{bash_completion}}").unwrap_err();
         assert!(err.downcast_ref::<Unsupported>().is_some());
+    }
+
+    #[test]
+    fn terminate_process_validates_and_is_nonfatal_by_default() {
+        let c = ctx(Path::new("/p/Cellar/demo@4/4.0.3"));
+        let name = "mise-no-such-process-for-test";
+        for bad in [
+            json!({"type": "terminate_process"}),
+            json!({"type": "terminate_process", "name": ""}),
+            json!({"type": "terminate_process", "name": name, "match": "prefix"}),
+            json!({"type": "terminate_process", "name": name, "attempts": 0}),
+        ] {
+            let err = c.terminate_process(&bad).unwrap_err();
+            assert!(err.downcast_ref::<Unsupported>().is_none(), "{bad}");
+        }
+        // nothing matches, so the command fails; that is only a warning
+        c.terminate_process(&json!({"type": "terminate_process", "name": name}))
+            .unwrap();
+        #[cfg(unix)]
+        assert!(
+            c.terminate_process(
+                &json!({"type": "terminate_process", "name": name, "must_succeed": true})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn recognizes_no_match_diagnostics_but_not_other_failures() {
+        for ok in [
+            "",
+            "No matching processes belonging to you were found",
+            "gpg-agent: no process found",
+            "gpg-agent: no process killed",
+            "no process found\n",
+            "no process found: no process found",
+        ] {
+            assert!(is_no_match_diagnostic(ok), "{ok}");
+        }
+        for bad in [
+            "kill gpg-agent(123): Operation not permitted",
+            "gpg-agent: Operation not permitted",
+            "kill gpg-agent(123): Operation not permitted\ngpg-agent: no process found",
+            "no process found(123): Operation not permitted",
+        ] {
+            assert!(!is_no_match_diagnostic(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn terminate_process_runs_the_right_command() {
+        let c = ctx(Path::new("/p/Cellar/demo@4/4.0.3"));
+        let calls = std::cell::RefCell::new(Vec::new());
+        let sleeps = std::cell::Cell::new(0);
+        let run_with = |step: Value, fail_first: usize| {
+            calls.borrow_mut().clear();
+            sleeps.set(0);
+            c.terminate_process_with(
+                &step,
+                |cmd, args, sudo| {
+                    calls
+                        .borrow_mut()
+                        .push((cmd.to_string(), args.to_vec(), sudo));
+                    if calls.borrow().len() <= fail_first {
+                        bail!("failed")
+                    }
+                    Ok(())
+                },
+                |d| {
+                    assert_eq!(d, std::time::Duration::from_secs(1));
+                    sleeps.set(sleeps.get() + 1)
+                },
+            )
+        };
+        run_with(json!({"name": "gpg-agent"}), 0).unwrap();
+        assert_eq!(
+            *calls.borrow(),
+            [("/usr/bin/killall".into(), vec!["gpg-agent".into()], false)]
+        );
+        run_with(json!({"name": "x y", "match": "full", "sudo": true}), 0).unwrap();
+        assert_eq!(
+            *calls.borrow(),
+            [(
+                "/usr/bin/pkill".into(),
+                vec!["-f".into(), "x y".into()],
+                true
+            )]
+        );
+        // retries until it succeeds, sleeping between tries
+        run_with(json!({"name": "a", "attempts": 3}), 2).unwrap();
+        assert_eq!((calls.borrow().len(), sleeps.get()), (3, 2));
+        // a no-match is a normal outcome and still not an error
+        c.terminate_process_with(
+            &json!({"name": "a", "failure_message": "gone"}),
+            |_, _, _| Err(NoMatch.into()),
+            |_| {},
+        )
+        .unwrap();
+        // exhausted attempts only warn unless must_succeed
+        run_with(json!({"name": "a", "attempts": 2}), 9).unwrap();
+        assert_eq!((calls.borrow().len(), sleeps.get()), (2, 1));
+        assert!(run_with(json!({"name": "a", "attempts": 2, "must_succeed": true}), 9).is_err());
     }
 
     #[test]

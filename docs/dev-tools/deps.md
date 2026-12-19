@@ -380,6 +380,8 @@ the other providers, run the package manager directly, for example
 Run `mise deps upgrade` in the directory that owns the lockfiles. It finds
 each pair below, even without a `[deps]` entry, and runs the package manager
 in the mise environment. Install Bundler, Cargo, Go and uv first if you use them. Each manager uses its own update and release age policy. Go can also update the manifest.
+To have these updates arrive as pull requests on a schedule, see
+[update pull requests](/dev-tools/upgrade-prs.html).
 
 | Provider  | Manifest         | Lockfile                                 | Update                 |
 | --------- | ---------------- | ---------------------------------------- | ---------------------- |
@@ -508,6 +510,41 @@ after the project's test task passes:
 ```sh
 mise upgrade --bump --deps --pr --pr-verify test
 ```
+
+### Open a pull request for one provider {#pull-requests}
+
+`mise deps upgrade --pr` opens a pull request for any provider, including the
+`docker` and `github-actions` providers and `--bump`, which
+`mise upgrade --deps` does not run. Each provider gets its own branch,
+`mise/deps-<provider>`, so separate updates can land separately:
+
+```sh
+mise deps upgrade github-actions --minimum-release-age 7d --pr
+mise deps upgrade docker --minimum-release-age 7d --pr
+mise deps upgrade cargo --bump --package serde --pr --pr-branch mise/deps-serde
+mise deps upgrade --pr      # every detected lockfile, on mise/deps
+```
+
+The commit holds only the files that update owns: the lockfile, the files a
+custom provider declares, the manifests `--bump` raises, or the workflows,
+Dockerfiles and `actions.lock` the CI providers edit. A change to any other
+tracked file stops the pull request, and a new file the update does not own is
+left out. Because `git status` cannot show changes to a file the index marks
+`assume-unchanged` or `skip-worktree`, the command refuses to run while any
+file carries those flags. The tools mise runs for the update do not see GitHub
+token variables, so the token that publishes the pull request stays with mise,
+and a branch that already has an open pull request against another base is
+left alone.
+For `--bump` and the `docker` and `github-actions` providers, the description
+lists each package or reference that moved; a plain lockfile refresh lists the
+files.
+
+As with `mise upgrade --pr`, the checkout is left as it was, a later run
+force-pushes the branch and updates the open pull request or closes it once
+everything its commit changed is already on the base branch, a branch with your
+own commits on it is left alone until you delete it,
+and `--pr-base`, `--pr-title` and `--pr-verify` work the same way. The command
+needs a clean working tree and a GitHub token.
 
 ### Docker images
 
@@ -659,7 +696,10 @@ transitive updates it makes.
 Without `--dry-run`, mise sends the same request to `apply` with only the
 selected proposals in `changes`. Apply those changes and refresh the
 lockfile. Exit nonzero on failure. Mise skips `apply` for an empty
-selection. A combined `mise upgrade --deps` requests a refresh with
+selection. After `apply`, mise plans again: a change the planner proposes
+again from the same file, package and current version, to any version, is one
+`apply` did not make, and the update fails, so plan from the files as they
+are. A combined `mise upgrade --deps` requests a refresh with
 `bump` set to false, including in PR mode.
 
 ### Share a provider as a plugin
