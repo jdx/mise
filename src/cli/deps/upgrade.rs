@@ -177,7 +177,7 @@ impl DepsUpgrade {
         if pr.is_some() && dry_run {
             bail!("--pr cannot be combined with --dry-run");
         }
-        // Planning runs tools the project picks, such as jactionlint. Keep
+        // Planning runs tools the project picks, such as arbitre. Keep
         // them from reading the token from this process's environment.
         #[cfg(target_os = "linux")]
         if pr.is_some() {

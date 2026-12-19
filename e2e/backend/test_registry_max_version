@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+
+# jactionlint 3.0.0 is arbitre: it is built and signed from jdx/arbitre, so the
+# signer check against jdx/jactionlint fails for it. The registry entry caps
+# every backend below 3.0.0, and `latest` must stay on the last 2.x release.
+# Drop this test with the jactionlint entry.
+export MISE_EXPERIMENTAL=0
+export MISE_REGISTRY_FLOATING=0
+
+latest=$(mise latest jactionlint)
+assert_contains "echo $latest" "2."
+assert_not_contains "mise ls-remote jactionlint" "3.0.0"
+assert_contains "mise ls-remote jactionlint" "$latest"
+assert "mise latest jactionlint@latest" "$latest"
+assert "mise latest jactionlint@2" "$latest"
+assert_fail_contains "mise latest jactionlint@3" "none of its backends"
+assert_fail_contains "mise latest jactionlint@3.0.0" "none of its backends"
+assert_contains "mise exec jactionlint -- jactionlint --version" "$latest"
