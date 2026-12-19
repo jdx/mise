@@ -27,12 +27,10 @@ pub(super) fn transport() -> impl FnMut(&str) -> io::Result<Box<dyn Read>> {
 }
 
 /// The host that only reviewed public Go module approvals may reach.
-#[cfg(any(target_os = "linux", test))]
 pub(super) const GO_PROXY_HOST: &str = "proxy.golang.org";
 
 /// Whether `url` names the public Go module proxy, however its host is
 /// spelled (case, default port, trailing dot).
-#[cfg(any(target_os = "linux", test))]
 pub(super) fn is_go_proxy(url: &reqwest::Url) -> bool {
     url.host_str().is_some_and(|host| {
         host.trim_end_matches('.')
@@ -43,8 +41,7 @@ pub(super) fn is_go_proxy(url: &reqwest::Url) -> bool {
 /// Whether a generic download may follow a redirect to `url` after `hops`
 /// earlier ones. A redirect never reaches the Go proxy, whose requests
 /// disclose module names and need an approval.
-#[cfg(any(target_os = "linux", test))]
-fn redirect(url: &reqwest::Url, hops: usize) -> Result<(), &'static str> {
+pub(super) fn redirect(url: &reqwest::Url, hops: usize) -> Result<(), &'static str> {
     if hops >= 5 {
         Err("too many redirects")
     } else if is_go_proxy(url) {
@@ -57,7 +54,8 @@ fn redirect(url: &reqwest::Url, hops: usize) -> Result<(), &'static str> {
 /// HTTPS downloads for uncached fixed outputs, such as source tarballs.
 /// mise-pkg checks every body against the derivation's pinned hash before a
 /// builder can use it. No credentials are sent. Refused offline, and never
-/// sent to the Go module proxy, directly or by redirect.
+/// sent to the Go module proxy or a private network address, directly or by
+/// redirect.
 #[cfg(target_os = "linux")]
 pub(super) fn download(url: &str) -> io::Result<Box<dyn Read>> {
     use crate::config::{Settings, SettingsExt};
@@ -72,19 +70,8 @@ pub(super) fn download(url: &str) -> io::Result<Box<dyn Read>> {
             "downloading {url} for a local Nix build is disabled in offline mode"
         )));
     }
-    let client = mise_tls::build_client(|| {
-        super::super::install::client_builder()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::custom(|attempt| match redirect(
-                attempt.url(),
-                attempt.previous().len(),
-            ) {
-                Ok(()) => attempt.follow(),
-                Err(reason) => attempt.error(reason),
-            }))
-    })
-    .map_err(io::Error::other)?;
-    super::super::install::send(client.get(url))
+    super::fetches::check_destination(&parsed).map_err(io::Error::other)?;
+    super::super::install::send(super::fetches::guarded_client()?.get(parsed))
 }
 
 /// Say what a local plan downloads and builds before anything runs, so a

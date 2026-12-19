@@ -180,6 +180,7 @@ impl Fixture {
             project: self.project.path(),
             data: self.data.path(),
             go,
+            fetched: crate::backend::nix_backend::flake::fetches::none(),
         }
     }
 

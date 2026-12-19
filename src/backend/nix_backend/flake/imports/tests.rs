@@ -59,7 +59,7 @@ fn approved_generator_replays_only_the_pinned_source_offline() -> Result<()> {
                     project.path(),
                     &snapshot,
                     (data.path(), root.path()),
-                    &client,
+                    (&client, super::super::fetches::none()),
                     offline,
                     |key| {
                         assert!(!offline, "unexpected offline fetch of {key}");
@@ -111,15 +111,22 @@ pub(in super::super) fn git_generator(
     let load = |sources| -> Result<_> {
         let approved = Generator::approve(producer, approvals, sources)?;
         let key = mise_pkg::narinfo_path(approved.logical).unwrap();
-        approved.load(project, snapshot, paths, &client, offline, |k| {
-            assert!(!offline, "unexpected generator download of {k}");
-            if k == key {
-                return Err(io::Error::other(super::super::super::install::HttpStatus(
-                    reqwest::StatusCode::NOT_FOUND,
-                )));
-            }
-            Ok(files[k].as_slice())
-        })
+        approved.load(
+            project,
+            snapshot,
+            paths,
+            (&client, super::super::fetches::none()),
+            offline,
+            |k| {
+                assert!(!offline, "unexpected generator download of {k}");
+                if k == key {
+                    return Err(io::Error::other(super::super::super::install::HttpStatus(
+                        reqwest::StatusCode::NOT_FOUND,
+                    )));
+                }
+                Ok(files[k].as_slice())
+            },
+        )
     };
     let source = load(Some(trees)).map_err(|err| BuildError::Invalid(format!("{err:#}")))?;
     if offline {

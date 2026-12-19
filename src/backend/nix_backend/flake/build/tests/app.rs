@@ -55,6 +55,7 @@ fn local_app_selects_the_executable_output_and_replays_privately() -> Result<()>
         data: data.path(),
         go: None,
         trees: None,
+        fetched: crate::backend::nix_backend::flake::fetches::none(),
     };
     let path = mise_pkg::narinfo_path(app.store_path()).unwrap();
     let fetch = |key: &str| {
