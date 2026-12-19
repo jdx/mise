@@ -868,7 +868,7 @@ impl ManagedFileRequest {
             path: self.path.clone(),
             creates: plan.action == ResourceAction::Create,
             creates_directory: false,
-            writable_by_owner: false,
+            directory_mode: 0,
             needs_sudo: plan.needs_sudo,
             needs_sudo_in_new_directory: declared_identity_needs_privilege(
                 self.owner.as_deref(),
@@ -1113,7 +1113,7 @@ impl ManagedDirectoryRequest {
             path: self.path.clone(),
             creates,
             creates_directory: creates && self.state == ManagedState::Present,
-            writable_by_owner: mode_lets_owner_write(self.mode),
+            directory_mode: self.mode,
             needs_sudo: plan.needs_sudo,
             needs_sudo_in_new_directory: declared_identity_needs_privilege(
                 self.owner.as_deref(),
@@ -1228,8 +1228,8 @@ struct BatchChange {
     creates: bool,
     /// The change creates a directory.
     creates_directory: bool,
-    /// The directory it creates lets its owner add entries (write and search).
-    writable_by_owner: bool,
+    /// The mode of the directory it creates.
+    directory_mode: u32,
     /// Whether the change needs sudo, judged by what is on disk now.
     needs_sudo: bool,
     /// Whether it needs sudo once its parent is a directory the user
@@ -1246,7 +1246,7 @@ fn runs_with_sudo(changes: &[BatchChange]) -> Vec<bool> {
     if is_root() {
         return vec![false; changes.len()];
     }
-    let mut created: Vec<(&Path, bool)> = vec![];
+    let mut created: Vec<(&Path, u32)> = vec![];
     let mut elevated = false;
     changes
         .iter()
@@ -1256,22 +1256,24 @@ fn runs_with_sudo(changes: &[BatchChange]) -> Vec<bool> {
                 .then(|| nearest_created_directory(&change.path, &created))
                 .flatten();
             elevated |= match parent {
-                Some(true) => change.needs_sudo_in_new_directory,
+                Some(mode) if owner_can_add(mode, change.creates_directory) => {
+                    change.needs_sudo_in_new_directory
+                }
                 // A mode that keeps its owner out leaves the change to root.
-                Some(false) => true,
+                Some(_) => true,
                 None => change.needs_sudo,
             };
             if !elevated && change.creates_directory {
-                created.push((&change.path, change.writable_by_owner));
+                created.push((&change.path, change.directory_mode));
             }
             elevated
         })
         .collect()
 }
 
-/// Whether the deepest of `created` above `path` lets its owner add entries,
-/// or `None` when no directory in `created` is above it.
-fn nearest_created_directory(path: &Path, created: &[(impl AsRef<Path>, bool)]) -> Option<bool> {
+/// The mode of the deepest of `created` above `path`, or `None` when no
+/// directory in `created` is above it.
+fn nearest_created_directory(path: &Path, created: &[(impl AsRef<Path>, u32)]) -> Option<u32> {
     created
         .iter()
         .filter(|(directory, _)| {
@@ -1279,12 +1281,15 @@ fn nearest_created_directory(path: &Path, created: &[(impl AsRef<Path>, bool)]) 
             path != directory && path.starts_with(directory)
         })
         .max_by_key(|(directory, _)| directory.as_ref().components().count())
-        .map(|(_, writable)| *writable)
+        .map(|(_, mode)| *mode)
 }
 
-/// Whether a directory of this mode lets its owner add entries.
-fn mode_lets_owner_write(mode: u32) -> bool {
-    mode & 0o300 == 0o300
+/// Whether the owner of a directory of this mode can add an entry to it as
+/// apply does: a directory needs write and search, and a file also read,
+/// since a write opens its parent to sync it.
+fn owner_can_add(mode: u32, directory: bool) -> bool {
+    let needed = if directory { 0o300 } else { 0o700 };
+    mode & needed == needed
 }
 
 /// How the files and directories a plan describes are applied.
@@ -1585,7 +1590,7 @@ impl PrivilegedPlan {
                 if let PrivilegedAction::CreateDirectory { path, mode, .. } = action
                     && fs::symlink_metadata(path).is_err()
                 {
-                    created.push((path.clone(), mode_lets_owner_write(*mode)));
+                    created.push((path.clone(), *mode));
                 }
             }
         }
@@ -2072,7 +2077,7 @@ impl PrivilegedAction {
     /// [`Self::requires_preemptive_elevation`] before the batch runs, where
     /// `created` are the directories earlier actions create as the user: a
     /// path inside one depends only on the identity it declares.
-    fn requires_preemptive_elevation_after(&self, created: &[(PathBuf, bool)]) -> Result<bool> {
+    fn requires_preemptive_elevation_after(&self, created: &[(PathBuf, u32)]) -> Result<bool> {
         let declared = match self {
             Self::WriteFile {
                 path,
@@ -2104,10 +2109,10 @@ impl PrivilegedAction {
             _ => None,
         };
         if let Some((path, owner, group, mode, directory)) = declared
-            && let Some(writable) = nearest_created_directory(path, created)
+            && let Some(parent_mode) = nearest_created_directory(path, created)
         {
             // A mode that keeps its owner out leaves the change to root.
-            return Ok(!writable
+            return Ok(!owner_can_add(parent_mode, directory)
                 || declared_identity_needs_privilege(
                     owner.as_deref(),
                     group.as_deref(),
@@ -5134,15 +5139,23 @@ mod tests {
             path: PathBuf::from(path),
             creates: true,
             creates_directory: false,
-            writable_by_owner: false,
+            directory_mode: 0,
             needs_sudo,
             needs_sudo_in_new_directory: in_new_directory,
         };
         let directory = |path: &str, needs_sudo: bool| BatchChange {
             creates_directory: true,
-            writable_by_owner: true,
+            directory_mode: 0o755,
             ..change(path, needs_sudo, needs_sudo)
         };
+        // Root needs no sudo for anything.
+        if is_root() {
+            assert_eq!(
+                runs_with_sudo(&[change("/a", false, false), change("/b", true, true)]),
+                vec![false, false]
+            );
+            return;
+        }
         assert_eq!(
             runs_with_sudo(&[
                 change("/a", false, false),
@@ -5161,16 +5174,31 @@ mod tests {
             ]),
             vec![false, false, true]
         );
-        // Nor in one whose mode keeps its owner out, which root must write.
+        // Nor in one whose mode keeps its owner out, which root must write:
+        // read-only, or for a file, which syncs its parent, unreadable.
+        for mode in [0o555, 0o300] {
+            assert_eq!(
+                runs_with_sudo(&[
+                    BatchChange {
+                        directory_mode: mode,
+                        ..directory("/home/user/closed", false)
+                    },
+                    change("/home/user/closed/file", false, false),
+                ]),
+                vec![false, true],
+                "{mode:o}"
+            );
+        }
+        // A subdirectory needs only write and search.
         assert_eq!(
             runs_with_sudo(&[
                 BatchChange {
-                    writable_by_owner: false,
-                    ..directory("/home/user/read-only", false)
+                    directory_mode: 0o300,
+                    ..directory("/home/user/closed", false)
                 },
-                change("/home/user/read-only/file", false, false),
+                directory("/home/user/closed/sub", false),
             ]),
-            vec![false, true]
+            vec![false, false]
         );
         // A directory created through sudo is no help.
         assert_eq!(
@@ -5204,19 +5232,22 @@ mod tests {
         assert!(write(&owner).requires_preemptive_elevation().unwrap());
         assert!(
             !write(&owner)
-                .requires_preemptive_elevation_after(&[(directory.clone(), true)])
+                .requires_preemptive_elevation_after(&[(directory.clone(), 0o755)])
                 .unwrap()
         );
         assert!(
             write("root")
-                .requires_preemptive_elevation_after(&[(directory.clone(), true)])
+                .requires_preemptive_elevation_after(&[(directory.clone(), 0o755)])
                 .unwrap()
         );
-        assert!(
-            write(&owner)
-                .requires_preemptive_elevation_after(&[(directory.clone(), false)])
-                .unwrap()
-        );
+        for closed in [0o555, 0o300] {
+            assert!(
+                write(&owner)
+                    .requires_preemptive_elevation_after(&[(directory.clone(), closed)])
+                    .unwrap(),
+                "{closed:o}"
+            );
+        }
     }
 
     /// Plans mark the changes that follow a sudo change into its batch: all
