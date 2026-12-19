@@ -218,19 +218,37 @@ pub(super) fn formulae_by_name(
             }
         }
     }
-    // The name a dependent asked for before its old tap moved the formula
-    // (`tap_migrations.json`), as the dependent spells it: with that tap, or
-    // without one when the dependent is from the same tap.
+    // The tapped name a dependent asked for before its old tap moved the
+    // formula (`tap_migrations.json`). A dependent that names it without a
+    // tap reaches it through [`dependency`].
     for rf in closure {
-        let Some(moved_from) = rf.moved_from.as_deref() else {
-            continue;
-        };
-        let bare = api::split_tap_name(moved_from).map(|(.., name)| name);
-        for name in std::iter::once(moved_from).chain(bare) {
-            by_name.entry(Cow::Borrowed(name)).or_insert(rf);
+        if let Some(moved_from) = rf.moved_from.as_deref() {
+            by_name.entry(Cow::Borrowed(moved_from)).or_insert(rf);
         }
     }
     by_name
+}
+
+/// The formula `dependent` means by `dep` in `by_name`. A name without a tap
+/// that no formula in the closure has is looked up in the dependent's own
+/// tap, as resolution looked it up there, which finds a formula that tap
+/// moved and renamed under the name the dependent spells.
+pub(super) fn dependency<'a>(
+    by_name: &HashMap<Cow<'_, str>, &'a ResolvedFormula>,
+    dependent: &Formula,
+    dep: &str,
+) -> Option<&'a ResolvedFormula> {
+    if let Some(found) = by_name.get(dep) {
+        return Some(*found);
+    }
+    let tap = dependent
+        .tap
+        .as_deref()
+        .filter(|tap| *tap != "homebrew/core")?;
+    if api::split_tap_name(dep).is_some() {
+        return None;
+    }
+    by_name.get(format!("{tap}/{dep}").as_str()).copied()
 }
 
 /// The `variations` entry that applies to what will actually be installed:
@@ -1263,16 +1281,42 @@ mod tests {
             "name": "helper-ng", "tap": "new/tools", "versions": {"stable": "1.0"},
         }));
         moved.moved_from = Some("old/tools/helper".to_string());
-        let closure = [moved];
+        let other = resolved(serde_json::json!({
+            "name": "helper", "tap": "elsewhere/tools", "versions": {"stable": "2.0"},
+        }));
+        let closure = [moved, other];
         let by_name = formulae_by_name(&closure);
-        for name in [
-            "helper-ng",
-            "new/tools/helper-ng",
-            "old/tools/helper",
-            "helper",
-        ] {
-            assert!(by_name.contains_key(name), "{name} is not indexed");
+        for name in ["helper-ng", "new/tools/helper-ng", "old/tools/helper"] {
+            assert_eq!(
+                by_name.get(name).map(|rf| rf.formula.name.as_str()),
+                Some("helper-ng"),
+                "{name}"
+            );
         }
+        // a bare name keeps meaning the formula of that name; only a name
+        // the closure lacks is looked up in the dependent's tap
+        let dependent = |tap: &str| -> Formula {
+            serde_json::from_value(serde_json::json!({
+                "name": "app", "tap": tap, "versions": {"stable": "1.0"},
+            }))
+            .unwrap()
+        };
+        let found = |tap: &str, dep: &str| {
+            dependency(&by_name, &dependent(tap), dep).map(|rf| rf.formula.name.clone())
+        };
+        assert_eq!(found("old/tools", "helper").as_deref(), Some("helper"));
+        assert_eq!(
+            found("old/tools", "old/tools/helper").as_deref(),
+            Some("helper-ng")
+        );
+        let closure = [closure[0].clone()];
+        let by_name = formulae_by_name(&closure);
+        assert_eq!(
+            dependency(&by_name, &dependent("old/tools"), "helper")
+                .map(|rf| rf.formula.name.as_str()),
+            Some("helper-ng")
+        );
+        assert!(dependency(&by_name, &dependent("other/tools"), "helper").is_none());
 
         let options =
             BTreeMap::from([("old/tools/helper".to_string(), vec!["with-x".to_string()])]);

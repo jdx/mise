@@ -65,10 +65,6 @@ pub(super) fn built_with(name: &str, options: &[String]) -> bool {
     used == options.iter().map(String::as_str).collect()
 }
 
-/// The receipt key that records the tapped name a formula was asked for when
-/// its old tap's `tap_migrations.json` moved it.
-const MOVED_FROM_KEY: &str = "mise_moved_from";
-
 fn linked_receipt(name: &str) -> Option<serde_json::Value> {
     let receipt = prefix::prefix()
         .join("opt")
@@ -81,23 +77,6 @@ fn linked_receipt(name: &str) -> Option<serde_json::Value> {
 pub(super) fn linked_tap(name: &str) -> Option<String> {
     let receipt = linked_receipt(name)?;
     Some(receipt.get("source")?.get("tap")?.as_str()?.to_string())
-}
-
-/// The linked formula installed for `request`, a tapped name whose tap moved
-/// the formula and renamed it (`old/tap/foo` installed as `bar`), found by
-/// the name its receipt records. Only a formula that is not linked under its
-/// own name needs this, so the scan of `opt` is rare.
-pub(super) fn linked_moved_formula(request: &str) -> Option<String> {
-    std::fs::read_dir(prefix::prefix().join("opt"))
-        .ok()?
-        .flatten()
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| !name.starts_with('.'))
-        .find(|name| {
-            linked_receipt(name)
-                .and_then(|receipt| receipt.get(MOVED_FROM_KEY)?.as_str().map(str::to_string))
-                .is_some_and(|moved_from| moved_from.eq_ignore_ascii_case(request))
-        })
 }
 
 /// A keg moved out of its rack while it is rebuilt. Dropping it puts it back.
@@ -1100,7 +1079,7 @@ pub(super) fn write_receipt(
         .formula
         .dependencies_for(tag)
         .iter()
-        .filter_map(|d| by_name.get(d.as_str()))
+        .filter_map(|d| super::resolve::dependency(&by_name, &rf.formula, d))
         .map(|dep| dep.formula.name.as_str())
         .collect();
     let runtime_dependencies: Vec<serde_json::Value> = closure
@@ -1129,7 +1108,7 @@ pub(super) fn write_receipt(
         .filter_map(|p| p.strip_prefix(keg).ok())
         .map(|p| p.to_string_lossy().to_string())
         .collect();
-    let mut receipt = json!({
+    let receipt = json!({
         // must stay >= 5.1.15: bottled_by_homebrew_at_least gates Linux ELF
         // relocation on the receipt's homebrew_version, and a poured keg's
         // linkage is already final
@@ -1164,12 +1143,6 @@ pub(super) fn write_receipt(
         "arch": if cfg!(target_arch = "aarch64") { "arm64" } else { "x86_64" },
         "built_on": {},
     });
-    // mise's own key, which brew ignores: the name the config asked for
-    // before its old tap moved the formula, so status finds a formula the
-    // move also renamed
-    if let Some(moved_from) = &rf.moved_from {
-        receipt[MOVED_FROM_KEY] = json!(moved_from);
-    }
     write_keg_file(
         &keg.join("INSTALL_RECEIPT.json"),
         serde_json::to_string(&receipt)?,
@@ -1494,16 +1467,16 @@ mod tests {
         }
     }
 
-    /// A formula its old tap moved and renamed is found by the name the
-    /// config asked for, which its receipt records.
+    /// Status names the tap a keg was installed from, which its receipt
+    /// records.
     #[test]
-    fn finds_a_formula_its_tap_moved_and_renamed() -> Result<()> {
+    fn reads_the_tap_a_linked_keg_was_installed_from() -> Result<()> {
         let _lock = ENV_LOCK.blocking_lock();
         let tmp = tempfile::tempdir()?;
         let _guard = BrewPrefixGuard::set(tmp.path());
-        let resolved = |name: &str, moved_from: Option<&str>| ResolvedFormula {
+        let rf = ResolvedFormula {
             formula: serde_json::from_value(json!({
-                "name": name,
+                "name": "tart",
                 "tap": "openai/tools",
                 "versions": {"stable": "1.0"},
             }))
@@ -1511,33 +1484,20 @@ mod tests {
             tap_raw_base: None,
             tap_inferred: false,
             on_request: true,
-            moved_from: moved_from.map(str::to_string),
+            moved_from: Some("cirruslabs/cli/tart".to_string()),
         };
-        let moved = resolved("orchard-cli", Some("cirruslabs/cli/orchard"));
-        let unmoved = resolved("softnet", None);
-        for rf in [&moved, &unmoved] {
-            let keg = tmp.path().join("opt").join(&rf.formula.name);
-            mise_util::file::create_dir_all(&keg)?;
-            write_receipt(
-                rf,
-                "arm64_sequoia",
-                &keg,
-                &relocate::RelocationReport::default(),
-                std::slice::from_ref(rf),
-                true,
-            )?;
-        }
-
-        assert_eq!(
-            linked_moved_formula("cirruslabs/cli/orchard").as_deref(),
-            Some("orchard-cli")
-        );
-        assert_eq!(
-            linked_moved_formula("CirrusLabs/CLI/orchard").as_deref(),
-            Some("orchard-cli")
-        );
-        assert_eq!(linked_moved_formula("cirruslabs/cli/softnet"), None);
-        assert_eq!(linked_tap("orchard-cli").as_deref(), Some("openai/tools"));
+        let keg = tmp.path().join("opt/tart");
+        mise_util::file::create_dir_all(&keg)?;
+        write_receipt(
+            &rf,
+            "arm64_sequoia",
+            &keg,
+            &relocate::RelocationReport::default(),
+            std::slice::from_ref(&rf),
+            true,
+        )?;
+        assert_eq!(linked_tap("tart").as_deref(), Some("openai/tools"));
+        assert_eq!(linked_tap("softnet"), None);
         Ok(())
     }
 

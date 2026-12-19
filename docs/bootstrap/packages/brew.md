@@ -164,7 +164,9 @@ it moved to, mise installs it from that tap, as `brew` does. For example,
 `brew:cirruslabs/cli/tart` installs `openai/tools/tart`. The dry run shows the
 move (`moved from cirruslabs/cli/tart`), applying warns until the config names
 the new tap, and `mise bootstrap status` lists the installed formula as
-`brew:cirruslabs/cli/tart (openai/tools/tart)`.
+`brew:cirruslabs/cli/tart (openai/tools/tart)`. Status looks a formula up by
+the name in the config, so one that the move also renamed reads as missing
+until the config names the new formula, as with an alias.
 
 mise looks for the tap at `https://github.com/<owner>/homebrew-<tap>.git`. For a
 tap in a repository with another name, add its URL under
