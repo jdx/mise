@@ -68,6 +68,9 @@ pub struct UpgradePrGroup {
     /// project-relative files or directories the docker provider skips
     #[serde(default)]
     pub exclude_paths: Vec<String>,
+    /// GitHub Actions and Docker images this group leaves as they are, named as `mise deps upgrade --exclude-package` takes them (an action, reusable workflow, image, or image:tag); they do not go to a later group, and an excluded action is left alone by every group in the same directory
+    #[serde(default)]
+    pub exclude_packages: Vec<String>,
     /// a task to run after upgrading; the group opens no pull request if it fails
     pub verify: Option<String>,
     /// globs of package names, keyed by dependency provider
