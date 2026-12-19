@@ -22,12 +22,23 @@ enum Secret {
 /// The `Authorization` header `http.credentials` configures for `url`, if it
 /// has an entry for the URL's host and the entry yields a secret.
 pub(crate) fn authorization(url: &Url) -> Option<HeaderValue> {
+    authorization_matching(url, false)
+}
+
+/// [`authorization`] for an entry that names the URL's port (`host:port`), and
+/// not one for the bare host. A rewrite to another port of the same host reaches
+/// another server, so only what the operator wrote for that port is sent there.
+pub(crate) fn port_authorization(url: &Url) -> Option<HeaderValue> {
+    authorization_matching(url, true)
+}
+
+fn authorization_matching(url: &Url, exact_port: bool) -> Option<HeaderValue> {
     // A login written into the URL is the credential for this request; it
     // stays, as it does for netrc.
     if url.password().is_some() {
         return None;
     }
-    let (key, secret) = secret(url)?;
+    let (key, secret) = secret(url, exact_port)?;
     match secret {
         Secret::Bearer(token) => bearer(&key, &token),
         Secret::Basic { login, password } => netrc_authorization(url, &login, &password),
@@ -47,7 +58,7 @@ pub fn basic_login(url: &Url) -> Option<(String, String)> {
     if crate::untrusted_hosts::netrc_denied(url) {
         return None;
     }
-    match secret(url)? {
+    match secret(url, false)? {
         (_, Secret::Basic { login, password }) => Some((login, password)),
         (key, Secret::Bearer(_)) => {
             debug!(
@@ -58,21 +69,23 @@ pub fn basic_login(url: &Url) -> Option<(String, String)> {
     }
 }
 
-fn secret(url: &Url) -> Option<(String, Secret)> {
+fn secret(url: &Url, exact_port: bool) -> Option<(String, Secret)> {
     let host = url.host_str()?;
     let settings = Settings::get();
     let credentials = settings.http.credentials.as_ref()?;
-    let (key, credential) = find_entry(credentials, host, url.port_or_known_default())?;
+    let (key, credential) = find_entry(credentials, host, url.port_or_known_default(), exact_port)?;
     let secret = resolve(key, credential, host, url)?;
     Some((key.to_string(), secret))
 }
 
 /// The entry for `host`. A `host:port` key for the request's port comes first,
-/// so one port of a host can have its own credential, then the bare host.
+/// so one port of a host can have its own credential, then the bare host
+/// (unless `exact_port`).
 fn find_entry<'a>(
     credentials: &'a IndexMap<String, HttpCredential>,
     host: &str,
     port: Option<u16>,
+    exact_port: bool,
 ) -> Option<(&'a str, &'a HttpCredential)> {
     let by_name = |name: &str| {
         credentials
@@ -80,8 +93,12 @@ fn find_entry<'a>(
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(key, credential)| (key.as_str(), credential))
     };
-    port.and_then(|port| by_name(&format!("{host}:{port}")))
-        .or_else(|| by_name(host))
+    let by_port = port.and_then(|port| by_name(&format!("{host}:{port}")));
+    if exact_port {
+        by_port
+    } else {
+        by_port.or_else(|| by_name(host))
+    }
 }
 
 fn resolve(key: &str, credential: &HttpCredential, host: &str, url: &Url) -> Option<Secret> {
@@ -186,7 +203,7 @@ mod tests {
     #[test]
     fn a_port_entry_wins_for_its_port_and_the_host_entry_serves_the_rest() {
         let entries = entries();
-        let find = |host, port| command_of(find_entry(&entries, host, port));
+        let find = |host, port| command_of(find_entry(&entries, host, port, false));
         assert_eq!(
             find("mirror.example.com", Some(8443)).as_deref(),
             Some("port")
@@ -201,10 +218,10 @@ mod tests {
     #[test]
     fn another_host_gets_nothing() {
         let entries = entries();
-        assert!(find_entry(&entries, "evil.example.com", Some(443)).is_none());
+        assert!(find_entry(&entries, "evil.example.com", Some(443), false).is_none());
         // a name that merely ends with a configured host is another host
-        assert!(find_entry(&entries, "notmirror.example.com", Some(443)).is_none());
-        assert!(find_entry(&entries, "mirror.example.com.evil.test", Some(443)).is_none());
+        assert!(find_entry(&entries, "notmirror.example.com", Some(443), false).is_none());
+        assert!(find_entry(&entries, "mirror.example.com.evil.test", Some(443), false).is_none());
     }
 }
 
@@ -423,5 +440,75 @@ mod command_tests {
                 assert!(rewrite("https://downgrade.example.com:8080/f").is_ok());
             },
         );
+    }
+
+    #[test]
+    fn a_port_rewrite_takes_only_an_entry_that_names_the_port() {
+        with_credentials(&[("bare-host.example.com", command("printf tok"))], || {
+            let original = Url::parse("https://bare-host.example.com/f").unwrap();
+            let rewritten = Url::parse("https://bare-host.example.com:8443/f").unwrap();
+            let headers = crate::http::with_netrc_fallback(
+                reqwest::header::HeaderMap::new(),
+                &original,
+                &rewritten,
+            )
+            .unwrap();
+            assert!(headers.get(reqwest::header::AUTHORIZATION).is_none());
+        });
+    }
+
+    /// The helper does not run for a request whose `Authorization` stays.
+    #[test]
+    fn the_command_is_not_run_when_the_existing_authorization_wins() {
+        let marker =
+            std::env::temp_dir().join(format!("mise-http-cred-ran-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let run = command(&format!("touch {}; printf tok", marker.display()));
+        with_credentials(&[("skip-lookup.example.com", run)], || {
+            let url = Url::parse("https://skip-lookup.example.com/f").unwrap();
+            let mut existing = reqwest::header::HeaderMap::new();
+            existing.insert(
+                reqwest::header::AUTHORIZATION,
+                reqwest::header::HeaderValue::from_static("Bearer forge"),
+            );
+            let headers = crate::http::with_netrc_fallback(existing, &url, &url).unwrap();
+            assert_eq!(headers[reqwest::header::AUTHORIZATION], "Bearer forge");
+            assert!(!marker.exists(), "the command ran");
+            // without an Authorization it does run
+            let headers =
+                crate::http::with_netrc_fallback(reqwest::header::HeaderMap::new(), &url, &url)
+                    .unwrap();
+            assert_eq!(headers[reqwest::header::AUTHORIZATION], "Bearer tok");
+            assert!(marker.exists());
+        });
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    /// A redirect back to HTTP gets no credential when the request was rewritten to HTTPS.
+    #[test]
+    fn a_plugin_download_rewritten_to_https_gets_no_credential_on_a_redirect_to_http() {
+        with_credentials(&[("rewritten.example.com", command("printf tok"))], || {
+            let mut settings = mise_settings::SettingsPartial::empty();
+            settings.http.credentials = Some(IndexMap::from([(
+                "rewritten.example.com".to_string(),
+                command("printf tok"),
+            )]));
+            settings.url_replacements = Some(IndexMap::from([(
+                "http://rewritten.example.com/".to_string(),
+                "https://rewritten.example.com/".to_string(),
+            )]));
+            crate::testing::reset_settings(Some(settings));
+            let named = Url::parse("http://rewritten.example.com/plugin.lua").unwrap();
+            let header = |request: &str| {
+                crate::http::rewritten_request_netrc_headers(&Url::parse(request).unwrap(), &named)
+                    .get(reqwest::header::AUTHORIZATION)
+                    .map(|value| value.to_str().unwrap().to_string())
+            };
+            assert_eq!(
+                header("https://rewritten.example.com/plugin.lua").as_deref(),
+                Some("Bearer tok")
+            );
+            assert_eq!(header("http://rewritten.example.com/elsewhere"), None);
+        });
     }
 }

@@ -137,26 +137,24 @@ pub fn get_credential_command_token(provider: &str, cmd: &str, host: &str) -> Op
 
 fn run_credential_command(provider: &str, cmd: &str, host: &str) -> Option<String> {
     let mut command = credential_command_process(provider, cmd, host)?;
-    let result = command
+    command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .ok()
-        .and_then(|output| {
-            if !output.status.success() {
-                if let Ok(err) = String::from_utf8(output.stderr)
-                    && !err.trim().is_empty()
-                {
-                    debug!("{provider} credential_command stderr: {}", err.trim());
-                }
-                return None;
+        .stderr(std::process::Stdio::piped());
+    let result = output_with_deadline(command, None, HELPER_DEADLINE).and_then(|output| {
+        if !output.status.success() {
+            if let Ok(err) = String::from_utf8(output.stderr)
+                && !err.trim().is_empty()
+            {
+                debug!("{provider} credential_command stderr: {}", err.trim());
             }
-            String::from_utf8(output.stdout)
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        });
+            return None;
+        }
+        String::from_utf8(output.stdout)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
 
     trace!(
         "{provider} credential_command for {host}: {}",
@@ -167,6 +165,68 @@ fn run_credential_command(provider: &str, cmd: &str, host: &str) -> Option<Strin
         }
     );
     result
+}
+
+/// How long a credential helper may run. A stuck keychain or a command waiting on a prompt
+/// would otherwise keep the request that asked for the credential, and every request waiting on
+/// the same entry, from ever being sent.
+const HELPER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Run `command` (already given its stdio) with `input` on its stdin, and collect its output,
+/// or kill it and return `None` once `deadline` has passed.
+fn output_with_deadline(
+    mut command: std::process::Command,
+    input: Option<&[u8]>,
+    deadline: std::time::Duration,
+) -> Option<std::process::Output> {
+    use std::io::{Read, Write};
+    if input.is_some() {
+        command.stdin(std::process::Stdio::piped());
+    }
+    prepare_noninteractive_child(&mut command);
+    let mut child = command.spawn().ok()?;
+    let _running_pid = RunningPidGuard::new(Some(child.id()));
+    if let Some(input) = input {
+        child.stdin.take()?.write_all(input).ok()?;
+    }
+    // Read each pipe on its own thread so a full pipe never stalls the helper.
+    fn drain(mut pipe: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+        rx
+    }
+    let stdout = child.stdout.take().map(drain);
+    let stderr = child.stderr.take().map(drain);
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Ok(None) => {
+                debug!("credential helper did not finish within {deadline:?}; stopping it");
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Err(_) => return None,
+        }
+    };
+    // A helper's own child can hold the pipe open after the helper exits.
+    let collect = |rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>| {
+        rx.and_then(|rx| rx.recv_timeout(std::time::Duration::from_secs(2)).ok())
+            .unwrap_or_default()
+    };
+    Some(std::process::Output {
+        status,
+        stdout: collect(stdout),
+        stderr: collect(stderr),
+    })
 }
 
 /// Whether `host` is spelled like a DNS name or an IP address, optionally with
@@ -362,27 +422,24 @@ fn run_git_credential_fill(
     // shell command chosen by that project; use only the user's own helpers.
     crate::git::detach_git_command(&mut command);
     prepare_noninteractive_child(&mut command);
-    let result = command.spawn().ok().and_then(|mut child| {
-        let _running_pid = RunningPidGuard::new(Some(child.id()));
-        use std::io::Write;
-        child.stdin.take()?.write_all(input.as_bytes()).ok()?;
-        let output = child.wait_with_output().ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let stdout = String::from_utf8(output.stdout).ok()?;
-        let field = |name: &str| {
-            stdout
-                .lines()
-                .find_map(|line| line.strip_prefix(name))
-                .map(str::to_string)
-        };
-        Some(GitCredential {
-            // An empty user name is the answer for a helper that stores a bare token.
-            username: field("username="),
-            password: field("password=").filter(|password| !password.is_empty())?,
-        })
-    });
+    let result =
+        output_with_deadline(command, Some(input.as_bytes()), HELPER_DEADLINE).and_then(|output| {
+            if !output.status.success() {
+                return None;
+            }
+            let stdout = String::from_utf8(output.stdout).ok()?;
+            let field = |name: &str| {
+                stdout
+                    .lines()
+                    .find_map(|line| line.strip_prefix(name))
+                    .map(str::to_string)
+            };
+            Some(GitCredential {
+                // An empty user name is the answer for a helper that stores a bare token.
+                username: field("username="),
+                password: field("password=").filter(|password| !password.is_empty())?,
+            })
+        });
 
     trace!(
         "{provider} git credential fill for {protocol}://{host}: {}",
@@ -511,6 +568,31 @@ pub fn first_existing_file(candidates: Vec<PathBuf>, fallback: PathBuf) -> PathB
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_that_outlives_its_deadline_is_stopped() {
+        let started = std::time::Instant::now();
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", "sleep 30"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let output = output_with_deadline(command, None, std::time::Duration::from_millis(200));
+        assert!(output.is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", "cat; printf done >&2"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let output =
+            output_with_deadline(command, Some(b"echo"), std::time::Duration::from_secs(10))
+                .unwrap();
+        assert_eq!(output.stdout, b"echo");
+        assert_eq!(output.stderr, b"done");
+    }
+
     /// A helper that stalls holds up its own key and no other.
     #[test]
     fn a_stalled_helper_does_not_block_another_key() {
