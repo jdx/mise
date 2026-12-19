@@ -174,6 +174,11 @@ so several config files can each add rules without removing each other's.
   not declare. With UFW it runs `ufw reset`, which also deletes rules that mise
   did not create.
 
+A rule that mise keeps on record but no config declares any more is still in
+force, so `status` and `plan` list it with `not declared, kept on record` and
+the two ways to remove it. With `exclusive = true` they list it as a rule the
+next apply removes.
+
 Status shows `coexisting` or `exclusive` for the last choice. Disabling or
 deleting the firewall, removing a rule, and exclusive mode are flagged as
 destructive changes in the confirmation prompt. `--yes` and non-interactive
