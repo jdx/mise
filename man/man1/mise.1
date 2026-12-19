@@ -7751,7 +7751,11 @@ committing the workflow.
 With \-\-upgrade\-pr, the workflow instead runs `mise upgrade \-\-bump \-\-pr` every
 Monday and on manual dispatch, which keeps one pull request open with the
 newest versions of the project's tools; \-\-task then names a task that must
-pass before the pull request is opened or updated. See
+pass before the pull request is opened or updated. When mise.toml has
+`[upgrade_prs]` groups, it runs `mise upgrade \-\-pr`, which opens one pull
+request per group, and \-\-daily\-group runs some groups on the other days too.
+It also runs when someone ticks the rebase box in one of the pull requests,
+and redoes that pull request from the latest base branch. See
 https://mise.jdx.dev/dev\-tools/mise\-lock.html#upgrade\-pull\-requests
 .PP
 \fBUsage:\fR mise generate github\-action [OPTIONS]
@@ -7777,6 +7781,14 @@ Generate a scheduled workflow that opens a pull request upgrading the project's 
 Include project dependency updates in the upgrade pull request
 
 The npm provider updates the first existing lockfile. It checks aube\-lock.yaml, pnpm\-lock.yaml, bun.lock, yarn.lock, npm\-shrinkwrap.json and package\-lock.json, in that order.
+.TP
+\fB\-\-token\-secret\fR \fI<SECRET>\fR
+The repository secret holding the token mise opens pull requests with [default: GITHUB_TOKEN]
+
+GitHub starts no workflows for pull requests opened with the workflow's own GITHUB_TOKEN, so CI does not run on them. A GitHub App token or a fine\-grained personal access token with contents and pull request write access does start it.
+.TP
+\fB\-\-daily\-group\fR \fI<GLOB>\fR
+Also run the `[upgrade_prs]` groups whose names match this glob on the other days of the week (repeatable)
 .TP
 \fB\-h, \-\-help\fR
 Print help
@@ -9691,7 +9703,7 @@ Also check installed tools that the current config does not request
 
 By default, `mise outdated` checks only tools that come from the current config.
 .TP
-\fB\-\-global\fR
+\fB\-g, \-\-global\fR
 Only check tools defined in the global config
 
 Reports the requests in the global and system config (~/.config/mise/config.toml, /etc/mise/config.toml), even where a project config or a `MISE_<TOOL>_VERSION` environment variable sets its own version of the tool: what `mise upgrade \-\-global` would install.
@@ -10392,6 +10404,29 @@ Print proposed changes with \-\-dry\-run for a planner or \-\-bump
 \fB\-n, \-\-dry\-run\fR
 Preview changes from planners and print other commands without running them
 .TP
+\fB\-\-pr\fR
+Commit the update to a branch and open a GitHub pull request for it
+
+Works with every provider, and with \-\-bump and \-\-package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests \-\-bump edits, or the workflows and Dockerfiles docker and github\-actions edit) to the `mise/deps\-<provider>` branch, or `mise/deps` without a provider (`\-\-pr\-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`\-\-pr\-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The tools it runs do not see GitHub token variables. The checkout is left as it was.
+
+A later run force\-pushes the branch and updates the pull request. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as an amend with changed files, is left alone until it is deleted. An amend that changes only the message is replaced.
+
+Needs a clean working tree and a GitHub token, as `mise upgrade \-\-pr` does. Experimental.
+.TP
+\fB\-\-pr\-branch\fR \fI<BRANCH>\fR
+Branch to push the update to [default: mise/deps\-<provider>, or mise/deps without a provider]
+
+A custom provider whose name has a slash needs one.
+.TP
+\fB\-\-pr\-base\fR \fI<BRANCH>\fR
+Branch the pull request targets [default: the current branch]
+.TP
+\fB\-\-pr\-verify\fR \fI<TASK>\fR
+Run this task after updating, and open no pull request if it fails
+.TP
+\fB\-\-pr\-title\fR \fI<TITLE>\fR
+Title of the pull request and its commit [default: Update <provider> dependencies]
+.TP
 \fB\-h, \-\-help\fR
 Print help
 \fBArguments:\fR
@@ -10682,7 +10717,7 @@ It runs in the worktree's copy of the directory mise was started from (not a tas
 \fB\-\-all\fR
 Open the task picker with tasks from every project in the monorepo
 .TP
-\fB\-\-global\fR
+\fB\-g, \-\-global\fR
 Use only the global tasks
 
 A task you name is looked up among the global tasks, so it runs even when the project has a task of the same name. With no task name, opens the task picker.
@@ -13980,7 +14015,7 @@ Use it in scripts that check whether tools need upgrading.
 \fB\-\-inactive\fR
 Also upgrade installed tools that the current config does not request
 .TP
-\fB\-\-global\fR
+\fB\-g, \-\-global\fR
 Only upgrade tools defined in the global config
 
 Upgrades the requests in the global and system config (~/.config/mise/config.toml, /etc/mise/config.toml), even where a project config or a `MISE_<TOOL>_VERSION` environment variable sets its own version of the tool. It runs as if from outside any project, so project config, lockfiles, and `[env]` are neither read nor changed. Tools that update themselves, such as coding agents, run this instead of their own updater; see https://mise.jdx.dev/dev\-tools/self\-updating\-tools.html
@@ -14034,12 +14069,33 @@ Commit the upgrade to a branch and open a GitHub pull request for it
 
 Upgrades as usual, then commits what changed in the project's config files and lockfiles to the `mise/upgrade` branch (`\-\-pr\-branch`), pushes it to the `origin` remote, and opens a pull request against the current branch (`\-\-pr\-base`). The description lists each tool's old and new version, a link to the release notes where the backend knows one, and the advisories `mise audit` reports for the old version but not the new.
 
-All upgrades go into one pull request. A later run force\-pushes the same branch and rewrites the open pull request instead of opening another. Only project config is upgraded, as with `\-\-no\-global`, and the versions upgraded from stay installed: the checkout is left as it was, and the upgrade lives on the branch.
+All upgrades go into one pull request. A later run force\-pushes the same branch and rewrites the open pull request instead of opening another. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as a fix someone pushed or an amended commit with changed files, is left alone until it is deleted. An amend that changes only the message is replaced. Only project config is upgraded, as with `\-\-no\-global`, and the versions upgraded from stay installed: the checkout is left as it was, and the upgrade lives on the branch.
+
+With `[upgrade_prs]` in mise.toml, each group there gets a pull request of its own on its own branch, and the tools and packages to upgrade, `\-\-bump` and the release age come from the groups; see https://mise.jdx.dev/dev\-tools/mise\-lock.html#upgrade\-pull\-request\-groups. A group that fails is reported and the others still run.
 
 Needs a clean working tree and a GitHub token (see https://mise.jdx.dev/dev\-tools/github\-tokens.html). Experimental.
 .TP
+\fB\-\-group\fR \fI<GLOB>\fR
+With \-\-pr, run only the `[upgrade_prs]` groups whose names match this glob (repeatable)
+.TP
+\fB\-\-json\fR
+With \-\-pr \-\-dry\-run, print the `[upgrade_prs]` groups' pull requests as JSON
+
+Lists each pull request's group, branch, directory, tools and packages.
+.TP
+\fB\-\-upgrade\-prs\-json\fR \fI<JSON>\fR
+The `[upgrade_prs]` table a parent run hands to the run it starts in a group's `dir`, so that run keeps the group as the parent read it
+.TP
 \fB\-\-pr\-branch\fR \fI<BRANCH>\fR
 Branch to push the upgrade to [default: mise/upgrade]
+.TP
+\fB\-\-pr\-rebase\fR \fI<NUMBER>\fR
+With \-\-pr, redo this pull request from the latest commit of its base branch
+
+This is what ticking the rebase box in an upgrade pull request's description asks for; the workflow `mise generate github\-action \-\-upgrade\-pr` writes runs it. The pull request must be open, on a branch of this repository, opened by mise, with that box ticked, and the checkout must be at the latest commit of its base. Commits someone else pushed to its branch are replaced, and the box is unticked again. With `[upgrade_prs]`, only that pull request of the group its branch belongs to is updated; without, its branch must be the one \-\-pr\-branch names.
+.TP
+\fB\-\-pr\-rebase\-report\fR \fI<PATH>\fR
+A file the run in a group's `dir` writes once it has finished the `\-\-pr\-rebase` request, so the parent run leaves the box to it
 .TP
 \fB\-\-pr\-base\fR \fI<BRANCH>\fR
 Branch the pull request targets [default: the current branch]

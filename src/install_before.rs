@@ -22,6 +22,19 @@ const RELEASE_AGE_LIST_WINDOW_MAX: Duration = Duration::from_secs(24 * 60 * 60);
 /// resolution receives directly rather than through tool options.
 static CLI_MINIMUM_RELEASE_AGE_CUTOFF: Mutex<Option<Timestamp>> = Mutex::new(None);
 
+/// The release age an `[upgrade_prs]` group gives the tools and skills it
+/// upgrades. It applies below a tool's own `minimum_release_age` option and
+/// above the setting, to excluded tools too, as `--minimum-release-age` does.
+/// It is not a setting, so safe mode still measures a tool's option against
+/// the operator's own wait.
+static GROUP_MINIMUM_RELEASE_AGE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Sets the release age of the `[upgrade_prs]` group being upgraded, or none,
+/// and returns the one it replaces.
+pub fn set_group_minimum_release_age(age: Option<String>) -> Option<String> {
+    std::mem::replace(&mut *GROUP_MINIMUM_RELEASE_AGE.lock().unwrap(), age)
+}
+
 /// Record the cutoff a command's `--minimum-release-age` flag resolved to, so
 /// [`release_age_list_window`] sizes its window by it rather than by the
 /// tool's configured cutoff.
@@ -110,7 +123,8 @@ pub(crate) fn is_at_least_as_strict(age: &str, floor: &str) -> bool {
 /// Precedence (highest to lowest):
 /// 1. `before_date` - a pre-resolved `ResolveOptions` cutoff.
 /// 2. A per-tool, backend, or config `minimum_release_age` option.
-/// 3. The global `minimum_release_age` setting, or the built-in default for
+/// 3. The release age of the `[upgrade_prs]` group being upgraded.
+/// 4. The global `minimum_release_age` setting, or the built-in default for
 ///    backends that provide release timestamps.
 ///
 /// All string-based durations (e.g. `"3d"`) are resolved against
@@ -236,6 +250,19 @@ fn resolve_before_date_with_excludes(
             Some(before.to_string()),
         )));
     }
+    // Only for a tool or skill: with none, this is the command's own cutoff,
+    // which would override a tool's option.
+    let group = backend_arg.and_then(|_| GROUP_MINIMUM_RELEASE_AGE.lock().unwrap().clone());
+    if let Some(before) = group {
+        if parse_duration(&before).is_ok_and(|duration| duration.is_zero()) {
+            return Ok(None);
+        }
+        return Ok(Some((
+            parse_into_timestamp(&before)?,
+            BeforeDateSource::Explicit,
+            Some(before),
+        )));
+    }
     if !excluded && let Some(before) = &Settings::get().minimum_release_age {
         if parse_duration(before).is_ok_and(|duration| duration.is_zero()) {
             return Ok(None);
@@ -260,6 +287,17 @@ fn resolve_before_date_with_excludes(
 /// tool that project config may have declared applies only when it does not shorten the
 /// user's own wait. Only a tool that global or system config declares, and no project
 /// requests, is known to have the user's own options.
+/// Whether a project's `minimum_release_age` value, such as an `[upgrade_prs]`
+/// group's, may take effect: safe mode does not let a project shorten the
+/// operator's wait.
+pub fn project_minimum_release_age_applies(age: &str) -> bool {
+    !Settings::safe_mode()
+        || is_at_least_as_strict(
+            age,
+            &crate::config::settings::operator_minimum_release_age(),
+        )
+}
+
 fn tool_option_applies(ba: &BackendArg, age: &str) -> bool {
     if !Settings::safe_mode()
         || (crate::config::is_safe_mode_global_tool(ba)
@@ -484,6 +522,52 @@ mod tests {
         partial.minimum_release_age = Some("0s".to_string());
         Settings::reset(Some(partial));
         assert_eq!(resolved_tool_timestamp("github:cli/cli", None, None), None);
+    }
+
+    #[test]
+    fn test_group_minimum_release_age_falls_below_a_tool_option() {
+        let _settings = crate::test::SettingsGuard::lock();
+        let mut partial = SettingsPartial::empty();
+        partial.minimum_release_age = Some("1d".to_string());
+        partial.minimum_release_age_excludes = Some(vec!["npm:prettier".to_string()]);
+        Settings::reset(Some(partial));
+        let ts = |age| Some(crate::duration::parse_into_timestamp(age).unwrap());
+        let previous = super::set_group_minimum_release_age(Some("7d".to_string()));
+        // The group's age wins over the setting, but not over a tool's option,
+        // and it is no command-line cutoff, which would override that option.
+        assert_eq!(
+            resolved_tool_timestamp("github:cli/cli", None, None),
+            ts("7d")
+        );
+        assert_eq!(
+            resolved_tool_timestamp("github:cli/cli", None, Some("0s")),
+            None
+        );
+        assert_eq!(super::resolve_cli_minimum_release_age(None).unwrap(), None);
+        // An exclusion lifts the setting's wait, not the group's, as it does
+        // not lift --minimum-release-age.
+        assert_eq!(
+            resolved_tool_timestamp("npm:prettier", None, None),
+            ts("7d")
+        );
+
+        // Safe mode measures a tool's option against the operator's 1d, not
+        // against the group's 7d.
+        let mut partial = SettingsPartial::empty();
+        partial.minimum_release_age = Some("1d".to_string());
+        partial.safe = Some(true);
+        Settings::reset(Some(partial));
+        assert_eq!(
+            resolved_tool_timestamp("github:cli/cli", None, Some("3d")),
+            ts("3d")
+        );
+        assert_eq!(
+            resolved_tool_timestamp("github:cli/cli", None, Some("1h")),
+            ts("7d")
+        );
+
+        super::set_group_minimum_release_age(previous);
+        Settings::reset(None);
     }
 
     #[test]

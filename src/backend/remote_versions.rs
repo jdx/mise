@@ -350,6 +350,18 @@ async fn versions_index_tool<B: Backend + ?Sized>(
     if !settings.use_versions_host || settings.offline() || settings.prefer_offline() {
         return Err("the versions host is off");
     }
+    // The index holds the newest releases and answers from its own subset, and
+    // a hit is not checked against the registry's `min_version`/`max_version`
+    // for the backend. Only the filtered full list says what the backend may
+    // serve.
+    let ba = backend.ba();
+    if !ba.has_env_backend_override()
+        && ba
+            .registry_tool()
+            .is_some_and(|tool| tool.has_version_bounds())
+    {
+        return Err("the registry bounds its versions");
+    }
     // Another order reorders matches, so "later in the list" stops meaning newer.
     if !matches!(
         backend.version_order(selection_opts),
@@ -360,7 +372,6 @@ async fn versions_index_tool<B: Backend + ?Sized>(
     if query != "latest" && !backend.fuzzy_match_stays_within_shared_matcher() {
         return Err("its matcher selects more than the shared one");
     }
-    let ba = backend.ba();
     // The full list would be empty after a failure, and resolution fail with it.
     if version_listing_failure(ba).is_some() {
         return Err("listing its versions failed");
@@ -791,5 +802,33 @@ mod tests {
         assert_eq!(tool("packslip:jdx/fnox", true), None);
         // The registry entry itself inherits that option, so it keeps its list.
         assert_eq!(tool("fnox", true), Some("fnox"));
+    }
+    #[tokio::test]
+    async fn test_versions_index_is_skipped_for_registry_version_bounds() {
+        let _settings = crate::test::SettingsGuard::lock();
+        let config = Config::get().await.unwrap();
+        let opts = ToolVersionOptions::default();
+        // hk's packslip backend has only a `min_version`, which an index hit
+        // is not checked against; `jactionlint` has `max_version`s.
+        for tool in ["hk", "jactionlint"] {
+            let backend = get(&BackendArg::from(tool)).unwrap();
+            for query in ["latest", "1"] {
+                assert_eq!(
+                    versions_index_tool(backend.as_ref(), &config, query, &opts, false)
+                        .await
+                        .unwrap_err(),
+                    "the registry bounds its versions",
+                    "{tool}@{query}"
+                );
+            }
+        }
+        // An explicit backend is not bounded by the registry entry.
+        let explicit = get(&BackendArg::from("github:jdx/hk")).unwrap();
+        assert_ne!(
+            versions_index_tool(explicit.as_ref(), &config, "latest", &opts, false)
+                .await
+                .err(),
+            Some("the registry bounds its versions")
+        );
     }
 }
