@@ -37,7 +37,9 @@ generated workflow can change between releases.
   alike, with per-group and per-package exceptions. Without groups, the
   [`minimum_release_age`](/configuration/settings.html#minimum_release_age)
   setting covers tools, and dependency updates take the age from
-  `--minimum-release-age` on the workflow's `mise upgrade` command.
+  `--minimum-release-age` on the workflow's `mise upgrade` command. `go get`
+  cannot hold back a release, so a group that takes `go` needs
+  `minimum_release_age = "0s"`, and its Go updates have no age check.
 
 ## Quick start
 
@@ -106,10 +108,12 @@ With groups, the generated workflow runs `mise upgrade --pr` without `--bump`
 or `--deps`, since each group says what it updates and how, and
 `--daily-group` runs some of them every day. `mise upgrade --pr` refuses those
 flags once groups exist, so a workflow generated before you added groups fails
-until you generate it again and commit the result:
+until you generate it again and commit the result. Keep `--token-secret` if you
+used it. The generator refuses `--task` with groups: give each group that needs
+the check `verify = "test"` instead.
 
 ```sh
-mise generate github-action --upgrade-pr --write
+mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN --write
 ```
 
 Preview the pull requests the groups would open with:
@@ -170,4 +174,6 @@ commits pushed to its branch. See
   what each group would open.
 - GitHub starts no workflow for a pull request with merge conflicts, so its
   rebase box does nothing until the next scheduled run, which rebuilds it from
-  the latest base anyway.
+  the latest base. A scheduled run leaves alone a branch with commits mise did
+  not make, so if you pushed to a conflicted pull request, delete its branch
+  (or resolve the conflict, then tick the box) to let mise rebuild it.
