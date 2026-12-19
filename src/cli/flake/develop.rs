@@ -15,12 +15,12 @@ use eyre::Result;
 ///
 /// Like nix develop, mise installs the inputs the signed cache has and builds
 /// the rest in a sandbox with no network, credentials or home directory:
-/// Bubblewrap on Linux, Seatbelt on macOS. The shell derivation itself is never built. mise lists what it
-/// will download and build first. Uncached fixed outputs, such as source
-/// tarballs, are downloaded over HTTPS and checked against their pinned
-/// hashes. Later runs, including offline, verify and reuse the result. Use
-/// --no-build or nix.local_builds = false to only substitute: a missing input
-/// then fails and is named.
+/// Bubblewrap on Linux, Seatbelt on macOS. The shell derivation itself is
+/// never built. mise lists what it will download and build first. Uncached
+/// fixed outputs, such as source tarballs, are downloaded over HTTPS and
+/// checked against their pinned hashes. Later runs, including offline,
+/// verify and reuse the result. Use --no-build or nix.local_builds = false to
+/// only substitute: a missing input then fails and is named.
 ///
 /// On Linux, --shell-hook runs the flake's shellHook as Bash code after setup.
 /// Review it first. It can read project files and stdin, change the
