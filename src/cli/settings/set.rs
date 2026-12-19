@@ -116,7 +116,10 @@ pub(super) fn set(
     validate_setting_choice(key, value)?;
 
     let value = match meta.type_ {
+        // The entries of this map are tables, so one is given as a JSON object.
+        _ if entry.is_some() && key == "http.credentials" => parse_credential_entry(value)?,
         _ if entry.is_some() => value.into(),
+        SettingsType::IndexMap if key == "http.credentials" => parse_credentials_by_json(value)?,
         SettingsType::Bool => parse_bool(value)?,
         SettingsType::Integer => parse_i64(value)?,
         SettingsType::Duration => parse_duration(value)?,
@@ -333,6 +336,26 @@ fn parse_duration(value: &str) -> Result<toml_edit::Value> {
     Ok(value.into())
 }
 
+/// One `http.credentials` entry, a table such as `{"command":"my-token-helper"}`.
+fn parse_credential_entry(value: &str) -> Result<toml_edit::Value> {
+    let table: toml::Table = serde_json::from_str(value).map_err(|e| {
+        eyre!(
+            r#"an http.credentials entry is a JSON object, like {{"command":"my-token-helper"}}: {e}"#
+        )
+    })?;
+    Ok(toml::Value::Table(table).to_string().parse()?)
+}
+
+/// `http.credentials` as a JSON object of entries, each an object of its own.
+fn parse_credentials_by_json(value: &str) -> Result<toml_edit::Value> {
+    let map: toml::Table = serde_json::from_str(value).map_err(|e| {
+        eyre!(
+            r#"http.credentials is a JSON object of entries, like {{"host":{{"command":"my-token-helper"}}}}: {e}"#
+        )
+    })?;
+    Ok(toml::Value::Table(map).to_string().parse()?)
+}
+
 fn parse_indexmap_by_json(value: &str) -> Result<toml_edit::Value> {
     let index_map = parse_url_replacements(value)
         .map_err(|e| eyre!("Failed to parse JSON for IndexMap: {}", e))?;
@@ -349,6 +372,23 @@ fn parse_indexmap_by_json(value: &str) -> Result<toml_edit::Value> {
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn credentials_are_parsed_from_json_objects() {
+        let entry = parse_credential_entry(r#"{"command":"helper","scheme":"basic"}"#).unwrap();
+        assert_eq!(
+            entry.to_string(),
+            r#"{ command = "helper", scheme = "basic" }"#
+        );
+        let map =
+            parse_credentials_by_json(r#"{"a.example.com":{"git_credentials":true}}"#).unwrap();
+        assert_eq!(
+            map.to_string(),
+            r#"{ "a.example.com" = { git_credentials = true } }"#
+        );
+        assert!(parse_credential_entry("helper").is_err());
+        assert!(parse_credentials_by_json("[]").is_err());
+    }
 
     fn entries(value: toml_edit::Value) -> Vec<String> {
         value

@@ -1957,6 +1957,62 @@ check. See [Slow shell prompts](/troubleshooting.html#slow-shell-prompts).
 env = "MISE_HOOK_ENV_CHPWD_ONLY"
 type = "Bool"
 
+[http.credentials]
+description = "Credentials mise sends to specific hosts, from a command or a Git credential helper run at request time."
+docs = """
+For a mirror or private server that needs a login on every read, such as an
+Artifactory or Nexus instance behind
+[`url_replacements`](#url_replacements) or a core tool's `mirror_url`. Each key
+is a host name, or `host:port` to give one port of a host its own entry, and the
+credential goes to that host and no other. mise looks it up for the host the
+request goes to, so it applies after `url_replacements`, for downloads, version
+lookups and the `http:` backend alike. It is tried before
+[netrc](#netrc), and `netrc = false` does not turn it off. Nothing is written to
+a file: the token exists in memory for the life of the command.
+
+```toml [~/.config/mise/config.toml]
+[settings.http.credentials."artifacts.example.com"]
+command = "my-token-helper"          # prints a token; sent as `Authorization: Bearer <token>`
+
+[settings.http.credentials."nexus.example.com"]
+git_credentials = true               # `git credential fill`: your OS keychain, Git Credential Manager, ...
+```
+
+Each entry takes:
+
+- `command`: a shell command, run with the default inline shell
+  ([`unix_default_inline_shell_args`](#unix_default_inline_shell_args) or
+  [`windows_default_inline_shell_args`](#windows_default_inline_shell_args)),
+  that prints the secret on stdout. It receives `MISE_CREDENTIAL_HOST`, the
+  key of the entry, and `MISE_CREDENTIAL_PROVIDER=http`. mise runs it once per
+  host per process and keeps the result in memory.
+- `git_credentials`: ask `git credential fill` for the host, so any credential
+  helper you already use for Git works. mise uses it when `command` is unset, or
+  prints nothing.
+- `scheme`: `"bearer"` sends `Authorization: Bearer <secret>`, and `"basic"`
+  sends HTTP Basic authentication. The default is `"bearer"` for `command` and
+  `"basic"` for `git_credentials`.
+- `username`: with `scheme = "basic"` and a `command`, the user name; the
+  command then prints only the password. Without it the command prints
+  `user:password`.
+
+For `pypi:` tools, a `basic` credential for the index's host is also given to uv,
+as the user name and password of the index URL in uv's environment, so a mirror
+set with [`pypi.registry_url`](#pypi.registry_url) works for installs and
+locks. uv cannot be given a bearer token this way.
+
+A command that fails or prints nothing sends no credential, and the request goes
+out as it would without one. A URL that names its own `user:password` keeps it.
+Only a global or system config file can set `http.credentials`; a project's
+`mise.toml` cannot, since its commands would run on your machine. In
+[safe mode](/security.html#safe-mode), a project tool's own request gets no
+credential on a host its config named, like a netrc login.
+"""
+global_only = true
+merge = "merge_keys"
+optional = true
+type = "IndexMap<String, HttpCredential>"
+
 [http_download_timeout]
 default = "30m"
 description = "Total time allowed to download one file, including retries."
@@ -3258,6 +3314,22 @@ env = "MISE_PROFILE"
 hide = true
 optional = true
 type = "String"
+
+[prompt]
+default = true
+description = "Allow mise to ask interactive questions. Set to `false` to make it fail instead."
+docs = """
+With `prompt = false`, mise never waits for an answer, even when stdin is a terminal.
+A question nobody can answer is treated as declined: untrusted config fails with the
+usual "not trusted" error, and commands that need confirmation fail and name `--yes`.
+Unlike `yes`, it never approves anything on its own.
+
+Use it where a terminal is attached but nobody is watching it, such as an AI coding agent
+that runs every command in a PTY.
+"""
+env = "MISE_PROMPT"
+global_only = true
+type = "Bool"
 
 [provenance_api_failures_fatal]
 default = true
