@@ -69,8 +69,8 @@ apt 2.4 or newer (Ubuntu 22.04, Debian 12). Names may contain letters, digits,
 `_`, `-`, and `.`, and cannot start with `.`.
 
 When it adds or changes a source, mise runs `apt-get update` once before
-installing. Without `--yes`, mise asks before it adds or changes any source, as
-it does before installing packages. If apt could not fetch a source's lists,
+installing. In an interactive terminal, mise asks before it adds or changes any
+source unless you pass `--yes`, as it does before installing packages. If apt could not fetch a source's lists,
 mise warns and runs `apt-get update` again on the next apply.
 
 When a tool's [system dependencies](/configuration/settings.html#system_deps)
@@ -144,12 +144,13 @@ tailscale = { state = "absent" }
 
 `apply` deletes `/etc/apt/sources.list.d/mise-<name>.sources`, which holds the
 signing key as well, and the separate `/etc/apt/keyrings/mise-<name>.gpg`
-keyring that early development builds wrote, if one is there. Then it runs `apt-get update`,
-so apt no longer offers packages from that source. The entry's other fields may
+keyring that early development builds wrote, if one is there. apt stops reading
+the source as soon as its file is gone; mise then runs `apt-get update` to clear
+the package lists apt kept for it. The entry's other fields may
 stay; mise ignores them. A file at that path that mise did not write, one whose
 first line is not the comment mise puts there, is left in place with a warning.
-`--dry-run` lists the files it would delete, and without `--yes` mise asks
-first, as it does for added sources. An absent source is removed even when the
+`--dry-run` lists the files it would delete, and in an interactive terminal mise
+asks first unless you pass `--yes`, as it does for added sources. An absent source is removed even when the
 config declares no `apt:` packages. A run for named packages, such as
 `mise bootstrap packages apply apt:curl`, adds sources but removes none.
 
