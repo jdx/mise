@@ -116,6 +116,10 @@ pub struct MiseTomlDecl<T = ToolSpec, S = toml::Table> {
     #[serde(default)]
     #[schemars(schema_with = "plugins")]
     pub plugins: IndexMap<String, String>,
+    /// native packages for this project, keyed by name or `provider:name` with provider-specific version requirements
+    #[serde(default)]
+    #[schemars(transform = crate::experimental::PACKAGES.labels())]
+    pub packages: IndexMap<String, String>,
     /// configure deps providers
     #[serde(default)]
     #[schemars(transform = crate::experimental::DEPS.labels())]

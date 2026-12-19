@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# A synthetic channel with metadata only. No package download is needed.
+export MISE_EXPERIMENTAL=1 MISE_OFFLINE=1 MISE_LOCKFILE=1 MISE_LOCKFILE_AUTO_PRUNE=1
+export MISE_CONDA_CHANNEL="file://$PWD/channel"
+for subdir in linux-64 linux-aarch64 osx-64 osx-arm64; do
+  mkdir -p "channel/$subdir"
+  echo '{"packages":{}}' >"channel/$subdir/repodata.json"
+done
+mkdir -p channel/noarch
+cat >channel/noarch/repodata.json <<'JSON'
+{"info":{"subdir":"noarch"},"packages":{"example-1.0-0.tar.bz2":{"name":"example","version":"1.0","build":"0","build_number":0,"subdir":"noarch","depends":[],"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":10}}}
+JSON
+mkdir -p repo/app/.config repo/web
+printf '[packages]\nexample = "*"\n' >repo/app/.config/mise.toml
+cp repo/app/.config/mise.toml repo/web/mise.toml
+cp repo/web/mise.toml repo/mise.local.toml
+assert_succeed "mise --cd repo/app lock"
+assert_contains "cat repo/app/.config/mise.lock" "native-packages"
+assert_succeed "mise --cd repo/app lock --local"
+assert_contains "cat repo/app/.config/mise.local.lock" "native-packages"
+assert_succeed "mise --cd repo/web lock"
+assert_succeed "mise --cd repo/web lock --local"
+assert_contains "cat repo/web/mise.local.lock" "native-packages"
+
+cat >repo/mise.toml <<'TOML'
+monorepo_root = true
+[monorepo]
+lockfile = true
+config_roots = ["app", "web"]
+TOML
+cp repo/web/mise.lock web-before.lock
+assert_succeed "env MISE_SAFE=1 mise --cd repo install"
+assert_succeed "cmp web-before.lock repo/web/mise.lock"
+assert_succeed "mise --cd repo/app lock --check"
+# An inherited overlay cannot vouch for a link or unrelated tool entries.
+mv repo/web/mise.local.lock repo/web/held.lock
+ln -s held.lock repo/web/mise.local.lock
+assert_fail_contains "mise --cd repo lock" "cannot migrate native packages from untrusted lockfile"
+assert_succeed "test -L repo/web/mise.local.lock"
+unlink repo/web/mise.local.lock
+cp repo/web/held.lock repo/web/mise.local.lock
+printf '\n[[tools.node]]\nversion = "22.0.0"\n' >>repo/web/mise.local.lock
+assert_fail_contains "mise --cd repo lock" "cannot migrate native packages from untrusted lockfile"
+mv repo/web/held.lock repo/web/mise.local.lock
+assert_succeed "mise --cd repo lock"
+assert_contains "cat repo/mise.lock" "app/project"
+assert_not_contains "cat repo/mise.lock" "app/.config/project"
+assert_contains "cat repo/mise.local.lock" "web/project"
+assert_contains "cat repo/mise.local.lock" "app/project"
+assert_not_contains "cat repo/mise.local.lock" "app/.config/project"
+assert_fail "test -f repo/app/.config/mise.local.lock"
+assert_fail "test -f repo/web/mise.local.lock"
+assert_fail "test -f repo/app/.config/mise.lock"
+assert_succeed "mise --cd repo lock --check"
+
+# Removing either half of an inherited local group leaves a stale child lock.
+mkdir -p layered/app
+cp repo/web/mise.toml layered/app/mise.toml
+cp repo/web/mise.toml layered/mise.local.toml
+assert_succeed "mise --cd layered/app lock --local"
+echo '# removed' >layered/mise.local.toml
+assert_fail_contains "mise --cd layered/app lock --local --check" "stale native package"
+assert_succeed "mise --cd layered/app lock --local"
+assert_not_contains "cat layered/app/mise.local.lock" "native-packages"
+cp repo/web/mise.toml layered/mise.local.toml
+assert_succeed "mise --cd layered/app lock --local"
+echo '# removed' >layered/app/mise.toml
+assert_fail_contains "mise --cd layered/app lock --local --check" "stale native package"
+assert_succeed "mise --cd layered/app lock --local"
+assert_not_contains "cat layered/app/mise.local.lock" "native-packages"
+assert_contains "cat layered/mise.local.lock" "native-packages"
+
+# Environment-specific roots can come from a parent of the child owner.
+mkdir -p variants/app
+cp repo/web/mise.toml variants/app/mise.toml
+cp repo/web/mise.toml variants/mise.dev.toml
+cp repo/web/mise.toml variants/mise.prod.toml
+assert_succeed "env MISE_ENV=dev mise --cd variants/app lock"
+assert_succeed "env MISE_ENV=prod mise --cd variants/app lock"
+assert_contains "cat variants/app/mise.dev.lock" "native-packages"
+assert_contains "cat variants/app/mise.prod.lock" "native-packages"
+assert_succeed "env MISE_ENV=dev mise --cd variants/app lock --check"
+
+# A shared inherited local variant can contain both root and child.
+cp repo/mise.toml variants/mise.toml
+cp repo/web/mise.toml variants/mise.local.toml
+cp repo/web/mise.toml variants/app/mise.dev.toml
+assert_fail_contains "env MISE_ENV=dev mise --cd variants install --locked" "mise lock --local"
+assert_succeed "env MISE_ENV=dev mise --cd variants lock --local"
+assert_contains "cat variants/mise.dev.local.lock" "app/project"
+assert_contains "cat variants/mise.dev.local.lock" ".project"
+assert_succeed "env MISE_ENV=dev mise --cd variants lock --local --check"
+
+# Removing the child environment file leaves both overlays at the root.
+unlink variants/app/mise.dev.toml
+assert_succeed "env MISE_ENV=dev mise --cd variants lock --local --check"
+printf '[packages]\nexample = "==1.0"\n' >variants/app/mise.toml
+assert_succeed "env MISE_ENV=dev mise --cd variants lock --local"
+assert_succeed "env MISE_ENV=dev mise --cd variants lock --local --check"
+
+# The same pair cannot vouch for an unrelated project in this shared file.
+sed 's|\.project\.|."foreign/project".|g' variants/mise.dev.local.lock >foreign.lock
+cp foreign.lock variants/mise.dev.local.lock
+cp repo/web/mise.toml variants/app/mise.toml
+assert_fail_contains "env MISE_ENV=dev mise --cd variants lock --local" "untrusted group"
+assert_succeed "cmp foreign.lock variants/mise.dev.local.lock"

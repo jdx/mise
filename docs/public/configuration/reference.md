@@ -23,9 +23,9 @@ page you can filter and browse: https://mise.jdx.dev/configuration/reference.htm
 
 ## Tasks
 
-- [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md): task runner tasks (110 keys). Guide: [Tasks](https://mise.jdx.dev/tasks/)
+- [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md): task runner tasks (112 keys). Guide: [Tasks](https://mise.jdx.dev/tasks/)
 - [`task_config`](https://mise.jdx.dev/configuration/reference/task_config.md): configuration for task execution and management (19 keys). Guide: [Task configuration](https://mise.jdx.dev/tasks/task-configuration.html#task-config-options)
-- [`task_templates`](https://mise.jdx.dev/configuration/reference/task_templates.md): task templates that can be extended by tasks via extends (52 keys). Guide: [Task templates](https://mise.jdx.dev/tasks/templates.html)
+- [`task_templates`](https://mise.jdx.dev/configuration/reference/task_templates.md): task templates that can be extended by tasks via extends (54 keys). Guide: [Task templates](https://mise.jdx.dev/tasks/templates.html)
 - [`monorepo`](https://mise.jdx.dev/configuration/reference/monorepo.md): configuration for monorepo task discovery (16 keys). Guide: [Monorepo tasks](https://mise.jdx.dev/tasks/monorepo.html)
 - [`monorepo_root`](https://mise.jdx.dev/configuration/reference/monorepo_root.md): marks this config as a monorepo root for task path syntax. Guide: [Monorepo tasks](https://mise.jdx.dev/tasks/monorepo.html)
 
@@ -62,6 +62,7 @@ page you can filter and browse: https://mise.jdx.dev/configuration/reference.htm
 ## Other
 
 - [`completions`](https://mise.jdx.dev/configuration/reference/completions.md): shell completions for commands that active tools provide, keyed by the command; registered while the tool is active, in shells mise is activated in (5 keys)
+- [`packages`](https://mise.jdx.dev/configuration/reference/packages.md): native packages for this project, keyed by name or `provider:name` with provider-specific version requirements (1 key)
 - [`skills`](https://mise.jdx.dev/configuration/reference/skills.md): agent skills from a GitHub repository or a local directory, linked with `mise skills sync` and keyed by the name each is linked under (10 keys)
 
 ## Deprecated

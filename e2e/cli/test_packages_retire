@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# shellcheck source=e2e/cli/package_channel
+source "${TEST_ROOT}/cli/package_channel"
+
+# The shared and local templates differ only in the version requirement.
+# An explicit task root shadows both, so that task leaves the local lock.
+mkdir -p parent/child
+printf '[task_templates.lib]\npackages = { test-lib = "==1.0" }\n' >parent/mise.toml
+printf '[task_templates.lib]\npackages = { test-lib = "*" }\n' >parent/mise.local.toml
+cd parent/child
+cat >mise.toml <<'TOML'
+[tasks.first]
+extends = "lib"
+run = "echo first-ok"
+[tasks.second]
+extends = "lib"
+run = "echo second-ok"
+TOML
+assert_succeed "mise lock"
+assert_succeed "mise lock --local"
+assert_succeed "mise install --locked"
+assert_contains "cat mise.local.lock" "task:first"
+assert_contains "cat mise.local.lock" "task:second"
+cp mise.local.lock before.lock
+assert_succeed "mise pkg add --task first test-lib --dry-run"
+assert_succeed "cmp before.lock mise.local.lock"
+assert_succeed "mise pkg add --task first test-lib"
+assert_contains "mise run second" "second-ok"
+assert_contains "mise run first" "first-ok"
+assert_not_contains "cat mise.local.lock" "task:first"
+assert_contains "cat mise.local.lock" "task:second"
+assert_contains "cat mise.lock" "task:first"
+assert_succeed "mise pkg rm --task first test-lib"
+assert_contains "cat mise.local.lock" "task:first"
+assert_succeed "mise install --locked"
+
+# When the task has no packages left it still needs to retire both the
+# base and active environment lock, and prepare both project prefixes.
+cd ../..
+mkdir env
+(
+  cd env
+  cat >mise.toml <<'TOML'
+[packages]
+example = "*"
+[tasks.build]
+run = "echo build-ok"
+TOML
+  printf '[packages]\ntest-lib = "*"\n' >mise.dev.toml
+  assert_succeed "MISE_ENV=dev mise pkg add --task build base-lib"
+  assert_contains "cat mise.dev.lock" "task:build"
+  assert_contains "cat mise.lock" "task:build"
+  assert_succeed "MISE_ENV=dev mise pkg rm --task build base-lib"
+  assert_not_contains "cat mise.lock mise.dev.lock" "task:build"
+  assert_contains "mise run build" "build-ok"
+  assert_contains "MISE_ENV=dev mise run build" "build-ok"
+)

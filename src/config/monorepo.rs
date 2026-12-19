@@ -409,14 +409,26 @@ impl Config {
     /// that sees it. The result does not depend on which directory of the
     /// monorepo mise runs in.
     pub async fn monorepo_config_hierarchies(&self) -> Result<Vec<Arc<Self>>> {
+        self.monorepo_hierarchies(false).await
+    }
+
+    /// During install use the same root view as monorepo_install_union.
+    /// A child can supply a required variable missing from the root alone.
+    /// Keep child views and all lock and edit operations strict.
+    pub(crate) async fn monorepo_hierarchies(
+        &self,
+        best_effort_root: bool,
+    ) -> Result<Vec<Arc<Self>>> {
         let idiomatic_filenames = load_idiomatic_filenames().await;
         // Every declared directory, whatever files it holds: which idiomatic
         // version files count is up to each directory's own settings.
         let roots = self.monorepo_config_root_dirs(None)?;
         let mut hierarchies = vec![];
-        for dir in self.monorepo_root().into_iter().chain(roots).unique() {
+        let root = self.monorepo_root();
+        for dir in root.iter().cloned().chain(roots).unique() {
             let config_files = load_config_hierarchy(&dir, &idiomatic_filenames).await?;
-            hierarchies.push(self.seen_from(&dir, config_files, false).await?);
+            let best_effort = best_effort_root && root.as_ref() == Some(&dir);
+            hierarchies.push(self.seen_from(&dir, config_files, best_effort).await?);
         }
         Ok(hierarchies)
     }

@@ -4512,6 +4512,13 @@
             }
           }
         },
+        "packages": {
+          "type": "object",
+          "description": "[experimental] native packages needed by this task, keyed by name or `provider:name` with provider-specific version requirements",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
         "enable_tools": {
           "type": "array",
           "description": "run the task with only these of the project's tools, on its `PATH` and in its cache key; the task's own `tools` are always included",
@@ -7599,6 +7606,13 @@
       "additionalProperties": {
         "type": "string",
         "description": "url to plugin repository"
+      }
+    },
+    "packages": {
+      "type": "object",
+      "description": "[experimental] native packages for this project, keyed by name or `provider:name` with provider-specific version requirements",
+      "additionalProperties": {
+        "type": "string"
       }
     },
     "deps": {

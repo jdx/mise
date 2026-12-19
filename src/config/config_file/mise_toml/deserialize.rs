@@ -204,6 +204,7 @@ impl MiseToml {
             task_templates: TaskTemplates(decl.task_templates.0),
             watch_files: decl.watch_files,
             skills: decl.skills,
+            packages: decl.packages,
             deps: decl.deps,
             oci: decl.oci,
             bootstrap: decl.bootstrap,

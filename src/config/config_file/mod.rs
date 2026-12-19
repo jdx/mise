@@ -464,6 +464,10 @@ pub trait ConfigFile: Debug + Send + Sync {
         Ok(Default::default())
     }
 
+    fn packages(&self) -> IndexMap<String, String> {
+        IndexMap::new()
+    }
+
     fn deps_config(&self) -> Result<Option<DepsConfig>> {
         Ok(None)
     }

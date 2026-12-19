@@ -79,6 +79,9 @@ pub(super) struct TasksAdd {
 
 impl TasksAdd {
     pub(super) async fn run(self) -> Result<()> {
+        if !self.fields.packages.is_empty() {
+            crate::packages::ensure_enabled()?;
+        }
         let mut report = if self.file {
             if self.target.is_set() {
                 bail!(
