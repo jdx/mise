@@ -198,13 +198,13 @@ impl OutdatedInfo {
                 oi.tool_version.request.version()
             );
         }
-        // The version resolved for this request, usually the lockfile's, can
-        // be newer than a release-age cutoff allows and not be installed (an
-        // upgrade PR job installs nothing), which leaves `current` empty. The
-        // cutoff holds back new releases; it must not move that version back.
-        if !unordered && is_older(&oi.latest, &oi.tool_version.version) {
+        // The lockfile can pin a release younger than a release-age cutoff
+        // allows, and an upgrade PR job installs nothing, which leaves
+        // `current` empty. The cutoff holds back new releases; it must not
+        // move that pin back.
+        if precedes_locked(config, &t, &oi.tool_version, &oi.latest).await {
             trace!(
-                "skipping {}: {} is older than {}",
+                "skipping {}: {} comes before the locked {}",
                 oi.name, oi.latest, oi.tool_version.version
             );
             return Ok(None);
@@ -565,16 +565,34 @@ fn is_up_to_date(unordered: bool, current: &str, latest: &str) -> bool {
     }
 }
 
-/// Whether `version` orders strictly before `than`. Only versions that both
-/// start with a number are compared: a channel name (`nightly`), an
-/// unresolved request (`latest`) or a prefixed version (`temurin-21`) is never
-/// older.
-fn is_older(version: &str, than: &str) -> bool {
-    let numeric = |v: &str| v.starts_with(|c: char| c.is_ascii_digit());
-    numeric(version)
-        && numeric(than)
-        && is_outdated_version(version, than)
-        && !is_outdated_version(than, version)
+/// Whether `candidate` is an earlier release than the version the lockfile
+/// pins for `tv`. The lockfile's version is opaque, so the backend says which
+/// release is earlier: its list of releases is in release order. False when
+/// `tv` did not resolve to the lockfile's version, when the backend's
+/// versions have no order, or when it does not list both.
+async fn precedes_locked(
+    config: &Arc<Config>,
+    backend: &ABackend,
+    tv: &ToolVersion,
+    candidate: &str,
+) -> bool {
+    let Ok(Some(locked)) = tv.request.lockfile_resolve(config) else {
+        return false;
+    };
+    if locked.version != tv.version
+        || locked.version == candidate
+        || backend.versions_are_unordered(&tv.request.version())
+    {
+        return false;
+    }
+    let Ok(versions) = backend.list_remote_versions(config).await else {
+        return false;
+    };
+    let position = |version: &str| versions.iter().position(|v| v == version);
+    matches!(
+        (position(candidate), position(&locked.version)),
+        (Some(candidate), Some(locked)) if candidate < locked
+    )
 }
 
 /// Checks whether the current version is older than a backend-selected candidate.
@@ -604,18 +622,6 @@ mod tests {
         assert!(is_up_to_date(false, "2.0.0", "1.9.1"));
         assert!(!is_up_to_date(true, "2.0.0", "1.9.1"));
         assert!(is_up_to_date(true, "1.9.1", "1.9.1"));
-    }
-
-    #[test]
-    fn is_older_needs_an_ordering() {
-        assert!(super::is_older("2.7.1", "2.7.2"));
-        assert!(!super::is_older("2.7.2", "2.7.2"));
-        assert!(!super::is_older("2.7.3", "2.7.2"));
-        // An unresolved request, a channel name or a prefixed version is
-        // never older.
-        assert!(!super::is_older("2.7.1", "latest"));
-        assert!(!super::is_older("nightly", "2.7.2"));
-        assert!(!super::is_older("temurin-21.0.4", "temurin-21.0.5"));
     }
 
     use pretty_assertions::assert_eq;
