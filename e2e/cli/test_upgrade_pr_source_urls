@@ -22,7 +22,7 @@ cat >bin/cargo <<'SH'
 case "$*" in
   "--version") echo "cargo 1.97.0" ;;
   "locate-project --workspace --message-format plain") echo "$PWD/Cargo.toml" ;;
-  "metadata --format-version 1 --locked --manifest-path "*)
+  "metadata --format-version 1 --locked --all-features --manifest-path "*)
     [ -z "$FAIL_METADATA" ] || { echo "no network" >&2; exit 101; }
     cat <<'JSON'
 {"packages": [

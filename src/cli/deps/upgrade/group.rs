@@ -112,11 +112,12 @@ pub(in crate::cli) async fn package_names(
 }
 
 /// Where each of `provider`'s packages is developed, by name: the
-/// `repository` its published manifest names, as `cargo metadata` reads it.
-/// None for a provider mise cannot ask. A package without one is left out.
+/// `repository` each locked package of that name names in its published
+/// manifest, as `cargo metadata` reads it. None for a provider mise cannot
+/// ask. A package that names none is left out.
 pub(in crate::cli) async fn source_urls(
     provider: &str,
-) -> Result<Option<BTreeMap<String, String>>> {
+) -> Result<Option<BTreeMap<String, BTreeSet<String>>>> {
     #[derive(Deserialize)]
     struct Metadata {
         packages: Vec<MetadataPackage>,
@@ -145,6 +146,8 @@ pub(in crate::cli) async fn source_urls(
             "--format-version",
             "1",
             "--locked",
+            // An optional dependency is a package to update too.
+            "--all-features",
             "--manifest-path",
         ])
         .arg(manifest)
@@ -158,15 +161,16 @@ pub(in crate::cli) async fn source_urls(
     }
     let metadata: Metadata =
         serde_json::from_slice(&output.stdout).wrap_err("reading cargo metadata")?;
-    Ok(Some(
-        metadata
-            .packages
-            .into_iter()
-            // Workspace members and path dependencies are not published.
-            .filter(|package| package.source.is_some())
-            .filter_map(|package| Some((package.name, normalize_source_url(&package.repository?))))
-            .collect(),
-    ))
+    let mut urls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // Workspace members and path dependencies are not published.
+    for package in metadata.packages.into_iter().filter(|p| p.source.is_some()) {
+        if let Some(repository) = package.repository {
+            urls.entry(package.name)
+                .or_default()
+                .insert(normalize_source_url(&repository));
+        }
+    }
+    Ok(Some(urls))
 }
 
 /// `url` as source_urls globs match it: without a `git+` scheme prefix, a
