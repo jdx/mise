@@ -376,7 +376,10 @@ class Formula
       spec ||= options.select { |key, _| key.is_a?(String) }
       # An optional one is off until its option is selected, which the metadata
       # cannot know, so it is not recorded as a dependency.
-      return if spec.is_a?(Hash) && Array(spec.values.first).include?(:optional)
+      if spec.is_a?(Hash) && Array(spec.values.first).include?(:optional)
+        declared_options << "with-#{spec.keys.first.to_s.split("/").last}"
+        return
+      end
       depends_on(spec)
     end
 
