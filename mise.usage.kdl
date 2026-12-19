@@ -941,7 +941,7 @@ state.
         cmd apply help="Create, update, or remove the configured Linux and macOS users and groups" effect=destructive {
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
-            flag --except-user help="Skip this user's `[bootstrap.users]` entry; repeat for more. Groups are still applied, so a group declared absent can still drop the user from it" var=#true {
+            flag --except-user help="Leave this user as it is: its `[bootstrap.users]` entry, and any group declared absent that it is in; repeat for more" var=#true {
                 arg <USER>
             }
             flag "-h --help" help="Print help" action=help builtin=#true

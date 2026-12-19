@@ -167,8 +167,9 @@ pub fn describe(found: &Found) -> String {
     }
 }
 
-/// Remove a grant a first run left behind, before `mise bootstrap` changes
-/// anything else. Anything else at [`PATH`] is reported and kept.
+/// Remove a grant a first run left behind, at the end of `mise bootstrap`,
+/// which may have needed its sudo. Anything else at [`PATH`] is reported
+/// and kept.
 pub fn clean_up(dry_run: bool) -> Result<()> {
     let Some(found) = find(!dry_run) else {
         return Ok(());

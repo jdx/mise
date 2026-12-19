@@ -684,6 +684,14 @@ impl Bootstrap {
         }
         let generation = OperationScope::begin("bootstrap", self.dry_run).await?;
         let result = self.run_phases().await;
+        if !system::bootstrap_user::running_as_user() {
+            // a sudo grant an interrupted `bootstrap remote --initial-user`
+            // run could not remove goes at the end, however the run went: it
+            // may be the only sudo this run had to do its work with
+            if let Err(error) = system::first_run_grant::clean_up(self.dry_run) {
+                warn!("{error:#}");
+            }
+        }
         generation.refresh_tracked().await;
         // while the operation lock is held, so a run that starts after this
         // one never has its record overwritten by this one's.
@@ -737,11 +745,6 @@ impl Bootstrap {
         // account's share of a part applies
         let as_user = system::bootstrap_user::BootstrapUser::from_env()?;
         let in_user_part = system::bootstrap_user::running_as_user();
-        if !in_user_part {
-            // before anything else changes: a sudo grant an interrupted
-            // `bootstrap remote --initial-user` run could not remove
-            system::first_run_grant::clean_up(self.dry_run)?;
-        }
         let part_flags = as_user::PartFlags {
             dry_run: self.dry_run,
             update: self.update,

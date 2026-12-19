@@ -430,6 +430,18 @@ pub(crate) async fn revoke(
         "{}: removed the first run's sudo grant ({GRANT_PATH})",
         host.name
     );
+    // the run's sudo came from the grant, so nothing so far shows the user
+    // has any of its own
+    if session
+        .output_async(&["sh", "-c", SUDO_CHECK_SCRIPT])
+        .await
+        .is_err()
+    {
+        warn!(
+            "{}: without the run's grant, {user} cannot sudo without a password, so later runs need --ask-sudo-password; to keep passwordless sudo, declare it, such as a NOPASSWD rule in [bootstrap.files.\"/etc/sudoers.d/90-{user}\"]",
+            host.name
+        );
+    }
     Ok(())
 }
 

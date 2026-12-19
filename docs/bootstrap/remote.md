@@ -110,8 +110,9 @@ mise then hands the host over in steps, and stops at the first one that fails:
 2. It connects as `root` and applies only
    [`[bootstrap.users]` and `[bootstrap.groups]`](/bootstrap/accounts.html) and
    [`[bootstrap.ssh.authorized_keys]`](/bootstrap/ssh.html#authorized-keys),
-   leaving out what they declare for `root` itself, since changing the account
-   this step runs as could cut it off. Nothing else is applied as `root`: no
+   leaving out what they declare for `root` itself, and any group declared
+   absent that `root` is in, since changing the account this step runs as
+   could cut it off. Nothing else is applied as `root`: no
    files, services, or firewall.
 3. Over a new connection, it checks that `ops` can log in, and that it can use
    sudo without a password. If `ops` has no such sudo yet, mise lets it sudo
@@ -120,7 +121,9 @@ mise then hands the host over in steps, and stops at the first one that fails:
    write, is left alone and stops the run.
 4. It runs the whole `mise bootstrap` as `ops`, then removes
    `/etc/sudoers.d/mise-first-run`. A sudo rule the configuration declares,
-   such as `/etc/sudoers.d/90-ops` above, is in place by then.
+   such as `/etc/sudoers.d/90-ops` above, is in place by then. mise then
+   checks that `ops` can still sudo without a password, and warns if not:
+   later runs would need `--ask-sudo-password`.
 
 If step 2 or 3 fails, nothing that could lock `root` out has run, and
 `root` can still log in: fix the configuration and run the command again.
@@ -128,8 +131,9 @@ If step 2 or 3 fails, nothing that could lock `root` out has run, and
 The grant lasts for one run only. mise removes it whenever the run stops
 after writing it: an error, a failed bootstrap in step 4, or an interrupt. If
 it cannot (the connection dropped, say), the run fails and says so, and the
-grant is removed the next time `mise bootstrap` runs on the host, before
-anything else, or kept and then removed by the next `--initial-user` run;
+grant is removed at the end of the next `mise bootstrap` run on the host,
+which may need its sudo until then, or kept and then removed by the next
+`--initial-user` run;
 `mise bootstrap status` there reports it until then. mise recognizes the grant
 by its whole content, a marker comment and one rule, and reports but never
 removes any other file at that path. Hand a host over from one machine at a

@@ -44,7 +44,7 @@ pub(super) struct BootstrapAccountsApply {
     #[usage(long, short)]
     yes: bool,
 
-    /// Skip this user's `[bootstrap.users]` entry; repeat for more. Groups are still applied, so a group declared absent can still drop the user from it
+    /// Leave this user as it is: its `[bootstrap.users]` entry, and any group declared absent that it is in; repeat for more
     #[usage(long, value_name = "USER")]
     except_user: Vec<String>,
 }
@@ -525,9 +525,7 @@ impl BootstrapAccountsApply {
     async fn run_inner(self) -> Result<()> {
         let config = Config::get().await?;
         let mut requests = system::accounts::requests_from_config(&config)?;
-        requests
-            .users
-            .retain(|user| !self.except_user.contains(&user.name));
+        requests.leave_users(&self.except_user);
         system::accounts::apply(&requests, self.dry_run, self.yes)?;
         Ok(())
     }

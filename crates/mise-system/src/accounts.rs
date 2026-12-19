@@ -85,6 +85,34 @@ pub struct AccountRequests {
     pub users: Vec<UserRequest>,
 }
 
+impl AccountRequests {
+    /// Leave these accounts as they are: their own entries, and any group
+    /// declared absent that one of them is in now, since removing it would
+    /// change that account's access too.
+    pub fn leave_users(&mut self, users: &[String]) {
+        if users.is_empty() {
+            return;
+        }
+        self.users.retain(|user| !users.contains(&user.name));
+        self.groups.retain(|group| {
+            group.state != AccountState::Absent
+                || !users.iter().any(|user| in_group(user, &group.name))
+        });
+    }
+}
+
+/// Whether `user` is in `group` now, as its primary group or a member.
+fn in_group(user: &str, group: &str) -> bool {
+    let Ok(Some(found)) = nix::unistd::Group::from_name(group) else {
+        return false;
+    };
+    found.mem.iter().any(|member| member == user)
+        || nix::unistd::User::from_name(user)
+            .ok()
+            .flatten()
+            .is_some_and(|account| account.gid == found.gid)
+}
+
 #[derive(Clone, Debug)]
 enum GroupInspection {
     Missing,

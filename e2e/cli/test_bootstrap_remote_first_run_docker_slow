@@ -146,6 +146,7 @@ assert_contains_text "$output" "failing on purpose"
 assert_contains_text "$output" "removed the first run's sudo grant (/etc/sudoers.d/mise-first-run)"
 assert_fail "docker exec $name test -e /etc/sudoers.d/mise-first-run"
 assert_fail "$ssh_to ops sudo -n true"
+assert_contains_text "$output" "without the run's grant, ops cannot sudo without a password"
 assert_succeed "$ssh_to root true"
 
 # A sudoers file someone else put at the grant's path is never replaced: the

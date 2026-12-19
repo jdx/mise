@@ -14,7 +14,7 @@ Create, update, or remove the configured Linux and macOS users and groups
 ## Flags
 - **`-n --dry-run`** — Show what would change without changing anything
 - **`-y --yes`** — Skip the confirmation prompt
-- **`--except-user <USER>`** — Skip this user's `[bootstrap.users]` entry; repeat for more. Groups are still applied, so a group declared absent can still drop the user from it
+- **`--except-user <USER>`** — Leave this user as it is: its `[bootstrap.users]` entry, and any group declared absent that it is in; repeat for more
 - **`-h --help`** — Print help
 
 <!-- generated reference navigation -->
