@@ -32,9 +32,12 @@ generated workflow can change between releases.
   the tools they describe.
 - **No hosted app.** The workflow runs in your repository with the token you
   give it. Nothing outside it reads your code or holds credentials for it.
-- **Release age by default.** `minimum_release_age` keeps a release out until
-  it is old enough, for tools and dependencies alike, with per-group and
-  per-package exceptions.
+- **Release age.** `minimum_release_age` under `[upgrade_prs]`, or on a group,
+  keeps a release out until it is old enough, for tools and dependencies
+  alike, with per-group and per-package exceptions. Without groups, the
+  [`minimum_release_age`](/configuration/settings.html#minimum_release_age)
+  setting covers tools, and dependency updates take the age from
+  `--minimum-release-age` on the workflow's `mise upgrade` command.
 
 ## Quick start
 

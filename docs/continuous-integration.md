@@ -84,9 +84,10 @@ mise generate github-action --write --task=ci
 
 ### Update pull requests {#update-pull-requests}
 
-`mise generate github-action --upgrade-pr` writes a scheduled workflow that
-opens pull requests to update the project's tools, lockfiles and dependencies,
-in place of Renovate or Dependabot. See
+`mise generate github-action --upgrade-pr` prints a scheduled workflow that
+opens pull requests to update the project's tools and lockfile, in place of
+Renovate or Dependabot. Add `--deps` to include project dependencies and
+`--write` to save the workflow. See
 [update pull requests](/dev-tools/upgrade-prs.html).
 
 ### Cache downloads, not installs {#trusted-cache}
