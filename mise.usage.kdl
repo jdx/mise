@@ -4567,8 +4567,8 @@ Values are quoted and escaped where needed so mise reads them back unchanged. To
         long_help #"""
 [experimental] Add a local flake's development shell to the environment
 
-FLAKE is a local directory with an optional #name, as for `mise flake
-develop`. Without a value, the nearest flake's default shell. Its
+FLAKE is a local directory with an optional #name, as for `mise nix
+dev`. Without a value, the nearest flake's default shell. Its
 stdenv setup runs once in a sandbox, and what it exports becomes a
 layer above the inherited environment and tools from global or parent
 configs, and below this project's tools and every [env]. The shell
@@ -4695,8 +4695,8 @@ SystemRoot and TEMP.
         long_help #"""
 [experimental] Add a local flake's development shell to the environment
 
-FLAKE is a local directory with an optional #name, as for `mise flake
-develop`. Without a value, the nearest flake's default shell. Its
+FLAKE is a local directory with an optional #name, as for `mise nix
+dev`. Without a value, the nearest flake's default shell. Its
 stdenv setup runs once in a sandbox, and what it exports becomes a
 layer above the inherited environment and tools from global or parent
 configs, and below this project's tools and every [env]. The shell
@@ -6217,7 +6217,7 @@ If you cannot identify it, leave it in place.
         example "mise nix dev --no-build -- cargo test" help="Use only inputs from the signed cache"
         example "mise nix dev --public-go-module github.com/pkg/errors@v0.9.1 -- go build" help="Allow one reviewed public Go module download"
     }
-    cmd eval help="[experimental] Resolve a package, app or development shell to its Nix store paths" {
+    cmd eval help="[experimental] Resolve a package, app or development shell to its Nix store paths" effect=read {
         long_help #"""
 [experimental] Resolve a package, app or development shell to its Nix store paths
 
@@ -6297,7 +6297,7 @@ A sandbox error stops the command without retrying it on the host.
     }
     cmd store subcommand_required=#true help="[experimental] Clean up and repair mise's Nix store, or set up /nix/store" effect=read {
         flag "-h --help" help="Print help" action=help builtin=#true
-        cmd gc help="[experimental] Reclaim unreferenced signed objects in mise-managed Nix stores" {
+        cmd gc help="[experimental] Reclaim unreferenced signed objects in mise-managed Nix stores" effect=destructive {
             long_help #"""
 [experimental] Reclaim unreferenced signed objects in mise-managed Nix stores
 
@@ -7702,8 +7702,8 @@ Set `task.timings = true` to show it by default.
         long_help #"""
 [experimental] Add a local flake's development shell to the environment
 
-FLAKE is a local directory with an optional #name, as for `mise flake
-develop`. Without a value, the nearest flake's default shell. Its
+FLAKE is a local directory with an optional #name, as for `mise nix
+dev`. Without a value, the nearest flake's default shell. Its
 stdenv setup runs once in a sandbox, and what it exports becomes a
 layer above the inherited environment and tools from global or parent
 configs, and below this project's tools and every [env]. The shell
@@ -9365,8 +9365,8 @@ Set `task.timings = true` to show it by default.
             long_help #"""
 [experimental] Add a local flake's development shell to the environment
 
-FLAKE is a local directory with an optional #name, as for `mise flake
-develop`. Without a value, the nearest flake's default shell. Its
+FLAKE is a local directory with an optional #name, as for `mise nix
+dev`. Without a value, the nearest flake's default shell. Its
 stdenv setup runs once in a sandbox, and what it exports becomes a
 layer above the inherited environment and tools from global or parent
 configs, and below this project's tools and every [env]. The shell

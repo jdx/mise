@@ -74,8 +74,8 @@ such as `/usr/bin/env node` or a `-c` command, finds those entries first. Set
 - **`--secrets-all`** — [experimental] Give the command every secret the project can inject, except file secrets
 - **`--flake[=FLAKE]`** — [experimental] Add a local flake's development shell to the environment
 
-  FLAKE is a local directory with an optional #name, as for `mise flake
-  develop`. Without a value, the nearest flake's default shell. Its
+  FLAKE is a local directory with an optional #name, as for `mise nix
+  dev`. Without a value, the nearest flake's default shell. Its
   stdenv setup runs once in a sandbox, and what it exports becomes a
   layer above the inherited environment and tools from global or parent
   configs, and below this project's tools and every [env]. The shell

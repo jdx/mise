@@ -6,6 +6,7 @@ description: "[experimental] Reclaim unreferenced signed objects in mise-managed
 # `mise nix store gc`
 
 - **Usage:** `mise nix store gc [-n --dry-run]`
+- **Effect:** destructive — may delete or irreversibly overwrite
 - **Source code:** [`src/cli/nix/store.rs`](https://github.com/jdx/mise/blob/main/src/cli/nix/store.rs)
 
 [experimental] Reclaim unreferenced signed objects in mise-managed Nix stores
