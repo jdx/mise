@@ -766,10 +766,25 @@ impl Bootstrap {
             let files = system::files::files_from_config(&config)?;
             system::files::preflight_templates(&config, &files, &secrets)?;
         }
+        // before system files are rendered, so a template that names the host renders once, with
+        // the new name, and so the rest of the run, its logs, and the services it starts see the
+        // machine's own name and timezone
+        if skip.contains(&BootstrapPart::Settings) {
+            debug!("bootstrap: host settings skipped");
+        } else if in_user_part {
+            debug!("bootstrap: host settings are applied by the root bootstrap");
+        } else {
+            let host = system::host_settings::from_config(&config)?;
+            if !host.is_empty() {
+                info!("bootstrap: host");
+                system::host_settings::apply(&host, self.dry_run)?;
+            }
+        }
+
         // a dry run changes nothing, so a template whose secret is unavailable
         // is reported as not inspected, as `mise bootstrap plan` does
         let mut not_inspected_files = vec![];
-        let mut managed_system_files = if !files_enabled {
+        let managed_system_files = if !files_enabled {
             None
         } else if self.dry_run {
             let (files, directories, unavailable) =
@@ -894,36 +909,6 @@ impl Bootstrap {
         let mut notified_services = system::services::ServiceNotifications::default();
         let mut dry_run_config_files = None;
         let mut post_packages_ran = false;
-
-        // first, so the rest of the run, its logs, and the services it starts see the machine's
-        // own name and timezone
-        if skip.contains(&BootstrapPart::Settings) {
-            debug!("bootstrap: host settings skipped");
-        } else if in_user_part {
-            debug!("bootstrap: host settings are applied by the root bootstrap");
-        } else {
-            let host = system::host_settings::from_config(&config)?;
-            if !host.is_empty() {
-                info!("bootstrap: host");
-                let changed = system::host_settings::apply(&host, self.dry_run)?;
-                // system files were rendered before the rename: render them again, so a
-                // template that names the host writes the new name
-                if !self.dry_run
-                    && managed_system_files.is_some()
-                    && changed.iter().any(|status| status.key == "hostname")
-                {
-                    let (files, directories) =
-                        system::managed_files::prepare_requests_from_config(&config, &secrets)?;
-                    system::managed_files::validate_account_principals(
-                        &files,
-                        &directories,
-                        configured_accounts.as_ref(),
-                        accounts_enabled,
-                    )?;
-                    managed_system_files = Some((files, directories));
-                }
-            }
-        }
 
         let allow_pending_accounts = if let Some(accounts) = managed_accounts {
             if accounts.groups.is_empty() && accounts.users.is_empty() {

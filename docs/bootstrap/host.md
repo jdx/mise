@@ -58,7 +58,7 @@ hostname alone: it does not copy a temporary running name into
 `/etc/hostname`, or on macOS over the computer's other names. The timezone is
 still set. Templates that run after the hostname changes, such as
 [system files](/bootstrap/files.html) and hooks, see the new name in
-`bootstrap.host.hostname`. A config root whose template leaves the hostname alone
+`bootstrap.host.hostname`, and so do those a dry run previews. A config root whose template leaves the hostname alone
 and another root that sets one are an error. A host's
 [`vars`](/bootstrap/remote.html#per-host-values) work too, such as
 <code v-pre>{{ bootstrap.host.vars.hostname | default(value=bootstrap.host.name) }}</code>.
@@ -91,7 +91,8 @@ mise replaces `/etc/hosts` with a new file, so a failed write leaves the old one
 in place. When `/etc/hosts` is a mount point, as in a container, or in a
 read-only `/etc`, mise writes it in place, and keeps the old content in
 `/etc/hosts.mise-bak`, or a temporary file, until the write succeeds. A backup
-left by an earlier failed write is kept as it is. mise does not write through a
+left by an earlier failed write is kept as it is, and the new one goes to
+`/etc/hosts.mise-bak.1` and so on. mise does not write through a
 link: when `/etc/hosts` is one and needs the new name, status reports the
 hostname as unknown and apply refuses before changing anything.
 

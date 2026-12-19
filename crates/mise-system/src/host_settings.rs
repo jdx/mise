@@ -382,7 +382,14 @@ pub fn apply(settings: &HostSettings, dry_run: bool) -> Result<Vec<KeyStatus>> {
             }
         }
     }
-    if dry_run || changed.is_empty() {
+    if dry_run {
+        // the rest of the dry run previews what the apply would render, with the new name
+        if let Some(hostname) = changed_settings(&changed).hostname {
+            crate::host_context::hostname_changed(&hostname);
+        }
+        return Ok(changed);
+    }
+    if changed.is_empty() {
         return Ok(changed);
     }
     write(&changed_settings(&changed))?;
@@ -866,12 +873,12 @@ fn replace_hosts(path: &Path, content: &str) -> Result<()> {
         });
     match (written, backup) {
         (Ok(()), backup) => {
-            if let Some((backup, true)) = backup {
+            if let Some(backup) = backup {
                 let _ = std::fs::remove_file(backup);
             }
             Ok(())
         }
-        (Err(err), Some((backup, _))) => Err(eyre!(
+        (Err(err), Some(backup)) => Err(eyre!(
             "cannot write {}: {err}; its previous content is in {}",
             path.display(),
             backup.display()
@@ -941,26 +948,32 @@ fn replace_by_rename(
     }
 }
 
-/// Keeps `old`, the content of `path`, in `hosts.mise-bak` next to it, or in a new temporary file
-/// when that directory cannot hold it, and whether this call made the copy. A copy an earlier
-/// failed write left is kept as it is: it holds the content from before that write.
+/// Keeps `old`, the content of `path`, in a new file next to it: `hosts.mise-bak`, or
+/// `hosts.mise-bak.<n>` when an earlier failed write left that one, which is kept as it is. A new
+/// temporary file holds it when that directory cannot.
 #[cfg(target_os = "linux")]
-fn keep_backup(path: &Path, old: &[u8]) -> Result<(std::path::PathBuf, bool)> {
+fn keep_backup(path: &Path, old: &[u8]) -> Result<std::path::PathBuf> {
     use std::io::Write;
-    let backup = path.with_file_name("hosts.mise-bak");
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&backup)
-    {
-        Ok(mut file) => {
-            if file.write_all(old).and_then(|()| file.sync_all()).is_ok() {
-                return Ok((backup, true));
+    for n in 0..100 {
+        let backup = match n {
+            0 => path.with_file_name("hosts.mise-bak"),
+            n => path.with_file_name(format!("hosts.mise-bak.{n}")),
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&backup)
+        {
+            Ok(mut file) => {
+                if file.write_all(old).and_then(|()| file.sync_all()).is_ok() {
+                    return Ok(backup);
+                }
+                let _ = std::fs::remove_file(&backup);
+                break;
             }
-            let _ = std::fs::remove_file(&backup);
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => break,
         }
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Ok((backup, false)),
-        Err(_) => {}
     }
     let mut temp = tempfile::Builder::new()
         .prefix("hosts.mise-bak-")
@@ -972,7 +985,7 @@ fn keep_backup(path: &Path, old: &[u8]) -> Result<(std::path::PathBuf, bool)> {
     let (_, backup) = temp
         .keep()
         .map_err(|err| eyre!("cannot keep a copy of {}: {}", path.display(), err.error))?;
-    Ok((backup, true))
+    Ok(backup)
 }
 
 #[cfg(test)]
@@ -1225,13 +1238,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let hosts = dir.path().join("hosts");
         std::fs::write(dir.path().join("hosts.mise-bak"), "original\n").unwrap();
-        let (backup, made) = keep_backup(&hosts, b"partial\n").unwrap();
-        assert!(!made);
-        assert_eq!(std::fs::read_to_string(backup).unwrap(), "original\n");
-        std::fs::remove_file(dir.path().join("hosts.mise-bak")).unwrap();
-        let (backup, made) = keep_backup(&hosts, b"current\n").unwrap();
-        assert!(made);
+        let backup = keep_backup(&hosts, b"current\n").unwrap();
+        assert_eq!(backup, dir.path().join("hosts.mise-bak.1"));
         assert_eq!(std::fs::read_to_string(backup).unwrap(), "current\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("hosts.mise-bak")).unwrap(),
+            "original\n"
+        );
     }
 
     #[cfg(target_os = "linux")]
