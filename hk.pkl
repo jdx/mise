@@ -117,18 +117,7 @@ local linters = new Mapping<String, Step> {
         }
     }
     // lints GitHub Actions workflows (jdx/arbitre, security and policy linter for workflows)
-    ["arbitre"] {
-        glob = List(".github/workflows/*.yml", ".github/workflows/*.yaml", ".github/actions/**/action.yml", ".github/actions/**/action.yaml", ".github/dependabot.yml", ".github/dependabot.yaml")
-        batch = true
-        check = new CommandSpec {
-          command = "arbitre {{ files }}"
-          effect = "read"
-        }
-        fix = new CommandSpec {
-          command = "arbitre --fix {{ files }}"
-          effect = "write"
-        }
-    }
+    ["arbitre"] = Builtins.arbitre
     // docs/public/llms.txt is built from each page's description and the sidebar, so
     // any docs edit can change it; CI fails when `mise run render` would.
     // Reads the committed docs/cli pages and cli_commands.ts, which the
