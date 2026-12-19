@@ -384,6 +384,26 @@ fn over_budget_or_unknown_state_cannot_authorize_automatic_deletion() -> Result<
 }
 
 #[test]
+fn automatic_budget_does_not_charge_store_object_contents() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    // GC hashes only the objects it may remove, so large objects, as
+    // directories or single files, no longer skip the automatic pass.
+    let directory = root.join("store/aaaa-tree");
+    fs::create_dir_all(&directory)?;
+    File::create_new(directory.join("blob"))?.set_len(1025 << 20)?;
+    File::create_new(root.join("store/bbbb-file"))?.set_len(1025 << 20)?;
+    assert!(automatic::within_budget(root, deadline)?);
+    // The root registry under the store is still signed metadata.
+    let registry = root.join("store/.mise-pkg-roots-v1");
+    fs::create_dir_all(&registry)?;
+    File::create_new(registry.join("proof"))?.set_len(513 << 10)?;
+    assert!(!automatic::within_budget(root, deadline)?);
+    Ok(())
+}
+
+#[test]
 fn custom_roots_and_opt_out_disable_automatic_collection() {
     let mut env = mise_util::testing::EnvVarGuard::new();
     env.remove("MISE_NIX_ROOT").remove("MISE_NIX_AUTO_GC");
