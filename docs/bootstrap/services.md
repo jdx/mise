@@ -349,11 +349,12 @@ last start of a `state = "running"` unit was skipped like this, by an unmet
 `Condition*=` setting or an `ExecCondition=` command that exited 1 to 254,
 mise does not start it again: status shows it as
 `inactive; enabled; skipped by its own condition (start condition unmet)` and
-not as drift. mise still enables and unmasks the unit if it needs to, without
-starting it, and starts it again only when a managed file that `notify`s it
-changes, because the change may be what the condition checks. A unit that
-failed an `Assert*=` check or exited with an error is still drift, and apply
-starts it again.
+not as drift. When the unit also needs enabling or unmasking, mise starts it
+after that: the `daemon-reload` that enabling runs makes systemd forget the
+skip, and starting it again records it, so the next status shows it settled. A
+managed file that `notify`s the unit also starts it again, because the change
+may be what the condition checks. A unit that failed an `Assert*=` check or
+exited with an error is still drift, and apply starts it again.
 
 ## Restart only when it is safe {#restart-when}
 

@@ -73,10 +73,6 @@ struct ServiceAction {
     dependency_changed: bool,
     notified: bool,
     active: bool,
-    /// The unit's last start was skipped by its own condition, so starting it
-    /// again would skip it again; see [`skipped_by_condition`].
-    #[serde(default)]
-    skipped: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -376,7 +372,6 @@ impl ServiceRequest {
                 dependency_changed,
                 notified,
                 active: self.is_active(),
-                skipped: self.is_skipped(),
             })),
             ResourceAction::Unknown if change.provides_unit && missing => Ok(Some(ServiceAction {
                 unit: self.unit.clone(),
@@ -388,7 +383,6 @@ impl ServiceRequest {
                 dependency_changed,
                 notified,
                 active: false,
-                skipped: false,
             })),
             ResourceAction::Unknown => bail!(
                 "refusing unsafe change to bootstrap service '{}'; inspect `mise bootstrap plan`",
@@ -421,16 +415,6 @@ impl ServiceRequest {
             &self.inspection,
             Some(ServiceInspection::Present { active_state, .. })
                 if matches!(active_state.as_str(), "active" | "reloading")
-        )
-    }
-
-    fn is_skipped(&self) -> bool {
-        matches!(
-            &self.inspection,
-            Some(ServiceInspection::Present {
-                skipped: Some(_),
-                ..
-            })
         )
     }
 
@@ -853,9 +837,6 @@ impl ServiceAction {
                 ServiceChangeAction::ReloadOrRestart => Some("reload-or-restart"),
                 ServiceChangeAction::None => None,
             },
-            // only a changed file the unit's condition may check starts it
-            // again, not enabling or unmasking it
-            ServiceState::Running if self.skipped && !self.notified => None,
             ServiceState::Running => Some("start"),
             // rejected for system services by `compose_system_declarations`
             ServiceState::Absent => Some("stop"),
@@ -1090,7 +1071,6 @@ mod tests {
             dependency_changed: false,
             notified: false,
             active: false,
-            skipped: false,
         };
         apply_actions_with(&systemctl, &[action], true).unwrap();
         let calls = std::fs::read_to_string(&log).unwrap();
@@ -1318,7 +1298,6 @@ mod tests {
             dependency_changed: false,
             notified: false,
             active: false,
-            skipped: false,
         };
         assert_eq!(
             masked.commands(),
@@ -1338,7 +1317,6 @@ mod tests {
             dependency_changed: false,
             notified: false,
             active: false,
-            skipped: false,
         };
         assert_eq!(
             running.commands(),
@@ -1650,13 +1628,16 @@ mod tests {
              NeedDaemonReload=no\n",
         );
         assert_eq!(request.plan().action, ResourceAction::Update);
-        // enabling it does not start it again
+        // and enabling it starts it too: the `daemon-reload` that enabling
+        // runs loads a unit nothing referenced afresh and forgets the skip, so
+        // only starting it again (and skipping it again) lets it settle
         let action = request.action(ServiceChange::default()).unwrap().unwrap();
         assert_eq!(
             action.commands(),
             vec![
                 vec!["unmask".to_string(), "example.service".to_string()],
                 vec!["enable".to_string(), "example.service".to_string()],
+                vec!["start".to_string(), "example.service".to_string()],
             ]
         );
 
