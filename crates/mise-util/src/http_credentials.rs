@@ -61,7 +61,8 @@ fn resolve(key: &str, credential: &HttpCredential, host: &str, url: &Url) -> Opt
         return from_command(key, credential, &output, url);
     }
     if credential.git_credentials
-        && let Some(git) = tokens::get_git_credential("http", host, Some(url))
+        && let Some(git) =
+            tokens::get_git_credential("http", host, Some(url), url_username(url).as_deref())
     {
         return match credential.scheme.unwrap_or(HttpCredentialScheme::Basic) {
             HttpCredentialScheme::Bearer => bearer(key, &git.password),
@@ -75,6 +76,16 @@ fn resolve(key: &str, credential: &HttpCredential, host: &str, url: &Url) -> Opt
         };
     }
     None
+}
+
+/// The user name a URL names (`https://bob@host/`), decoded, which Git is asked for.
+fn url_username(url: &Url) -> Option<String> {
+    if url.username().is_empty() {
+        return None;
+    }
+    urlencoding::decode(url.username())
+        .ok()
+        .map(|name| name.into_owned())
 }
 
 fn from_command(
@@ -116,7 +127,6 @@ fn bearer(key: &str, token: &str) -> Option<HeaderValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use confique::Layer as _;
 
     fn entries() -> IndexMap<String, HttpCredential> {
         let command = |c: &str| HttpCredential {
@@ -156,6 +166,13 @@ mod tests {
         assert!(find_entry(&entries, "notmirror.example.com", Some(443)).is_none());
         assert!(find_entry(&entries, "mirror.example.com.evil.test", Some(443)).is_none());
     }
+}
+
+/// The tests that run a shell command, which the Windows shell cannot run in this form.
+#[cfg(all(test, unix))]
+mod command_tests {
+    use super::*;
+    use confique::Layer as _;
 
     fn header(url: &str) -> Option<String> {
         crate::http::netrc_headers(&Url::parse(url).unwrap())
@@ -277,6 +294,43 @@ mod tests {
         with_credentials(&[("cmd-denied.example.com", command("printf tok"))], || {
             crate::untrusted_hosts::deny_netrc_for_url("https://cmd-denied.example.com/x");
             assert_eq!(header("https://cmd-denied.example.com/x"), None);
+        });
+    }
+
+    #[test]
+    fn a_same_host_port_rewrite_takes_the_entry_for_the_new_port() {
+        with_credentials(
+            &[("port-rewrite.example.com:8443", command("printf tok"))],
+            || {
+                let original = Url::parse("https://port-rewrite.example.com/f").unwrap();
+                let rewritten = Url::parse("https://port-rewrite.example.com:8443/f").unwrap();
+                let rewrite = |url: &Url| {
+                    crate::http::with_netrc_fallback(
+                        reqwest::header::HeaderMap::new(),
+                        &original,
+                        url,
+                    )
+                    .unwrap()
+                    .get(reqwest::header::AUTHORIZATION)
+                    .map(|value| value.to_str().unwrap().to_string())
+                };
+                assert_eq!(rewrite(&rewritten).as_deref(), Some("Bearer tok"));
+                // the original port has no entry, and nothing is carried over from it
+                assert_eq!(rewrite(&original), None);
+            },
+        );
+    }
+
+    #[test]
+    fn a_basic_header_is_marked_sensitive() {
+        let basic = HttpCredential {
+            scheme: Some(HttpCredentialScheme::Basic),
+            ..command("printf alice:pw")
+        };
+        with_credentials(&[("sensitive.example.com", basic)], || {
+            let headers =
+                crate::http::netrc_headers(&Url::parse("https://sensitive.example.com/").unwrap());
+            assert!(headers[reqwest::header::AUTHORIZATION].is_sensitive());
         });
     }
 }

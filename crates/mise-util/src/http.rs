@@ -4177,6 +4177,26 @@ pub fn clear_cross_host_credentials(headers: &mut HeaderMap, original_url: &Url,
 /// added where netrc applies ([`replacement_netrc_credentials`]). For
 /// [`Client`] and for a library that drives a client of its own.
 pub fn with_netrc_fallback(headers: HeaderMap, original_url: &Url, url: &Url) -> Result<HeaderMap> {
+    // Another port of the same host is another server, which takes no netrc login (netrc names
+    // a host). An `http.credentials` entry can name the port, though, and one the operator
+    // wrote for this destination is the credential for it, as for a rewrite to another host.
+    if url.host() == original_url.host() && !same_server(original_url, url) {
+        let configured = if crate::untrusted_hosts::netrc_denied(url) {
+            HeaderMap::new()
+        } else {
+            let mut configured = HeaderMap::new();
+            if let Some(value) = crate::http_credentials::authorization(url) {
+                configured.insert(AUTHORIZATION, value);
+            }
+            configured
+        };
+        return Ok(apply_netrc_credentials(
+            headers,
+            original_url,
+            url,
+            configured,
+        ));
+    }
     // In safe mode a project tool gets netrc credentials only on a host that
     // an operator's replacement rule sent the request to.
     let netrc = || {
@@ -4313,6 +4333,11 @@ pub fn rewritten_request_netrc_headers(request: &Url, named: &Url) -> HeaderMap 
     apply_url_replacements(&mut mirror);
     if mirror.host() != named.host() && request.origin() == mirror.origin() {
         replacement_netrc_headers(request)
+    } else if named.scheme() == "https" && request.scheme() == "http" {
+        // A redirect from an HTTPS download to HTTP: the server chose that, so no credential
+        // follows it, as the shared client refuses to send one there. Only an operator's own
+        // replacement (above) may move a request to a plain HTTP mirror.
+        HeaderMap::new()
     } else {
         netrc_headers(request)
     }
@@ -4352,7 +4377,10 @@ pub(crate) fn netrc_authorization(url: &Url, login: &str, password: &str) -> Opt
         return None;
     }
     let credentials = BASE64_STANDARD.encode(format!("{login}:{password}"));
-    HeaderValue::from_str(&format!("Basic {credentials}")).ok()
+    let mut value = HeaderValue::from_str(&format!("Basic {credentials}")).ok()?;
+    // Debug output of the request must not show a login that base64 only encodes.
+    value.set_sensitive(true);
+    Some(value)
 }
 
 /// Resolve the `rel="next"` target of a `Link` header against the URL it came from.

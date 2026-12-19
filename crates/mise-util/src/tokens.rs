@@ -16,14 +16,39 @@ use crate::file::path_env_without_shims;
 /// preserve host-aware lookups (so different GitHub Enterprise instances
 /// still spawn their own helper). Callers are responsible for not walking
 /// equivalent hosts (e.g. `github.com` and `api.github.com`) on this path.
-static CREDENTIAL_COMMAND_CACHE: Lazy<std::sync::Mutex<HashMap<String, Option<String>>>> =
-    Lazy::new(Default::default);
+static CREDENTIAL_COMMAND_CACHE: Lazy<KeyedCache<Option<String>>> = Lazy::new(Default::default);
 
 /// Cache for tokens obtained from `git credential fill`.
 /// Key format is `{provider}:{protocol}://{host}`, so providers do not collide
 /// and the origins Git tells apart stay apart.
-static GIT_CREDENTIAL_CACHE: Lazy<std::sync::Mutex<HashMap<String, Option<GitCredential>>>> =
-    Lazy::new(Default::default);
+static GIT_CREDENTIAL_CACHE: Lazy<KeyedCache<Option<GitCredential>>> = Lazy::new(Default::default);
+
+/// Results kept per key for the life of the process. A key's helper runs under that key's own
+/// lock, not one shared by every key, so a helper that stalls (a locked keychain, a prompt)
+/// holds up only requests for the same entry and not another host's credential lookup.
+struct KeyedCache<T>(
+    std::sync::Mutex<HashMap<String, std::sync::Arc<std::sync::Mutex<Option<T>>>>>,
+);
+
+impl<T> Default for KeyedCache<T> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+
+impl<T: Clone> KeyedCache<T> {
+    fn get_or_compute(&self, key: &str, compute: impl FnOnce() -> T) -> T {
+        let slot = self
+            .0
+            .lock()
+            .expect("credential cache mutex poisoned")
+            .entry(key.to_string())
+            .or_default()
+            .clone();
+        let mut slot = slot.lock().expect("credential cache entry poisoned");
+        slot.get_or_insert_with(compute).clone()
+    }
+}
 
 /// What `git credential fill` returned for a host.
 #[derive(Clone)]
@@ -105,18 +130,13 @@ pub fn get_credential_command_token(provider: &str, cmd: &str, host: &str) -> Op
         );
     }
 
-    let cache_key = format!("{provider}:{host}");
-    let mut cache = CREDENTIAL_COMMAND_CACHE
-        .lock()
-        .expect("CREDENTIAL_COMMAND_CACHE mutex poisoned");
-    if let Some(token) = cache.get(&cache_key) {
-        return token.clone();
-    }
+    CREDENTIAL_COMMAND_CACHE.get_or_compute(&format!("{provider}:{host}"), || {
+        run_credential_command(provider, cmd, host)
+    })
+}
 
-    let Some(mut command) = credential_command_process(provider, cmd, host) else {
-        cache.insert(cache_key, None);
-        return None;
-    };
+fn run_credential_command(provider: &str, cmd: &str, host: &str) -> Option<String> {
+    let mut command = credential_command_process(provider, cmd, host)?;
     let result = command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -146,7 +166,6 @@ pub fn get_credential_command_token(provider: &str, cmd: &str, host: &str) -> Op
             "not found"
         }
     );
-    cache.insert(cache_key, result.clone());
     result
 }
 
@@ -291,28 +310,46 @@ pub fn get_git_credential_token(
     host: &str,
     url: Option<&url::Url>,
 ) -> Option<String> {
-    get_git_credential(provider, host, url).map(|credential| credential.password)
+    get_git_credential(provider, host, url, None).map(|credential| credential.password)
 }
 
 /// [`get_git_credential_token`] with the user name Git returned too, for
-/// callers that send HTTP Basic authentication.
+/// callers that send HTTP Basic authentication. `username` is the account a
+/// URL names (`https://bob@host/`), which Git is asked for rather than the
+/// host's default one.
 pub fn get_git_credential(
     provider: &str,
     host: &str,
     url: Option<&url::Url>,
+    username: Option<&str>,
 ) -> Option<GitCredential> {
+    // The user name is written into a line of Git's input, so one with a line break would add
+    // fields of its own.
+    if username.is_some_and(|name| name.contains(['\n', '\r', '\0'])) {
+        return None;
+    }
     let protocol = url.map_or("https", |url| url.scheme());
     let host = credential_host(host, url.and_then(|url| url.port()));
-    let cache_key = format!("{provider}:{protocol}://{host}");
-    let mut cache = GIT_CREDENTIAL_CACHE
-        .lock()
-        .expect("GIT_CREDENTIAL_CACHE mutex poisoned");
-    if let Some(token) = cache.get(&cache_key) {
-        return token.clone();
-    }
+    let cache_key = match username {
+        Some(name) => format!("{provider}:{protocol}://{name}@{host}"),
+        None => format!("{provider}:{protocol}://{host}"),
+    };
+    GIT_CREDENTIAL_CACHE.get_or_compute(&cache_key, || {
+        run_git_credential_fill(provider, protocol, &host, username)
+    })
+}
 
+fn run_git_credential_fill(
+    provider: &str,
+    protocol: &str,
+    host: &str,
+    username: Option<&str>,
+) -> Option<GitCredential> {
     let path_without_shims = path_env_without_shims();
-    let input = format!("protocol={protocol}\nhost={host}\n\n");
+    let input = match username {
+        Some(name) => format!("protocol={protocol}\nhost={host}\nusername={name}\n\n"),
+        None => format!("protocol={protocol}\nhost={host}\n\n"),
+    };
     let mut command = std::process::Command::new("git");
     command
         .args(["credential", "fill"])
@@ -339,11 +376,11 @@ pub fn get_git_credential(
                 .lines()
                 .find_map(|line| line.strip_prefix(name))
                 .map(str::to_string)
-                .filter(|s| !s.is_empty())
         };
         Some(GitCredential {
+            // An empty user name is the answer for a helper that stores a bare token.
             username: field("username="),
-            password: field("password=")?,
+            password: field("password=").filter(|password| !password.is_empty())?,
         })
     });
 
@@ -355,7 +392,6 @@ pub fn get_git_credential(
             "not found"
         }
     );
-    cache.insert(cache_key, result.clone());
     result
 }
 
@@ -475,6 +511,46 @@ pub fn first_existing_file(candidates: Vec<PathBuf>, fallback: PathBuf) -> PathB
 
 #[cfg(test)]
 mod tests {
+    /// A helper that stalls holds up its own key and no other.
+    #[test]
+    fn a_stalled_helper_does_not_block_another_key() {
+        use std::sync::mpsc;
+        let cache: std::sync::Arc<KeyedCache<String>> = Default::default();
+        let (started, started_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let slow = {
+            let cache = cache.clone();
+            std::thread::spawn(move || {
+                cache.get_or_compute("slow", || {
+                    started.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    "slow-result".to_string()
+                })
+            })
+        };
+        started_rx.recv().unwrap();
+        // the other key answers while "slow" is still running, and a repeat is cached
+        assert_eq!(
+            cache.get_or_compute("fast", || "fast-result".into()),
+            "fast-result"
+        );
+        assert_eq!(
+            cache.get_or_compute("fast", || unreachable!()),
+            "fast-result"
+        );
+        release.send(()).unwrap();
+        assert_eq!(slow.join().unwrap(), "slow-result");
+        assert_eq!(
+            cache.get_or_compute("slow", || unreachable!()),
+            "slow-result"
+        );
+    }
+
+    #[test]
+    fn a_git_user_name_with_a_line_break_is_refused() {
+        assert!(get_git_credential("test", "example.com", None, Some("bob\nhost=evil")).is_none());
+    }
+
     use super::*;
 
     #[test]
