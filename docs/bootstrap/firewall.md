@@ -108,9 +108,13 @@ enables the firewall also enables and starts that unit, so
 `systemctl is-active` on it says whether the rules are loaded and they load
 again after a reboot. Starting it leaves no gap: the nftables unit loads the
 same ruleset again in one transaction, and the others do nothing while their
-rules are loaded. `state = "disabled"` stops and disables the
-nftables unit; mise leaves `firewalld.service` and `ufw.service` running, and
-enabled or not as it found them.
+rules are loaded. mise writes the nftables rules file only after it has
+loaded those rules, so a reload never loads rules an apply did not finish
+loading, and two applies at once take turns. `state = "disabled"` stops and
+disables the nftables unit; mise leaves `firewalld.service` and `ufw.service`
+running, and enabled or not as it found them. If an apply had to enable one of
+those two for boot, `state = "absent"` or a switch to another backend disables
+it again once mise's rules are gone.
 
 `mise bootstrap firewall status` shows the unit's state after the backend,
 for example `enabled via nftables; mise-bootstrap-firewall.service active,
@@ -119,8 +123,11 @@ and the next apply fixes it. Only `enabled` counts as starting at boot:
 `enabled-runtime` ends at the next reboot, so an apply enables the unit for
 good. A masked unit also counts as drift, and the apply fails to enable it
 rather than skipping it; unmask it with `systemctl unmask`. With
-`state = "absent"`, a `mise-bootstrap-firewall.service` that an earlier apply
-left behind is disabled and deleted, so it cannot load the rules again at boot.
+`state = "absent"`, a `mise-bootstrap-firewall.service`, rules file or table
+that an earlier apply left behind is disabled and deleted, whichever backend is
+in use now, so it cannot load the rules again at boot. When the old backend's
+rules are gone but its unit cannot be stopped, a switch to another backend
+still goes ahead once the unit and rules files are deleted, and warns.
 
 The nftables backend neither needs nor starts the distribution's
 `nftables.service`, which is disabled by default on Ubuntu and Debian. If you
