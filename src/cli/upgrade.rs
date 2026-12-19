@@ -964,12 +964,12 @@ impl Upgrade {
                 .iter()
                 .any(|tool| tool.ba.short == o.tool_version.ba().short)
         };
-        // A tool with several versions, or one only a daemon or no config file
-        // asks for, gets no requirement written, as below.
+        // A tool with several versions, or one that only a daemon, an
+        // idiomatic version file or no config file asks for, gets no
+        // requirement written, as below.
         let writes_requirement = |o: &OutdatedInfo| {
             o.bump.is_some()
-                && o.source.path().is_some()
-                && !o.source.is_mise_toml_daemon()
+                && writable_source(&o.source)
                 && !ts.versions.iter().any(|(ba, tvl)| {
                     ba.short == o.tool_version.ba().short && tvl.requests.len() > 1
                 })
@@ -1074,11 +1074,18 @@ impl Upgrade {
         // With pin, such an update stays only for a tool whose requirement
         // the pin changes: one it cannot pin is the other group's.
         if pin {
+            explicit_config_bumps.retain(|bump| {
+                writable_source(bump.configured.source())
+                    || !self
+                        .requirement_only
+                        .iter()
+                        .any(|tool| tool.ba.short == bump.request.ba().short)
+            });
             outdated.retain(|o| {
                 writes_requirement(o)
                     || !requirement_only(o)
                     || explicit_config_bumps.iter().any(|bump| {
-                        backend_args_match(o.tool_version.ba(), bump.request.ba())
+                        bump.request.ba().short == o.tool_version.ba().short
                             && o.tool_version.request.version() == bump.request.version()
                     })
             });
@@ -2449,6 +2456,16 @@ fn backend_matches(backends: &HashSet<String>, ba: &BackendArg) -> bool {
         || backends.contains(&ba.tool_name)
         || backends.contains(&ba.full())
         || backends.contains(&ba.full_without_opts())
+}
+
+/// Whether `upgrade` can write a new requirement where `source` holds one:
+/// `mise.toml` and `.tool-versions`, but not a daemon, an idiomatic version
+/// file, a tool stub, or no file at all.
+fn writable_source(source: &ToolSource) -> bool {
+    matches!(
+        source,
+        ToolSource::MiseToml(_) | ToolSource::ToolVersions(_)
+    )
 }
 
 fn backend_args_match(left: &BackendArg, right: &BackendArg) -> bool {
