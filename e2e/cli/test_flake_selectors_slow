@@ -35,12 +35,13 @@ export MISE_TRUSTED_CONFIG_PATHS=/nonexistent MISE_YES=0
 assert_fail_contains "mise x --flake -- printenv MIXED </dev/null" "untrusted flake project"
 assert_fail_contains "mise x --flake -- printenv MIXED </dev/null" "mise trust"
 # On a terminal mise asks, and yes trusts the project as `mise trust` does.
+# The assertions run in a new shell, so the command is spelled out.
 if [[ $MISE_PLATFORM_OS == linux ]]; then
-  tty_run() { printf 'y\n' | script -qec "$1" /dev/null; }
+  on_tty="script -qec 'mise x --flake -- printenv MIXED' /dev/null"
 else
-  tty_run() { printf 'y\n' | script -q /dev/null sh -c "$1"; }
+  on_tty="script -q /dev/null mise x --flake -- printenv MIXED"
 fi
-assert_contains "tty_run 'mise x --flake -- printenv MIXED'" "flake"
+assert_contains "printf 'y\n' | $on_tty" "flake"
 assert "mise x --flake -- printenv MIXED </dev/null" "flake"
 export MISE_YES=1
 
