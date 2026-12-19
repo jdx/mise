@@ -59,6 +59,13 @@ fn send(
         )));
     }
     let parsed = reqwest::Url::parse(url).map_err(io::Error::other)?;
+    #[cfg(debug_assertions)]
+    if headers.is_empty()
+        && body.is_none()
+        && let Some(served) = fixture(&parsed)
+    {
+        return served;
+    }
     // Module names reach the Go proxy only through reviewed approvals.
     if super::runtime::is_go_proxy(&parsed) {
         return Err(io::Error::other(format!(
@@ -86,6 +93,26 @@ fn send(
         return Err(io::Error::other(format!("unexpected Git request to {url}")));
     }
     install::send(inputs::upload_pack(client, url, headers, body)?)
+}
+
+/// Debug builds only: serve `https://fixture.invalid/<name>` from the file
+/// `<name>` in `MISE_NIX_FETCH_FIXTURES`, so end-to-end tests fetch, record
+/// and replay without a network. Offline mode still refuses first. The
+/// `.invalid` name never resolves, and release builds have no such path.
+#[cfg(debug_assertions)]
+fn fixture(url: &reqwest::Url) -> Option<io::Result<Box<dyn Read>>> {
+    if url.scheme() != "https" || url.host_str() != Some("fixture.invalid") {
+        return None;
+    }
+    let dir = std::env::var_os("MISE_NIX_FETCH_FIXTURES")?;
+    let name = url
+        .path()
+        .strip_prefix('/')
+        .filter(|name| !name.is_empty() && !name.contains('/') && !name.starts_with('.'))?;
+    Some(
+        std::fs::File::open(std::path::Path::new(&dir).join(name))
+            .map(|file| Box::new(file) as Box<dyn Read>),
+    )
 }
 
 /// A client for URLs chosen by evaluated code. Every name resolves only to
