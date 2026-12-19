@@ -305,10 +305,6 @@ impl Session<'_> {
         .into())
     }
 
-    /// Substitute what the signed cache has, then fetch and build the rest of
-    /// the shell's inputs in the sandbox (Bubblewrap on Linux, Seatbelt on
-    /// macOS), once. Later runs restore the pinned
-    /// receipt and recheck every object offline without running a builder.
     /// Whether an earlier local build of this shell is pinned. An unreadable
     /// pin counts as none here: the signed cache can still supply the shell.
     fn local_pinned(&self) -> bool {
@@ -344,6 +340,10 @@ impl Session<'_> {
             .map(Some)
     }
 
+    /// Substitute what the signed cache has, then fetch and build the rest of
+    /// the shell's inputs in the sandbox (Bubblewrap on Linux, Seatbelt on
+    /// macOS), once. Later runs restore the pinned
+    /// receipt and recheck every object offline without running a builder.
     fn local_plan<R: Read>(
         &self,
         client: &Client,
