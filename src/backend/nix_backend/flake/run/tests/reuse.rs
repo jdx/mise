@@ -1,5 +1,5 @@
 use super::*;
-use std::os::unix::fs::{MetadataExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
 #[test]
 fn only_builds_reuse_a_signed_output() -> Result<()> {
