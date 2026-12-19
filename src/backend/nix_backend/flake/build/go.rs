@@ -495,4 +495,22 @@ mod tests {
         assert!(Approvals::for_develop(&snapshot, &none)?.is_none());
         Ok(())
     }
+
+    #[test]
+    fn single_element_module_paths_are_approvable() -> Result<()> {
+        // Module paths such as go4.org have no slash. They are valid and
+        // common in go.sum, so both approval forms must accept them.
+        let version = "go4.org@v0.0.0-20230225012048-214862532bf5";
+        let approvals = Approvals::new(&[version.into()], None)?.unwrap();
+        let forbidden = |_: &str| -> io::Result<io::Empty> { panic!("unapproved request") };
+        let mut downloads = approvals.downloads();
+        let url = "https://proxy.golang.org/go4.org/@v/v0.0.0-20230225012048-214862532bf5.zip";
+        assert!(
+            downloads
+                .request(&url.replace("go4", "go5"), forbidden)
+                .is_err()
+        );
+        downloads.request(url, |_| Ok(&b"ZIP"[..]))?;
+        Ok(())
+    }
 }

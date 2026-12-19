@@ -581,7 +581,8 @@ fn local_shell_downloads_an_approved_go_module_and_replays_offline() -> Result<(
         .tempdir()?;
     let data = pins.path().canonicalize()?;
     let input_cache = super::super::cache::Cache::new(root.join("inputs"))?;
-    let fetched = super::super::fetches::locked(&input_cache, true);
+    let fetched =
+        super::super::fetches::locked(&input_cache, super::super::fetches::Mode::new(true, true));
     let mut approved = go::Approvals::new(&["example.org/Lib@v1.2.3".into()], None)?.unwrap();
     approved.fixture = Some(go_module_zip);
     let mut revoked = go::Approvals::new(&["example.org/Lib@v1.2.4".into()], None)?.unwrap();
