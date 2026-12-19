@@ -1,6 +1,7 @@
 //! Only the explicit command line can allow a generated input. Shell
 //! setup, dependency builders and arbitrary download URLs stay disabled.
 use super::super::roots::NixRoot;
+use super::fetches::Fetches;
 use super::generation::Entry;
 use super::runtime::Runtime;
 use super::{Settings, SettingsExt, dirs, output, runtime};
@@ -20,7 +21,7 @@ pub(super) fn realize(
     snapshot: &LocalFlake,
     approvals: &[String],
     producer: &FlakeClosure,
-    trees: Option<&ShallowGitSources<'_>>,
+    (trees, fetched): (Option<&ShallowGitSources<'_>>, &Fetches<'_>),
 ) -> Result<(String, SourceSnapshot), BuildError> {
     let offline = Settings::get().offline();
     let prepare = || -> Result<_> {
@@ -30,7 +31,7 @@ pub(super) fn realize(
             project,
             snapshot,
             (&dirs::DATA, root.path()),
-            &Client::default(),
+            (&Client::default(), fetched),
             offline,
             runtime::transport(),
         )
@@ -78,7 +79,7 @@ impl<'a> Generator<'a> {
         project: &Path,
         snapshot: &LocalFlake,
         (data, path): (&Path, &Path),
-        client: &Client,
+        (client, fetched): (&Client, &Fetches<'_>),
         offline: bool,
         mut fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<(String, SourceSnapshot)> {
@@ -114,11 +115,18 @@ impl<'a> Generator<'a> {
                 receipt.store_path() == logical,
                 "incorrect generated input receipt"
             );
+            let dirs = (store.as_path(), builds.as_path());
             let source = match trees {
-                Some(trees) => {
-                    trees.replay_source(&receipt, snapshot, producer, client, (&store, &builds))?
+                Some(trees) => trees.replay_source_with_fetches(
+                    &receipt,
+                    snapshot,
+                    producer,
+                    client,
+                    (dirs, fetched),
+                )?,
+                None => {
+                    receipt.replay_source_with_fetches(snapshot, producer, client, dirs, fetched)?
                 }
-                None => receipt.replay_source(snapshot, producer, client, &store, &builds)?,
             };
             return Ok((logical.to_owned(), source));
         }
@@ -134,11 +142,18 @@ impl<'a> Generator<'a> {
                 e
             })
         };
+        let dirs = (store.as_path(), builds.as_path());
         let recorded = match trees {
-            Some(trees) => {
-                trees.plan_source(snapshot, producer, client, (&store, &builds), cache)?
-            }
-            None => RecordedPlan::for_source(snapshot, producer, client, &store, &builds, cache)?,
+            Some(trees) => trees.plan_source_with_fetches(
+                snapshot,
+                producer,
+                client,
+                (dirs, fetched),
+                cache,
+            )?,
+            None => RecordedPlan::for_source_with_fetches(
+                snapshot, producer, client, dirs, fetched, cache,
+            )?,
         };
         let plan = recorded.plan();
         ensure!(

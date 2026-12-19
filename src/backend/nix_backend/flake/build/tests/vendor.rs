@@ -162,6 +162,7 @@ fn reject_mismatched_vendor_tool_or_modules_before_cache_access() -> Result<()> 
             project: project.path(),
             data: project.path(),
             go: approvals.as_ref(),
+            fetched: crate::backend::nix_backend::flake::fetches::none(),
         };
         assert!(
             realize(
@@ -247,6 +248,7 @@ echo 'module example.org/demo' > "$4/modules.txt"
         project: project.path(),
         data: data.path(),
         go: Some(&approvals),
+        fetched: crate::backend::nix_backend::flake::fetches::none(),
     };
     let key = mise_pkg::narinfo_path(&closure.derivations[&drv].outputs["out"]).unwrap();
     let (dir, hit) = output::stage(

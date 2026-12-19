@@ -1,0 +1,380 @@
+//! Downloads for sources that evaluated flake code locks itself
+//! (`fetchTarball`, `fetchTree`), as pure Nix allows. The code chooses the
+//! URL, so the transport is the boundary: HTTPS only, no credentials, no
+//! ambient proxy, and no private network destination, also after a
+//! redirect. mise-pkg checks every archive against its pinned hash.
+use super::super::install;
+use super::cache::Cache;
+use super::inputs;
+use mise_pkg_nix_build::{LockedFetchPolicy, LockedFetches, Request};
+use std::io::{self, Read};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+/// A boxed sender, so every caller names one [LockedFetches] type.
+pub(super) type Sender = Box<dyn FnMut(&Request<'_>) -> io::Result<Box<dyn Read>> + Send>;
+
+/// The trees one resolution fetched, kept for planning its local builds.
+pub(super) type Fetches<'a> = LockedFetches<'a, Sender>;
+
+/// The fetcher for one resolution. Cached fetches replay offline.
+pub(super) fn locked(cache: &Cache, offline: bool) -> Fetches<'_> {
+    LockedFetches::new(
+        cache,
+        LockedFetchPolicy::default(),
+        Box::new(sender(offline)),
+    )
+}
+
+/// Offline fetches with nothing cached, for tests that evaluate nothing
+/// that fetches. Leaked so it can outlive any fixture.
+// Only the build and import tests use it, which run on x86_64 Linux.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(super) fn none() -> &'static Fetches<'static> {
+    let cache = Box::leak(Box::new(Cache::missing()));
+    Box::leak(Box::new(locked(cache, true)))
+}
+
+fn sender(offline: bool) -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>> {
+    let mut transport = Transport::new(offline);
+    move |request| transport.send(request.url, request.headers, request.body)
+}
+
+/// mise-pkg evaluates, and so calls this, on a thread of its own. Keep the
+/// runtime mise built the fetcher on, since downloads block on it.
+struct Transport {
+    client: Option<reqwest::Client>,
+    offline: bool,
+    runtime: Option<tokio::runtime::Handle>,
+}
+
+impl Transport {
+    fn new(offline: bool) -> Self {
+        Self {
+            client: None,
+            offline,
+            runtime: tokio::runtime::Handle::try_current().ok(),
+        }
+    }
+
+    fn send(
+        &mut self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> io::Result<Box<dyn Read>> {
+        let _runtime = self.runtime.as_ref().map(tokio::runtime::Handle::enter);
+        send(&mut self.client, self.offline, url, headers, body)
+    }
+}
+
+fn send(
+    client: &mut Option<reqwest::Client>,
+    offline: bool,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> io::Result<Box<dyn Read>> {
+    if offline {
+        return Err(io::Error::other(format!(
+            "fetching {url} for flake evaluation is disabled in offline mode"
+        )));
+    }
+    let parsed = reqwest::Url::parse(url).map_err(io::Error::other)?;
+    #[cfg(debug_assertions)]
+    if headers.is_empty()
+        && body.is_none()
+        && let Some(served) = fixture(&parsed)
+    {
+        return served;
+    }
+    // Module names reach the Go proxy only through reviewed approvals.
+    if super::runtime::is_go_proxy(&parsed) {
+        return Err(io::Error::other(format!(
+            "{url} needs a reviewed public Go module approval"
+        )));
+    }
+    check_destination(&parsed).map_err(io::Error::other)?;
+    let client = match client.as_ref() {
+        Some(client) => client,
+        None => client.insert(guarded_client()?),
+    };
+    if headers.is_empty() && body.is_none() {
+        return install::send(client.get(parsed));
+    }
+    // Git smart HTTP: only the two read-only upload-pack endpoints, with
+    // the protocol headers mise-pkg sets.
+    let endpoint = match body {
+        None => {
+            parsed.path().ends_with("/info/refs")
+                && parsed.query() == Some("service=git-upload-pack")
+        }
+        Some(_) => parsed.path().ends_with("/git-upload-pack") && parsed.query().is_none(),
+    };
+    if !endpoint {
+        return Err(io::Error::other(format!("unexpected Git request to {url}")));
+    }
+    install::send(inputs::upload_pack(client, url, headers, body)?)
+}
+
+/// Debug builds only: serve `https://fixture.invalid/<name>` from the file
+/// `<name>` in `MISE_NIX_FETCH_FIXTURES`, so end-to-end tests fetch, record
+/// and replay without a network. Offline mode still refuses first. The
+/// `.invalid` name never resolves, and release builds have no such path.
+#[cfg(debug_assertions)]
+fn fixture(url: &reqwest::Url) -> Option<io::Result<Box<dyn Read>>> {
+    if url.scheme() != "https" || url.host_str() != Some("fixture.invalid") {
+        return None;
+    }
+    let dir = std::env::var_os("MISE_NIX_FETCH_FIXTURES")?;
+    let name = url
+        .path()
+        .strip_prefix('/')
+        .filter(|name| !name.is_empty() && !name.contains('/') && !name.starts_with('.'))?;
+    Some(
+        std::fs::File::open(std::path::Path::new(&dir).join(name))
+            .map(|file| Box::new(file) as Box<dyn Read>),
+    )
+}
+
+/// A client for URLs chosen by evaluated code. Every name resolves only to
+/// public addresses, and proxies are not used, so the check cannot be
+/// bypassed by a proxy that resolves the name itself.
+pub(super) fn guarded_client() -> io::Result<reqwest::Client> {
+    mise_tls::build_client(|| {
+        install::client_builder()
+            .https_only(true)
+            .no_proxy()
+            .dns_resolver(PublicOnly)
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                // At most five hops, never to the Go module proxy.
+                if let Err(reason) =
+                    super::runtime::redirect(attempt.url(), attempt.previous().len())
+                {
+                    return attempt.error(reason);
+                }
+                match check_destination(attempt.url()) {
+                    Ok(()) => attempt.follow(),
+                    Err(reason) => attempt.error(reason),
+                }
+            }))
+    })
+    .map_err(io::Error::other)
+}
+
+/// Refuse non-HTTPS URLs, credentials and private address literals. Names
+/// are checked when they resolve.
+pub(super) fn check_destination(url: &reqwest::Url) -> Result<(), String> {
+    if url.scheme() != "https" {
+        return Err(format!("{url} is not an HTTPS URL"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(format!("{url} contains credentials"));
+    }
+    let literal = match url.host() {
+        Some(url::Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => Some(IpAddr::V6(ip)),
+        Some(url::Host::Domain(_)) => None,
+        None => return Err(format!("{url} has no host")),
+    };
+    match literal {
+        Some(ip) if !is_public(ip) => Err(format!("{url} is a private network destination")),
+        _ => Ok(()),
+    }
+}
+
+struct PublicOnly;
+
+impl reqwest::dns::Resolve for PublicOnly {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let host = name.as_str().to_owned();
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .filter(|addr| is_public(addr.ip()))
+                .collect();
+            if addrs.is_empty() {
+                return Err(
+                    io::Error::other(format!("{host} has no public network address")).into(),
+                );
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// Whether evaluated code may reach `ip`: not loopback, private, link-local,
+/// shared, reserved, documentation or multicast space.
+pub(super) fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => public_v4(ip),
+        IpAddr::V6(ip) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return public_v4(v4);
+            }
+            let s = ip.segments();
+            // NAT64 (64:ff9b::/96) embeds an IPv4 address.
+            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                let [a, b] = s[6].to_be_bytes();
+                let [c, d] = s[7].to_be_bytes();
+                return public_v4(Ipv4Addr::new(a, b, c, d));
+            }
+            !(ip.is_unspecified()
+                || ip.is_loopback()
+                || ip.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00 // unique local
+                || (s[0] & 0xffc0) == 0xfe80 // link-local
+                || (s[0] & 0xffc0) == 0xfec0 // site-local
+                || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation
+                || s[..6] == [0, 0, 0, 0, 0, 0]) // IPv4-compatible
+        }
+    }
+}
+
+fn public_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !(ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_multicast()
+        || a == 0
+        || (a == 100 && (b & 0xc0) == 64) // shared address space
+        || (a == 192 && b == 0 && c == 0) // IETF protocol assignments
+        || (a == 198 && (b & 0xfe) == 18) // benchmarking
+        || a >= 240) // reserved
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evaluation_threads_send_through_the_runtime_that_built_the_fetcher() {
+        // mise builds the fetcher on its runtime. mise-pkg evaluates, and so
+        // calls it, on a thread of its own with no runtime context.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut transport = runtime.block_on(async { Transport::new(false) });
+        let result = std::thread::spawn(move || {
+            // localhost passes the URL checks, so the request reaches the
+            // resolver, which refuses it without using the network.
+            let url = "https://localhost/source.tar.gz";
+            transport.send(url, &[], None).map(drop).map_err(|error| {
+                let mut text = error.to_string();
+                let mut source = std::error::Error::source(&error);
+                while let Some(cause) = source {
+                    text = format!("{text}: {cause}");
+                    source = cause.source();
+                }
+                text
+            })
+        })
+        .join()
+        .expect("the evaluation thread must not panic");
+        let error = result.unwrap_err();
+        assert!(error.contains("no public network address"), "{error}");
+    }
+
+    #[test]
+    fn only_public_addresses_are_reachable() {
+        for ip in [
+            "1.1.1.1",
+            "140.82.112.3",
+            "2606:4700::1111",
+            "::ffff:8.8.8.8",
+            "64:ff9b::808:808",
+        ] {
+            assert!(is_public(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "192.0.0.8",
+            "198.18.0.1",
+            "203.0.113.5",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "2001:db8::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "64:ff9b::a00:1",
+            "::10.0.0.1",
+        ] {
+            assert!(!is_public(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn destinations_need_https_without_credentials_or_private_literals() {
+        let check = |url: &str| check_destination(&reqwest::Url::parse(url).unwrap());
+        assert!(check("https://example.com/a.tar.gz").is_ok());
+        assert!(check("https://[2606:4700::1111]/x").is_ok());
+        for url in [
+            "http://example.com/a.tar.gz",
+            "https://user:pw@example.com/a.tar.gz",
+            "https://user@example.com/a.tar.gz",
+            "https://127.0.0.1/x",
+            "https://[::1]/x",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::ffff:10.0.0.1]/x",
+        ] {
+            assert!(check(url).is_err(), "{url}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_with_only_private_addresses_is_refused() {
+        use reqwest::dns::Resolve;
+        let name: reqwest::dns::Name = "localhost".parse().unwrap();
+        let err = match PublicOnly.resolve(name).await {
+            Ok(_) => panic!("localhost resolved to a public address"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("no public network address"), "{err}");
+    }
+
+    #[test]
+    fn offline_and_unexpected_requests_never_reach_the_network() {
+        let mut client = None;
+        let mut fail =
+            |url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, offline| match send(
+                &mut client,
+                offline,
+                url,
+                headers,
+                body,
+            ) {
+                Ok(_) => panic!("{url} was sent"),
+                Err(err) => err.to_string(),
+            };
+        assert!(fail("https://example.com/a.tar.gz", &[], None, true).contains("offline"));
+        assert!(fail("http://example.com/a.tar.gz", &[], None, false).contains("HTTPS"));
+        let err = fail("https://Proxy.Golang.org./x/@v/list", &[], None, false);
+        assert!(err.contains("Go module approval"), "{err}");
+        let git = [("Git-Protocol", "version=2")];
+        let err = fail("https://example.com/repo/archive.tar.gz", &git, None, false);
+        assert!(err.contains("unexpected Git request"), "{err}");
+        let err = fail(
+            "https://example.com/repo/info/refs?service=x",
+            &git,
+            None,
+            false,
+        );
+        assert!(err.contains("unexpected Git request"), "{err}");
+        assert!(client.is_some());
+    }
+}

@@ -5,6 +5,7 @@ mod build;
 mod builder_fixture;
 mod cache;
 mod develop;
+mod fetches;
 mod generation;
 #[cfg(target_os = "linux")]
 mod imports;
@@ -129,7 +130,7 @@ pub async fn resolve(
         target,
         allow_shallow_git,
         |_| Ok(()),
-        |selection, system, _, _, ()| {
+        |selection, system, _, _, _, ()| {
             let resolved = selection.into_resolved();
             let plan = resolved.closure;
             Ok(Resolution {
@@ -149,7 +150,13 @@ async fn evaluate<T: Send + 'static>(
     config: Arc<Config>,
     request: Request,
     target: Target,
-    finish: impl FnOnce(ResolvedInstallable, &str, &project::Project, &LocalFlake) -> Result<T>
+    finish: impl FnOnce(
+        ResolvedInstallable,
+        &str,
+        &project::Project,
+        &LocalFlake,
+        &fetches::Fetches<'_>,
+    ) -> Result<T>
     + Send
     + 'static,
 ) -> Result<T> {
@@ -159,8 +166,8 @@ async fn evaluate<T: Send + 'static>(
         target,
         Vec::new(),
         |_| Ok(()),
-        move |selection, system, project, root, ()| {
-            finish(selection.into_resolved(), system, project, root)
+        move |selection, system, project, root, fetched, ()| {
+            finish(selection.into_resolved(), system, project, root, fetched)
         },
     )
     .await
@@ -172,7 +179,14 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
     target: Target,
     allow_shallow_git: Vec<String>,
     preflight: impl FnOnce(&LocalFlake) -> Result<A> + Send + 'static,
-    finish: impl FnOnce(Selection, &str, &project::Project, &LocalFlake, A) -> Result<T>
+    finish: impl FnOnce(
+        Selection,
+        &str,
+        &project::Project,
+        &LocalFlake,
+        &fetches::Fetches<'_>,
+        A,
+    ) -> Result<T>
     + Send
     + 'static,
 ) -> Result<T> {
@@ -237,6 +251,10 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
         let cache = cache::Cache::new(cache_dir)?;
         let inputs = inputs::fetch(&root, &cache, Settings::get().offline())
             .wrap_err("verifying locked flake inputs")?;
+        // Sources the evaluated code locks itself (fetchTarball, fetchTree),
+        // as pure Nix allows. Unlocked fetches stay refused. The same trees
+        // are planned with any local build of this selection.
+        let fetched = fetches::locked(&cache, Settings::get().offline());
         let selection = match target {
             Target::Package => Installable::Package(output),
             Target::App => Installable::App((!output.is_empty()).then_some(output)),
@@ -244,11 +262,11 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
         };
         let resolved = if let Some(grants) = grants {
             let offline = Settings::get().offline();
-            Selection::Git(root.resolve_with_sources_trusted(
+            Selection::Git(root.resolve_with_sources_trusted_with_fetches(
                 &inputs,
                 system,
                 selection,
-                grants.policy(&cache),
+                (grants.policy(&cache), &fetched),
                 grants.transport(offline),
                 |producer, _trees| {
                     #[cfg(target_os = "linux")]
@@ -258,7 +276,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
                             &root,
                             &build_import,
                             producer,
-                            Some(_trees),
+                            (Some(_trees), &fetched),
                         )
                     }
                     #[cfg(not(target_os = "linux"))]
@@ -270,12 +288,24 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
             )?)
         } else {
             #[cfg(target_os = "linux")]
-            let resolved =
-                root.resolve_with_imports_trusted(&inputs, system, selection, &[], |producer| {
-                    imports::realize(&project.root, &root, &build_import, producer, None)
-                })?;
+            let resolved = root.resolve_with_imports_trusted_with_fetches(
+                &inputs,
+                system,
+                selection,
+                (&[], &fetched),
+                |producer| {
+                    imports::realize(
+                        &project.root,
+                        &root,
+                        &build_import,
+                        producer,
+                        (None, &fetched),
+                    )
+                },
+            )?;
             #[cfg(not(target_os = "linux"))]
-            let resolved = root.resolve_installable(&inputs, system, selection)?;
+            let resolved =
+                root.resolve_installable_with_fetches(&inputs, system, selection, &fetched)?;
             Selection::Plain(resolved)
         };
         let ignored = &resolved.resolved().ignored_nix_config;
@@ -283,7 +313,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
             warn!("Ignored untrusted flake settings {}", ignored.join(", "));
         }
         drop(inputs);
-        finish(resolved, system, &project, &root, approvals)
+        finish(resolved, system, &project, &root, &fetched, approvals)
     })
     .await?
 }

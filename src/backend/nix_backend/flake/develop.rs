@@ -57,7 +57,7 @@ pub async fn develop(
         config.clone(),
         request,
         Target::DevShell,
-        move |resolved, _, project, snapshot| {
+        move |resolved, _, project, snapshot, fetched| {
             let cwd = if cfg!(target_os = "linux") || options.snapshot {
                 std::env::current_dir()?.canonicalize()?
             } else {
@@ -85,6 +85,7 @@ pub async fn develop(
                 #[cfg(target_os = "linux")]
                 libraries: libraries.as_ref(),
                 resolved: &resolved,
+                fetched,
                 project,
                 snapshot,
                 root: root.path(),
@@ -123,6 +124,9 @@ struct Session<'a> {
     #[cfg(target_os = "linux")]
     libraries: Option<&'a mise_pkg_nix_build::DevShellLibraries>,
     resolved: &'a ResolvedInstallable,
+    /// Trees the evaluated code fetched. Their store paths are planned
+    /// from these NARs, not from the binary cache.
+    fetched: &'a super::fetches::Fetches<'a>,
     project: &'a Project,
     snapshot: &'a LocalFlake,
     root: &'a Path,
@@ -304,7 +308,13 @@ impl Session<'_> {
         )?;
         if let Some((receipt, store, builds)) = entry.existing()? {
             return receipt
-                .restore_dev_shell(self.snapshot, closure, client, (&store, &builds))
+                .restore_dev_shell_with_fetches(
+                    self.snapshot,
+                    closure,
+                    client,
+                    (&store, &builds),
+                    self.fetched,
+                )
                 .wrap_err("verifying the locally built development shell inputs");
         }
         ensure!(!offline, OFFLINE_LOCAL_MISS);
@@ -315,7 +325,13 @@ impl Session<'_> {
         let (work, store, builds) = entry.stage()?;
         let recorded = self
             .snapshot
-            .plan_dev_shell_recorded(closure, client, (&store, &builds), fetch)
+            .plan_dev_shell_recorded_with_fetches(
+                closure,
+                client,
+                (&store, &builds),
+                self.fetched,
+                fetch,
+            )
             .wrap_err("planning local builds for the development shell inputs")?;
         runtime::announce(recorded.plan());
         let running = lease.before_launch()?;

@@ -132,17 +132,27 @@ impl Local<'_> {
             let package = match self.go {
                 #[cfg(target_os = "linux")]
                 _ if let Some(v) = &vendor => v.request.restore_package(&receipt, client, dirs)?,
-                Some(go) => receipt.restore_package_with_public_go_proxy(
+                Some(go) => receipt.restore_package_with_public_go_proxy_and_fetches(
                     self.snapshot,
                     (closure, name),
                     client,
                     dirs,
-                    &go.policy,
+                    (&go.policy, self.fetched),
                 )?,
-                None if let Some(trees) = self.trees => {
-                    trees.restore_package(&receipt, self.snapshot, (closure, name), client, dirs)?
-                }
-                None => receipt.restore_package(self.snapshot, (closure, name), client, dirs)?,
+                None if let Some(trees) = self.trees => trees.restore_package_with_fetches(
+                    &receipt,
+                    self.snapshot,
+                    (closure, name),
+                    client,
+                    (dirs, self.fetched),
+                )?,
+                None => receipt.restore_package_with_fetches(
+                    self.snapshot,
+                    (closure, name),
+                    client,
+                    dirs,
+                    self.fetched,
+                )?,
             };
             return select(package);
         }
@@ -196,23 +206,30 @@ impl Local<'_> {
                 }
                 plan
             }
-            Some(go) => self.snapshot.plan_recorded_with_public_go_proxy(
-                (closure, name),
-                client,
-                (&store, &builds),
-                &go.policy,
-                cache,
-            ),
-            None if let Some(trees) = self.trees => trees.plan_recorded(
+            Some(go) => self
+                .snapshot
+                .plan_recorded_with_public_go_proxy_and_fetches(
+                    (closure, name),
+                    client,
+                    (&store, &builds),
+                    (&go.policy, self.fetched),
+                    cache,
+                ),
+            None if let Some(trees) = self.trees => trees.plan_recorded_with_fetches(
                 self.snapshot,
                 (closure, name),
                 client,
                 (&store, &builds),
+                self.fetched,
                 cache,
             ),
-            None => self
-                .snapshot
-                .plan_recorded((closure, name), client, &store, &builds, cache),
+            None => self.snapshot.plan_recorded_with_fetches(
+                (closure, name),
+                client,
+                (&store, &builds),
+                self.fetched,
+                cache,
+            ),
         }
         .wrap_err("planning a local build")?;
         // An uncached fixed output is downloaded rather than built.

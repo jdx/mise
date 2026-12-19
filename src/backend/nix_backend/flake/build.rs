@@ -23,6 +23,8 @@ pub(super) struct Local<'a> {
     data: &'a Path,
     go: Option<&'a go::Approvals>,
     trees: Option<&'a mise_pkg_nix_build::ShallowGitSources<'a>>,
+    // Trees the evaluation fetched for this selection, planned with it.
+    fetched: &'a super::fetches::Fetches<'a>,
 }
 
 /// Whether a missing output may be fetched or built locally, as Nix does by
@@ -145,7 +147,7 @@ pub(super) async fn with_selection<T: Send + 'static>(
         target,
         grants,
         move |root| go::Approvals::for_snapshot(root, options),
-        move |selection, _, project, flake, go| {
+        move |selection, _, project, flake, fetched, go| {
             let trees = selection.build_trees(grant_count)?;
             let root = NixRoot::for_project(&project.root)?;
             finish(
@@ -157,6 +159,7 @@ pub(super) async fn with_selection<T: Send + 'static>(
                     data: &crate::dirs::DATA,
                     go: go.as_ref(),
                     trees: trees.as_ref(),
+                    fetched,
                 }),
             )
         },

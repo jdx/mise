@@ -160,9 +160,12 @@ fn signed_develop_runs_replays_offline_and_rejects_tampering() -> Result<()> {
     let setup = nar_from_files([("setup", b"export READY=yes\n".as_slice(), false)])?;
     sign(&mut files, &key, stdenv, setup, boot);
 
+    let cache = super::super::cache::Cache::new(root.join("inputs"))?;
+    let fetched = super::super::fetches::locked(&cache, true);
     let session = Session {
         libraries: None,
         resolved: &resolved,
+        fetched: &fetched,
         project: &project,
         snapshot: &snapshot,
         root: &root,
