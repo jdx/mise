@@ -29,6 +29,7 @@ pub(super) struct Setup {
 impl Setup {
     pub(super) fn run(self) -> Result<()> {
         Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
+        let _lock = lifecycle_lock()?;
         let plan = system::plan(Action::Setup)?;
         // The global config must hold the setting, whatever the environment
         // or other files say right now.
@@ -82,6 +83,7 @@ pub(super) struct Teardown {
 impl Teardown {
     pub(super) fn run(self) -> Result<()> {
         Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
+        let _lock = lifecycle_lock()?;
         let plan = system::plan(Action::Teardown)?;
         let disable = stored()? == Some(true);
         // Deleting a store that another source still turns on, once the
@@ -219,6 +221,28 @@ fn warn_if_turned_off() -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Setup and teardown each hold this lock from their first look at the
+/// store until they finish, so neither can check the store or the setting
+/// while the other is changing them.
+fn lifecycle_lock() -> Result<std::fs::File> {
+    let dir = crate::dirs::STATE.join("nix");
+    crate::file::create_dir_all(&dir)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("system-store.lock"))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            info!("waiting for another `mise nix store` setup or teardown to finish");
+            file.lock()?;
+        }
+        Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
+    }
+    Ok(file)
 }
 
 fn print_plan(plan: &Plan, what: &str) {
