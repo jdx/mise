@@ -107,6 +107,9 @@ pub async fn prepare(
 }
 
 fn prompt(host: &str) -> Result<Password> {
+    if mise_util::env::prompts_disabled() {
+        bail!("sudo on {host} needs a password, but `prompt` is disabled");
+    }
     let _pause = mise_ui::multi_progress_report::MultiProgressReport::try_get()
         .map(|report| report.pause_progress());
     match demand::Input::new(format!("sudo password on {host}"))

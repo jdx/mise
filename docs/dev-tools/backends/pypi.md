@@ -212,6 +212,26 @@ keyring_provider = "subprocess"
 registry_url = "https://VssSessionToken@pkgs.dev.azure.com/org/project/_packaging/feed/pypi/simple/{}/"
 ```
 
+When the index is a mirror that needs a login on every read, and the login should
+come from a keychain or a helper instead of a file, give its host an HTTP Basic
+entry in global config:
+
+```toml [~/.config/mise/config.toml]
+[settings.pypi]
+registry_url = "https://artifacts.example.com/api/pypi/pypi/simple/{}/"
+
+[settings.http.credentials."artifacts.example.com"]
+command = "my-token-helper"   # prints `user:password`
+scheme = "basic"
+```
+
+mise sends it with its own version listing, and gives it to uv as the user name
+and password of the index URL, in uv's environment only, for installs and for
+`mise lock`. An index in a tool's [`indexes`](#indexes-and-sources) option gets it
+as `UV_INDEX_<NAME>_USERNAME` and `UV_INDEX_<NAME>_PASSWORD`. uv can only be
+given HTTP Basic, so a `bearer` credential reaches mise's own requests but not
+uv; see [`http.credentials`](/configuration/settings.html#http.credentials).
+
 ## Minimum release age
 
 [`minimum_release_age`](/configuration/settings.html#minimum_release_age) filters
@@ -524,6 +544,8 @@ them. Provide credentials through uv's
 [environment variables](https://docs.astral.sh/uv/concepts/indexes/#providing-credentials),
 such as `UV_INDEX_PRIVATE_USERNAME` and `UV_INDEX_PRIVATE_PASSWORD` for an index
 named `private`; set them in `install_env` or the environment.
+A Basic entry in [`http.credentials`](/configuration/settings.html#http.credentials)
+for the index's host sets them for you.
 
 mise does not read the Python requirement of a pinned `with` package from the
 registry, since that would send its name there. When the package supports a

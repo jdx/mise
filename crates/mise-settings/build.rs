@@ -158,6 +158,7 @@ pub struct Settings {"#
                     "SetString" => "BTreeSet<String>",
                     "IndexMap<String, String>" => "IndexMap<String, String>",
                     "IndexMap<String, Vec<String>>" => "IndexMap<String, Vec<String>>",
+                    "IndexMap<String, HttpCredential>" => "IndexMap<String, HttpCredential>",
                     t @ ("BoolOrString" | "BoolOrList") => {
                         panic!("type {t:?} requires a `rust_type` to be specified")
                     }
@@ -367,10 +368,12 @@ pub fn setting_choices(key: &str) -> &'static [&'static str] {
                     ("layers.iter_mut()", "values.flatten().unique().collect()")
                 }
                 // Highest precedence first: its entries come first and win on a shared key.
-                ("merge_keys", "IndexMap<String, String>") => (
-                    "layers.iter_mut()",
-                    "values.flatten().unique_by(|(key, _)| key.clone()).collect()",
-                ),
+                ("merge_keys", "IndexMap<String, String>" | "IndexMap<String, HttpCredential>") => {
+                    (
+                        "layers.iter_mut()",
+                        "values.flatten().unique_by(|(key, _)| key.clone()).collect()",
+                    )
+                }
                 _ => {
                     panic!("unsupported merge strategy {strategy:?} for {type_} setting {field:?}")
                 }
@@ -461,7 +464,9 @@ pub static SETTINGS_META: Lazy<IndexMap<&'static str, SettingsMeta>> = Lazy::new
                 // We could shadow the 'type_' variable, but its a best practice to avoid shadowing.
                 // Thus, we introduce 'meta_type' here.
                 let meta_type = match type_ {
-                    "IndexMap<String, String>" | "IndexMap<String, Vec<String>>" => "IndexMap",
+                    "IndexMap<String, String>"
+                    | "IndexMap<String, Vec<String>>"
+                    | "IndexMap<String, HttpCredential>" => "IndexMap",
                     other => other,
                 };
                 lines.push(format!(
@@ -531,6 +536,7 @@ pub struct MisercSettings {"#
                         "SetString" => "BTreeSet<String>",
                         "IndexMap<String, String>" => "IndexMap<String, String>",
                         "IndexMap<String, Vec<String>>" => "IndexMap<String, Vec<String>>",
+                        "IndexMap<String, HttpCredential>" => "IndexMap<String, HttpCredential>",
                         t @ ("BoolOrString" | "BoolOrList") => {
                             panic!("type {t:?} requires a `rust_type` to be specified")
                         }

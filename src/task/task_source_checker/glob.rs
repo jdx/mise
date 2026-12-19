@@ -306,6 +306,40 @@ pub(crate) fn glob_walk_pruned(
     case_insensitive: bool,
     pruner: &DirPruner,
 ) -> Result<GlobWalker> {
+    let (base, glob_pattern, max_depth) = split_walk_pattern(pattern)?;
+    build_glob_walker(
+        base,
+        vec![glob_spec(glob_pattern, max_depth, case_insensitive)?],
+        pruner,
+    )
+}
+
+/// Like [`glob_walk_pruned`] for several patterns at once: patterns that start from the same
+/// base directory share one traversal, so the cost of a walk does not grow with the number
+/// of patterns. Each walker yields the entries any of its patterns selects.
+pub(crate) fn glob_walk_many(
+    patterns: &[PathBuf],
+    case_insensitive: bool,
+    pruner: &DirPruner,
+) -> Result<Vec<GlobWalker>> {
+    let mut by_base: Vec<(PathBuf, Vec<GlobSpec>)> = vec![];
+    for pattern in patterns {
+        let (base, glob_pattern, max_depth) = split_walk_pattern(pattern)?;
+        let spec = glob_spec(glob_pattern, max_depth, case_insensitive)?;
+        match by_base.iter_mut().find(|(b, _)| *b == base) {
+            Some((_, specs)) => specs.push(spec),
+            None => by_base.push((base, vec![spec])),
+        }
+    }
+    by_base
+        .into_iter()
+        .map(|(base, specs)| build_glob_walker(base, specs, pruner))
+        .collect()
+}
+
+/// Splits a pattern into the directory to walk, the glob relative to it, and the depth
+/// limit (`None` when the pattern has a `**`).
+fn split_walk_pattern(pattern: &Path) -> Result<(PathBuf, String, Option<usize>)> {
     fn has_metacharacters(component: &str) -> bool {
         let mut escaped = false;
         for ch in component.chars() {
@@ -363,13 +397,7 @@ pub(crate) fn glob_walk_pruned(
     let Some(glob_pattern) = pattern_from_path(&glob_pattern) else {
         bail!("glob pattern is not valid UTF-8: {}", pattern.display());
     };
-    build_glob_walker(
-        base,
-        glob_pattern,
-        (!recursive).then_some(pattern_depth),
-        case_insensitive,
-        pruner,
-    )
+    Ok((base, glob_pattern, (!recursive).then_some(pattern_depth)))
 }
 
 /// Walks `base` for the entries `pattern`, a glob relative to it, selects. `base` is a directory
@@ -386,9 +414,7 @@ pub(crate) fn glob_walk_in(base: &Path, pattern: &str) -> Result<GlobWalker> {
     }
     build_glob_walker(
         base.to_path_buf(),
-        glob,
-        max_depth,
-        false,
+        vec![glob_spec(glob, max_depth, false)?],
         &DirPruner::none(),
     )
 }
@@ -440,29 +466,23 @@ pub(super) fn keep_trailing_space(pattern: &str) -> std::borrow::Cow<'_, str> {
     format!("{body}\\ ").into()
 }
 
-fn build_glob_walker(
-    base: PathBuf,
+/// One pattern of a walk: what it matches, which directories can hold a match, and how deep
+/// it reaches.
+struct GlobSpec {
     glob_pattern: String,
     max_depth: Option<usize>,
     case_insensitive: bool,
-    pruner: &DirPruner,
-) -> Result<GlobWalker> {
-    // globwalk treats a lone `*` as a gitignore pattern that matches at any
-    // depth; anchor it so it only matches directly under the base.
-    let mut override_pattern = if glob_pattern == "*" {
-        "/*".to_string()
-    } else {
-        glob_pattern.clone()
-    };
-    // In a gitignore line a leading `!` negates and a leading `#` starts a
-    // comment, which adds no rule; escaped, each is a character of a name.
-    if override_pattern.starts_with(['!', '#']) {
-        override_pattern.insert(0, '\\');
-    }
-    let mut overrides = OverrideBuilder::new(&base);
-    overrides.case_insensitive(case_insensitive)?;
-    overrides.add(&keep_trailing_space(&override_pattern))?;
+    /// One matcher per leading pattern component, ending before the first
+    /// `**`. `None` marks a component that failed to compile, which is never
+    /// used to rule a directory out.
+    prefix: Vec<Option<globset::GlobMatcher>>,
+}
 
+fn glob_spec(
+    glob_pattern: String,
+    max_depth: Option<usize>,
+    case_insensitive: bool,
+) -> Result<GlobSpec> {
     // Components before the first `**` match one directory level each, so a
     // directory at that depth whose name fails its component can hold no
     // match. A lone component is unanchored (it matches at any depth), and is
@@ -488,20 +508,68 @@ fn build_glob_walker(
     } else {
         vec![]
     };
+    Ok(GlobSpec {
+        glob_pattern,
+        max_depth,
+        case_insensitive,
+        prefix,
+    })
+}
+
+fn build_glob_walker(
+    base: PathBuf,
+    specs: Vec<GlobSpec>,
+    pruner: &DirPruner,
+) -> Result<GlobWalker> {
+    let mut patterns = Vec::with_capacity(specs.len());
+    for spec in specs {
+        // globwalk treats a lone `*` as a gitignore pattern that matches at any
+        // depth; anchor it so it only matches directly under the base.
+        let mut override_pattern = if spec.glob_pattern == "*" {
+            "/*".to_string()
+        } else {
+            spec.glob_pattern.clone()
+        };
+        // In a gitignore line a leading `!` negates and a leading `#` starts a
+        // comment, which adds no rule; escaped, each is a character of a name.
+        if override_pattern.starts_with(['!', '#']) {
+            override_pattern.insert(0, '\\');
+        }
+        let mut overrides = OverrideBuilder::new(&base);
+        overrides.case_insensitive(spec.case_insensitive)?;
+        overrides.add(&keep_trailing_space(&override_pattern))?;
+        patterns.push(WalkPattern {
+            overrides: overrides.build()?,
+            prefix: spec.prefix,
+            max_depth: spec.max_depth,
+        });
+    }
 
     let mut walker = WalkDir::new(&base)
         .follow_links(true)
         .sort_by(|a, b| a.file_name().cmp(b.file_name()));
-    if let Some(max_depth) = max_depth {
+    // One unbounded pattern lifts the cap for the whole walk.
+    if let Some(max_depth) = patterns
+        .iter()
+        .map(|pattern| pattern.max_depth)
+        .collect::<Option<Vec<_>>>()
+        .and_then(|depths| depths.into_iter().max())
+    {
         walker = walker.max_depth(max_depth);
     }
     Ok(GlobWalker {
-        overrides: overrides.build()?,
+        base,
+        patterns,
         walker: walker.into_iter(),
-        prefix,
         pruner: pruner.clone(),
         pruned: false,
     })
+}
+
+struct WalkPattern {
+    overrides: Override,
+    max_depth: Option<usize>,
+    prefix: Vec<Option<globset::GlobMatcher>>,
 }
 
 /// Walks a directory tree and yields the entries a glob selects, without
@@ -511,12 +579,9 @@ fn build_glob_walker(
 /// it, which a positive pattern never does. For `packages/*/src/**/*` that
 /// meant reading every `packages/*/node_modules` although only `src` can match.
 pub(crate) struct GlobWalker {
-    overrides: Override,
+    base: PathBuf,
+    patterns: Vec<WalkPattern>,
     walker: walkdir::IntoIter,
-    /// One matcher per leading pattern component, ending before the first
-    /// `**`. `None` marks a component that failed to compile, which is never
-    /// used to rule a directory out.
-    prefix: Vec<Option<globset::GlobMatcher>>,
     pruner: DirPruner,
     pruned: bool,
 }
@@ -527,17 +592,28 @@ impl GlobWalker {
         self.pruned
     }
 
+    /// Whether some pattern can still match below this directory: it reaches deeper than the
+    /// directory, and every leading component of the directory's path, not just the last,
+    /// passes that pattern's own prefix.
     fn directory_may_match(&self, entry: &DirEntry) -> bool {
-        let Some(matcher) = entry
-            .depth()
-            .checked_sub(1)
-            .and_then(|index| self.prefix.get(index))
-        else {
-            return true;
-        };
-        matcher
-            .as_ref()
-            .is_none_or(|matcher| matcher.is_match(entry.file_name()))
+        let depth = entry.depth();
+        let relative = entry.path().strip_prefix(&self.base).ok();
+        self.patterns.iter().any(|pattern| {
+            if pattern.max_depth.is_some_and(|max| depth >= max) {
+                return false;
+            }
+            let Some(relative) = relative else {
+                return true;
+            };
+            relative
+                .components()
+                .zip(&pattern.prefix)
+                .all(|(component, matcher)| {
+                    matcher
+                        .as_ref()
+                        .is_none_or(|matcher| matcher.is_match(component.as_os_str()))
+                })
+        })
     }
 }
 
@@ -552,15 +628,18 @@ impl Iterator for GlobWalker {
                 Err(err) => return Some(Err(err)),
             };
             let is_dir = entry.file_type().is_dir();
-            if is_dir && !self.directory_may_match(&entry) {
-                self.walker.skip_current_dir();
-                continue;
-            }
+            // Whether to read a directory is separate from whether it is selected: a pattern
+            // at its depth limit can select the directory without anything below it.
+            // Skip at most once: a second `skip_current_dir` would leave the parent directory too.
+            let mut skip = is_dir && !self.directory_may_match(&entry);
             if is_dir && self.pruner.excludes_entry(&entry) {
-                self.walker.skip_current_dir();
+                skip = true;
                 self.pruned = true;
             }
-            let Ok(relative) = entry.path().strip_prefix(self.overrides.path()) else {
+            if skip {
+                self.walker.skip_current_dir();
+            }
+            let Ok(relative) = entry.path().strip_prefix(&self.base) else {
                 continue;
             };
             if relative.as_os_str().is_empty() {
@@ -568,7 +647,14 @@ impl Iterator for GlobWalker {
             }
             // `Override` strips its own root, so give it the unstripped path;
             // stripping first would strip a relative root twice.
-            if self.overrides.matched(entry.path(), is_dir).is_whitelist() {
+            let selected = self.patterns.iter().any(|pattern| {
+                pattern.max_depth.is_none_or(|max| entry.depth() <= max)
+                    && pattern
+                        .overrides
+                        .matched(entry.path(), is_dir)
+                        .is_whitelist()
+            });
+            if selected {
                 return Some(Ok(entry));
             }
         }
@@ -675,6 +761,104 @@ mod tests {
             ["env.d", r"\*.env"]
         );
         assert_eq!(glob_components("a//**/", false), ["a", "**"]);
+    }
+
+    /// Patterns from one base share a walk, and each keeps its own depth and prefix rules.
+    #[test]
+    fn glob_walk_many_shares_one_walk_per_base() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        for file in [
+            "a.png",
+            "x/b.svg",
+            "x/y/c.png",
+            "x/y/d.txt",
+            "p/src/e.rs",
+            "p/skip/f.rs",
+            "top.rs",
+        ] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, "")?;
+        }
+        let patterns = ["**/*.png", "**/*.svg", "p/*/e.rs", "*.rs"].map(|p| root.join(p));
+        let walkers = glob_walk_many(&patterns, false, &DirPruner::none())?;
+        // `p/*/e.rs` starts from `p`; the other three share the root walk.
+        assert_eq!(walkers.len(), 2);
+        let mut found = vec![];
+        for walker in walkers {
+            for entry in walker {
+                let entry = entry?;
+                if entry.file_type().is_file() {
+                    found.push(
+                        entry
+                            .path()
+                            .strip_prefix(root)?
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                    );
+                }
+            }
+        }
+        found.sort();
+        assert_eq!(
+            found,
+            ["a.png", "p/src/e.rs", "top.rs", "x/b.svg", "x/y/c.png"]
+        );
+        Ok(())
+    }
+
+    /// A directory one pattern's prefix rejects stays closed even when another pattern's
+    /// prefix would admit its name one level further down.
+    #[test]
+    fn glob_walk_many_checks_each_patterns_whole_prefix() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        for file in [
+            "apple/src/x/a.rs",
+            "apple/tests/y/no.ts",
+            "bob/tests/y/b.ts",
+            "bob/src/z/no.rs",
+        ] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, "")?;
+        }
+        // Entering either of these would fail the walk, so it shows they are skipped.
+        #[cfg(unix)]
+        for dir in ["apple/tests", "bob/src"] {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root.join(dir), fs::Permissions::from_mode(0o000))?;
+        }
+        fs::create_dir_all(root.join("locked"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o000))?;
+        }
+        // `*.rs` stops at depth 1, so `locked` is never read for it either.
+        let patterns = ["a*/src/**/*.rs", "b*/tests/**/*.ts", "*.rs"].map(|p| root.join(p));
+        let mut seen = vec![];
+        for walker in glob_walk_many(&patterns, false, &DirPruner::none())? {
+            for entry in walker {
+                let entry = entry?;
+                seen.push(
+                    entry
+                        .path()
+                        .strip_prefix(root)?
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
+            }
+        }
+        seen.sort();
+        assert_eq!(seen, ["apple/src/x/a.rs", "bob/tests/y/b.ts"]);
+        #[cfg(unix)]
+        for dir in ["apple/tests", "bob/src", "locked"] {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root.join(dir), fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(())
     }
 
     #[cfg(unix)]

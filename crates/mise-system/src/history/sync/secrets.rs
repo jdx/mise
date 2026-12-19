@@ -16,6 +16,9 @@ use crate::history::shadow::HistoryRepo;
 /// Larger files are not shell or app config; scanning them is not worth the time.
 const MAX_SCANNED_BYTES: u64 = 1 << 20;
 
+/// How far a templated path value is read: more is not a path.
+const MAX_PATH_BYTES: usize = 1024;
+
 /// Provider token formats, which are specific enough to flag anywhere.
 static TOKEN_FORMATS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -55,6 +58,98 @@ fn suspicious(line: &str, allowed: &[String]) -> bool {
 /// Whether what follows a captured value ends it: nothing, or whitespace.
 fn ends_value(rest: &str) -> bool {
     rest.chars().next().is_none_or(char::is_whitespace)
+}
+
+/// Where a quoted value that opens with a template expression followed directly
+/// by `/` ends: the offset of its closing `quote` in `from_value`. The value is
+/// plain text and `{{ ... }}` expressions, wherever they sit, and the
+/// expressions hold no string literals: a literal can carry the secret itself or
+/// hide where the value ends, so it is left to `history.allow_secret_values`. A
+/// value that merely starts with an expression (`"{{ user }}:secret"`) is not a
+/// path, and neither is one with a backslash or a block or comment tag.
+fn templated_path_end(from_value: &str, quote: char) -> Option<usize> {
+    if !from_value.starts_with("{{") {
+        return None;
+    }
+    // A path is short; reading further would make a line of many unterminated
+    // expressions quadratic.
+    let mut limit = from_value.len().min(MAX_PATH_BYTES);
+    while !from_value.is_char_boundary(limit) {
+        limit -= 1;
+    }
+    let from_value = &from_value[..limit];
+    let mut first_expression_end = None;
+    let mut in_expression = false;
+    let mut at = 0;
+    while let Some(rest) = from_value.get(at..).filter(|rest| !rest.is_empty()) {
+        let c = rest.chars().next()?;
+        if c == '\\' || matches!(c, '"' | '\'' | '`') && (in_expression || c == quote) {
+            if !in_expression && c == quote {
+                let path_start = first_expression_end?;
+                return from_value[path_start..].starts_with('/').then_some(at);
+            }
+            return None;
+        }
+        if rest.starts_with("{%") || rest.starts_with("{#") {
+            return None;
+        }
+        if !in_expression && rest.starts_with("{{") {
+            in_expression = true;
+            at += 2;
+            continue;
+        }
+        if in_expression && rest.starts_with("}}") {
+            in_expression = false;
+            at += 2;
+            first_expression_end.get_or_insert(at);
+            continue;
+        }
+        at += c.len_utf8();
+    }
+    None
+}
+
+/// Whether every `{{` of an approved value is closed, so it is a whole value and
+/// not a prefix that stops inside an expression or one of its string literals.
+fn expressions_closed(value: &str) -> bool {
+    let mut in_expression = false;
+    let mut literal: Option<char> = None;
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (in_expression, literal) {
+            (false, _) if c == '{' && chars.peek() == Some(&'{') => {
+                chars.next();
+                in_expression = true;
+            }
+            // a backslash in a literal escapes the next character
+            (true, Some(_)) if c == '\\' => {
+                chars.next();
+            }
+            (true, Some(open)) if c == open => literal = None,
+            (true, None) if matches!(c, '"' | '\'' | '`') => literal = Some(c),
+            (true, None) if c == '}' && chars.peek() == Some(&'}') => {
+                chars.next();
+                in_expression = false;
+            }
+            _ => {}
+        }
+    }
+    !in_expression
+}
+
+/// Whether more of the same word follows a quoted value, given the text from its
+/// closing quote on: `"{{ d }}/x"hunter2`, `"{{ d }}/x"#hunter2`. Only whitespace
+/// and shell operators and redirects end the value; in structured text a comma or closing
+/// bracket does too. Anything else is a continuation.
+fn glued_to_value(from_closing_quote: &str, structured: bool) -> bool {
+    from_closing_quote
+        .get(1..)
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|next| {
+            !(next.is_whitespace()
+                || matches!(next, ';' | '&' | '|' | ')' | '<' | '>')
+                || structured && matches!(next, ',' | '}' | ']' | '#'))
+        })
 }
 
 /// What `scan` found in a line.
@@ -105,6 +200,7 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
         // shell separator (`KEY=value;next`), but in structured text a `;` is
         // part of the value, so the capture is incomplete.
         let bare = found.name("bare").is_some();
+        let quote = line[..value.start()].chars().next_back().unwrap_or('"');
         let continues = if bare {
             let rest = &line[value.end()..];
             let tail = rest.trim_start();
@@ -121,6 +217,45 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
                         && !(structured && matches!(next, ',' | '}' | ']' | ')' | '#'))
                 })
         };
+        // A templated value approved whole stands, however its inside reads.
+        let rest = &line[value.start()..];
+        let whole = if bare {
+            None
+        } else {
+            allowed.iter().find(|whole| {
+                whole.starts_with("{{")
+                    && expressions_closed(whole)
+                    && rest.strip_prefix(whole.as_str()).is_some_and(|after| {
+                        after.starts_with(quote) && !glued_to_value(after, structured)
+                    })
+            })
+        };
+        if let Some(whole) = whole {
+            covered.push(value.start()..value.start() + whole.len());
+            continue;
+        }
+        let templated = if bare {
+            None
+        } else {
+            templated_path_end(rest, quote)
+                .map(|close| value.start()..value.start() + close)
+                .filter(|path| !glued_to_value(&line[path.end..], structured))
+        };
+        if let Some(path) = templated {
+            // `"{{ data_dir }}/ca.key"` is a path, as `"/etc/ca.key"` is. The
+            // match may have been cut short, so judge what is inside it.
+            if suspicious(&line[path.clone()], allowed) {
+                return Scan::Flagged;
+            }
+            // judged whole, token formats inside included
+            covered.push(path);
+            continue;
+        }
+        if !bare && text.starts_with("{{") && !expressions_closed(text) {
+            // the capture stopped at a quote inside an expression, so approving
+            // it approves a fragment; only the whole value, matched above, counts
+            return Scan::Flagged;
+        }
         if bare && structured {
             // a plain scalar may hold spaces and `;` and runs to the end of the
             // line or a ` #` comment; approving it takes the whole scalar
@@ -282,12 +417,39 @@ mod tests {
             "secret = 'abcdefgh'",
             "DB_PASSWORD=\"correct horse battery staple\"",
             "token: 'two words here'",
+            r#"password: "{{ user }}:hunter2hunter2""#,
+            r#"ca_key: "{{ a }}x/abcdefgh""#,
+            r#"ca_key: "{{ d }}/x password: hunter2hunter2""#,
+            r#"ca_key: "{{ d }}/x"hunter2hunter2"#,
+            r#"ca_key: "{{ d }}/x"'hunter2hunter2'"#,
+            r##"API_KEY="{{ d }}/x"#hunter2hunter2"##,
+            r#"API_KEY="{{ d }}/x",hunter2hunter2"#,
+            r#"ca_key: "{{ d }}/x"=hunter2hunter2"#,
+            r#"password: "{{ d }}/{{ e | f(a="b") }}"hunter2hunter2"#,
+            r#"password: "{{ d | f(a=`x" hunter2hunter2 `) }}/y""#,
+            r#"password: "{{ d | default(value="hunter2hunter2") }}/y""#,
+            r##"password: "{{ d | f(a="{# hunter2 #}") }}/y""##,
+            r#"password: "{{ d | f(a="{% hunter2 %}") }}/y""#,
+            r#"ca_key: "{{ 'hunter2' ~ 'hunter2' }}/x""#,
+            r#"ca_key: "{{ d | f(a='/hunter2hunter2') }}/x""#,
+            r#"password: "{{ d | f(a=`}}`) }}:hunter2hunter2""#,
+            r#"API_KEY="{{ d }}/x\" hunter2hunter2"#,
+            r#"password: '{{ "}}" }}/x'hunter2hunter2"#,
+            r#"ca_key: "{{ d }}/x"/hunter2hunter2"#,
+            r#"ca_key: "{{ d }}/password=example-value""#,
         ] {
             assert!(suspicious(line, &[]), "{line}");
         }
         for line in [
             "keybind = ctrl+shift+c=copy_to_clipboard",
             "export EDITOR=nvim",
+            r#"  ca_key: "{{ data_dir }}/ca.key""#,
+            r#"CA_KEY="{{ d }}/{{ e | upper }}/ca.key""#,
+            "ssl_key: '{{ data_dir }}/ca.key'",
+            r#"export CA_KEY="{{ d }}/ca.key"&& run"#,
+            r#"export CA_KEY="{{ d }}/ca.key">/dev/null"#,
+            r#"x=$(f "ca_key={{ d }}/ca.key")"#,
+            r#"{"ca_key":"{{ d }}/ca.key"}"#,
             "export GITHUB_TOKEN=$(gh auth token)",
             "export API_KEY=$API_KEY_FILE",
             "export API_KEY=",
@@ -315,6 +477,57 @@ mod tests {
             .unwrap();
         repo.commit_tree(&tree, parent.into_iter().collect(), "save")
             .unwrap()
+    }
+
+    #[test]
+    fn an_approved_token_inside_a_templated_path_is_covered() {
+        let line = r#"ca_key: "{{ d }}/x token=ghp_abcdefghijklmnopqrstuvwxyz0123456789""#;
+        assert!(suspicious(line, &[]));
+        let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789".to_string();
+        assert!(!suspicious(line, &[token]));
+    }
+
+    #[test]
+    fn an_approved_template_with_literals_is_accepted() {
+        for value in [
+            r#"{{ d }}/{{ p | default(value="production") }}/ca.key"#,
+            r#"{{ d }}/{{ p | default(value="{# harmless #}") }}/ca.key"#,
+            r#"{{ d | f(a=`x}}y`) }}/ca.key"#,
+            r#"{{ d | default(value="a\"b}}") }}/ca.key"#,
+        ] {
+            let line = format!(r#"ca_key: "{value}""#);
+            assert!(suspicious(&line, &[]), "{line}");
+            assert!(!suspicious(&line, &[value.to_string()]), "{line}");
+            let glued = format!(r#"ca_key: "{value}"hunter2hunter2"#);
+            assert!(suspicious(&glued, &[value.to_string()]), "{glued}");
+        }
+    }
+
+    #[test]
+    fn an_approved_prefix_that_stops_inside_an_expression_approves_nothing_longer() {
+        let prefix = "{{ p | f(a=".to_string();
+        let line = r#"ca_key: "{{ p | f(a=" ; hunter2hunter2 ") }}/x""#;
+        assert!(suspicious(line, &[prefix]));
+        let whole = r#"{{ p | f(a=" ; hunter2hunter2 ") }}/x"#.to_string();
+        assert!(!suspicious(line, &[whole]));
+    }
+
+    #[test]
+    fn a_shorter_approved_prefix_does_not_hide_the_complete_entry() {
+        let token = "ghp_000000000000000000000000000000";
+        let value = format!("{{{{ d }}}}/{token}");
+        let line = format!(r#"ca_key: "{value}""#);
+        assert!(!suspicious(&line, &["{{ d }}".to_string(), value]));
+    }
+
+    #[test]
+    fn an_approved_templated_path_is_not_scanned_inside() {
+        let line = r#"ca_key: "{{ data_dir }}/password=example-value""#;
+        assert!(suspicious(line, &[]));
+        assert!(!suspicious(
+            line,
+            &["{{ data_dir }}/password=example-value".to_string()]
+        ));
     }
 
     #[test]
