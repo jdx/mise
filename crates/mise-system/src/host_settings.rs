@@ -849,7 +849,14 @@ pub(crate) fn set_timezone(timezone: &str) -> Result<()> {
     }
     // systemsetup refuses zones its list leaves out, such as UTC and Etc/UTC, though macOS has
     // them. Setting a zone is linking /etc/localtime to its file, so mise does that itself.
-    let zoneinfo = std::fs::canonicalize(ZONEINFO).unwrap_or_else(|_| ZONEINFO.into());
+    // the path systemsetup links to: /usr/share/zoneinfo links to it, and it links to the
+    // current tzdata version, so a link through it follows tzdata updates
+    let zoneinfo = Path::new("/var/db/timezone/zoneinfo");
+    let zoneinfo = if zoneinfo.is_dir() {
+        zoneinfo
+    } else {
+        Path::new(ZONEINFO)
+    };
     link_localtime(Path::new("/etc/localtime"), &zoneinfo.join(timezone))
 }
 
