@@ -28,3 +28,46 @@ assert_fail "mise generate github-action --deps"
 assert_contains "mise generate github-action --upgrade-pr --task 'test: unit'" "--pr-verify 'test: unit'"
 assert_contains "mise generate github-action --upgrade-pr --write" "mise-upgrade.yml"
 assert_contains "cat .github/workflows/mise-upgrade.yml" "  mise-upgrade:"
+
+# It also runs when someone ticks the rebase box in one of mise's pull requests,
+# and redoes that pull request from its base branch.
+assert_contains "mise generate github-action --upgrade-pr" "types: [edited]"
+assert_contains "mise generate github-action --upgrade-pr" "github.event.pull_request.head.ref == 'mise/upgrade'"
+assert_contains "mise generate github-action --upgrade-pr" "contains(github.event.pull_request.body, '- [x] <!-- mise rebase -->')"
+assert_contains "mise generate github-action --upgrade-pr" 'set -- --pr-rebase "$REBASE"'
+assert_contains "mise generate github-action --upgrade-pr" 'REBASE: ${{ github.event.pull_request.number }}'
+assert_contains "mise generate github-action --upgrade-pr" 'ref: ${{ github.event.pull_request.base.ref }}'
+assert_contains "mise generate github-action --upgrade-pr" 'GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}'
+
+# --token-secret names the secret, and keeps the checkout's own credential out
+# of the push.
+assert_contains "mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN" 'GITHUB_TOKEN: ${{ secrets.UPGRADE_TOKEN }}'
+assert_contains "mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN" "persist-credentials: false"
+assert_fail_contains "mise generate github-action --upgrade-pr --token-secret 'A B'" "secret name"
+assert_fail "mise generate github-action --token-secret UPGRADE_TOKEN"
+assert_fail_contains "mise generate github-action --upgrade-pr --daily-group 'cargo-*'" "needs [upgrade_prs]"
+
+# With [upgrade_prs], the groups set what to upgrade, and --daily-group runs some
+# of them on the other days too.
+cat >mise.toml <<'TOML'
+[upgrade_prs]
+branch_prefix = "deps/"
+
+[upgrade_prs.groups.tools]
+tools = ["*"]
+
+[upgrade_prs.groups.cargo-aube]
+cargo = ["aube"]
+TOML
+mise trust -q
+export MISE_EXPERIMENTAL=1
+assert_contains "mise generate github-action --upgrade-pr" 'exec mise upgrade --pr "$@"'
+assert_not_contains "mise generate github-action --upgrade-pr" "--bump"
+assert_contains "mise generate github-action --upgrade-pr" "startsWith(github.event.pull_request.head.ref, 'deps/')"
+assert_contains "mise generate github-action --upgrade-pr" "persist-credentials: false"
+assert_not_contains "mise generate github-action --upgrade-pr" "SCHEDULE"
+assert_contains "mise generate github-action --upgrade-pr --daily-group 'cargo-*'" 'cron: "0 6 * * 0,2-6"'
+assert_contains "mise generate github-action --upgrade-pr --daily-group 'cargo-*'" "set -- --group 'cargo-*'"
+assert_contains "mise generate github-action --upgrade-pr --daily-group 'cargo-*'" 'SCHEDULE: ${{ github.event.schedule }}'
+assert_fail_contains "mise generate github-action --upgrade-pr --task test" "drop --deps and --task"
+assert_fail_contains "mise generate github-action --upgrade-pr --deps" "drop --deps and --task"

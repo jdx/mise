@@ -10,7 +10,14 @@ export type Group = { title: string; sections: string[] };
 export const groups: Group[] = [
   {
     title: "Tools",
-    sections: ["tools", "tool_alias", "tool_config", "plugins", "wrappers"],
+    sections: [
+      "tools",
+      "tool_alias",
+      "tool_config",
+      "plugins",
+      "wrappers",
+      "upgrade_prs",
+    ],
   },
   {
     title: "Environment",
@@ -111,6 +118,10 @@ export const guides: Record<string, Guide> = {
     link: "/configuration.html#tool-config",
   },
   tools: { text: "Dev tools", link: "/dev-tools/" },
+  upgrade_prs: {
+    text: "Upgrade pull request groups",
+    link: "/dev-tools/mise-lock.html#upgrade-pull-request-groups",
+  },
   vars: { text: "Config variables", link: "/configuration/vars.html" },
   watch_files: { text: "Hooks", link: "/hooks.html" },
   wrappers: {

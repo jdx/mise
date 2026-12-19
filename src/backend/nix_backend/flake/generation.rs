@@ -105,6 +105,17 @@ impl Entry {
         })
     }
 
+    /// Whether this installation pinned a local build for `digest`. A
+    /// cheap check, without the lock: [Entry::existing] verifies the pin.
+    pub(super) fn pinned(data: &Path, digest: [u8; 32]) -> Result<bool> {
+        let data = match data.canonicalize() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            other => other?,
+        };
+        let pin = data.join("nix-local-pins").join(hex::encode(digest));
+        Ok(read_pin(&pin)?.is_some())
+    }
+
     pub(super) fn existing(&self) -> Result<Option<(LocalBuildReceipt, PathBuf, PathBuf)>> {
         let Some((id, pin)) = read_pin(&self.pin)? else {
             return Ok(None);
@@ -176,6 +187,25 @@ mod tests {
         assert!(read_pin(&pin).is_err());
         fs::write(&pin, "short")?;
         assert!(read_pin(&pin).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_names_only_a_published_pin_without_creating_anything() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let data = dir.path().join("data");
+        let digest = [7; 32];
+        assert!(!Entry::pinned(&data, digest)?);
+        fs::create_dir(&data)?;
+        assert!(!Entry::pinned(&data, digest)?);
+        assert!(!data.join("nix-local-pins").exists());
+        let pins = data.join("nix-local-pins");
+        fs::create_dir(&pins)?;
+        let pin = pins.join(hex::encode(digest));
+        fs::write(&pin, [b'a'; ID + 32])?;
+        fs::set_permissions(&pin, fs::Permissions::from_mode(0o600))?;
+        assert!(Entry::pinned(&data, digest)?);
+        assert!(!Entry::pinned(&data, [8; 32])?);
         Ok(())
     }
 }

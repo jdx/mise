@@ -7145,7 +7145,7 @@ dependencies = [
 
 [[package]]
 name = "mise"
-version = "2026.12.11"
+version = "2026.12.14"
 dependencies = [
  "age 0.13.0",
  "aqua-registry",
@@ -7194,6 +7194,7 @@ dependencies = [
  "heck",
  "hex",
  "http",
+ "hyper-util",
  "ignore",
  "indenter",
  "indexmap 2.15.0",

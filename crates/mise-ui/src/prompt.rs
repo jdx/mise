@@ -10,6 +10,16 @@ use mise_util::env;
 
 static MUTEX: Mutex<()> = Mutex::new(());
 
+/// Turns every confirmation into [`Confirmation::Unavailable`] without reading
+/// the terminal: the `prompt = false` setting, for a PTY nobody is watching.
+pub fn set_prompts_disabled(disabled: bool) {
+    env::set_prompts_disabled(disabled);
+}
+
+fn prompts_disabled() -> bool {
+    env::prompts_disabled()
+}
+
 static SKIP_PROMPT: Mutex<bool> = Mutex::new(false);
 
 /// The outcome of a confirmation prompt.
@@ -117,7 +127,7 @@ fn ask_confirm<S: Into<String>>(
     let _lock = MUTEX.lock().unwrap(); // Prevent multiple prompts at once
     ctrlc::show_cursor_after_ctrl_c();
 
-    if !console::user_attended_stderr() || env::__USAGE.is_some() {
+    if prompts_disabled() || !console::user_attended_stderr() || env::__USAGE.is_some() {
         return Ok(Confirmation::Unavailable);
     }
     let message = message.into();
@@ -223,11 +233,30 @@ pub fn confirm_destructive<S: Into<String>>(message: S, command: &str) -> eyre::
     }
 }
 
+/// Like [`confirm`] for a caller that treats "no" as "skip this step": a question nobody
+/// could be asked (`prompt = false`) is an error that names `--yes`, not a silent skip.
+pub fn confirm_or_fail<S: Into<String>>(message: S, command: &str) -> eyre::Result<bool> {
+    // `MISE_YES` and the `yes` setting are an answer given in advance, used only when there
+    // is nobody to ask: an attended terminal is still asked, as before. Answering here,
+    // before `confirm`, keeps an approved step from counting as declined.
+    let can_ask = !prompts_disabled() && console::user_attended_stderr() && env::__USAGE.is_none();
+    if !can_ask && mise_settings::Settings::get().yes {
+        return Ok(true);
+    }
+    match confirm(message)? {
+        Confirmation::Yes => Ok(true),
+        Confirmation::No | Confirmation::Unanswered => Ok(false),
+        Confirmation::Unavailable => eyre::bail!(
+            "{command} requires confirmation but there was nobody to ask; pass --yes to proceed non-interactively"
+        ),
+    }
+}
+
 pub fn confirm_with_all<S: Into<String>>(message: S) -> eyre::Result<Confirmation> {
     let _lock = MUTEX.lock().unwrap(); // Prevent multiple prompts at once
     ctrlc::show_cursor_after_ctrl_c();
 
-    if !can_prompt_dialog() {
+    if prompts_disabled() || !can_prompt_dialog() {
         return Ok(Confirmation::Unavailable);
     }
 

@@ -30,7 +30,7 @@ ignores:
     reason: installs the latest mise release with the project's own installer (mise.run)
 
   # The copr builder image is rebuilt from packaging/copr/Dockerfile by docker.yml.
-  # The updater skips it (see scripts/upgrades/images.py) because a digest goes
+  # The updater skips it (exclude_packages of the docker group in mise.toml) because a digest goes
   # stale on every rebuild.
   - rule: unpinned-images
     file: .github/workflows/copr-publish.yml

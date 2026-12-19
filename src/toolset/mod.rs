@@ -1190,6 +1190,20 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
     let mut workspace_graphs = crate::config::WorkspaceGraphCache::new();
     // Many projects lock the same versions, and each lookup reads the install catalogs.
     let mut installs_matching = HashMap::new();
+    // Configs in one directory (`conf.d/*.toml`, `config.local.toml`) share a lockfile, so
+    // excluding a config's lock must exclude the file, not just the config's own path.
+    // A unified monorepo lock also records pins of roots that are not checked out, so a
+    // config under the monorepo root only excludes its own read, never the shared file.
+    let monorepo_root = config.monorepo_lockfile_root();
+    let excluded_lockfiles: HashSet<PathBuf> = exclude_locked_config_paths
+        .iter()
+        .filter(|path| {
+            monorepo_root
+                .as_ref()
+                .is_none_or(|root| !path.starts_with(root))
+        })
+        .map(|path| lockfile_path_for_config(path, None).0)
+        .collect();
     for (done, (path, cf)) in tracked.clone().into_iter().enumerate() {
         // Without the animated display each message is a separate log line, so
         // a long list of configs would flood CI logs and piped output.
@@ -1211,9 +1225,12 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
             defer_missing_lazy_online: defer_missing_lazy,
             ..Default::default()
         };
-        if use_locked_version && Settings::get().lockfile_enabled() {
-            let (lockfile_path, _) =
-                lockfile_path_for_config(&path, config.monorepo_lockfile_root().as_deref());
+        let (lockfile_path, _) =
+            lockfile_path_for_config(&path, config.monorepo_lockfile_root().as_deref());
+        if use_locked_version
+            && Settings::get().lockfile_enabled()
+            && !excluded_lockfiles.contains(&lockfile_path)
+        {
             match Lockfile::read(&lockfile_path) {
                 Ok(lockfile) => {
                     for (short, tools) in lockfile.tools() {

@@ -1,0 +1,989 @@
+//! One dependency provider's share of an `[upgrade_prs]` group: the names its
+//! packages are matched by, and the update for the packages a group takes.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use eyre::{Result, WrapErr, bail, eyre};
+use itertools::Itertools;
+use serde::{Deserialize, Serialize};
+
+use super::{
+    DepsUpgrade, Planned, PlannedChange, PlannedEdit, ProjectLock, Upgrades, ci, custom, discover,
+    github_token_vars,
+};
+use crate::config::Config;
+use crate::toolset::ToolsetBuilder;
+
+/// Which of a provider's packages a group takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::cli) enum Selection {
+    /// Everything the provider updates.
+    All,
+    /// These packages only.
+    Only(Vec<String>),
+}
+
+/// How a group updates one provider.
+#[derive(Debug, Clone)]
+pub(in crate::cli) struct Request {
+    pub provider: String,
+    pub selection: Selection,
+    pub bump: bool,
+    pub minimum_release_age: Option<String>,
+    pub age_exclude: Vec<String>,
+    pub exclude_paths: Vec<PathBuf>,
+    /// GitHub Actions and Docker images to leave alone.
+    pub exclude_packages: Vec<String>,
+    pub dry_run: bool,
+    /// For a group that separates breaking updates: when a structured
+    /// provider applies, it makes only the changes whose `breaking` is this,
+    /// since a change it calls otherwise by then belongs on another branch.
+    pub breaking: Option<bool>,
+    /// The packages whose breaking update has a pull request of its own,
+    /// which a cargo group that refreshes its lockfile whole leaves out.
+    pub held: Vec<String>,
+}
+
+/// A package a group updates, as `mise upgrade --pr --dry-run --json` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::cli) struct Package {
+    pub provider: String,
+    /// The package, or `*` for a lockfile refreshed as a whole.
+    pub name: String,
+    /// The file the planner changes it in, relative to the project, where it
+    /// plans ahead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// What the planner moves it from and to, where it plans ahead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    pub breaking: bool,
+}
+
+/// What a provider's update for a group changes, and the update itself.
+#[derive(Debug, Default)]
+pub(in crate::cli) struct ProviderPlan {
+    pub packages: Vec<Package>,
+    pub upgrades: Upgrades,
+}
+
+/// The names `provider`'s packages are matched by: what the manifests
+/// require for cargo and npm, the modules go.mod requires, the gems
+/// Gemfile.lock holds, the images for docker, and the packages with an update
+/// for github-actions and, without a bump, for a provider with a `plan`
+/// command. None for a provider that updates its files as a whole, which only
+/// needs to exist here. `exclude_packages` are left out of the listing, so a
+/// github-actions reference that cannot be verified does not stop it.
+pub(in crate::cli) async fn package_names(
+    provider: &str,
+    exclude_paths: &[PathBuf],
+    exclude_packages: &[String],
+) -> Result<Option<BTreeSet<String>>> {
+    // A bump with no release age sees every package a narrower update
+    // could move.
+    let everything = Request {
+        provider: provider.to_string(),
+        selection: Selection::All,
+        bump: true,
+        minimum_release_age: Some("0s".into()),
+        age_exclude: vec![],
+        exclude_paths: exclude_paths.to_vec(),
+        exclude_packages: exclude_packages.to_vec(),
+        dry_run: true,
+        breaking: None,
+        held: vec![],
+    };
+    if matches!(provider, "github-actions" | "docker") {
+        return Ok(Some(ci::names(&options(&everything)).await?));
+    }
+    let mut upgrades = discover(Some(provider), None).await?;
+    if let Some(custom) = upgrades.custom.first_mut() {
+        return planned_names(custom, false).await;
+    }
+    let lock = &upgrades.locks[0];
+    let read = |path: &Path| {
+        std::fs::read_to_string(path).wrap_err_with(|| format!("reading {}", path.display()))
+    };
+    Ok(match provider {
+        // Cargo.lock also holds the crates only other crates require.
+        "cargo" => {
+            let mut names = lock.dependency_names()?;
+            if lock.lockfile.exists() {
+                names.extend(locked_names(&read(&lock.lockfile)?)?);
+            }
+            Some(names)
+        }
+        "npm" => Some(lock.dependency_names()?),
+        "go" => Some(go_modules(&read(&lock.manifest)?)),
+        "bundler" => Some(locked_gems(&read(&lock.lockfile)?)),
+        _ => None,
+    })
+}
+
+/// Where each of `provider`'s packages is developed, by name: the
+/// `repository` each locked package of that name names in its published
+/// manifest, as `cargo metadata` reads it. None for a provider mise cannot
+/// ask. A package that names none has "" for its repository.
+pub(in crate::cli) async fn source_urls(
+    provider: &str,
+) -> Result<Option<BTreeMap<String, BTreeSet<String>>>> {
+    #[derive(Deserialize)]
+    struct Metadata {
+        packages: Vec<MetadataPackage>,
+    }
+    #[derive(Deserialize)]
+    struct MetadataPackage {
+        name: String,
+        source: Option<String>,
+        repository: Option<String>,
+    }
+    if provider != "cargo" {
+        return Ok(None);
+    }
+    let upgrades = discover(Some(provider), None).await?;
+    let lock = &upgrades.locks[0];
+    let (env, remove) = planning_env().await?;
+    // The update itself refuses a manifest that is not its workspace's root,
+    // whose metadata would describe another workspace.
+    let update = lock.workspace_command(&env, &remove)?;
+    let mut cmd = std::process::Command::new(&update.program);
+    for key in &remove {
+        cmd.env_remove(key);
+    }
+    // --locked: reading where packages come from must not change Cargo.lock.
+    let output = cmd
+        .envs(&env)
+        .envs(&update.env)
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--locked",
+            // An optional dependency is a package to update too.
+            "--all-features",
+            "--manifest-path",
+        ])
+        .arg(&lock.manifest)
+        .output()
+        .wrap_err("running cargo metadata")?;
+    if !output.status.success() {
+        bail!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let metadata: Metadata =
+        serde_json::from_slice(&output.stdout).wrap_err("reading cargo metadata")?;
+    let mut urls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // Workspace members and path dependencies are not published.
+    // A copy that names no repository is recorded as "", which no glob
+    // matches, so a group does not take it along with a same-named copy.
+    for package in metadata.packages.into_iter().filter(|p| p.source.is_some()) {
+        let url = package.repository.as_deref().map(normalize_source_url);
+        urls.entry(package.name)
+            .or_default()
+            .insert(url.unwrap_or_default());
+    }
+    Ok(Some(urls))
+}
+
+/// `url` as source_urls globs match it: without a `git+` scheme prefix, a
+/// `.git` suffix or a trailing slash.
+pub(in crate::cli) fn normalize_source_url(url: &str) -> String {
+    // The globs ignore case, and so do these affixes.
+    let url = url.trim();
+    let url = match url.get(..4) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("git+") => &url[4..],
+        _ => url,
+    };
+    let url = url.trim_end_matches('/');
+    match url.len().checked_sub(4).and_then(|start| url.get(start..)) {
+        Some(suffix) if suffix.eq_ignore_ascii_case(".git") => url[..url.len() - 4].to_string(),
+        _ => url.to_string(),
+    }
+}
+
+/// The names a group with `bump` takes `provider`'s packages by, where they
+/// differ from `package_names`: the packages a `plan` command updates with a
+/// bump. A cargo or npm group with `bump` takes every package, since it also
+/// refreshes the ones whose requirement need not change.
+pub(in crate::cli) async fn bumpable_names(provider: &str) -> Result<Option<BTreeSet<String>>> {
+    if matches!(provider, "github-actions" | "docker") {
+        return Ok(None);
+    }
+    let mut upgrades = discover(Some(provider), None).await?;
+    if let Some(custom) = upgrades.custom.first_mut() {
+        return planned_names(custom, true).await;
+    }
+    Ok(None)
+}
+
+/// The packages a `plan` command updates, with `bump` or without; None for a
+/// provider that updates its files as a whole.
+async fn planned_names(
+    custom: &mut custom::Provider,
+    bump: bool,
+) -> Result<Option<BTreeSet<String>>> {
+    custom.selection = custom::Selection {
+        bump,
+        ..Default::default()
+    };
+    let (env, remove) = planning_env().await?;
+    Ok(custom
+        .planned(&env, &remove)?
+        .map(|changes| changes.into_iter().map(|change| change.name).collect()))
+}
+
+/// The `cargo update` package specs for `names`: a package Cargo.lock holds
+/// at more than one version, such as a parallel release line, is named once
+/// per version, and one it holds at the same version from more than one
+/// source once per source, which cargo needs to tell them apart.
+/// The crates `lockfile`, a Cargo.lock, holds from a registry.
+fn locked_names(lockfile: &str) -> Result<BTreeSet<String>> {
+    #[derive(Deserialize)]
+    struct Lock {
+        #[serde(default)]
+        package: Vec<Locked>,
+    }
+    #[derive(Deserialize)]
+    struct Locked {
+        name: String,
+        source: Option<String>,
+    }
+    let lock: Lock = toml::from_str(lockfile).wrap_err("reading Cargo.lock")?;
+    Ok(lock
+        .package
+        .into_iter()
+        .filter(|package| {
+            package.source.as_deref().is_some_and(|source| {
+                source.starts_with("registry+") || source.starts_with("sparse+")
+            })
+        })
+        .map(|package| package.name)
+        .collect())
+}
+
+fn cargo_specs(lockfile: &str, names: &[String]) -> Result<Vec<String>> {
+    #[derive(Deserialize)]
+    struct Lock {
+        #[serde(default)]
+        package: Vec<Locked>,
+    }
+    #[derive(Deserialize)]
+    struct Locked {
+        name: String,
+        version: String,
+        source: Option<String>,
+    }
+    let lock: Lock = toml::from_str(lockfile).wrap_err("reading Cargo.lock")?;
+    let mut specs = vec![];
+    for name in names {
+        let locked = lock
+            .package
+            .iter()
+            .filter(|package| &package.name == name)
+            .collect_vec();
+        if locked.len() <= 1 {
+            specs.push(name.clone());
+            continue;
+        }
+        let versions = locked.iter().map(|package| &package.version).counts();
+        let sourced = |version: &String| {
+            locked
+                .iter()
+                .any(|package| &package.version == version && package.source.is_some())
+        };
+        // A group takes registry crates: a git copy of the same name is
+        // left as it is.
+        let registry = |package: &&&Locked| {
+            package.source.as_deref().is_some_and(|source| {
+                source.starts_with("registry+") || source.starts_with("sparse+")
+            })
+        };
+        let targets = if locked.iter().any(|package| registry(&package)) {
+            locked.iter().filter(registry).copied().collect_vec()
+        } else {
+            locked.clone()
+        };
+        for package in &targets {
+            let version = &package.version;
+            match &package.source {
+                // A git source's fragment is the commit; the spec's is the
+                // package.
+                Some(source) if versions[version] > 1 => {
+                    let source = source.split('#').next().unwrap_or(source);
+                    specs.push(format!("{source}#{name}@{version}"));
+                }
+                // A path package at the same version as one from a source has
+                // nothing for `cargo update` to fetch, and its bare spec would
+                // be ambiguous.
+                None if versions[version] > 1 && sourced(version) => {}
+                _ => specs.push(format!("{name}@{version}")),
+            }
+        }
+    }
+    Ok(specs.into_iter().unique().collect())
+}
+
+/// The modules go.mod requires, in `require` lines and blocks.
+fn go_modules(go_mod: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let mut block = false;
+    for line in go_mod.lines() {
+        let line = line.split("//").next().unwrap_or_default().trim();
+        let entry = if block {
+            if line == ")" {
+                block = false;
+                continue;
+            }
+            line
+        } else if let Some(rest) = line.strip_prefix("require") {
+            let rest = rest.trim();
+            if rest == "(" {
+                block = true;
+                continue;
+            }
+            rest
+        } else {
+            continue;
+        };
+        if let Some(module) = entry.split_whitespace().next().and_then(go_unquote) {
+            names.insert(module);
+        }
+    }
+    names
+}
+
+/// A go.mod token as Go reads it: a quoted path is a Go string literal,
+/// escapes and all, and a backquoted one is raw. None for one Go would reject.
+fn go_unquote(token: &str) -> Option<String> {
+    if let Some(raw) = token.strip_prefix('`') {
+        return raw.strip_suffix('`').map(str::to_string);
+    }
+    let Some(quoted) = token.strip_prefix('"') else {
+        return Some(token.to_string());
+    };
+    let quoted = quoted.strip_suffix('"')?;
+    let mut bytes = vec![];
+    let mut chars = quoted.chars();
+    let digits = |chars: &mut std::str::Chars, n: usize, radix: u32| -> Option<u32> {
+        let digits = chars.by_ref().take(n).collect::<String>();
+        (digits.len() == n).then_some(())?;
+        u32::from_str_radix(&digits, radix).ok()
+    };
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            let mut buf = [0; 4];
+            bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            continue;
+        }
+        let escaped = chars.next()?;
+        let byte = match escaped {
+            'a' => 0x07,
+            'b' => 0x08,
+            'f' => 0x0c,
+            'n' => b'\n',
+            'r' => b'\r',
+            't' => b'\t',
+            'v' => 0x0b,
+            '\\' | '"' => escaped as u8,
+            'x' => u8::try_from(digits(&mut chars, 2, 16)?).ok()?,
+            '0'..='7' => {
+                let rest = digits(&mut chars, 2, 8)?;
+                u8::try_from(escaped.to_digit(8)? * 64 + rest).ok()?
+            }
+            'u' | 'U' => {
+                let n = if escaped == 'u' { 4 } else { 8 };
+                let c = char::from_u32(digits(&mut chars, n, 16)?)?;
+                let mut buf = [0; 4];
+                bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                continue;
+            }
+            _ => return None,
+        };
+        bytes.push(byte);
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// The gems Gemfile.lock holds: the specs, indented by four spaces, of each
+/// source section.
+fn locked_gems(lockfile: &str) -> BTreeSet<String> {
+    lockfile
+        .lines()
+        .filter_map(|line| line.strip_prefix("    "))
+        .filter(|spec| !spec.starts_with(' '))
+        .filter_map(|spec| spec.split([' ', '(']).next())
+        .filter(|name| !name.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// The environment a provider's own commands plan in: the project's tools and
+/// [env], without the token that publishes the pull request.
+async fn planning_env() -> Result<(BTreeMap<String, String>, BTreeSet<String>)> {
+    let config = Config::get().await?;
+    let ts = ToolsetBuilder::new().build(&config).await?;
+    let (mut env, mut remove) = ts.env_with_path_and_removals(&config).await?;
+    // A project .npmrc can send a token to its registry.
+    for key in github_token_vars() {
+        env.remove(&key);
+        remove.insert(key);
+    }
+    Ok((env, remove))
+}
+
+fn options(req: &Request) -> DepsUpgrade {
+    DepsUpgrade {
+        provider: Some(req.provider.clone()),
+        minimum_release_age: req.minimum_release_age.clone(),
+        bump: req.bump,
+        package: match &req.selection {
+            Selection::All => vec![],
+            Selection::Only(names) => names.clone(),
+        },
+        exclude_path: req.exclude_paths.clone(),
+        exclude_package: req.exclude_packages.clone(),
+        age_exclude: req.age_exclude.clone(),
+        json: false,
+        dry_run: req.dry_run,
+        // Keeps the token that publishes the pull request from the tools
+        // planning runs, such as arbitre.
+        pr: true,
+        pr_branch: None,
+        pr_base: None,
+        pr_verify: None,
+        pr_title: None,
+    }
+}
+
+/// Plans `req`'s update, without writing anything: the packages it moves and
+/// the update for a pull request to run. A provider with nothing to move
+/// leaves no update.
+pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
+    let provider = req.provider.as_str();
+    let only = match &req.selection {
+        Selection::All => None,
+        Selection::Only(names) if names.is_empty() => return Ok(ProviderPlan::default()),
+        Selection::Only(names) => Some(names.clone()),
+    };
+    let planned = |changes: Vec<(PlannedChange, bool)>| {
+        changes
+            .into_iter()
+            .map(|(change, breaking)| Package {
+                provider: provider.to_string(),
+                path: Some(change.path.to_string_lossy().into_owned()),
+                name: change.name,
+                from: Some(change.from),
+                to: Some(change.to),
+                breaking,
+            })
+            .collect::<Vec<_>>()
+    };
+    if matches!(provider, "github-actions" | "docker") {
+        let (changes, edits) = ci::plan_group(&options(req)).await?;
+        let packages = planned(changes);
+        let upgrades = if packages.is_empty() {
+            Upgrades::default()
+        } else {
+            Upgrades {
+                planned: vec![edits],
+                ..Default::default()
+            }
+        };
+        return Ok(ProviderPlan { packages, upgrades });
+    }
+    let mut upgrades = discover(Some(provider), req.minimum_release_age.as_deref()).await?;
+    if !req.age_exclude.is_empty()
+        && let Some(lock) = upgrades.locks.iter_mut().find(|l| l.provider == "cargo")
+    {
+        lock.age_exclude.extend(req.age_exclude.iter().cloned());
+    }
+    if let Some(custom) = upgrades.custom.first_mut() {
+        if custom.refresh().is_some() {
+            if req.bump {
+                bail!(
+                    "the {provider} provider updates its files as a whole, so it cannot bump; take it in a group without bump"
+                );
+            }
+            if only.is_some() {
+                bail!(
+                    "the {provider} provider updates its files as a whole; a group takes it with [\"*\"]"
+                );
+            }
+            return Ok(ProviderPlan {
+                packages: vec![whole(provider)],
+                upgrades,
+            });
+        }
+        // The pull request applies this selection, and plans it again then.
+        custom.selection = custom::Selection {
+            bump: req.bump,
+            packages: only.unwrap_or_default(),
+            json: false,
+            breaking: req.breaking,
+        };
+        let (env, remove) = planning_env().await?;
+        let planned = custom.planned(&env, &remove)?.unwrap_or_default();
+        // The pull request plans again when it applies, after the group's
+        // tool upgrade, and takes only the packages planned here: one that
+        // appears by then is a later run's, for whichever group claims it.
+        if custom.selection.packages.is_empty() {
+            custom.selection.packages = planned.iter().map(|c| c.name.clone()).unique().collect();
+        }
+        let packages = planned
+            .into_iter()
+            .map(|change| Package {
+                provider: provider.to_string(),
+                path: Some(change.path),
+                name: change.name,
+                from: Some(change.from),
+                to: Some(change.to),
+                breaking: change.breaking,
+            })
+            .collect::<Vec<_>>();
+        if packages.is_empty() {
+            return Ok(ProviderPlan::default());
+        }
+        return Ok(ProviderPlan { packages, upgrades });
+    }
+    let mut lock = upgrades.locks.remove(0);
+    if req.bump {
+        if !matches!(provider, "cargo" | "npm") {
+            bail!("bump needs the cargo or npm provider, not {provider}");
+        }
+        return plan_bump(provider, lock, only, &req.held).await;
+    }
+    let packages = match only {
+        None => vec![whole(provider)],
+        Some(names) => {
+            if !matches!(provider, "cargo" | "bundler" | "go") {
+                bail!(
+                    "the {provider} provider refreshes its lockfile as a whole; give the group bump = true to take some of its packages"
+                );
+            }
+            let specs = match provider {
+                "cargo" if lock.lockfile.exists() => {
+                    let text = std::fs::read_to_string(&lock.lockfile)
+                        .wrap_err_with(|| format!("reading {}", lock.lockfile.display()))?;
+                    cargo_specs(&text, &names)?
+                }
+                _ => names.clone(),
+            };
+            lock.select(specs)?;
+            names
+                .into_iter()
+                .map(|name| Package {
+                    provider: provider.to_string(),
+                    path: None,
+                    name,
+                    from: None,
+                    to: None,
+                    breaking: false,
+                })
+                .collect()
+        }
+    };
+    Ok(ProviderPlan {
+        packages,
+        upgrades: Upgrades {
+            locks: vec![lock],
+            ..Default::default()
+        },
+    })
+}
+
+/// A group with `bump` raises the requirements it takes when a release needs
+/// it, and refreshes its packages within them, so a release the requirement
+/// already allows still arrives: each package it names for cargo, or the
+/// lockfile whole when it takes the provider whole. npm refreshes its
+/// lockfile only whole. A group planned again without its breaking updates
+/// gets `*`, the whole lockfile, back in its selection; cargo then refreshes
+/// every locked crate but the `held` ones, whose updates are elsewhere.
+async fn plan_bump(
+    provider: &str,
+    lock: ProjectLock,
+    only: Option<Vec<String>>,
+    held: &[String],
+) -> Result<ProviderPlan> {
+    let (whole_refresh, only) = match only {
+        None => (true, None),
+        Some(names) => (
+            names.iter().any(|name| name == "*"),
+            Some(names.into_iter().filter(|name| name != "*").collect_vec()),
+        ),
+    };
+    let mut refresh = lock.clone();
+    let mut packages = vec![];
+    let mut upgrades = Upgrades::default();
+    let cargo_held = provider == "cargo" && !held.is_empty();
+    if whole_refresh && !cargo_held {
+        packages.push(whole(provider));
+    } else if provider == "cargo"
+        && let Some(names) = only.as_ref()
+    {
+        let locked = if refresh.lockfile.exists() {
+            let text = std::fs::read_to_string(&refresh.lockfile)
+                .wrap_err_with(|| format!("reading {}", refresh.lockfile.display()))?;
+            locked_names(&text)?
+        } else {
+            BTreeSet::new()
+        };
+        let names = if whole_refresh {
+            locked
+                .iter()
+                .filter(|name| !held.contains(*name))
+                .cloned()
+                .collect_vec()
+        } else {
+            names
+                .iter()
+                .filter(|name| locked.contains(*name))
+                .cloned()
+                .collect_vec()
+        };
+        if !names.is_empty() {
+            let text = std::fs::read_to_string(&refresh.lockfile)
+                .wrap_err_with(|| format!("reading {}", refresh.lockfile.display()))?;
+            refresh.select(cargo_specs(&text, &names)?)?;
+            packages.extend(names.into_iter().map(|name| Package {
+                provider: provider.to_string(),
+                path: None,
+                name,
+                from: None,
+                to: None,
+                breaking: false,
+            }));
+        }
+    }
+    if !packages.is_empty() {
+        upgrades.locks.push(refresh);
+    }
+    // A bump raises only the ranges it knows how to.
+    let only = match only {
+        Some(names) if !names.is_empty() => {
+            let bumpable = lock.requirement_names()?;
+            Some(
+                names
+                    .into_iter()
+                    .filter(|name| bumpable.contains(name))
+                    .collect_vec(),
+            )
+        }
+        Some(_) if whole_refresh => Some(vec![]),
+        Some(_) => return Ok(ProviderPlan::default()),
+        None => None,
+    };
+    if only.as_ref().is_none_or(|names| !names.is_empty()) {
+        let mut lock = lock;
+        lock.refresh_for_bump();
+        let (env, remove) = planning_env().await?;
+        lock.workspace_command(&env, &remove)?;
+        let plan = lock
+            .plan(only.as_deref().unwrap_or_default(), &env, &remove)
+            .await?;
+        if !plan.changes.is_empty() {
+            let bumped = plan
+                .changes
+                .iter()
+                .map(|change| change.name.as_str())
+                .collect::<BTreeSet<_>>();
+            // A package the bump moves is listed with its new requirement.
+            packages.retain(|package| !bumped.contains(package.name.as_str()));
+            packages.extend(plan.changes.iter().map(|change| Package {
+                provider: provider.to_string(),
+                path: Some(change.path.to_string_lossy().into_owned()),
+                name: change.name.clone(),
+                from: Some(change.from.clone()),
+                to: Some(change.to.clone()),
+                breaking: change.breaking,
+            }));
+            upgrades.planned.push(Planned::bump(lock, plan));
+        }
+    }
+    Ok(ProviderPlan { packages, upgrades })
+}
+
+/// A lockfile or provider updated as a whole.
+fn whole(provider: &str) -> Package {
+    Package {
+        provider: provider.to_string(),
+        path: None,
+        name: "*".into(),
+        from: None,
+        to: None,
+        breaking: false,
+    }
+}
+
+impl Upgrades {
+    /// Adds `other`'s updates to these. Edits planned from the same checkout
+    /// go together, so two providers that read or change one file, as docker
+    /// and github-actions do a workflow, do not find it changed by the other.
+    pub(in crate::cli) fn extend(&mut self, other: Upgrades) -> Result<()> {
+        self.locks.extend(other.locks);
+        self.custom.extend(other.custom);
+        for Planned { changes, edit } in other.planned {
+            let PlannedEdit::Files(files) = edit else {
+                self.planned.push(Planned { changes, edit });
+                continue;
+            };
+            let existing = self
+                .planned
+                .iter_mut()
+                .find_map(|planned| match &mut planned.edit {
+                    PlannedEdit::Files(existing) => Some((&mut planned.changes, existing)),
+                    PlannedEdit::Bump(_) => None,
+                });
+            match existing {
+                Some((existing_changes, existing)) => {
+                    merge_files(existing, files)?;
+                    existing_changes.extend(changes);
+                }
+                None => self.planned.push(Planned::files(changes, files)),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Adds `other`'s (before, after) edits to `into`'s, merging the two changes
+/// of a file both edit.
+fn merge_files(
+    into: &mut BTreeMap<PathBuf, (String, String)>,
+    other: BTreeMap<PathBuf, (String, String)>,
+) -> Result<()> {
+    for (path, (before, after)) in other {
+        let Some((was, now)) = into.get_mut(&path) else {
+            into.insert(path, (before, after));
+            continue;
+        };
+        if *was != before {
+            bail!("{} changed between two updates' plans", path.display());
+        }
+        if after == before || *now == after {
+            continue;
+        }
+        if now == was {
+            *now = after;
+            continue;
+        }
+        *now = diffy::merge(&before, now, &after).map_err(|_| {
+            eyre!(
+                "two updates change the same lines of {}; put them in separate groups",
+                path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn source_urls_drop_git_affixes_in_any_case() {
+        for url in [
+            "https://github.com/jdx/xx",
+            "git+https://github.com/jdx/xx.git",
+            "GIT+https://github.com/jdx/xx.GIT/",
+            " https://github.com/jdx/xx/ ",
+        ] {
+            assert_eq!(
+                super::normalize_source_url(url),
+                "https://github.com/jdx/xx"
+            );
+        }
+        assert_eq!(super::normalize_source_url("é.git"), "é");
+        assert_eq!(super::normalize_source_url("git"), "git");
+    }
+
+    use super::*;
+
+    #[test]
+    fn go_mod_requires_lines_and_blocks() {
+        let names = go_modules(
+            r#"module example.com/app
+
+go 1.22
+
+require github.com/single/one v1.0.0 // indirect
+require "example.com/\x6fne" v1.0.0
+require `example.com/raw` v1.0.0
+
+require (
+	github.com/foo/bar v1.2.3
+	golang.org/x/sync v0.7.0 // indirect
+	// github.com/commented/out v1.0.0
+)
+
+replace github.com/foo/bar => ../bar
+"#,
+        );
+        assert_eq!(
+            names.into_iter().collect::<Vec<_>>(),
+            [
+                "example.com/one",
+                "example.com/raw",
+                "github.com/foo/bar",
+                "github.com/single/one",
+                "golang.org/x/sync"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_package_locked_twice_is_named_by_version() {
+        let lock = r#"
+version = 4
+
+[[package]]
+name = "serde"
+version = "1.0.200"
+
+[[package]]
+name = "tera"
+version = "1.20.0"
+
+[[package]]
+name = "tera"
+version = "2.0.1"
+"#;
+        let names = ["serde", "tera"].map(String::from);
+        assert_eq!(
+            cargo_specs(lock, &names).unwrap(),
+            ["serde", "tera@1.20.0", "tera@2.0.1"]
+        );
+    }
+
+    #[test]
+    fn a_package_locked_twice_at_one_version_is_named_by_source() {
+        let lock = r#"
+version = 4
+
+[[package]]
+name = "foo"
+version = "1.2.3"
+source = "git+file:///a?branch=main#0123abc"
+
+[[package]]
+name = "foo"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "foo"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "foo"
+version = "1.2.3"
+"#;
+        // The git copy is not a registry crate, so it is left as it is.
+        assert_eq!(
+            cargo_specs(lock, &["foo".to_string()]).unwrap(),
+            [
+                "registry+https://github.com/rust-lang/crates.io-index#foo@1.2.3",
+                "foo@2.0.0"
+            ]
+        );
+        // `select` takes every spec it makes, and nothing else with a `#`.
+        let git_only = lock.replace("registry+https://github.com/rust-lang/crates.io-index", "");
+        let git_only = git_only.replace("source = \"\"\n", "");
+        assert_eq!(
+            cargo_specs(&git_only, &["foo".to_string()]).unwrap(),
+            ["git+file:///a?branch=main#foo@1.2.3", "foo@2.0.0"]
+        );
+        for spec in cargo_specs(lock, &["foo".to_string()])
+            .unwrap()
+            .into_iter()
+            .chain(cargo_specs(&git_only, &["foo".to_string()]).unwrap())
+        {
+            assert!(super::super::valid_cargo_spec(&spec), "{spec}");
+        }
+        for spec in [
+            "-foo",
+            "foo bar",
+            "https://x#foo",
+            "git+x y#foo",
+            "git+x#-foo",
+            "",
+        ] {
+            assert!(!super::super::valid_cargo_spec(spec), "{spec}");
+        }
+    }
+
+    #[test]
+    fn go_strings_unquote_as_go_reads_them() {
+        assert_eq!(go_unquote("plain").as_deref(), Some("plain"));
+        assert_eq!(
+            go_unquote(r#""a\x2fb\u00e9\057""#).as_deref(),
+            Some("a/bé/")
+        );
+        assert_eq!(go_unquote(r#""bad\q""#), None);
+        assert_eq!(go_unquote(r#""open"#), None);
+    }
+
+    #[test]
+    fn gemfile_lock_specs_are_its_gems() {
+        let names = locked_gems(
+            "GEM
+  remote: https://rubygems.org/
+  specs:
+    nokogiri (1.16.0-x86_64-linux)
+      racc (~> 1.4)
+    racc (1.7.3)
+    rake (13.1.0)
+
+PLATFORMS
+  x86_64-linux
+
+DEPENDENCIES
+  nokogiri
+  rake
+
+BUNDLED WITH
+   2.5.4
+",
+        );
+        assert_eq!(
+            names.into_iter().collect::<Vec<_>>(),
+            ["nokogiri", "racc", "rake"]
+        );
+    }
+
+    fn edits(path: &str, before: &str, after: &str) -> BTreeMap<PathBuf, (String, String)> {
+        BTreeMap::from([(PathBuf::from(path), (before.into(), after.into()))])
+    }
+
+    #[test]
+    fn two_updates_of_one_workflow_merge() {
+        let before = "image: node:20\nsteps:\n  - uses: actions/checkout@v4\n";
+        let docker = "image: node:22\nsteps:\n  - uses: actions/checkout@v4\n";
+        let actions = "image: node:20\nsteps:\n  - uses: actions/checkout@v5\n";
+        let mut into = edits("ci.yml", before, docker);
+        merge_files(&mut into, edits("ci.yml", before, actions)).unwrap();
+        assert_eq!(
+            into[Path::new("ci.yml")].1,
+            "image: node:22\nsteps:\n  - uses: actions/checkout@v5\n"
+        );
+        // A file one update only reads takes the other's change.
+        let mut into = edits("ci.yml", before, before);
+        merge_files(&mut into, edits("ci.yml", before, actions)).unwrap();
+        assert_eq!(into[Path::new("ci.yml")].1, actions);
+        let mut into = edits("ci.yml", before, actions);
+        merge_files(&mut into, edits("ci.yml", before, before)).unwrap();
+        assert_eq!(into[Path::new("ci.yml")].1, actions);
+    }
+
+    #[test]
+    fn two_updates_of_one_line_do_not_merge() {
+        let before = "image: node:20\n";
+        let mut into = edits("ci.yml", before, "image: node:22\n");
+        let err = merge_files(&mut into, edits("ci.yml", before, "image: node:21\n")).unwrap_err();
+        assert!(err.to_string().contains("separate groups"), "{err}");
+    }
+}

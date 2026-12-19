@@ -181,13 +181,13 @@ fn bump(range: &str, target: &Version, cargo: bool) -> Option<(String, bool)> {
     (next != range).then_some((next, !compatible))
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub(super) struct Change {
-    path: PathBuf,
-    name: String,
-    from: String,
-    to: String,
-    breaking: bool,
+    pub path: PathBuf,
+    pub name: String,
+    pub from: String,
+    pub to: String,
+    pub breaking: bool,
 }
 
 impl std::fmt::Display for Change {
@@ -203,7 +203,7 @@ impl std::fmt::Display for Change {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct Plan {
     pub changes: Vec<Change>,
     files: BTreeMap<PathBuf, (String, String)>,
@@ -295,13 +295,35 @@ fn bump_manifests(root: &Path, cargo: bool) -> Result<BTreeSet<PathBuf>> {
     Ok(manifests)
 }
 
+/// The requirements a bump could raise, read from the manifests without
+/// looking anything up.
+struct Requirements {
+    /// Each manifest's path, text and requirements.
+    inputs: Vec<(PathBuf, String, Vec<Requirement>)>,
+    names: BTreeSet<String>,
+    root: PathBuf,
+    registry_root: PathBuf,
+}
+
 impl ProjectLock {
-    pub(super) async fn plan(
-        &self,
-        selected: &[String],
-        env: &BTreeMap<String, String>,
-        removed: &BTreeSet<String>,
-    ) -> Result<Plan> {
+    /// The packages a bump could raise, as `requirements` reads them.
+    pub(super) fn requirement_names(&self) -> Result<BTreeSet<String>> {
+        Ok(self.requirements_matching(&[], true)?.names)
+    }
+
+    /// Every package the manifests require from a registry, whatever its
+    /// range: the ones a lockfile refresh can move.
+    pub(super) fn dependency_names(&self) -> Result<BTreeSet<String>> {
+        Ok(self.requirements_matching(&[], false)?.names)
+    }
+
+    fn requirements(&self, selected: &[String]) -> Result<Requirements> {
+        self.requirements_matching(selected, true)
+    }
+
+    /// The requirements in the manifests; with `bumpable`, only those whose
+    /// range a bump knows how to raise.
+    fn requirements_matching(&self, selected: &[String], bumpable: bool) -> Result<Requirements> {
         let cargo = self.provider == "cargo";
         let mut inputs = vec![];
         let mut names = BTreeSet::new();
@@ -317,17 +339,25 @@ impl ProjectLock {
         } else {
             (BTreeMap::new(), npm_registry_root(root, &mut excluded)?)
         };
+        let registry_root = registry_root.to_owned();
         for path in manifests {
             let text = std::fs::read_to_string(&path)?;
             let mut deps = if cargo {
-                cargo_requirements(&text, &workspace, &mut excluded)?
+                // Parallel release lines such as tera and tera1 stay out of a
+                // bump, but a lockfile refresh can still move them.
+                let mut parallel = BTreeSet::new();
+                let deps = cargo_requirements(&text, &workspace, &mut parallel)?;
+                if bumpable {
+                    excluded.extend(parallel);
+                }
+                deps
             } else {
                 excluded.extend(serde_json::from_str::<Member>(&text)?.name);
                 npm_requirements(&text)?
             };
             deps.retain(|dep| {
                 valid_name(&dep.name, cargo)
-                    && simple_range(&dep.current).is_some()
+                    && (!bumpable || simple_range(&dep.current).is_some())
                     && (selected.is_empty() || selected.contains(&dep.name))
             });
             names.extend(deps.iter().map(|d| d.name.clone()));
@@ -343,6 +373,28 @@ impl ProjectLock {
                 bail!("no supported requirement for {name}")
             }
         }
+        Ok(Requirements {
+            inputs,
+            names,
+            root: project,
+            registry_root,
+        })
+    }
+
+    pub(super) async fn plan(
+        &self,
+        selected: &[String],
+        env: &BTreeMap<String, String>,
+        removed: &BTreeSet<String>,
+    ) -> Result<Plan> {
+        let cargo = self.provider == "cargo";
+        let Requirements {
+            inputs,
+            names,
+            root,
+            registry_root,
+        } = self.requirements(selected)?;
+        let (root, registry_root) = (root.as_path(), registry_root.as_path());
         let targets: BTreeMap<_, _> = stream::iter(names)
             .map(|name| async move {
                 let versions = if cargo {
@@ -453,7 +505,30 @@ impl Drop for Edits<'_> {
 }
 
 impl Plan {
-    pub(super) async fn apply(&self, lock: &ProjectLock) -> Result<()> {
+    /// The manifests the plan rewrites, as (before, after) by absolute path.
+    pub(super) fn files(&self) -> &BTreeMap<PathBuf, (String, String)> {
+        &self.files
+    }
+
+    pub(super) fn planned_changes(&self) -> Vec<super::PlannedChange> {
+        self.changes
+            .iter()
+            .map(|change| super::PlannedChange {
+                path: change.path.clone(),
+                name: change.name.clone(),
+                from: change.from.clone(),
+                to: change.to.clone(),
+            })
+            .collect()
+    }
+
+    /// Writes the new requirements and refreshes the lockfile to match.
+    /// Returns the Cargo.lock a release age check verified.
+    pub(super) async fn apply(
+        &self,
+        lock: &ProjectLock,
+        pr: Option<(&Path, &BTreeSet<PathBuf>)>,
+    ) -> Result<Option<(PathBuf, String)>> {
         lock.check_files()?;
         let isolated = lock.provider == "cargo" && lock.cutoff.is_some();
         let original = if isolated {
@@ -462,22 +537,25 @@ impl Plan {
             Some(std::fs::read(&lock.lockfile)?)
         };
         let edited = Edits::apply(&self.files)?;
-        let result = super::run_updates(std::slice::from_ref(lock), &[], None).await;
-        if let Err(err) = result {
-            if let Some(original) = original {
-                if let Ok(meta) = lock.lockfile.symlink_metadata()
-                    && !meta.is_file()
-                {
-                    bail!("refusing to restore over {}", lock.lockfile.display());
+        let result = super::run_updates(std::slice::from_ref(lock), &[], pr).await;
+        let verified = match result {
+            Ok(verified) => verified,
+            Err(err) => {
+                if let Some(original) = original {
+                    if let Ok(meta) = lock.lockfile.symlink_metadata()
+                        && !meta.is_file()
+                    {
+                        bail!("refusing to restore over {}", lock.lockfile.display());
+                    }
+                    if std::fs::read(&lock.lockfile).ok().as_ref() != Some(&original) {
+                        crate::file::write_atomic(&lock.lockfile, original)?;
+                    }
                 }
-                if std::fs::read(&lock.lockfile).ok().as_ref() != Some(&original) {
-                    crate::file::write_atomic(&lock.lockfile, original)?;
-                }
+                return Err(err);
             }
-            return Err(err);
-        }
+        };
         edited.commit();
-        Ok(())
+        Ok(verified)
     }
 }
 
