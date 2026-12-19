@@ -576,7 +576,9 @@ mise upgrade --pr --dry-run --json
   requirement itself, each with its own pull request. The group with `bump`
   then proposes only a new requirement, and has nothing to update while the
   requirement already names the latest version; without a group that takes
-  the tool without `bump`, it does both.
+  the tool without `bump`, it does both. A group that pins writes the exact
+  newest version into the requirement, so it always takes the newer version
+  too.
 - **One branch each.** A group's pull request is on `mise/upgrade-<group>`
   (`branch_prefix` changes the `mise/upgrade-` part), and each group runs from
   the checkout as it was, so the rules above apply to each: later runs update

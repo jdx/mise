@@ -489,6 +489,40 @@ git push -q -f "$REMOTE" HEAD:main
 major=$(git -C "$REMOTE" rev-parse mise/upgrade-major)
 assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --group major 2>&1" "changed no config or lockfile"
 assert "git -C \"$REMOTE\" rev-parse mise/upgrade-major" "$major"
+# A newer version within the latest major goes to the refresh group alone.
+# twomajor is the dummy plugin with 1.0.0, 2.0.0 and 2.1.0.
+cp -RL "$MISE_DATA_DIR/plugins/dummy" "$MISE_DATA_DIR/plugins/twomajor"
+printf '#!/usr/bin/env bash\necho 1.0.0 2.0.0 2.1.0\n' >"$MISE_DATA_DIR/plugins/twomajor/bin/list-all"
+cat >mise.toml <<'TOML'
+[tools]
+twomajor = "2.0.0"
+
+[upgrade_prs.groups.major]
+tools = ["twomajor"]
+bump = true
+
+[upgrade_prs.groups.refresh]
+tools = ["*"]
+TOML
+mise lock
+sed 's/^twomajor = "2.0.0"$/twomajor = "2"/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+git add -A
+git commit -qm "a release within the latest major"
+git push -q -f "$REMOTE" HEAD:main
+assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --group major 2>&1" "changed no config or lockfile"
+mise upgrade --pr --group refresh
+assert "git -C \"$REMOTE\" diff --name-only main mise/upgrade-refresh" "mise.lock"
+assert_contains "git -C \"$REMOTE\" show mise/upgrade-refresh:mise.lock" 'version = "2.1.0"'
+# A group that pins in its place writes that version into the requirement.
+sed 's/^\[upgrade_prs.groups.major\]$/[upgrade_prs.groups.exact]/; s/^bump = true$/pin = true/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+git commit -qam "pin twomajor"
+git push -q -f "$REMOTE" HEAD:main
+mise upgrade --pr --group exact
+assert_contains "git -C \"$REMOTE\" show mise/upgrade-exact:mise.toml" 'twomajor = "2.1.0"'
+assert_contains "git -C \"$REMOTE\" show mise/upgrade-exact:mise.lock" 'version = "2.1.0"'
+assert_empty "git status --porcelain"
 
 # A group's dir must be in this repository: its pull request goes to it.
 git init -q other
