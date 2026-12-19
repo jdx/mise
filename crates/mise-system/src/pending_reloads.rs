@@ -9,6 +9,10 @@
 //! stages loses nothing. The services stage then writes down the services it
 //! was notified for before it changes anything, drops each one once its
 //! change is applied, and the next apply and plan replay whatever is left.
+//!
+//! Each write is stamped with an id of its own, so that the services stage
+//! drops only the entries it read: a file recorded again by another run in
+//! the meantime is a new entry, kept for a later run.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -23,7 +27,7 @@ use crate::services_common::ServiceNotifications;
 
 const VERSION: u32 = 1;
 
-#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 struct Record {
     version: u32,
@@ -35,15 +39,27 @@ struct Record {
 struct Source {
     kind: String,
     name: String,
+    /// the write that recorded it; empty in a record from an older mise
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    id: String,
 }
 
-impl From<&ResourceId> for Source {
-    fn from(source: &ResourceId) -> Self {
+impl Source {
+    fn stamped(source: &ResourceId, id: &str) -> Self {
         Self {
             kind: source.kind.clone(),
             name: source.name.clone(),
+            id: id.to_string(),
         }
     }
+
+    fn is(&self, source: &ResourceId) -> bool {
+        self.kind == source.kind && self.name == source.name
+    }
+}
+
+fn new_id() -> String {
+    mise_util::rand::random_string(12)
 }
 
 #[cfg(test)]
@@ -88,13 +104,14 @@ pub(crate) fn record(path: &Path, notifications: &ServiceNotifications) -> Recor
             return RecordGuard { _lock: None };
         }
     };
+    let id = new_id();
     if let Err(err) = change_locked(path, |record| {
         for (service, sources) in &notifications.sources {
             record
                 .services
                 .entry(service.clone())
                 .or_default()
-                .extend(sources.iter().map(Source::from));
+                .extend(sources.iter().map(|source| Source::stamped(source, &id)));
         }
     }) {
         warn!(
@@ -112,43 +129,52 @@ pub(crate) struct RecordGuard {
     _lock: Option<fslock::LockFile>,
 }
 
+/// The reloads recorded when an apply read the record.
+#[derive(Debug, Default)]
+pub(crate) struct Recorded(Record);
+
+impl Recorded {
+    /// Read the record as it is, without waiting for anything. For a plan or
+    /// a dry run, which change nothing.
+    pub(crate) fn read(path: &Path) -> Self {
+        Self(read(path))
+    }
+
+    /// Read the record under its lock: a files apply that has recorded its
+    /// notifications and is still writing its files is waited for, so its
+    /// reloads are made with the new files.
+    pub(crate) fn read_after_writes(path: &Path) -> Self {
+        match lock(path) {
+            Ok(_lock) => Self(read(path)),
+            Err(err) => {
+                warn!(
+                    "services: could not lock {}: {err:#}",
+                    path.with_extension("lock").display()
+                );
+                Self(read(path))
+            }
+        }
+    }
+
+    /// `notifications` and the reloads recorded that are still to do.
+    pub(crate) fn with(&self, notifications: &ServiceNotifications) -> ServiceNotifications {
+        let mut out = notifications.clone();
+        for (service, sources) in &self.0.services {
+            let entry = out.sources.entry(service.clone()).or_default();
+            for source in sources {
+                entry.insert(ResourceId::new(source.kind.clone(), source.name.clone()));
+            }
+        }
+        out
+    }
+}
+
 /// `notifications` and the reloads recorded at `path` that are still to do.
 pub(crate) fn with_recorded(
     path: &Path,
     notifications: &ServiceNotifications,
 ) -> ServiceNotifications {
-    merge(notifications, read(path))
-}
-
-/// [`with_recorded`], read under the record's lock: a files apply that has
-/// recorded its notifications and is still writing its files is waited for,
-/// so its reloads are made with the new files.
-pub(crate) fn with_recorded_after_writes(
-    path: &Path,
-    notifications: &ServiceNotifications,
-) -> ServiceNotifications {
-    let record = match lock(path) {
-        Ok(_lock) => read(path),
-        Err(err) => {
-            warn!(
-                "services: could not lock {}: {err:#}",
-                path.with_extension("lock").display()
-            );
-            read(path)
-        }
-    };
-    merge(notifications, record)
-}
-
-fn merge(notifications: &ServiceNotifications, record: Record) -> ServiceNotifications {
-    let mut out = notifications.clone();
-    for (service, sources) in record.services {
-        let entry = out.sources.entry(service).or_default();
-        for source in sources {
-            entry.insert(ResourceId::new(source.kind, source.name));
-        }
-    }
-    out
+    Recorded::read(path).with(notifications)
 }
 
 /// The record, or none when there is no record or it cannot be read. An
@@ -175,54 +201,67 @@ fn read(path: &Path) -> Record {
 /// disk, so another run's entries are never lost.
 pub(crate) struct Pending {
     path: PathBuf,
-    /// what notified each service this apply manages, as it read them: a
-    /// source recorded after that, by a files apply running at the same time,
-    /// is left for a later run
-    known: BTreeMap<String, BTreeSet<Source>>,
+    /// the entries this apply wrote down for each notified service, which it
+    /// drops once that service's change is applied
+    entries: BTreeMap<String, BTreeSet<Source>>,
 }
 
 impl Pending {
-    /// Write down `notified`, with what `notifications` says notified each.
-    /// `configured` is every service this apply manages: their earlier
-    /// entries were replayed into `notifications`, so the ones still needed
-    /// are among `notified`, and the rest are dropped. Entries for services
-    /// that this apply does not manage, from another config, are kept, and so
-    /// are sources recorded since `notifications` was read.
+    /// Write down `notified`, with what notified each: the entries `recorded`
+    /// held for it and the sources of this apply's own `notifications`.
+    /// `configured` is every service this apply manages: their entries in
+    /// `recorded` were replayed, so the ones still needed are among
+    /// `notified`, and the rest are dropped. Entries for services this apply
+    /// does not manage, from another config, are kept, and so are entries
+    /// recorded after `recorded` was read.
     pub(crate) fn begin<'a>(
         path: PathBuf,
+        recorded: &Recorded,
         notifications: &ServiceNotifications,
         configured: impl IntoIterator<Item = &'a str>,
         notified: impl IntoIterator<Item = String>,
     ) -> Self {
-        let known = configured
-            .into_iter()
-            .map(|service| {
-                let sources = notifications
-                    .sources
-                    .get(service)
-                    .into_iter()
-                    .flatten()
-                    .map(Source::from)
-                    .collect::<BTreeSet<_>>();
-                (service.to_string(), sources)
-            })
-            .collect::<BTreeMap<_, _>>();
-        let pending = Self { path, known };
-        update(&pending.path, |record| {
-            for (service, sources) in &pending.known {
+        let configured = configured.into_iter().collect::<BTreeSet<_>>();
+        let replayed = recorded
+            .0
+            .services
+            .iter()
+            .filter(|(service, _)| configured.contains(service.as_str()))
+            .collect::<Vec<_>>();
+        let id = new_id();
+        let mut entries = BTreeMap::new();
+        for service in notified {
+            let mut sources = recorded
+                .0
+                .services
+                .get(&service)
+                .cloned()
+                .unwrap_or_default();
+            for source in notifications.sources.get(&service).into_iter().flatten() {
+                if !sources.iter().any(|recorded| recorded.is(source)) {
+                    sources.insert(Source::stamped(source, &id));
+                }
+            }
+            entries.insert(service, sources);
+        }
+        update(&path, |record| {
+            for (service, sources) in &replayed {
                 forget(record, service, sources);
             }
-            for service in notified {
-                let sources = pending.known.get(&service).cloned().unwrap_or_default();
-                record.services.entry(service).or_default().extend(sources);
+            for (service, sources) in &entries {
+                record
+                    .services
+                    .entry(service.clone())
+                    .or_default()
+                    .extend(sources.iter().cloned());
             }
         });
-        pending
+        Self { path, entries }
     }
 
     /// Note that `service`'s change has been applied.
     pub(crate) fn applied(&self, service: &str) {
-        let Some(sources) = self.known.get(service) else {
+        let Some(sources) = self.entries.get(service) else {
             return;
         };
         update(&self.path, |record| forget(record, service, sources));
@@ -283,30 +322,44 @@ mod tests {
         notifications
     }
 
+    fn files(paths: &[&str]) -> indexmap::IndexSet<ResourceId> {
+        paths
+            .iter()
+            .map(|path| ResourceId::new("file", *path))
+            .collect()
+    }
+
+    /// A services apply as `apply_with_notifications` makes it: read the
+    /// record, then write down what it was notified for.
+    fn services_apply<'a>(
+        path: &Path,
+        notifications: &ServiceNotifications,
+        configured: impl IntoIterator<Item = &'a str>,
+        notified: &[&str],
+    ) -> Pending {
+        Pending::begin(
+            path.to_path_buf(),
+            &Recorded::read(path),
+            notifications,
+            configured,
+            notified.iter().map(|service| service.to_string()),
+        )
+    }
+
     #[test]
     fn replays_what_was_not_applied_and_forgets_what_was() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bootstrap").join("pending.toml");
         let notifications = notified("/etc/app.conf", &["app", "worker"]);
 
-        let pending = Pending::begin(
-            path.clone(),
-            &notifications,
-            ["app", "worker"],
-            ["app".to_string(), "worker".to_string()],
-        );
+        let pending = services_apply(&path, &notifications, ["app", "worker"], &["app", "worker"]);
         pending.applied("app");
 
         // a later run has no notification of its own
         let replayed = with_recorded(&path, &ServiceNotifications::default());
         assert!(!replayed.contains("app"));
         assert!(replayed.contains("worker"));
-        assert_eq!(
-            replayed.sources["worker"],
-            [ResourceId::new("file", "/etc/app.conf")]
-                .into_iter()
-                .collect::<indexmap::IndexSet<_>>()
-        );
+        assert_eq!(replayed.sources["worker"], files(&["/etc/app.conf"]));
 
         pending.applied("worker");
         assert!(!path.exists());
@@ -316,17 +369,17 @@ mod tests {
     fn a_new_apply_replaces_its_own_entries_only() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pending.toml");
-        Pending::begin(
-            path.clone(),
+        services_apply(
+            &path,
             &notified("/etc/a.conf", &["a", "other"]),
             ["a", "other"],
-            ["a".to_string(), "other".to_string()],
+            &["a", "other"],
         );
         // the next apply, from a config without `other`, replayed `a` and
         // found nothing to do for it
-        let notifications = with_recorded(&path, &notified("/etc/b.conf", &["b"]));
-        assert!(notifications.contains("a"));
-        Pending::begin(path.clone(), &notifications, ["a", "b"], ["b".to_string()]);
+        let notifications = notified("/etc/b.conf", &["b"]);
+        assert!(with_recorded(&path, &notifications).contains("a"));
+        services_apply(&path, &notifications, ["a", "b"], &["b"]);
         let replayed = with_recorded(&path, &ServiceNotifications::default());
         assert!(!replayed.contains("a"));
         assert!(replayed.contains("b"));
@@ -339,18 +392,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pending.toml");
         // run A is still waiting on `a` when run B records and applies `b`
-        let first = Pending::begin(
-            path.clone(),
-            &notified("/etc/a.conf", &["a"]),
-            ["a"],
-            ["a".to_string()],
-        );
-        let second = Pending::begin(
-            path.clone(),
-            &notified("/etc/b.conf", &["b"]),
-            ["b"],
-            ["b".to_string()],
-        );
+        let first = services_apply(&path, &notified("/etc/a.conf", &["a"]), ["a"], &["a"]);
+        let second = services_apply(&path, &notified("/etc/b.conf", &["b"]), ["b"], &["b"]);
         second.applied("b");
         let replayed = with_recorded(&path, &ServiceNotifications::default());
         assert!(replayed.contains("a"));
@@ -369,15 +412,10 @@ mod tests {
 
         // the next run finds the file matching, so nothing notifies `app`
         let replayed = with_recorded(&path, &ServiceNotifications::default());
-        assert_eq!(
-            replayed.sources["app"],
-            [ResourceId::new("file", "/etc/app.conf")]
-                .into_iter()
-                .collect::<indexmap::IndexSet<_>>()
-        );
+        assert_eq!(replayed.sources["app"], files(&["/etc/app.conf"]));
 
         // its services stage reloads `app`, which clears the record
-        let pending = Pending::begin(path.clone(), &replayed, ["app"], ["app".to_string()]);
+        let pending = services_apply(&path, &ServiceNotifications::default(), ["app"], &["app"]);
         pending.applied("app");
         assert!(!path.exists());
     }
@@ -390,13 +428,7 @@ mod tests {
         drop(record(&path, &notifications));
         // the services stage of the same run: `idle` had nothing to do, and
         // `app` was reloaded
-        let notifications = with_recorded(&path, &notifications);
-        let pending = Pending::begin(
-            path.clone(),
-            &notifications,
-            ["app", "idle"],
-            ["app".to_string()],
-        );
+        let pending = services_apply(&path, &notifications, ["app", "idle"], &["app"]);
         pending.applied("app");
         assert!(!path.exists());
     }
@@ -406,22 +438,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pending.toml");
         // an earlier run is still waiting on `a`
-        let _first = Pending::begin(
-            path.clone(),
-            &notified("/etc/a.conf", &["a"]),
-            ["a"],
-            ["a".to_string()],
-        );
+        let _first = services_apply(&path, &notified("/etc/a.conf", &["a"]), ["a"], &["a"]);
         drop(record(&path, &notified("/etc/b.conf", &["a", "b"])));
         let replayed = with_recorded(&path, &ServiceNotifications::default());
         assert_eq!(
             replayed.sources["a"],
-            [
-                ResourceId::new("file", "/etc/a.conf"),
-                ResourceId::new("file", "/etc/b.conf"),
-            ]
-            .into_iter()
-            .collect::<indexmap::IndexSet<_>>()
+            files(&["/etc/a.conf", "/etc/b.conf"])
         );
         assert!(replayed.contains("b"));
     }
@@ -435,17 +457,18 @@ mod tests {
     }
 
     #[test]
-    fn a_source_recorded_after_the_services_read_is_kept() {
+    fn a_change_recorded_after_the_services_read_is_kept() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pending.toml");
         drop(record(&path, &notified("/etc/old.conf", &["app"])));
         // a services apply reads the record...
-        let notifications = with_recorded(&path, &ServiceNotifications::default());
+        let recorded = Recorded::read(&path);
         // ...then a files apply running at the same time records a new change
         drop(record(&path, &notified("/etc/new.conf", &["app", "idle"])));
         let pending = Pending::begin(
             path.clone(),
-            &notifications,
+            &recorded,
+            &ServiceNotifications::default(),
             ["app", "idle"],
             ["app".to_string()],
         );
@@ -453,13 +476,28 @@ mod tests {
         // the reload the services apply made may have read the old file, so
         // the newer change is still to do
         let replayed = with_recorded(&path, &ServiceNotifications::default());
-        assert_eq!(
-            replayed.sources["app"],
-            [ResourceId::new("file", "/etc/new.conf")]
-                .into_iter()
-                .collect::<indexmap::IndexSet<_>>()
-        );
+        assert_eq!(replayed.sources["app"], files(&["/etc/new.conf"]));
         assert!(replayed.contains("idle"));
+    }
+
+    #[test]
+    fn the_same_file_recorded_again_after_the_services_read_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pending.toml");
+        drop(record(&path, &notified("/etc/app.conf", &["app"])));
+        let recorded = Recorded::read(&path);
+        // another files apply changes the same file again
+        drop(record(&path, &notified("/etc/app.conf", &["app"])));
+        let pending = Pending::begin(
+            path.clone(),
+            &recorded,
+            &ServiceNotifications::default(),
+            ["app"],
+            ["app".to_string()],
+        );
+        pending.applied("app");
+        let replayed = with_recorded(&path, &ServiceNotifications::default());
+        assert_eq!(replayed.sources["app"], files(&["/etc/app.conf"]));
     }
 
     #[test]
@@ -472,10 +510,9 @@ mod tests {
         let reader = {
             let path = path.clone();
             std::thread::spawn(move || {
-                let notifications =
-                    with_recorded_after_writes(&path, &ServiceNotifications::default());
+                let recorded = Recorded::read_after_writes(&path);
                 done.send(()).unwrap();
-                notifications
+                recorded.with(&ServiceNotifications::default())
             })
         };
         assert!(
@@ -485,6 +522,43 @@ mod tests {
         );
         drop(writing);
         assert!(reader.join().unwrap().contains("app"));
+    }
+
+    #[test]
+    fn a_plain_read_neither_waits_nor_creates_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bootstrap").join("pending.toml");
+        assert!(
+            Recorded::read(&path)
+                .with(&ServiceNotifications::default())
+                .sources
+                .is_empty()
+        );
+        assert!(!path.parent().unwrap().exists());
+
+        let writing = record(&path, &notified("/etc/app.conf", &["app"]));
+        assert!(
+            Recorded::read(&path)
+                .with(&ServiceNotifications::default())
+                .contains("app")
+        );
+        drop(writing);
+    }
+
+    #[test]
+    fn a_record_from_an_older_mise_is_replayed_and_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pending.toml");
+        std::fs::write(
+            &path,
+            "version = 1\n\n[[services.app]]\nkind = \"file\"\nname = \"/etc/app.conf\"\n",
+        )
+        .unwrap();
+        let replayed = with_recorded(&path, &ServiceNotifications::default());
+        assert_eq!(replayed.sources["app"], files(&["/etc/app.conf"]));
+        let pending = services_apply(&path, &ServiceNotifications::default(), ["app"], &["app"]);
+        pending.applied("app");
+        assert!(!path.exists());
     }
 
     #[test]

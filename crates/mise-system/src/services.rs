@@ -516,10 +516,16 @@ pub fn apply_with_notifications(
 ) -> Result<GatedServices> {
     // a reload an earlier apply did not make is asked for again: the file
     // that notified it already matches, so it notifies nothing now. A files
-    // apply still writing what it recorded is waited for.
+    // apply still writing what it recorded is waited for, except by a dry
+    // run, which changes nothing.
     let pending_path = crate::pending_reloads::default_path();
-    let notifications =
-        &crate::pending_reloads::with_recorded_after_writes(&pending_path, notifications);
+    let recorded = if dry_run {
+        crate::pending_reloads::Recorded::read(&pending_path)
+    } else {
+        crate::pending_reloads::Recorded::read_after_writes(&pending_path)
+    };
+    let own_notifications = notifications;
+    let notifications = &recorded.with(own_notifications);
     let mut actions = vec![];
     let mut unknown = vec![];
     // the entries notified for each unit, by manager and unit
@@ -601,7 +607,8 @@ pub fn apply_with_notifications(
     // not make, for whatever reason, is made by a later one.
     let pending = std::sync::Arc::new(crate::pending_reloads::Pending::begin(
         pending_path,
-        notifications,
+        &recorded,
+        own_notifications,
         requests.iter().map(|request| request.name.as_str()),
         notified.values().flatten().cloned(),
     ));
