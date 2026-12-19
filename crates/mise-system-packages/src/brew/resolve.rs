@@ -121,18 +121,21 @@ impl FormulaKey {
 
 /// The options the config declares for `formula`, under any of its names. They
 /// belong to the formula, so they apply when it is a dependency too, and
-/// whichever spelling resolved it first.
+/// whichever spelling resolved it first. A formula its old tap moved
+/// (`moved_from`) also takes the options declared under the name it was asked
+/// for.
 fn configured_options<'a>(
     formula: &Formula,
+    moved_from: Option<&str>,
     formula_options: &'a BTreeMap<String, Vec<String>>,
 ) -> Result<Option<&'a Vec<String>>> {
     let tap = formula.tap.as_deref().filter(|tap| *tap != "homebrew/core");
     let mut found: Option<&Vec<String>> = None;
-    for name in formula.names() {
-        let key = match tap {
-            Some(tap) => format!("{tap}/{name}"),
-            None => name.to_string(),
-        };
+    let names = formula.names().map(|name| match tap {
+        Some(tap) => format!("{tap}/{name}"),
+        None => name.to_string(),
+    });
+    for key in names.chain(moved_from.map(str::to_string)) {
         let Some(options) = formula_options.get(&key) else {
             continue;
         };
@@ -213,6 +216,18 @@ pub(super) fn formulae_by_name(
             for name in names(&rf.formula, oldname) {
                 by_name.entry(name).or_insert(rf);
             }
+        }
+    }
+    // The name a dependent asked for before its old tap moved the formula
+    // (`tap_migrations.json`), as the dependent spells it: with that tap, or
+    // without one when the dependent is from the same tap.
+    for rf in closure {
+        let Some(moved_from) = rf.moved_from.as_deref() else {
+            continue;
+        };
+        let bare = api::split_tap_name(moved_from).map(|(.., name)| name);
+        for name in std::iter::once(moved_from).chain(bare) {
+            by_name.entry(Cow::Borrowed(name)).or_insert(rf);
         }
     }
     by_name
@@ -453,7 +468,9 @@ async fn resolve_closure(
                 }
                 // before the dependencies are read: options mean a source
                 // build, which needs the build dependencies
-                if let Some(options) = configured_options(&formula, formula_options)? {
+                if let Some(options) =
+                    configured_options(&formula, moved_from.as_deref(), formula_options)?
+                {
                     formula.select_options(options)?;
                 }
                 let tag = dep_tag(&formula, &host_tag);
@@ -680,6 +697,17 @@ async fn fetch_formula_with_fallback(
     }
 }
 
+/// Which error to report when neither a dependency's tap nor core resolved it.
+/// Core not having it says nothing new about a tap definition that only lacked
+/// a Ruby, and a dry run sets that one aside, so that error is kept.
+fn core_fallback_error(tap_err: Report, core_err: Report) -> Report {
+    if super::tap::RubyRequired::caused(&tap_err) {
+        tap_err
+    } else {
+        core_err
+    }
+}
+
 /// A name without a tap, resolved in the tap of the formula that names it.
 fn is_untapped_dependency_name(key: &FormulaKey) -> bool {
     key.tap_name.is_some() && api::split_tap_name(&key.name).is_none()
@@ -693,7 +721,10 @@ async fn core_fallback(key: &FormulaKey, err: Report) -> Result<Fetched> {
             "brew: {} unavailable in tap metadata ({err}); falling back to core metadata",
             key.name
         );
-        return Ok(Fetched::core(api::formula(&key.name).await?));
+        return match api::formula(&key.name).await {
+            Ok(formula) => Ok(Fetched::core(formula)),
+            Err(core_err) => Err(core_fallback_error(err, core_err)),
+        };
     }
     Err(err)
 }
@@ -1066,17 +1097,17 @@ mod tests {
         };
         let by_alias = options(&[("acme/tools/gadget", "with-extras")]);
         assert_eq!(
-            configured_options(&formula, &by_alias).unwrap(),
+            configured_options(&formula, None, &by_alias).unwrap(),
             Some(&vec!["with-extras".to_string()])
         );
         // a bare name is a core formula, not this tap's
         let core = options(&[("widget", "with-extras")]);
-        assert_eq!(configured_options(&formula, &core).unwrap(), None);
+        assert_eq!(configured_options(&formula, None, &core).unwrap(), None);
         let conflicting = options(&[
             ("acme/tools/widget", "with-extras"),
             ("acme/tools/gadget", "with-docs"),
         ]);
-        assert!(configured_options(&formula, &conflicting).is_err());
+        assert!(configured_options(&formula, None, &conflicting).is_err());
     }
 
     /// A tap definition is first evaluated with the options its queue key
@@ -1204,6 +1235,54 @@ mod tests {
                 .starts_with("evaluating the tap definition for widget requires Ruby 3"),
             "{}",
             unplanned[0].1
+        );
+    }
+
+    #[test]
+    fn a_dependency_that_needs_ruby_keeps_that_error_when_core_lacks_it() {
+        use super::super::tap::RubyRequired;
+        let needs_ruby = || {
+            Report::from(RubyRequired {
+                name: "helper".to_string(),
+            })
+        };
+        let core = || eyre::eyre!("no core formula 'helper'");
+        assert!(RubyRequired::caused(&core_fallback_error(
+            needs_ruby(),
+            core()
+        )));
+        let err = core_fallback_error(eyre::eyre!("tap is down"), core());
+        assert_eq!(err.to_string(), "no core formula 'helper'");
+    }
+
+    /// A moved formula is found by the name its dependents asked for, and
+    /// takes the options declared under that name.
+    #[test]
+    fn a_moved_formula_keeps_the_name_it_was_asked_by() {
+        let mut moved = resolved(serde_json::json!({
+            "name": "helper-ng", "tap": "new/tools", "versions": {"stable": "1.0"},
+        }));
+        moved.moved_from = Some("old/tools/helper".to_string());
+        let closure = [moved];
+        let by_name = formulae_by_name(&closure);
+        for name in [
+            "helper-ng",
+            "new/tools/helper-ng",
+            "old/tools/helper",
+            "helper",
+        ] {
+            assert!(by_name.contains_key(name), "{name} is not indexed");
+        }
+
+        let options =
+            BTreeMap::from([("old/tools/helper".to_string(), vec!["with-x".to_string()])]);
+        assert_eq!(
+            configured_options(&closure[0].formula, Some("old/tools/helper"), &options).unwrap(),
+            Some(&vec!["with-x".to_string()])
+        );
+        assert_eq!(
+            configured_options(&closure[0].formula, None, &options).unwrap(),
+            None
         );
     }
 }

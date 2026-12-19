@@ -610,12 +610,14 @@ impl SystemPackageManager for BrewManager {
         // remnant of a failed install and must not mask a retry
         let mut statuses = Vec::with_capacity(pkgs.len());
         for req in pkgs {
-            let linked_name = request_formula_name(&req.name);
-            let linked = pour::linked_state(linked_name);
+            let linked_name = installed_formula_name(&req.name);
+            let linked = pour::linked_state(&linked_name);
             let display_name = match (&linked, is_tapped_formula(&req.name)) {
-                (Some(_), true) => {
-                    installed_from_other_tap(&req.name, linked_name, pour::linked_tap(linked_name))
-                }
+                (Some(_), true) => installed_from_other_tap(
+                    &req.name,
+                    &linked_name,
+                    pour::linked_tap(&linked_name),
+                ),
                 _ => None,
             };
             let state = linked_package_state(&req.version, linked);
@@ -722,7 +724,21 @@ fn built_as_requested(
         .unwrap_or_default();
     options.sort();
     options.dedup();
-    pour::built_with(request_formula_name(&request.name), &options)
+    pour::built_with(&installed_formula_name(&request.name), &options)
+}
+
+/// The formula installed for a request: the one it names, or for a tapped
+/// name whose old tap moved and renamed it, the one its receipt says was
+/// installed in its place.
+fn installed_formula_name(request_name: &str) -> std::borrow::Cow<'_, str> {
+    let name = request_formula_name(request_name);
+    if is_tapped_formula(request_name)
+        && pour::linked_state(name).is_none()
+        && let Some(moved) = pour::linked_moved_formula(request_name)
+    {
+        return std::borrow::Cow::Owned(moved);
+    }
+    std::borrow::Cow::Borrowed(name)
 }
 
 /// The tapped formula a keg was installed as, when its receipt names another
