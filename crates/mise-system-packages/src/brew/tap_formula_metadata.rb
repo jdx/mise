@@ -373,14 +373,17 @@ class Formula
     # older formulae pass the bounds as a trailing positional hash
     def uses_from_macos(spec = nil, _bounds = nil, **options)
       return unless OS.linux?
-      spec ||= options.select { |key, _| key.is_a?(String) }
-      # An optional one is off until its option is selected, which the metadata
-      # cannot know, so it is not recorded as a dependency.
-      if spec.is_a?(Hash) && Array(spec.values.first).include?(:optional)
-        declared_options << "with-#{spec.keys.first.to_s.split("/").last}"
+      # A positional spec is recorded as it always was. The keyword form
+      # (`uses_from_macos "zlib" => :optional`) was dropped before; its optional
+      # ones stay off, since the metadata cannot know the selected options, but
+      # still declare their option.
+      return depends_on(spec) unless spec.nil?
+      keyword_spec = options.select { |key, _| key.is_a?(String) }
+      if Array(keyword_spec.values.first).include?(:optional)
+        declared_options << "with-#{keyword_spec.keys.first.split("/").last}"
         return
       end
-      depends_on(spec)
+      depends_on(keyword_spec)
     end
 
     def stable(&block)
