@@ -65,7 +65,7 @@ fn tree_id(
     hash_tree(pending.remove(&b""[..]).unwrap_or_default(), hash)
 }
 
-fn hash_tree(mut tree: Tree, hash: gix::hash::Kind) -> Result<gix::ObjectId> {
+pub(super) fn hash_tree(mut tree: Tree, hash: gix::hash::Kind) -> Result<gix::ObjectId> {
     tree.entries.sort_unstable();
     let mut bytes = Vec::new();
     tree.write_to(&mut bytes)?;
@@ -127,7 +127,15 @@ pub(super) fn attach(
     {
         return Ok(snapshot.with_dirty_git_revision(&revision, modified)?);
     }
-    let count = if repo.is_shallow()? {
+    let count = revision_count(repo, &commit)?;
+    Ok(snapshot.with_git_revision(&revision, modified, count)?)
+}
+
+pub(super) fn revision_count(
+    repo: &gix::Repository,
+    commit: &gix::Commit<'_>,
+) -> Result<Option<u64>> {
+    Ok(if repo.is_shallow()? {
         None
     } else {
         let mut count = 0u64;
@@ -136,6 +144,5 @@ pub(super) fn attach(
             count += 1;
         }
         Some(count)
-    };
-    Ok(snapshot.with_git_revision(&revision, modified, count)?)
+    })
 }

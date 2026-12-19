@@ -64,6 +64,8 @@ fn check_locked_directory(directory: &File, path: &Path) -> Result<()> {
     Ok(())
 }
 
+mod collection;
+pub(super) use collection::automatic;
 mod removal;
 pub use removal::NixStoreRemoval;
 

@@ -75,7 +75,7 @@ pub(super) fn install(output: &Output, slot: &Path) -> Result<()> {
 }
 
 fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
-    let (root, _store_guard) = roots::prepare(output)?;
+    let (root, store_guard) = roots::prepare(output)?;
     fs::create_dir_all(slot)?;
     let owner = tempfile::NamedTempFile::new_in(&root)?;
     fs::write(owner.path(), slot.canonicalize()?.as_os_str().as_bytes())?;
@@ -136,18 +136,21 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
     gc::publish(&registry, &[install], &infos, &prefix, None, || {
         symlink(bin, slot.join("bin"))?;
         Ok(())
-    })
+    })?;
+    drop(store_guard);
+    roots::automatic::after_change(&root);
+    Ok(())
 }
 
 pub(super) fn check_uninstall(slot: &Path) -> Result<Option<PathBuf>> {
-    let prefix = owned_prefix(slot)?;
-    if let Some(path) = &prefix {
-        gc::Retirement::load(path, &Default::default())?;
-    }
-    Ok(prefix)
+    let Some((path, _guard)) = owned_prefix(slot)? else {
+        return Ok(None);
+    };
+    gc::Retirement::load(&path, &Default::default())?;
+    Ok(Some(path))
 }
 
-fn owned_prefix(slot: &Path) -> Result<Option<PathBuf>> {
+fn owned_prefix(slot: &Path) -> Result<Option<(PathBuf, File)>> {
     let prefix = match fs::read_link(slot.join(".mise-nix")) {
         Ok(path) => path,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -166,6 +169,9 @@ fn owned_prefix(slot: &Path) -> Result<Option<PathBuf>> {
         "set MISE_NIX_ROOT to the original private directory to remove this Nix installation"
     );
     validate_root(root)?;
+    // A standalone uninstall holds a slot lock but no install publication
+    // lock. Exclude collection throughout each check and actual retirement.
+    let guard = roots::lock_publication(root)?;
     if !prefix.try_exists()? {
         return Ok(None);
     }
@@ -177,12 +183,16 @@ fn owned_prefix(slot: &Path) -> Result<Option<PathBuf>> {
         return Ok(None);
     }
     check_prefix(root, &prefix, &slot.canonicalize()?)?;
-    Ok(Some(prefix))
+    Ok(Some((prefix, guard)))
 }
 
 pub(super) fn uninstall(slot: &Path) -> Result<()> {
-    if let Some(prefix) = owned_prefix(slot)? {
+    if let Some((prefix, guard)) = owned_prefix(slot)? {
         remove_copy(&prefix, &Default::default())?;
+        drop(guard);
+        if let Some(root) = prefix.parent() {
+            roots::automatic::after_change(root);
+        }
     }
     Ok(())
 }
@@ -229,7 +239,7 @@ fn check_prefix(root: &Path, prefix: &Path, slot: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -242,6 +252,39 @@ mod tests {
         assert_eq!(check_uninstall(&slot)?, None);
         fs::create_dir_all(&root)?;
         assert!(check_uninstall(&slot).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_retirement_excludes_collection_until_the_prefix_is_gone() -> Result<()> {
+        let tmp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let slot = tmp.path().canonicalize()?;
+        let root = slot.join("custom");
+        let prefix = root.join("ab");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&prefix)?;
+        symlink(&prefix, slot.join(".mise-nix"))?;
+        fs::write(prefix.join(".owner"), slot.as_os_str().as_bytes())?;
+        let mut env = mise_util::testing::EnvVarGuard::new();
+        env.set("MISE_NIX_ROOT", &root);
+        let (path, guard) = owned_prefix(&slot)?.unwrap();
+        let collector = File::open(&root)?;
+        assert!(matches!(
+            collector.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        remove_copy(&path, &Default::default())?;
+        assert!(!prefix.exists());
+        assert!(matches!(
+            collector.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(guard);
+        collector.try_lock()?;
         Ok(())
     }
 
@@ -268,21 +311,17 @@ mod tests {
         assert!(link.is_symlink());
         Ok(())
     }
-    #[test]
-    fn gc_receipts_survive_failed_publication_and_retire_only_the_owned_copy() -> Result<()> {
+    pub(in super::super) fn signed_fixture()
+    -> Result<(mise_pkg::nix::Client, &'static str, String, Vec<u8>)> {
+        signed_at("/nix/store/00000000000000000000000000000000-example")
+    }
+
+    pub(in super::super) fn signed_at(
+        path: &str,
+    ) -> Result<(mise_pkg::nix::Client, &str, String, Vec<u8>)> {
         use base64::{Engine, prelude::BASE64_STANDARD};
         use ed25519_dalek::{Signer, SigningKey};
-        use mise_pkg::nix::{
-            Client,
-            gc::{Entry, Inventory, Registry},
-        };
-        let temp = tempfile::Builder::new()
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()?;
-        let parent = temp.path().canonicalize()?;
-        let store = parent.join("store");
-        let registry = gc::registry(&store)?;
-        let path = "/nix/store/00000000000000000000000000000000-example";
+        use mise_pkg::nix::Client;
         let key = SigningKey::from_bytes(&[7; 32]);
         let client = Client::new(&format!(
             "test:{}",
@@ -310,6 +349,22 @@ mod tests {
             &hash[7..],
             BASE64_STANDARD.encode(sig.to_bytes())
         );
+        Ok((client, path, info, nar))
+    }
+
+    #[test]
+    fn gc_receipts_survive_failed_publication_and_retire_only_the_owned_copy() -> Result<()> {
+        use mise_pkg::nix::{
+            Client,
+            gc::{Entry, Inventory, Registry},
+        };
+        let temp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let parent = temp.path().canonicalize()?;
+        let store = parent.join("store");
+        let registry = gc::registry(&store)?;
+        let (client, path, info, nar) = signed_fixture()?;
         let object = client.resolve(path, |_| Ok(info.as_bytes()))?.remove(0);
         let candidate = || -> Result<bool> {
             let entries = [Entry {

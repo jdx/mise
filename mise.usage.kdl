@@ -4720,7 +4720,7 @@ a trusted flake on Linux or macOS. No hooks or result links are used.
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[FLAKE]" help="Local directory with an optional #name (defaults to the nearest flake)" required=#false
         example "mise flake build" help="Get the default package"
-        example "mise flake build .#zlib --output dev" help="Get the development output"
+        example "mise flake build '.#zlib' --output dev" help="Get the development output"
     }
     cmd develop help="[experimental] Run a command inside a trusted local flake development shell" {
         long_help #"""
@@ -4766,15 +4766,16 @@ If you cannot identify it, leave it in place.
         }
         flag --shell-hook help="Run the trusted shellHook before this command (Linux only)"
         flag --snapshot help="Run in a writable copy of the flake source and discard changes on exit"
+        flag --with-packages help="Mount the installed, locked Nix [packages] from this flake's mise.toml read-only for pkg-config and CMake (Linux only, no snapshot or hook)"
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[FLAKE]" help="Local directory with an optional #name (defaults to the nearest flake)" required=#false
         arg "<-- COMMAND>…" help="Executable and its arguments" var=#true {
             complete type=command_args
         }
         example "mise flake develop -- cc --version" help="Use the default shell"
-        example "mise flake develop .#ci -- jq --version" help="Use the ci shell"
+        example "mise flake develop '.#ci' -- jq --version" help="Use the ci shell"
         example "mise flake develop --snapshot -- make test" help="Run tests with disposable project files"
-        example "mise flake develop --shell-hook .#ci -- cc --version" help="Run the reviewed ci hook first on Linux"
+        example "mise flake develop --shell-hook '.#ci' -- cc --version" help="Run the reviewed ci hook first on Linux"
     }
     cmd resolve help="[experimental] Resolve a package, app or development shell to its Nix store paths" effect=read {
         long_help #"""
@@ -4799,9 +4800,9 @@ Neither flake.lock nor mise.lock is written.
         flag --json help="Include the selected attribute, system, derivation and all outputs in JSON"
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[FLAKE]" help="Local directory with an optional #name (defaults to the nearest flake)" required=#false
-        example "mise flake resolve .#demo --app" help="Inspect an app"
+        example "mise flake resolve '.#demo' --app" help="Inspect an app"
         example "mise flake resolve" help="Resolve the default package"
-        example "mise flake resolve .#ci --dev-shell --json" help="Inspect a named development shell"
+        example "mise flake resolve '.#ci' --dev-shell --json" help="Inspect a named development shell"
     }
     cmd run help="[experimental] Run a trusted local flake app" {
         long_help #"""
@@ -4855,7 +4856,7 @@ A sandbox error stops the command without retrying it on the host.
         arg "[FLAKE]" help="Local directory with an optional #name (defaults to the nearest flake)" required=#false
         arg "[-- ARGS]…" help="Arguments passed directly to the selected executable" required=#false var=#true
         example "mise flake run -- --version" help="Run the default app"
-        example "mise flake run .#demo -- --version" help="Run a named app"
+        example "mise flake run '.#demo' -- --version" help="Run a named app"
     }
 }
 cmd fmt help="Format mise TOML configuration" effect=write {
@@ -7082,6 +7083,16 @@ Delete unused versions from the system installs directory instead of your own
 
 A version is kept when a config file your user has loaded, such as the system config, still selects it, or when a process you can inspect runs from it. Config files of other users are not known. mise uses `sudo` when it cannot write to the directory. Implies `--tools`.
 """#
+    }
+    flag --nix-store help="Only reclaim unreferenced signed objects in dedicated, mise-managed Nix stores" {
+        long_help #"""
+Only reclaim unreferenced signed objects in dedicated, mise-managed Nix stores
+
+Requires experimental Nix support, a reliable clock and exclusive use by registry-aware clients. Does not remove installed tools or flake data. A first observation starts seven days of grace. Explicit runs remove up to 32 objects per store. Use --dry-run to count unowned objects before grace and batch limits, without advancing the timer.
+
+After Nix installs and tool removals, mise also checks eligible stores it created, removing up to eight objects per store per day. Set MISE_NIX_AUTO_GC=0 to disable automatic cleanup.
+"""#
+        conflicts "--tools" "--configs" "--system" "--dry-run-code" "--monorepo"
     }
     flag --tools help="Only delete unused tool versions"
     flag "-h --help" help="Print help" action=help builtin=#true

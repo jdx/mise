@@ -53,6 +53,7 @@ If you cannot identify it, leave it in place.
 - **`--build-import <DRV^OUTPUT>`** — Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
 - **`--shell-hook`** — Run the trusted shellHook before this command (Linux only)
 - **`--snapshot`** — Run in a writable copy of the flake source and discard changes on exit
+- **`--with-packages`** — Mount the installed, locked Nix [packages] from this flake's mise.toml read-only for pkg-config and CMake (Linux only, no snapshot or hook)
 - **`-h --help`** — Print help
 
 ## Examples
@@ -66,7 +67,7 @@ mise flake develop -- cc --version
 Use the ci shell
 
 ```
-mise flake develop .#ci -- jq --version
+mise flake develop '.#ci' -- jq --version
 ```
 
 Run tests with disposable project files
@@ -78,7 +79,7 @@ mise flake develop --snapshot -- make test
 Run the reviewed ci hook first on Linux
 
 ```
-mise flake develop --shell-hook .#ci -- cc --version
+mise flake develop --shell-hook '.#ci' -- cc --version
 ```
 
 <!-- generated reference navigation -->

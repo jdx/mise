@@ -42,7 +42,7 @@ mise flake build
 Get the development output
 
 ```
-mise flake build .#zlib --output dev
+mise flake build '.#zlib' --output dev
 ```
 
 <!-- generated reference navigation -->

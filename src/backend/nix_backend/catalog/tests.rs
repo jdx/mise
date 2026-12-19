@@ -79,7 +79,6 @@ fn hosted_check_requires_complete_digests_and_a_canonical_cache_url() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn signed_shard(mark: Option<&str>) -> Result<Shard> {
-    use ed25519_dalek::{Signer, SigningKey};
     let row = Output::lookup("jq", "linux-x64")?.indexed().clone();
     let rows = ["1.8", "2.0", "2.0.1", "2.1", "edge"]
         .into_iter()
@@ -89,6 +88,12 @@ fn signed_shard(mark: Option<&str>) -> Result<Shard> {
             record
         })
         .collect();
+    signed_rows(rows, mark)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn signed_rows(rows: Vec<InstallRecord>, mark: Option<&str>) -> Result<Shard> {
+    use ed25519_dalek::{Signer, SigningKey};
     let bundle = mise_pkg_index::generate_install_with_preference(rows, |r| {
         mark == Some(r.resolution.version.as_str())
     })?;
@@ -100,6 +105,33 @@ fn signed_shard(mark: Option<&str>) -> Result<Shard> {
     )?;
     let hash = manifest.digest("jq", "x86_64-linux").unwrap();
     Ok(manifest.open("jq", "x86_64-linux", &bundle.shards[hash])?)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn exact_miss_requires_a_usable_shard_and_an_absent_version() -> Result<()> {
+    let missing =
+        |shard: &Shard, version| Output::missing_version("jq", "linux-x64", version, shard);
+    for mark in [Some("edge"), None] {
+        let shard = signed_shard(mark)?;
+        assert!(missing(&shard, "opaque-release")?);
+        assert!(!missing(&shard, "edge")?);
+        assert!(!missing(&shard, "latest")?);
+    }
+
+    let row = Output::lookup("jq", "linux-x64")?.indexed().clone();
+    let mut dev = row.clone();
+    dev.resolution.version = "opaque-release".into();
+    dev.resolution.output = "dev".into();
+    let partial = signed_rows(vec![row.clone(), dev.clone()], Some("test"))?;
+    assert!(!missing(&partial, "opaque-release")?);
+    let invalid = signed_rows(vec![row, dev], Some("opaque-release"))?;
+    assert!(missing(&invalid, "other").is_err());
+    assert_eq!(
+        Output::select("jq", "linux-x64", Some("test"), &invalid)?.version(),
+        "test"
+    );
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

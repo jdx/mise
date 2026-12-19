@@ -24,7 +24,7 @@ use eyre::Result;
 #[usage(
     verbatim_doc_comment,
     example("mise flake run -- --version", help = "Run the default app"),
-    example("mise flake run .#demo -- --version", help = "Run a named app")
+    example("mise flake run '.#demo' -- --version", help = "Run a named app")
 )]
 pub(super) struct Run {
     #[usage(flatten)]
