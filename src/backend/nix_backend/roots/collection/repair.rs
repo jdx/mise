@@ -81,7 +81,7 @@ type Inode = (u64, u64);
 fn inodes(tree: &Path) -> Result<HashSet<Inode>> {
     let mut inodes = HashSet::new();
     for entry in walkdir::WalkDir::new(tree).same_file_system(true) {
-        let meta = entry?.metadata()?;
+        let meta = fs::symlink_metadata(entry?.path())?;
         if meta.is_file() {
             inodes.insert((meta.dev(), meta.ino()));
         }
@@ -104,7 +104,7 @@ fn linked(root: &Path, inodes: &HashSet<Inode>) -> Result<BTreeSet<PathBuf>> {
         let shares = walkdir::WalkDir::new(prefix.path())
             .same_file_system(true)
             .into_iter()
-            .filter_map(|entry| entry.ok()?.metadata().ok())
+            .filter_map(|entry| fs::symlink_metadata(entry.ok()?.path()).ok())
             .any(|meta| meta.is_file() && inodes.contains(&(meta.dev(), meta.ino())));
         if shares {
             installs.insert(match fs::read(prefix.path().join(".owner")) {
@@ -162,18 +162,23 @@ mod tests {
     #[test]
     fn names_the_mise_command_for_a_damaged_linked_object() {
         // The text mise-pkg returns for a recorded object that fails to verify.
-        let error = io::Error::new(
-            io::ErrorKind::InvalidData,
-            "/data/nix/store/aaaa-tool no longer matches its signed hash (bad). Prefixes \
-             hard-link its files, so one of them may have been edited. Repair it with \
-             Registry::repair, then reinstall it and the prefixes that link it",
-        );
+        let text_source = "/data/nix/store/aaaa-tool no longer matches its signed hash (bad). \
+             Prefixes hard-link its files, so one of them may have been edited. Repair it \
+             with Registry::repair, then reinstall it and the prefixes that link it";
+        let error = io::Error::new(io::ErrorKind::InvalidData, text_source);
         let text = gc::name_repair(error).to_string();
         assert!(
             text.contains("Run `mise nix store repair /data/nix/store/aaaa-tool`"),
             "{text}"
         );
         assert!(!text.contains("Registry::repair"), "{text}");
+        // A wrapping error keeps the path after its own prefix.
+        let wrapped = io::Error::other(format!("cannot install: {text_source}"));
+        assert!(
+            gc::name_repair(wrapped)
+                .to_string()
+                .contains("Run `mise nix store repair /data/nix/store/aaaa-tool`")
+        );
         let other = gc::name_repair(io::Error::other("unrelated")).to_string();
         assert_eq!(other, "unrelated");
     }

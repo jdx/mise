@@ -151,7 +151,7 @@ pub(crate) fn install<'a, 'r, R: Read + 'r>(
     mut fetch: impl FnMut(&str) -> io::Result<R>,
 ) -> Result<LeasedInstall<'a>> {
     let root_key = mise_pkg::narinfo_path(root).ok_or_else(|| eyre!("invalid Nix root"))?;
-    Ok(registry
+    registry
         .install(client, root, |key| -> io::Result<Box<dyn Read + 'r>> {
             if !key.ends_with(".narinfo") {
                 return Ok(Box::new(fetch(key)?));
@@ -169,24 +169,32 @@ pub(crate) fn install<'a, 'r, R: Read + 'r>(
             }
             Ok(Box::new(io::Cursor::new(infos[key].clone())))
         })
-        .map_err(name_repair)?)
+        .map_err(name_repair)
 }
 
 /// mise-pkg names its own API when an edit through a prefix link damaged a
 /// store object. Name the mise command that repairs it instead.
-pub(crate) fn name_repair(error: io::Error) -> eyre::Report {
+pub(crate) fn name_repair<E>(error: E) -> eyre::Report
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
     const DAMAGED: &str = " no longer matches its signed hash";
     const FIX: &str =
         "Repair it with Registry::repair, then reinstall it and the prefixes that link it";
-    let text = error.to_string();
-    match text.split_once(DAMAGED) {
-        Some((path, _)) if text.contains(FIX) => {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    while let Some(current) = cause {
+        let text = current.to_string();
+        if let Some((before, _)) = text.split_once(DAMAGED)
+            && text.contains(FIX)
+        {
+            let path = before.rsplit(' ').next().unwrap_or(before);
             let command =
                 format!("Run `mise nix store repair {path}`, then reinstall the tools it lists");
-            eyre!(text.replace(FIX, &command))
+            return eyre!(text.replace(FIX, &command));
         }
-        _ => error.into(),
+        cause = current.source();
     }
+    error.into()
 }
 
 // Reuse the exact verified metadata for the existing higher-level relocation
