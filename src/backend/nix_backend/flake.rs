@@ -5,7 +5,6 @@ mod build;
 mod builder_fixture;
 mod cache;
 mod develop;
-#[cfg(target_os = "linux")]
 mod generation;
 #[cfg(target_os = "linux")]
 mod imports;

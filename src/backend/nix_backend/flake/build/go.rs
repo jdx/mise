@@ -3,7 +3,9 @@
 use super::{Settings, SettingsExt};
 use eyre::{Result, ensure, eyre};
 use futures_util::TryStreamExt;
-use mise_pkg_nix_build::{FlakeClosure, GoVendorPackage, LocalFlake, PublicGoProxy};
+#[cfg(target_os = "linux")]
+use mise_pkg_nix_build::{FlakeClosure, GoVendorPackage};
+use mise_pkg_nix_build::{LocalFlake, PublicGoProxy};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Cursor, Read};
 use std::sync::Arc;
@@ -26,6 +28,8 @@ pub(super) struct Approvals {
     pub(super) versions: BTreeSet<String>,
 }
 
+/// Vendoring runs the signed Go toolchain in the Linux program sandbox.
+#[cfg(target_os = "linux")]
 pub(super) struct Vendor<'a> {
     pub(super) request: GoVendorPackage<'a>,
     pub(super) downloads: Downloads,
@@ -95,6 +99,7 @@ impl Approvals {
         }))
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn vendor_request<'a>(
         &'a self,
         root: &'a LocalFlake,

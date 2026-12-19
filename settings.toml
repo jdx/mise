@@ -2550,9 +2550,10 @@ description = "Build Nix flake outputs and dev shell inputs that the signed cach
 docs = """
 Requires `experimental = true`. Like Nix, `mise flake build`, `mise flake run`
 and `mise flake develop` install what the signed Nix cache has and build the
-rest locally. Builds run on Linux in Bubblewrap with no network, credentials
-or home directory. Uncached fixed outputs, such as source tarballs, are
-downloaded over HTTPS and checked against their pinned hashes first.
+rest locally. Builds run with no network, credentials or home directory, in
+Bubblewrap on Linux and under Seatbelt on macOS. Uncached fixed outputs, such
+as source tarballs, are downloaded over HTTPS and checked against their
+pinned hashes first.
 
 Set this to `false`, or pass `--no-build`, to only substitute, as Nix's
 `--max-jobs 0` does. Anything missing from the cache then fails and is named.

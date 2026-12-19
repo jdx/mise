@@ -3,9 +3,9 @@ use super::super::runtime::Lease;
 use super::{Local, go, output};
 use eyre::{Result, WrapErr, ensure, eyre};
 use mise_pkg::nix::{Client, Report};
-use mise_pkg_nix_build::{
-    BuildError, LocalPackage, ResolvedInstallable, SandboxCheck, check_sandbox,
-};
+#[cfg(target_os = "linux")]
+use mise_pkg_nix_build::BuildError;
+use mise_pkg_nix_build::{LocalPackage, ResolvedInstallable, SandboxCheck, check_sandbox};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read};
 use std::path::Path;
@@ -13,6 +13,7 @@ use std::path::Path;
 pub(super) struct Prepared<'a> {
     resolved: &'a ResolvedInstallable,
     name: &'a str,
+    #[cfg(target_os = "linux")]
     vendor: Option<go::Vendor<'a>>,
 }
 
@@ -53,14 +54,15 @@ impl Local<'_> {
         resolved: &'a ResolvedInstallable,
         name: &'a str,
     ) -> Result<Prepared<'a>> {
-        let closure = &resolved.closure;
+        #[cfg(target_os = "linux")]
         let vendor = match self.go {
-            Some(go) => go.vendor_request(self.snapshot, (closure, name))?,
+            Some(go) => go.vendor_request(self.snapshot, (&resolved.closure, name))?,
             None => None,
         };
         Ok(Prepared {
             resolved,
             name,
+            #[cfg(target_os = "linux")]
             vendor,
         })
     }
@@ -117,6 +119,7 @@ impl Local<'_> {
         let Prepared {
             resolved,
             name,
+            #[cfg(target_os = "linux")]
             mut vendor,
         } = selection;
         let closure = &resolved.closure;
@@ -124,30 +127,30 @@ impl Local<'_> {
 
         if let Some((receipt, store, builds)) = entry.existing()? {
             let dirs = (store.as_path(), builds.as_path());
-            let package = match (&vendor, self.go) {
-                (Some(v), _) => v.request.restore_package(&receipt, client, dirs)?,
-                (None, Some(go)) => receipt.restore_package_with_public_go_proxy(
+            let package = match self.go {
+                #[cfg(target_os = "linux")]
+                _ if let Some(v) = &vendor => v.request.restore_package(&receipt, client, dirs)?,
+                Some(go) => receipt.restore_package_with_public_go_proxy(
                     self.snapshot,
                     (closure, name),
                     client,
                     dirs,
                     &go.policy,
                 )?,
-                (None, None) if let Some(trees) = self.trees => {
+                None if let Some(trees) = self.trees => {
                     trees.restore_package(&receipt, self.snapshot, (closure, name), client, dirs)?
                 }
-                (None, None) => {
-                    receipt.restore_package(self.snapshot, (closure, name), client, dirs)?
-                }
+                None => receipt.restore_package(self.snapshot, (closure, name), client, dirs)?,
             };
             return select(package);
         }
         ensure!(!offline, OFFLINE_MISS);
         ensure!(
             check_sandbox()? == SandboxCheck::Verified,
-            "could not verify the Linux build sandbox"
+            "could not verify the build sandbox"
         );
 
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let (mut work, store, builds) = entry.stage()?;
         let missing = mise_pkg::narinfo_path(&closure.outputs()[name])
             .ok_or_else(|| eyre!("invalid output path"))?;
@@ -159,8 +162,10 @@ impl Local<'_> {
             }
             fetch(key).map_err(|e| output::cache_error(key, e))
         };
-        let recorded = match (&mut vendor, self.go) {
-            (Some(v), _) => {
+        let recorded = match self.go {
+            #[cfg(target_os = "linux")]
+            _ if vendor.is_some() => {
+                let v = vendor.as_mut().expect("checked by the guard");
                 // Planning can launch bin/go. Keep its generation and GC
                 // blocker if the supervisor cannot confirm completion.
                 let running = lease.before_launch()?;
@@ -189,24 +194,23 @@ impl Local<'_> {
                 }
                 plan
             }
-            (None, Some(go)) => self.snapshot.plan_recorded_with_public_go_proxy(
+            Some(go) => self.snapshot.plan_recorded_with_public_go_proxy(
                 (closure, name),
                 client,
                 (&store, &builds),
                 &go.policy,
                 cache,
             ),
-            (None, None) if let Some(trees) = self.trees => trees.plan_recorded(
+            None if let Some(trees) = self.trees => trees.plan_recorded(
                 self.snapshot,
                 (closure, name),
                 client,
                 (&store, &builds),
                 cache,
             ),
-            (None, None) => {
-                self.snapshot
-                    .plan_recorded((closure, name), client, &store, &builds, cache)
-            }
+            None => self
+                .snapshot
+                .plan_recorded((closure, name), client, &store, &builds, cache),
         }
         .wrap_err("planning a local build")?;
         // An uncached fixed output is downloaded rather than built.
@@ -222,10 +226,11 @@ impl Local<'_> {
         // Vendoring fetched its modules while planning. Otherwise only the
         // reviewed public modules may reach the Go proxy, and every other
         // fixed output is downloaded by its pinned hash.
-        let mut downloads = self
-            .go
-            .filter(|_| vendor.is_none())
-            .map(|go| go.downloads());
+        #[cfg(target_os = "linux")]
+        let vendored = vendor.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let vendored = false;
+        let mut downloads = self.go.filter(|_| !vendored).map(|go| go.downloads());
         let (package, receipt) =
             recorded.realize_trusted_with_downloads(|url| -> io::Result<Box<dyn Read>> {
                 // Match the proxy by parsed host, so no spelling of it
