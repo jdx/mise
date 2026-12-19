@@ -431,7 +431,7 @@ pub async fn uninstall_version(
     let commands = find(config, tv).await;
     // One removal at a time, with or without commands of its own, so that the version
     // stays in place while another's `preuninstall` runs.
-    let _slot_claim = claim_nix_slot(backend.as_ref(), tv)?;
+    let slot_claim = claim_nix_slot(backend.as_ref(), tv)?;
     let Ok(_claim) = claim(&record) else {
         bail!("{tv} is already being uninstalled");
     };
@@ -459,17 +459,13 @@ pub async fn uninstall_version(
     run("preuninstall", &preuninstall);
     let result = backend.uninstall_version(config, tv, pr, false).await;
     let gone = is_gone(&install_path);
-    // Before `postuninstall`, which may run for long enough for the version to be
-    // installed again, with a record of its own.
+    // Cleanup can fail after removal. Run the hook whenever the install
+    // actually disappeared, even if there is a cleanup error to return.
     if gone {
-        // Before `postuninstall`, which may run for long enough for the version to be
-        // installed again, with a record of its own.
+        // Retire the old hook record before allowing a replacement. Keep
+        // the removal claim, but let postuninstall reinstall the same slot.
         forget_removed(&record, &install_path);
-    }
-    // An uninstall can fail after removing the installation, while cleaning up the
-    // download or cache, and a retry would find nothing to uninstall. It can also
-    // succeed without removing anything it could not look at.
-    if gone {
+        drop(slot_claim);
         let postuninstall = prepared.as_ref().and_then(|p| p.postuninstall.clone());
         run("postuninstall", &postuninstall);
     }

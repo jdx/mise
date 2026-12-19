@@ -1039,7 +1039,7 @@ impl Lock {
         config: &Config,
         snapshots: &mut BTreeMap<PathBuf, Option<Vec<u8>>>,
     ) -> Result<crate::packages::Plan> {
-        use crate::packages::{Mode, Plan, lock_scopes};
+        use crate::packages::{Plan, lock_scopes};
         if self.sidecars || !self.tool.is_empty() || self.lockfiles.is_some() {
             return Ok(Plan::default());
         }
@@ -1077,8 +1077,7 @@ impl Lock {
             }
             return Ok(Plan::default());
         }
-        let plan =
-            Plan::prepare_before(config, groups, Mode::Sync, self.get_before_date()?).await?;
+        let plan = Plan::prepare_lock(config, groups, self.get_before_date()?).await?;
         if self.show_human_status() {
             super::packages::preview(&plan, self.dry_run)?;
         }

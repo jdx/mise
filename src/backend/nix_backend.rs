@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use eyre::{Result, ensure};
+use eyre::{Result, ensure, eyre};
 
 use crate::args::BackendArg;
 use crate::backend::backend_type::BackendType;
@@ -15,7 +15,9 @@ use crate::lockfile::PlatformInfo;
 use crate::toolset::{ToolVersion, ToolVersionOptions};
 
 mod catalog;
-use catalog::Output;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod hosted;
+use catalog::{CatalogVersions, Output};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod install;
@@ -36,19 +38,44 @@ impl NixBackend {
         Self { ba: Arc::new(ba) }
     }
 
-    fn indexed(&self, platform: &str) -> Result<Output> {
+    async fn fetch(&self, platform: &str, version: Option<&str>) -> Result<Output> {
         Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
-        Output::lookup(&self.tool_name(), platform)
+        Output::fetch(&self.tool_name(), platform, version).await
     }
 
+    fn catalog_matches(
+        &self,
+        listing: CatalogVersions,
+        query: &str,
+        filter_prereleases: bool,
+    ) -> Result<Vec<String>> {
+        let CatalogVersions {
+            versions,
+            preferred,
+        } = listing;
+        if query == "latest" {
+            let version = preferred.ok_or_else(|| {
+                eyre!("ambiguous Nix version preference for {}", self.tool_name())
+            })?;
+            return Ok(vec![version]);
+        }
+        let matches = self.fuzzy_match_filter(versions, query, filter_prereleases);
+        if matches.len() > 1 && matches.last() != preferred.as_ref() {
+            // A prefix: request takes the last candidate. With no matching
+            // preference, retain only the exact match if it exists.
+            ensure!(
+                matches.iter().any(|v| v == query),
+                "multiple Nix versions match {query} without a matching catalog preference. Specify an exact version"
+            );
+            return Ok(vec![query.to_owned()]);
+        }
+        Ok(matches)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn output(&self, version: &str, platform: &str) -> Result<Output> {
-        let output = self.indexed(platform)?;
-        ensure!(
-            output.version() == version,
-            "no indexed Nix output for nix:{}@{version} on {platform}",
-            self.tool_name()
-        );
-        Ok(output)
+        Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
+        Output::cached(&self.tool_name(), platform, version)
     }
 }
 
@@ -72,8 +99,30 @@ impl Backend for NixBackend {
         slot.join(".mise-nix").is_dir() && slot.join("bin").is_dir()
     }
 
+    async fn is_install_satisfied(
+        &self,
+        config: &Arc<Config>,
+        tv: &ToolVersion,
+        check_symlink: bool,
+    ) -> Result<bool> {
+        if !self.is_version_installed(config, tv, check_symlink) {
+            return Ok(false);
+        }
+        let Some(info) = tv.lock_platforms.get(&self.get_platform_key()) else {
+            return Ok(true);
+        };
+        let Some(identity) = &info.nix_record else {
+            return Ok(false);
+        };
+        let receipt = tv.install_path().join(".mise-nix-record");
+        Ok(receipt
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() == identity.len() as u64)
+            && std::fs::read_to_string(receipt).is_ok_and(|actual| actual == *identity))
+    }
+
     fn versions_host_tool(&self) -> std::result::Result<String, String> {
-        Err("Nix versions come from the embedded catalog".to_owned())
+        Err("Nix versions come from the signed catalog".to_owned())
     }
 
     async fn list_remote_versions_with_info_and_options(
@@ -84,16 +133,51 @@ impl Backend for NixBackend {
         _refresh: bool,
         _has_local_version_listing_override: bool,
     ) -> Result<Vec<VersionInfo>> {
-        // The signed catalog is already local, even on the first offline run.
+        // Hosted requests recheck the channel on every online listing.
         self._list_remote_versions(config).await
     }
 
     async fn _list_remote_versions(&self, _: &Arc<Config>) -> Result<Vec<VersionInfo>> {
-        let output = self.indexed(&self.get_platform_key())?;
-        Ok(vec![VersionInfo {
-            version: output.version().to_string(),
-            ..Default::default()
-        }])
+        Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
+        Ok(
+            Output::versions(&self.tool_name(), &self.get_platform_key())
+                .await?
+                .versions
+                .into_iter()
+                .map(|version| VersionInfo {
+                    version,
+                    ..Default::default()
+                })
+                .collect(),
+        )
+    }
+
+    async fn list_versions_matching_with_selection_options(
+        &self,
+        config: &Arc<Config>,
+        query: &str,
+        selection_opts: &ToolVersionOptions,
+        before_date: Option<jiff::Timestamp>,
+        _refresh: bool,
+    ) -> Result<Vec<String>> {
+        Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
+        let order = self.version_order(selection_opts)?;
+        let listing = Output::versions(&self.tool_name(), &self.get_platform_key()).await?;
+        let mut matches = order.order(self.catalog_matches(
+            listing,
+            query,
+            !self.include_prereleases(selection_opts),
+        )?);
+        if let Some(before) = before_date {
+            self.drop_matches_hidden_by_cutoff(config, &mut matches, before, selection_opts, query)
+                .await?;
+            ensure!(
+                query != "latest" || !matches.is_empty(),
+                "the preferred Nix version for {} is newer than the release cutoff",
+                self.tool_name()
+            );
+        }
+        Ok(matches)
     }
 
     async fn resolve_lock_info(
@@ -101,7 +185,10 @@ impl Backend for NixBackend {
         tv: &ToolVersion,
         target: &PlatformTarget,
     ) -> Result<PlatformInfo> {
-        Ok(self.output(&tv.version, &target.to_key())?.lock())
+        Ok(self
+            .fetch(&target.to_key(), Some(&tv.version))
+            .await?
+            .lock())
     }
 
     fn locked_entry_error(
@@ -110,8 +197,9 @@ impl Backend for NixBackend {
         platform: &str,
         locked: Option<&PlatformInfo>,
     ) -> Option<eyre::Report> {
-        self.output(&tv.version, platform)
-            .and_then(|o| o.check_lock(locked))
+        Settings::get()
+            .ensure_experimental(mise_config::experimental::NIX.what)
+            .and_then(|()| catalog::check_entry(&self.tool_name(), platform, &tv.version, locked))
             .err()
     }
 
@@ -121,14 +209,19 @@ impl Backend for NixBackend {
         tv: ToolVersion,
     ) -> Result<ToolVersion> {
         let platform = self.get_platform_key();
-        let output = self.output(&tv.version, &platform)?;
+        let output = self.fetch(&platform, Some(&tv.version)).await?;
         output.ensure_native()?;
         ensure!(
             !tv.install_path_is_explicit,
             "Nix outputs require a private user install and cannot use --system, --shared or an explicit destination"
         );
+        let mut tv = tv;
         if let Some(info) = tv.lock_platforms.get(&platform) {
             output.check_lock(Some(info))?;
+        } else if !_ctx.locked {
+            // Bind an unlocked selection across the wait for the slot lock.
+            // Never manufacture a missing --locked entry.
+            tv.lock_platforms.insert(platform, output.lock());
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if !_ctx.dry_run {
@@ -159,6 +252,7 @@ impl Backend for NixBackend {
             let mut tv = tv;
             let platform = self.get_platform_key();
             let output = self.output(&tv.version, &platform)?;
+            output.check_lock(tv.lock_platforms.get(&platform))?;
             let path = tv.install_path();
             let lock = output.lock();
             // A detached blocking task would outlive the slot and publication

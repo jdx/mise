@@ -357,34 +357,29 @@ pub(in crate::lockfile) fn trusted_inherited_local(
         return false;
     }
     let local = lockfile::is_local_config(path);
+    let project_only = locks
+        .values()
+        .all(|groups| groups.keys().all(|id| id == "project"));
     if !local {
         let Some(env) = lockfile::extract_env_from_config_path(&path.with_extension("toml")) else {
             return false;
         };
-        if locks
-            .values()
-            .any(|groups| groups.keys().any(|id| id != "project"))
-        {
+        if !project_only {
             return trusted_environment_groups(config, task_view, path, locks, &env);
         }
     }
-    if let Some(base) = config.monorepo_lockfile_root()
+    if !project_only
+        && let Some(base) = config.monorepo_lockfile_root()
         && path.parent() == Some(crate::config::monorepo_lockfile_dir(&base).as_path())
-        && locks
-            .values()
-            .any(|groups| groups.keys().any(|id| id != "project"))
     {
         return trusted_child_groups(config, &base, path, locks);
     }
-    if crate::packages::Scope::project_for_lock(config, false, local)
-        .is_ok_and(|scope| scope.is_some_and(|s| s.path == path))
-    {
+    let project_matches = crate::packages::Scope::project_for_lock(config, false, local)
+        .is_ok_and(|scope| scope.is_some_and(|s| s.path == path));
+    if project_only && project_matches {
         return true;
     }
-    if locks
-        .values()
-        .any(|groups| groups.keys().any(|key| key != "project"))
-    {
+    if !project_only {
         if !local || config.monorepo_lockfile_root().is_some() {
             return false;
         }
@@ -395,6 +390,11 @@ pub(in crate::lockfile) fn trusted_inherited_local(
         // includes scripts and TOML includes after template resolution.
         return task_view.loaded_task_maps(false).iter().any(|tasks| {
             let mut allowed = std::collections::BTreeSet::new();
+            // A matching project can authorize only its own group. Tasks in
+            // the same file still need trusted declarations and pinned includes.
+            if project_matches {
+                allowed.insert("project".to_owned());
+            }
             for task in tasks.package_declarations() {
                 if !task.global
                     && !task.packages.is_empty()

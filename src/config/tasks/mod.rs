@@ -195,10 +195,21 @@ impl Config {
             .get(&task.config_source)
             .ok_or_else(|| eyre::eyre!("missing shared config for task {}", task.name))?
             .config_root();
-        let tasks = load_tasks_in_dir_inner(&shared, &root, &shared.config_files, true).await?;
+        let tasks =
+            load_tasks_in_dir_inner(&shared, &root, &shared.config_files, DirectoryView::Shared)
+                .await?;
         Ok(tasks
             .into_iter()
             .find(|t| t.name == task.name && t.config_source == task.config_source))
+    }
+
+    /// Resolve an individual task in the proposal without environment
+    /// overlays, using the same filtered view as a project package edit.
+    pub(crate) async fn base_package_tasks_in_dir(
+        self: &Arc<Self>,
+        dir: &Path,
+    ) -> Result<Vec<Task>> {
+        load_tasks_in_dir_inner(self, dir, &self.config_files, DirectoryView::BaseEdit).await
     }
 
     pub(crate) async fn package_edit_tasks(
@@ -1008,14 +1019,20 @@ pub async fn load_tasks_in_dir(
     dir: &Path,
     config_files: &ConfigMap,
 ) -> Result<Vec<Task>> {
-    load_tasks_in_dir_inner(config, dir, config_files, false).await
+    load_tasks_in_dir_inner(config, dir, config_files, DirectoryView::Active).await
+}
+
+enum DirectoryView {
+    Active,
+    Shared,
+    BaseEdit,
 }
 
 async fn load_tasks_in_dir_inner(
     config: &Arc<Config>,
     dir: &Path,
     config_files: &ConfigMap,
-    shared_only: bool,
+    view: DirectoryView,
 ) -> Result<Vec<Task>> {
     let workspace_graph = config
         .monorepo_root()
@@ -1028,7 +1045,8 @@ async fn load_tasks_in_dir_inner(
             .and_then(|graph| graph.as_ref().ok())
             .map(Arc::as_ref),
     );
-    definitions.shared_only = shared_only;
+    definitions.shared_only = matches!(view, DirectoryView::Shared);
+    definitions.base_edit = matches!(view, DirectoryView::BaseEdit);
     load_tasks_in_dir_with_definitions(config, dir, config_files, &definitions).await
 }
 

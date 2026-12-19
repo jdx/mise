@@ -228,7 +228,7 @@ fn check_cleanup_paths(path: &Path) -> Result<()> {
 }
 
 pub(super) fn installation_root(output: &super::Output, dry_run: bool) -> Result<PathBuf> {
-    let record = output.pin.record();
+    let record = &output.record;
     let limit = record
         .max_prefix_bytes
         .checked_sub(1 + PREFIX_LEN)
