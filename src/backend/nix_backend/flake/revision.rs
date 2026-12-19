@@ -25,7 +25,7 @@ fn tree_id(
     for &path in links.keys() {
         let mut missing = path;
         while !missing.is_empty() && !entries.contains_key(missing) {
-            entries.insert(missing, &Entry::Directory);
+            entries.insert(missing, Entry::Directory);
             let Some(i) = missing.iter().rposition(|b| *b == b'/') else {
                 break;
             };
@@ -48,12 +48,12 @@ fn tree_id(
                 contents,
                 executable,
             } => (
-                if *executable {
+                if executable {
                     EntryKind::BlobExecutable
                 } else {
                     EntryKind::Blob
                 },
-                compute_hash(hash, Kind::Blob, contents)?,
+                compute_hash(hash, Kind::Blob, contents.bytes()?)?,
             ),
         };
         pending.entry(parent).or_default().entries.push(GitEntry {
