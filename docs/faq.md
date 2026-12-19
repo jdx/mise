@@ -233,6 +233,13 @@ export https_proxy=http://proxy.example.com:8080
 mise install
 ```
 
+Nix flakes follow the same variables for the sources their evaluation or
+local builds download, such as `fetchTarball` URLs. Without a proxy, mise
+connects only to public addresses for those URLs, because the flake chooses
+them. Through a proxy, the proxy resolves the name and decides where the
+request goes. Either way, mise checks each download against the hash the
+flake pins.
+
 To route downloads through an internal mirror instead, use
 [URL replacements](/url-replacements.html). Package managers and plugins that
 mise runs, such as npm, pip, cargo, and asdf plugins, read their own proxy and

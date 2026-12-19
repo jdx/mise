@@ -1,8 +1,9 @@
 //! Downloads for sources that evaluated flake code locks itself
 //! (`fetchTarball`, `fetchTree`), as pure Nix allows. The code chooses the
-//! URL, so the transport is the boundary: HTTPS only, no credentials, no
-//! ambient proxy, and no private network destination, also after a
-//! redirect. mise-pkg checks every archive against its pinned hash.
+//! URL, so the transport is the boundary: HTTPS only, no credentials, and
+//! no private network destination, also after a redirect. A configured
+//! proxy is used, and then the proxy resolves the name and decides where
+//! the request goes. mise-pkg checks every archive against its pinned hash.
 use super::super::install;
 use super::cache::Cache;
 use super::inputs;
@@ -129,7 +130,9 @@ fn send(
     if headers.is_empty() && body.is_none() {
         let client = match clients.plain.as_ref() {
             Some(client) => client,
-            None => clients.plain.insert(guarded(false)?),
+            None => clients
+                .plain
+                .insert(guarded(false, ProxyConfig::from_env().as_ref())?),
         };
         return install::send(client.get(parsed));
     }
@@ -144,7 +147,9 @@ fn send(
     }
     let client = match clients.git.as_ref() {
         Some(client) => client,
-        None => clients.git.insert(guarded(true)?),
+        None => clients
+            .git
+            .insert(guarded(true, ProxyConfig::from_env().as_ref())?),
     };
     install::send(inputs::upload_pack(client, url, headers, body)?)
 }
@@ -187,40 +192,89 @@ fn fixture(url: &reqwest::Url) -> Option<io::Result<Box<dyn Read>>> {
     )
 }
 
-/// A client for URLs chosen by evaluated code. Every name resolves only to
-/// public addresses, and proxies are not used, so the check cannot be
-/// bypassed by a proxy that resolves the name itself.
+/// A client for URLs chosen by evaluated code. A direct connection reaches
+/// only public addresses. A request through a configured proxy leaves the
+/// destination to the proxy, which resolves the name itself.
 pub(super) fn guarded_client() -> io::Result<reqwest::Client> {
-    guarded(false)
+    guarded(false, ProxyConfig::from_env().as_ref())
+}
+
+/// The proxy mise's other downloads use: `https_proxy`, else `all_proxy`,
+/// in lowercase or uppercase, with the hosts `no_proxy` lists going direct.
+#[derive(Clone, Debug, PartialEq)]
+struct ProxyConfig {
+    url: String,
+    no_proxy: Option<String>,
+}
+
+impl ProxyConfig {
+    fn from_env() -> Option<Self> {
+        let var = |names: &[&str]| {
+            names
+                .iter()
+                .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
+        };
+        Some(Self {
+            url: var(&["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"])?,
+            no_proxy: var(&["no_proxy", "NO_PROXY"]),
+        })
+    }
+
+    /// The proxy's own host name, which may be a private address.
+    fn host(&self) -> Option<String> {
+        let url = reqwest::Url::parse(&self.url).ok()?;
+        match url.host()? {
+            url::Host::Domain(name) => Some(name.to_ascii_lowercase()),
+            _ => None,
+        }
+    }
 }
 
 /// `git` is true for the client that sends Git smart-HTTP requests.
-fn guarded(git: bool) -> io::Result<reqwest::Client> {
+fn guarded(git: bool, proxy: Option<&ProxyConfig>) -> io::Result<reqwest::Client> {
+    let configured = match proxy {
+        Some(config) => Some(
+            reqwest::Proxy::https(config.url.as_str())
+                .map_err(io::Error::other)?
+                .no_proxy(
+                    config
+                        .no_proxy
+                        .as_deref()
+                        .and_then(reqwest::NoProxy::from_string),
+                ),
+        ),
+        None => None,
+    };
+    let resolver = PublicOnly {
+        proxy: proxy.and_then(ProxyConfig::host),
+    };
     mise_tls::build_client(|| {
-        install::client_builder()
+        let builder = install::client_builder()
             .https_only(true)
-            .no_proxy()
-            .dns_resolver(PublicOnly)
-            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                // At most five hops, never to the Go module proxy. previous()
-                // holds the original URL and every hop followed before this one.
-                let followed = attempt.previous().len().saturating_sub(1);
-                if let Err(reason) = super::runtime::redirect(attempt.url(), followed) {
-                    return attempt.error(reason);
-                }
-                // A 307 or 308 resends a Git request's method and body, so
-                // every hop must be the same read-only endpoint.
-                if git
-                    && attempt.previous().first().and_then(git_endpoint)
-                        != git_endpoint(attempt.url())
-                {
-                    return attempt.error("a Git request was redirected away from upload-pack");
-                }
-                match check_destination(attempt.url()) {
-                    Ok(()) => attempt.follow(),
-                    Err(reason) => attempt.error(reason),
-                }
-            }))
+            .dns_resolver(resolver.clone());
+        let builder = match &configured {
+            Some(configured) => builder.proxy(configured.clone()),
+            None => builder.no_proxy(),
+        };
+        builder.redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            // At most five hops, never to the Go module proxy. previous()
+            // holds the original URL and every hop followed before this one.
+            let followed = attempt.previous().len().saturating_sub(1);
+            if let Err(reason) = super::runtime::redirect(attempt.url(), followed) {
+                return attempt.error(reason);
+            }
+            // A 307 or 308 resends a Git request's method and body, so
+            // every hop must be the same read-only endpoint.
+            if git
+                && attempt.previous().first().and_then(git_endpoint) != git_endpoint(attempt.url())
+            {
+                return attempt.error("a Git request was redirected away from upload-pack");
+            }
+            match check_destination(attempt.url()) {
+                Ok(()) => attempt.follow(),
+                Err(reason) => attempt.error(reason),
+            }
+        }))
     })
     .map_err(io::Error::other)
 }
@@ -246,15 +300,22 @@ pub(super) fn check_destination(url: &reqwest::Url) -> Result<(), String> {
     }
 }
 
-struct PublicOnly;
+/// Resolves names to public addresses only. The configured proxy's own name
+/// is the exception: a proxy is often on the local network, and through it
+/// no other name is resolved here.
+#[derive(Clone, Default)]
+struct PublicOnly {
+    proxy: Option<String>,
+}
 
 impl reqwest::dns::Resolve for PublicOnly {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let proxy = self.proxy.as_deref() == Some(name.as_str().to_ascii_lowercase().as_str());
         Box::pin(async move {
             let host = name.as_str().to_owned();
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
                 .await?
-                .filter(|addr| is_public(addr.ip()))
+                .filter(|addr| proxy || is_public(addr.ip()))
                 .collect();
             if addrs.is_empty() {
                 return Err(
@@ -437,11 +498,71 @@ mod tests {
     async fn a_name_with_only_private_addresses_is_refused() {
         use reqwest::dns::Resolve;
         let name: reqwest::dns::Name = "localhost".parse().unwrap();
-        let err = match PublicOnly.resolve(name).await {
+        let err = match PublicOnly::default().resolve(name).await {
             Ok(_) => panic!("localhost resolved to a public address"),
             Err(err) => err.to_string(),
         };
         assert!(err.contains("no public network address"), "{err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_configured_proxy_carries_the_request() {
+        use std::io::{BufRead, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let proxy = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            io::BufReader::new(&stream).read_line(&mut line).unwrap();
+            (&stream)
+                .write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                .unwrap();
+            line
+        });
+        // Named, so the proxy's own private address must resolve.
+        let config = ProxyConfig {
+            url: format!("http://localhost:{port}"),
+            no_proxy: None,
+        };
+        let client = guarded(false, Some(&config)).unwrap();
+        let sent = client
+            .get("https://example.invalid/source.tar.gz")
+            .send()
+            .await;
+        assert!(sent.is_err(), "the proxy refused the tunnel");
+        assert_eq!(
+            proxy.join().unwrap().trim_end(),
+            "CONNECT example.invalid:443 HTTP/1.1"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_direct_connection_beside_a_proxy_still_needs_a_public_address() {
+        let config = ProxyConfig {
+            url: "http://127.0.0.1:9".to_string(),
+            no_proxy: Some("localhost".to_string()),
+        };
+        let client = guarded(false, Some(&config)).unwrap();
+        let err = client.get("https://localhost/").send().await.unwrap_err();
+        let chain = std::iter::successors(Some(&err as &dyn std::error::Error), |e| e.source())
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(": ");
+        assert!(chain.contains("no public network address"), "{chain}");
+    }
+
+    #[test]
+    fn only_a_named_proxy_is_exempt_from_the_address_check() {
+        let config = ProxyConfig {
+            url: "http://Proxy.Example:3128".to_string(),
+            no_proxy: None,
+        };
+        assert_eq!(config.host().as_deref(), Some("proxy.example"));
+        let literal = ProxyConfig {
+            url: "http://10.0.0.1:3128".to_string(),
+            no_proxy: None,
+        };
+        assert_eq!(literal.host(), None);
     }
 
     #[test]
