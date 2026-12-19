@@ -1376,8 +1376,16 @@ fn remove_nftables(removal: Removal) -> Result<()> {
     }
     // stopping the unit leaves it inactive to match
     let stopped = match mise_util::file::which("systemctl") {
-        Some(systemctl) if Path::new(NFT_UNIT_PATH).exists() || nftables_unit_running() => {
+        Some(systemctl) if Path::new(NFT_UNIT_PATH).exists() => {
             run(&systemctl, &["disable", "--now", NFT_UNIT])
+        }
+        // a unit whose file an earlier removal deleted may no longer be
+        // disabled, but it can be stopped; disabling then only drops an
+        // enable link left behind, if any
+        Some(systemctl) if nftables_unit_running() => {
+            run(&systemctl, &["stop", NFT_UNIT]).inspect(|()| {
+                let _ = run(&systemctl, &["disable", NFT_UNIT]);
+            })
         }
         _ => Ok(()),
     };
