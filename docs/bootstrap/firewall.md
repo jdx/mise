@@ -109,12 +109,18 @@ enables the firewall also enables and starts that unit, so
 again after a reboot. Starting it leaves no gap: the nftables unit loads the
 same ruleset again in one transaction, and the others do nothing while their
 rules are loaded. `state = "disabled"` stops and disables the
-nftables unit; mise leaves `firewalld.service` and `ufw.service` running.
+nftables unit; mise leaves `firewalld.service` and `ufw.service` running, and
+enabled or not as it found them.
 
 `mise bootstrap firewall status` shows the unit's state after the backend,
 for example `enabled via nftables; mise-bootstrap-firewall.service active,
 enabled`. A unit that is stopped or would not start at boot counts as drift,
-and the next apply fixes it.
+and the next apply fixes it. Only `enabled` counts as starting at boot:
+`enabled-runtime` ends at the next reboot, so an apply enables the unit for
+good. A masked unit also counts as drift, and the apply fails to enable it
+rather than skipping it; unmask it with `systemctl unmask`. With
+`state = "absent"`, a `mise-bootstrap-firewall.service` that an earlier apply
+left behind is disabled and deleted, so it cannot load the rules again at boot.
 
 The nftables backend neither needs nor starts the distribution's
 `nftables.service`, which is disabled by default on Ubuntu and Debian. If you
