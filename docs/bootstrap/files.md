@@ -374,10 +374,11 @@ prompt that `--yes` answers. `mise bootstrap services apply` makes no file
 changes, so it has no new notifications to run.
 
 A reload or restart that a notification asked for stays pending until it is
-made. If a run does not make it, because the service's
+made. mise records it in its state directory before it writes the file. If a
+run does not make it, because the service's
 [`restart_when`](/bootstrap/services.html#restart-when) check timed out,
-applying it failed, or the run stopped, mise records it in its state directory,
-and the next `mise bootstrap`, `mise bootstrap files apply`, or
+applying it failed, or the run stopped, even right after the file was written,
+the next `mise bootstrap`, `mise bootstrap files apply`, or
 `mise bootstrap services apply` makes it, even though the file no longer
 changes. `mise bootstrap status` and `mise bootstrap plan` show the reloads and
 restarts that pending file changes, and pending notifications, would cause.

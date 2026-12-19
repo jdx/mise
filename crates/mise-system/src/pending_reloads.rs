@@ -4,9 +4,11 @@
 //! A notification comes from a file mise changed. Once the file matches, a
 //! later run has nothing to notify, so a reload left undone (its
 //! `restart_when` check timed out, or applying it failed, or the run stopped)
-//! would never happen. Each apply writes down the services it was notified
-//! for before it changes anything, drops each one once its change is
-//! applied, and the next apply and plan replay whatever is left.
+//! would never happen. The files stage writes down the services a change
+//! notifies before it writes the file, so a run that stops between the two
+//! stages loses nothing. The services stage then writes down the services it
+//! was notified for before it changes anything, drops each one once its
+//! change is applied, and the next apply and plan replay whatever is left.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -35,12 +37,52 @@ struct Source {
     name: String,
 }
 
+impl From<&ResourceId> for Source {
+    fn from(source: &ResourceId) -> Self {
+        Self {
+            kind: source.kind.clone(),
+            name: source.name.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Where [`default_path`] points in this test thread.
+    pub(crate) static TEST_PATH: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Where the record is kept.
 #[cfg(target_os = "linux")]
 pub(crate) fn default_path() -> PathBuf {
+    #[cfg(test)]
+    if let Some(path) = TEST_PATH.with_borrow(Clone::clone) {
+        return path;
+    }
     mise_util::dirs::STATE
         .join("bootstrap")
         .join("pending-service-reloads.toml")
+}
+
+/// Write down the services `notifications` asks to reload, before the files
+/// that notify them change. Once such a file matches, a later run has
+/// nothing to notify, so a run that stops after writing it, before its
+/// services stage, would otherwise lose the reload. Entries already recorded
+/// are kept; the services stage drops each one once its change is applied.
+pub(crate) fn record(path: &Path, notifications: &ServiceNotifications) {
+    if notifications.sources.is_empty() {
+        return;
+    }
+    update(path, |record| {
+        for (service, sources) in &notifications.sources {
+            record
+                .services
+                .entry(service.clone())
+                .or_default()
+                .extend(sources.iter().map(Source::from));
+        }
+    });
 }
 
 /// `notifications` and the reloads recorded at `path` that are still to do.
@@ -108,10 +150,7 @@ impl Pending {
                     .get(&service)
                     .into_iter()
                     .flatten()
-                    .map(|source| Source {
-                        kind: source.kind.clone(),
-                        name: source.name.clone(),
-                    });
+                    .map(Source::from);
                 record.services.entry(service).or_default().extend(sources);
             }
         });
@@ -125,32 +164,36 @@ impl Pending {
         });
     }
 
-    /// Change the record on disk with `change`, under its lock. A failure is
-    /// reported, not fatal: it risks only a reload a later run cannot replay.
     fn update(&self, change: impl FnOnce(&mut Record)) {
-        if let Err(err) = self.try_update(change) {
-            warn!(
-                "services: could not record pending reloads in {}: {err:#}",
-                self.path.display()
-            );
-        }
+        update(&self.path, change);
     }
+}
 
-    fn try_update(&self, change: impl FnOnce(&mut Record)) -> Result<()> {
-        let parent = self.path.parent().unwrap_or(Path::new("."));
-        file::create_dir_all(parent)?;
-        let _lock = mise_util::lock_file::LockFile::at(&self.path.with_extension("lock")).lock()?;
-        let mut record = read(&self.path);
-        change(&mut record);
-        record.version = VERSION;
-        if record.services.is_empty() {
-            if self.path.exists() {
-                file::remove_file(&self.path)?;
-            }
-            return Ok(());
-        }
-        file::write_atomic(&self.path, toml::to_string_pretty(&record)?)
+/// Change the record at `path` with `change`, under its lock. A failure is
+/// reported, not fatal: it risks only a reload a later run cannot replay.
+fn update(path: &Path, change: impl FnOnce(&mut Record)) {
+    if let Err(err) = try_update(path, change) {
+        warn!(
+            "services: could not record pending reloads in {}: {err:#}",
+            path.display()
+        );
     }
+}
+
+fn try_update(path: &Path, change: impl FnOnce(&mut Record)) -> Result<()> {
+    let parent = path.parent().unwrap_or(Path::new("."));
+    file::create_dir_all(parent)?;
+    let _lock = mise_util::lock_file::LockFile::at(&path.with_extension("lock")).lock()?;
+    let mut record = read(path);
+    change(&mut record);
+    record.version = VERSION;
+    if record.services.is_empty() {
+        if path.exists() {
+            file::remove_file(path)?;
+        }
+        return Ok(());
+    }
+    file::write_atomic(path, toml::to_string_pretty(&record)?)
 }
 
 #[cfg(test)]
@@ -240,6 +283,81 @@ mod tests {
         assert!(!replayed.contains("b"));
         first.applied("a");
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_change_recorded_by_the_files_stage_is_replayed_after_a_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bootstrap").join("pending.toml");
+        // the files stage records `app` and writes /etc/app.conf, then the
+        // run stops before its services stage
+        record(&path, &notified("/etc/app.conf", &["app"]));
+
+        // the next run finds the file matching, so nothing notifies `app`
+        let replayed = with_recorded(&path, &ServiceNotifications::default());
+        assert_eq!(
+            replayed.sources["app"],
+            [ResourceId::new("file", "/etc/app.conf")]
+                .into_iter()
+                .collect::<indexmap::IndexSet<_>>()
+        );
+
+        // its services stage reloads `app`, which clears the record
+        let pending = Pending::begin(path.clone(), &replayed, ["app"], ["app".to_string()]);
+        pending.applied("app");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_run_that_finishes_clears_what_its_files_stage_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pending.toml");
+        let notifications = notified("/etc/app.conf", &["app", "idle"]);
+        record(&path, &notifications);
+        // the services stage of the same run: `idle` had nothing to do, and
+        // `app` was reloaded
+        let notifications = with_recorded(&path, &notifications);
+        let pending = Pending::begin(
+            path.clone(),
+            &notifications,
+            ["app", "idle"],
+            ["app".to_string()],
+        );
+        pending.applied("app");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn recording_keeps_what_is_already_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pending.toml");
+        // an earlier run is still waiting on `a`
+        let _first = Pending::begin(
+            path.clone(),
+            &notified("/etc/a.conf", &["a"]),
+            ["a"],
+            ["a".to_string()],
+        );
+        record(&path, &notified("/etc/b.conf", &["a", "b"]));
+        let replayed = with_recorded(&path, &ServiceNotifications::default());
+        assert_eq!(
+            replayed.sources["a"],
+            [
+                ResourceId::new("file", "/etc/a.conf"),
+                ResourceId::new("file", "/etc/b.conf"),
+            ]
+            .into_iter()
+            .collect::<indexmap::IndexSet<_>>()
+        );
+        assert!(replayed.contains("b"));
+    }
+
+    #[test]
+    fn recording_no_notifications_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bootstrap").join("pending.toml");
+        record(&path, &ServiceNotifications::default());
+        assert!(!path.parent().unwrap().exists());
     }
 
     #[test]
