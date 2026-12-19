@@ -888,7 +888,11 @@ impl BootstrapFirewallStatus {
     async fn run(self) -> Result<()> {
         let config = Config::get().await?;
         let Some(request) = system::firewall::status_request_from_config(&config)? else {
-            info!("no bootstrap firewall configured");
+            if system::firewall::recorded_without_config() {
+                warn!("firewall: {}", system::firewall::RECORDED_WITHOUT_CONFIG);
+            } else {
+                info!("no bootstrap firewall configured");
+            }
             return Ok(());
         };
         let resources = request.plans();

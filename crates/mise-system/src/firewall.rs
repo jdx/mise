@@ -204,6 +204,16 @@ pub fn status_request_from_config(config: &Config) -> Result<Option<FirewallRequ
     request_from_config(config)
 }
 
+/// Whether an earlier apply left a firewall on record. When no config has a
+/// `[bootstrap.linux.firewall]` section, mise keeps that firewall and its
+/// rules but has no declaration to compare them with.
+pub fn recorded_without_config() -> bool {
+    Path::new(STATE_PATH).exists()
+}
+
+/// What status says about a firewall on record that no config declares.
+pub const RECORDED_WITHOUT_CONFIG: &str = "applied by an earlier run and kept on record, but no [bootstrap.linux.firewall] declares it; declare it again to see its rules, or set state = \"absent\" to remove it";
+
 /// Refuse a declaration that could lock out the SSH session running mise.
 pub fn validate_request(request: &FirewallRequest) -> Result<()> {
     request.validate_safety()
@@ -552,36 +562,52 @@ impl FirewallRequest {
                 action,
             ));
         }
-        // A rule removed from the config stays in force until it is removed
-        // explicitly, so it is listed even though no config names it.
+        // A rule removed from the config stays on record, and in force while
+        // the firewall is enabled, until it is removed explicitly, so it is
+        // listed even though no config names it.
         let removes_undeclared = self.exclusive || self.state == FirewallState::Absent;
+        let desired = |rule: &FirewallRule| match self.state {
+            _ if !removes_undeclared => format!(
+                "kept because the firewall is not exclusive; remove it with name = \"{}\" and state = \"absent\", or set exclusive = true",
+                rule.name
+            ),
+            // A disabled exclusive firewall only drops the rule from mise's
+            // record: disabling UFW keeps its rules, and the other backends
+            // already removed mise's rules when they were disabled.
+            FirewallState::Disabled if backend == FirewallBackend::Ufw => {
+                "dropped from mise's record; disabled UFW keeps it in its own rules".to_string()
+            }
+            FirewallState::Disabled => {
+                "dropped from mise's record; the disabled firewall does not enforce it".to_string()
+            }
+            FirewallState::Enabled | FirewallState::Absent => "absent".to_string(),
+        };
         for rule in inspection
             .map(|inspection| inspection.undeclared_rules.as_slice())
             .unwrap_or_default()
         {
-            let desired = if removes_undeclared {
-                "absent".to_string()
+            // The rule comes from the record, so an apply acts on it even
+            // when the live firewall cannot be checked against the record:
+            // it applies it again, or removes it.
+            let action = if removes_undeclared {
+                ResourceAction::Remove
+            } else if unknown_rule_state.is_some() {
+                ResourceAction::Update
             } else {
-                format!(
-                    "kept because the firewall is not exclusive; remove it with name = \"{}\" and state = \"absent\", or set exclusive = true",
-                    rule.name
-                )
+                ResourceAction::Noop
             };
-            let (current, action) = match unknown_rule_state {
-                Some(reason) => (format!("unknown: {reason}"), ResourceAction::Unknown),
-                None if removes_undeclared => (
-                    format!("{}; not declared", rule.describe()),
-                    ResourceAction::Remove,
+            let current = match unknown_rule_state {
+                Some(reason) => format!(
+                    "{}; not declared, live state unknown: {reason}",
+                    rule.describe()
                 ),
-                None => (
-                    format!("{}; not declared, kept on record", rule.describe()),
-                    ResourceAction::Noop,
-                ),
+                None if removes_undeclared => format!("{}; not declared", rule.describe()),
+                None => format!("{}; not declared, kept on record", rule.describe()),
             };
             plans.push(ResourcePlan::new(
                 ResourceId::new("firewall-rule", &rule.name),
                 current,
-                desired,
+                desired(rule),
                 action,
             ));
         }
@@ -2925,6 +2951,55 @@ mod tests {
             .expect("the undeclared rule is listed");
         assert_eq!(removed.action, ResourceAction::Remove);
         assert_eq!(removed.desired, "absent");
+    }
+
+    #[test]
+    fn disabled_exclusive_status_says_undeclared_rules_are_only_forgotten() {
+        for (backend, desired) in [
+            (
+                FirewallBackend::Ufw,
+                "dropped from mise's record; disabled UFW keeps it in its own rules",
+            ),
+            (
+                FirewallBackend::Nftables,
+                "dropped from mise's record; the disabled firewall does not enforce it",
+            ),
+        ] {
+            let mut request = request_with_ssh(None);
+            request.exclusive = true;
+            request.state = FirewallState::Disabled;
+            inspected(&mut request, vec![tailscale_rule()]);
+            request.inspection.as_mut().unwrap().backend = Some(backend);
+            let plans = request.plans();
+            let row = plans
+                .iter()
+                .find(|plan| plan.id == ResourceId::new("firewall-rule", "tailscale"))
+                .unwrap();
+            assert_eq!(row.action, ResourceAction::Remove);
+            assert_eq!(row.desired, desired);
+        }
+    }
+
+    /// A kept rule the live firewall cannot be checked against is applied
+    /// again, so it must not turn a fixable plan into an unknown one.
+    #[test]
+    fn unverified_kept_rules_stay_actionable() {
+        let mut request = request_with_ssh(None);
+        request.rules.clear();
+        inspected(&mut request, vec![tailscale_rule()]);
+        let inspection = request.inspection.as_mut().unwrap();
+        inspection.exact = false;
+        inspection.current_rules = None;
+        let plans = request.plans();
+        assert!(
+            plans
+                .iter()
+                .all(|plan| plan.action != ResourceAction::Unknown),
+            "{plans:?}"
+        );
+        assert_eq!(plans[1].action, ResourceAction::Update);
+        request.exclusive = true;
+        assert_eq!(request.plans()[1].action, ResourceAction::Remove);
     }
 
     #[test]
