@@ -127,17 +127,32 @@ fn send(
     }
     // Git smart HTTP: only the two read-only upload-pack endpoints, with
     // the protocol headers mise-pkg sets.
-    let endpoint = match body {
-        None => {
-            parsed.path().ends_with("/info/refs")
-                && parsed.query() == Some("service=git-upload-pack")
-        }
-        Some(_) => parsed.path().ends_with("/git-upload-pack") && parsed.query().is_none(),
+    let expected = match body {
+        None => GitEndpoint::Refs,
+        Some(_) => GitEndpoint::UploadPack,
     };
-    if !endpoint {
+    if git_endpoint(&parsed) != Some(expected) {
         return Err(io::Error::other(format!("unexpected Git request to {url}")));
     }
     install::send(inputs::upload_pack(client, url, headers, body)?)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GitEndpoint {
+    /// `GET .../info/refs?service=git-upload-pack`
+    Refs,
+    /// `POST .../git-upload-pack`
+    UploadPack,
+}
+
+fn git_endpoint(url: &reqwest::Url) -> Option<GitEndpoint> {
+    if url.path().ends_with("/info/refs") && url.query() == Some("service=git-upload-pack") {
+        Some(GitEndpoint::Refs)
+    } else if url.path().ends_with("/git-upload-pack") && url.query().is_none() {
+        Some(GitEndpoint::UploadPack)
+    } else {
+        None
+    }
 }
 
 /// Debug builds only: serve `https://fixture.invalid/<name>` from the file
@@ -175,6 +190,13 @@ pub(super) fn guarded_client() -> io::Result<reqwest::Client> {
                 let followed = attempt.previous().len().saturating_sub(1);
                 if let Err(reason) = super::runtime::redirect(attempt.url(), followed) {
                     return attempt.error(reason);
+                }
+                // A 307 or 308 resends a Git request's method and body, so
+                // every hop must be the same read-only endpoint.
+                if let Some(endpoint) = attempt.previous().first().and_then(git_endpoint)
+                    && git_endpoint(attempt.url()) != Some(endpoint)
+                {
+                    return attempt.error("a Git request was redirected away from upload-pack");
                 }
                 match check_destination(attempt.url()) {
                     Ok(()) => attempt.follow(),
@@ -355,6 +377,23 @@ mod tests {
             "::10.0.0.1",
         ] {
             assert!(!is_public(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn git_endpoints_are_the_two_read_only_upload_pack_urls() {
+        let endpoint = |url: &str| git_endpoint(&reqwest::Url::parse(url).unwrap());
+        let refs = "https://example.com/repo.git/info/refs?service=git-upload-pack";
+        assert_eq!(endpoint(refs), Some(GitEndpoint::Refs));
+        let pack = "https://mirror.example/repo.git/git-upload-pack";
+        assert_eq!(endpoint(pack), Some(GitEndpoint::UploadPack));
+        for other in [
+            "https://example.com/repo.git/info/refs?service=git-receive-pack",
+            "https://example.com/repo.git/git-receive-pack",
+            "https://example.com/repo.git/git-upload-pack?x=1",
+            "https://example.com/collect",
+        ] {
+            assert_eq!(endpoint(other), None, "{other}");
         }
     }
 
