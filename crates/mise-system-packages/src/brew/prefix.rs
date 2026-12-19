@@ -174,6 +174,22 @@ fn sudo_invoking_uid() -> Option<u32> {
         .filter(|uid| *uid != 0)
 }
 
+/// Whether mise may run the program at `path` found in the prefix: it, and
+/// every directory and link leading to it, is owned by root or by the user
+/// running mise (or, as root, by the user who ran `sudo mise`), and none of
+/// them is writable by every user without the sticky bit. Any other owner
+/// could swap in a program of their own and have it run as that user.
+pub(super) fn may_run(path: &Path) -> bool {
+    let euid = nix::unistd::geteuid();
+    let trusted_uid = if euid.is_root() {
+        sudo_invoking_uid()
+    } else {
+        Some(euid.as_raw())
+    };
+    foreign_component(path, &[], trusted_uid).is_none()
+        && world_writable_component(path, &[]).is_none()
+}
+
 /// Refuse to work as root in a prefix another account controls. Root can
 /// write anywhere, and mise stages, copies, links and removes by path, so the
 /// owner of the prefix, of a directory above it or of one of its standard
@@ -543,6 +559,21 @@ pub(super) fn bootstrap(dry_run: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runs_only_programs_nobody_else_can_replace() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().canonicalize()?.join("bin");
+        mise_util::file::create_dir_all(&dir)?;
+        let ruby = dir.join("ruby");
+        mise_util::file::write(&ruby, "")?;
+        assert!(may_run(&ruby));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777))?;
+        assert!(!may_run(&ruby), "a directory anyone can write to");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
+        Ok(())
+    }
 
     #[test]
     fn foreign_owner_ignores_own_and_missing_prefixes() {

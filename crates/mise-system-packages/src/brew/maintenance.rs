@@ -408,14 +408,28 @@ async fn configured_package_closure(
     .await?
     .formulae
     {
-        // Older mise wrote a core receipt when tap metadata omitted the tap.
-        // Keep that short identity as well as the new qualified identity.
-        if rf.tap_inferred {
-            keep.insert(rf.formula.name.clone());
-        }
-        keep.insert(formula_package_name(&rf.formula));
+        keep.extend(kept_identities(&rf));
     }
     Ok(keep)
+}
+
+/// The installed identities that a configured formula keeps.
+fn kept_identities(rf: &resolve::ResolvedFormula) -> Vec<String> {
+    let mut kept = vec![formula_package_name(&rf.formula)];
+    // Older mise wrote a core receipt when tap metadata omitted the tap.
+    // Keep that short identity as well as the new qualified identity.
+    if rf.tap_inferred {
+        kept.push(rf.formula.name.clone());
+    }
+    // A formula its tap moved (`tap_migrations.json`) can still be linked
+    // from a keg the old tap installed. That keg is what the config has until
+    // an apply replaces it, so it is kept, and so are its receipt's
+    // dependencies.
+    for moved_from in &rf.moved_from {
+        kept.push(moved_from.clone());
+        kept.push(resolve::tap_spelling(moved_from));
+    }
+    kept
 }
 
 /// The formulae a kept, installed formula still links against. An installed
@@ -653,6 +667,29 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+
+    #[test]
+    fn a_moved_formula_keeps_the_keg_its_old_tap_installed() {
+        let rf = resolve::ResolvedFormula {
+            formula: serde_json::from_value(serde_json::json!({
+                "name": "tart", "tap": "openai/tools", "versions": {"stable": "1.0"},
+            }))
+            .unwrap(),
+            tap_raw_base: None,
+            tap_inferred: false,
+            on_request: true,
+            moved_from: vec!["CirrusLabs/homebrew-cli/tart".to_string()],
+            dependencies: Default::default(),
+        };
+        assert_eq!(
+            kept_identities(&rf),
+            [
+                "openai/tools/tart",
+                "CirrusLabs/homebrew-cli/tart",
+                "cirruslabs/cli/tart"
+            ]
+        );
+    }
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 

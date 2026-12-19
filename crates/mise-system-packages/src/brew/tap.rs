@@ -96,7 +96,9 @@ async fn evaluate_formula(
     let checksum = mise_util::hash::hash_sha256_to_str(&source);
     let ruby = ruby_for_metadata(name, provision_ruby).await?;
     let mut sandbox = metadata_sandbox()?;
-    sandbox.allow_read.extend(ruby_read_paths(&ruby));
+    sandbox
+        .allow_read
+        .extend(ruby_read_paths(&ruby, &super::prefix::prefix()));
     if let Some(checkout) = &checkout {
         sandbox.allow_read.push(checkout.clone());
     }
@@ -203,7 +205,9 @@ async fn evaluate_cask_source(
     let checksum = mise_util::hash::hash_sha256_to_str(&source);
     let ruby = ruby_for_metadata(token, provision_ruby).await?;
     let mut sandbox = metadata_sandbox()?;
-    sandbox.allow_read.extend(ruby_read_paths(&ruby));
+    sandbox
+        .allow_read
+        .extend(ruby_read_paths(&ruby, &super::prefix::prefix()));
     if !sandbox.allow_read.is_empty() {
         sandbox.resolve_paths(&[])?;
     }
@@ -474,15 +478,22 @@ pub(super) async fn available_metadata_ruby() -> Result<Option<PathBuf>> {
 }
 
 /// What the metadata sandbox has to let `ruby` read beyond the paths it
-/// always reads: the Homebrew prefix, for a Ruby in one that
-/// `MISE_SYSTEM_BREW_PREFIX` moved somewhere else.
-fn ruby_read_paths(ruby: &Path) -> Vec<PathBuf> {
-    let prefix = super::prefix::prefix();
-    if ruby.starts_with(&prefix) {
-        vec![prefix]
-    } else {
-        vec![]
+/// always reads, for a Ruby in a prefix `MISE_SYSTEM_BREW_PREFIX` moved
+/// somewhere else: the formula kegs, which the `ruby` formula's libraries
+/// are linked from, or the directory of `brew`'s portable Ruby. The rest of
+/// the prefix (its configuration and data) stays out of reach.
+fn ruby_read_paths(ruby: &Path, prefix: &Path) -> Vec<PathBuf> {
+    let Ok(within) = ruby.strip_prefix(prefix) else {
+        return vec![];
+    };
+    if within.starts_with("opt") {
+        return vec![prefix.join("opt"), prefix.join("Cellar")];
     }
+    ruby.ancestors()
+        .find(|dir| dir.ends_with("portable-ruby"))
+        .map(Path::to_path_buf)
+        .into_iter()
+        .collect()
 }
 
 async fn ruby_for_metadata(name: &str, provision_ruby: bool) -> Result<PathBuf> {
@@ -636,10 +647,11 @@ fn parse_tap_migration(text: &str, name: &str) -> Result<Option<TapMigration>> {
 
 /// A Ruby 3 or newer that Homebrew keeps in its prefix but not on `PATH`: the
 /// keg-only `ruby` formula (or a versioned `ruby@N`), or the portable Ruby
-/// `brew` itself runs on.
+/// `brew` itself runs on. Checking its version runs it, so only a Ruby that no
+/// other account can replace is tried (see [`super::prefix::may_run`]).
 async fn homebrew_ruby(prefix: &Path) -> Option<PathBuf> {
     for ruby in homebrew_ruby_candidates(prefix) {
-        if ruby.is_file() && ruby_is_compatible(&ruby).await {
+        if ruby.is_file() && super::prefix::may_run(&ruby) && ruby_is_compatible(&ruby).await {
             return Some(ruby);
         }
     }
@@ -3052,6 +3064,29 @@ end
         let keg = ruby("opt/ruby/bin/ruby", true)?;
         assert_eq!(homebrew_ruby(prefix).await, Some(keg.clone()));
         assert_eq!(homebrew_ruby_candidates(prefix)[0], keg);
+        // a Ruby any account could replace is not run
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = prefix.join("opt/ruby/bin");
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o777))?;
+            assert_eq!(homebrew_ruby(prefix).await, Some(versioned));
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
+        }
         Ok(())
+    }
+
+    #[test]
+    fn the_sandbox_reads_only_what_a_prefix_ruby_needs() {
+        let prefix = Path::new("/srv/brew");
+        assert_eq!(
+            ruby_read_paths(&prefix.join("opt/ruby/bin/ruby"), prefix),
+            [prefix.join("opt"), prefix.join("Cellar")]
+        );
+        let portable = prefix.join("Homebrew/Library/Homebrew/vendor/portable-ruby");
+        assert_eq!(
+            ruby_read_paths(&portable.join("current/bin/ruby"), prefix),
+            [portable]
+        );
+        assert!(ruby_read_paths(Path::new("/usr/bin/ruby"), prefix).is_empty());
     }
 }

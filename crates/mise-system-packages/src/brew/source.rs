@@ -533,7 +533,7 @@ fn build_env(
             .map(|dep| (dep, rf))
             .collect();
     while let Some((dep, dependent)) = queue.pop() {
-        let Some(other) = super::resolve::dependency(&by_name, &dependent.formula, dep) else {
+        let Some(other) = super::resolve::dependency(&by_name, dependent, dep) else {
             continue;
         };
         if !seen.insert(other.formula.name.as_str()) {

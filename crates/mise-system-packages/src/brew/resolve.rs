@@ -20,9 +20,15 @@ pub(super) struct ResolvedFormula {
     pub tap_inferred: bool,
     /// directly requested in config (vs pulled in as a dependency)
     pub on_request: bool,
-    /// The name it was asked for by, when that tap's `tap_migrations.json`
-    /// moved it to the tap it was resolved from.
-    pub moved_from: Option<String>,
+    /// The tapped names it was asked for by that a tap's
+    /// `tap_migrations.json` moved to the tap it was resolved from, the first
+    /// one asked for first.
+    pub moved_from: Vec<String>,
+    /// Each dependency as the formula names it, mapped to the formula
+    /// resolution chose for it, as `<tap>/<name>` (`homebrew/core/<name>` for
+    /// a core formula). Builds and receipts follow these edges rather than
+    /// matching names again.
+    pub dependencies: HashMap<String, String>,
 }
 
 /// Where a tap definition with no published metadata gets the Ruby that
@@ -58,7 +64,7 @@ struct Fetched {
     formula: Formula,
     tap_name: Option<String>,
     tap_url: Option<String>,
-    moved_from: Option<String>,
+    moved_from: Vec<String>,
 }
 
 impl Fetched {
@@ -67,7 +73,7 @@ impl Fetched {
             formula,
             tap_name: None,
             tap_url: None,
-            moved_from: None,
+            moved_from: vec![],
         }
     }
 }
@@ -126,7 +132,7 @@ impl FormulaKey {
 /// for.
 fn configured_options<'a>(
     formula: &Formula,
-    moved_from: Option<&str>,
+    moved_from: &[String],
     formula_options: &'a BTreeMap<String, Vec<String>>,
 ) -> Result<Option<&'a Vec<String>>> {
     let tap = formula.tap.as_deref().filter(|tap| *tap != "homebrew/core");
@@ -135,7 +141,7 @@ fn configured_options<'a>(
         Some(tap) => format!("{tap}/{name}"),
         None => name.to_string(),
     });
-    for key in names.chain(moved_from.map(str::to_string)) {
+    for key in names.chain(moved_from.iter().cloned()) {
         let Some(options) = formula_options.get(&key) else {
             continue;
         };
@@ -222,7 +228,7 @@ pub(super) fn formulae_by_name(
     // formula (`tap_migrations.json`). A dependent that names it without a
     // tap reaches it through [`dependency`].
     for rf in closure {
-        if let Some(moved_from) = rf.moved_from.as_deref() {
+        for moved_from in &rf.moved_from {
             by_name
                 .entry(Cow::Owned(tap_spelling(moved_from)))
                 .or_insert(rf);
@@ -231,18 +237,26 @@ pub(super) fn formulae_by_name(
     by_name
 }
 
-/// The formula `dependent` means by `dep` in `by_name`. A name without a tap
-/// that no formula in the closure has is looked up in the dependent's own
-/// tap, as resolution looked it up there, which finds a formula that tap
-/// moved and renamed under the name the dependent spells.
+/// The formula `dependent` means by `dep` in `by_name`: the one resolution
+/// chose for it. For a closure without recorded edges, a name is matched
+/// directly, and a name without a tap that no formula in the closure has is
+/// looked up in the dependent's own tap, where resolution looked for it.
 pub(super) fn dependency<'a>(
     by_name: &HashMap<Cow<'_, str>, &'a ResolvedFormula>,
-    dependent: &Formula,
+    dependent: &ResolvedFormula,
     dep: &str,
 ) -> Option<&'a ResolvedFormula> {
+    if let Some(found) = dependent
+        .dependencies
+        .get(dep)
+        .and_then(|identity| by_name.get(identity.as_str()))
+    {
+        return Some(*found);
+    }
     if let Some(found) = by_name.get(dep) {
         return Some(*found);
     }
+    let dependent = &dependent.formula;
     if api::split_tap_name(dep).is_some() {
         return by_name.get(tap_spelling(dep).as_str()).copied();
     }
@@ -255,9 +269,24 @@ pub(super) fn dependency<'a>(
         .copied()
 }
 
+/// A formula's name with its tap, as [`formulae_by_name`] indexes it.
+fn formula_identity(formula: &Formula) -> String {
+    let tap = formula.tap.as_deref().unwrap_or("homebrew/core");
+    format!("{tap}/{}", formula.name)
+}
+
+/// Add the names in `more` that `moved_from` does not have yet.
+fn merge_moved_from(moved_from: &mut Vec<String>, more: Vec<String>) {
+    for name in more {
+        if !moved_from.contains(&name) {
+            moved_from.push(name);
+        }
+    }
+}
+
 /// A tapped name with its tap spelled one way, as Homebrew's `Tap.fetch`
 /// matches taps: lowercase, and without the repository's `homebrew-` prefix.
-fn tap_spelling(name: &str) -> String {
+pub(super) fn tap_spelling(name: &str) -> String {
     let Some((owner, repo, formula)) = api::split_tap_name(name) else {
         return name.to_string();
     };
@@ -433,9 +462,8 @@ async fn resolve_closure(
             .into_iter()
             .enumerate()
             .map(|(index, (key, requested))| async move {
-                let options = options_for_key(&key, formula_options);
                 let result =
-                    fetch_validated_formula(&key, requested, ruby, tap_urls, &options).await;
+                    fetch_validated_formula(&key, requested, ruby, tap_urls, formula_options).await;
                 (index, key, requested, result)
             })
             .collect();
@@ -462,6 +490,9 @@ async fn resolve_closure(
                 }
             };
             if let Some(canonical_key) = canonical.get(&key).cloned() {
+                if let Some(resolved) = formulae.get_mut(&canonical_key) {
+                    merge_moved_from(&mut resolved.moved_from, moved_from);
+                }
                 if requested {
                     on_request.insert(canonical_key);
                 }
@@ -494,16 +525,22 @@ async fn resolve_closure(
                     ))
                     .or_insert_with(|| canonical_key.clone());
             }
-            if let Entry::Vacant(entry) = formulae.entry(canonical_key.clone()) {
+            let entry = match formulae.entry(canonical_key.clone()) {
+                Entry::Vacant(entry) => Some(entry),
+                // another name already resolved it: keep this one's move too
+                Entry::Occupied(mut entry) => {
+                    merge_moved_from(&mut entry.get_mut().moved_from, moved_from.clone());
+                    None
+                }
+            };
+            if let Some(entry) = entry {
                 let tap_inferred = formula.tap.is_none() && effective_tap_name.is_some();
                 if tap_inferred {
                     formula.tap.clone_from(&effective_tap_name);
                 }
                 // before the dependencies are read: options mean a source
                 // build, which needs the build dependencies
-                if let Some(options) =
-                    configured_options(&formula, moved_from.as_deref(), formula_options)?
-                {
+                if let Some(options) = configured_options(&formula, &moved_from, formula_options)? {
                     formula.select_options(options)?;
                 }
                 let tag = dep_tag(&formula, &host_tag);
@@ -523,6 +560,7 @@ async fn resolve_closure(
                     tap_inferred,
                     on_request: false,
                     moved_from,
+                    dependencies: HashMap::new(),
                 });
             }
             if requested {
@@ -576,15 +614,20 @@ async fn resolve_closure(
         };
         ctx.visiting.push(key.clone());
         let tag = dep_tag(&resolved.formula, ctx.host_tag);
+        let mut dependencies = HashMap::new();
         for dep in closure_deps(&resolved.formula, &tag, ctx.runtime_only.contains(key)) {
             let dep_key = key.dependency(dep, ctx.tap_urls);
             let dep_key = ctx.canonical.get(&dep_key).cloned().unwrap_or(dep_key);
+            if let Some(chosen) = ctx.formulae.get(&dep_key) {
+                dependencies.insert(dep.clone(), formula_identity(&chosen.formula));
+            }
             visit(&dep_key, ctx)?;
         }
         ctx.visiting.pop();
         ctx.done.insert(key.clone());
         ctx.sorted.push(ResolvedFormula {
             on_request: ctx.on_request.contains(key),
+            dependencies,
             ..resolved.clone()
         });
         Ok(())
@@ -648,9 +691,12 @@ async fn fetch_validated_formula(
     requested: bool,
     ruby: MetadataRuby,
     tap_urls: &BTreeMap<String, String>,
-    options: &[String],
+    formula_options: &BTreeMap<String, Vec<String>>,
 ) -> Result<Fetched> {
-    let fetched = fetch_formula_with_fallback(key, requested, ruby, tap_urls, options, 0).await?;
+    let options = options_for_key(key, formula_options);
+    let fetched =
+        fetch_formula_with_fallback(key, requested, ruby, tap_urls, formula_options, &options, 0)
+            .await?;
     validate_formula_identity(&fetched.formula)?;
     Ok(fetched)
 }
@@ -660,6 +706,7 @@ async fn fetch_formula_with_fallback(
     requested: bool,
     ruby: MetadataRuby,
     tap_urls: &BTreeMap<String, String>,
+    formula_options: &BTreeMap<String, Vec<String>>,
     options: &[String],
     migrations: usize,
 ) -> Result<Fetched> {
@@ -699,7 +746,7 @@ async fn fetch_formula_with_fallback(
                 formula,
                 tap_name: effective_tap_name,
                 tap_url: effective_tap_url,
-                moved_from: None,
+                moved_from: vec![],
             })
         }
         Err(err) if super::tap::MissingTapFormula::caused(&err) => {
@@ -713,17 +760,24 @@ async fn fetch_formula_with_fallback(
                 }
                 Err(lookup) => return Err(lookup),
             };
-            // the options the config gives the name it asked for
+            // the options the config gives the name it asked for, and the
+            // name it moved to
+            let mut moved_options = options.to_vec();
+            moved_options.extend(options_for_key(&moved, formula_options));
+            moved_options.sort();
+            moved_options.dedup();
             let mut fetched = Box::pin(fetch_formula_with_fallback(
                 &moved,
                 requested,
                 ruby,
                 tap_urls,
-                options,
+                formula_options,
+                &moved_options,
                 migrations + 1,
             ))
             .await?;
-            fetched.moved_from.get_or_insert_with(|| key.display_name());
+            // the whole chain, from the name asked for first
+            fetched.moved_from.insert(0, key.display_name());
             Ok(fetched)
         }
         Err(err) => core_fallback(key, err).await,
@@ -853,7 +907,8 @@ mod tests {
             tap_raw_base: None,
             tap_inferred: false,
             on_request: false,
-            moved_from: None,
+            moved_from: vec![],
+            dependencies: HashMap::new(),
         }
     }
 
@@ -1130,17 +1185,17 @@ mod tests {
         };
         let by_alias = options(&[("acme/tools/gadget", "with-extras")]);
         assert_eq!(
-            configured_options(&formula, None, &by_alias).unwrap(),
+            configured_options(&formula, &[], &by_alias).unwrap(),
             Some(&vec!["with-extras".to_string()])
         );
         // a bare name is a core formula, not this tap's
         let core = options(&[("widget", "with-extras")]);
-        assert_eq!(configured_options(&formula, None, &core).unwrap(), None);
+        assert_eq!(configured_options(&formula, &[], &core).unwrap(), None);
         let conflicting = options(&[
             ("acme/tools/widget", "with-extras"),
             ("acme/tools/gadget", "with-docs"),
         ]);
-        assert!(configured_options(&formula, None, &conflicting).is_err());
+        assert!(configured_options(&formula, &[], &conflicting).is_err());
     }
 
     /// A tap definition is first evaluated with the options its queue key
@@ -1295,73 +1350,95 @@ mod tests {
         let mut moved = resolved(serde_json::json!({
             "name": "helper-ng", "tap": "new/tools", "versions": {"stable": "1.0"},
         }));
-        moved.moved_from = Some("old/tools/helper".to_string());
+        // two old spellings, as a chain or two dependents can leave them
+        moved.moved_from = vec![
+            "old/tools/helper".to_string(),
+            "Middle/homebrew-Tools/helper-v2".to_string(),
+        ];
         let other = resolved(serde_json::json!({
             "name": "helper", "tap": "elsewhere/tools", "versions": {"stable": "2.0"},
         }));
         let closure = [moved, other];
         let by_name = formulae_by_name(&closure);
-        for name in ["helper-ng", "new/tools/helper-ng", "old/tools/helper"] {
+        for name in [
+            "helper-ng",
+            "new/tools/helper-ng",
+            "old/tools/helper",
+            "middle/tools/helper-v2",
+        ] {
             assert_eq!(
                 by_name.get(name).map(|rf| rf.formula.name.as_str()),
                 Some("helper-ng"),
                 "{name}"
             );
         }
-        // a bare name keeps meaning the formula of that name; only a name
-        // the closure lacks is looked up in the dependent's tap
-        let dependent = |tap: &str| -> Formula {
-            serde_json::from_value(serde_json::json!({
+
+        let dependent = |tap: &str, edges: &[(&str, &str)]| {
+            let mut rf = resolved(serde_json::json!({
                 "name": "app", "tap": tap, "versions": {"stable": "1.0"},
-            }))
-            .unwrap()
+            }));
+            rf.dependencies = edges
+                .iter()
+                .map(|(dep, identity)| (dep.to_string(), identity.to_string()))
+                .collect();
+            rf
         };
-        let found = |tap: &str, dep: &str| {
-            dependency(&by_name, &dependent(tap), dep).map(|rf| rf.formula.name.clone())
+        let found = |by_name: &HashMap<Cow<'_, str>, &ResolvedFormula>,
+                     dependent: &ResolvedFormula,
+                     dep: &str| {
+            dependency(by_name, dependent, dep).map(|rf| rf.formula.name.clone())
         };
-        assert_eq!(found("old/tools", "helper").as_deref(), Some("helper"));
+        // the edge resolution recorded wins over a formula of the same name
+        let app = dependent("old/tools", &[("helper", "new/tools/helper-ng")]);
         assert_eq!(
-            found("old/tools", "old/tools/helper").as_deref(),
+            found(&by_name, &app, "helper").as_deref(),
             Some("helper-ng")
         );
-        let closure = [closure[0].clone()];
-        let by_name = formulae_by_name(&closure);
+        // without one, a bare name means the formula of that name
+        let app = dependent("old/tools", &[]);
+        assert_eq!(found(&by_name, &app, "helper").as_deref(), Some("helper"));
         assert_eq!(
-            dependency(&by_name, &dependent("old/tools"), "helper")
-                .map(|rf| rf.formula.name.as_str()),
+            found(&by_name, &app, "OLD/tools/helper").as_deref(),
             Some("helper-ng")
         );
-        assert!(dependency(&by_name, &dependent("other/tools"), "helper").is_none());
-        // tap names match in any case, with or without the `homebrew-` prefix
+        // and a name the closure lacks is looked up in the dependent's tap,
+        // in any spelling of it
+        let only_moved = [closure[0].clone()];
+        let by_name = formulae_by_name(&only_moved);
+        for tap in ["old/tools", "Old/homebrew-Tools"] {
+            assert_eq!(
+                found(&by_name, &dependent(tap, &[]), "helper").as_deref(),
+                Some("helper-ng"),
+                "{tap}"
+            );
+        }
         assert_eq!(
-            dependency(&by_name, &dependent("Old/homebrew-Tools"), "helper")
-                .map(|rf| rf.formula.name.as_str()),
-            Some("helper-ng")
-        );
-        assert_eq!(
-            dependency(&by_name, &dependent("new/tools"), "OLD/tools/helper")
-                .map(|rf| rf.formula.name.as_str()),
-            Some("helper-ng")
-        );
-        let mut respelled = closure[0].clone();
-        respelled.moved_from = Some("Old/homebrew-tools/helper".to_string());
-        let closure = [respelled];
-        let by_name = formulae_by_name(&closure);
-        assert_eq!(
-            dependency(&by_name, &dependent("old/tools"), "helper")
-                .map(|rf| rf.formula.name.as_str()),
-            Some("helper-ng")
+            found(&by_name, &dependent("other/tools", &[]), "helper"),
+            None
         );
 
         let options =
             BTreeMap::from([("old/tools/helper".to_string(), vec!["with-x".to_string()])]);
         assert_eq!(
-            configured_options(&closure[0].formula, Some("old/tools/helper"), &options).unwrap(),
+            configured_options(&closure[0].formula, &closure[0].moved_from, &options).unwrap(),
             Some(&vec!["with-x".to_string()])
         );
         assert_eq!(
-            configured_options(&closure[0].formula, None, &options).unwrap(),
+            configured_options(&closure[0].formula, &[], &options).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn moved_names_merge_without_repeats() {
+        let mut moved_from = vec!["old/tools/helper".to_string()];
+        merge_moved_from(
+            &mut moved_from,
+            vec![
+                "old/tools/helper".to_string(),
+                "other/tools/helper".to_string(),
+            ],
+        );
+        assert_eq!(moved_from, ["old/tools/helper", "other/tools/helper"]);
     }
 }

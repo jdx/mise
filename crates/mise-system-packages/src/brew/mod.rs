@@ -262,7 +262,7 @@ impl BrewManager {
         }
         for rf in &closure {
             if rf.on_request
-                && let Some(from) = &rf.moved_from
+                && let Some(from) = rf.moved_from.first()
             {
                 let to = maintenance::formula_package_name(&rf.formula);
                 // Status looks a formula up by the name the config gives, as
@@ -312,6 +312,13 @@ impl BrewManager {
         } else {
             formulae_to_pour(&closure, pour::keg_installed)?
         };
+        for (name, tap) in kegs_to_retap(&closure, &to_pour, pour::linked_tap) {
+            if opts.dry_run {
+                miseprintln!("record {tap} as the tap of the installed {name}");
+            } else {
+                pour::retap_linked(name, tap)?;
+            }
+        }
         if to_pour.is_empty() {
             if unplanned.is_empty() {
                 info!("brew: all formulae already poured");
@@ -341,7 +348,7 @@ impl BrewManager {
                 } else {
                     "dependency"
                 };
-                let origin = match &rf.moved_from {
+                let origin = match rf.moved_from.first() {
                     Some(from) => format!("{origin}, moved from {from}"),
                     None => origin.to_string(),
                 };
@@ -746,7 +753,48 @@ fn installed_from_other_tap(
 ) -> Option<String> {
     let requested_tap = crate::options::brew_tap_name(request_name)?;
     let tap = receipt_tap?;
-    (!tap.eq_ignore_ascii_case(requested_tap)).then(|| format!("{tap}/{formula_name}"))
+    (!same_tap(&tap, requested_tap)).then(|| format!("{tap}/{formula_name}"))
+}
+
+/// Whether two tap names name one tap: Homebrew matches them in any case,
+/// with or without the repository's `homebrew-` prefix.
+fn same_tap(a: &str, b: &str) -> bool {
+    let spelled = |tap: &str| {
+        let tap = tap.to_lowercase();
+        match tap.split_once('/') {
+            Some((owner, repo)) => {
+                format!("{owner}/{}", repo.strip_prefix("homebrew-").unwrap_or(repo))
+            }
+            None => tap,
+        }
+    };
+    spelled(a) == spelled(b)
+}
+
+/// The moved formulae in `closure` whose linked keg is the version the new
+/// tap resolved but whose receipt names the tap they moved from, with the tap
+/// to record. Like `brew`'s migrator, mise then records the new tap in the
+/// receipt rather than reinstalling what is the same formula and version.
+fn kegs_to_retap<'a>(
+    closure: &'a [resolve::ResolvedFormula],
+    to_pour: &[resolve::ResolvedFormula],
+    linked_tap: impl Fn(&str) -> Option<String>,
+) -> Vec<(&'a str, &'a str)> {
+    closure
+        .iter()
+        .filter(|rf| !to_pour.iter().any(|p| p.formula.name == rf.formula.name))
+        .filter_map(|rf| {
+            let tap = rf.formula.tap.as_deref()?;
+            let linked = linked_tap(&rf.formula.name)?;
+            let moved_from_linked = rf.moved_from.iter().any(|from| {
+                api::split_tap_name(from).is_some_and(|(owner, repo, name)| {
+                    name == rf.formula.name && same_tap(&linked, &format!("{owner}/{repo}"))
+                })
+            });
+            (moved_from_linked && !same_tap(&linked, tap))
+                .then_some((rf.formula.name.as_str(), tap))
+        })
+        .collect()
 }
 
 fn is_tapped_formula(name: &str) -> bool {
@@ -826,7 +874,8 @@ mod tests {
             tap_raw_base: None,
             tap_inferred: false,
             on_request: true,
-            moved_from: None,
+            moved_from: vec![],
+            dependencies: Default::default(),
         }
     }
 
@@ -898,6 +947,29 @@ mod tests {
                 installed: "1.0_1".to_string()
             }
         );
+    }
+
+    #[test]
+    fn a_keg_its_old_tap_poured_is_recorded_under_the_new_tap() {
+        let mut moved = resolved_with_requirements("tart", &[]);
+        moved.formula.tap = Some("openai/tools".to_string());
+        moved.moved_from = vec!["cirruslabs/cli/tart".to_string()];
+        let closure = [moved];
+        let retap = |linked: Option<&str>| {
+            let linked = linked.map(str::to_string);
+            kegs_to_retap(&closure, &[], |_| linked.clone())
+        };
+        assert_eq!(retap(Some("cirruslabs/cli")), [("tart", "openai/tools")]);
+        assert_eq!(
+            retap(Some("CirrusLabs/homebrew-CLI")),
+            [("tart", "openai/tools")]
+        );
+        // already the new tap, another tap's keg, or nothing linked
+        assert!(retap(Some("openai/tools")).is_empty());
+        assert!(retap(Some("someone/else")).is_empty());
+        assert!(retap(None).is_empty());
+        // a keg about to be replaced gets a new receipt anyway
+        assert!(kegs_to_retap(&closure, &closure, |_| Some("cirruslabs/cli".into())).is_empty());
     }
 
     #[test]
