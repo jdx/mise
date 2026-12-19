@@ -324,7 +324,7 @@ impl BootstrapStatus {
                 resource.id.kind.clone(),
                 resource.id.name.clone(),
                 resource.current.clone(),
-                resource.action.to_string(),
+                resource.action_label(),
                 resource.action != system::resources::ResourceAction::Noop,
             );
         }

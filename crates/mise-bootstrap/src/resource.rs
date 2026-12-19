@@ -114,6 +114,13 @@ pub enum ResourceAction {
     Unknown,
 }
 
+impl ResourceAction {
+    /// Whether apply changes the resource: it is created, updated, or removed.
+    pub fn is_change(self) -> bool {
+        matches!(self, Self::Create | Self::Update | Self::Remove)
+    }
+}
+
 impl fmt::Display for ResourceAction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -146,6 +153,10 @@ pub struct ResourcePlan {
     /// The `[bootstrap.hooks]` phase a `hook` resource runs in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hook_phase: Option<String>,
+    /// The change goes through sudo (or the configured elevator); the current
+    /// user cannot make it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_sudo: bool,
 }
 
 impl ResourcePlan {
@@ -165,6 +176,17 @@ impl ResourcePlan {
             order_after: vec![],
             phase: None,
             hook_phase: None,
+            needs_sudo: false,
+        }
+    }
+
+    /// The action as a plan table shows it, with the changes that need sudo
+    /// marked.
+    pub fn action_label(&self) -> String {
+        if self.needs_sudo {
+            format!("{} (sudo)", self.action)
+        } else {
+            self.action.to_string()
         }
     }
 
@@ -180,6 +202,11 @@ impl ResourcePlan {
 
     pub fn with_file_phase(mut self, phase: ManagedFilePhase) -> Self {
         self.phase = Some(phase);
+        self
+    }
+
+    pub fn with_needs_sudo(mut self, needs_sudo: bool) -> Self {
+        self.needs_sudo = needs_sudo;
         self
     }
 }

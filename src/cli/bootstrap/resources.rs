@@ -652,7 +652,7 @@ impl BootstrapFilesStatus {
             );
             for resource in resources {
                 table.add_row(vec![
-                    resource.action.to_string(),
+                    resource.action_label(),
                     resource.id.to_string(),
                     resource.current,
                     resource.desired,

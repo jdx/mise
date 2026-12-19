@@ -437,6 +437,9 @@ mise bootstrap files apply --yes       # apply without prompting
 
 Status lists each path as `create`, `update`, `remove`, `unchanged`, or
 `unknown`, with its current and desired state and the config that declared it.
+A change that will run through `sudo` is marked, as `create (sudo)` in status
+and `mise bootstrap plan`, `"needs_sudo": true` in their JSON, and
+`(with sudo)` after the line in a dry run.
 `unknown` means mise cannot change the path safely: it has the wrong type, it
 crosses an untrusted symlink, or it cannot be read. The status line says why,
 and apply refuses it. Status may use `sudo` to read protected targets.
@@ -455,8 +458,16 @@ renamed over the target, so readers never see a partial file.
 Each change runs as you when it can, so paths you can write need no `sudo`.
 When the filesystem refuses a change with a permission error, mise retries it
 and the remaining changes in one batch through `sudo`. Some changes always use
-`sudo`: a declared `owner` or `group`, replacing a path of another type, and
-recursive removal. If you cannot read a target or search one of its parent
+`sudo`: replacing a path of another type, recursive removal, and a declared
+`owner` or `group` that you cannot give the path yourself. A declared owner and
+group run as you when the owner is you, the group is one of yours, the mode
+sets no bit only root may set (the sticky bit on a file, or setgid without a
+`group` of yours), and the path, if it exists, and the nearest directory above
+it that exists are already yours. So an entry such as
+`[bootstrap.files."~/.local/bin/tool"]` with `owner = "<you>"` applies without
+`sudo`, even with no terminal to ask for a password, while a file in `/etc`
+still asks for it. mise asks for `sudo` only when at least one change needs it.
+If you cannot read a target or search one of its parent
 directories, mise inspects it through `sudo` too. File content reaches the
 elevated helper on standard input, never on its command line. Set
 [`system_packages.sudo = false`](/configuration/settings.html#system_packages.sudo)

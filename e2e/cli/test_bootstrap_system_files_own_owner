@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+
+# [bootstrap.files] and [bootstrap.directories] entries that declare the
+# current user's own owner and group, in that user's home, are written without
+# sudo, so a run with no terminal to ask for a password still applies them.
+# Plans and dry runs mark only the changes that need sudo, such as a file under
+# root-owned /etc.
+
+if [[ $(id -u) == 0 ]]; then
+  echo "skipping: root makes every change without sudo"
+  exit 0
+fi
+
+mode_of() {
+  stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"
+}
+export -f mode_of
+
+owner="$(id -un)"
+group="$(id -gn)"
+mkdir bin
+export SUDO_LOG="$PWD/sudo.log"
+export PATH="$PWD/bin:$PATH"
+
+# a sudo that needs a password, as on a host reached without a terminal
+cat <<'EOF' >bin/sudo
+#!/usr/bin/env bash
+echo "$*" >>"$SUDO_LOG"
+echo "sudo: a password is required" >&2
+exit 1
+EOF
+chmod +x bin/sudo
+
+cat <<EOF >mise.toml
+[bootstrap.directories."~/.local/share/own-tool"]
+owner = "$owner"
+group = "$group"
+mode = "0750"
+
+[bootstrap.files."~/.local/share/own-tool/run"]
+content = "own"
+owner = "$owner"
+group = "$group"
+mode = "0755"
+
+[bootstrap.files."~/.own-tool.conf"]
+content = "setting = 1"
+owner = "$owner"
+mode = "0600"
+EOF
+
+assert_not_contains "mise bootstrap plan" "(sudo)"
+assert_contains "mise bootstrap files status" "create"
+assert_not_contains "mise bootstrap files status" "(sudo)"
+assert_not_contains "mise bootstrap files apply --dry-run" "with sudo"
+assert_contains "mise bootstrap files apply --dry-run" "would write file $HOME/.own-tool.conf"
+
+assert_succeed "mise bootstrap files apply --yes"
+assert "cat ~/.local/share/own-tool/run" "own"
+assert "mode_of ~/.local/share/own-tool" "750"
+assert "mode_of ~/.local/share/own-tool/run" "755"
+assert "mode_of ~/.own-tool.conf" "600"
+assert_fail "test -e '$SUDO_LOG'"
+assert_contains "mise bootstrap files apply --yes 2>&1" "already converged"
+
+# A mode change to the user's own file needs no sudo either.
+sed -i.bak 's/0600/0640/' mise.toml
+assert_contains "mise bootstrap files status" "update"
+assert_not_contains "mise bootstrap files status" "(sudo)"
+assert_succeed "mise bootstrap files apply --yes"
+assert "mode_of ~/.own-tool.conf" "640"
+assert_fail "test -e '$SUDO_LOG'"
+
+# A file under root-owned /etc needs sudo: plans, status, and dry runs say so,
+# and apply asks for it, which fails here instead of writing anything.
+system_file="/etc/mise-e2e-own-owner-$$"
+cat <<EOF >>mise.toml
+
+[bootstrap.files."$system_file"]
+content = "system"
+owner = "$owner"
+EOF
+
+assert_contains "mise bootstrap plan" "create (sudo)"
+assert_contains "mise bootstrap plan --json" '"needs_sudo": true'
+assert_contains "mise bootstrap files status" "create (sudo)"
+assert_contains "mise bootstrap files apply --dry-run" "would write file $system_file (with sudo)"
+assert_fail "mise bootstrap files apply --yes" "requires a password"
+assert_fail "test -e '$system_file'"
