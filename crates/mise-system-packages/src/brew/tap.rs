@@ -3060,7 +3060,7 @@ end
         )?;
         assert_eq!(homebrew_ruby(prefix).await, Some(portable));
         let versioned = ruby("opt/ruby@3.4/bin/ruby", true)?;
-        assert_eq!(homebrew_ruby(prefix).await, Some(versioned));
+        assert_eq!(homebrew_ruby(prefix).await, Some(versioned.clone()));
         let keg = ruby("opt/ruby/bin/ruby", true)?;
         assert_eq!(homebrew_ruby(prefix).await, Some(keg.clone()));
         assert_eq!(homebrew_ruby_candidates(prefix)[0], keg);
