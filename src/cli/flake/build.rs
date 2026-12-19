@@ -100,7 +100,7 @@ impl Build {
         let config = crate::config::Config::get().await?;
         let path = crate::backend::nix_flake::build(
             config,
-            self.source.into(),
+            self.source.request(self.approvals.no_build)?,
             self.output,
             self.approvals.into(),
         )

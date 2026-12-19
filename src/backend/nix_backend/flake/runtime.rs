@@ -108,6 +108,11 @@ impl Runtime {
         })
     }
 
+    /// Release the writer lock and keep only the shared store lease.
+    pub(super) fn into_lease(self) -> Arc<Lease> {
+        self.lease
+    }
+
     pub(super) fn read<T: DeserializeOwned>(&self) -> Result<Option<T>> {
         let file = match File::options()
             .read(true)

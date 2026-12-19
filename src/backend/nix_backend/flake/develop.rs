@@ -172,11 +172,16 @@ impl Session<'_> {
         };
         let (plan, lease) = {
             let cache = Runtime::open(self.root, &format!("shell:{}", closure.drv_path))?;
-            let plan = if let Some(receipt) = cache.read::<DevShellReceipt>()? {
-                receipt.replay(self.snapshot, closure, client, &cache.store)?
+            // Local plans keep the shared lease but release the runtime
+            // writer lock: their per-selection pin lock serializes them, and
+            // other flake commands need not wait for downloads and builds.
+            if let Some(receipt) = cache.read::<DevShellReceipt>()? {
+                let plan = receipt.replay(self.snapshot, closure, client, &cache.store)?;
+                (plan, cache.lease)
             } else if offline && self.options.build_local {
                 // Offline, only an earlier local build can supply the shell.
-                self.local_plan(client, offline, &cache.lease, fetch)?
+                let lease = cache.into_lease();
+                (self.local_plan(client, offline, &lease, fetch)?, lease)
             } else {
                 ensure!(
                     !offline,
@@ -202,15 +207,15 @@ impl Session<'_> {
                 match signed {
                     Ok((plan, receipt)) => {
                         cache.publish(&receipt)?;
-                        plan
+                        (plan, cache.lease)
                     }
                     Err(_) if missed && self.options.build_local => {
-                        self.local_plan(client, offline, &cache.lease, fetch)?
+                        let lease = cache.into_lease();
+                        (self.local_plan(client, offline, &lease, fetch)?, lease)
                     }
                     Err(err) => return Err(err.into()),
                 }
-            };
-            (plan, cache.lease)
+            }
         };
         // Linux children mount the verbatim store and can outlive mise.
         // Darwin runs only from its own relocated scratch tree. Keep the
@@ -272,7 +277,7 @@ impl Session<'_> {
         _: &runtime::Lease,
         _: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<mise_pkg_nix_build::DevShellPlan> {
-        unreachable!("local builds are only enabled on Linux")
+        eyre::bail!("local builds require Linux")
     }
 }
 

@@ -103,7 +103,7 @@ impl Develop {
         super::exit_status(
             crate::backend::nix_flake::develop(
                 config,
-                self.source.into(),
+                self.source.request(self.no_build)?,
                 self.command,
                 crate::backend::nix_flake::DevelopOptions {
                     build_local: crate::backend::nix_flake::local_builds_enabled(self.no_build),

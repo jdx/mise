@@ -54,7 +54,13 @@ impl Resolve {
         } else {
             Target::Package
         };
-        let result = resolve(config, self.source.into(), target, self.allow_shallow_git).await?;
+        let result = resolve(
+            config,
+            self.source.request(false)?,
+            target,
+            self.allow_shallow_git,
+        )
+        .await?;
         if self.json {
             miseprintln!("{}", serde_json::to_string_pretty(&result)?);
         } else if let Some(program) = result.program {

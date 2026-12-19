@@ -10,6 +10,9 @@ use sha2::{Digest, Sha256};
 use std::io::{self, Read};
 use std::path::Path;
 
+/// The only host the reviewed public Go module approvals may reach.
+const GO_PROXY: &str = "https://proxy.golang.org/";
+
 pub(super) struct Prepared<'a> {
     resolved: &'a ResolvedInstallable,
     name: &'a str,
@@ -209,25 +212,33 @@ impl Local<'_> {
             }
         }
         .wrap_err("planning a local build")?;
+        // An uncached fixed output is downloaded rather than built.
         ensure!(
-            recorded.plan().builds().contains(&closure.drv_path),
+            recorded.plan().builds().contains(&closure.drv_path)
+                || recorded.plan().fetches().contains(&closure.drv_path),
             "unexpected local plan without the selected package"
         );
         super::super::runtime::announce(recorded.plan());
         let running = lease.before_launch()?;
         // Keep the inputs and blocker on an ambiguous execution failure.
         let work = work.keep();
-        let (package, receipt) = match (vendor, self.go) {
-            (None, Some(go)) => {
-                let mut downloads = go.downloads();
-                recorded
-                    .realize_trusted_with_downloads(|url| downloads.request(url, &mut modules))?
-            }
-            (Some(_), _) => recorded.realize_trusted()?,
-            (None, None) => {
-                recorded.realize_trusted_with_downloads(super::super::runtime::download)?
-            }
-        };
+        // Vendoring fetched its modules while planning. Otherwise only the
+        // reviewed public modules may reach the Go proxy, and every other
+        // fixed output is downloaded by its pinned hash.
+        let mut downloads = self
+            .go
+            .filter(|_| vendor.is_none())
+            .map(|go| go.downloads());
+        let (package, receipt) =
+            recorded.realize_trusted_with_downloads(|url| -> io::Result<Box<dyn Read>> {
+                if !url.starts_with(GO_PROXY) {
+                    return super::super::runtime::download(url);
+                }
+                match downloads.as_mut() {
+                    Some(downloads) => Ok(Box::new(downloads.request(url, &mut modules)?)),
+                    None => Err(io::Error::other("unapproved public Go module download")),
+                }
+            })?;
         running.finish()?;
         let result = select(package)?;
         entry.publish(&work, &receipt)?;

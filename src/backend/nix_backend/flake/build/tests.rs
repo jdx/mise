@@ -91,7 +91,7 @@ fn local_build_requires_a_definite_miss_and_explicit_permission() -> Result<()> 
     assert!(stage(|_| Err(io::ErrorKind::TimedOut.into())).is_err());
     assert!(stage(|_| Ok(io::empty())).is_err());
     let err = realize(&resolved, "bin", root.path(), &client, false, None, miss).unwrap_err();
-    assert!(err.to_string().contains("--no-build"));
+    assert!(err.to_string().contains(super::no_local_builds_reason()));
     Ok(())
 }
 

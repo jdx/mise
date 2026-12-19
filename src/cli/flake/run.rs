@@ -48,7 +48,7 @@ impl Run {
         let config = crate::config::Config::get().await?;
         let status = crate::backend::nix_flake::run(
             config,
-            self.source.into(),
+            self.source.request(self.approvals.no_build)?,
             self.args,
             self.sandbox,
             self.approvals.into(),
