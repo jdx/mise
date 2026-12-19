@@ -141,8 +141,17 @@ rule by its `name`, so keep names stable.
 
 With nftables and UFW, rules apply in the order you declare them, and the
 first rule that matches wins; an apply moves existing rules when you reorder
-them. firewalld checks every deny and reject rule in a policy before any allow
-rule, whatever the order. When a rule needs a feature the chosen
+them. nftables swaps the whole ruleset at once. UFW can only move a rule by
+deleting it and adding it again, so mise first adds a temporary copy of each
+rule that moves, with a `mise-copy:` comment and its source (or else its
+destination) split into two halves, which UFW treats as a different rule. Each
+connection meets either the rule it met before the apply or the one it meets
+after, so no deny lapses and the SSH session stays allowed. If the apply stops
+midway, the copies stay in force until the next apply removes them. UFW cannot
+copy a rule between two single addresses, so an apply that has to move one
+fails without changing anything. Moved rules end up after rules that mise
+does not manage. firewalld checks every deny and reject rule in a policy before
+any allow rule, whatever the order. When a rule needs a feature the chosen
 backend lacks, mise asks you to pick another backend instead of applying a
 weaker rule.
 
