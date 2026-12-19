@@ -390,10 +390,11 @@ async fn configured_package_closure(
         tap_urls,
         // options add no runtime dependencies
         &BTreeMap::new(),
-        false,
+        resolve::MetadataRuby::Available,
         resolve::ClosurePurpose::Keep,
     )
     .await?
+    .formulae
     {
         // Older mise wrote a core receipt when tap metadata omitted the tap.
         // Keep that short identity as well as the new qualified identity.
@@ -478,7 +479,7 @@ fn prune_plan_from_linked_formulae(keep: &HashSet<String>) -> Result<PrunePlan> 
     Ok(plan)
 }
 
-fn formula_package_name(formula: &api::Formula) -> String {
+pub(super) fn formula_package_name(formula: &api::Formula) -> String {
     match formula.tap.as_deref().filter(|tap| *tap != "homebrew/core") {
         Some(tap) => format!("{tap}/{}", formula.name),
         None => formula.name.clone(),

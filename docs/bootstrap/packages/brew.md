@@ -153,6 +153,19 @@ from the tap's Ruby definitions the same way and then installed as usual. A
 definition that uses a Homebrew feature mise does not implement fails with an
 error that names the feature.
 
+Reading a Ruby definition needs Ruby 3 or newer. mise uses the one on `PATH`,
+then one it installed, then one in the Homebrew prefix, such as the keg-only
+`ruby` formula. If none of those is there, applying installs one through mise.
+A `--dry-run` installs nothing, so it warns about each formula it could not plan
+and plans the rest.
+
+When a tap no longer has a formula and its `tap_migrations.json` names the tap
+it moved to, mise installs it from that tap, as `brew` does. For example,
+`brew:cirruslabs/cli/tart` installs `openai/tools/tart`. The dry run shows the
+move (`moved from cirruslabs/cli/tart`), applying warns until the config names
+the new tap, and `mise bootstrap status` lists the installed formula as
+`brew:cirruslabs/cli/tart (openai/tools/tart)`.
+
 mise looks for the tap at `https://github.com/<owner>/homebrew-<tap>.git`. For a
 tap in a repository with another name, add its URL under
 `[bootstrap.brew.taps]`. Only GitHub taps are supported.

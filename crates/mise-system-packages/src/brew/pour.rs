@@ -65,6 +65,16 @@ pub(super) fn built_with(name: &str, options: &[String]) -> bool {
     used == options.iter().map(String::as_str).collect()
 }
 
+/// The tap the linked keg's receipt says it was installed from.
+pub(super) fn linked_tap(name: &str) -> Option<String> {
+    let receipt = prefix::prefix()
+        .join("opt")
+        .join(name)
+        .join("INSTALL_RECEIPT.json");
+    let receipt: serde_json::Value = serde_json::from_slice(&std::fs::read(receipt).ok()?).ok()?;
+    Some(receipt.get("source")?.get("tap")?.as_str()?.to_string())
+}
+
 /// A keg moved out of its rack while it is rebuilt. Dropping it puts it back.
 /// The prefix's links keep naming the rack path, so they work again with it.
 pub(super) struct SetAsideKeg {

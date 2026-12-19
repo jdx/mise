@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use eyre::{Report, bail};
+use eyre::{Report, WrapErr, bail};
 use futures_util::stream::{self, StreamExt};
 
 use super::api::{self, Formula};
@@ -20,7 +20,61 @@ pub(super) struct ResolvedFormula {
     pub tap_inferred: bool,
     /// directly requested in config (vs pulled in as a dependency)
     pub on_request: bool,
+    /// The name it was asked for by, when that tap's `tap_migrations.json`
+    /// moved it to the tap it was resolved from.
+    pub moved_from: Option<String>,
 }
+
+/// Where a tap definition with no published metadata gets the Ruby that
+/// evaluates it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MetadataRuby {
+    /// Install one when none is on this machine.
+    Provision,
+    /// Use one already here; a definition that needs one fails the closure.
+    Available,
+    /// A dry run: use one already here, and set aside a formula whose
+    /// definition needs one instead of failing, so the rest is still planned.
+    Plan,
+}
+
+impl MetadataRuby {
+    fn provisions(self) -> bool {
+        self == Self::Provision
+    }
+}
+
+/// A resolved closure, and in a [`MetadataRuby::Plan`] the formulae it could
+/// not resolve without a Ruby.
+#[derive(Debug, Default)]
+pub(super) struct Closure {
+    pub formulae: Vec<ResolvedFormula>,
+    /// Each set-aside formula's name and the reason.
+    pub unplanned: Vec<(String, String)>,
+}
+
+/// A formula's metadata and the tap identity it resolved under.
+struct Fetched {
+    formula: Formula,
+    tap_name: Option<String>,
+    tap_url: Option<String>,
+    moved_from: Option<String>,
+}
+
+impl Fetched {
+    fn core(formula: Formula) -> Self {
+        Self {
+            formula,
+            tap_name: None,
+            tap_url: None,
+            moved_from: None,
+        }
+    }
+}
+
+/// How many tap migrations one lookup follows, in case two taps name each
+/// other.
+const MAX_TAP_MIGRATIONS: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct FormulaKey {
@@ -35,6 +89,16 @@ impl FormulaKey {
             name,
             tap_name,
             tap_url,
+        }
+    }
+
+    /// The name with its tap, as the config spells a tapped formula.
+    fn display_name(&self) -> String {
+        match &self.tap_name {
+            Some(tap) if api::split_tap_name(&self.name).is_none() => {
+                format!("{tap}/{}", self.name)
+            }
+            _ => self.name.clone(),
         }
     }
 
@@ -229,9 +293,9 @@ pub(super) async fn resolve_closure_with_taps(
     roots: &[PackageRequest],
     configured_taps: &BTreeMap<String, String>,
     formula_options: &BTreeMap<String, Vec<String>>,
-    provision_ruby: bool,
+    ruby: MetadataRuby,
     purpose: ClosurePurpose,
-) -> Result<Vec<ResolvedFormula>> {
+) -> Result<Closure> {
     let mut tap_urls = configured_taps.clone();
     // Keep explicit request URLs available for callers without a tap config.
     for req in roots {
@@ -251,7 +315,7 @@ pub(super) async fn resolve_closure_with_taps(
             FormulaKey::new(req.name.clone(), tap_name, tap_url)
         })
         .collect::<Vec<_>>();
-    resolve_closure(&roots, &tap_urls, formula_options, provision_ruby, purpose).await
+    resolve_closure(&roots, &tap_urls, formula_options, ruby, purpose).await
 }
 
 /// Resolve the runtime closure of `roots` into install order (dependencies
@@ -261,9 +325,9 @@ async fn resolve_closure(
     roots: &[FormulaKey],
     tap_urls: &BTreeMap<String, String>,
     formula_options: &BTreeMap<String, Vec<String>>,
-    provision_ruby: bool,
+    ruby: MetadataRuby,
     purpose: ClosurePurpose,
-) -> Result<Vec<ResolvedFormula>> {
+) -> Result<Closure> {
     let host_tag = tag::host_tag();
     let mut formulae: HashMap<FormulaKey, ResolvedFormula> = HashMap::new();
     // alias (or canonical name) -> canonical name, so repeated alias
@@ -271,6 +335,9 @@ async fn resolve_closure(
     let mut canonical: HashMap<FormulaKey, FormulaKey> = HashMap::new();
     let mut on_request: HashSet<FormulaKey> = HashSet::new();
     let mut runtime_only_keys: HashSet<FormulaKey> = HashSet::new();
+    // set aside in a dry run for want of a Ruby, by the key they were asked by
+    let mut unplanned_keys: HashSet<FormulaKey> = HashSet::new();
+    let mut unplanned: Vec<(String, String)> = vec![];
     let mut queue: Vec<(FormulaKey, bool)> = roots.iter().cloned().map(|key| (key, true)).collect();
     while !queue.is_empty() {
         // Resolve one dependency frontier at a time. Formulae within the
@@ -285,6 +352,9 @@ async fn resolve_closure(
                 }
                 continue;
             }
+            if unplanned_keys.contains(&key) {
+                continue;
+            }
             if let Some(index) = pending_positions.get(&key).copied() {
                 pending[index].1 |= requested;
             } else {
@@ -297,7 +367,7 @@ async fn resolve_closure(
             .into_iter()
             .enumerate()
             .map(|(index, (key, requested))| async move {
-                let result = fetch_validated_formula(&key, requested, provision_ruby).await;
+                let result = fetch_validated_formula(&key, requested, ruby, tap_urls).await;
                 (index, key, requested, result)
             })
             .collect();
@@ -311,7 +381,12 @@ async fn resolve_closure(
 
         let mut failed = vec![];
         for (_, key, requested, result) in fetched {
-            let (mut formula, effective_tap_name, effective_tap_url) = match result {
+            let Fetched {
+                mut formula,
+                tap_name: effective_tap_name,
+                tap_url: effective_tap_url,
+                moved_from,
+            } = match result {
                 Ok(resolved) => resolved,
                 Err(err) => {
                     failed.push((key, requested, err));
@@ -377,6 +452,7 @@ async fn resolve_closure(
                     tap_raw_base: tap_raw_base(&canonical_key),
                     tap_inferred,
                     on_request: false,
+                    moved_from,
                 });
             }
             if requested {
@@ -387,6 +463,11 @@ async fn resolve_closure(
         // before either response teaches us that they are the same formula.
         // Accept a failed redundant request when another response resolved its
         // key, but preserve errors for genuinely unresolved formulae.
+        let failed = if ruby == MetadataRuby::Plan {
+            set_aside_unplannable(failed, &canonical, &mut unplanned_keys, &mut unplanned)
+        } else {
+            failed
+        };
         accept_resolved_alias_failures(failed, &canonical, &mut on_request)?;
     }
 
@@ -403,6 +484,7 @@ async fn resolve_closure(
         visiting: &'a mut Vec<FormulaKey>,
         on_request: &'a HashSet<FormulaKey>,
         runtime_only: &'a HashSet<FormulaKey>,
+        unplanned: &'a HashSet<FormulaKey>,
         sorted: &'a mut Vec<ResolvedFormula>,
     }
     fn visit(key: &FormulaKey, ctx: &mut VisitContext<'_>) -> Result<()> {
@@ -416,6 +498,10 @@ async fn resolve_closure(
             return Ok(());
         }
         let Some(resolved) = ctx.formulae.get(key) else {
+            // reported, with the reason, as a formula the dry run could not plan
+            if ctx.unplanned.contains(key) {
+                return Ok(());
+            }
             bail!("unresolved dependency: {}", key.name);
         };
         ctx.visiting.push(key.clone());
@@ -449,29 +535,62 @@ async fn resolve_closure(
         visiting: &mut visiting,
         on_request: &on_request,
         runtime_only: &runtime_only_keys,
+        unplanned: &unplanned_keys,
         sorted: &mut sorted,
     };
     for key in keys {
         visit(&key, &mut visit_ctx)?;
     }
-    Ok(sorted)
+    Ok(Closure {
+        formulae: sorted,
+        unplanned,
+    })
+}
+
+/// In a dry run, take the failures that only lacked a Ruby out of `failed`
+/// and record them as unplanned, unless another request resolved the same
+/// formula.
+fn set_aside_unplannable(
+    failed: Vec<(FormulaKey, bool, Report)>,
+    canonical: &HashMap<FormulaKey, FormulaKey>,
+    unplanned_keys: &mut HashSet<FormulaKey>,
+    unplanned: &mut Vec<(String, String)>,
+) -> Vec<(FormulaKey, bool, Report)> {
+    failed
+        .into_iter()
+        .filter_map(|(key, requested, err)| {
+            if canonical.contains_key(&key) || !super::tap::RubyRequired::caused(&err) {
+                return Some((key, requested, err));
+            }
+            let reason = err
+                .chain()
+                .find(|cause| cause.is::<super::tap::RubyRequired>())
+                .map_or_else(|| format!("{err:#}"), ToString::to_string);
+            unplanned.push((key.display_name(), reason));
+            unplanned_keys.insert(key);
+            None
+        })
+        .collect()
 }
 
 async fn fetch_validated_formula(
     key: &FormulaKey,
     requested: bool,
-    provision_ruby: bool,
-) -> Result<(Formula, Option<String>, Option<String>)> {
-    let resolved = fetch_formula_with_fallback(key, requested, provision_ruby).await?;
-    validate_formula_identity(&resolved.0)?;
-    Ok(resolved)
+    ruby: MetadataRuby,
+    tap_urls: &BTreeMap<String, String>,
+) -> Result<Fetched> {
+    let fetched = fetch_formula_with_fallback(key, requested, ruby, tap_urls, 0).await?;
+    validate_formula_identity(&fetched.formula)?;
+    Ok(fetched)
 }
 
 async fn fetch_formula_with_fallback(
     key: &FormulaKey,
     requested: bool,
-    provision_ruby: bool,
-) -> Result<(Formula, Option<String>, Option<String>)> {
+    ruby: MetadataRuby,
+    tap_urls: &BTreeMap<String, String>,
+    migrations: usize,
+) -> Result<Fetched> {
     if !requested && key.tap_name.is_some() && api::split_tap_name(&key.name).is_none() {
         // Exact names, and aliases the bulk index on disk already knows
         // (`pkg-config` for `pkgconf`): a sibling formula from the same tap
@@ -479,7 +598,7 @@ async fn fetch_formula_with_fallback(
         // download it for nothing. Other aliases are resolved by the core
         // fallback below.
         match api::formula_exact_or_indexed_alias(&key.name).await {
-            Ok(formula) => return Ok((formula, None, None)),
+            Ok(formula) => return Ok(Fetched::core(formula)),
             Err(err) => {
                 debug!(
                     "brew: {} unavailable in core metadata ({err}); trying parent tap metadata",
@@ -492,7 +611,7 @@ async fn fetch_formula_with_fallback(
         &key.name,
         key.tap_name.as_deref(),
         key.tap_url.as_deref(),
-        provision_ruby,
+        ruby.provisions(),
     )
     .await
     {
@@ -503,17 +622,108 @@ async fn fetch_formula_with_fallback(
                 None => key.tap_name.clone(),
             };
             let effective_tap_url = effective_tap_name.as_ref().and(key.tap_url.clone());
-            Ok((formula, effective_tap_name, effective_tap_url))
+            Ok(Fetched {
+                formula,
+                tap_name: effective_tap_name,
+                tap_url: effective_tap_url,
+                moved_from: None,
+            })
         }
-        Err(err) if key.tap_name.is_some() && api::split_tap_name(&key.name).is_none() => {
-            debug!(
-                "brew: {} unavailable in tap metadata ({err}); falling back to core metadata",
-                key.name
-            );
-            Ok((api::formula(&key.name).await?, None, None))
+        Err(err) if super::tap::MissingTapFormula::caused(&err) => {
+            let moved = match migrated_key(key, tap_urls, migrations).await {
+                Ok(Some(moved)) => moved,
+                Ok(None) => return core_fallback(key, err).await,
+                // a dependency named without a tap still has core to try
+                Err(lookup) if is_untapped_dependency_name(key) => {
+                    debug!("brew: {lookup:#}");
+                    return core_fallback(key, err).await;
+                }
+                Err(lookup) => return Err(lookup),
+            };
+            let mut fetched = Box::pin(fetch_formula_with_fallback(
+                &moved,
+                requested,
+                ruby,
+                tap_urls,
+                migrations + 1,
+            ))
+            .await?;
+            fetched.moved_from.get_or_insert_with(|| key.display_name());
+            Ok(fetched)
         }
-        Err(err) => Err(err),
+        Err(err) => core_fallback(key, err).await,
     }
+}
+
+/// A name without a tap, resolved in the tap of the formula that names it.
+fn is_untapped_dependency_name(key: &FormulaKey) -> bool {
+    key.tap_name.is_some() && api::split_tap_name(&key.name).is_none()
+}
+
+/// A dependency named without a tap may be a core formula its tap does not
+/// carry.
+async fn core_fallback(key: &FormulaKey, err: Report) -> Result<Fetched> {
+    if is_untapped_dependency_name(key) {
+        debug!(
+            "brew: {} unavailable in tap metadata ({err}); falling back to core metadata",
+            key.name
+        );
+        return Ok(Fetched::core(api::formula(&key.name).await?));
+    }
+    Err(err)
+}
+
+/// The key `key` resolves as once its tap's `tap_migrations.json` has moved
+/// it, as `brew` follows a migration: `brew:cirruslabs/cli/tart` installs
+/// `openai/tools/tart`. The new tap is fetched from the URL the config gives
+/// it, if any, not from the old tap's.
+async fn migrated_key(
+    key: &FormulaKey,
+    tap_urls: &BTreeMap<String, String>,
+    migrations: usize,
+) -> Result<Option<FormulaKey>> {
+    let tap_name = key.tap_name.clone().or_else(|| api::tap_name(&key.name));
+    let Some(tap_name) = tap_name else {
+        return Ok(None);
+    };
+    let Some((owner, tap)) = api::split_tap(&tap_name) else {
+        return Ok(None);
+    };
+    let name = api::split_tap_name(&key.name).map_or(key.name.as_str(), |(.., name)| name);
+    let migration = super::tap::tap_migration(owner, tap, name, key.tap_url.as_deref())
+        .await
+        .wrap_err_with(|| format!("failed to resolve Homebrew tap formula '{tap_name}/{name}'"))?;
+    let Some(migration) = migration else {
+        return Ok(None);
+    };
+    migration_key(key, migration, tap_urls, migrations).map(Some)
+}
+
+/// The key a formula resolves as in the tap `migration` moved it to.
+fn migration_key(
+    key: &FormulaKey,
+    migration: super::tap::TapMigration,
+    tap_urls: &BTreeMap<String, String>,
+    migrations: usize,
+) -> Result<FormulaKey> {
+    let from = key.display_name();
+    let to = migration.full_name();
+    if migration.is_cask() {
+        bail!(
+            "brew: {from} has moved to {to}, a cask (the tap's tap_migrations.json); \
+             declare it as a cask instead"
+        );
+    }
+    if migrations >= MAX_TAP_MIGRATIONS {
+        bail!("brew: {from} moves to {to}, after {migrations} tap migrations already; giving up");
+    }
+    debug!("brew: {from} has moved to {to} (the tap's tap_migrations.json)");
+    Ok(if migration.is_core() {
+        FormulaKey::new(migration.name, None, None)
+    } else {
+        let tap_url = tap_urls.get(&migration.tap).cloned();
+        FormulaKey::new(to, Some(migration.tap), tap_url)
+    })
 }
 
 /// Fetched metadata names the formula's rack and keg (`Cellar/<name>/<version>`),
@@ -554,6 +764,7 @@ mod tests {
             tap_raw_base: None,
             tap_inferred: false,
             on_request: false,
+            moved_from: None,
         }
     }
 
@@ -841,5 +1052,103 @@ mod tests {
             ("acme/tools/gadget", "with-docs"),
         ]);
         assert!(configured_options(&formula, &conflicting).is_err());
+    }
+
+    #[test]
+    fn a_migrated_formula_resolves_in_its_new_tap() {
+        use super::super::tap::TapMigration;
+        let moved = |tap: &str, name: &str| TapMigration {
+            tap: tap.to_string(),
+            name: name.to_string(),
+        };
+        let old_url = "https://github.com/cirruslabs/homebrew-cli.git";
+        let new_url = "https://github.com/example/tools-mirror.git";
+        let tap_urls = BTreeMap::from([("openai/tools".into(), new_url.into())]);
+        let root = FormulaKey::new(
+            "cirruslabs/cli/tart".into(),
+            Some("cirruslabs/cli".into()),
+            Some(old_url.into()),
+        );
+        assert_eq!(
+            migration_key(&root, moved("openai/tools", "tart"), &tap_urls, 0).unwrap(),
+            FormulaKey::new(
+                "openai/tools/tart".into(),
+                Some("openai/tools".into()),
+                Some(new_url.into()),
+            )
+        );
+        // the new tap is fetched from its own default URL, never the old tap's
+        assert_eq!(
+            migration_key(&root, moved("openai/tools", "tart"), &BTreeMap::new(), 0)
+                .unwrap()
+                .tap_url,
+            None
+        );
+
+        // a dependency named without its tap
+        let dependency = FormulaKey::new("softnet".into(), Some("cirruslabs/cli".into()), None);
+        assert_eq!(dependency.display_name(), "cirruslabs/cli/softnet");
+        assert_eq!(
+            migration_key(&dependency, moved("homebrew/core", "softnet"), &tap_urls, 0).unwrap(),
+            FormulaKey::new("softnet".into(), None, None)
+        );
+
+        let cask = migration_key(&root, moved("homebrew/cask", "tart"), &tap_urls, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(cask.contains("declare it as a cask"), "{cask}");
+        let looping = migration_key(
+            &root,
+            moved("openai/tools", "tart"),
+            &tap_urls,
+            MAX_TAP_MIGRATIONS,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(looping.contains("giving up"), "{looping}");
+    }
+
+    /// A dry run sets aside a formula only when Ruby was all it lacked, and
+    /// not when another request already resolved the same formula.
+    #[test]
+    fn a_dry_run_sets_aside_only_formulae_that_need_ruby() {
+        use super::super::tap::RubyRequired;
+        let tapped = |name: &str| {
+            FormulaKey::new(
+                format!("acme/tools/{name}"),
+                Some("acme/tools".into()),
+                None,
+            )
+        };
+        let needs_ruby = |name: &str| {
+            Report::from(RubyRequired {
+                name: name.to_string(),
+            })
+            .wrap_err(format!("failed to resolve Homebrew tap formula '{name}'"))
+        };
+        let canonical = HashMap::from([(tapped("w"), tapped("widget-cli"))]);
+        let failed = vec![
+            (tapped("widget"), true, needs_ruby("widget")),
+            (tapped("gadget"), true, eyre::eyre!("tap is down")),
+            (tapped("w"), true, needs_ruby("w")),
+        ];
+        let mut unplanned_keys = HashSet::new();
+        let mut unplanned = vec![];
+        let kept = set_aside_unplannable(failed, &canonical, &mut unplanned_keys, &mut unplanned);
+
+        assert_eq!(
+            kept.into_iter().map(|(key, ..)| key).collect::<Vec<_>>(),
+            [tapped("gadget"), tapped("w")]
+        );
+        assert_eq!(unplanned_keys, HashSet::from([tapped("widget")]));
+        assert_eq!(unplanned.len(), 1);
+        assert_eq!(unplanned[0].0, "acme/tools/widget");
+        assert!(
+            unplanned[0]
+                .1
+                .starts_with("evaluating the tap definition for widget requires Ruby 3"),
+            "{}",
+            unplanned[0].1
+        );
     }
 }

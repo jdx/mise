@@ -237,14 +237,38 @@ impl BrewManager {
             );
         }
         let roots: Vec<String> = pkgs.iter().map(|p| p.name.clone()).collect();
-        let closure = resolve::resolve_closure_with_taps(
+        // A dry run installs nothing, Ruby included, so it plans what it can
+        // and names what it could not.
+        let ruby = if opts.dry_run {
+            resolve::MetadataRuby::Plan
+        } else {
+            resolve::MetadataRuby::Provision
+        };
+        let resolve::Closure {
+            formulae: closure,
+            unplanned,
+        } = resolve::resolve_closure_with_taps(
             pkgs,
             tap_urls,
             formula_options,
-            !opts.dry_run,
+            ruby,
             resolve::ClosurePurpose::Install,
         )
         .await?;
+        for (name, reason) in &unplanned {
+            warn!("brew: could not plan {name}: {reason}");
+        }
+        for rf in &closure {
+            if rf.on_request
+                && let Some(from) = &rf.moved_from
+            {
+                let to = maintenance::formula_package_name(&rf.formula);
+                warn!(
+                    "brew: {from} has moved to {to} (its tap's tap_migrations.json); \
+                     use brew:{to} instead"
+                );
+            }
+        }
         for rf in &closure {
             if rf.on_request
                 && !roots.contains(&rf.formula.name)
@@ -277,7 +301,9 @@ impl BrewManager {
             formulae_to_pour(&closure, pour::keg_installed)?
         };
         if to_pour.is_empty() {
-            info!("brew: all formulae already poured");
+            if unplanned.is_empty() {
+                info!("brew: all formulae already poured");
+            }
             return Ok(());
         }
         // only now: a formula that is already poured is not touched, so its
@@ -302,6 +328,10 @@ impl BrewManager {
                     "requested"
                 } else {
                     "dependency"
+                };
+                let origin = match &rf.moved_from {
+                    Some(from) => format!("{origin}, moved from {from}"),
+                    None => origin.to_string(),
                 };
                 if source::has_bottle(&rf.formula) {
                     miseprintln!(
@@ -580,11 +610,17 @@ impl SystemPackageManager for BrewManager {
         for req in pkgs {
             let linked_name = request_formula_name(&req.name);
             let linked = pour::linked_state(linked_name);
+            let display_name = match (&linked, is_tapped_formula(&req.name)) {
+                (Some(_), true) => {
+                    installed_from_other_tap(&req.name, linked_name, pour::linked_tap(linked_name))
+                }
+                _ => None,
+            };
             let state = linked_package_state(&req.version, linked);
             statuses.push(PackageStatus {
                 request: req.clone(),
                 state,
-                display_name: None,
+                display_name,
             });
         }
         Ok(statuses)
@@ -687,6 +723,20 @@ fn built_as_requested(
     pour::built_with(request_formula_name(&request.name), &options)
 }
 
+/// The tapped formula a keg was installed as, when its receipt names another
+/// tap than the request: a formula whose tap moved it (`tap_migrations.json`)
+/// is installed from the new tap, and status shows that name beside the one
+/// the config asks for.
+fn installed_from_other_tap(
+    request_name: &str,
+    formula_name: &str,
+    receipt_tap: Option<String>,
+) -> Option<String> {
+    let requested_tap = crate::options::brew_tap_name(request_name)?;
+    let tap = receipt_tap?;
+    (!tap.eq_ignore_ascii_case(requested_tap)).then(|| format!("{tap}/{formula_name}"))
+}
+
 fn is_tapped_formula(name: &str) -> bool {
     crate::options::brew_tap_name(name).is_some()
 }
@@ -764,6 +814,7 @@ mod tests {
             tap_raw_base: None,
             tap_inferred: false,
             on_request: true,
+            moved_from: None,
         }
     }
 
@@ -835,5 +886,21 @@ mod tests {
                 installed: "1.0_1".to_string()
             }
         );
+    }
+
+    #[test]
+    fn status_names_the_tap_a_moved_formula_was_installed_from() {
+        let other = |request: &str, receipt_tap: Option<&str>| {
+            installed_from_other_tap(request, "tart", receipt_tap.map(str::to_string))
+        };
+        assert_eq!(
+            other("cirruslabs/cli/tart", Some("openai/tools")).as_deref(),
+            Some("openai/tools/tart")
+        );
+        assert_eq!(other("cirruslabs/cli/tart", Some("cirruslabs/cli")), None);
+        assert_eq!(other("CirrusLabs/CLI/tart", Some("cirruslabs/cli")), None);
+        // a receipt without a tap, or a core request, names nothing
+        assert_eq!(other("cirruslabs/cli/tart", None), None);
+        assert_eq!(other("tart", Some("openai/tools")), None);
     }
 }

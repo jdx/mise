@@ -555,9 +555,15 @@ impl BootstrapStatus {
                         ("".to_string(), "error", Some(reason.as_str()), true)
                     }
                 };
+                // the manager's own name for an opaque identifier (a Mac App
+                // Store ID), or the tap a moved formula was installed from
+                let label = match &s.display_name {
+                    Some(display_name) => format!("{name}:{} ({display_name})", s.request),
+                    None => format!("{name}:{}", s.request),
+                };
                 report.row(
                     "packages",
-                    format!("{name}:{}", s.request),
+                    label,
                     installed_version.clone(),
                     if auto_updates {
                         format!("{state} (auto-updates)")
@@ -576,6 +582,9 @@ impl BootstrapStatus {
                     "state": state.replace(' ', "_"),
                     "installed_version": installed_version,
                 });
+                if let Some(display_name) = &s.display_name {
+                    package["name"] = json!(display_name);
+                }
                 if let Some(reason) = reason {
                     package["reason"] = json!(reason);
                 }
