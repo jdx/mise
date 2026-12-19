@@ -66,6 +66,13 @@ dir = "benchmarks/large-fixture"
 tools = ["*"]
 bump = true
 
+# A group runs only the configs in its own directory, so the nested package
+# needs one too. Its only update is a Node major, since it has no lockfile.
+[upgrade_prs.groups.benchmark-sub-node-major]
+dir = "benchmarks/large-fixture/sub"
+tools = ["node"]
+bump = true
+
 [upgrade_prs.groups.benchmark-perf]
 dir = "benchmarks/perf-fixture"
 tools = ["*"]
