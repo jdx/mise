@@ -221,6 +221,31 @@ query keeps the existing `Authorization`.
 See [GitHub, GitLab, and Forgejo tokens](/dev-tools/github-tokens.html) for
 where upstream tokens come from.
 
+### Credentials from a command or Git {#http-credentials}
+
+When the mirror's token should come from a keychain or a helper instead of a
+file, use [`http.credentials`](/configuration/settings.html#http.credentials).
+It names a host and how to get the secret when a request to that host is sent,
+so nothing is written to disk:
+
+```toml [~/.config/mise/config.toml]
+[settings.url_replacements]
+"https://github.com/" = "https://artifacts.example.com/github/"
+
+[settings.http.credentials."artifacts.example.com"]
+command = "my-token-helper"   # prints a token, sent as `Authorization: Bearer <token>`
+
+[settings.http.credentials."nexus.example.com"]
+git_credentials = true        # asks `git credential fill`, so your Git credential helpers apply
+```
+
+It follows the same rules as netrc: it applies to the host the request goes to
+after the rewrite, never to another host, a login in the URL wins, and it is
+tried before netrc for the same host. It works for core tool mirrors
+(`node.mirror_url`), version lookups and the `http:` backend alike, because
+they all send their requests through mise's HTTP client. Only global config can
+set it.
+
 ## Set rules from the environment
 
 `MISE_URL_REPLACEMENTS` takes the same rules as a JSON object, which suits a
