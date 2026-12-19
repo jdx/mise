@@ -604,9 +604,18 @@ impl FirewallRequest {
             // when the live firewall cannot be checked against the record:
             // an enabled apply applies it again, and any apply that removes
             // undeclared rules removes it. A disabled apply leaves it alone.
-            let action = if removes_undeclared {
+            // An inspection that failed leaves it unknown, like the firewall,
+            // and one that found the whole policy in force verified it too.
+            let failed = inspection.is_some_and(|inspection| inspection.reason.is_some());
+            let converged = inspection.is_some_and(|inspection| inspection.exact);
+            let action = if failed {
+                ResourceAction::Unknown
+            } else if removes_undeclared {
                 ResourceAction::Remove
-            } else if unknown_rule_state.is_some() && self.state == FirewallState::Enabled {
+            } else if unknown_rule_state.is_some()
+                && self.state == FirewallState::Enabled
+                && !converged
+            {
                 ResourceAction::Update
             } else {
                 ResourceAction::Noop
@@ -766,7 +775,7 @@ fn inspect_privileged(request: &FirewallRequest) -> FirewallInspection {
                 reason: Some(error.to_string()),
                 current_rules: None,
                 preview: None,
-                undeclared_rules: vec![],
+                undeclared_rules: undeclared_rules(request, state.as_ref()),
             };
         }
     };
@@ -779,7 +788,7 @@ fn inspect_privileged(request: &FirewallRequest) -> FirewallInspection {
             reason: Some(error.to_string()),
             current_rules: None,
             preview: None,
-            undeclared_rules: vec![],
+            undeclared_rules: undeclared_rules(request, state.as_ref()),
         };
     }
     let effective = effective_request(request, state.as_ref());
@@ -792,7 +801,7 @@ fn inspect_privileged(request: &FirewallRequest) -> FirewallInspection {
             reason: Some(error.to_string()),
             current_rules: None,
             preview: None,
-            undeclared_rules: vec![],
+            undeclared_rules: undeclared_rules(request, state.as_ref()),
         };
     }
     let expected_digest = request_digest(&effective, backend).unwrap_or_default();
@@ -3023,6 +3032,20 @@ mod tests {
             row.desired
         );
         request.state = FirewallState::Enabled;
+        // a firewall found in force verified the kept rule with it
+        request.inspection.as_mut().unwrap().exact = true;
+        assert_eq!(request.plans()[1].action, ResourceAction::Noop);
+        request.inspection.as_mut().unwrap().exact = false;
+        // an inspection that failed shows the kept rule, as unknown
+        request.inspection.as_mut().unwrap().reason = Some("backend unavailable".to_string());
+        let row = request.plans().remove(1);
+        assert_eq!(row.action, ResourceAction::Unknown);
+        assert!(
+            row.current.contains("backend unavailable"),
+            "{}",
+            row.current
+        );
+        request.inspection.as_mut().unwrap().reason = None;
         request.exclusive = true;
         assert_eq!(request.plans()[1].action, ResourceAction::Remove);
     }
