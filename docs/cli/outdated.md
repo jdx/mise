@@ -32,7 +32,7 @@ Without a tool argument, the skills `[skills]` declares that
 - **`--inactive`** — Also check installed tools that the current config does not request
 
   By default, `mise outdated` checks only tools that come from the current config.
-- **`--global`** — Only check tools defined in the global config
+- **`-g --global`** — Only check tools defined in the global config
 
   Reports the requests in the global and system config (~/.config/mise/config.toml, /etc/mise/config.toml), even where a project config or a `MISE_<TOOL>_VERSION` environment variable sets its own version of the tool: what `mise upgrade --global` would install.
 - **`--local`** — Deprecated alias for --no-global

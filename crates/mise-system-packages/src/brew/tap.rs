@@ -55,6 +55,7 @@ pub(super) async fn formula_from_ruby(
     name: &str,
     tap_url: Option<&str>,
     provision_ruby: bool,
+    options: &[String],
 ) -> Result<Formula> {
     validate_name(name)?;
     let mut tap_source = resolve_tap_source(owner, tap, tap_url).await?;
@@ -65,10 +66,10 @@ pub(super) async fn formula_from_ruby(
             Some(tap_checkout(&tap_source.raw_base, &tap_source.commit, None).await?);
     }
     let evaluated = evaluate_formula(
-        owner,
-        tap,
+        &format!("{owner}/{tap}"),
         name,
         provision_ruby,
+        options,
         tap_source,
         source,
         source_path,
@@ -83,10 +84,10 @@ pub(super) async fn formula_from_ruby(
 }
 
 async fn evaluate_formula(
-    owner: &str,
-    tap: &str,
+    tap_name: &str,
     name: &str,
     provision_ruby: bool,
+    options: &[String],
     tap_source: TapSource,
     source: String,
     source_path: String,
@@ -111,13 +112,15 @@ async fn evaluate_formula(
         .stdin_string(source)
         .envs([
             ("MISE_BREW_NAME", name.to_string()),
-            ("MISE_BREW_TAP", format!("{owner}/{tap}")),
+            ("MISE_BREW_TAP", tap_name.to_string()),
             ("MISE_BREW_SOURCE_PATH", source_path.clone()),
             ("MISE_BREW_SOURCE_CHECKSUM", checksum),
             ("MISE_BREW_TAP_COMMIT", tap_source.commit),
             ("MISE_BREW_MACOS_VERSION", macos_version()),
             ("MISE_BREW_OS", std::env::consts::OS.to_string()),
             ("MISE_BREW_ARCH", std::env::consts::ARCH.to_string()),
+            // class-body `build.with?` guards follow the options the config selects
+            ("MISE_BREW_OPTIONS", options.join(" ")),
         ])
         .with_timeout(METADATA_TIMEOUT)
         .with_sandbox(sandbox);
@@ -1599,6 +1602,18 @@ end
     /// Run the metadata shim over one formula definition and parse its JSON.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn formula_metadata(ruby: &Path, name: &str, source: &str) -> Result<Formula> {
+        formula_metadata_for(ruby, name, source, &[], "macos").await
+    }
+
+    /// The same, as `os` with `options` selected.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn formula_metadata_for(
+        ruby: &Path,
+        name: &str,
+        source: &str,
+        options: &[&str],
+        os: &str,
+    ) -> Result<Formula> {
         let mut runner = CmdLineRunner::new(ruby)
             .with_on_stderr(|line| eprintln!("{line}"))
             .arg("--disable-gems")
@@ -1611,8 +1626,9 @@ end
             .env("MISE_BREW_SOURCE_CHECKSUM", "bbbb")
             .env("MISE_BREW_TAP_COMMIT", "deadbeef")
             .env("MISE_BREW_MACOS_VERSION", "15.3")
-            .env("MISE_BREW_OS", "macos")
+            .env("MISE_BREW_OS", os)
             .env("MISE_BREW_ARCH", std::env::consts::ARCH)
+            .env("MISE_BREW_OPTIONS", options.join(" "))
             .with_sandbox(metadata_sandbox()?);
         runner.apply_sandbox().await?;
         Ok(serde_json::from_str(&runner.read().await?)?)
@@ -2812,6 +2828,98 @@ end
         // The declarations below the includes are the actual point: they are
         // what a NameError on the first `include` would have hidden.
         assert_eq!(formula.dependencies, ["python"]);
+        Ok(())
+    }
+
+    /// `build.with?` is legal in a class body and follows the options the
+    /// config selects: off unless selected, except an option the formula makes
+    /// default-on with `without-<name>` or `:recommended`. Optional and
+    /// recommended dependencies are recorded the same way.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn class_body_build_options_follow_the_selected_options() -> Result<()> {
+        let Some(ruby) = test_ruby().await? else {
+            return Ok(());
+        };
+        let source = r#"
+class Widget < Formula
+  version "1.2.3"
+  url "https://example.com/widget-1.2.3.tar.gz"
+  sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  option "with-fancy", "Build fancy"
+  depends_on "libplain"
+  depends_on "libfancy" if build.with?("fancy")
+  depends_on "libnofancy" if build.without?("fancy")
+  depends_on "liboptional" => :optional
+  depends_on "libssl" => :recommended
+  depends_on "libssl-extra" if build.with?("libssl")
+  depends_on "libcustom" if build.with?("custom-kernel")
+  depends_on xcode: :build if build.with?("custom-kernel")
+end
+"#;
+        for (options, expected) in [
+            (
+                &[][..],
+                &["libplain", "libnofancy", "libssl", "libssl-extra"][..],
+            ),
+            (
+                &["with-fancy", "with-liboptional"][..],
+                &[
+                    "libplain",
+                    "libfancy",
+                    "liboptional",
+                    "libssl",
+                    "libssl-extra",
+                ][..],
+            ),
+            (&["without-libssl"][..], &["libplain", "libnofancy"][..]),
+        ] {
+            let formula = formula_metadata_for(&ruby, "widget", source, options, "macos").await?;
+            assert_eq!(formula.dependencies, expected, "options: {options:?}");
+        }
+        Ok(())
+    }
+
+    /// On Linux `uses_from_macos` is a dependency, and its optional and
+    /// recommended tags follow the selected options too, in either spelling.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn uses_from_macos_follows_the_selected_options_on_linux() -> Result<()> {
+        let Some(ruby) = test_ruby().await? else {
+            return Ok(());
+        };
+        let source = r#"
+class Widget < Formula
+  version "1.2.3"
+  url "https://example.com/widget-1.2.3.tar.gz"
+  sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  uses_from_macos "zlib" => :recommended
+  uses_from_macos "bzip2" => :optional
+  uses_from_macos({ "libffi" => :optional })
+  uses_from_macos "expat", since: :catalina
+  uses_from_macos "ncurses", { since: :catalina }
+  depends_on "helper" if build.with?("zlib")
+end
+"#;
+        let cases: [(&[&str], &str, &[&str]); 5] = [
+            (&[], "macos", &[]),
+            (&[], "linux", &["zlib", "expat", "ncurses", "helper"]),
+            (
+                &["with-bzip2", "with-libffi"],
+                "linux",
+                &["zlib", "bzip2", "libffi", "expat", "ncurses", "helper"],
+            ),
+            (&["without-zlib"], "linux", &["expat", "ncurses"]),
+            (&["with-bzip2"], "macos", &[]),
+        ];
+        for (options, os, expected) in cases {
+            let formula = formula_metadata_for(&ruby, "widget", source, options, os).await?;
+            let mut got = formula.dependencies.clone();
+            got.sort();
+            let mut want: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
+            want.sort();
+            assert_eq!(got, want, "{os} with {options:?}");
+        }
         Ok(())
     }
 

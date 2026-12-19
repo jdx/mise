@@ -150,6 +150,24 @@ fn configured_options<'a>(
     Ok(found)
 }
 
+/// The options the config names for `key`, as it is spelled in the queue: a
+/// tap formula's definition is evaluated with them selected. A tap definition
+/// reports only the name it was asked for, never aliases, so this is the whole
+/// lookup for it.
+fn options_for_key(
+    key: &FormulaKey,
+    formula_options: &BTreeMap<String, Vec<String>>,
+) -> Vec<String> {
+    let full = match &key.tap_name {
+        Some(tap) if api::split_tap_name(&key.name).is_none() => format!("{tap}/{}", key.name),
+        _ => key.name.clone(),
+    };
+    let mut options = formula_options.get(&full).cloned().unwrap_or_default();
+    options.sort();
+    options.dedup();
+    options
+}
+
 fn accept_resolved_alias_failures(
     failed: Vec<(FormulaKey, bool, Report)>,
     canonical: &HashMap<FormulaKey, FormulaKey>,
@@ -367,7 +385,9 @@ async fn resolve_closure(
             .into_iter()
             .enumerate()
             .map(|(index, (key, requested))| async move {
-                let result = fetch_validated_formula(&key, requested, ruby, tap_urls).await;
+                let options = options_for_key(&key, formula_options);
+                let result =
+                    fetch_validated_formula(&key, requested, ruby, tap_urls, &options).await;
                 (index, key, requested, result)
             })
             .collect();
@@ -404,7 +424,7 @@ async fn resolve_closure(
                 effective_tap_name.clone(),
                 effective_tap_url.clone(),
             );
-            canonical.insert(key, canonical_key.clone());
+            canonical.insert(key.clone(), canonical_key.clone());
             canonical.insert(canonical_key.clone(), canonical_key.clone());
             for alias in &formula.aliases {
                 canonical.insert(
@@ -578,8 +598,9 @@ async fn fetch_validated_formula(
     requested: bool,
     ruby: MetadataRuby,
     tap_urls: &BTreeMap<String, String>,
+    options: &[String],
 ) -> Result<Fetched> {
-    let fetched = fetch_formula_with_fallback(key, requested, ruby, tap_urls, 0).await?;
+    let fetched = fetch_formula_with_fallback(key, requested, ruby, tap_urls, options, 0).await?;
     validate_formula_identity(&fetched.formula)?;
     Ok(fetched)
 }
@@ -589,6 +610,7 @@ async fn fetch_formula_with_fallback(
     requested: bool,
     ruby: MetadataRuby,
     tap_urls: &BTreeMap<String, String>,
+    options: &[String],
     migrations: usize,
 ) -> Result<Fetched> {
     if !requested && key.tap_name.is_some() && api::split_tap_name(&key.name).is_none() {
@@ -612,6 +634,7 @@ async fn fetch_formula_with_fallback(
         key.tap_name.as_deref(),
         key.tap_url.as_deref(),
         ruby.provisions(),
+        options,
     )
     .await
     {
@@ -640,11 +663,13 @@ async fn fetch_formula_with_fallback(
                 }
                 Err(lookup) => return Err(lookup),
             };
+            // the options the config gives the name it asked for
             let mut fetched = Box::pin(fetch_formula_with_fallback(
                 &moved,
                 requested,
                 ruby,
                 tap_urls,
+                options,
                 migrations + 1,
             ))
             .await?;
@@ -1052,6 +1077,36 @@ mod tests {
             ("acme/tools/gadget", "with-docs"),
         ]);
         assert!(configured_options(&formula, &conflicting).is_err());
+    }
+
+    /// A tap definition is first evaluated with the options its queue key
+    /// spells: the tapped name, or the fully qualified one, never a core name.
+    #[test]
+    fn options_for_key_reads_the_spelled_name() {
+        let options: BTreeMap<String, Vec<String>> = [
+            ("acme/tools/widget", vec!["with-b", "with-a", "with-a"]),
+            ("jq", vec!["with-core"]),
+        ]
+        .into_iter()
+        .map(|(key, options)| {
+            (
+                key.to_string(),
+                options.into_iter().map(String::from).collect(),
+            )
+        })
+        .collect();
+        let tapped = |name: &str| FormulaKey::new(name.into(), Some("acme/tools".into()), None);
+        assert_eq!(
+            options_for_key(&tapped("widget"), &options),
+            ["with-a", "with-b"]
+        );
+        assert_eq!(
+            options_for_key(&tapped("acme/tools/widget"), &options),
+            ["with-a", "with-b"]
+        );
+        assert!(options_for_key(&tapped("other"), &options).is_empty());
+        let core = FormulaKey::new("jq".into(), None, None);
+        assert_eq!(options_for_key(&core, &options), ["with-core"]);
     }
 
     #[test]

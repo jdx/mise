@@ -1501,6 +1501,66 @@ end
         Ok(())
     }
 
+    /// `build.with?` works in the class body as well as in `install`, and sees
+    /// the options the config selected.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn shim_answers_build_options_in_the_class_body() -> Result<()> {
+        let Some(ruby) = super::super::tap::test_ruby().await? else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("shim.rb");
+        let formula_rb = tmp.path().join("example.rb");
+        let buildpath = tmp.path().join("build");
+        mise_util::file::create_dir_all(&buildpath)?;
+        mise_util::file::write(&shim, SHIM_RB)?;
+        mise_util::file::write(
+            &formula_rb,
+            "class Example < Formula\n  option \"with-fancy\"\n  depends_on \"python@3.12\" => :optional\n  uses_from_macos \"zlib\" => :recommended\n  uses_from_macos \"bzip2\", { since: :catalina }\n  uses_from_macos \"expat\", since: :catalina\n  FANCY = build.with?(\"fancy\")\n  ZLIB = build.with?(\"zlib\")\n  def install\n    (prefix/\"fancy\").write(FANCY.to_s)\n    (prefix/\"zlib\").write(ZLIB.to_s)\n    (prefix/\"declared\").write(self.class.declared_dependency_names.join(\",\"))\n  end\nend\n",
+        )?;
+        for (options, expected) in [
+            ("", "false"),
+            ("with-fancy", "true"),
+            ("with-python@3.12", "false"),
+        ] {
+            let output = std::process::Command::new(&ruby)
+                .arg(&shim)
+                .current_dir(&buildpath)
+                .env("MISE_BREW_PREFIX", tmp.path())
+                .env("MISE_BREW_CELLAR", tmp.path().join("Cellar"))
+                .env("MISE_BREW_FORMULA_FILE", &formula_rb)
+                .env("MISE_BREW_NAME", "example")
+                .env("MISE_BREW_VERSION", "1.0.0")
+                .env("MISE_BREW_PKG_VERSION", "1.0.0")
+                .env("MISE_BREW_BUILDPATH", &buildpath)
+                .env("MISE_BREW_CACHE", tmp.path().join("cache"))
+                .env("MISE_BREW_OPTIONS", options)
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let got =
+                mise_util::file::read_to_string(tmp.path().join("Cellar/example/1.0.0/fancy"))?;
+            assert_eq!(got, expected, "options: {options:?}");
+            // an unselected optional dependency does not steer the python helpers
+            let declared =
+                mise_util::file::read_to_string(tmp.path().join("Cellar/example/1.0.0/declared"))?;
+            assert_eq!(
+                declared.contains("python@3.12"),
+                options == "with-python@3.12",
+                "{declared}"
+            );
+            // a recommended `uses_from_macos` is default-on on Linux only
+            let zlib =
+                mise_util::file::read_to_string(tmp.path().join("Cellar/example/1.0.0/zlib"))?;
+            assert_eq!(zlib, cfg!(target_os = "linux").to_string());
+        }
+        Ok(())
+    }
+
     /// `bin.install` makes the installed file executable, as Homebrew does,
     /// but keeps it writable so a later `inreplace` works, even when the source was a plain download with mode 0644. Other
     /// directories keep the source's mode.

@@ -58,7 +58,9 @@ pub use cask::{
     BrewCaskManager, CaskPrunePlan, apply_cask_prune_plan, cask_formula_dependencies,
     cask_prune_plan, plan_cask_zap,
 };
-pub use maintenance::{PrunePlan, apply_prune_plan, default_tap_url, linked_formulae, prune_plan};
+pub use maintenance::{
+    PruneGroup, PrunePlan, apply_prune_plan, default_tap_url, linked_formulae, prune_plan,
+};
 
 /// Resolve a canonical formula name or owner/tap/name to its installed opt path using local records.
 /// Qualified names identify the rack by their final component; aliases and tap provenance are not resolved.

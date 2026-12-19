@@ -123,10 +123,12 @@ wait_timeout = 60
 depends_on = ["service:docker"]
 TOML
 
+# busybox comes from AWS's mirror of the Docker Hub official image: Docker Hub
+# rate-limits anonymous pulls from shared CI runners and fails this job.
 cat >"$case_dir/compose.yaml" <<'YAML'
 services:
   smoke:
-    image: busybox:1.36.1
+    image: public.ecr.aws/docker/library/busybox:1.36.1
     command: ["sh", "-c", "while true; do sleep 3600; done"]
 YAML
 

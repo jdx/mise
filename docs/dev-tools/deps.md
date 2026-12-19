@@ -380,6 +380,8 @@ the other providers, run the package manager directly, for example
 Run `mise deps upgrade` in the directory that owns the lockfiles. It finds
 each pair below, even without a `[deps]` entry, and runs the package manager
 in the mise environment. Install Bundler, Cargo, Go and uv first if you use them. Each manager uses its own update and release age policy. Go can also update the manifest.
+To have these updates arrive as pull requests on a schedule, see
+[update pull requests](/dev-tools/upgrade-prs.html).
 
 | Provider  | Manifest         | Lockfile                                 | Update                 |
 | --------- | ---------------- | ---------------------------------------- | ---------------------- |
