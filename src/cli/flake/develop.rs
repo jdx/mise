@@ -22,6 +22,11 @@ use eyre::Result;
 /// verify and reuse the result. Use --no-build or nix.local_builds = false to
 /// only substitute: a missing input then fails and is named.
 ///
+/// A missing input that Nix fetches from proxy.golang.org, such as a
+/// gomod2nix module, needs the same reviewed approval as mise flake build:
+/// --public-go-module for each exact module version, or --public-go-sum for
+/// every module in the reviewed root go.sum. Repeat the approval offline.
+///
 /// On Linux, --shell-hook runs the flake's shellHook as Bash code after setup.
 /// Review it first. It can read project files and stdin, change the
 /// command's environment or exit before the command runs, even with status 0.
@@ -67,6 +72,10 @@ use eyre::Result;
     example(
         "mise flake develop --no-build -- cargo test",
         help = "Use only inputs from the signed cache"
+    ),
+    example(
+        "mise flake develop --public-go-module github.com/pkg/errors@v0.9.1 -- go build",
+        help = "Allow one reviewed public Go module download"
     )
 )]
 pub(super) struct Develop {
@@ -77,6 +86,24 @@ pub(super) struct Develop {
     /// building it. Same as nix.local_builds = false or Nix's --max-jobs 0
     #[usage(long)]
     no_build: bool,
+
+    /// For local builds, allow this exact public Go module and version
+    /// to be sent to proxy.golang.org for a missing shell input, such as a
+    /// gomod2nix module (.zip file). Repeat for each public module and
+    /// repeat the approvals offline. Never supply private names. No
+    /// redirects or fallback to Go or Git
+    #[usage(long, value_name = "MODULE@VERSION", conflicts = ["no_build"])]
+    public_go_module: Vec<String>,
+
+    /// Approve sending ALL module names and versions in the snapshot's
+    /// root go.sum to proxy.golang.org, including go.mod-only entries.
+    /// Only versions a missing shell input needs are downloaded. Never use
+    /// this for private modules. First review every line of go.sum in the
+    /// selected flake root. From that directory, run sha256sum go.sum and
+    /// supply its 64 hex digits. Repeat that reviewed digest offline. Do not
+    /// compute it inline or combine it with --public-go-module
+    #[usage(long, value_name = "SHA256", conflicts = ["no_build", "public_go_module"], var_max = 1)]
+    public_go_sum: Vec<String>,
 
     /// Run the trusted shellHook before this command (Linux only)
     #[usage(long)]
@@ -110,6 +137,10 @@ impl Develop {
                     with_packages: self.with_packages,
                     shell_hook: self.shell_hook,
                     snapshot: self.snapshot,
+                },
+                crate::backend::nix_flake::GoApprovals {
+                    public_go_module: self.public_go_module,
+                    public_go_sum: self.public_go_sum.into_iter().next(),
                 },
             )
             .await?,
@@ -204,4 +235,76 @@ fn develop_options_require_flags_before_the_command() {
     let plain = parse(&["mise", "flake", "develop", "--", "tool", "--with-packages"]);
     assert!(!plain.with_packages);
     assert_eq!(plain.command, ["tool", "--with-packages"]);
+    assert!(plain.public_go_module.is_empty() && plain.public_go_sum.is_empty());
+}
+
+#[test]
+fn develop_takes_the_reviewed_go_approvals_of_build() {
+    use crate::cli::{Cli, Commands};
+
+    fn parse(args: &[&str]) -> Option<Develop> {
+        let argv: Vec<_> = args.iter().map(std::ffi::OsStr::new).collect();
+        let Some(Commands::Flake(flake)) = Cli::parse_from_argv(&argv).ok()?.command else {
+            panic!("expected flake");
+        };
+        let super::Command::Develop(develop) = flake.command else {
+            panic!("expected develop");
+        };
+        Some(develop)
+    }
+
+    let modules = parse(&[
+        "mise",
+        "flake",
+        "develop",
+        "--public-go-module",
+        "example.org/demo@v1.0.0",
+        "--public-go-module",
+        "example.org/lib@v1.1.0",
+        ".#go",
+        "--",
+        "go",
+        "--public-go-module",
+    ])
+    .unwrap();
+    assert_eq!(
+        modules.public_go_module,
+        ["example.org/demo@v1.0.0", "example.org/lib@v1.1.0"]
+    );
+    assert_eq!(modules.source.reference.as_deref(), Some(".#go"));
+    assert_eq!(modules.command, ["go", "--public-go-module"]);
+
+    let digest = "ab".repeat(32);
+    let sum = parse(&[
+        "mise",
+        "flake",
+        "develop",
+        "--public-go-sum",
+        &digest,
+        "--",
+        "go",
+    ])
+    .unwrap();
+    assert_eq!(sum.public_go_sum, std::slice::from_ref(&digest));
+
+    for conflicting in [
+        &[
+            "--no-build",
+            "--public-go-module",
+            "example.org/demo@v1.0.0",
+        ][..],
+        &["--no-build", "--public-go-sum", &digest],
+        &[
+            "--public-go-module",
+            "example.org/demo@v1.0.0",
+            "--public-go-sum",
+            &digest,
+        ],
+        &["--public-go-sum", &digest, "--public-go-sum", &digest],
+    ] {
+        let mut argv = vec!["mise", "flake", "develop"];
+        argv.extend_from_slice(conflicting);
+        argv.extend(["--", "go"]);
+        assert!(parse(&argv).is_none(), "{conflicting:?}");
+    }
 }

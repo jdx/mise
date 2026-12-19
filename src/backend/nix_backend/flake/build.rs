@@ -13,7 +13,7 @@ use std::sync::Arc;
 mod app;
 #[cfg(target_os = "linux")]
 pub(super) use app::sandbox_program;
-mod go;
+pub(super) mod go;
 mod local;
 
 #[derive(Clone, Copy)]

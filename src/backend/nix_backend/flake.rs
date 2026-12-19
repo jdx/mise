@@ -18,7 +18,7 @@ mod runtime;
 mod shallow;
 
 pub use build::{BuildOptions, build, local_builds_enabled};
-pub use develop::{DevelopOptions, develop};
+pub use develop::{DevelopOptions, GoApprovals, develop};
 #[cfg(target_os = "linux")]
 pub use run::cleanup::maybe_reap_workers;
 pub use run::run;
@@ -141,33 +141,6 @@ pub async fn resolve(
                 drv_path: plan.drv_path,
                 derivations: plan.derivations.len(),
             })
-        },
-    )
-    .await
-}
-
-async fn evaluate<T: Send + 'static>(
-    config: Arc<Config>,
-    request: Request,
-    target: Target,
-    finish: impl FnOnce(
-        ResolvedInstallable,
-        &str,
-        &project::Project,
-        &LocalFlake,
-        &fetches::Fetches<'_>,
-    ) -> Result<T>
-    + Send
-    + 'static,
-) -> Result<T> {
-    evaluate_with_trees(
-        config,
-        request,
-        target,
-        Vec::new(),
-        |_| Ok(()),
-        move |selection, system, project, root, fetched, ()| {
-            finish(selection.into_resolved(), system, project, root, fetched)
         },
     )
     .await

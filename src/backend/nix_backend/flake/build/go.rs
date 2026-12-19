@@ -18,12 +18,12 @@ const MAX_TOTAL: u64 = 128 << 20;
 #[cfg(test)]
 type Fixture = fn(&str) -> io::Result<Vec<u8>>;
 
-pub(super) struct Approvals {
+pub(in super::super) struct Approvals {
     #[cfg(test)]
     pub(super) fixture: Option<Fixture>,
     pub(super) reviewed_sum: Option<[u8; 32]>,
     pub(super) vendor: Option<(String, String)>,
-    pub(super) policy: PublicGoProxy,
+    pub(in super::super) policy: PublicGoProxy,
     urls: BTreeSet<String>,
     pub(super) versions: BTreeSet<String>,
 }
@@ -41,8 +41,37 @@ impl Approvals {
         options: super::BuildOptions,
     ) -> Result<Option<Self>> {
         let vendor = options.go_vendor.zip(options.go_toolchain);
-        let Some(digest) = options.public_go_sum else {
-            return Self::new(&options.public_go_module, vendor);
+        Self::reviewed(
+            root,
+            &options.public_go_module,
+            options.public_go_sum.as_deref(),
+            vendor,
+        )
+    }
+
+    /// Approvals for the inputs of a development shell: exact module
+    /// versions, or every module in the snapshot's reviewed root go.sum.
+    /// A shell has no vendoring step, so only module ZIPs are allowed.
+    pub(in super::super) fn for_develop(
+        root: &LocalFlake,
+        approvals: &super::super::develop::GoApprovals,
+    ) -> Result<Option<Self>> {
+        Self::reviewed(
+            root,
+            &approvals.public_go_module,
+            approvals.public_go_sum.as_deref(),
+            None,
+        )
+    }
+
+    fn reviewed(
+        root: &LocalFlake,
+        modules: &[String],
+        sum: Option<&str>,
+        vendor: Option<(String, String)>,
+    ) -> Result<Option<Self>> {
+        let Some(digest) = sum else {
+            return Self::new(modules, vendor);
         };
         let mut expected = [0; 32];
         hex::decode_to_slice(digest, &mut expected)?;
@@ -52,9 +81,14 @@ impl Approvals {
             "the reviewed go.sum contains no modules"
         );
         let mut approvals =
-            Self::new(&modules, vendor)?.ok_or_else(|| eyre!("missing Go vendor approvals"))?;
+            Self::new(&modules, vendor)?.ok_or_else(|| eyre!("missing Go module approvals"))?;
         approvals.reviewed_sum = Some(expected);
         Ok(Some(approvals))
+    }
+
+    /// What a local receipt binds: the independent host approvals.
+    pub(in super::super) fn key(&self) -> impl serde::Serialize + '_ {
+        (&self.versions, &self.vendor, self.reviewed_sum)
     }
 
     pub(super) fn new(args: &[String], vendor: Option<(String, String)>) -> Result<Option<Self>> {
@@ -182,6 +216,29 @@ impl Downloads {
     }
 }
 
+/// The upstream transport for a local plan's fixed-output downloads. Only
+/// the reviewed public modules in `approvals` may reach the Go proxy, which
+/// is matched by parsed host so no spelling of it skips them. Every other
+/// URL goes to `other`, which must refuse the proxy itself, including by
+/// redirect, as [super::super::runtime::download] does.
+pub(in super::super) fn upstream<'a, M: Read>(
+    approvals: Option<&Approvals>,
+    mut modules: impl FnMut(&str) -> io::Result<M> + 'a,
+    mut other: impl FnMut(&str) -> io::Result<Box<dyn Read>> + 'a,
+) -> impl FnMut(&str) -> io::Result<Box<dyn Read>> + 'a {
+    let mut downloads = approvals.map(Approvals::downloads);
+    move |url| {
+        let parsed = reqwest::Url::parse(url).map_err(io::Error::other)?;
+        if !super::super::runtime::is_go_proxy(&parsed) {
+            return other(url);
+        }
+        match downloads.as_mut() {
+            Some(downloads) => Ok(Box::new(downloads.request(url, &mut modules)?)),
+            None => Err(io::Error::other("unapproved public Go module download")),
+        }
+    }
+}
+
 // No Go command, per-user Go environment file or project configuration
 // participates in approving a module. Honor explicit environment opt-outs.
 fn public_proxy_allowed(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
@@ -195,7 +252,7 @@ fn public_proxy_allowed(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> boo
         })
 }
 
-pub(super) fn get(url: &str) -> io::Result<impl Read + use<>> {
+pub(in super::super) fn get(url: &str) -> io::Result<impl Read + use<>> {
     if Settings::get().offline() {
         return Err(io::Error::other(
             "public Go module downloads disabled offline",
@@ -354,6 +411,85 @@ mod tests {
         assert!(next.request(other, forbidden).is_err());
         let repeated = next.request(url, forbidden)?;
         assert_eq!(repeated.into_inner().as_ref(), b"NEW");
+        Ok(())
+    }
+
+    #[test]
+    fn upstream_sends_only_approved_proxy_urls_to_the_go_downloads() -> Result<()> {
+        let approved = Approvals::new(&["example.org/Lib@v1.2.3".into()], None)?.unwrap();
+        let zip = "https://proxy.golang.org/example.org/!lib/@v/v1.2.3.zip";
+        let tarball = "https://example.invalid/src.tar.gz";
+        let other = |url: &str| -> io::Result<Box<dyn Read>> {
+            assert_eq!(url, tarball, "the Go proxy reached the generic downloader");
+            Ok(Box::new(&b"tarball"[..]))
+        };
+        let read = |get: &mut dyn FnMut(&str) -> io::Result<Box<dyn Read>>, url: &str| {
+            let mut body = Vec::new();
+            get(url)?.read_to_end(&mut body)?;
+            io::Result::Ok(body)
+        };
+
+        // Other fixed outputs use the generic downloader with or without
+        // approvals. Every spelling of the proxy host goes to the approvals.
+        let mut get = upstream(Some(&approved), |_| Ok(&b"ZIP"[..]), other);
+        assert_eq!(read(&mut get, tarball)?, b"tarball");
+        assert_eq!(read(&mut get, zip)?, b"ZIP");
+        for spelling in [
+            "https://PROXY.golang.org/example.org/!lib/@v/v1.2.4.zip",
+            "https://proxy.golang.org./example.org/!lib/@v/v1.2.4.zip",
+            "https://proxy.golang.org:443/git.private.example/secret/@v/v1.0.0.zip",
+        ] {
+            assert!(read(&mut get, spelling).is_err(), "{spelling}");
+        }
+
+        // Without approvals the proxy is refused before any request.
+        let forbidden = |_: &str| -> io::Result<io::Empty> { panic!("unapproved request") };
+        let mut get = upstream(None, forbidden, other);
+        assert_eq!(read(&mut get, tarball)?, b"tarball");
+        let error = read(&mut get, zip).unwrap_err();
+        assert!(error.to_string().contains("unapproved"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_reviewed_go_sum_approves_its_module_zips_without_vendoring() -> Result<()> {
+        use base64::prelude::*;
+        use sha2::{Digest, Sha256};
+
+        let project = tempfile::tempdir()?;
+        std::fs::write(project.path().join("flake.nix"), "{}")?;
+        let hash = BASE64_STANDARD.encode([0; 32]);
+        let sums =
+            format!("example.org/Lib v1.2.3 h1:{hash}\nexample.org/Lib v1.2.3/go.mod h1:{hash}\n");
+        std::fs::write(project.path().join("go.sum"), &sums)?;
+        let snapshot = LocalFlake::snapshot(project.path(), |_| true)?;
+        let reviewed = |digest: &str| {
+            let approvals = super::super::super::develop::GoApprovals {
+                public_go_module: Vec::new(),
+                public_go_sum: Some(digest.into()),
+            };
+            Approvals::for_develop(&snapshot, &approvals)
+        };
+        assert!(reviewed(&"00".repeat(32)).is_err());
+        let approvals = reviewed(&hex::encode(Sha256::digest(&sums)))?.unwrap();
+        assert!(approvals.vendor.is_none());
+        assert_eq!(approvals.versions, ["example.org/Lib@v1.2.3".into()].into());
+        let url = "https://proxy.golang.org/example.org/!lib/@v/v1.2.3";
+        let mut downloads = approvals.downloads();
+        let forbidden = |_: &str| -> io::Result<io::Empty> { panic!("unapproved request") };
+        // A shell never vendors, so only the module ZIP is allowed.
+        assert!(downloads.request(&format!("{url}.mod"), forbidden).is_err());
+        downloads.request(&format!("{url}.zip"), |_| Ok(&b"ZIP"[..]))?;
+
+        let modules = super::super::super::develop::GoApprovals {
+            public_go_module: vec!["example.org/Lib@v1.2.3".into()],
+            public_go_sum: None,
+        };
+        let exact = Approvals::for_develop(&snapshot, &modules)?.unwrap();
+        assert_eq!(exact.versions, approvals.versions);
+        assert!(exact.reviewed_sum.is_none());
+        let none = super::super::super::develop::GoApprovals::default();
+        assert!(Approvals::for_develop(&snapshot, &none)?.is_none());
         Ok(())
     }
 }

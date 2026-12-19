@@ -1,6 +1,5 @@
 use super::super::generation::{Entry, OFFLINE_MISS};
 use super::super::runtime::Lease;
-#[cfg(target_os = "linux")]
 use super::go;
 use super::{Local, output};
 use eyre::{Result, WrapErr, ensure, eyre};
@@ -38,8 +37,7 @@ impl Local<'_> {
             &closure.drv_path,
             name,
             &closure.outputs()[name],
-            self.go
-                .map(|go| (&go.versions, &go.vendor, go.reviewed_sum)),
+            self.go.map(go::Approvals::key),
         ))?);
         Entry::lock(
             self.data,
@@ -249,21 +247,11 @@ impl Local<'_> {
         let vendored = vendor.is_some();
         #[cfg(not(target_os = "linux"))]
         let vendored = false;
-        let mut downloads = self.go.filter(|_| !vendored).map(|go| go.downloads());
-        let (package, receipt) =
-            recorded.realize_trusted_with_downloads(|url| -> io::Result<Box<dyn Read>> {
-                // Match the proxy by parsed host, so no spelling of it
-                // skips the approvals. The generic downloader refuses the
-                // proxy itself, including by redirect.
-                let parsed = reqwest::Url::parse(url).map_err(io::Error::other)?;
-                if !super::super::runtime::is_go_proxy(&parsed) {
-                    return super::super::runtime::download(url);
-                }
-                match downloads.as_mut() {
-                    Some(downloads) => Ok(Box::new(downloads.request(url, &mut modules)?)),
-                    None => Err(io::Error::other("unapproved public Go module download")),
-                }
-            })?;
+        let (package, receipt) = recorded.realize_trusted_with_downloads(go::upstream(
+            self.go.filter(|_| !vendored),
+            &mut modules,
+            super::super::runtime::download,
+        ))?;
         running.finish()?;
         let result = select(package)?;
         entry.publish(&work, &receipt)?;

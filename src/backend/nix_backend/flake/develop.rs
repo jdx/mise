@@ -1,9 +1,10 @@
 //! Explicit, trusted development commands on Linux and macOS. Discovery and resolution
 //! only evaluate the selected derivation and never invoke stdenv.
 use super::super::roots::NixRoot;
+use super::build::go;
 use super::project::Project;
 use super::runtime::{self, Runtime};
-use super::{Config, Settings, SettingsExt, Target, evaluate};
+use super::{Config, Settings, SettingsExt, Target, evaluate_with_trees};
 use eyre::{Result, WrapErr, ensure};
 use mise_pkg::nix::Client;
 use mise_pkg_nix_build::{DevShellReceipt, LocalFlake, ResolvedInstallable, check_sandbox};
@@ -29,13 +30,48 @@ pub struct DevelopOptions {
     pub with_packages: bool,
 }
 
+/// Explicit public Go module approvals for the shell's inputs, as
+/// `mise flake build` takes them. A missing input that Nix fetches from
+/// proxy.golang.org, such as a gomod2nix module, is only downloaded with one.
+/// Like the other options, they are never persisted: repeat them offline.
+#[derive(Clone, Debug, Default)]
+pub struct GoApprovals {
+    /// Exact `module@version` pairs that may be sent to the proxy.
+    pub public_go_module: Vec<String>,
+    /// The reviewed SHA-256 of the snapshot's root go.sum, approving every
+    /// module version it lists.
+    pub public_go_sum: Option<String>,
+}
+
+impl GoApprovals {
+    fn validate(&self, build_local: bool) -> Result<()> {
+        ensure!(
+            build_local || (self.public_go_module.is_empty() && self.public_go_sum.is_none()),
+            "--public-go-module and --public-go-sum require local builds, without --no-build"
+        );
+        if let Some(digest) = &self.public_go_sum {
+            ensure!(
+                self.public_go_module.is_empty(),
+                "--public-go-sum cannot be combined with --public-go-module"
+            );
+            ensure!(
+                digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+                "--public-go-sum requires a reviewed SHA-256 digest (64 hex digits)"
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Run argv in the selected pure shell. Only Linux mounts the checkout.
 pub async fn develop(
     config: Arc<Config>,
     request: super::Request,
     args: Vec<String>,
     options: DevelopOptions,
+    go: GoApprovals,
 ) -> Result<ExitStatus> {
+    go.validate(options.build_local)?;
     ensure!(
         !options.shell_hook || cfg!(target_os = "linux"),
         "--shell-hook requires Linux"
@@ -55,11 +91,16 @@ pub async fn develop(
             || (cfg!(target_os = "linux") && !options.shell_hook && !options.snapshot),
         "--with-packages requires Linux and cannot be combined with --shell-hook or --snapshot"
     );
-    evaluate(
+    evaluate_with_trees(
         config.clone(),
         request,
         Target::DevShell,
-        move |resolved, _, project, snapshot, fetched| {
+        Vec::new(),
+        // Check the approvals against the snapshot before any fetch or
+        // evaluation, as builds do.
+        move |root| go::Approvals::for_develop(root, &go),
+        move |selection, _, project, snapshot, fetched, go| {
+            let resolved = selection.into_resolved();
             let cwd = if cfg!(target_os = "linux") || options.snapshot {
                 std::env::current_dir()?.canonicalize()?
             } else {
@@ -88,6 +129,7 @@ pub async fn develop(
                 libraries: libraries.as_ref(),
                 resolved: &resolved,
                 fetched,
+                go: go.as_ref(),
                 project,
                 snapshot,
                 root: root.path(),
@@ -129,6 +171,8 @@ struct Session<'a> {
     /// Trees the evaluated code fetched. Their store paths are planned
     /// from these NARs, not from the binary cache.
     fetched: &'a super::fetches::Fetches<'a>,
+    /// The host's public Go module approvals for local builds.
+    go: Option<&'a go::Approvals>,
     project: &'a Project,
     snapshot: &'a LocalFlake,
     root: &'a Path,
@@ -294,12 +338,14 @@ impl Session<'_> {
 
         let closure = &self.resolved.closure;
         let key = Sha256::digest(serde_json::to_vec(&(
-            "local-dev-shell-v1",
+            "local-dev-shell-v2",
             self.root.as_os_str().as_encoded_bytes(),
             self.project.root.as_os_str().as_encoded_bytes(),
             self.snapshot.nar_hash(),
             &closure.attribute,
             &closure.drv_path,
+            // Bind replay to the independent host approvals, as packages do.
+            self.go.map(go::Approvals::key),
         ))?);
         let entry = Entry::lock(
             &crate::dirs::DATA,
@@ -309,15 +355,24 @@ impl Session<'_> {
             offline.then_some(OFFLINE_LOCAL_MISS),
         )?;
         if let Some((receipt, store, builds)) = entry.existing()? {
-            return receipt
-                .restore_dev_shell_with_fetches(
+            let directories = (store.as_path(), builds.as_path());
+            return match self.go {
+                Some(go) => receipt.restore_dev_shell_with_public_go_proxy_and_fetches(
                     self.snapshot,
                     closure,
                     client,
-                    (&store, &builds),
+                    directories,
+                    (&go.policy, self.fetched),
+                ),
+                None => receipt.restore_dev_shell_with_fetches(
+                    self.snapshot,
+                    closure,
+                    client,
+                    directories,
                     self.fetched,
-                )
-                .wrap_err("verifying the locally built development shell inputs");
+                ),
+            }
+            .wrap_err("verifying the locally built development shell inputs");
         }
         ensure!(!offline, OFFLINE_LOCAL_MISS);
         ensure!(
@@ -325,22 +380,37 @@ impl Session<'_> {
             "could not verify the build sandbox"
         );
         let (work, store, builds) = entry.stage()?;
-        let recorded = self
-            .snapshot
-            .plan_dev_shell_recorded_with_fetches(
+        let directories = (store.as_path(), builds.as_path());
+        let recorded = match self.go {
+            Some(go) => self
+                .snapshot
+                .plan_dev_shell_recorded_with_public_go_proxy_and_fetches(
+                    closure,
+                    client,
+                    directories,
+                    (&go.policy, self.fetched),
+                    fetch,
+                ),
+            None => self.snapshot.plan_dev_shell_recorded_with_fetches(
                 closure,
                 client,
-                (&store, &builds),
+                directories,
                 self.fetched,
                 fetch,
-            )
-            .wrap_err("planning local builds for the development shell inputs")?;
+            ),
+        }
+        .wrap_err("planning local builds for the development shell inputs")?;
         runtime::announce(recorded.plan());
         let running = lease.before_launch()?;
         // Keep the inputs and blocker on an ambiguous execution failure.
         let work = work.keep();
         let (shell, receipt) = recorded
-            .realize_dev_shell_trusted_with_downloads(closure, runtime::download)
+            .realize_dev_shell_trusted_with_downloads(
+                closure,
+                // Only reviewed public modules reach the Go proxy. Every
+                // other fixed output is downloaded by its pinned hash.
+                go::upstream(self.go, go::get, runtime::download),
+            )
             .wrap_err("building development shell inputs locally")?;
         running.finish()?;
         entry.publish(&work, &receipt)?;

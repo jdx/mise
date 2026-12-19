@@ -10,6 +10,39 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
 #[test]
+fn go_approvals_need_local_builds_and_one_reviewed_form() {
+    let none = GoApprovals::default();
+    none.validate(false).unwrap();
+    none.validate(true).unwrap();
+    let modules = GoApprovals {
+        public_go_module: vec!["example.org/demo@v1.0.0".into()],
+        public_go_sum: None,
+    };
+    modules.validate(true).unwrap();
+    let error = modules.validate(false).unwrap_err().to_string();
+    assert!(error.contains("require local builds"), "{error}");
+    let sum = GoApprovals {
+        public_go_module: Vec::new(),
+        public_go_sum: Some("ab".repeat(32)),
+    };
+    sum.validate(true).unwrap();
+    assert!(sum.validate(false).is_err());
+    for digest in ["ab".repeat(31), "zz".repeat(32), String::new()] {
+        let invalid = GoApprovals {
+            public_go_sum: Some(digest),
+            ..Default::default()
+        };
+        assert!(invalid.validate(true).is_err());
+    }
+    let both = GoApprovals {
+        public_go_sum: sum.public_go_sum.clone(),
+        ..modules
+    };
+    let error = both.validate(true).unwrap_err().to_string();
+    assert!(error.contains("cannot be combined"), "{error}");
+}
+
+#[test]
 fn snapshot_limit_excludes_only_the_root() -> Result<()> {
     use mise_pkg_store::source::{LargeSource, nar_hash};
 
@@ -166,6 +199,7 @@ fn signed_develop_runs_replays_offline_and_rejects_tampering() -> Result<()> {
         libraries: None,
         resolved: &resolved,
         fetched: &fetched,
+        go: None,
         project: &project,
         snapshot: &snapshot,
         root: &root,
