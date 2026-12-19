@@ -213,6 +213,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -339,7 +340,7 @@ version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76a5cf9d05ffa9c878c447b33b069605e890ebcd36d2761f86367873c2ecaa7f"
 dependencies = [
- "windows-sys 0.101.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -350,7 +351,7 @@ checksum = "2c2d00c1b2d84cef823d89d4da02ad8ff1e76c969e029da990b40f16dc834221"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.101.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -631,9 +632,9 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "aube"
-version = "2.12.0"
+version = "2.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4871cb1fc03af34a9263cd0dfb17f1f10754ee88926cf0a42cb5e79de30eca1"
+checksum = "3b94e1685e86addc9ad2f8cabfe08984fa1a770558a3cf7a901834a2462de764"
 dependencies = [
  "aube-codes",
  "aube-linker",
@@ -688,9 +689,9 @@ dependencies = [
 
 [[package]]
 name = "aube-codes"
-version = "2.12.0"
+version = "2.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10189f7ed8f6fd39b41934fcbcca7985bfd28acff893825f8b1f4fd78841b5f8"
+checksum = "2309869e0fba9614e3e62f0c6b78c613cdda5143fabf26b505e4eefa8f6d2266"
 dependencies = [
  "serde",
  "serde_json",
@@ -698,9 +699,9 @@ dependencies = [
 
 [[package]]
 name = "aube-linker"
-version = "2.12.0"
+version = "2.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35cbbc539ee6401cfe8faa4ac3c039df35b2890319a51488af2ab163e9c25bc6"
+checksum = "28dae64705733451399b9ca6d4d32e2aa111981ef9385a532b7f8810d35224f6"
 dependencies = [
  "aube-codes",
  "aube-lockfile",
@@ -728,9 +729,9 @@ dependencies = [
 
 [[package]]
 name = "aube-lockfile"
-version = "2.12.0"
+version = "2.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "510df2926fb56b730c3c10200ced145229fa8149caec0cd2851fdab76e984cdc"
+checksum = "662462ffd8d009bd0da6b5404b4b62bc0a13ef2302b7fc0af176585a94ef7463"
 dependencies = [
  "aube-codes",
  "aube-manifest",
@@ -756,9 +757,9 @@ dependencies = [
 
 [[package]]
 name = "aube-manifest"
-version = "2.12.0"
+version = "2.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b2578d03b324816b96318efb7b8ce43e0cdd22d537153996b328bf826b2513d0"
+checksum = "f71a889d5feba84226395521feb24a338908d8b78c5f356db8a7f0619f5d6821"
 dependencies = [
  "aube-codes",
  "aube-util",
@@ -772,9 +773,9 @@ dependencies = [
 
 [[package]]
 name = "aube-registry"
-version = "2.12.0"
+version = "2.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b5fa6e277086b2ef23cd3c124bc6f77215b3612e4d5e7afc04ad84cad53e214"
+checksum = "d9025128a93f76b50d6792f7df895d100456e742ef4f42780c85961400f352a6"
 dependencies = [
  "aube-codes",
  "aube-manifest",
@@ -800,9 +801,9 @@ dependencies = [
 
 [[package]]
 name = "aube-resolver"
-version = "2.12.0"
+version = "2.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c61a59b88c58578699791d188abbf33c46066f3abc8e2c8510a17cea6ca64dc"
+checksum = "1e494fe8ba53b447b466bfdd490f847154ca56602c7ab81b484c33a207f32322"
 dependencies = [
  "aube-codes",
  "aube-lockfile",
@@ -830,9 +831,9 @@ dependencies = [
 
 [[package]]
 name = "aube-runtime"
-version = "2.12.0"
+version = "2.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1186bbb828088be5adff487a73806a3a7d5eba5e123047fae81765b93bf0cca"
+checksum = "d239476ba24d11b2835474d2526ea612e7f3cba084eedc2711ce111a1e321a35"
 dependencies = [
  "aube-codes",
  "aube-manifest",
@@ -855,9 +856,9 @@ dependencies = [
 
 [[package]]
 name = "aube-scripts"
-version = "2.12.0"
+version = "2.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6e6b964f2908a2e1d9cd765affc0fb245252141cfdfa2a47aa3e7d3ef6e8e03"
+checksum = "0648ea9526338375f0a12abe596d39f3314134b1ca9362700f7bd8a4b64d4ecc"
 dependencies = [
  "aube-codes",
  "aube-manifest",
@@ -875,9 +876,9 @@ dependencies = [
 
 [[package]]
 name = "aube-settings"
-version = "2.12.0"
+version = "2.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e44f28d90ed523e1013cb995b2ab83cc90ffa88c78447efcb361dace665b46f9"
+checksum = "ccb2945b7df994d1542174f542c2cb9ba5aa26dab3ed57241ad6c16e26562746"
 dependencies = [
  "aube-codes",
  "aube-util",
@@ -889,9 +890,9 @@ dependencies = [
 
 [[package]]
 name = "aube-store"
-version = "2.12.0"
+version = "2.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2116f8dff733159dac2208f627ff65ac8ce1465e28ca9c2587b9db97f7298b51"
+checksum = "4ff47d0ae7d512b7983fad711cccb050174245a65f64a979082b4734a314154b"
 dependencies = [
  "aube-util",
  "base64 0.23.1",
@@ -917,18 +918,21 @@ dependencies = [
 
 [[package]]
 name = "aube-util"
-version = "2.12.0"
+version = "2.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f20eabc8f1f9162a3919b922c2874f2e7ca2b98a8013e69ad6c158db616bcf4a"
+checksum = "a95569983858e99f8957fc76dd15897aeb3241bca93ad1a696afb807dc907dc1"
 dependencies = [
  "aube-codes",
  "blake3",
  "bytes",
  "foldhash 0.2.0",
  "libc",
+ "openssl-probe",
  "reflink-copy",
  "reqwest",
  "rustc-hash 2.1.5",
+ "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -940,9 +944,9 @@ dependencies = [
 
 [[package]]
 name = "aube-workspace"
-version = "2.12.0"
+version = "2.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed160258431cb632317fff64817393037a27fd66dfd487f9c7b770ba2144f8b7"
+checksum = "e3d2fb6d16ebb6e67ab7796458e2eabff995e8fed46bc0a03f8409b311b53478"
 dependencies = [
  "aube-codes",
  "aube-manifest",
@@ -2334,7 +2338,7 @@ version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2415,7 +2419,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dec64a10a1f3012c9950a1759c99e09444a61087441a9b1ced0039c21365f859"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.2",
+ "cpufeatures 0.2.17",
  "proptest",
  "serde_core",
 ]
@@ -3270,7 +3274,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.101.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3629,7 +3633,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5641,7 +5645,7 @@ dependencies = [
  "tokio",
  "tower-service",
  "tracing",
- "windows-registry 0.101.0",
+ "windows-registry",
 ]
 
 [[package]]
@@ -6632,7 +6636,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cde48f36530cbd91b65f050101e6c056d6eb743cea2a8f0f19beef69c6742ff8"
 dependencies = [
  "scopeguard",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6685,7 +6689,7 @@ version = "1.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a1886916523694cd6ea3d175f03a1e5010699a2a4cc13696d83d7bea1d80638"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -8106,7 +8110,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -8439,7 +8443,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54a351c59c9045dfd196da7bc84279dbe6d891c2fc0bb19b988de169dd60f1c9"
 dependencies = [
  "libc",
- "windows-sys 0.101.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9333,7 +9337,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.15.0",
+ "itertools 0.10.5",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -9461,7 +9465,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9801,7 +9805,7 @@ dependencies = [
  "unicode-normalization",
  "which",
  "windows 0.62.2",
- "windows-registry 0.100.0",
+ "windows-registry",
 ]
 
 [[package]]
@@ -10162,7 +10166,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "rustix 1.1.6",
- "windows-sys 0.101.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -10616,7 +10620,7 @@ dependencies = [
  "errno 0.3.15",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -10673,7 +10677,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -10919,7 +10923,7 @@ checksum = "609c5606d9d357b26e4ee1a7a01beac396628d0fa01ebbade2a09cefb88e65af"
 dependencies = [
  "fastrand",
  "tempfile",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -10966,7 +10970,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5587fbafefea75483aab6909a20bb990d235b20b98e9d021e41c761cc9b38d02"
 dependencies = [
  "annotate-snippets",
- "base64 0.23.1",
+ "base64 0.21.7",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
@@ -11385,7 +11389,7 @@ version = "1.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
 dependencies = [
- "errno 0.3.15",
+ "errno 0.2.8",
  "libc",
 ]
 
@@ -11840,7 +11844,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -11948,7 +11952,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "psm",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -12248,10 +12252,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -12325,7 +12329,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -13290,7 +13294,7 @@ dependencies = [
  "cc",
  "libc",
  "same-file",
- "windows-sys 0.101.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -13465,7 +13469,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -13652,17 +13656,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "windows-registry"
-version = "0.101.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12fbe4d85e19fcacc2735a3585205c4fb144b6a434db14d4c17919f2caca2ae7"
-dependencies = [
- "windows-link 0.101.0",
- "windows-result 0.101.0",
- "windows-strings 0.101.0",
-]
-
-[[package]]
 name = "windows-result"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13690,15 +13683,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "windows-result"
-version = "0.101.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a02baed928b12dbc90e3a37d1504af179d275e13427510f6bcded0607c9251a7"
-dependencies = [
- "windows-link 0.101.0",
-]
-
-[[package]]
 name = "windows-strings"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13723,15 +13707,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a70b590c684f1d2854f74999896f7c0558f1bdde62f599088599e20ea1d2f60"
 dependencies = [
  "windows-link 0.100.0",
-]
-
-[[package]]
-name = "windows-strings"
-version = "0.101.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3301e29c2a308301e0e84fe4242684b1310864f3e15aba65b4ae41f1a44f7f95"
-dependencies = [
- "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -14008,7 +13983,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
 dependencies = [
  "cfg-if",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -14405,13 +14380,13 @@ dependencies = [
  "libc",
  "lzma-rust2 0.25.0",
  "memchr",
- "nix 0.32.0",
+ "nix 0.31.4",
  "pbkdf2 0.13.0",
  "ppmd-rust",
  "sha1 0.11.0",
  "time",
  "typed-path",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
  "zeroize",
  "zopfli",
  "zstd",
