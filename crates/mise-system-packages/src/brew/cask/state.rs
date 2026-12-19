@@ -1677,13 +1677,13 @@ pub(super) fn apply_cask_prune_plan_in(
             );
             continue;
         }
+        let mut journal = CaskTransactionJournal {
+            schema_version: 1,
+            token: &candidate.token,
+            version: &candidate.version,
+            completed: Vec::new(),
+        };
         let mut remove = || -> Result<()> {
-            let mut journal = CaskTransactionJournal {
-                schema_version: 1,
-                token: &candidate.token,
-                version: &candidate.version,
-                completed: Vec::new(),
-            };
             write_cask_journal_in(state_dir, CaskManager::BrewCask, &journal)?;
             for (index, target) in candidate.receipt.targets.iter().enumerate() {
                 if candidate.forced.is_none() || forced_prune_target_removable(candidate, target)? {
@@ -1722,10 +1722,23 @@ pub(super) fn apply_cask_prune_plan_in(
         };
         match remove() {
             Ok(()) => removed.push(candidate),
-            Err(err) => warn!(
-                "brew-cask:{}: failed to apply planned removal; continuing: {err:#}",
-                candidate.token
-            ),
+            Err(err) => {
+                warn!(
+                    "brew-cask:{}: failed to apply planned removal; continuing: {err:#}",
+                    candidate.token
+                );
+                // A removal that failed before touching anything has nothing to
+                // resume; a leftover journal would make the cask look missing.
+                if journal.completed.is_empty()
+                    && let Err(err) =
+                        remove_cask_journals_in(state_dir, CaskManager::BrewCask, &candidate.token)
+                {
+                    debug!(
+                        "brew-cask:{}: could not remove unused journal: {err:#}",
+                        candidate.token
+                    );
+                }
+            }
         }
     }
     // Only now is it known which casks stayed, and so what they share.
