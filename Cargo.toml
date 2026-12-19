@@ -156,10 +156,10 @@ mise-tls = { path = "crates/mise-tls", version = "0.1", default-features = false
 mise-settings = { path = "crates/mise-settings", version = "2026" }
 mise-daemons = { path = "crates/mise-daemons", version = "0.1" }
 mise-lsp = { path = "crates/mise-lsp", version = "0.1" }
-mise-pkg = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "ff9c56125ec4bdcad64e65910dd7c4bd21a209b9" }
-mise-pkg-conda = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "ff9c56125ec4bdcad64e65910dd7c4bd21a209b9" }
-mise-pkg-core = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "ff9c56125ec4bdcad64e65910dd7c4bd21a209b9" }
-mise-pkg-env = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "ff9c56125ec4bdcad64e65910dd7c4bd21a209b9" }
+mise-pkg = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "6d73216d90e3a55714e68a3c635ba96200605df4" }
+mise-pkg-conda = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "6d73216d90e3a55714e68a3c635ba96200605df4" }
+mise-pkg-core = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "6d73216d90e3a55714e68a3c635ba96200605df4" }
+mise-pkg-env = { version = "0.0.3", git = "https://github.com/jdx/mise-pkg", rev = "6d73216d90e3a55714e68a3c635ba96200605df4" }
 mise-oci = { path = "crates/mise-oci", version = "0.1" }
 mise-system = { path = "crates/mise-system", version = "0.1" }
 mise-config = { path = "crates/mise-config", version = "0.1" }
