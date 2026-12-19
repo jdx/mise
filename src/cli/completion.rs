@@ -420,18 +420,18 @@ fn short_bundle_has_global(flags: &[&usage::SpecFlag], word: &str) -> bool {
     let Some(cluster) = word.strip_prefix('-').filter(|c| !c.starts_with('-')) else {
         return false;
     };
+    // `-g` counts only when the whole cluster parses, as it does for the command.
+    let mut global = false;
     for c in cluster.chars() {
         let Some(flag) = flags.iter().find(|f| f.short.contains(&c)) else {
             return false;
         };
-        if flag.long.iter().any(|l| l == "global") {
-            return true;
-        }
+        global |= flag.long.iter().any(|l| l == "global");
         if flag.arg.is_some() {
-            return false;
+            break;
         }
     }
-    false
+    global
 }
 
 /// The next command word, past `flags` and the values they take, and whether a `--` ended
@@ -1360,5 +1360,6 @@ mod task_scope_tests {
         assert_eq!(scope(&["tasks", "run", "-g", ""]), Some("--global"));
         assert_eq!(scope(&["run", "-qg", ""]), Some("--global"));
         assert_eq!(scope(&["run", "-q", ""]), None);
+        assert_eq!(scope(&["run", "-gZ", ""]), None);
     }
 }
