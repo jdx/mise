@@ -18,6 +18,8 @@ git-cliff = "latest"
 gh = "latest"
 hk = { version = "latest", minimum_release_age = "0s" }
 arbitre = { version = "latest", minimum_release_age = "0s" }
+# Refreshes .github/workflows/actions.lock when the actions group updates the workflows.
+gh-actions-lock = "0.5.1"
 jq = "latest"
 lua-language-server = "latest"
 stylua = "latest"
@@ -32,6 +34,143 @@ usage = { version = "latest", minimum_release_age = "0s" }
 wait-for-gh-rate-limit = { version = "latest", minimum_release_age = "0s" }
 sops = "latest"
 node = "24"
+
+# Dependency update pull requests, opened by `mise upgrade --pr` from the
+# dependency-updates workflow. A tool or package goes to the first group that
+# matches it (tools once among groups with bump, once among those without).
+[upgrade_prs]
+minimum_release_age = "7d"
+
+# The aube tool and the aube crates mise embeds come from one release.
+[upgrade_prs.groups.aube]
+tools = ["aube"]
+cargo = ["aube", "aube-*"]
+bump = true
+minimum_release_age = "0s"
+verify = "deps:check-aube"
+
+# Every other tool, within its requirement, and new Node.js majors on their own.
+[upgrade_prs.groups.tools]
+tools = ["*"]
+exclude_tools = ["aube"]
+
+[upgrade_prs.groups.node-major]
+tools = ["node"]
+bump = true
+
+# The benchmark fixtures. Their tools are what the benchmarks measure, not what
+# mise is developed with.
+[upgrade_prs.groups.benchmark-large]
+dir = "benchmarks/large-fixture"
+tools = ["*"]
+
+[upgrade_prs.groups.benchmark-large-pins]
+dir = "benchmarks/large-fixture"
+tools = ["jouet", "oxfmt"]
+bump = true
+
+[upgrade_prs.groups.benchmark-large-node-major]
+dir = "benchmarks/large-fixture"
+tools = ["node"]
+bump = true
+
+[upgrade_prs.groups.benchmark-sub-node-major]
+dir = "benchmarks/large-fixture/sub"
+tools = ["node"]
+bump = true
+
+[upgrade_prs.groups.benchmark-perf]
+dir = "benchmarks/perf-fixture"
+tools = ["*"]
+pin = true
+
+# Crate families released together, then jdx's own crates, which skip the
+# release age, then every other crate, a breaking requirement on its own. Each
+# group raises a requirement when a release needs it and also updates its
+# crates within their requirements, including the ones only Cargo.lock holds.
+[upgrade_prs.groups.cargo-usage]
+cargo = ["usage-*"]
+bump = true
+minimum_release_age = "0s"
+
+[upgrade_prs.groups.cargo-rattler]
+cargo = ["rattler", "rattler_*"]
+bump = true
+
+[upgrade_prs.groups.cargo-sigstore]
+cargo = ["sigstore-*"]
+bump = true
+age_exclude = ["sigstore-verification"]
+
+[upgrade_prs.groups.cargo-notify]
+cargo = ["notify", "notify-debouncer-full"]
+bump = true
+
+[upgrade_prs.groups.cargo-phf]
+cargo = ["phf", "phf_codegen"]
+bump = true
+
+# Every crate jdx publishes, by the repository its Cargo.toml names.
+[upgrade_prs.groups.cargo-jdx]
+cargo = ["*"]
+source_urls = ["https://github.com/jdx/*"]
+bump = true
+minimum_release_age = "0s"
+
+[upgrade_prs.groups.cargo]
+cargo = ["*"]
+bump = true
+breaking = "separate"
+
+[upgrade_prs.groups.npm]
+npm = ["*"]
+bump = true
+breaking = "separate"
+
+[upgrade_prs.groups.actions]
+github-actions = ["*"]
+bump = true
+breaking = "separate"
+age_exclude = ["jdx/workflows"]
+# Held, as the earlier update policy held them. link-discussions is pinned to
+# a commit no release tag names, which arbitre cannot verify.
+exclude_packages = [
+  "taiki-e/install-action",
+  "jdx/workflows/.github/workflows/link-discussions.yml",
+]
+
+# Fedora stays on its major until the release builders are tested on the next.
+[upgrade_prs.groups.docker-fedora]
+docker = ["fedora"]
+exclude_paths = ["test", "tests", "examples"]
+
+[upgrade_prs.groups.docker]
+docker = ["*"]
+bump = true
+breaking = "separate"
+exclude_paths = ["test", "tests", "examples"]
+age_exclude = ["ghcr.io/jdx/mise"]
+# The copr builder is rebuilt from packaging/copr/Dockerfile, so a digest would
+# go stale; the perf runner has a provider of its own below.
+exclude_packages = ["ghcr.io/jdx/mise:copr", "ghcr.io/jdx/perf-runner"]
+
+# The perf runner image and the TAK_RUNNER name that ends in its digest.
+[upgrade_prs.groups.perf-runner]
+perf-runner = ["*"]
+minimum_release_age = "0s"
+
+# The mise release the docs jobs install with jdx/mise-action.
+[upgrade_prs.groups.mise-action-version]
+mise-action-version = ["*"]
+minimum_release_age = "0s"
+
+[deps.perf-runner.upgrade]
+files = [".github/workflows/perf.yml", ".github/workflows/perf-pr.yml"]
+run = 'bash "$MISE_DEPS_ROOT/scripts/deps/perf-runner.sh"'
+
+[deps.mise-action-version.upgrade]
+files = [".github/workflows/docs-impl.yml"]
+run = 'bash "$MISE_DEPS_ROOT/scripts/deps/mise-action-version.sh"'
 
 [wrappers.cargo]
 command = "mbx"

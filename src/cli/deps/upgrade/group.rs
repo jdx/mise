@@ -9,7 +9,7 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    DepsUpgrade, Planned, PlannedChange, PlannedEdit, Upgrades, ci, custom, discover,
+    DepsUpgrade, Planned, PlannedChange, PlannedEdit, ProjectLock, Upgrades, ci, custom, discover,
     github_token_vars,
 };
 use crate::config::Config;
@@ -40,6 +40,9 @@ pub(in crate::cli) struct Request {
     /// provider applies, it makes only the changes whose `breaking` is this,
     /// since a change it calls otherwise by then belongs on another branch.
     pub breaking: Option<bool>,
+    /// The packages whose breaking update has a pull request of its own,
+    /// which a cargo group that refreshes its lockfile whole leaves out.
+    pub held: Vec<String>,
 }
 
 /// A package a group updates, as `mise upgrade --pr --dry-run --json` lists it.
@@ -91,6 +94,7 @@ pub(in crate::cli) async fn package_names(
         exclude_packages: exclude_packages.to_vec(),
         dry_run: true,
         breaking: None,
+        held: vec![],
     };
     if matches!(provider, "github-actions" | "docker") {
         return Ok(Some(ci::names(&options(&everything)).await?));
@@ -104,18 +108,108 @@ pub(in crate::cli) async fn package_names(
         std::fs::read_to_string(path).wrap_err_with(|| format!("reading {}", path.display()))
     };
     Ok(match provider {
-        "cargo" | "npm" => Some(lock.dependency_names()?),
+        // Cargo.lock also holds the crates only other crates require.
+        "cargo" => {
+            let mut names = lock.dependency_names()?;
+            if lock.lockfile.exists() {
+                names.extend(locked_names(&read(&lock.lockfile)?)?);
+            }
+            Some(names)
+        }
+        "npm" => Some(lock.dependency_names()?),
         "go" => Some(go_modules(&read(&lock.manifest)?)),
         "bundler" => Some(locked_gems(&read(&lock.lockfile)?)),
         _ => None,
     })
 }
 
+/// Where each of `provider`'s packages is developed, by name: the
+/// `repository` each locked package of that name names in its published
+/// manifest, as `cargo metadata` reads it. None for a provider mise cannot
+/// ask. A package that names none has "" for its repository.
+pub(in crate::cli) async fn source_urls(
+    provider: &str,
+) -> Result<Option<BTreeMap<String, BTreeSet<String>>>> {
+    #[derive(Deserialize)]
+    struct Metadata {
+        packages: Vec<MetadataPackage>,
+    }
+    #[derive(Deserialize)]
+    struct MetadataPackage {
+        name: String,
+        source: Option<String>,
+        repository: Option<String>,
+    }
+    if provider != "cargo" {
+        return Ok(None);
+    }
+    let upgrades = discover(Some(provider), None).await?;
+    let lock = &upgrades.locks[0];
+    let (env, remove) = planning_env().await?;
+    // The update itself refuses a manifest that is not its workspace's root,
+    // whose metadata would describe another workspace.
+    let update = lock.workspace_command(&env, &remove)?;
+    let mut cmd = std::process::Command::new(&update.program);
+    for key in &remove {
+        cmd.env_remove(key);
+    }
+    // --locked: reading where packages come from must not change Cargo.lock.
+    let output = cmd
+        .envs(&env)
+        .envs(&update.env)
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--locked",
+            // An optional dependency is a package to update too.
+            "--all-features",
+            "--manifest-path",
+        ])
+        .arg(&lock.manifest)
+        .output()
+        .wrap_err("running cargo metadata")?;
+    if !output.status.success() {
+        bail!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let metadata: Metadata =
+        serde_json::from_slice(&output.stdout).wrap_err("reading cargo metadata")?;
+    let mut urls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // Workspace members and path dependencies are not published.
+    // A copy that names no repository is recorded as "", which no glob
+    // matches, so a group does not take it along with a same-named copy.
+    for package in metadata.packages.into_iter().filter(|p| p.source.is_some()) {
+        let url = package.repository.as_deref().map(normalize_source_url);
+        urls.entry(package.name)
+            .or_default()
+            .insert(url.unwrap_or_default());
+    }
+    Ok(Some(urls))
+}
+
+/// `url` as source_urls globs match it: without a `git+` scheme prefix, a
+/// `.git` suffix or a trailing slash.
+pub(in crate::cli) fn normalize_source_url(url: &str) -> String {
+    // The globs ignore case, and so do these affixes.
+    let url = url.trim();
+    let url = match url.get(..4) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("git+") => &url[4..],
+        _ => url,
+    };
+    let url = url.trim_end_matches('/');
+    match url.len().checked_sub(4).and_then(|start| url.get(start..)) {
+        Some(suffix) if suffix.eq_ignore_ascii_case(".git") => url[..url.len() - 4].to_string(),
+        _ => url.to_string(),
+    }
+}
+
 /// The names a group with `bump` takes `provider`'s packages by, where they
-/// differ from `package_names`: the cargo requirements a bump knows how to
-/// raise, and the packages a `plan` command updates with a bump. A group with
-/// `bump` takes every npm requirement, since npm cannot refresh the ones a
-/// bump leaves for a later group.
+/// differ from `package_names`: the packages a `plan` command updates with a
+/// bump. A cargo or npm group with `bump` takes every package, since it also
+/// refreshes the ones whose requirement need not change.
 pub(in crate::cli) async fn bumpable_names(provider: &str) -> Result<Option<BTreeSet<String>>> {
     if matches!(provider, "github-actions" | "docker") {
         return Ok(None);
@@ -124,10 +218,7 @@ pub(in crate::cli) async fn bumpable_names(provider: &str) -> Result<Option<BTre
     if let Some(custom) = upgrades.custom.first_mut() {
         return planned_names(custom, true).await;
     }
-    Ok(match provider {
-        "cargo" => Some(upgrades.locks[0].requirement_names()?),
-        _ => None,
-    })
+    Ok(None)
 }
 
 /// The packages a `plan` command updates, with `bump` or without; None for a
@@ -150,6 +241,31 @@ async fn planned_names(
 /// at more than one version, such as a parallel release line, is named once
 /// per version, and one it holds at the same version from more than one
 /// source once per source, which cargo needs to tell them apart.
+/// The crates `lockfile`, a Cargo.lock, holds from a registry.
+fn locked_names(lockfile: &str) -> Result<BTreeSet<String>> {
+    #[derive(Deserialize)]
+    struct Lock {
+        #[serde(default)]
+        package: Vec<Locked>,
+    }
+    #[derive(Deserialize)]
+    struct Locked {
+        name: String,
+        source: Option<String>,
+    }
+    let lock: Lock = toml::from_str(lockfile).wrap_err("reading Cargo.lock")?;
+    Ok(lock
+        .package
+        .into_iter()
+        .filter(|package| {
+            package.source.as_deref().is_some_and(|source| {
+                source.starts_with("registry+") || source.starts_with("sparse+")
+            })
+        })
+        .map(|package| package.name)
+        .collect())
+}
+
 fn cargo_specs(lockfile: &str, names: &[String]) -> Result<Vec<String>> {
     #[derive(Deserialize)]
     struct Lock {
@@ -180,7 +296,19 @@ fn cargo_specs(lockfile: &str, names: &[String]) -> Result<Vec<String>> {
                 .iter()
                 .any(|package| &package.version == version && package.source.is_some())
         };
-        for package in &locked {
+        // A group takes registry crates: a git copy of the same name is
+        // left as it is.
+        let registry = |package: &&&Locked| {
+            package.source.as_deref().is_some_and(|source| {
+                source.starts_with("registry+") || source.starts_with("sparse+")
+            })
+        };
+        let targets = if locked.iter().any(|package| registry(&package)) {
+            locked.iter().filter(registry).copied().collect_vec()
+        } else {
+            locked.clone()
+        };
+        for package in &targets {
             let version = &package.version;
             match &package.source {
                 // A git source's fragment is the commit; the spec's is the
@@ -427,49 +555,7 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
         if !matches!(provider, "cargo" | "npm") {
             bail!("bump needs the cargo or npm provider, not {provider}");
         }
-        // A group takes any package the manifests require; a bump raises
-        // only the ranges it knows how to.
-        let only = match only {
-            Some(names) => {
-                let bumpable = lock.requirement_names()?;
-                let names = names
-                    .into_iter()
-                    .filter(|name| bumpable.contains(name))
-                    .collect::<Vec<_>>();
-                if names.is_empty() {
-                    return Ok(ProviderPlan::default());
-                }
-                Some(names)
-            }
-            None => None,
-        };
-        lock.refresh_for_bump();
-        let (env, remove) = planning_env().await?;
-        lock.workspace_command(&env, &remove)?;
-        let plan = lock
-            .plan(only.as_deref().unwrap_or_default(), &env, &remove)
-            .await?;
-        let packages = plan
-            .changes
-            .iter()
-            .map(|change| Package {
-                provider: provider.to_string(),
-                path: Some(change.path.to_string_lossy().into_owned()),
-                name: change.name.clone(),
-                from: Some(change.from.clone()),
-                to: Some(change.to.clone()),
-                breaking: change.breaking,
-            })
-            .collect::<Vec<_>>();
-        let upgrades = if packages.is_empty() {
-            Upgrades::default()
-        } else {
-            Upgrades {
-                planned: vec![Planned::bump(lock, plan)],
-                ..Default::default()
-            }
-        };
-        return Ok(ProviderPlan { packages, upgrades });
+        return plan_bump(provider, lock, only, &req.held).await;
     }
     let packages = match only {
         None => vec![whole(provider)],
@@ -508,6 +594,117 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
             ..Default::default()
         },
     })
+}
+
+/// A group with `bump` raises the requirements it takes when a release needs
+/// it, and refreshes its packages within them, so a release the requirement
+/// already allows still arrives: each package it names for cargo, or the
+/// lockfile whole when it takes the provider whole. npm refreshes its
+/// lockfile only whole. A group planned again without its breaking updates
+/// gets `*`, the whole lockfile, back in its selection; cargo then refreshes
+/// every locked crate but the `held` ones, whose updates are elsewhere.
+async fn plan_bump(
+    provider: &str,
+    lock: ProjectLock,
+    only: Option<Vec<String>>,
+    held: &[String],
+) -> Result<ProviderPlan> {
+    let (whole_refresh, only) = match only {
+        None => (true, None),
+        Some(names) => (
+            names.iter().any(|name| name == "*"),
+            Some(names.into_iter().filter(|name| name != "*").collect_vec()),
+        ),
+    };
+    let mut refresh = lock.clone();
+    let mut packages = vec![];
+    let mut upgrades = Upgrades::default();
+    let cargo_held = provider == "cargo" && !held.is_empty();
+    if whole_refresh && !cargo_held {
+        packages.push(whole(provider));
+    } else if provider == "cargo"
+        && let Some(names) = only.as_ref()
+    {
+        let locked = if refresh.lockfile.exists() {
+            let text = std::fs::read_to_string(&refresh.lockfile)
+                .wrap_err_with(|| format!("reading {}", refresh.lockfile.display()))?;
+            locked_names(&text)?
+        } else {
+            BTreeSet::new()
+        };
+        let names = if whole_refresh {
+            locked
+                .iter()
+                .filter(|name| !held.contains(*name))
+                .cloned()
+                .collect_vec()
+        } else {
+            names
+                .iter()
+                .filter(|name| locked.contains(*name))
+                .cloned()
+                .collect_vec()
+        };
+        if !names.is_empty() {
+            let text = std::fs::read_to_string(&refresh.lockfile)
+                .wrap_err_with(|| format!("reading {}", refresh.lockfile.display()))?;
+            refresh.select(cargo_specs(&text, &names)?)?;
+            packages.extend(names.into_iter().map(|name| Package {
+                provider: provider.to_string(),
+                path: None,
+                name,
+                from: None,
+                to: None,
+                breaking: false,
+            }));
+        }
+    }
+    if !packages.is_empty() {
+        upgrades.locks.push(refresh);
+    }
+    // A bump raises only the ranges it knows how to.
+    let only = match only {
+        Some(names) if !names.is_empty() => {
+            let bumpable = lock.requirement_names()?;
+            Some(
+                names
+                    .into_iter()
+                    .filter(|name| bumpable.contains(name))
+                    .collect_vec(),
+            )
+        }
+        Some(_) if whole_refresh => Some(vec![]),
+        Some(_) => return Ok(ProviderPlan::default()),
+        None => None,
+    };
+    if only.as_ref().is_none_or(|names| !names.is_empty()) {
+        let mut lock = lock;
+        lock.refresh_for_bump();
+        let (env, remove) = planning_env().await?;
+        lock.workspace_command(&env, &remove)?;
+        let plan = lock
+            .plan(only.as_deref().unwrap_or_default(), &env, &remove)
+            .await?;
+        if !plan.changes.is_empty() {
+            let bumped = plan
+                .changes
+                .iter()
+                .map(|change| change.name.as_str())
+                .collect::<BTreeSet<_>>();
+            // A package the bump moves is listed with its new requirement.
+            packages.retain(|package| !bumped.contains(package.name.as_str()));
+            packages.extend(plan.changes.iter().map(|change| Package {
+                provider: provider.to_string(),
+                path: Some(change.path.to_string_lossy().into_owned()),
+                name: change.name.clone(),
+                from: Some(change.from.clone()),
+                to: Some(change.to.clone()),
+                breaking: change.breaking,
+            }));
+            upgrades.planned.push(Planned::bump(lock, plan));
+        }
+    }
+    Ok(ProviderPlan { packages, upgrades })
 }
 
 /// A lockfile or provider updated as a whole.
@@ -586,6 +783,23 @@ fn merge_files(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn source_urls_drop_git_affixes_in_any_case() {
+        for url in [
+            "https://github.com/jdx/xx",
+            "git+https://github.com/jdx/xx.git",
+            "GIT+https://github.com/jdx/xx.GIT/",
+            " https://github.com/jdx/xx/ ",
+        ] {
+            assert_eq!(
+                super::normalize_source_url(url),
+                "https://github.com/jdx/xx"
+            );
+        }
+        assert_eq!(super::normalize_source_url("é.git"), "é");
+        assert_eq!(super::normalize_source_url("git"), "git");
+    }
+
     use super::*;
 
     #[test]
@@ -668,16 +882,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 name = "foo"
 version = "1.2.3"
 "#;
+        // The git copy is not a registry crate, so it is left as it is.
         assert_eq!(
             cargo_specs(lock, &["foo".to_string()]).unwrap(),
             [
-                "git+file:///a?branch=main#foo@1.2.3",
                 "registry+https://github.com/rust-lang/crates.io-index#foo@1.2.3",
                 "foo@2.0.0"
             ]
         );
         // `select` takes every spec it makes, and nothing else with a `#`.
-        for spec in cargo_specs(lock, &["foo".to_string()]).unwrap() {
+        let git_only = lock.replace("registry+https://github.com/rust-lang/crates.io-index", "");
+        let git_only = git_only.replace("source = \"\"\n", "");
+        assert_eq!(
+            cargo_specs(&git_only, &["foo".to_string()]).unwrap(),
+            ["git+file:///a?branch=main#foo@1.2.3", "foo@2.0.0"]
+        );
+        for spec in cargo_specs(lock, &["foo".to_string()])
+            .unwrap()
+            .into_iter()
+            .chain(cargo_specs(&git_only, &["foo".to_string()]).unwrap())
+        {
             assert!(super::super::valid_cargo_spec(&spec), "{spec}");
         }
         for spec in [

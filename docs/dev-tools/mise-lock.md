@@ -601,12 +601,16 @@ mise upgrade --pr --dry-run --json
   refreshes the lockfile as `mise deps upgrade` does. A group that takes only
   some of them updates just those with `cargo`, `bundler`, `go`,
   `github-actions`, `docker` and a provider with a `plan` command; `npm`
-  refreshes its lockfile as a whole, so it needs `bump` for that. A group
-  with `bump` takes only the `cargo` requirements a bump can raise, and the
-  packages a `plan` command updates with a bump, leaving the rest to a later
-  group; it takes every `npm` requirement, raising those it can, since npm
-  cannot refresh the others apart. It cannot take a provider that updates its
-  files as a whole.
+  refreshes its lockfile as a whole, so it needs `bump` for that. A `cargo`
+  or `npm` group with `bump` raises the requirements of the packages it takes
+  where a new release needs it, and also refreshes them within their
+  requirements, so a release the requirement already allows still arrives:
+  `cargo` refreshes each crate the group takes, and `npm` refreshes its
+  lockfile when the group takes every npm package. `cargo` packages are the
+  crates the manifests require and the ones only `Cargo.lock` holds. For a
+  provider with a `plan` command, a group with `bump` takes the packages that
+  command updates with a bump, leaving the rest to a later group. A group with
+  `bump` cannot take a provider that updates its files as a whole.
 - **Breaking updates.** With `breaking = "separate"`, each package update its
   provider calls breaking, such as a new major Cargo or npm requirement, gets a
   pull request of its own on `mise/upgrade-<group>--<provider>/<package>`.
@@ -625,6 +629,25 @@ mise upgrade --pr --dry-run --json
   until it lands, even next to a smaller update of the same package. A branch
   whose commit mise made for another group is left alone, and a group takes
   over mise's commit from a run without groups.
+- **Packages by repository.** With `source_urls`, a group takes only the cargo
+  packages whose crate names a matching `repository`, in addition to its
+  `cargo` globs, so one group can follow every crate a project or organization
+  publishes without listing them:
+
+  ```toml
+  [upgrade_prs.groups.jdx]
+  cargo = ["*"]
+  source_urls = ["https://github.com/jdx/*"]
+  ```
+
+  mise reads the repositories with `cargo metadata --locked --all-features`,
+  which downloads the crates it has not seen. A `git+` prefix, a `.git` suffix
+  and a trailing `/` are ignored, and case does not matter. A crate locked
+  from more than one repository goes to the group only when each of them
+  matches, and the group always names the crates it updates, so crates it did
+  not match, such as git dependencies, stay as they are. Other providers do
+  not have this key.
+
 - **Failures.** A group that fails is reported, the others still run, and the
   command exits non-zero at the end.
 
@@ -638,10 +661,11 @@ Each group takes these keys:
 | `pin`                    | Write the exact version each tool resolves to; implies `bump` for tools                                                                                                                              |
 | `breaking`               | `"together"` (the default) or `"separate"`                                                                                                                                                           |
 | `dir`                    | Run the group in this directory, relative to the project of the config with `[upgrade_prs]`; its tools are those that directory's config declares                                                    |
-| `minimum_release_age`    | Overrides `upgrade_prs.minimum_release_age`                                                                                                                                                          |
+| `minimum_release_age`    | Overrides `upgrade_prs.minimum_release_age`. For tools it stands in for the `minimum_release_age` setting, so a tool's own `minimum_release_age` option still wins                                   |
 | `age_exclude`            | Crates, actions or images exempt from the release age                                                                                                                                                |
 | `exclude_paths`          | Files or directories the docker provider skips                                                                                                                                                       |
 | `exclude_packages`       | Actions, reusable workflows or images (`name` or `name:tag`) the group leaves as they are, such as one pinned to a commit no release tag names; no group in the directory updates an excluded action |
+| `source_urls`            | Globs of the repositories the group's cargo packages come from, such as `["https://github.com/jdx/*"]`, read with `cargo metadata`                                                                   |
 | `verify`                 | A task to run before opening the pull request, as `--pr-verify`, without the GitHub token                                                                                                            |
 
 A group's `verify` task is the project's choice, not the operator's, so it runs

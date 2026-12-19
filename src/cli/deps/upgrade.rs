@@ -326,7 +326,7 @@ impl DepsUpgrade {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(in crate::cli) struct ProjectLock {
     provider: &'static str,
     manifest: PathBuf,

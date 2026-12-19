@@ -13065,6 +13065,13 @@
                   "type": "string"
                 }
               },
+              "source_urls": {
+                "type": "array",
+                "description": "globs of the source repository URLs this group's packages come from, such as \"https://github.com/jdx/*\"; a package must match one as well as its provider's globs. Only cargo packages have one, read from each crate's `repository` with `cargo metadata`",
+                "items": {
+                  "type": "string"
+                }
+              },
               "verify": {
                 "type": "string",
                 "description": "a task to run after upgrading; the group opens no pull request if it fails"
