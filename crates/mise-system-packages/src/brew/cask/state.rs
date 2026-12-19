@@ -1707,6 +1707,7 @@ pub(super) fn apply_cask_prune_plan_in(
                 }
             })
             .collect();
+        let caskroom_started = std::cell::Cell::new(false);
         let mut remove = || -> Result<()> {
             write_cask_journal_in(state_dir, CaskManager::BrewCask, &journal)?;
             for (index, target) in candidate.receipt.targets.iter().enumerate() {
@@ -1727,6 +1728,7 @@ pub(super) fn apply_cask_prune_plan_in(
                     &format!("prune_target[{index}]"),
                 )?;
             }
+            caskroom_started.set(true);
             file::remove_all(&candidate.version_dir)?;
             record_cask_action_in(
                 state_dir,
@@ -1757,10 +1759,9 @@ pub(super) fn apply_cask_prune_plan_in(
                 // recursive removal can fail halfway through its first target,
                 // so every target must still match its pre-attempt fingerprint.
                 // Only this attempt's own journal (and its temp file) is deleted.
-                // A receipt with no targets proves nothing: the Caskroom removal
-                // that follows may have started, so keep the journal then.
+                // Once the Caskroom removal has started it may be partial.
                 if journal.completed.is_empty()
-                    && !candidate.receipt.targets.is_empty()
+                    && !caskroom_started.get()
                     && candidate.receipt.targets.iter().zip(&baseline).all(
                         |(target, before)| match (before, cask_target_fingerprint(&target.path)) {
                             (Some(before), Ok(now)) => *before == now,
