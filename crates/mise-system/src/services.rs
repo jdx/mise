@@ -914,27 +914,31 @@ fn parse_inspection(output: &str) -> ServiceInspection {
 }
 
 /// Why the unit's last start skipped it, if its own condition did. systemd
-/// leaves a unit inactive, not failed, when a `Condition*=` setting is unmet
-/// (`ConditionResult=no`, such as `ConditionVirtualization=` on a VM) or an
-/// `ExecCondition=` command exits 1 to 254 (`Result=exec-condition`).
+/// leaves a unit inactive, not failed, when a `Condition*=` setting is unmet,
+/// such as `ConditionVirtualization=` on a VM, or an `ExecCondition=` command
+/// exits 1 to 254 (`Result=exec-condition`); both set `ConditionResult=no`.
 /// Starting it again would skip it again, so it is not drift. An unmet
 /// `Assert*=` or a crash fails the start instead, and stays drift.
 fn skipped_by_condition(
     properties: &IndexMap<&str, &str>,
     active_state: &str,
 ) -> Option<&'static str> {
-    if active_state != "inactive" {
-        return None;
-    }
-    if properties.get("Result") == Some(&"exec-condition") {
-        return Some("ExecCondition= command exited non-zero");
-    }
+    // every start checks the conditions again, so `ConditionResult` describes
+    // the last start. `Result` alone does not: a later start that fails an
+    // `Assert*=` keeps `Result=exec-condition` but sets `ConditionResult=yes`.
     // `ConditionResult` is also `no` for a unit whose conditions were never
-    // checked, which has no timestamp
+    // checked, which has no timestamp.
     let checked = properties
         .get("ConditionTimestampMonotonic")
         .is_some_and(|timestamp| !matches!(*timestamp, "" | "0"));
-    (checked && properties.get("ConditionResult") == Some(&"no")).then_some("start condition unmet")
+    if active_state != "inactive" || !checked || properties.get("ConditionResult") != Some(&"no") {
+        return None;
+    }
+    if properties.get("Result") == Some(&"exec-condition") {
+        Some("ExecCondition= command exited 1 to 254")
+    } else {
+        Some("start condition unmet")
+    }
 }
 
 fn run_systemctl(systemctl: &std::path::Path, args: &[String], user: bool) -> Result<()> {
@@ -1588,7 +1592,6 @@ mod tests {
     #[test]
     fn a_unit_its_exec_condition_skipped_is_not_drift() {
         let request = running_example(
-            // systemd 255 also sets `ConditionResult=no` for this
             "Result=exec-condition\nNeedDaemonReload=no\nConditionResult=no\n\
              ConditionTimestampMonotonic=4826512\nLoadState=loaded\n\
              ActiveState=inactive\nUnitFileState=enabled\n",
@@ -1597,7 +1600,7 @@ mod tests {
         assert_eq!(plan.action, ResourceAction::Noop);
         assert_eq!(
             plan.current,
-            "inactive; enabled; skipped by its own condition (ExecCondition= command exited non-zero)"
+            "inactive; enabled; skipped by its own condition (ExecCondition= command exited 1 to 254)"
         );
     }
 
@@ -1616,6 +1619,11 @@ mod tests {
             // a crash
             "Result=exit-code\nConditionResult=yes\nConditionTimestampMonotonic=4826512\n\
              LoadState=loaded\nActiveState=failed\nUnitFileState=enabled\n",
+            // an `ExecCondition=` skip, then a start that failed an `Assert*=`
+            // (systemd 259 keeps the earlier `Result`)
+            "Result=exec-condition\nConditionResult=yes\nAssertResult=no\n\
+             ConditionTimestampMonotonic=4826512\nLoadState=loaded\n\
+             ActiveState=inactive\nUnitFileState=enabled\n",
             // only an inactive unit counts as skipped
             "Result=exec-condition\nConditionResult=no\nConditionTimestampMonotonic=4826512\n\
              LoadState=loaded\nActiveState=failed\nUnitFileState=enabled\n",

@@ -346,7 +346,7 @@ Some units decline to start on a host they don't apply to. smartmontools, for
 example, has `ConditionVirtualization=no`, so on a VM systemd skips it ("start
 condition unmet") and leaves it inactive without marking it failed. When the
 last start of a `state = "running"` unit was skipped like this, by an unmet
-`Condition*=` setting or an `ExecCondition=` command that exited non-zero,
+`Condition*=` setting or an `ExecCondition=` command that exited 1 to 254,
 mise does not start it again: status shows it as
 `inactive; enabled; skipped by its own condition (start condition unmet)` and
 not as drift. mise still enables and unmasks the unit if it needs to, without
