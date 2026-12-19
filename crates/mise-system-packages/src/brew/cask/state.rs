@@ -1757,7 +1757,10 @@ pub(super) fn apply_cask_prune_plan_in(
                 // recursive removal can fail halfway through its first target,
                 // so every target must still match its pre-attempt fingerprint.
                 // Only this attempt's own journal (and its temp file) is deleted.
+                // A receipt with no targets proves nothing: the Caskroom removal
+                // that follows may have started, so keep the journal then.
                 if journal.completed.is_empty()
+                    && !candidate.receipt.targets.is_empty()
                     && candidate.receipt.targets.iter().zip(&baseline).all(
                         |(target, before)| match (before, cask_target_fingerprint(&target.path)) {
                             (Some(before), Ok(now)) => *before == now,
