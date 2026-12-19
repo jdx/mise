@@ -1197,13 +1197,16 @@ fn remove_nftables(purge: bool) -> Result<()> {
     {
         run(&nft, &["delete", "table", "inet", NFT_TABLE])?;
     }
-    stopped.wrap_err_with(|| format!("could not stop and disable {NFT_UNIT}"))?;
-    if purge && let Some(systemctl) = mise_util::file::which("systemctl") {
+    // purge even when the unit could not be stopped, so no file is left to
+    // load the rules at the next boot; an enable link left behind dangles
+    if purge {
         let _ = fs::remove_file(NFT_UNIT_PATH);
         let _ = fs::remove_file(NFT_RULES_PATH);
-        let _ = run(&systemctl, &["daemon-reload"]);
+        if let Some(systemctl) = mise_util::file::which("systemctl") {
+            let _ = run(&systemctl, &["daemon-reload"]);
+        }
     }
-    Ok(())
+    stopped.wrap_err_with(|| format!("could not stop and disable {NFT_UNIT}"))
 }
 
 /// The ruleset as one transaction that replaces the table whether or not it
@@ -1410,13 +1413,19 @@ fn systemd_booted() -> bool {
 
 /// The boot unit's state, or `None` without systemd or when the unit is not
 /// installed. A masked or broken unit is reported, so that it reads as drift
-/// and an apply fails to enable it instead of skipping it.
+/// and an apply fails to enable it instead of skipping it, and so is a unit
+/// whose state `systemctl` cannot report.
 fn boot_unit_state(backend: FirewallBackend) -> Option<BootUnitState> {
     let unit = boot_unit(backend)?;
     if !systemd_booted() {
         return None;
     }
-    let output = command_output(
+    let unknown = || BootUnitState {
+        name: unit.to_string(),
+        active: "unknown".to_string(),
+        enabled: "unknown".to_string(),
+    };
+    let Some(output) = command_output(
         "systemctl",
         &[
             "show",
@@ -1428,7 +1437,9 @@ fn boot_unit_state(backend: FirewallBackend) -> Option<BootUnitState> {
         ],
     )
     .ok()
-    .filter(|output| output.status.success())?;
+    .filter(|output| output.status.success()) else {
+        return Some(unknown());
+    };
     parse_boot_unit_state(unit, &String::from_utf8_lossy(&output.stdout))
 }
 
@@ -1473,9 +1484,9 @@ fn unit_matches(
         (FirewallState::Enabled, Some(unit)) => unit.running() && unit.starts_at_boot(),
         // nftables persistence needs systemd; UFW and firewalld work without it
         (FirewallState::Enabled, None) => backend != FirewallBackend::Nftables || !systemd_booted(),
-        (FirewallState::Disabled | FirewallState::Absent, Some(unit))
-            if backend == FirewallBackend::Nftables =>
-        {
+        // an absent firewall leaves no unit behind to load the rules at boot
+        (FirewallState::Absent, Some(_)) => backend != FirewallBackend::Nftables,
+        (FirewallState::Disabled, Some(unit)) if backend == FirewallBackend::Nftables => {
             !unit.running() && !unit.starts_at_boot()
         }
         (FirewallState::Disabled | FirewallState::Absent, _) => true,
@@ -2079,7 +2090,9 @@ fn ensure_firewalld_running() -> Result<PathBuf> {
     if !backend_active(FirewallBackend::Firewalld) {
         let systemctl = mise_util::file::which("systemctl")
             .ok_or_else(|| eyre!("starting firewalld requires systemctl"))?;
-        run(&systemctl, &["enable", "--now", FIREWALLD_UNIT])?;
+        // only start it: an enabled apply enables it afterwards, and removing
+        // mise's policies leaves its enablement as it was
+        run(&systemctl, &["start", FIREWALLD_UNIT])?;
     }
     Ok(firewall_cmd)
 }
@@ -2605,6 +2618,17 @@ mod tests {
             FirewallBackend::Nftables,
             FirewallState::Disabled,
             Some(&unit("inactive", "disabled"))
+        ));
+        // an absent firewall removes even a stopped, disabled unit
+        assert!(!unit_matches(
+            FirewallBackend::Nftables,
+            FirewallState::Absent,
+            Some(&unit("inactive", "disabled"))
+        ));
+        assert!(unit_matches(
+            FirewallBackend::Ufw,
+            FirewallState::Absent,
+            Some(&unit("active", "enabled"))
         ));
         // mise leaves UFW's own unit running when it disables its rules
         assert!(unit_matches(
