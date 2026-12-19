@@ -352,8 +352,12 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                             .get(provider)
                             .and_then(|urls| urls.get(name))
                             // A name locked from more than one repository is
-                            // taken only when each of them matches.
-                            .is_some_and(|urls| urls.iter().all(|url| sources.is_match(url))),
+                            // taken only when each of them matches, and a copy
+                            // that names none ("") matches no glob, not even *.
+                            .is_some_and(|urls| {
+                                urls.iter()
+                                    .all(|url| !url.is_empty() && sources.is_match(url))
+                            }),
                     };
                     let matched = names
                         .iter()
@@ -1057,6 +1061,7 @@ async fn plan_group(
         },
         dry_run: ctx.args.dry_run,
         breaking: separate.then_some(breaking),
+        held: vec![],
     };
     let mut main = Job {
         branch: branch.to_string(),
@@ -1079,8 +1084,14 @@ async fn plan_group(
         }
         // Plan again without the breaking updates, then each on its own.
         let rest = together.get(provider.as_str()).cloned().unwrap_or_default();
-        let plan =
-            deps_upgrade::group::plan(&request(provider, Selection::Only(rest), false)).await?;
+        let mut req = request(provider, Selection::Only(rest), false);
+        req.held = separate
+            .values()
+            .flatten()
+            .filter(|(p, _)| p == provider)
+            .map(|(_, name)| name.clone())
+            .collect();
+        let plan = deps_upgrade::group::plan(&req).await?;
         main.packages.extend(plan.packages);
         main.upgrades.extend(plan.upgrades)?;
         for (split, packages) in separate {
@@ -1499,6 +1510,28 @@ mod tests {
             claims[0].providers["cargo"],
             only(&["aube", "aube-lock", "serde", "tokio"])
         );
+        // A copy that names no repository matches nothing, not even "*".
+        let mut unnamed = universe();
+        unnamed
+            .sources
+            .get_mut("cargo")
+            .unwrap()
+            .get_mut("serde")
+            .unwrap()
+            .insert(String::new());
+        unnamed
+            .sources
+            .get_mut("cargo")
+            .unwrap()
+            .insert("aube-lock".into(), BTreeSet::from([String::new()]));
+        let any = group(
+            r#"
+            cargo = ["*"]
+            source_urls = ["*"]
+            "#,
+        );
+        let claims = claim(&[("any", &any)], &unnamed);
+        assert_eq!(claims[0].providers["cargo"], only(&["aube", "tokio"]));
         // Only cargo packages have one.
         let docker = group(
             r#"

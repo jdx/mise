@@ -40,6 +40,9 @@ pub(in crate::cli) struct Request {
     /// provider applies, it makes only the changes whose `breaking` is this,
     /// since a change it calls otherwise by then belongs on another branch.
     pub breaking: Option<bool>,
+    /// The packages whose breaking update has a pull request of its own,
+    /// which a cargo group that refreshes its lockfile whole leaves out.
+    pub held: Vec<String>,
 }
 
 /// A package a group updates, as `mise upgrade --pr --dry-run --json` lists it.
@@ -91,6 +94,7 @@ pub(in crate::cli) async fn package_names(
         exclude_packages: exclude_packages.to_vec(),
         dry_run: true,
         breaking: None,
+        held: vec![],
     };
     if matches!(provider, "github-actions" | "docker") {
         return Ok(Some(ci::names(&options(&everything)).await?));
@@ -292,7 +296,19 @@ fn cargo_specs(lockfile: &str, names: &[String]) -> Result<Vec<String>> {
                 .iter()
                 .any(|package| &package.version == version && package.source.is_some())
         };
-        for package in &locked {
+        // A group takes registry crates: a git copy of the same name is
+        // left as it is.
+        let registry = |package: &&&Locked| {
+            package.source.as_deref().is_some_and(|source| {
+                source.starts_with("registry+") || source.starts_with("sparse+")
+            })
+        };
+        let targets = if locked.iter().any(|package| registry(&package)) {
+            locked.iter().filter(registry).copied().collect_vec()
+        } else {
+            locked.clone()
+        };
+        for package in &targets {
             let version = &package.version;
             match &package.source {
                 // A git source's fragment is the commit; the spec's is the
@@ -539,7 +555,7 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
         if !matches!(provider, "cargo" | "npm") {
             bail!("bump needs the cargo or npm provider, not {provider}");
         }
-        return plan_bump(provider, lock, only).await;
+        return plan_bump(provider, lock, only, &req.held).await;
     }
     let packages = match only {
         None => vec![whole(provider)],
@@ -585,11 +601,13 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
 /// already allows still arrives: each package it names for cargo, or the
 /// lockfile whole when it takes the provider whole. npm refreshes its
 /// lockfile only whole. A group planned again without its breaking updates
-/// gets `*`, the whole lockfile, back in its selection.
+/// gets `*`, the whole lockfile, back in its selection; cargo then refreshes
+/// every locked crate but the `held` ones, whose updates are elsewhere.
 async fn plan_bump(
     provider: &str,
     lock: ProjectLock,
     only: Option<Vec<String>>,
+    held: &[String],
 ) -> Result<ProviderPlan> {
     let (whole_refresh, only) = match only {
         None => (true, None),
@@ -601,9 +619,12 @@ async fn plan_bump(
     let mut refresh = lock.clone();
     let mut packages = vec![];
     let mut upgrades = Upgrades::default();
-    if whole_refresh {
+    let cargo_held = provider == "cargo" && !held.is_empty();
+    if whole_refresh && !cargo_held {
         packages.push(whole(provider));
-    } else if let Some(names) = only.as_ref().filter(|_| provider == "cargo") {
+    } else if provider == "cargo"
+        && let Some(names) = only.as_ref()
+    {
         let locked = if refresh.lockfile.exists() {
             let text = std::fs::read_to_string(&refresh.lockfile)
                 .wrap_err_with(|| format!("reading {}", refresh.lockfile.display()))?;
@@ -611,11 +632,19 @@ async fn plan_bump(
         } else {
             BTreeSet::new()
         };
-        let names = names
-            .iter()
-            .filter(|name| locked.contains(*name))
-            .cloned()
-            .collect_vec();
+        let names = if whole_refresh {
+            locked
+                .iter()
+                .filter(|name| !held.contains(*name))
+                .cloned()
+                .collect_vec()
+        } else {
+            names
+                .iter()
+                .filter(|name| locked.contains(*name))
+                .cloned()
+                .collect_vec()
+        };
         if !names.is_empty() {
             let text = std::fs::read_to_string(&refresh.lockfile)
                 .wrap_err_with(|| format!("reading {}", refresh.lockfile.display()))?;
@@ -853,16 +882,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 name = "foo"
 version = "1.2.3"
 "#;
+        // The git copy is not a registry crate, so it is left as it is.
         assert_eq!(
             cargo_specs(lock, &["foo".to_string()]).unwrap(),
             [
-                "git+file:///a?branch=main#foo@1.2.3",
                 "registry+https://github.com/rust-lang/crates.io-index#foo@1.2.3",
                 "foo@2.0.0"
             ]
         );
         // `select` takes every spec it makes, and nothing else with a `#`.
-        for spec in cargo_specs(lock, &["foo".to_string()]).unwrap() {
+        let git_only = lock.replace("registry+https://github.com/rust-lang/crates.io-index", "");
+        let git_only = git_only.replace("source = \"\"\n", "");
+        assert_eq!(
+            cargo_specs(&git_only, &["foo".to_string()]).unwrap(),
+            ["git+file:///a?branch=main#foo@1.2.3", "foo@2.0.0"]
+        );
+        for spec in cargo_specs(lock, &["foo".to_string()])
+            .unwrap()
+            .into_iter()
+            .chain(cargo_specs(&git_only, &["foo".to_string()]).unwrap())
+        {
             assert!(super::super::valid_cargo_spec(&spec), "{spec}");
         }
         for spec in [

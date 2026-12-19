@@ -73,3 +73,13 @@ cargo = ["*"]
 bump = true
 TOML
 assert "$plan" "mise/upgrade-cargo *"
+
+# When a breaking update gets a pull request of its own, the group's refresh
+# names every other locked crate instead of refreshing Cargo.lock whole.
+cat >>mise.toml <<'TOML'
+breaking = "separate"
+TOML
+sed -i 's/^itoa = "1"$/itoa = "0.4"/' Cargo.toml
+sed -i 's/^version = "1.0.0"$/version = "0.4.8"/' Cargo.lock
+assert "$plan" "mise/upgrade-cargo serde,serde_derive
+mise/upgrade-cargo--cargo/itoa itoa@1"
