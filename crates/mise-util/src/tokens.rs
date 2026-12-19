@@ -483,8 +483,14 @@ pub fn get_git_credential(
     })
 }
 
-/// Set on the `git credential fill` child so a mise run by a credential helper can tell.
+/// Set on the `git credential fill` child to the `protocol://host` it is filling, so a mise
+/// run by a credential helper can tell.
 const GIT_CREDENTIAL_FILL_ENV: &str = "__MISE_GIT_CREDENTIAL_FILL";
+
+/// Whether `marker`, inherited from an enclosing `git credential fill`, is for `target`.
+fn is_nested_fill(marker: Option<&str>, target: &str) -> bool {
+    marker == Some(target)
+}
 
 fn run_git_credential_fill(
     provider: &str,
@@ -494,10 +500,15 @@ fn run_git_credential_fill(
 ) -> (Option<GitCredential>, bool) {
     // A helper that is a mise shim (`!~/.local/share/mise/shims/gh auth git-credential`)
     // runs mise again, which may install the tool and ask git for a credential to do so.
-    // That second ask would wait on the install lock the first one holds, so a mise started
-    // by a helper skips the lookup and downloads unauthenticated.
-    if std::env::var_os(GIT_CREDENTIAL_FILL_ENV).is_some() {
-        trace!("{provider} git credential fill skipped: already inside one");
+    // That second ask for the same host would run the helper again and wait on the install
+    // lock the first one holds, so it is skipped and the install downloads unauthenticated.
+    // A lookup for another host still goes to git.
+    let target = format!("{protocol}://{host}");
+    if is_nested_fill(
+        std::env::var(GIT_CREDENTIAL_FILL_ENV).ok().as_deref(),
+        &target,
+    ) {
+        trace!("{provider} git credential fill for {target} skipped: already inside one");
         return (None, true);
     }
     let path_without_shims = path_env_without_shims();
@@ -510,7 +521,7 @@ fn run_git_credential_fill(
         .args(["credential", "fill"])
         .env("PATH", &path_without_shims)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env(GIT_CREDENTIAL_FILL_ENV, "1")
+        .env(GIT_CREDENTIAL_FILL_ENV, format!("{protocol}://{host}"))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
@@ -1095,6 +1106,14 @@ logins:
                 "{cmd} inherited it in {inherited_in:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_nested_git_credential_fill_is_skipped_for_the_same_host_only() {
+        let target = "https://github.com";
+        assert!(is_nested_fill(Some(target), target));
+        assert!(!is_nested_fill(Some("https://gitlab.com"), target));
+        assert!(!is_nested_fill(None, target));
     }
 
     #[test]
