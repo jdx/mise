@@ -2299,6 +2299,7 @@ fn load() -> Result<Arc<Settings>> {
     trace!("Settings: {:#?}", redacted_settings_for_debug(&settings));
     let settings = Arc::new(settings);
     mise_tls::set_ipv4_only(settings.ipv4_only);
+    crate::ui::prompt::set_prompts_disabled(!settings.prompt);
     mise_tls::set_extra_ca_certs(
         settings
             .extra_ca_certs

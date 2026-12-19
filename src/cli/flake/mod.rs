@@ -40,7 +40,7 @@ struct Source {
     build_import: Vec<String>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 impl Source {
     /// A generated input is built locally on a cache miss, so it follows the
     /// same policy as every other local build.
@@ -71,7 +71,7 @@ impl Flake {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 pub(super) fn exit_status(status: std::process::ExitStatus) -> Result<()> {
     use std::os::unix::process::ExitStatusExt;
     if !status.success() {

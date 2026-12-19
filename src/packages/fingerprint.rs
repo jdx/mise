@@ -84,6 +84,7 @@ pub(super) fn digest(prefix: &Path, verification: Verification) -> Result<String
     Ok(scan(prefix, verification)?.0)
 }
 
+#[cfg_attr(not(nix_store), allow(dead_code))]
 pub(super) fn digest_until(prefix: &Path, deadline: Option<Instant>) -> Result<String> {
     Ok(scan_until(prefix, Verification::Contents, deadline)?.0)
 }

@@ -61,7 +61,8 @@ impl std::fmt::Debug for SecretValue {
 
 /// Whether fnox may prompt: a person at a terminal, not CI, not a usage completion.
 pub(crate) fn is_interactive() -> bool {
-    console::user_attended_stderr()
+    !mise_util::env::prompts_disabled()
+        && console::user_attended_stderr()
         && std::io::stdin().is_terminal()
         && !*mise_util::env::IS_CI
         && crate::env::__USAGE.is_none()

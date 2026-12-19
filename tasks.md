@@ -19,11 +19,11 @@ Run all CI checks
 
 Clean build artifacts
 
-## `deps:updates`
+## `deps:check-aube`
 
-- **Usage:** `deps:updates`
+- **Usage:** `deps:check-aube`
 
-Preview dependency update groups or apply one with --apply GROUP
+Check that the aube tool in mise.lock is the release whose crates mise embeds
 
 ## `docs`
 
@@ -270,12 +270,6 @@ Run all tests with coverage report
 - **Usage:** `test:crates-standalone`
 
 Check that each workspace crate compiles on its own
-
-## `test:dependency-updates`
-
-- **Usage:** `test:dependency-updates`
-
-Test the repository's dependency update policy and publisher
 
 ## `test:e2e`
 

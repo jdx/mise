@@ -87,7 +87,7 @@ pub(super) struct Approvals {
     go_toolchain: Option<String>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 impl From<Approvals> for crate::backend::nix_flake::BuildOptions {
     fn from(args: Approvals) -> Self {
         Self {
@@ -102,7 +102,7 @@ impl From<Approvals> for crate::backend::nix_flake::BuildOptions {
 }
 
 impl Build {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_store)]
     pub(super) async fn run(self) -> Result<()> {
         let config = crate::config::Config::get().await?;
         let path = crate::backend::nix_flake::build(
@@ -116,9 +116,11 @@ impl Build {
         Ok(())
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(nix_store))]
     pub(super) async fn run(self) -> Result<()> {
-        eyre::bail!("building Nix flake packages requires Linux or macOS")
+        eyre::bail!(
+            "building Nix flake packages requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
+        )
     }
 }
 

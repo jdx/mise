@@ -37,11 +37,11 @@ pub(crate) struct FlakeArgs {
     pub hook: bool,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 pub(crate) use crate::backend::nix_flake::FlakeLayer;
 
 /// No flake layer is available off Unix.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(nix_store))]
 pub(crate) enum FlakeLayer {}
 
 impl FlakeArgs {
@@ -59,7 +59,7 @@ impl FlakeArgs {
         let Some(reference) = self.selected() else {
             return Ok(None);
         };
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(nix_store)]
         {
             use crate::backend::nix_flake;
             let request = nix_flake::Request {
@@ -77,21 +77,23 @@ impl FlakeArgs {
             }
             Ok(Some(layer))
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(nix_store))]
         {
             let _ = (config, reference);
-            eyre::bail!("--flake requires Linux or macOS")
+            eyre::bail!(
+                "--flake requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
+            )
         }
     }
 }
 
 /// The layer's environment, for a toolset's [crate::toolset::Toolset::flake].
 pub(crate) fn env(layer: &FlakeLayer) -> Arc<crate::toolset::FlakeEnv> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_store)]
     {
         layer.env.clone()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(nix_store))]
     match *layer {}
 }
 
@@ -104,7 +106,7 @@ pub(crate) fn apply(layer: &FlakeLayer, ts: &mut crate::toolset::Toolset) {
 /// set `above` (what the layers above the shell set) again, then replace
 /// bash with `argv`, in the complete environment `env`. mise waits for the command, keeping
 /// the layer's inputs in place, and exits with its status.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 pub(crate) async fn run_with_hook(
     layer: &FlakeLayer,
     hook: &str,

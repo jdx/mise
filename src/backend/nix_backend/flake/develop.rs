@@ -302,7 +302,8 @@ impl Session<'_> {
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<(mise_pkg_nix_build::DevShellPlan, Arc<runtime::Lease>, bool)> {
         let closure = &self.resolved.closure;
-        let cache = Runtime::open(self.root, &format!("shell:{}", closure.drv_path))?;
+        let key = format!("shell:{}", closure.drv_path);
+        let cache = Runtime::open(self.root, &key)?;
         let system = cache.in_system_store();
         // Local plans keep the shared lease but release the runtime
         // writer lock: their per-selection pin lock serializes them, and
@@ -310,7 +311,7 @@ impl Session<'_> {
         Ok(if let Some(receipt) = cache.read::<DevShellReceipt>()? {
             let plan = receipt.replay(self.snapshot, closure, client, &cache.store)?;
             (plan, cache.lease, system)
-        } else if offline && self.options.build_local {
+        } else if self.options.build_local && offline {
             // Offline, only an earlier local build can supply the shell.
             let lease = cache.into_lease();
             (
@@ -323,6 +324,24 @@ impl Session<'_> {
                 !offline,
                 "missing signed development shell receipt in offline mode"
             );
+            // Online, an earlier local build is restored without asking
+            // the signed cache again: that cache lacked an input before.
+            // A damaged pin or generation only loses that shortcut.
+            let cache = if self.options.build_local && self.local_pinned() {
+                let lease = cache.into_lease();
+                match self.restore_local(client) {
+                    Ok(Some(plan)) => return Ok((plan, lease, false)),
+                    Ok(None) => {}
+                    Err(err) => warn!(
+                        "could not restore the local build of this development shell, \
+                         trying the signed cache: {err:#}"
+                    ),
+                }
+                drop(lease);
+                Runtime::open(self.root, &key)?
+            } else {
+                cache
+            };
             check_sandbox().wrap_err("checking development shell sandbox")?;
             // Substitute first, as Nix does: a fully signed shell needs
             // no local pin. Fall back to local builds only after the
@@ -360,6 +379,58 @@ const OFFLINE_LOCAL_MISS: &str =
     "missing local development shell receipt and no independent local build pin in offline mode";
 
 impl Session<'_> {
+    /// Names this shell's local build pin.
+    fn local_key(&self) -> Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let closure = &self.resolved.closure;
+        Ok(Sha256::digest(serde_json::to_vec(&(
+            "local-dev-shell-v2",
+            self.root.as_os_str().as_encoded_bytes(),
+            self.project.root.as_os_str().as_encoded_bytes(),
+            self.snapshot.nar_hash(),
+            &closure.attribute,
+            &closure.drv_path,
+            // Bind replay to the independent host approvals, as packages do.
+            self.go.map(go::Approvals::key),
+        ))?)
+        .into())
+    }
+
+    /// Whether an earlier local build of this shell is pinned. An unreadable
+    /// pin counts as none here: the signed cache can still supply the shell.
+    fn local_pinned(&self) -> bool {
+        match self
+            .local_key()
+            .and_then(|key| super::generation::Entry::pinned(self.data, key))
+        {
+            Ok(pinned) => pinned,
+            Err(err) => {
+                warn!("ignoring the local build pin of this development shell: {err:#}");
+                false
+            }
+        }
+    }
+
+    /// Restore the pinned local build of this shell, if there is one,
+    /// without fetching or building anything.
+    fn restore_local(&self, client: &Client) -> Result<Option<mise_pkg_nix_build::DevShellPlan>> {
+        let closure = &self.resolved.closure;
+        let entry = super::generation::Entry::lock(
+            self.data,
+            &self.project.root,
+            self.root,
+            self.local_key()?,
+            None,
+        )?;
+        let Some((receipt, store, builds)) = entry.existing()? else {
+            return Ok(None);
+        };
+        receipt
+            .restore_dev_shell(self.snapshot, closure, client, (&store, &builds))
+            .wrap_err("verifying the locally built development shell inputs")
+            .map(Some)
+    }
+
     /// Substitute what the signed cache has, then fetch and build the rest of
     /// the shell's inputs in the sandbox (Bubblewrap on Linux, Seatbelt on
     /// macOS), once. Later runs restore the pinned
@@ -373,24 +444,13 @@ impl Session<'_> {
     ) -> Result<mise_pkg_nix_build::DevShellPlan> {
         use super::generation::Entry;
         use mise_pkg_nix_build::SandboxCheck;
-        use sha2::{Digest, Sha256};
 
         let closure = &self.resolved.closure;
-        let key = Sha256::digest(serde_json::to_vec(&(
-            "local-dev-shell-v2",
-            self.root.as_os_str().as_encoded_bytes(),
-            self.project.root.as_os_str().as_encoded_bytes(),
-            self.snapshot.nar_hash(),
-            &closure.attribute,
-            &closure.drv_path,
-            // Bind replay to the independent host approvals, as packages do.
-            self.go.map(go::Approvals::key),
-        ))?);
         let entry = Entry::lock(
             self.data,
             &self.project.root,
             self.root,
-            key.into(),
+            self.local_key()?,
             offline.then_some(OFFLINE_LOCAL_MISS),
         )?;
         if let Some((receipt, store, builds)) = entry.existing()? {

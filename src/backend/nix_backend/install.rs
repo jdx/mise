@@ -33,9 +33,19 @@ pub(super) fn download(client: &reqwest::Client, origin: &str, key: &str) -> io:
 }
 
 pub(super) fn send(request: reqwest::RequestBuilder) -> io::Result<Reader> {
-    let response = tokio::runtime::Handle::current()
+    read(respond(request)?)
+}
+
+/// Send `request` and wait for the response head, from a blocking context
+/// within the Tokio runtime.
+pub(super) fn respond(request: reqwest::RequestBuilder) -> io::Result<reqwest::Response> {
+    tokio::runtime::Handle::current()
         .block_on(request.header("Accept-Encoding", "identity").send())
-        .map_err(io::Error::other)?;
+        .map_err(io::Error::other)
+}
+
+/// The body of a 200 response, streamed.
+pub(super) fn read(response: reqwest::Response) -> io::Result<Reader> {
     if response.status() != reqwest::StatusCode::OK {
         return Err(io::Error::other(HttpStatus(response.status())));
     }

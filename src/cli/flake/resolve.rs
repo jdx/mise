@@ -43,7 +43,7 @@ pub(super) struct Resolve {
 }
 
 impl Resolve {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_store)]
     pub(super) async fn run(self) -> Result<()> {
         use crate::backend::nix_flake::{Target, resolve};
         let config = crate::config::Config::get().await?;
@@ -73,8 +73,10 @@ impl Resolve {
         Ok(())
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(nix_store))]
     pub(super) async fn run(self) -> Result<()> {
-        eyre::bail!("local Nix flake resolution requires Linux or macOS")
+        eyre::bail!(
+            "local Nix flake resolution requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
+        )
     }
 }

@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+
+# `prompt = false` makes mise fail on a question nobody should have to answer instead of
+# waiting for one, even when stdin is a terminal (an agent that runs every command in a pty).
+
+require_cmd script
+
+if ! script -qec true /dev/null >/dev/null 2>&1; then
+  echo "skipping: script(1) cannot allocate a pty here" >&2
+  exit 0
+fi
+
+export MISE_TRUSTED_CONFIG_PATHS=""
+
+cat <<'EOF2' >mise.toml
+[env]
+PROMPT_TEST = "1"
+EOF2
+
+# `script` gives mise a pty on stdin and stderr. A hang is the regression, so cap it.
+status=0
+output="$(MISE_YES=0 MISE_PARANOID=1 MISE_PROMPT=0 timeout 10 script -qec "mise env" /dev/null 2>&1 </dev/null)" || status=$?
+
+if [[ $status == 124 ]]; then
+  fail "mise blocked on a prompt with prompt = false"
+fi
+if [[ $status == 0 ]]; then
+  fail "expected mise to fail on untrusted config, got: $output"
+fi
+assert_contains_text "$output" "not trusted"
+ok "[prompt] prompt = false fails instead of asking"

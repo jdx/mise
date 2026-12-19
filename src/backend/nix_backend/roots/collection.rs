@@ -316,6 +316,12 @@ fn lock_runtime(root: &Path) -> Result<Option<File>> {
     }
     private(&runtime)?;
     let path = runtime.join("store");
+    // Holds the workload markers. A runtime directory without it, as an
+    // interrupted repair can leave, has none: the flake runtime creates it
+    // before any workload starts.
+    if !present(&path)? {
+        return Ok(None);
+    }
     private(&path)?;
     let guard = exclusive(&path)?;
     for entry in fs::read_dir(&path)? {

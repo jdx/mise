@@ -46,7 +46,7 @@ impl Output {
     fn indexed(&self) -> &InstallRecord {
         match &self.record {
             Record::Indexed(record) => record,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(nix_store)]
             Record::Native(_) => panic!("expected indexed record"),
         }
     }
@@ -77,7 +77,7 @@ fn hosted_check_requires_complete_digests_and_a_canonical_cache_url() {
     assert!(check_hosted_pin(Some(&pin)).is_err());
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 fn signed_shard(mark: Option<&str>) -> Result<Shard> {
     let row = Output::lookup("jq", "linux-x64")?.indexed().clone();
     let rows = ["1.8", "2.0", "2.0.1", "2.1", "edge"]
@@ -91,7 +91,7 @@ fn signed_shard(mark: Option<&str>) -> Result<Shard> {
     signed_rows(rows, mark)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 fn signed_rows(rows: Vec<InstallRecord>, mark: Option<&str>) -> Result<Shard> {
     use ed25519_dalek::{Signer, SigningKey};
     let bundle = mise_pkg_index::generate_install_with_preference(rows, |r| {
@@ -107,7 +107,7 @@ fn signed_rows(rows: Vec<InstallRecord>, mark: Option<&str>) -> Result<Shard> {
     Ok(manifest.open("jq", "x86_64-linux", &bundle.shards[hash])?)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 #[test]
 fn exact_miss_requires_a_usable_shard_and_an_absent_version() -> Result<()> {
     let missing =
@@ -134,7 +134,7 @@ fn exact_miss_requires_a_usable_shard_and_an_absent_version() -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 #[test]
 fn signed_preference_and_exact_versions_are_independent() -> Result<()> {
     use super::super::{BackendArg, NixBackend};

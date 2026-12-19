@@ -42,7 +42,7 @@ jobs:
         with:
           tool: cross
       # the cache is restore-only (save-if: false), so this step cannot poison it
-      # jactionlint ignore=cache-poisoning
+      # arbitre ignore=cache-poisoning
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:

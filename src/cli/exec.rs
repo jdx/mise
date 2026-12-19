@@ -688,7 +688,7 @@ impl Exec {
             )
         });
         let skip_wrapper_dirs = is_running || !config_wraps_command(&config, &ts, &program)?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(nix_store)]
         if let Some(layer) = &layer {
             if self.flake.hook
                 && let Some(hook) = layer.hook.as_deref()
