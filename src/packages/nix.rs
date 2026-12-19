@@ -465,7 +465,8 @@ pub(super) fn install(group: &NixGroup, outputs: &[Output]) -> Result<()> {
                 };
                 client.fetch(key)
             },
-        )?;
+        )
+        .map_err(|err| crate::backend::nix_backend::hint_short_root(err, parent))?;
         root.after_install();
         Ok(())
     })

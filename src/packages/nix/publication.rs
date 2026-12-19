@@ -5,6 +5,7 @@ use super::{
     GROUP_ID_LEN, Installation, NixGroup, OBJECTS, Receipt, discover, group_id, has_group_marker,
     inspect, read_receipt, receipt_path,
 };
+use crate::config::settings::SettingsExt;
 use crate::{backend::nix_backend::gc, file, lock_file::LockFile};
 use eyre::{Result, WrapErr, ensure, eyre};
 use mise_pkg::nix::nixpkgs::{self, Output};
@@ -263,7 +264,15 @@ pub(super) fn materialize<R: Read>(
             .tempdir_in(parent)
     })?;
     let registry = gc::registry(store)?;
-    let mut infos = gc::Infos::new();
+    // Offline, reuse the signed narinfos saved by an earlier install of this
+    // group, so a repair works when the store still has every object. Online,
+    // fetch them again. The client checks their signatures either way.
+    let metadata = infos_path(&receipt_path)?;
+    let mut infos = if crate::config::Settings::get().offline() {
+        gc::load_infos(&metadata)?
+    } else {
+        gc::Infos::new()
+    };
     let mut guards = Vec::new();
     for output in outputs {
         guards.push(gc::install(
@@ -275,6 +284,9 @@ pub(super) fn materialize<R: Read>(
             &mut fetch,
         )?);
     }
+    // Save before publishing: a retry of a ready group returns early and
+    // would never write them. Without a receipt the file is only ignored.
+    gc::save_infos(&metadata, &infos)?;
     let journal = journal_path(&receipt_path, root.path())?;
     let reservation = File::open(root.path())?;
     gc::reserve_group(root.path(), &journal)?;
@@ -357,4 +369,20 @@ pub(super) fn materialize<R: Read>(
     // A sync failure after rename is ambiguous. Keep all receipts and data.
     gc::sync_dir(parent)?;
     gc::clear_journal(&journal)
+}
+
+// Named like a tool's narinfo sidecar (64 hex digits) so cleanup keeps it
+// without treating it as a receipt.
+fn infos_path(receipt: &Path) -> Result<PathBuf> {
+    let name = receipt
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| eyre!("invalid Nix package receipt path"))?;
+    let parent = receipt
+        .parent()
+        .ok_or_else(|| eyre!("invalid Nix package receipt path"))?;
+    Ok(parent.join(format!(
+        "{}.json",
+        crate::hash::hash_sha256_to_str(&format!("narinfos:{name}"))
+    )))
 }

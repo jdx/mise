@@ -213,6 +213,18 @@ fn interrupted_removal_or_reservation_does_not_block_cleanup() -> Result<()> {
 }
 
 #[test]
+fn interrupted_narinfo_save_does_not_block_cleanup() -> Result<()> {
+    let f = Fixture::new()?;
+    let sidecar = f.short.join(format!("{}.json", "c".repeat(64)));
+    gc::save_infos(&sidecar, &gc::Infos::new())?;
+    // A later save stopped after writing its staging file.
+    let (_, staged) = gc::stage_infos(&f.short)?.keep()?;
+    fs::write(&staged, b"{")?;
+    assert_eq!(f.lock()?.managed[0].preview(&f.client, 1)?, 1);
+    Ok(())
+}
+
+#[test]
 fn refuses_foreign_roots_and_never_bootstraps() -> Result<()> {
     let f = Fixture::new()?;
     fs::write(f.short.join(".mise-data"), b"/foreign")?;
