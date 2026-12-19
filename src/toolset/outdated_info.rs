@@ -565,10 +565,16 @@ fn is_up_to_date(unordered: bool, current: &str, latest: &str) -> bool {
     }
 }
 
-/// Whether `version` orders strictly before `than`. Versions that cannot be
-/// ordered (each counts as outdated against the other) are not older.
+/// Whether `version` orders strictly before `than`. Only versions that both
+/// start with a number are compared: a channel name (`nightly`), an
+/// unresolved request (`latest`) or a prefixed version (`temurin-21`) is never
+/// older.
 fn is_older(version: &str, than: &str) -> bool {
-    is_outdated_version(version, than) && !is_outdated_version(than, version)
+    let numeric = |v: &str| v.starts_with(|c: char| c.is_ascii_digit());
+    numeric(version)
+        && numeric(than)
+        && is_outdated_version(version, than)
+        && !is_outdated_version(than, version)
 }
 
 /// Checks whether the current version is older than a backend-selected candidate.
@@ -605,9 +611,11 @@ mod tests {
         assert!(super::is_older("2.7.1", "2.7.2"));
         assert!(!super::is_older("2.7.2", "2.7.2"));
         assert!(!super::is_older("2.7.3", "2.7.2"));
-        // An unresolved request or a channel name orders against nothing.
+        // An unresolved request, a channel name or a prefixed version is
+        // never older.
         assert!(!super::is_older("2.7.1", "latest"));
         assert!(!super::is_older("nightly", "2.7.2"));
+        assert!(!super::is_older("temurin-21.0.4", "temurin-21.0.5"));
     }
 
     use pretty_assertions::assert_eq;
