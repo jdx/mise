@@ -81,7 +81,8 @@ pub(super) fn linked_tap(name: &str) -> Option<String> {
 
 /// Record `tap` as the tap the linked keg of `name` came from, as `brew`'s
 /// migrator does once a tap moves a formula (`tap_migrations.json`). The
-/// receipt is rewritten whole, not through a link.
+/// caller holds the commit lock. The new receipt is written beside the old
+/// one and renamed over it, so a reader never sees a partial one.
 pub(super) fn retap_linked(name: &str, tap: &str) -> Result<()> {
     let Some(version) = linked_version(name) else {
         return Ok(());
@@ -97,7 +98,9 @@ pub(super) fn retap_linked(name: &str, tap: &str) -> Result<()> {
         return Ok(());
     };
     source.insert("tap".to_string(), serde_json::Value::from(tap));
-    write_keg_file(&path, serde_json::to_string(&receipt)?)
+    let staged = path.with_file_name(".INSTALL_RECEIPT.json.mise-retap");
+    write_keg_file(&staged, serde_json::to_string(&receipt)?)?;
+    mise_util::file::rename(&staged, &path)
 }
 
 /// A keg moved out of its rack while it is rebuilt. Dropping it puts it back.

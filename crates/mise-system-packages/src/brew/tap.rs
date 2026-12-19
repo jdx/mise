@@ -479,21 +479,31 @@ pub(super) async fn available_metadata_ruby() -> Result<Option<PathBuf>> {
 
 /// What the metadata sandbox has to let `ruby` read beyond the paths it
 /// always reads, for a Ruby in a prefix `MISE_SYSTEM_BREW_PREFIX` moved
-/// somewhere else: the formula kegs, which the `ruby` formula's libraries
-/// are linked from, or the directory of `brew`'s portable Ruby. The rest of
-/// the prefix (its configuration and data) stays out of reach.
+/// somewhere else: the directory of `brew`'s portable Ruby, or else the
+/// formula kegs, which a formula Ruby's libraries are linked from, however
+/// `ruby` reaches it (`opt`, `bin` or `Cellar`). The rest of the prefix (its
+/// configuration and data) stays out of reach.
 fn ruby_read_paths(ruby: &Path, prefix: &Path) -> Vec<PathBuf> {
-    let Ok(within) = ruby.strip_prefix(prefix) else {
-        return vec![];
-    };
-    if within.starts_with("opt") {
-        return vec![prefix.join("opt"), prefix.join("Cellar")];
+    let resolved = ruby.canonicalize().ok();
+    let spellings = std::iter::once(ruby).chain(resolved.as_deref());
+    let mut in_prefix = false;
+    for spelling in spellings {
+        if !spelling.starts_with(prefix) {
+            continue;
+        }
+        in_prefix = true;
+        if let Some(portable) = spelling
+            .ancestors()
+            .find(|dir| dir.ends_with("portable-ruby"))
+        {
+            return vec![portable.to_path_buf()];
+        }
     }
-    ruby.ancestors()
-        .find(|dir| dir.ends_with("portable-ruby"))
-        .map(Path::to_path_buf)
-        .into_iter()
-        .collect()
+    if in_prefix {
+        vec![prefix.join("opt"), prefix.join("Cellar")]
+    } else {
+        vec![]
+    }
 }
 
 async fn ruby_for_metadata(name: &str, provision_ruby: bool) -> Result<PathBuf> {
@@ -3087,6 +3097,13 @@ end
             ruby_read_paths(&portable.join("current/bin/ruby"), prefix),
             [portable]
         );
+        for ruby in ["bin/ruby", "Cellar/ruby/3.4.1/bin/ruby"] {
+            assert_eq!(
+                ruby_read_paths(&prefix.join(ruby), prefix),
+                [prefix.join("opt"), prefix.join("Cellar")],
+                "{ruby}"
+            );
+        }
         assert!(ruby_read_paths(Path::new("/usr/bin/ruby"), prefix).is_empty());
     }
 }

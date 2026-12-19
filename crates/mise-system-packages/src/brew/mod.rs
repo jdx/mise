@@ -261,9 +261,7 @@ impl BrewManager {
             warn!("brew: could not plan {name}: {reason}");
         }
         for rf in &closure {
-            if rf.on_request
-                && let Some(from) = rf.moved_from.first()
-            {
+            if let Some(from) = moved_request(rf, &roots) {
                 let to = maintenance::formula_package_name(&rf.formula);
                 // Status looks a formula up by the name the config gives, as
                 // it does for an alias, so a move that renamed it is only
@@ -303,22 +301,27 @@ impl BrewManager {
         // Decide what to pour under the commit lock, after recovery, so that
         // a concurrent rebuild that has not committed is never taken as
         // installed. A prefix that is not set up yet has nothing to wait for.
+        // A receipt that records a moved formula's new tap is written under
+        // the same lock, in a prefix that passed the ownership checks.
         let to_pour = if !opts.dry_run && prefix::can_commit() {
             mise_util::file::run_blocking(|| {
                 let _lock = pour::commit_lock(&QuietReport::new())?;
                 pour::recover_set_aside_kegs()?;
-                formulae_to_pour(&closure, pour::keg_installed)
+                let to_pour = formulae_to_pour(&closure, pour::keg_installed)?;
+                for (name, tap) in kegs_to_retap(&closure, &to_pour, pour::linked_tap) {
+                    pour::retap_linked(name, tap)?;
+                }
+                Ok::<_, eyre::Report>(to_pour)
             })?
         } else {
-            formulae_to_pour(&closure, pour::keg_installed)?
-        };
-        for (name, tap) in kegs_to_retap(&closure, &to_pour, pour::linked_tap) {
+            let to_pour = formulae_to_pour(&closure, pour::keg_installed)?;
             if opts.dry_run {
-                miseprintln!("record {tap} as the tap of the installed {name}");
-            } else {
-                pour::retap_linked(name, tap)?;
+                for (name, tap) in kegs_to_retap(&closure, &to_pour, pour::linked_tap) {
+                    miseprintln!("record {tap} as the tap of the installed {name}");
+                }
             }
-        }
+            to_pour
+        };
         if to_pour.is_empty() {
             if unplanned.is_empty() {
                 info!("brew: all formulae already poured");
@@ -348,7 +351,9 @@ impl BrewManager {
                 } else {
                     "dependency"
                 };
-                let origin = match rf.moved_from.first() {
+                let moved_from =
+                    moved_request(rf, &roots).or(rf.moved_from.first().map(String::as_str));
+                let origin = match moved_from {
                     Some(from) => format!("{origin}, moved from {from}"),
                     None => origin.to_string(),
                 };
@@ -771,6 +776,24 @@ fn same_tap(a: &str, b: &str) -> bool {
     spelled(a) == spelled(b)
 }
 
+/// The name in `roots` (the requested formulae) that a tap moved to `rf`
+/// (`tap_migrations.json`). A dependency can name it by another old name,
+/// so the request is matched rather than taking the first one recorded.
+fn moved_request<'a>(rf: &resolve::ResolvedFormula, roots: &'a [String]) -> Option<&'a str> {
+    if !rf.on_request {
+        return None;
+    }
+    roots
+        .iter()
+        .find(|root| {
+            let root = resolve::tap_spelling(root);
+            rf.moved_from
+                .iter()
+                .any(|from| resolve::tap_spelling(from) == root)
+        })
+        .map(String::as_str)
+}
+
 /// The moved formulae in `closure` whose linked keg is the version the new
 /// tap resolved but whose receipt names the tap they moved from, with the tap
 /// to record. Like `brew`'s migrator, mise then records the new tap in the
@@ -947,6 +970,29 @@ mod tests {
                 installed: "1.0_1".to_string()
             }
         );
+    }
+
+    #[test]
+    fn the_move_warning_names_the_request() {
+        let mut moved = resolved_with_requirements("helper-ng", &[]);
+        moved.formula.tap = Some("new/tools".to_string());
+        // a dependency's spelling was recorded first
+        moved.moved_from = vec![
+            "dep/tools/helper".to_string(),
+            "old/tools/helper".to_string(),
+        ];
+        let roots = ["Old/homebrew-Tools/helper".to_string()];
+        assert_eq!(
+            moved_request(&moved, &roots),
+            Some("Old/homebrew-Tools/helper")
+        );
+        // asked for by its new name: no move to warn about
+        assert_eq!(
+            moved_request(&moved, &["new/tools/helper-ng".to_string()]),
+            None
+        );
+        moved.on_request = false;
+        assert_eq!(moved_request(&moved, &roots), None);
     }
 
     #[test]
