@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::host::Config;
 use crate::resources::{ResourceAction, ResourceId, ResourcePlan};
+use crate::subordinate_ids::{self, IdRange};
 
 pub use mise_bootstrap::AccountState;
 pub use mise_config::accounts::{GroupTomlConfig, UserTomlConfig};
@@ -69,6 +70,9 @@ pub struct UserRequest {
     pub move_home: bool,
     pub remove_home: bool,
     pub hidden: Option<bool>,
+    /// Declared `subuids` and `subgids`, with what `/etc/subuid` and
+    /// `/etc/subgid` hold for the user now. Linux only.
+    pub subordinate_ids: Vec<subordinate_ids::Declared>,
     /// GID of `group`: its declared or current GID when bootstrap manages it,
     /// otherwise the existing group's. macOS stores the number on the user.
     primary_gid: Option<u32>,
@@ -150,6 +154,8 @@ enum AccountAction {
         create_home: bool,
         primary_gid: Option<u32>,
         hidden: Option<bool>,
+        #[serde(default)]
+        subordinate_ids: Vec<(subordinate_ids::Kind, IdRange)>,
     },
     UpdateUser {
         name: String,
@@ -163,6 +169,8 @@ enum AccountAction {
         move_home: bool,
         primary_gid: Option<u32>,
         hidden: Option<bool>,
+        #[serde(default)]
+        subordinate_ids: Vec<(subordinate_ids::Kind, IdRange)>,
     },
     RemoveUser {
         name: String,
@@ -186,6 +194,12 @@ enum AccountStep {
     /// Create a macOS home directory owned by the new user. `useradd` does
     /// this itself on Linux.
     CreateHome { path: PathBuf, uid: u32, gid: u32 },
+    /// Leave each declared range as the user's only one in `/etc/subuid` or
+    /// `/etc/subgid`, through `usermod`. Linux only.
+    SubordinateIds {
+        user: String,
+        ranges: Vec<(subordinate_ids::Kind, IdRange)>,
+    },
 }
 
 /// What the macOS helper reads from Directory Services before it removes an
@@ -526,6 +540,7 @@ impl UserRequest {
             move_home: false,
             remove_home: false,
             hidden: None,
+            subordinate_ids: vec![],
             primary_gid: None,
             nonlocal_groups: vec![],
             platform: Platform::current(),
@@ -552,7 +567,9 @@ impl UserRequest {
                 || config.system
                 || config.create_home.is_some()
                 || config.move_home
-                || config.hidden.is_some())
+                || config.hidden.is_some()
+                || config.subuids.is_some()
+                || config.subgids.is_some())
         {
             bail!("absent bootstrap user '{name}' may only set state and remove_home");
         }
@@ -608,6 +625,30 @@ impl UserRequest {
             Platform::Linux => !config.system,
             Platform::Macos => config.home.is_some(),
         });
+        let uid = match &inspection {
+            UserInspection::Present { uid, .. } => Some(*uid),
+            _ => None,
+        };
+        let mut declared_ids = vec![];
+        for (kind, range) in [
+            (subordinate_ids::Kind::Uid, config.subuids),
+            (subordinate_ids::Kind::Gid, config.subgids),
+        ] {
+            let Some(range) = range else {
+                continue;
+            };
+            let desired = subordinate_ids::validate(&name, kind, range)?;
+            declared_ids.push(subordinate_ids::Declared {
+                kind,
+                desired,
+                inspection: subordinate_ids::Inspection::new(
+                    &subordinate_ids::read(kind)?,
+                    &name,
+                    uid,
+                    desired,
+                ),
+            });
+        }
         Ok(Self {
             name,
             state: config.state,
@@ -623,6 +664,7 @@ impl UserRequest {
             move_home: config.move_home,
             remove_home: config.remove_home,
             hidden: config.hidden,
+            subordinate_ids: declared_ids,
             primary_gid: None,
             nonlocal_groups: vec![],
             platform,
@@ -669,7 +711,15 @@ impl UserRequest {
                 ResourcePlan::new(id, "absent", desired, ResourceAction::Noop)
             }
             (UserInspection::Missing, AccountState::Present) => {
-                ResourcePlan::new(id, "absent", desired, ResourceAction::Create)
+                match self.subordinate_id_conflicts() {
+                    Some(conflicts) => ResourcePlan::new(
+                        id,
+                        format!("absent; {conflicts}"),
+                        desired,
+                        ResourceAction::Unknown,
+                    ),
+                    None => ResourcePlan::new(id, "absent", desired, ResourceAction::Create),
+                }
             }
             (UserInspection::Present { uid, .. }, AccountState::Absent)
                 if *uid == 0 || *uid == invoking_uid() =>
@@ -724,7 +774,11 @@ impl UserRequest {
                         .comment
                         .as_ref()
                         .is_none_or(|desired| desired == comment)
-                    && self.hidden.is_none_or(|desired| desired == *hidden);
+                    && self.hidden.is_none_or(|desired| desired == *hidden)
+                    && self
+                        .subordinate_ids
+                        .iter()
+                        .all(subordinate_ids::Declared::converged);
                 // macOS has no usermod to re-own a user's files under a new
                 // UID, so mise never renumbers an existing macOS user.
                 let renumber_on_macos = self.platform == Platform::Macos
@@ -739,6 +793,23 @@ impl UserRequest {
                 let mut current = describe_user(*uid, primary_group, groups, home, shell, comment);
                 if self.platform == Platform::Macos {
                     current.push_str(&format!("; hidden {hidden}"));
+                }
+                for declared in &self.subordinate_ids {
+                    current.push_str(&format!(
+                        "; {} {}",
+                        declared.kind.key(),
+                        declared.inspection.describe()
+                    ));
+                }
+                if let Some(conflicts) = self.subordinate_id_conflicts() {
+                    current.push_str(&format!("; {conflicts}"));
+                    return ResourcePlan::new(id, current, desired, ResourceAction::Unknown);
+                }
+                if action == ResourceAction::Update && self.replaces_subordinate_ids() {
+                    current.push_str(&format!(
+                        "; changing its sub-IDs needs `podman system migrate` as {}",
+                        self.name
+                    ));
                 }
                 ResourcePlan::new(id, current, desired, action)
             }
@@ -760,6 +831,35 @@ impl UserRequest {
                 ResourceAction::Unknown,
             ),
         }
+    }
+
+    /// Declared sub-ID ranges that overlap another owner's, joined for a
+    /// plan.
+    fn subordinate_id_conflicts(&self) -> Option<String> {
+        let conflicts = self
+            .subordinate_ids
+            .iter()
+            .filter_map(subordinate_ids::Declared::conflict)
+            .collect::<Vec<_>>();
+        (!conflicts.is_empty()).then(|| conflicts.join("; "))
+    }
+
+    /// Whether applying replaces sub-ID ranges an existing user already has.
+    /// Rootless container storage made under the old ranges keeps them until
+    /// `podman system migrate`, which mise leaves to the user.
+    pub fn replaces_subordinate_ids(&self) -> bool {
+        matches!(self.inspection, UserInspection::Present { .. })
+            && self
+                .subordinate_ids
+                .iter()
+                .any(|declared| !declared.converged() && !declared.inspection.own.is_empty())
+    }
+
+    fn declared_subordinate_ids(&self) -> Vec<(subordinate_ids::Kind, IdRange)> {
+        self.subordinate_ids
+            .iter()
+            .map(|declared| (declared.kind, declared.desired))
+            .collect()
     }
 
     pub(crate) fn current_primary_group(&self) -> Option<&str> {
@@ -809,6 +909,9 @@ impl UserRequest {
         if let Some(hidden) = self.hidden {
             parts.push(format!("hidden {hidden}"));
         }
+        for declared in &self.subordinate_ids {
+            parts.push(format!("{} {}", declared.kind.key(), declared.desired));
+        }
         parts.join("; ")
     }
 
@@ -838,6 +941,7 @@ impl UserRequest {
                 create_home: self.create_home,
                 primary_gid: self.primary_gid,
                 hidden: self.hidden,
+                subordinate_ids: self.declared_subordinate_ids(),
             })),
             ResourceAction::Update => Ok(Some(AccountAction::UpdateUser {
                 name: self.name.clone(),
@@ -854,6 +958,7 @@ impl UserRequest {
                 move_home: self.move_home,
                 primary_gid: self.primary_gid,
                 hidden: self.hidden,
+                subordinate_ids: self.declared_subordinate_ids(),
             })),
             ResourceAction::Remove => Ok(Some(AccountAction::RemoveUser {
                 name: self.name.clone(),
@@ -909,6 +1014,16 @@ fn validate_user_for_platform(
             if config.create_home == Some(true) && config.home.is_none() {
                 bail!("bootstrap user '{name}' sets create_home without home");
             }
+            for (set, field) in [
+                (config.subuids.is_some(), "subuids"),
+                (config.subgids.is_some(), "subgids"),
+            ] {
+                if set {
+                    bail!(
+                        "bootstrap user '{name}' sets {field}, which only applies on Linux: macOS has no /etc/subuid or /etc/subgid"
+                    );
+                }
+            }
         }
     }
     Ok(())
@@ -943,6 +1058,28 @@ fn validate_requests(groups: &[GroupRequest], users: &[UserRequest]) -> Result<(
                 "bootstrap users '{other}' and '{}' both declare uid {uid}",
                 user.name
             );
+        }
+    }
+    let present = users
+        .iter()
+        .filter(|user| user.state == AccountState::Present)
+        .collect::<Vec<_>>();
+    for (i, user) in present.iter().enumerate() {
+        for other in &present[i + 1..] {
+            for mine in &user.subordinate_ids {
+                if let Some(theirs) = other.subordinate_ids.iter().find(|theirs| {
+                    theirs.kind == mine.kind && theirs.desired.overlaps(mine.desired)
+                }) {
+                    bail!(
+                        "bootstrap users '{}' and '{}' declare overlapping {}: {} and {}",
+                        user.name,
+                        other.name,
+                        mine.kind.key(),
+                        mine.desired,
+                        theirs.desired
+                    );
+                }
+            }
         }
     }
     let managed_groups = groups
@@ -1260,6 +1397,16 @@ pub fn apply(requests: &AccountRequests, dry_run: bool, yes: bool) -> Result<boo
         &input,
     )?;
     info!("accounts: applied changes");
+    for user in requests
+        .users
+        .iter()
+        .filter(|user| user.replaces_subordinate_ids())
+    {
+        warn!(
+            "user {name}'s sub-UIDs or sub-GIDs changed; rootless container storage made under the old ranges needs `podman system migrate` as {name}, and images or containers may need `podman system reset`",
+            name = user.name
+        );
+    }
     Ok(true)
 }
 
@@ -1300,7 +1447,10 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
         .actions
         .into_iter()
         .try_for_each(|action| match plan.platform {
-            Platform::Linux => action.linux_step().run(),
+            Platform::Linux => action
+                .linux_steps()
+                .into_iter()
+                .try_for_each(AccountStep::run),
             Platform::Macos => {
                 let mut wrote_record = false;
                 let mut new_home = None;
@@ -1358,6 +1508,29 @@ impl AccountAction {
         }
     }
 
+    /// The shadow-utils commands for this action: the account command, then
+    /// for a user with `subuids` or `subgids`, the step that sets them, which
+    /// must follow `useradd` since that may give a new user default ranges.
+    fn linux_steps(self) -> Vec<AccountStep> {
+        let ranges = match &self {
+            Self::CreateUser {
+                name,
+                subordinate_ids,
+                ..
+            }
+            | Self::UpdateUser {
+                name,
+                subordinate_ids,
+                ..
+            } if !subordinate_ids.is_empty() => Some(AccountStep::SubordinateIds {
+                user: name.clone(),
+                ranges: subordinate_ids.clone(),
+            }),
+            _ => None,
+        };
+        std::iter::once(self.linux_step()).chain(ranges).collect()
+    }
+
     fn linux_step(self) -> AccountStep {
         let (program, args) = match self {
             Self::CreateGroup { name, gid, system } => {
@@ -1387,6 +1560,7 @@ impl AccountAction {
                 create_home,
                 primary_gid: _,
                 hidden: _,
+                subordinate_ids: _,
             } => {
                 let mut args = vec![];
                 if system {
@@ -1431,6 +1605,7 @@ impl AccountAction {
                 move_home,
                 primary_gid: _,
                 hidden: _,
+                subordinate_ids: _,
             } => {
                 let mut args = vec![];
                 if let Some(uid) = uid {
@@ -1518,6 +1693,8 @@ impl AccountAction {
                 primary_gid,
                 hidden,
                 system: _,
+                // Planning refuses sub-IDs on macOS.
+                subordinate_ids: _,
             } => {
                 let uid = uid.ok_or_else(|| eyre!("bootstrap user '{name}' needs uid on macOS"))?;
                 let gid = primary_gid
@@ -1590,6 +1767,7 @@ impl AccountAction {
                 uid,
                 exclusive_groups: _,
                 move_home: _,
+                subordinate_ids: _,
             } => {
                 let gid = primary_gid
                     .ok_or_else(|| eyre!("cannot find the GID of group '{group}' for '{name}'"))?;
@@ -1772,6 +1950,14 @@ impl AccountStep {
         match self {
             Self::Run { program, args } => format!("{program} {}", args.join(" ")),
             Self::CreateHome { path, .. } => format!("creating home {}", path.display()),
+            Self::SubordinateIds { user, ranges } => format!(
+                "setting {} for {user}",
+                ranges
+                    .iter()
+                    .map(|(kind, range)| format!("{} {range}", kind.key()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         }
     }
 
@@ -1785,6 +1971,10 @@ impl AccountStep {
         match self {
             Self::Run { program, args } => run_account_command(program, &args).map(|()| None),
             Self::CreateHome { path, uid, gid } => create_home(&path, uid, gid),
+            Self::SubordinateIds { user, ranges } => {
+                subordinate_ids::apply(&user, &ranges, &|args| run_account_command("usermod", args))
+                    .map(|()| None)
+            }
         }
     }
 }
@@ -2035,11 +2225,34 @@ mod tests {
             move_home: false,
             remove_home: false,
             hidden: None,
+            subordinate_ids: vec![],
             primary_gid: None,
             nonlocal_groups: vec![],
             platform,
             inspection,
         }
+    }
+
+    const RANGE: IdRange = IdRange {
+        start: 1000000,
+        count: 2097152,
+    };
+
+    /// A user that declares `RANGE` as its sub-UIDs, with `subuid` as the
+    /// contents of /etc/subuid.
+    fn user_with_subuids(inspection: UserInspection, subuid: &str) -> UserRequest {
+        let mut request = user(Platform::Linux, inspection);
+        request.subordinate_ids = vec![subordinate_ids::Declared {
+            kind: subordinate_ids::Kind::Uid,
+            desired: RANGE,
+            inspection: subordinate_ids::Inspection::new(
+                &subordinate_ids::parse(subuid),
+                "example",
+                Some(1500),
+                RANGE,
+            ),
+        }];
+        request
     }
 
     fn present_user(uid: u32, groups: &[&str]) -> UserInspection {
@@ -2195,6 +2408,20 @@ mod tests {
             },
             UserTomlConfig {
                 create_home: Some(true),
+                ..Default::default()
+            },
+            UserTomlConfig {
+                subuids: Some(subordinate_ids::SubordinateIdRange {
+                    start: 100000,
+                    count: 65536,
+                }),
+                ..Default::default()
+            },
+            UserTomlConfig {
+                subgids: Some(subordinate_ids::SubordinateIdRange {
+                    start: 100000,
+                    count: 65536,
+                }),
                 ..Default::default()
             },
         ] {
@@ -2558,6 +2785,120 @@ mod tests {
             .unwrap(),
             vec![run("dscl", &[".", "-delete", "/Groups/example"])]
         );
+    }
+
+    #[test]
+    fn subordinate_ids_drift_shows_in_the_plan() {
+        let converged = user_with_subuids(present_user(1500, &[]), "example:1000000:2097152\n");
+        let plan = converged.plan();
+        assert_eq!(plan.action, ResourceAction::Noop, "{plan:?}");
+        assert!(
+            plan.current.ends_with("; subuids 1000000-3097151"),
+            "{plan:?}"
+        );
+        assert!(
+            plan.desired.ends_with("; subuids 1000000-3097151"),
+            "{plan:?}"
+        );
+
+        // useradd's default range is replaced, and the plan says that
+        // existing container storage then needs a migrate.
+        let default = user_with_subuids(present_user(1500, &[]), "example:100000:65536\n");
+        let plan = default.plan();
+        assert_eq!(plan.action, ResourceAction::Update, "{plan:?}");
+        assert!(
+            plan.current.ends_with(
+                "; subuids 100000-165535; changing its sub-IDs needs `podman system migrate` as example"
+            ),
+            "{plan:?}"
+        );
+        assert!(default.replaces_subordinate_ids());
+
+        // A second range is drift too, and a missing one needs no migrate.
+        let extra = user_with_subuids(
+            present_user(1500, &[]),
+            "example:1000000:2097152\n1500:5000000:10\n",
+        );
+        assert_eq!(extra.plan().action, ResourceAction::Update);
+        let none = user_with_subuids(present_user(1500, &[]), "");
+        assert_eq!(none.plan().action, ResourceAction::Update);
+        assert!(!none.plan().current.contains("podman"));
+        assert!(!none.replaces_subordinate_ids());
+
+        let new = user_with_subuids(UserInspection::Missing, "other:1:10\n");
+        assert_eq!(new.plan().action, ResourceAction::Create);
+        assert!(!new.replaces_subordinate_ids());
+    }
+
+    #[test]
+    fn subordinate_ids_overlapping_another_owner_are_unknown() {
+        for inspection in [present_user(1500, &[]), UserInspection::Missing] {
+            let request = user_with_subuids(inspection, "alice:3000000:65536\n");
+            let plan = request.plan();
+            assert_eq!(plan.action, ResourceAction::Unknown, "{plan:?}");
+            assert!(
+                plan.current.ends_with(
+                    "subuids 1000000-3097151 overlaps alice's range 3000000-3065535 in /etc/subuid"
+                ),
+                "{plan:?}"
+            );
+            assert!(request.action().is_err());
+        }
+    }
+
+    #[test]
+    fn subordinate_ids_follow_the_account_command() {
+        let request = user_with_subuids(UserInspection::Missing, "");
+        let ranges = vec![(subordinate_ids::Kind::Uid, RANGE)];
+        let steps = request.action().unwrap().unwrap().linux_steps();
+        assert_eq!(
+            steps,
+            vec![
+                run(
+                    "useradd",
+                    &["--gid", "example", "--no-create-home", "example"]
+                ),
+                AccountStep::SubordinateIds {
+                    user: "example".to_string(),
+                    ranges: ranges.clone(),
+                },
+            ]
+        );
+        let request = user_with_subuids(present_user(1500, &[]), "example:100000:65536\n");
+        let steps = request.action().unwrap().unwrap().linux_steps();
+        assert_eq!(
+            steps,
+            vec![
+                run("usermod", &["--gid", "example", "example"]),
+                AccountStep::SubordinateIds {
+                    user: "example".to_string(),
+                    ranges,
+                },
+            ]
+        );
+        // A user without sub-IDs gets only its command.
+        let plain = user(Platform::Linux, UserInspection::Missing);
+        assert_eq!(plain.action().unwrap().unwrap().linux_steps().len(), 1);
+    }
+
+    #[test]
+    fn rejects_two_users_with_overlapping_subordinate_ids() {
+        let first = user_with_subuids(UserInspection::Missing, "");
+        let mut second = user_with_subuids(UserInspection::Missing, "");
+        second.name = "second".to_string();
+        second.subordinate_ids[0].desired = IdRange {
+            start: 3097151,
+            count: 10,
+        };
+        let error = validate_requests(&[], &[first.clone(), second.clone()]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "bootstrap users 'example' and 'second' declare overlapping subuids: 1000000-3097151 and 3097151-3097160"
+        );
+        // Different kinds may share numbers, as useradd's defaults do.
+        second.subordinate_ids[0].kind = subordinate_ids::Kind::Gid;
+        let groups = [group(Platform::Linux, None, GroupInspection::Missing)];
+        assert!(validate_requests(&groups, &[first, second]).is_ok());
     }
 
     #[test]

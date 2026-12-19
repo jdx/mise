@@ -11975,6 +11975,46 @@
               "hidden": {
                 "type": "boolean",
                 "description": "hide the user from the macOS login window and user lists (IsHidden); macOS only"
+              },
+              "subuids": {
+                "type": "object",
+                "description": "the user's only sub-UID range in /etc/subuid, for rootless containers; Linux only",
+                "additionalProperties": false,
+                "properties": {
+                  "start": {
+                    "type": "integer",
+                    "description": "first ID of the range",
+                    "maximum": 4294967294,
+                    "minimum": 0
+                  },
+                  "count": {
+                    "type": "integer",
+                    "description": "number of IDs in the range",
+                    "maximum": 4294967294,
+                    "minimum": 1
+                  }
+                },
+                "required": ["start", "count"]
+              },
+              "subgids": {
+                "type": "object",
+                "description": "the user's only sub-GID range in /etc/subgid, for rootless containers; Linux only",
+                "additionalProperties": false,
+                "properties": {
+                  "start": {
+                    "type": "integer",
+                    "description": "first ID of the range",
+                    "maximum": 4294967294,
+                    "minimum": 0
+                  },
+                  "count": {
+                    "type": "integer",
+                    "description": "number of IDs in the range",
+                    "maximum": 4294967294,
+                    "minimum": 1
+                  }
+                },
+                "required": ["start", "count"]
               }
             },
             "allOf": [
@@ -11998,6 +12038,8 @@
                     "comment": false,
                     "create_home": false,
                     "hidden": false,
+                    "subuids": false,
+                    "subgids": false,
                     "exclusive_groups": {
                       "const": false
                     },

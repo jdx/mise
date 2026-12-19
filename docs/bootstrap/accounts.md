@@ -80,6 +80,45 @@ config.
 - mise does not change the UID 0 user or the GID 0 group. One that differs from
   its declaration is reported as `unknown`, and apply fails.
 
+## Sub-UIDs and sub-GIDs
+
+Rootless containers, such as Podman's, map a range of host IDs into each
+container. `/etc/subuid` and `/etc/subgid` list the ranges each user may use.
+`useradd` gives a new user 65536 IDs, enough for one container's user
+namespace, but too few for Podman's `--userns=auto`, which gives each container
+its own range. On Linux, `subuids` and `subgids` declare a user's range:
+
+```toml
+[bootstrap.groups.e2e]
+
+[bootstrap.users.e2e]
+group = "e2e"
+# IDs 1000000 through 3097151: 32 containers of 65536 IDs each
+subuids = { start = 1000000, count = 2097152 }
+subgids = { start = 1000000, count = 2097152 }
+```
+
+- The declared range becomes the user's only range in that file. mise removes
+  the user's other lines, including the range `useradd` just gave a new user,
+  because the kernel refuses a container ID map that spans two ranges.
+- A range that overlaps another user's line in the file is reported as
+  `unknown`, and apply fails. Two declared users cannot have overlapping ranges
+  of the same kind.
+- mise changes the files only through `usermod --del-subuids`, `--add-subuids`,
+  `--del-subgids`, and `--add-subgids`, which lock them and rewrite them
+  atomically. It checks again right before writing that no other user holds the
+  range. Lines that name the user's numeric UID rather than its name are counted
+  as the user's, but `usermod` cannot delete them; apply then fails, naming
+  them.
+- `mise bootstrap status` and `mise bootstrap plan` show the user's current
+  ranges next to the declared ones.
+- Podman keeps the ID mapping it started with. After mise changes the range of
+  a user that already had one, the plan and apply say so: run
+  `podman system migrate` as that user, and `podman system reset` if its
+  existing images or containers no longer start. mise runs neither.
+
+`subuids` and `subgids` work only on Linux; on macOS they fail.
+
 ## How configs combine
 
 When several config files declare the same user or group, the most local
@@ -147,6 +186,8 @@ User fields:
 | `state`            | `"present"`                             | `"absent"` removes the user; it then takes only `remove_home`             |
 | `remove_home`      | `false`                                 | With `state = "absent"`, also delete the home directory and mail spool    |
 | `hidden`           | Not managed                             | macOS only: hide the user from the login window and user lists            |
+| `subuids`          | Not managed                             | Linux only: the user's only `/etc/subuid` range, as `{ start, count }`    |
+| `subgids`          | Not managed                             | Linux only: the user's only `/etc/subgid` range, as `{ start, count }`    |
 
 Group fields:
 
@@ -232,8 +273,8 @@ Some fields work differently on macOS:
   accounts at the same time.
 - Removing a user also takes it out of every group that lists it. Removing a
   group fails while it is still a user's primary group.
-- `system`, `exclusive_groups`, `move_home`, and `remove_home` fail on macOS
-  rather than being ignored. `hidden` fails on Linux.
+- `system`, `exclusive_groups`, `move_home`, `remove_home`, `subuids`, and
+  `subgids` fail on macOS rather than being ignored. `hidden` fails on Linux.
 
 ## On Windows
 
