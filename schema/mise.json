@@ -2567,6 +2567,39 @@
             }
           }
         },
+        "http": {
+          "type": "object",
+          "unevaluatedProperties": false,
+          "properties": {
+            "credentials": {
+              "description": "Credentials mise sends to specific hosts, from a command or a Git credential helper run at request time.",
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "command": {
+                    "type": "string",
+                    "description": "Shell command that prints the secret on stdout."
+                  },
+                  "git_credentials": {
+                    "type": "boolean",
+                    "description": "Ask `git credential fill` for the host."
+                  },
+                  "scheme": {
+                    "type": "string",
+                    "enum": ["bearer", "basic"],
+                    "description": "How to send the secret: `Authorization: Bearer` or HTTP Basic."
+                  },
+                  "username": {
+                    "type": "string",
+                    "description": "With `scheme = \"basic\"`, the user name; `command` then prints only the password."
+                  }
+                }
+              }
+            }
+          }
+        },
         "http_download_timeout": {
           "default": "30m",
           "description": "Total time allowed to download one file, including retries.",
@@ -13013,7 +13046,7 @@
             "properties": {
               "tools": {
                 "type": "array",
-                "description": "globs of the tools this group upgrades, as named in [tools]",
+                "description": "globs of the tools this group upgrades, as named in [tools]; a tool goes to the first group with bump or pin that matches it and to the first without, and the one with bump then only changes its requirement",
                 "items": {
                   "type": "string"
                 }
@@ -13069,6 +13102,20 @@
               "exclude_paths": {
                 "type": "array",
                 "description": "project-relative files or directories the docker provider skips",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "exclude_packages": {
+                "type": "array",
+                "description": "GitHub Actions and Docker images this group leaves as they are, named as `mise deps upgrade --exclude-package` takes them (an action, reusable workflow, image, or image:tag); they do not go to a later group, and an excluded action is left alone by every group in the same directory",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "source_urls": {
+                "type": "array",
+                "description": "globs of the source repository URLs this group's packages come from, such as \"https://github.com/jdx/*\"; a package must match one as well as its provider's globs. Only cargo packages have one, read from each crate's `repository` with `cargo metadata`",
                 "items": {
                   "type": "string"
                 }

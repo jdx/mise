@@ -11,7 +11,7 @@ groups that split `mise upgrade --pr` into one pull request each.
 - `upgrade_prs.branch_prefix` (`string`): what each group's branch name starts with; the group's name follows it. Default: `"mise/upgrade-"`.
 - `upgrade_prs.groups` (`table`): the groups, each opening its own pull request on the branch named after it.
 - `upgrade_prs.groups.<key>` (`table`): one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, github-actions, docker, or a `[deps.<name>.upgrade]` provider) and lists globs of the package names it takes.
-- `upgrade_prs.groups.<key>.tools` (`string[]`): globs of the tools this group upgrades, as named in [tools].
+- `upgrade_prs.groups.<key>.tools` (`string[]`): globs of the tools this group upgrades, as named in [tools]; a tool goes to the first group with bump or pin that matches it and to the first without, and the one with bump then only changes its requirement.
 - `upgrade_prs.groups.<key>.exclude_tools` (`string[]`): globs of tools this group leaves to a later group.
 - `upgrade_prs.groups.<key>.bump` (`boolean`): upgrade past the configured ranges and write the new versions, as `mise upgrade --bump` and `mise deps upgrade --bump` do. Default: `false`.
 - `upgrade_prs.groups.<key>.pin` (`boolean`): write the exact version each tool resolves to, as `mise upgrade --bump --pin` does; implies bump for tools. Default: `false`.
@@ -20,6 +20,8 @@ groups that split `mise upgrade --pr` into one pull request each.
 - `upgrade_prs.groups.<key>.minimum_release_age` (`string`): only upgrade to releases older than this duration (7d) or published before this date; overrides upgrade_prs.minimum_release_age.
 - `upgrade_prs.groups.<key>.age_exclude` (`string[]`): packages exempt from minimum_release_age: crates, GitHub Actions repositories or Docker images.
 - `upgrade_prs.groups.<key>.exclude_paths` (`string[]`): project-relative files or directories the docker provider skips.
+- `upgrade_prs.groups.<key>.exclude_packages` (`string[]`): GitHub Actions and Docker images this group leaves as they are, named as `mise deps upgrade --exclude-package` takes them (an action, reusable workflow, image, or image:tag); they do not go to a later group, and an excluded action is left alone by every group in the same directory.
+- `upgrade_prs.groups.<key>.source_urls` (`string[]`): globs of the source repository URLs this group's packages come from, such as "https://github.com/jdx/*"; a package must match one as well as its provider's globs. Only cargo packages have one, read from each crate's `repository` with `cargo metadata`.
 - `upgrade_prs.groups.<key>.verify` (`string`): a task to run after upgrading; the group opens no pull request if it fails.
 - `upgrade_prs.groups.<key>.<key>` (`string[]`)
 

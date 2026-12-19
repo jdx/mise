@@ -9230,7 +9230,7 @@ Also check installed tools that the current config does not request
 
 By default, `mise outdated` checks only tools that come from the current config.
 .TP
-\fB\-\-global\fR
+\fB\-g, \-\-global\fR
 Only check tools defined in the global config
 
 Reports the requests in the global and system config (~/.config/mise/config.toml, /etc/mise/config.toml), even where a project config or a `MISE_<TOOL>_VERSION` environment variable sets its own version of the tool: what `mise upgrade \-\-global` would install.
@@ -10237,7 +10237,7 @@ It runs in the worktree's copy of the directory mise was started from (not a tas
 \fB\-\-all\fR
 Open the task picker with tasks from every project in the monorepo
 .TP
-\fB\-\-global\fR
+\fB\-g, \-\-global\fR
 Use only the global tasks
 
 A task you name is looked up among the global tasks, so it runs even when the project has a task of the same name. With no task name, opens the task picker.
@@ -13525,7 +13525,7 @@ Use it in scripts that check whether tools need upgrading.
 \fB\-\-inactive\fR
 Also upgrade installed tools that the current config does not request
 .TP
-\fB\-\-global\fR
+\fB\-g, \-\-global\fR
 Only upgrade tools defined in the global config
 
 Upgrades the requests in the global and system config (~/.config/mise/config.toml, /etc/mise/config.toml), even where a project config or a `MISE_<TOOL>_VERSION` environment variable sets its own version of the tool. It runs as if from outside any project, so project config, lockfiles, and `[env]` are neither read nor changed. Tools that update themselves, such as coding agents, run this instead of their own updater; see https://mise.jdx.dev/dev\-tools/self\-updating\-tools.html

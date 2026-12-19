@@ -6363,7 +6363,7 @@ By default, `mise outdated` checks only tools that come from the current config.
 """#
         conflicts "--local" "--no-global"
     }
-    flag --global help="Only check tools defined in the global config" {
+    flag "-g --global" help="Only check tools defined in the global config" {
         long_help #"""
 Only check tools defined in the global config
 
@@ -7022,7 +7022,7 @@ It runs in the worktree's copy of the directory mise was started from (not a tas
         arg <CMD>
     }
     flag --all help="Open the task picker with tasks from every project in the monorepo" conflicts=--affected
-    flag --global help="Use only the global tasks" {
+    flag "-g --global" help="Use only the global tasks" {
         long_help #"""
 Use only the global tasks
 
@@ -8655,7 +8655,7 @@ It runs in the worktree's copy of the directory mise was started from (not a tas
             arg <CMD>
         }
         flag --all help="Open the task picker with tasks from every project in the monorepo" conflicts=--affected
-        flag --global help="Use only the global tasks" {
+        flag "-g --global" help="Use only the global tasks" {
             long_help #"""
 Use only the global tasks
 
@@ -9560,7 +9560,7 @@ Use it in scripts that check whether tools need upgrading.
     flag --inactive help="Also upgrade installed tools that the current config does not request" {
         conflicts "--local" "--no-global"
     }
-    flag --global help="Only upgrade tools defined in the global config" {
+    flag "-g --global" help="Only upgrade tools defined in the global config" {
         long_help #"""
 Only upgrade tools defined in the global config
 
