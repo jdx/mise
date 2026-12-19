@@ -51,7 +51,10 @@ pub(in super::super) fn sandbox_program<R: Read>(
     // Only a definite signed miss reaches a new build. Offline, the local
     // path can only reopen a previously pinned generation.
     let (policy, selection) = local.zip(prepared).ok_or_else(|| {
-        eyre!("{path} is missing from the signed Nix cache. Review the builder before opting in with --build-local")
+        eyre!(
+            "{path} is missing from the signed Nix cache, and {}",
+            super::no_local_builds_reason()
+        )
     })?;
     let lease = Arc::clone(&cache.lease);
     drop(cache);

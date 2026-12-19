@@ -21,15 +21,14 @@ a mise environment, and its locked [packages] are added only with
 never use the flake. mise.lock and flake.lock are separate, and updating
 one never rewrites the other.
 
-By default every input of the shell must be in the signed cache. A shell
-that needs the project's own packages or scripts, which only a local build
-provides, fails and names the missing input. On Linux, --build-local
-substitutes what the cache has and builds the rest in Bubblewrap, running
-the inputs' upstream build scripts with no network. Uncached fixed outputs,
-such as source tarballs, are downloaded over HTTPS and checked against
-their pinned hashes. Review the shell's inputs first. The first run needs
-the network. Later runs, including with MISE_OFFLINE=1, recheck the pinned
-local results without building again.
+Like nix develop, mise installs the inputs the signed cache has and, on
+Linux, builds the rest in Bubblewrap with no network, credentials or home
+directory. The shell derivation itself is never built. mise lists what it
+will download and build first. Uncached fixed outputs, such as source
+tarballs, are downloaded over HTTPS and checked against their pinned
+hashes. Later runs, including offline, verify and reuse the result. Use
+--no-build or nix.local_builds = false to only substitute: a missing input
+then fails and is named.
 
 On Linux, --shell-hook runs the flake's shellHook as Bash code after setup.
 Review it first. It can read project files and stdin, change the
@@ -68,7 +67,7 @@ If you cannot identify it, leave it in place.
 ## Flags
 - **`--large-eval`** — Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply.
 - **`--build-import <DRV^OUTPUT>`** — Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
-- **`--build-local`** — Build the shell's inputs that the signed cache lacks in the sandbox and download uncached fixed outputs by hash (Linux only)
+- **`--no-build`** — Only use the signed cache: fail, naming what is missing, instead of building it. Same as nix.local_builds = false or Nix's --max-jobs 0
 - **`--shell-hook`** — Run the trusted shellHook before this command (Linux only)
 - **`--snapshot`** — Run in a writable copy of the flake source and discard changes on exit
 - **`--with-packages`** — Mount the installed, locked Nix [packages] from this flake's mise.toml read-only for pkg-config and CMake (Linux only, no snapshot or hook)
@@ -100,10 +99,10 @@ Run the reviewed ci hook first on Linux
 mise flake develop --shell-hook '.#ci' -- cc --version
 ```
 
-Build reviewed shell inputs the cache lacks on Linux
+Use only inputs from the signed cache
 
 ```
-mise flake develop --build-local -- cargo test
+mise flake develop --no-build -- cargo test
 ```
 
 <!-- generated reference navigation -->

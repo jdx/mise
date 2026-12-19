@@ -13,15 +13,14 @@ use eyre::Result;
 /// never use the flake. mise.lock and flake.lock are separate, and updating
 /// one never rewrites the other.
 ///
-/// By default every input of the shell must be in the signed cache. A shell
-/// that needs the project's own packages or scripts, which only a local build
-/// provides, fails and names the missing input. On Linux, --build-local
-/// substitutes what the cache has and builds the rest in Bubblewrap, running
-/// the inputs' upstream build scripts with no network. Uncached fixed outputs,
-/// such as source tarballs, are downloaded over HTTPS and checked against
-/// their pinned hashes. Review the shell's inputs first. The first run needs
-/// the network. Later runs, including with MISE_OFFLINE=1, recheck the pinned
-/// local results without building again.
+/// Like nix develop, mise installs the inputs the signed cache has and, on
+/// Linux, builds the rest in Bubblewrap with no network, credentials or home
+/// directory. The shell derivation itself is never built. mise lists what it
+/// will download and build first. Uncached fixed outputs, such as source
+/// tarballs, are downloaded over HTTPS and checked against their pinned
+/// hashes. Later runs, including offline, verify and reuse the result. Use
+/// --no-build or nix.local_builds = false to only substitute: a missing input
+/// then fails and is named.
 ///
 /// On Linux, --shell-hook runs the flake's shellHook as Bash code after setup.
 /// Review it first. It can read project files and stdin, change the
@@ -66,18 +65,18 @@ use eyre::Result;
         help = "Run the reviewed ci hook first on Linux"
     ),
     example(
-        "mise flake develop --build-local -- cargo test",
-        help = "Build reviewed shell inputs the cache lacks on Linux"
+        "mise flake develop --no-build -- cargo test",
+        help = "Use only inputs from the signed cache"
     )
 )]
 pub(super) struct Develop {
     #[usage(flatten)]
     source: super::Source,
 
-    /// Build the shell's inputs that the signed cache lacks in the sandbox and
-    /// download uncached fixed outputs by hash (Linux only)
+    /// Only use the signed cache: fail, naming what is missing, instead of
+    /// building it. Same as nix.local_builds = false or Nix's --max-jobs 0
     #[usage(long)]
-    build_local: bool,
+    no_build: bool,
 
     /// Run the trusted shellHook before this command (Linux only)
     #[usage(long)]
@@ -107,7 +106,7 @@ impl Develop {
                 self.source.into(),
                 self.command,
                 crate::backend::nix_flake::DevelopOptions {
-                    build_local: self.build_local,
+                    build_local: crate::backend::nix_flake::local_builds_enabled(self.no_build),
                     with_packages: self.with_packages,
                     shell_hook: self.shell_hook,
                     snapshot: self.snapshot,
@@ -164,9 +163,9 @@ fn develop_options_require_flags_before_the_command() {
         ]
     );
 
-    let local = parse(&["mise", "flake", "develop", "--build-local", "--", "tool"]);
-    assert!(local.build_local);
-    assert!(!default.build_local);
+    let cached = parse(&["mise", "flake", "develop", "--no-build", "--", "tool"]);
+    assert!(cached.no_build);
+    assert!(!default.no_build);
 
     let copy = parse(&["mise", "flake", "develop", "--snapshot", "--", "tool"]);
     assert!(copy.source.build_import.is_empty());

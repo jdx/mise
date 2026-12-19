@@ -489,7 +489,7 @@ pub(crate) const UNCLASSIFIED: &[(&str, &str)] = &[
     ),
     (
         "flake build",
-        "can run a trusted package builder with --build-local",
+        "can build missing packages in a sandbox unless --no-build",
     ),
     ("flake run", "runs an application selected by a flake"),
     ("mcp", "serves tools that run tasks on request"),

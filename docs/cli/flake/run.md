@@ -10,9 +10,9 @@ description: "[experimental] Run a trusted local flake app"
 
 [experimental] Run a trusted local flake app
 
-Uses the signed Nix cache by default. On Linux, --build-local can
-build a missing app in Bubblewrap. Review the builder and program
-first. By default the app runs with your permissions in the current
+Like mise flake build, installs what the signed Nix cache has and on Linux
+builds a missing app in Bubblewrap, unless --no-build is given. Review the
+program first. By default the app runs with your permissions in the current
 directory. No shell hooks run. Repeat the approvals for offline use.
 
 On macOS, use foreground apps that wait for their workers. A detached
@@ -25,8 +25,8 @@ outlive the launcher. The command returns the launcher's exit status.
 On Linux, --sandbox uses Bubblewrap to present the original /nix/store
 paths inside a private filesystem. The app has no checkout, host
 environment or network access. It inherits standard input and output.
-Combine --sandbox with --build-local to run an approved local build
-under the same restrictions, including during offline replay.
+A locally built app runs under the same restrictions with --sandbox,
+including during offline replay.
 A sandbox error stops the command without retrying it on the host.
 
 ## Arguments
@@ -36,13 +36,12 @@ A sandbox error stops the command without retrying it on the host.
 ## Flags
 - **`--large-eval`** — Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply.
 - **`--build-import <DRV^OUTPUT>`** — Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
-- **`--build-local`** — On Linux, allow the trusted builder to run in Bubblewrap if the signed cache lacks this output. Approve missing build inputs separately. An initial build requires an online lookup. Repeat with MISE_OFFLINE=1 and --build-local to verify and reuse the pinned output without a network.
-- **`--allow-shallow-git <PIN>`** — On Linux, allow one independently verified shallow Git tree with --build-local. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay.
-- **`--public-go-module <MODULE@VERSION>`** — With --build-local, allow this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing --go-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. No redirects or fallback to Go or Git.
+- **`--no-build`** — Only use the signed cache: fail, naming what is missing, instead of building it. Same as nix.local_builds = false or Nix's --max-jobs 0
+- **`--allow-shallow-git <PIN>`** — On Linux, allow local builds to use one independently verified shallow Git tree. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay.
+- **`--public-go-module <MODULE@VERSION>`** — For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing --go-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. No redirects or fallback to Go or Git.
 - **`--public-go-sum <SHA256>`** — With --go-vendor, approve sending ALL module names and versions in the snapshot's root go.sum to proxy.golang.org, including go.mod-only entries. Never use this for private modules. First review every line of go.sum in the selected flake root. From that directory, run sha256sum go.sum and supply its 64 hex digits. Repeat that reviewed digest offline. Do not compute it inline or combine it with --public-go-module.
-- **`--go-vendor <DRV>`** — On Linux, allow vendoring only this exact /nix/store/...-go-modules.drv after a signed cache 404. Requires --build-local, --go-toolchain and either --public-go-module for every version or --public-go-sum. Repeat all approvals for offline reuse.
+- **`--go-vendor <DRV>`** — On Linux, allow vendoring only this exact /nix/store/...-go-modules.drv after a signed cache 404. Requires local builds, --go-toolchain and either --public-go-module for every version or --public-go-sum. Repeat all approvals for offline reuse.
 - **`--go-toolchain <STORE_PATH>`** — Authorize the signed Go store path declared by --go-vendor. Its bin/go runs offline in Bubblewrap against verified module files.
-- **`--build-dependency <DRV>`** — With --build-local, authorize one trusted dependency builder by its full /nix/store/...drv path on a cache 404 for its own output. Repeat for each missing build input and repeat offline. Signed outputs still require every referenced store path in the signed cache.
 - **`--sandbox`** — Run in a temporary directory with the original store paths (Linux only)
 - **`-h --help`** — Print help
 

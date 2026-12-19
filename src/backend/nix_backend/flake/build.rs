@@ -28,20 +28,35 @@ pub(super) struct Local<'a> {
     data: &'a Path,
     go: Option<&'a go::Approvals>,
     trees: Option<&'a mise_pkg_nix_build::ShallowGitSources<'a>>,
-    dependencies: &'a std::collections::BTreeSet<String>,
 }
 
 #[cfg(not(target_os = "linux"))]
 pub(super) type Local<'a> = &'a LocalFlake;
 
-/// Explicit host approvals for one package or app build.
+/// Whether a missing output may be fetched or built locally, as Nix does by
+/// default: Linux only, unless --no-build or `nix.local_builds = false`.
+pub fn local_builds_enabled(no_build: bool) -> bool {
+    cfg!(target_os = "linux") && !no_build && Settings::get().nix.local_builds
+}
+
+/// Why a cache miss cannot fall back to a local build.
+pub(super) fn no_local_builds_reason() -> &'static str {
+    if cfg!(target_os = "linux") {
+        "local builds are disabled by --no-build or nix.local_builds = false"
+    } else {
+        "local builds require Linux"
+    }
+}
+
+/// Host settings and explicit approvals for one package or app build.
 #[derive(Default)]
 pub struct BuildOptions {
+    /// Build what the signed cache lacks in the sandbox and download uncached
+    /// fixed outputs by hash. See [local_builds_enabled].
     pub build_local: bool,
     pub allow_shallow_git: Vec<String>,
     pub public_go_module: Vec<String>,
     pub public_go_sum: Option<String>,
-    pub build_dependency: Vec<String>,
     pub go_vendor: Option<String>,
     pub go_toolchain: Option<String>,
 }
@@ -52,7 +67,7 @@ impl BuildOptions {
         if !self.allow_shallow_git.is_empty() {
             ensure!(
                 enabled,
-                "--allow-shallow-git requires --build-local on Linux"
+                "--allow-shallow-git requires local builds on Linux, without --no-build"
             );
             ensure!(
                 self.public_go_module.is_empty()
@@ -64,11 +79,7 @@ impl BuildOptions {
         }
         ensure!(
             self.public_go_module.is_empty() || enabled,
-            "--public-go-module requires --build-local on Linux"
-        );
-        ensure!(
-            self.build_dependency.is_empty() || enabled,
-            "--build-dependency requires --build-local on Linux"
+            "--public-go-module requires local builds on Linux, without --no-build"
         );
         if let Some(digest) = &self.public_go_sum {
             ensure!(
@@ -83,7 +94,7 @@ impl BuildOptions {
         if self.go_vendor.is_some() || self.go_toolchain.is_some() {
             ensure!(
                 enabled && self.go_vendor.is_some() && self.go_toolchain.is_some(),
-                "--go-vendor and --go-toolchain require each other and --build-local on Linux"
+                "--go-vendor and --go-toolchain require each other and local builds on Linux, without --no-build"
             );
             ensure!(
                 !self.public_go_module.is_empty() || self.public_go_sum.is_some(),
@@ -132,9 +143,6 @@ pub(super) async fn with_selection<T: Send + 'static>(
 ) -> Result<T> {
     options.validate()?;
     let build_local = options.build_local;
-    let dependencies = std::mem::take(&mut options.build_dependency)
-        .into_iter()
-        .collect::<std::collections::BTreeSet<_>>();
     let grants = std::mem::take(&mut options.allow_shallow_git);
     #[cfg(target_os = "linux")]
     let grant_count = grants.len();
@@ -149,7 +157,7 @@ pub(super) async fn with_selection<T: Send + 'static>(
         |_| Ok(()),
         move |selection, _, project, flake, go| {
             #[cfg(not(target_os = "linux"))]
-            let _ = (go, dependencies);
+            let _ = go;
             #[cfg(target_os = "linux")]
             let trees = selection.build_trees(grant_count)?;
             let root = NixRoot::for_project(&project.root)?;
@@ -163,7 +171,6 @@ pub(super) async fn with_selection<T: Send + 'static>(
                     data: &crate::dirs::DATA,
                     go: go.as_ref(),
                     trees: trees.as_ref(),
-                    dependencies: &dependencies,
                 }),
                 #[cfg(not(target_os = "linux"))]
                 build_local.then_some(flake),
@@ -274,7 +281,12 @@ pub(super) fn stage<R: Read>(
     if let Some(path) = path {
         return Ok((dir, path));
     }
-    let policy = local.ok_or_else(|| eyre!("{logical} is missing from the signed Nix cache. On Linux, review the builder before opting in with --build-local"))?;
+    let policy = local.ok_or_else(|| {
+        eyre!(
+            "{logical} is missing from the signed Nix cache, and {}",
+            no_local_builds_reason()
+        )
+    })?;
     #[cfg(target_os = "linux")]
     {
         let report = policy.realize(
@@ -299,7 +311,7 @@ pub(super) fn stage<R: Read>(
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (policy, dir);
-        eyre::bail!("--build-local requires Linux")
+        eyre::bail!("local builds require Linux")
     }
 }
 

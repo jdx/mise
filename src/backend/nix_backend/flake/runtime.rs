@@ -26,6 +26,47 @@ pub(super) fn transport() -> impl FnMut(&str) -> io::Result<Box<dyn Read>> {
     }
 }
 
+/// HTTPS downloads for uncached fixed outputs, such as source tarballs.
+/// mise-pkg checks every body against the derivation's pinned hash before a
+/// builder can use it. No credentials are sent. Refused offline.
+#[cfg(target_os = "linux")]
+pub(super) fn download(url: &str) -> io::Result<Box<dyn Read>> {
+    use crate::config::{Settings, SettingsExt};
+    if Settings::get().offline() {
+        return Err(io::Error::other(format!(
+            "downloading {url} for a local Nix build is disabled in offline mode"
+        )));
+    }
+    let client = mise_tls::build_client(|| {
+        super::super::install::client_builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::limited(5))
+    })
+    .map_err(io::Error::other)?;
+    super::super::install::send(client.get(url))
+}
+
+/// Say what a local plan downloads and builds before anything runs, so a
+/// long build is no surprise.
+#[cfg(target_os = "linux")]
+pub(super) fn announce(plan: &mise_pkg_nix_build::ClosurePlan) {
+    let (fetches, builds) = (plan.fetches(), plan.builds());
+    if fetches.is_empty() && builds.is_empty() {
+        return;
+    }
+    info!(
+        "not in the signed Nix cache: downloading {} by pinned hash and building {} in the sandbox",
+        fetches.len(),
+        builds.len()
+    );
+    for drv in fetches {
+        info!("  download {drv}");
+    }
+    for drv in builds {
+        info!("  build {drv}");
+    }
+}
+
 pub(super) fn private_dir(path: &Path) -> Result<()> {
     match fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => (),

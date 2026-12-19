@@ -19,7 +19,8 @@ mod darwin;
 #[derive(Clone, Copy, Default)]
 pub struct DevelopOptions {
     /// Build inputs the signed cache lacks in the Linux sandbox and download
-    /// uncached fixed outputs, checked against their pinned hashes.
+    /// uncached fixed outputs, checked against their pinned hashes. The CLI
+    /// enables this unless --no-build or nix.local_builds = false.
     pub build_local: bool,
     pub shell_hook: bool,
     pub snapshot: bool,
@@ -36,10 +37,6 @@ pub async fn develop(
     ensure!(
         !options.shell_hook || cfg!(target_os = "linux"),
         "--shell-hook requires Linux"
-    );
-    ensure!(
-        !options.build_local || cfg!(target_os = "linux"),
-        "--build-local requires Linux"
     );
     ensure!(
         args.first()
@@ -97,7 +94,7 @@ pub async fn develop(
             .run(&args, &client, Settings::get().offline(), {
                 let mut transport = runtime::transport();
                 let closure = &resolved.closure;
-                // Without --build-local, a shell needs every input signed.
+                // Without local builds, a shell needs every input signed.
                 // Name the one that is not. A local plan keeps the miss.
                 move |key: &str| {
                     transport(key).map_err(|err| {
@@ -109,7 +106,8 @@ pub async fn develop(
                             .flatten()
                         {
                             Some(what) => io::Error::other(format!(
-                                "{what} is missing from the signed cache. On Linux, review the shell's inputs before opting in with --build-local"
+                                "{what} is missing from the signed cache, and {}",
+                                super::build::no_local_builds_reason()
                             )),
                             None => err,
                         }
@@ -176,24 +174,41 @@ impl Session<'_> {
             let cache = Runtime::open(self.root, &format!("shell:{}", closure.drv_path))?;
             let plan = if let Some(receipt) = cache.read::<DevShellReceipt>()? {
                 receipt.replay(self.snapshot, closure, client, &cache.store)?
-            } else if self.options.build_local {
-                #[cfg(target_os = "linux")]
-                {
-                    self.local_plan(client, offline, &cache.lease, fetch)?
-                }
-                #[cfg(not(target_os = "linux"))]
-                eyre::bail!("--build-local requires Linux")
+            } else if offline && self.options.build_local {
+                // Offline, only an earlier local build can supply the shell.
+                self.local_plan(client, offline, &cache.lease, fetch)?
             } else {
                 ensure!(
                     !offline,
                     "missing signed development shell receipt in offline mode"
                 );
                 check_sandbox().wrap_err("checking development shell sandbox")?;
-                let (plan, receipt) =
-                    self.snapshot
-                        .dev_shell_recorded(closure, client, &cache.store, fetch)?;
-                cache.publish(&receipt)?;
-                plan
+                // Substitute first, as Nix does: a fully signed shell needs
+                // no local pin. Fall back to local builds only after the
+                // signed cache definitely lacks an input.
+                let mut fetch = fetch;
+                let mut missed = false;
+                let signed = self.snapshot.dev_shell_recorded(
+                    closure,
+                    client,
+                    &cache.store,
+                    |key: &str| {
+                        let result = fetch(key);
+                        missed |=
+                            matches!(&result, Err(err) if err.kind() == io::ErrorKind::NotFound);
+                        result
+                    },
+                );
+                match signed {
+                    Ok((plan, receipt)) => {
+                        cache.publish(&receipt)?;
+                        plan
+                    }
+                    Err(_) if missed && self.options.build_local => {
+                        self.local_plan(client, offline, &cache.lease, fetch)?
+                    }
+                    Err(err) => return Err(err.into()),
+                }
             };
             (plan, cache.lease)
         };
@@ -244,6 +259,20 @@ impl Session<'_> {
         #[cfg(target_os = "macos")]
         drop(lease);
         Ok(status)
+    }
+}
+
+// Local builds are only enabled on Linux.
+#[cfg(not(target_os = "linux"))]
+impl Session<'_> {
+    fn local_plan<R: Read>(
+        &self,
+        _: &Client,
+        _: bool,
+        _: &runtime::Lease,
+        _: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<mise_pkg_nix_build::DevShellPlan> {
+        unreachable!("local builds are only enabled on Linux")
     }
 }
 
@@ -298,42 +327,17 @@ impl Session<'_> {
             .snapshot
             .plan_dev_shell_recorded(closure, client, (&store, &builds), fetch)
             .wrap_err("planning local builds for the development shell inputs")?;
-        let plan = recorded.plan();
-        if !plan.builds().is_empty() || !plan.fetches().is_empty() {
-            info!(
-                "building {} and downloading {} development shell inputs missing from the signed cache",
-                plan.builds().len(),
-                plan.fetches().len()
-            );
-        }
+        runtime::announce(recorded.plan());
         let running = lease.before_launch()?;
         // Keep the inputs and blocker on an ambiguous execution failure.
         let work = work.keep();
         let (shell, receipt) = recorded
-            .realize_dev_shell_trusted_with_downloads(closure, download)
+            .realize_dev_shell_trusted_with_downloads(closure, runtime::download)
             .wrap_err("building development shell inputs locally")?;
         running.finish()?;
         entry.publish(&work, &receipt)?;
         Ok(shell)
     }
-}
-
-/// HTTPS downloads for uncached fixed outputs. mise-pkg checks every body
-/// against the derivation's pinned hash before any builder can use it.
-#[cfg(target_os = "linux")]
-fn download(url: &str) -> io::Result<Box<dyn Read>> {
-    if Settings::get().offline() {
-        return Err(io::Error::other(
-            "fixed-output downloads are disabled in offline mode",
-        ));
-    }
-    let client = mise_tls::build_client(|| {
-        super::super::install::client_builder()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::limited(5))
-    })
-    .map_err(io::Error::other)?;
-    super::super::install::send(client.get(url))
 }
 
 #[cfg(all(test, target_os = "linux", target_env = "gnu"))]

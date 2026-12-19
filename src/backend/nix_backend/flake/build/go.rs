@@ -28,7 +28,6 @@ pub(super) struct Approvals {
 
 pub(super) struct Vendor<'a> {
     pub(super) request: GoVendorPackage<'a>,
-    pub(super) key: String,
     pub(super) downloads: Downloads,
 }
 
@@ -105,28 +104,10 @@ impl Approvals {
             return Ok(None);
         };
         let request = GoVendorPackage::new(root, package, drv, toolchain, &self.policy)?;
-        let key = mise_pkg::narinfo_path(&package.0.derivations[drv].outputs["out"])
-            .ok_or_else(|| eyre!("invalid Go vendor output"))?;
         Ok(Some(Vendor {
             request,
-            key,
             downloads: self.downloads(),
         }))
-    }
-
-    // Only the library's unstructured Go fetcher can qualify. A structured
-    // fetchurl may carry identical environment fields but controls its own URL.
-    pub(super) fn approves(&self, drv: &serde_json::Value) -> bool {
-        let (Some(module), Some(version)) = (
-            drv["env"]["goPackagePath"].as_str(),
-            drv["env"]["version"].as_str(),
-        ) else {
-            return false;
-        };
-        drv["structuredAttrs"].is_null()
-            && drv["outputs"]["out"]["method"] == "nar"
-            && drv["outputs"]["out"].get("hash").is_some()
-            && self.versions.contains(&format!("{module}@{version}"))
     }
 
     pub(super) fn downloads(&self) -> Downloads {
@@ -313,13 +294,6 @@ mod tests {
             None,
         )?
         .unwrap();
-        let mut drv = serde_json::json!({
-            "env": {"goPackagePath":"github.com/Org/Repo", "version":"v1.0.0"},
-            "outputs":{"out":{"method":"nar","hash":"pin"}}
-        });
-        assert!(policy.approves(&drv));
-        drv["structuredAttrs"] = serde_json::json!({"urls":["https://example.org"]});
-        assert!(!policy.approves(&drv));
         let mut downloads = policy.downloads();
         let forbidden = |_: &str| -> io::Result<io::Empty> { panic!("unauthorized request") };
         let approved = "https://proxy.golang.org/github.com/!org/!repo/@v/v1.0.0.zip";

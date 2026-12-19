@@ -14,6 +14,9 @@ export MISE_EXPERIMENTAL=1
 MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
 export MISE_NIX_ROOT
 trap 'chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+# Local build pins need a private data directory, even under a
+# group-writable umask.
+chmod 700 "$MISE_DATA_DIR"
 mkdir project empty
 cd project
 # shellcheck source=e2e/fixtures/nix_flake_workflow.sh
@@ -30,9 +33,11 @@ use_flake() {
 }
 
 use_flake
-# A shell input that only a local build can provide is named in the error.
-assert_fail_contains "mise flake develop '.#local' -- proj" "proj"
-assert_fail_contains "mise flake develop '.#local' -- proj" "missing from the signed cache"
+# A shell input that only a local build can provide is built in the
+# sandbox by default. With --no-build it is named in the error instead.
+assert_fail_contains "mise flake develop --no-build '.#local' -- proj" "proj"
+assert_fail_contains "mise flake develop --no-build '.#local' -- proj" "missing from the signed cache"
+assert_contains "mise flake develop '.#local' -- proj" "proj"
 
 # The checkout is untouched: no config, lock, result link, cache or hook.
 assert "git status --porcelain --ignored --untracked-files=all" ""
@@ -45,4 +50,6 @@ assert "mise hook-env -s bash --force | grep -v __MISE_" "$(cd ../empty && mise 
 # Warm runs need no network. Any connection attempt fails at the proxy.
 export MISE_OFFLINE=1 HTTPS_PROXY=http://127.0.0.1:1 HTTP_PROXY=http://127.0.0.1:1 NO_PROXY=''
 use_flake
+# The local build is reused offline.
+assert_contains "mise flake develop '.#local' -- proj" "proj"
 assert "git status --porcelain --ignored --untracked-files=all" ""
