@@ -68,7 +68,7 @@ fn sender(mode: Mode) -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>> {
 /// mise-pkg evaluates, and so calls this, on a thread of its own. Keep the
 /// runtime mise built the fetcher on, since downloads block on it.
 struct Transport {
-    client: Option<reqwest::Client>,
+    clients: Clients,
     mode: Mode,
     runtime: Option<tokio::runtime::Handle>,
 }
@@ -76,7 +76,7 @@ struct Transport {
 impl Transport {
     fn new(mode: Mode) -> Self {
         Self {
-            client: None,
+            clients: Clients::default(),
             mode,
             runtime: tokio::runtime::Handle::try_current().ok(),
         }
@@ -89,12 +89,20 @@ impl Transport {
         body: Option<&[u8]>,
     ) -> io::Result<Box<dyn Read>> {
         let _runtime = self.runtime.as_ref().map(tokio::runtime::Handle::enter);
-        send(&mut self.client, self.mode, url, headers, body)
+        send(&mut self.clients, self.mode, url, headers, body)
     }
 }
 
+/// Built on first use. Git requests get a client of their own, because a
+/// redirect policy sees only URLs, not which request it is redirecting.
+#[derive(Default)]
+struct Clients {
+    plain: Option<reqwest::Client>,
+    git: Option<reqwest::Client>,
+}
+
 fn send(
-    client: &mut Option<reqwest::Client>,
+    clients: &mut Clients,
     mode: Mode,
     url: &str,
     headers: &[(&str, &str)],
@@ -118,11 +126,11 @@ fn send(
         )));
     }
     check_destination(&parsed).map_err(io::Error::other)?;
-    let client = match client.as_ref() {
-        Some(client) => client,
-        None => client.insert(guarded_client()?),
-    };
     if headers.is_empty() && body.is_none() {
+        let client = match clients.plain.as_ref() {
+            Some(client) => client,
+            None => clients.plain.insert(guarded(false)?),
+        };
         return install::send(client.get(parsed));
     }
     // Git smart HTTP: only the two read-only upload-pack endpoints, with
@@ -134,6 +142,10 @@ fn send(
     if git_endpoint(&parsed) != Some(expected) {
         return Err(io::Error::other(format!("unexpected Git request to {url}")));
     }
+    let client = match clients.git.as_ref() {
+        Some(client) => client,
+        None => clients.git.insert(guarded(true)?),
+    };
     install::send(inputs::upload_pack(client, url, headers, body)?)
 }
 
@@ -179,12 +191,17 @@ fn fixture(url: &reqwest::Url) -> Option<io::Result<Box<dyn Read>>> {
 /// public addresses, and proxies are not used, so the check cannot be
 /// bypassed by a proxy that resolves the name itself.
 pub(super) fn guarded_client() -> io::Result<reqwest::Client> {
+    guarded(false)
+}
+
+/// `git` is true for the client that sends Git smart-HTTP requests.
+fn guarded(git: bool) -> io::Result<reqwest::Client> {
     mise_tls::build_client(|| {
         install::client_builder()
             .https_only(true)
             .no_proxy()
             .dns_resolver(PublicOnly)
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
                 // At most five hops, never to the Go module proxy. previous()
                 // holds the original URL and every hop followed before this one.
                 let followed = attempt.previous().len().saturating_sub(1);
@@ -193,8 +210,9 @@ pub(super) fn guarded_client() -> io::Result<reqwest::Client> {
                 }
                 // A 307 or 308 resends a Git request's method and body, so
                 // every hop must be the same read-only endpoint.
-                if let Some(endpoint) = attempt.previous().first().and_then(git_endpoint)
-                    && git_endpoint(attempt.url()) != Some(endpoint)
+                if git
+                    && attempt.previous().first().and_then(git_endpoint)
+                        != git_endpoint(attempt.url())
                 {
                     return attempt.error("a Git request was redirected away from upload-pack");
                 }
@@ -428,10 +446,10 @@ mod tests {
 
     #[test]
     fn offline_disabled_and_unexpected_requests_never_reach_the_network() {
-        let mut client = None;
+        let mut clients = Clients::default();
         let mut send_in =
             |mode, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>| match send(
-                &mut client,
+                &mut clients,
                 mode,
                 url,
                 headers,
@@ -471,6 +489,7 @@ mod tests {
             false,
         );
         assert!(err.contains("unexpected Git request"), "{err}");
-        assert!(client.is_some());
+        // Every refusal came before a client was built.
+        assert!(clients.plain.is_none() && clients.git.is_none());
     }
 }
