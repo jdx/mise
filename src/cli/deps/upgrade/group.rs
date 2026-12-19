@@ -72,10 +72,12 @@ pub(in crate::cli) struct ProviderPlan {
 /// Gemfile.lock holds, the images for docker, and the packages with an update
 /// for github-actions and, without a bump, for a provider with a `plan`
 /// command. None for a provider that updates its files as a whole, which only
-/// needs to exist here.
+/// needs to exist here. `exclude_packages` are left out of the listing, so a
+/// github-actions reference that cannot be verified does not stop it.
 pub(in crate::cli) async fn package_names(
     provider: &str,
     exclude_paths: &[PathBuf],
+    exclude_packages: &[String],
 ) -> Result<Option<BTreeSet<String>>> {
     // A bump with no release age sees every package a narrower update
     // could move.
@@ -86,7 +88,7 @@ pub(in crate::cli) async fn package_names(
         minimum_release_age: Some("0s".into()),
         age_exclude: vec![],
         exclude_paths: exclude_paths.to_vec(),
-        exclude_packages: vec![],
+        exclude_packages: exclude_packages.to_vec(),
         dry_run: true,
         breaking: None,
     };
