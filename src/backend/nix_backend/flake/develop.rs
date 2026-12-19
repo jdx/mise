@@ -174,21 +174,17 @@ impl Session<'_> {
         } else {
             None
         };
-        let (plan, lease) = {
-            let cache = Runtime::open(self.root, &format!("shell:{}", closure.drv_path))?;
+        let key = format!("shell:{}", closure.drv_path);
+        let (plan, lease) = 'plan: {
+            let cache = Runtime::open(self.root, &key)?;
             // Local plans keep the shared lease but release the runtime
             // writer lock: their per-selection pin lock serializes them, and
             // other flake commands need not wait for downloads and builds.
             if let Some(receipt) = cache.read::<DevShellReceipt>()? {
                 let plan = receipt.replay(self.snapshot, closure, client, &cache.store)?;
                 (plan, cache.lease)
-            } else if self.options.build_local
-                && (offline
-                    || super::generation::Entry::pinned(&crate::dirs::DATA, self.local_key()?)?)
-            {
+            } else if self.options.build_local && offline {
                 // Offline, only an earlier local build can supply the shell.
-                // Online, an earlier local build is restored without asking
-                // the signed cache again: that cache lacked an input before.
                 let lease = cache.into_lease();
                 (self.local_plan(client, offline, &lease, fetch)?, lease)
             } else {
@@ -196,6 +192,24 @@ impl Session<'_> {
                     !offline,
                     "missing signed development shell receipt in offline mode"
                 );
+                // Online, an earlier local build is restored without asking
+                // the signed cache again: that cache lacked an input before.
+                // A damaged pin or generation only loses that shortcut.
+                let cache = if self.options.build_local && self.local_pinned() {
+                    let lease = cache.into_lease();
+                    match self.restore_local(client) {
+                        Ok(Some(plan)) => break 'plan (plan, lease),
+                        Ok(None) => {}
+                        Err(err) => warn!(
+                            "could not restore the local build of this development shell, \
+                             trying the signed cache: {err:#}"
+                        ),
+                    }
+                    drop(lease);
+                    Runtime::open(self.root, &key)?
+                } else {
+                    cache
+                };
                 check_sandbox().wrap_err("checking development shell sandbox")?;
                 // Substitute first, as Nix does: a fully signed shell needs
                 // no local pin. Fall back to local builds only after the
@@ -293,6 +307,41 @@ impl Session<'_> {
             &closure.drv_path,
         ))?)
         .into())
+    }
+
+    /// Whether an earlier local build of this shell is pinned. An unreadable
+    /// pin counts as none here: the signed cache can still supply the shell.
+    fn local_pinned(&self) -> bool {
+        match self
+            .local_key()
+            .and_then(|key| super::generation::Entry::pinned(&crate::dirs::DATA, key))
+        {
+            Ok(pinned) => pinned,
+            Err(err) => {
+                warn!("ignoring the local build pin of this development shell: {err:#}");
+                false
+            }
+        }
+    }
+
+    /// Restore the pinned local build of this shell, if there is one,
+    /// without fetching or building anything.
+    fn restore_local(&self, client: &Client) -> Result<Option<mise_pkg_nix_build::DevShellPlan>> {
+        let closure = &self.resolved.closure;
+        let entry = super::generation::Entry::lock(
+            &crate::dirs::DATA,
+            &self.project.root,
+            self.root,
+            self.local_key()?,
+            None,
+        )?;
+        let Some((receipt, store, builds)) = entry.existing()? else {
+            return Ok(None);
+        };
+        receipt
+            .restore_dev_shell(self.snapshot, closure, client, (&store, &builds))
+            .wrap_err("verifying the locally built development shell inputs")
+            .map(Some)
     }
 
     /// Substitute what the signed cache has, then fetch and build the rest of
