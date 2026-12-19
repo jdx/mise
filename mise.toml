@@ -49,6 +49,20 @@ bump = true
 minimum_release_age = "0s"
 verify = "deps:check-aube"
 
+# A group's release age overrides a tool's own, so the tools above that update
+# at once get a group without one.
+[upgrade_prs.groups.tools-immediate]
+tools = [
+  "mr-boxington",
+  "tak",
+  "communique",
+  "hk",
+  "arbitre",
+  "usage",
+  "wait-for-gh-rate-limit",
+]
+minimum_release_age = "0s"
+
 # Every other tool, within its requirement, and new Node.js majors on their own.
 [upgrade_prs.groups.tools]
 tools = ["*"]
@@ -60,6 +74,19 @@ bump = true
 
 # The benchmark fixtures. Their tools are what the benchmarks measure, not what
 # mise is developed with.
+[upgrade_prs.groups.benchmark-large-immediate]
+dir = "benchmarks/large-fixture"
+tools = [
+  "mr-boxington",
+  "tak",
+  "aube",
+  "communique",
+  "hk",
+  "usage",
+  "wait-for-gh-rate-limit",
+]
+minimum_release_age = "0s"
+
 [upgrade_prs.groups.benchmark-large]
 dir = "benchmarks/large-fixture"
 tools = ["*"]
