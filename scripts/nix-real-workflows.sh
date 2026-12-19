@@ -96,6 +96,13 @@ run_offline() {
 		-w "$src" "${args[@]}" "$image" /opt/mise "$@" >"$log.out" 2>"$log.err"
 }
 
+# quiet COMMAND...: succeed when COMMAND succeeds and prints nothing.
+quiet() {
+	local out
+	out=$("$@") || return 1
+	[[ -z $out ]]
+}
+
 check_trace() {
 	# No Nix binary, no Nix daemon socket, no network peer other than loopback
 	# beyond what the cold run needs (the warm run has no network at all).
@@ -153,17 +160,18 @@ for id in $projects; do
 		warm_s=$(echo "$(date +%s.%N) - $start" | bc)
 		# Entering the checkout with activation must not run anything and must
 		# change nothing compared with an empty directory next to it.
-		run_mise "$home" "$src" "$log.hook" hook-env -s bash --force || true
-		run_mise "$home" "$base/empty" "$log.nohook" hook-env -s bash --force || true
-		if [[ $(grep -c execve "$log.hook.strace") == 1 ]] &&
+		# Both must succeed, or empty output from a failure would compare equal.
+		if run_mise "$home" "$src" "$log.hook" hook-env -s bash --force &&
+			run_mise "$home" "$base/empty" "$log.nohook" hook-env -s bash --force &&
+			[[ $(grep -c execve "$log.hook.strace") == 1 ]] &&
 			diff <(grep -v __MISE_ "$log.hook.out") <(grep -v __MISE_ "$log.nohook.out") >/dev/null; then
 			no_hook=pass
 		else
 			no_hook=fail
 		fi
-		[[ -z $(git -C "$src" status --porcelain --ignored --untracked-files=all) ]] && clean=pass || clean=fail
+		quiet git -C "$src" status --porcelain --ignored --untracked-files=all && clean=pass || clean=fail
 		# Tracked mise files belong to the project (jj has .config/mise.toml).
-		[[ -z $(git -C "$src" ls-files --others -- '*mise.toml' '*mise.lock' '*.mise*' | head -1) ]] && no_config=pass || no_config=fail
+		quiet git -C "$src" ls-files --others -- '*mise.toml' '*mise.lock' '*.mise*' && no_config=pass || no_config=fail
 		[[ -d $home/.mpkg || -d $home/.cache/mise ]] && caches=pass || caches=fail
 		no_nix=$(check_trace "$log.cold")
 		printf '%s\t%s\t%s\t%s\t%.1f\t%s\t%.1f\t%s\t%s\t%s\t%s\t%s\n' "$repo" "$verb $installable" \
