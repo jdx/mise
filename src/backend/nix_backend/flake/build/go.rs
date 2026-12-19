@@ -16,11 +16,11 @@ const MAX_ZIP: u64 = 32 << 20;
 const MAX_TOTAL: u64 = 128 << 20;
 
 #[cfg(test)]
-type Fixture = fn(&str) -> io::Result<Vec<u8>>;
+pub(in super::super) type Fixture = fn(&str) -> io::Result<Vec<u8>>;
 
 pub(in super::super) struct Approvals {
     #[cfg(test)]
-    pub(super) fixture: Option<Fixture>,
+    pub(in super::super) fixture: Option<Fixture>,
     pub(super) reviewed_sum: Option<[u8; 32]>,
     pub(super) vendor: Option<(String, String)>,
     pub(in super::super) policy: PublicGoProxy,
@@ -91,7 +91,10 @@ impl Approvals {
         (&self.versions, &self.vendor, self.reviewed_sum)
     }
 
-    pub(super) fn new(args: &[String], vendor: Option<(String, String)>) -> Result<Option<Self>> {
+    pub(in super::super) fn new(
+        args: &[String],
+        vendor: Option<(String, String)>,
+    ) -> Result<Option<Self>> {
         if args.is_empty() && vendor.is_none() {
             return Ok(None);
         }

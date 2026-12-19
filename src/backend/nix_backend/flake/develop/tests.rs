@@ -200,6 +200,7 @@ fn signed_develop_runs_replays_offline_and_rejects_tampering() -> Result<()> {
         resolved: &resolved,
         fetched: &fetched,
         go: None,
+        data: &root.join("data"),
         project: &project,
         snapshot: &snapshot,
         root: &root,
@@ -454,5 +455,185 @@ out=${CMAKE_PREFIX_PATH#*:}
     fs::File::open(&prefix)?.try_lock()?;
     fs::write(prefix.join("changed"), "tampered")?;
     assert!(libraries(&active).is_err());
+    Ok(())
+}
+
+// A gomod2nix-style module the shell uses, with the reviewed fetcher's
+// script identities as plain strings. Nothing ever runs them.
+const GO_FLAKE: &str = r#"{
+  outputs = { self }:
+    let
+      system = "SYSTEM";
+      boot = derivation { name = "boot"; inherit system; builder = "/never"; };
+      shell = "${boot}/bin/sh";
+      stdenv = derivation { name = "stdenv"; inherit system shell; builder = shell; };
+      module = derivation {
+        inherit system;
+        name = "Lib_v1.2.3";
+        goPackagePath = "example.org/Lib";
+        version = "v1.2.3";
+        outputHash = "GO_SHA256";
+        outputHashMode = "recursive";
+        builder = "${boot}/bin/bash";
+        args = [ "-e" "/nix/store/44444444444444444444444444444444-source-stdenv.sh"
+                      "/nix/store/q76cvp13zqrwsa3mg29zxf3171f15w2s-fetch.sh" ];
+      };
+    in {
+      devShells.SYSTEM.default = derivation {
+        name = "dev"; inherit system stdenv module; builder = shell;
+        LD_LIBRARY_PATH = boot;
+      };
+    };
+}"#;
+const GO_MOD: &[u8] = b"module example.org/Lib\n";
+static GO_DOWNLOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn go_module_zip(url: &str) -> io::Result<Vec<u8>> {
+    use std::io::Write;
+    assert_eq!(
+        url,
+        "https://proxy.golang.org/example.org/!lib/@v/v1.2.3.zip"
+    );
+    GO_DOWNLOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    zip.start_file(
+        "example.org/Lib@v1.2.3/go.mod",
+        zip::write::SimpleFileOptions::default(),
+    )?;
+    zip.write_all(GO_MOD)?;
+    Ok(zip.finish()?.into_inner())
+}
+
+#[test]
+fn local_shell_downloads_an_approved_go_module_and_replays_offline() -> Result<()> {
+    if let Err(err) = check_sandbox() {
+        eprintln!("skipping development command because Bubblewrap is unavailable: {err}");
+        return Ok(());
+    }
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let checkout = root.join("project");
+    fs::create_dir_all(&checkout)?;
+    let system = super::super::system()?;
+    let nar = nar_from_files([("go.mod", GO_MOD, false)])?;
+    fs::write(
+        checkout.join("flake.nix"),
+        GO_FLAKE
+            .replace("SYSTEM", system)
+            .replace("GO_SHA256", &mise_pkg_store::source::nar_hash(&nar)),
+    )?;
+    fs::write(
+        checkout.join("flake.lock"),
+        r#"{"nodes":{"root":{}},"root":"root","version":7}"#,
+    )?;
+    let project = Project::discover(&checkout, true, |_| Ok(()))?;
+    let snapshot = LocalFlake::snapshot(&checkout, |_| true)?;
+    let inputs = snapshot.fetch(no_fetch)?;
+    let mut resolved =
+        snapshot.resolve_installable(&inputs, system, Installable::DevShell(None))?;
+    // Declare the fetcher's scripts as sources, as the evaluated gomod2nix
+    // derivation does. Plain string literals carry no Nix context.
+    for module in resolved
+        .closure
+        .derivations
+        .values_mut()
+        .filter(|d| d.json["name"] == "Lib_v1.2.3")
+    {
+        let scripts: Vec<_> = module.json["args"].as_array().unwrap()[1..]
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .unwrap()
+                    .strip_prefix("/nix/store/")
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        module.json["inputs"]["srcs"] = serde_json::json!(scripts);
+    }
+    let closure = &resolved.closure;
+    let env = &closure.derivations[&closure.drv_path].json["env"];
+    let boot = env["LD_LIBRARY_PATH"].as_str().unwrap();
+    let stdenv = env["stdenv"].as_str().unwrap();
+    let key = SigningKey::from_bytes(&[42; 32]);
+    let client = Client::new(&format!(
+        "fixture:{}",
+        BASE64_STANDARD.encode(key.verifying_key().to_bytes())
+    ))?;
+    // The signed cache has everything but the module.
+    let mut files = BTreeMap::new();
+    sign(&mut files, &key, boot, bash(boot)?, boot);
+    let setup = nar_from_files([("setup", b"export READY=yes\n".as_slice(), false)])?;
+    sign(&mut files, &key, stdenv, setup, boot);
+    let cache = |k: &str| -> io::Result<&[u8]> {
+        files
+            .get(k)
+            .map(Vec::as_slice)
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
+    };
+
+    // Local pins live outside the project and the Nix root.
+    let pins = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let data = pins.path().canonicalize()?;
+    let input_cache = super::super::cache::Cache::new(root.join("inputs"))?;
+    let fetched = super::super::fetches::locked(&input_cache, true);
+    let mut approved = go::Approvals::new(&["example.org/Lib@v1.2.3".into()], None)?.unwrap();
+    approved.fixture = Some(go_module_zip);
+    let mut revoked = go::Approvals::new(&["example.org/Lib@v1.2.4".into()], None)?.unwrap();
+    revoked.fixture = Some(go_module_zip);
+    let unapproved = Session {
+        libraries: None,
+        resolved: &resolved,
+        fetched: &fetched,
+        go: None,
+        data: &data,
+        project: &project,
+        snapshot: &snapshot,
+        root: &root,
+        cwd: &checkout,
+        options: DevelopOptions {
+            build_local: true,
+            ..Default::default()
+        },
+    };
+    let session = Session {
+        go: Some(&approved),
+        ..unapproved
+    };
+    let argv = [
+        "/bin/sh",
+        "-ec",
+        r#"[[ $READY == yes && $(<"$module/go.mod") == 'module example.org/Lib' ]]"#,
+    ]
+    .map(str::to_owned);
+
+    // Without an approval the module is neither planned nor requested.
+    let error = unapproved.run(&argv, &client, false, cache).unwrap_err();
+    assert!(
+        format!("{error:?}").contains("requires host approval"),
+        "{error:?}"
+    );
+    let wrong = Session {
+        go: Some(&revoked),
+        ..unapproved
+    };
+    assert!(wrong.run(&argv, &client, false, cache).is_err());
+    assert_eq!(GO_DOWNLOADS.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Approved: download the module once, then run in the shell.
+    assert!(session.run(&argv, &client, false, cache)?.success());
+    assert_eq!(GO_DOWNLOADS.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // Offline replay with the same approval needs no transport at all.
+    assert!(session.run(&argv, &client, true, no_fetch)?.success());
+    // Offline without it, or with another one, fails closed.
+    for other in [&unapproved, &wrong] {
+        let error = other.run(&argv, &client, true, no_fetch).unwrap_err();
+        assert!(format!("{error:?}").contains("offline"), "{error:?}");
+    }
+    assert_eq!(GO_DOWNLOADS.load(std::sync::atomic::Ordering::SeqCst), 1);
     Ok(())
 }

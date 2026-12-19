@@ -130,6 +130,7 @@ pub async fn develop(
                 resolved: &resolved,
                 fetched,
                 go: go.as_ref(),
+                data: &crate::dirs::DATA,
                 project,
                 snapshot,
                 root: root.path(),
@@ -173,6 +174,8 @@ struct Session<'a> {
     fetched: &'a super::fetches::Fetches<'a>,
     /// The host's public Go module approvals for local builds.
     go: Option<&'a go::Approvals>,
+    /// Where local shell pins live, normally the mise data directory.
+    data: &'a Path,
     project: &'a Project,
     snapshot: &'a LocalFlake,
     root: &'a Path,
@@ -348,7 +351,7 @@ impl Session<'_> {
             self.go.map(go::Approvals::key),
         ))?);
         let entry = Entry::lock(
-            &crate::dirs::DATA,
+            self.data,
             &self.project.root,
             self.root,
             key.into(),
