@@ -880,6 +880,13 @@ fn apply_privileged(request: &FirewallRequest) -> Result<()> {
         remove_state()?;
         return Ok(());
     }
+    // a unit mise enabled for another backend, in an apply that stopped
+    // before it saved its record, goes back too
+    for other in [FirewallBackend::Ufw, FirewallBackend::Firewalld] {
+        if other != backend {
+            restore_boot_units(Path::new(ENABLED_UNIT_PATH), boot_unit(other));
+        }
+    }
     // a unit that does not start at boot until this apply enables it is
     // mise's to disable again on removal
     if effective.state == FirewallState::Enabled
@@ -887,6 +894,7 @@ fn apply_privileged(request: &FirewallRequest) -> Result<()> {
         && let Some(unit) = boot_unit_state(backend)
         && unit.known()
         && !unit.starts_at_boot()
+        && unit.enabled != "not-found"
     {
         record_enabled_unit(Path::new(ENABLED_UNIT_PATH), &unit.name)?;
     }
@@ -1354,8 +1362,13 @@ fn apply_nftables(plan: NftablesPlan) -> Result<()> {
         systemctl,
         rules,
     } = plan;
+    // write the rules file before loading, so that a full disk fails the
+    // apply before it changes anything, but put it in place only after
+    let staged = stage_atomic(Path::new(NFT_RULES_PATH), rules.as_bytes(), 0o600)?;
     run_with_stdin(&nft, &["-f", "-"], rules.as_bytes())?;
-    write_atomic(Path::new(NFT_RULES_PATH), rules.as_bytes(), 0o600)?;
+    staged
+        .persist(NFT_RULES_PATH)
+        .map_err(|error| error.error)?;
     let unit = render_nftables_unit(&nft);
     write_atomic(Path::new(NFT_UNIT_PATH), unit.as_bytes(), 0o644)?;
     run(&systemctl, &["daemon-reload"])?;
@@ -1646,7 +1659,17 @@ fn boot_unit_state(backend: FirewallBackend) -> Option<BootUnitState> {
     .filter(|output| output.status.success()) else {
         return Some(unknown());
     };
-    parse_boot_unit_state(unit, &String::from_utf8_lossy(&output.stdout))
+    let state = parse_boot_unit_state(unit, &String::from_utf8_lossy(&output.stdout));
+    // mise writes the nftables unit itself, but without the unit its package
+    // ships, UFW or firewalld has nothing to load its rules at boot
+    if state.is_none() && backend != FirewallBackend::Nftables {
+        return Some(BootUnitState {
+            name: unit.to_string(),
+            active: "inactive".to_string(),
+            enabled: "not-found".to_string(),
+        });
+    }
+    state
 }
 
 fn parse_boot_unit_state(unit: &str, output: &str) -> Option<BootUnitState> {
@@ -2331,6 +2354,15 @@ fn remove_state() -> Result<()> {
 }
 
 fn write_atomic(path: &Path, body: &[u8], mode: u32) -> Result<()> {
+    stage_atomic(path, body, mode)?
+        .persist(path)
+        .map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// Writes `body` to a temporary file next to `path`, ready to be renamed
+/// over it.
+fn stage_atomic(path: &Path, body: &[u8], mode: u32) -> Result<tempfile::NamedTempFile> {
     let parent = path
         .parent()
         .ok_or_else(|| eyre!("{} has no parent", path.display()))?;
@@ -2347,8 +2379,7 @@ fn write_atomic(path: &Path, body: &[u8], mode: u32) -> Result<()> {
     temporary
         .as_file()
         .set_permissions(fs::Permissions::from_mode(mode))?;
-    temporary.persist(path).map_err(|error| error.error)?;
-    Ok(())
+    Ok(temporary)
 }
 
 fn command_output(program: &str, args: &[&str]) -> Result<Output> {

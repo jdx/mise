@@ -108,14 +108,16 @@ enables the firewall also enables and starts or reloads that unit, so
 `systemctl is-active` on it says whether the rules are loaded and they load
 again after a reboot. Starting it leaves no gap: the nftables unit loads the
 same ruleset again in one transaction, and the others do nothing while their
-rules are loaded. mise writes the nftables rules file only after it has
-loaded those rules, so a reload never loads rules an apply did not finish
-loading, and two applies at once take turns. `state = "disabled"` stops and
+rules are loaded. mise writes the nftables rules file before it loads the
+rules, so a full disk fails the apply before anything changes, but puts it in
+place only after they load, so a reload never loads rules an apply did not
+finish loading; two applies at once take turns. `state = "disabled"` stops and
 disables the nftables unit; mise leaves `firewalld.service` and `ufw.service`
 running, and enabled or not as it found them. mise notes each of those two
 that an apply has to enable for boot, before it does so. A switch away from that
-backend disables its unit again once mise's rules are gone, and
-`state = "absent"` disables every unit mise enabled.
+backend disables its unit again once mise's rules are gone, an apply for
+another backend disables one that an apply which stopped early left enabled,
+and `state = "absent"` disables every unit mise enabled.
 
 `mise bootstrap firewall status` shows the unit's state after the backend,
 for example `enabled via nftables; mise-bootstrap-firewall.service active,
@@ -123,7 +125,9 @@ enabled`. A unit that is stopped or would not start at boot counts as drift,
 and the next apply fixes it. Only `enabled` counts as starting at boot:
 `enabled-runtime` ends at the next reboot, so an apply enables the unit for
 good. A masked unit also counts as drift, and the apply fails to enable it
-rather than skipping it; unmask it with `systemctl unmask`. A masked
+rather than skipping it; unmask it with `systemctl unmask`. So does a missing
+`ufw.service` or `firewalld.service`: without it nothing loads the rules at
+boot. A masked
 `mise-bootstrap-firewall.service`, or nftables rules that `nft -c` rejects,
 stops a switch to nftables before it removes the old backend's rules. With
 `state = "absent"`, a `mise-bootstrap-firewall.service`, rules file or table
