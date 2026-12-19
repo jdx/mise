@@ -31,8 +31,10 @@ case "$*" in
   {"name": "demand", "source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "git+https://GitHub.com/jdx/demand/"},
   {"name": "serde", "source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/serde-rs/serde"},
   {"name": "tokio", "source": "registry+https://github.com/rust-lang/crates.io-index"}
-]}
 JSON
+    # A second copy of demand that names no repository.
+    [ -z "$UNNAMED_COPY" ] || echo ', {"name": "demand", "source": "registry+https://github.com/rust-lang/crates.io-index"}'
+    echo "]}"
     ;;
   *) exit 1 ;;
 esac
@@ -54,6 +56,8 @@ touch Cargo.lock
 plan="mise upgrade --pr --dry-run --json | jq -r '.[] | .branch + \" \" + (.packages | map(.name) | join(\",\"))'"
 assert "$plan" "mise/upgrade-jdx demand,xx
 mise/upgrade-cargo serde,tokio"
+assert "UNNAMED_COPY=1 $plan" "mise/upgrade-jdx xx
+mise/upgrade-cargo demand,serde,tokio"
 
 # Without cargo metadata, the group fails, and the packages it could have
 # taken go to no later group.

@@ -122,7 +122,7 @@ pub(in crate::cli) async fn package_names(
 /// Where each of `provider`'s packages is developed, by name: the
 /// `repository` each locked package of that name names in its published
 /// manifest, as `cargo metadata` reads it. None for a provider mise cannot
-/// ask. A package that names none is left out.
+/// ask. A package that names none has "" for its repository.
 pub(in crate::cli) async fn source_urls(
     provider: &str,
 ) -> Result<Option<BTreeMap<String, BTreeSet<String>>>> {
@@ -175,12 +175,13 @@ pub(in crate::cli) async fn source_urls(
         serde_json::from_slice(&output.stdout).wrap_err("reading cargo metadata")?;
     let mut urls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     // Workspace members and path dependencies are not published.
+    // A copy that names no repository is recorded as "", which no glob
+    // matches, so a group does not take it along with a same-named copy.
     for package in metadata.packages.into_iter().filter(|p| p.source.is_some()) {
-        if let Some(repository) = package.repository {
-            urls.entry(package.name)
-                .or_default()
-                .insert(normalize_source_url(&repository));
-        }
+        let url = package.repository.as_deref().map(normalize_source_url);
+        urls.entry(package.name)
+            .or_default()
+            .insert(url.unwrap_or_default());
     }
     Ok(Some(urls))
 }
