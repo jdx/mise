@@ -112,9 +112,10 @@ rules are loaded. mise writes the nftables rules file only after it has
 loaded those rules, so a reload never loads rules an apply did not finish
 loading, and two applies at once take turns. `state = "disabled"` stops and
 disables the nftables unit; mise leaves `firewalld.service` and `ufw.service`
-running, and enabled or not as it found them. If an apply had to enable one of
-those two for boot, `state = "absent"` or a switch to another backend disables
-it again once mise's rules are gone.
+running, and enabled or not as it found them. mise notes each of those two
+that an apply has to enable for boot, before it does so. A switch away from that
+backend disables its unit again once mise's rules are gone, and
+`state = "absent"` disables every unit mise enabled.
 
 `mise bootstrap firewall status` shows the unit's state after the backend,
 for example `enabled via nftables; mise-bootstrap-firewall.service active,

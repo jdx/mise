@@ -22,9 +22,10 @@ pub use mise_config::firewall::{
 const STATE_PATH: &str = "/var/lib/mise/bootstrap/firewall.json";
 /// Held for a whole apply, so that two applies never interleave their steps.
 const LOCK_PATH: &str = "/var/lib/mise/bootstrap/firewall.lock";
-/// Names a backend's own boot unit that was not enabled until mise enabled
-/// it, so that removing the firewall disables it again. It is written before
-/// the apply that enables the unit, so a failed apply cannot lose it.
+/// Lists, one per line, the backends' own boot units that were not enabled
+/// until mise enabled them, so that removing the firewall disables them
+/// again. A unit is added before the apply that enables it, so a failed apply
+/// cannot lose it, and stays until it is disabled.
 const ENABLED_UNIT_PATH: &str = "/var/lib/mise/bootstrap/firewall-enabled-unit";
 const NFT_TABLE: &str = "mise_bootstrap";
 const NFT_STATELESS_LIST_ARGS: [&str; 5] = ["--stateless", "list", "table", "inet", NFT_TABLE];
@@ -523,10 +524,12 @@ impl FirewallRequest {
                 },
             ),
             // Nothing is on record, but a unit, rules file or table left
-            // behind would load the rules again at boot.
-            Some(_) if self.state == FirewallState::Absent => {
-                ("leftover rules".to_string(), ResourceAction::Remove)
-            }
+            // behind would load the rules again at boot, or a boot unit mise
+            // enabled is still enabled.
+            Some(_) if self.state == FirewallState::Absent => (
+                "left behind by an earlier apply".to_string(),
+                ResourceAction::Remove,
+            ),
             Some(_) => ("unmanaged".to_string(), ResourceAction::Create),
         };
         let current = match inspection.and_then(|inspection| inspection.unit.as_ref()) {
@@ -793,7 +796,12 @@ fn inspect_privileged(request: &FirewallRequest) -> FirewallInspection {
             // a leftover nftables unit or table from an apply that never
             // saved its record loads the rules again at boot, whichever
             // backend is in use now
-            FirewallState::Absent => !managed && !nftables_leftover(),
+            // and so does a boot unit mise enabled that is not disabled yet
+            FirewallState::Absent => {
+                !managed
+                    && !nftables_leftover()
+                    && enabled_units(Path::new(ENABLED_UNIT_PATH)).is_empty()
+            }
             FirewallState::Disabled => state.as_ref().is_some_and(|state| {
                 state.backend == backend
                     && state.digest == expected_digest
@@ -846,14 +854,15 @@ fn apply_privileged(request: &FirewallRequest) -> Result<()> {
         && state.backend != backend
     {
         remove_backend(state.backend, true)?;
-        restore_boot_unit(state.backend);
+        restore_boot_units(Path::new(ENABLED_UNIT_PATH), boot_unit(state.backend));
     }
     if request.state == FirewallState::Absent {
         remove_backend(backend, true)?;
         if backend != FirewallBackend::Nftables && nftables_leftover() {
             remove_nftables(true)?;
         }
-        restore_boot_unit(backend);
+        // the firewall is gone, so every unit mise enabled for it goes back
+        restore_boot_units(Path::new(ENABLED_UNIT_PATH), None);
         remove_state()?;
         return Ok(());
     }
@@ -865,7 +874,7 @@ fn apply_privileged(request: &FirewallRequest) -> Result<()> {
         && unit.known()
         && !unit.starts_at_boot()
     {
-        write_atomic(Path::new(ENABLED_UNIT_PATH), unit.name.as_bytes(), 0o600)?;
+        record_enabled_unit(Path::new(ENABLED_UNIT_PATH), &unit.name)?;
     }
     let digest = request_digest(&effective, backend)?;
     match effective.state {
@@ -886,25 +895,60 @@ fn apply_privileged(request: &FirewallRequest) -> Result<()> {
     })
 }
 
-/// Disables a backend's own boot unit again when mise enabled it, so that
-/// removing the firewall leaves the unit as mise found it. The rules are gone
-/// by then, so a failure only warns.
-fn restore_boot_unit(backend: FirewallBackend) {
-    let Some(unit) = boot_unit(backend) else {
-        return;
-    };
-    let path = Path::new(ENABLED_UNIT_PATH);
-    if fs::read_to_string(path).ok().as_deref().map(str::trim) != Some(unit) {
-        return;
+fn enabled_units(path: &Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn write_enabled_units(path: &Path, units: &[String]) -> Result<()> {
+    if units.is_empty() {
+        return match fs::remove_file(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        };
     }
-    let result = mise_util::file::which("systemctl")
-        .ok_or_else(|| eyre!("systemctl not found"))
-        .and_then(|systemctl| run(&systemctl, &["disable", "--", unit]));
-    match result {
-        Ok(()) => {
-            let _ = fs::remove_file(path);
+    write_atomic(path, format!("{}\n", units.join("\n")).as_bytes(), 0o600)
+}
+
+/// Adds a unit to the ones mise enabled, keeping any already listed.
+fn record_enabled_unit(path: &Path, unit: &str) -> Result<()> {
+    let mut units = enabled_units(path);
+    if !units.iter().any(|listed| listed == unit) {
+        units.push(unit.to_string());
+        write_enabled_units(path, &units)?;
+    }
+    Ok(())
+}
+
+/// Disables the boot units mise enabled, only `only` when given, so that
+/// removing the firewall leaves them as mise found them. The rules are gone
+/// by then, so a failure only warns, and the unit stays listed for the next
+/// removal.
+fn restore_boot_units(path: &Path, only: Option<&str>) {
+    restore_boot_units_with(path, only, |unit| {
+        let systemctl =
+            mise_util::file::which("systemctl").ok_or_else(|| eyre!("systemctl not found"))?;
+        run(&systemctl, &["disable", "--", unit])
+    });
+}
+
+fn restore_boot_units_with(path: &Path, only: Option<&str>, disable: impl Fn(&str) -> Result<()>) {
+    let mut kept = vec![];
+    for unit in enabled_units(path) {
+        if only.is_some_and(|only| only != unit) {
+            kept.push(unit);
+        } else if let Err(error) = disable(&unit) {
+            warn!("could not disable {unit}, which mise enabled: {error:#}");
+            kept.push(unit);
         }
-        Err(error) => warn!("could not disable {unit}, which mise enabled: {error:#}"),
+    }
+    if let Err(error) = write_enabled_units(path, &kept) {
+        warn!("could not update {}: {error:#}", path.display());
     }
 }
 
@@ -2741,6 +2785,37 @@ mod tests {
         assert!(matches(unit("inactive", "disabled")));
         assert!(!matches(unit("unknown", "unknown")));
         assert!(!matches(unit("active", "disabled")));
+    }
+
+    #[test]
+    fn removal_disables_every_unit_mise_enabled_and_keeps_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("enabled");
+        record_enabled_unit(&path, UFW_UNIT).unwrap();
+        record_enabled_unit(&path, FIREWALLD_UNIT).unwrap();
+        record_enabled_unit(&path, UFW_UNIT).unwrap();
+        assert_eq!(enabled_units(&path), [UFW_UNIT, FIREWALLD_UNIT]);
+
+        // a backend switch disables only the old backend's unit
+        let disabled = std::cell::RefCell::new(vec![]);
+        restore_boot_units_with(&path, Some(UFW_UNIT), |unit| {
+            disabled.borrow_mut().push(unit.to_string());
+            Ok(())
+        });
+        assert_eq!(*disabled.borrow(), [UFW_UNIT]);
+        assert_eq!(enabled_units(&path), [FIREWALLD_UNIT]);
+
+        // a unit that cannot be disabled stays listed for the next removal
+        record_enabled_unit(&path, UFW_UNIT).unwrap();
+        restore_boot_units_with(&path, None, |unit| {
+            if unit == FIREWALLD_UNIT {
+                bail!("refused")
+            }
+            Ok(())
+        });
+        assert_eq!(enabled_units(&path), [FIREWALLD_UNIT]);
+        restore_boot_units_with(&path, None, |_| Ok(()));
+        assert!(!path.exists());
     }
 
     #[test]
