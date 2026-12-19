@@ -150,7 +150,9 @@ impl Group {
             #[cfg(nix_store)]
             Self::Nix(group) => nix::same_source(group),
             #[cfg(not(nix_store))]
-            Self::Nix(_) => bail!("Nix packages require Linux or macOS"),
+            Self::Nix(_) => bail!(
+                "Nix packages requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
+            ),
         }
     }
 }
@@ -173,7 +175,9 @@ impl NativeLock {
             #[cfg(nix_store)]
             Group::Nix(group) => nix::resolve(&requests, Some(group), None).map(|_| ()),
             #[cfg(not(nix_store))]
-            Group::Nix(_) => bail!("Nix packages require Linux or macOS"),
+            Group::Nix(_) => bail!(
+                "Nix packages requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
+            ),
             #[cfg(unix)]
             Group::Conda(group) => super::conda::check_lock(group, &requests),
             #[cfg(not(unix))]
@@ -204,7 +208,9 @@ impl NativeLock {
             #[cfg(nix_store)]
             Group::Nix(group) => nix::environment(group, &self.requests()?),
             #[cfg(not(nix_store))]
-            Group::Nix(_) => bail!("Nix packages require Linux or macOS"),
+            Group::Nix(_) => bail!(
+                "Nix packages requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
+            ),
         }
         #[cfg(not(unix))]
         bail!("native package installation requires Unix")
@@ -281,7 +287,9 @@ pub(super) async fn resolve(
             (Group::Nix(group), Inputs::Nix(outputs))
         }
         #[cfg(not(nix_store))]
-        Provider::Nix => bail!("Nix packages require Linux or macOS"),
+        Provider::Nix => bail!(
+            "Nix packages requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
+        ),
         Provider::Brew => bail!("native package provider is not available"),
     };
     Ok(Resolution {

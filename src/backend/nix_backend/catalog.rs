@@ -25,6 +25,12 @@ impl Source {
             Some(name) if name == "hosted" => Ok(Self::Hosted),
             #[cfg(nix_store)]
             Some(name) if name == "nixpkgs" => Ok(Self::Nixpkgs),
+            #[cfg(not(nix_store))]
+            Some(name) if name == "nixpkgs" => {
+                eyre::bail!(
+                    "MISE_NIX_INDEX=nixpkgs requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
+                )
+            }
             _ => eyre::bail!("MISE_NIX_INDEX must be hosted or nixpkgs"),
         }
     }

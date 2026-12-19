@@ -27,12 +27,14 @@ pub(crate) mod gc;
 mod install;
 #[cfg(nix_store)]
 pub(crate) mod nixpkgs;
-#[cfg(nix_store)]
+#[cfg(nix_platform)]
 mod roots;
 #[cfg(nix_store)]
 pub use install::NixCache;
 #[cfg(nix_store)]
-pub use roots::{NixRoot, NixStoreRemoval};
+pub use roots::NixRoot;
+#[cfg(nix_platform)]
+pub use roots::NixStoreRemoval;
 #[cfg(nix_store)]
 pub(crate) use roots::{hint_short_root, private};
 
@@ -308,6 +310,15 @@ impl Backend for NixBackend {
         // installation usable. Check before marking it incomplete.
         install::check_uninstall(&tv.install_path())?;
         Ok(())
+    }
+
+    /// Without the backend the private prefix cannot be retired, so refuse
+    /// before uninstall deletes the slot and leaves the prefix behind.
+    #[cfg(all(nix_platform, not(nix_store)))]
+    fn check_install_resources(&self, tv: &ToolVersion) -> Result<()> {
+        eyre::bail!(
+            "removing {tv} requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
+        )
     }
 
     #[cfg(nix_store)]

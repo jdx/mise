@@ -70,8 +70,10 @@ pub(crate) mod lock_scratch;
 mod lookup;
 pub mod mise_bins;
 pub(crate) mod nix_backend;
+#[cfg(nix_platform)]
+pub use nix_backend::NixStoreRemoval;
 #[cfg(nix_store)]
-pub use nix_backend::{NixCache, NixRoot, NixStoreRemoval, flake as nix_flake};
+pub use nix_backend::{NixCache, NixRoot, flake as nix_flake};
 pub(crate) mod npm;
 pub(crate) mod npm_provenance;
 pub(crate) mod npm_registry;
