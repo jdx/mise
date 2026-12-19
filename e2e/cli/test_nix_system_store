@@ -19,11 +19,34 @@ if [[ -e /nix ]]; then
   if [[ -e /nix/var/nix/db ]]; then
     assert_fail_contains "mise nix store setup --dry-run" "Nix installation"
   fi
+elif [[ $MISE_PLATFORM == macos-* ]] && [[ "$(fdesetup isactive 2>/dev/null)" != false ]]; then
+  # This mise-pkg refuses to create the volume while FileVault is on, or
+  # when it cannot tell.
+  assert_fail_contains "mise nix store setup --dry-run" "FileVault"
 else
   assert_contains "mise nix store setup --dry-run" "Dry run: nothing was changed."
   assert_contains "mise nix store setup --dry-run" "then: set nix.system_store = true in $config"
+  # The environment does not stand in for the global config.
+  assert_contains "MISE_NIX_SYSTEM_STORE=1 mise nix store setup --dry-run" "then: set nix.system_store = true"
   assert_contains "mise nix store teardown --dry-run" "Nothing to remove"
   # Setup never ran, so the setting is unchanged and nothing exists.
   assert_fail "test -e /nix"
+  # With no store, a confirmed teardown runs no root step, so this checks
+  # its real first action: unsetting the setting in the global config.
+  printf '[settings]\nnix.system_store = true\n' >"$config"
+  assert_contains "MISE_YES=1 mise nix store teardown" "removed"
+  assert_fail "grep -q system_store '$config'"
+  assert_contains "mise nix store status" "nix.system_store = false"
+  rm "$config"
 fi
 assert_fail "grep -q system_store '$config'"
+
+# Teardown unsets what the global config holds, even when the environment
+# turns it off, and does nothing to an absent config.
+printf '[settings]\nnix.system_store = true\n' >"$config"
+assert_contains "MISE_NIX_SYSTEM_STORE=0 mise nix store teardown --dry-run" "First: unset nix.system_store in $config"
+rm "$config"
+
+# The commands that change the host are experimental.
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise nix store setup --dry-run" "experimental"
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise nix store teardown --dry-run" "experimental"

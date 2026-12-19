@@ -6,6 +6,7 @@ description: "[experimental] Remove the /nix/store that `mise nix store setup` c
 # `mise nix store teardown`
 
 - **Usage:** `mise nix store teardown [--dry-run]`
+- **Effect:** destructive — may delete or irreversibly overwrite
 - **Source code:** [`src/cli/nix/store.rs`](https://github.com/jdx/mise/blob/main/src/cli/nix/store.rs)
 
 [experimental] Remove the /nix/store that `mise nix store setup` created

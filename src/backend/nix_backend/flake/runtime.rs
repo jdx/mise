@@ -146,16 +146,21 @@ impl Runtime {
             .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
             .open(&cache)?;
         guard.lock()?;
+        // The private store always exists, so cleanup finds the layout it
+        // expects whichever store is in use.
+        let private = cache.join("store");
+        private_dir(&private)?;
         // With nix.system_store, shared objects live verbatim at their
-        // original paths in the user's own /nix/store instead.
-        let store = if system_store()? {
-            PathBuf::from(mise_pkg_store::system::STORE)
+        // original paths in the user's own /nix/store instead. Receipts are
+        // kept per store: one recorded for the other store would replay
+        // objects this one lacks.
+        let (store, key) = if system_store()? {
+            let key = format!("system-store:{identity}");
+            (PathBuf::from(mise_pkg_store::system::STORE), key)
         } else {
-            let store = cache.join("store");
-            private_dir(&store)?;
-            store
+            (private, identity.to_owned())
         };
-        let key = hex::encode(Sha256::digest(identity));
+        let key = hex::encode(Sha256::digest(key));
         Ok(Self {
             _guard: guard,
             lease: Arc::new(Lease::acquire(&store)?),

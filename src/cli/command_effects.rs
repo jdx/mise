@@ -421,7 +421,8 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
 /// where they exist — otherwise the stale-entry test below fails there.
 ///
 /// `bootstrap packages brew` is `#[cfg(unix)]`; `render-help` is
-/// `#[cfg(debug_assertions)]`.
+/// `#[cfg(debug_assertions)]`; the `nix store` system store commands exist
+/// on Linux and macOS.
 pub(super) const PLATFORM_EFFECTS: &[(&str, SpecCommandEffect)] = &[
     #[cfg(unix)]
     ("bootstrap packages brew", Read),
@@ -431,6 +432,12 @@ pub(super) const PLATFORM_EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("bootstrap packages brew untap", Write),
     #[cfg(debug_assertions)]
     ("render-help", Write),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    ("nix store setup", Write),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    ("nix store status", Read),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    ("nix store teardown", Destructive),
 ];
 
 /// Commands with no fixed effect, and why.

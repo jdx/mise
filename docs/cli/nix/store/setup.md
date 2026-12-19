@@ -6,6 +6,7 @@ description: "[experimental] Set up a /nix/store of your own, with no relocation
 # `mise nix store setup`
 
 - **Usage:** `mise nix store setup [--dry-run]`
+- **Effect:** modifies state
 - **Source code:** [`src/cli/nix/store.rs`](https://github.com/jdx/mise/blob/main/src/cli/nix/store.rs)
 
 [experimental] Set up a /nix/store of your own, with no relocation

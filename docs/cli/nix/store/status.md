@@ -6,6 +6,7 @@ description: "[experimental] Report whether /nix/store is set up and whether mis
 # `mise nix store status`
 
 - **Usage:** `mise nix store status`
+- **Effect:** read-only
 - **Source code:** [`src/cli/nix/store.rs`](https://github.com/jdx/mise/blob/main/src/cli/nix/store.rs)
 
 [experimental] Report whether /nix/store is set up and whether mise uses it
