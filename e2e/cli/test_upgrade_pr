@@ -333,6 +333,18 @@ assert_fail_contains "mise upgrade --bump --pr --pr-verify close --pr-rebase 1" 
 assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "someone's commit"
 assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '- [ ] <!-- mise rebase -->'
 python3 ../close.py open
+# One that closes as the push lands, after that check, gets no pull request in
+# its place either.
+someone=$(git -C "$REMOTE" rev-parse mise/upgrade)
+posts_before=$(grep -c '"POST"' "$API_LOG")
+printf '#!/bin/sh\npython3 "%s/../close.py"\n' "$PWD" >"$REMOTE/hooks/post-receive"
+chmod +x "$REMOTE/hooks/post-receive"
+tick 1
+assert_fail_contains "mise upgrade --bump --pr --pr-rebase 1" "pull request #1 closed while it was rebased"
+assert "grep -c '\"POST\"' $API_LOG" "$posts_before"
+rm "$REMOTE/hooks/post-receive"
+git -C "$REMOTE" update-ref refs/heads/mise/upgrade "$someone"
+python3 ../close.py open
 # ...and a ticked box replaces those commits with mise's, from the latest main.
 # The new description has the box unticked.
 tick 1

@@ -493,6 +493,7 @@ assert "git -C \"$REMOTE\" rev-parse mise/upgrade-major" "$major"
 # twomajor is the dummy plugin with 1.0.0, 2.0.0 and 2.1.0.
 cp -RL "$MISE_DATA_DIR/plugins/dummy" "$MISE_DATA_DIR/plugins/twomajor"
 printf '#!/usr/bin/env bash\necho 1.0.0 2.0.0 2.1.0\n' >"$MISE_DATA_DIR/plugins/twomajor/bin/list-all"
+rm "$MISE_DATA_DIR/plugins/twomajor/bin/latest-stable"
 cat >mise.toml <<'TOML'
 [tools]
 twomajor = "2.0.0"
@@ -523,6 +524,13 @@ mise upgrade --pr --group exact
 assert_contains "git -C \"$REMOTE\" show mise/upgrade-exact:mise.toml" 'twomajor = "2.1.0"'
 assert_contains "git -C \"$REMOTE\" show mise/upgrade-exact:mise.lock" 'version = "2.1.0"'
 assert_empty "git status --porcelain"
+# A tool whose requirement the pin may not change, with bump = false, is left
+# to the refresh group.
+sed 's/^twomajor = "2"$/twomajor = { version = "2", bump = false }/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+git commit -qam "keep twomajor's requirement"
+git push -q -f "$REMOTE" HEAD:main
+assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --group exact 2>&1" "changed no config or lockfile"
 
 # A group's dir must be in this repository: its pull request goes to it.
 git init -q other
