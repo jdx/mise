@@ -619,7 +619,7 @@ fn uncovered_sections(config: &Config, environments: &[String]) -> Vec<Uncovered
         (
             "bootstrap.apt.sources",
             apt_sources,
-            "delete /etc/apt/sources.list.d/mise-<name>.sources",
+            "declare state = \"absent\" and apply",
         ),
         (
             "bootstrap.dnf.repos",

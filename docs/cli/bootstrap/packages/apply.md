@@ -14,7 +14,7 @@ Install or remove packages to match `[bootstrap.packages]`
 
 Installs each configured package that is missing or does not match its
 declared version, and removes packages declared `state = "absent"` on the
-managers that support removal (macports, pacman, scoop, snap, zypper, and dnf
+managers that support removal (apt, macports, pacman, scoop, snap, zypper, and dnf
 when it layers packages with rpm-ostree). On other
 managers, an installed package declared absent is left in place with a
 warning; `apply` fails for it only when you pass `--manager` or name the

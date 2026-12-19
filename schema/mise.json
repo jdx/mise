@@ -49,43 +49,58 @@
                 }
               }
             ]
+          },
+          "state": {
+            "type": "string",
+            "description": "present (the default) or absent; absent removes the source file mise wrote for this entry, and a deleted entry leaves it in place",
+            "enum": ["present", "absent"]
           }
         },
-        "oneOf": [
-          {
-            "required": ["ppa"],
-            "properties": {
-              "fingerprint": {
-                "type": "string"
-              }
-            },
-            "not": {
-              "anyOf": [
-                {
-                  "required": ["uris"]
-                },
-                {
-                  "required": ["suites"]
-                },
-                {
-                  "required": ["components"]
-                },
-                {
-                  "required": ["architectures"]
-                },
-                {
-                  "required": ["key"]
-                }
-              ]
-            }
-          },
-          {
-            "required": ["uris", "key", "fingerprint"],
-            "not": {
-              "required": ["ppa"]
+        "if": {
+          "required": ["state"],
+          "properties": {
+            "state": {
+              "const": "absent"
             }
           }
-        ]
+        },
+        "else": {
+          "oneOf": [
+            {
+              "required": ["ppa"],
+              "properties": {
+                "fingerprint": {
+                  "type": "string"
+                }
+              },
+              "not": {
+                "anyOf": [
+                  {
+                    "required": ["uris"]
+                  },
+                  {
+                    "required": ["suites"]
+                  },
+                  {
+                    "required": ["components"]
+                  },
+                  {
+                    "required": ["architectures"]
+                  },
+                  {
+                    "required": ["key"]
+                  }
+                ]
+              }
+            },
+            {
+              "required": ["uris", "key", "fingerprint"],
+              "not": {
+                "required": ["ppa"]
+              }
+            }
+          ]
+        }
       },
       "propertyNames": {
         "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"
@@ -10282,7 +10297,7 @@
                   },
                   "state": {
                     "type": "string",
-                    "description": "desired package state; macports, pacman, scoop, snap, zypper, and dnf layering packages with rpm-ostree support absent",
+                    "description": "desired package state; apt, macports, pacman, scoop, snap, zypper, and dnf layering packages with rpm-ostree support absent",
                     "enum": ["present", "absent"],
                     "default": "present"
                   },

@@ -641,6 +641,44 @@ impl SystemPackageManager for AptManager {
         self.record_installed_from_sources(pkgs).await;
         Ok(())
     }
+
+    fn supports_remove(&self) -> bool {
+        true
+    }
+
+    /// `apt-get remove` the `state = "absent"` packages, keeping their
+    /// configuration files. apt would also remove every package that depends
+    /// on one of them, without asking under `-y`, so a removal that takes
+    /// anything else removes nothing; the dry run reports it too.
+    async fn remove(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
+        if pkgs.is_empty() {
+            return Ok(());
+        }
+        let names = pkgs.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        let besides = super::apt_prune::removed_besides(&names).await?;
+        if !besides.is_empty() {
+            let besides = besides
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "removing {} would also remove {besides}, so nothing was removed; declare those \
+                 absent as well, or remove them with apt-get",
+                names.join(", ")
+            );
+        }
+        let mut args = vec!["-y".to_string()];
+        args.extend(super::apt_prune::remove_names_args(names));
+        if opts.dry_run {
+            miseprintln!(
+                "{}",
+                sudo::argv_with_env("apt-get", &args, &debian_frontend()).join(" ")
+            );
+            return Ok(());
+        }
+        sudo::run("apt-get", &args, &debian_frontend())
+    }
 }
 
 #[cfg(test)]

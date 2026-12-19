@@ -95,17 +95,47 @@ pub async fn apply_prune_plan(plan: &[PrunePackage]) -> Result<()> {
 }
 
 fn remove_args(plan: &[PrunePackage]) -> Vec<String> {
+    remove_names_args(plan.iter().map(|p| p.name.clone()))
+}
+
+/// `apt-get remove` of exactly `names`: no autoremove of other packages and no
+/// purge of configuration files, whatever apt.conf says.
+pub(crate) fn remove_names_args(names: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut args = [
         "-o",
         "APT::Get::AutomaticRemove=false",
         "-o",
         "APT::Get::Purge=false",
         "remove",
+        "--",
     ]
     .map(str::to_string)
     .to_vec();
-    args.extend(plan.iter().map(|p| p.name.clone()));
+    args.extend(names);
     args
+}
+
+/// The packages `apt-get remove` of `names` would take with it besides
+/// `names` themselves, such as packages that depend on them. Simulated, so it
+/// needs no root.
+pub(crate) async fn removed_besides(names: &[String]) -> Result<Vec<PrunePackage>> {
+    let removal = simulate(&remove_names_args(names.iter().cloned())).await?;
+    Ok(besides(removal, names))
+}
+
+/// The entries of `removal` that none of `names` asked for. apt prints a
+/// package of the native architecture without its `:arch`, so a name and its
+/// bare form both match.
+fn besides(removal: Vec<PrunePackage>, names: &[String]) -> Vec<PrunePackage> {
+    let bare = |name: &str| name.split(':').next().unwrap_or(name).to_string();
+    let asked = names
+        .iter()
+        .flat_map(|name| [name.clone(), bare(name)])
+        .collect::<HashSet<_>>();
+    removal
+        .into_iter()
+        .filter(|p| !asked.contains(&p.name) && !asked.contains(&bare(&p.name)))
+        .collect()
 }
 
 async fn simulate(args: &[String]) -> Result<Vec<PrunePackage>> {
@@ -256,5 +286,24 @@ mod tests {
             ["libfoo:i386@1.0", "tree@2.2-1"]
         );
         assert!(parse_simulation("Inst foo (1.0)\n").is_err());
+    }
+
+    #[test]
+    fn removal_besides_the_requested_packages() {
+        let removal = parse_simulation(
+            "Remv tailscale [1.80.2]\n\
+             Remv gcc:arm64 [13.2.0-7]\n\
+             Remv libfoo [1.0]\n\
+             Remv app [2.0] [libfoo ]\n",
+        )
+        .unwrap();
+        let names = ["tailscale", "gcc:arm64", "libfoo:amd64"].map(str::to_string);
+        assert_eq!(
+            besides(removal, &names)
+                .into_iter()
+                .map(|p| p.name)
+                .collect::<Vec<_>>(),
+            ["app"]
+        );
     }
 }
