@@ -165,6 +165,7 @@ impl BootstrapPlan {
             &config,
             &secrets,
             true,
+            true,
             system::managed_files::PlannedPrincipals::MustExist,
         )
         .await?;

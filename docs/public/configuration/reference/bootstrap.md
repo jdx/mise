@@ -619,7 +619,7 @@ empty without `allow_empty`; fnox runs only when a template needs the value.
 - `bootstrap.settings.macos.spotlight` (`table`): Spotlight, the machine-wide search index; set with sudo.
 - `bootstrap.settings.macos.spotlight.indexing` (`boolean`): whether Spotlight indexes the mounted volumes, as `mdutil -a -i on|off` sets it; false stops `mds_stores` from indexing build output on a CI machine.
 - `bootstrap.settings.host` (`table`): the machine's hostname and timezone, which mise sets with sudo at the start of `mise bootstrap`; `host` is built in, not a plugin.
-- `bootstrap.settings.host.hostname` (`string`): the hostname, such as "elm" or "elm.example.com": set with hostnamectl on Linux, which also keeps the 127.0.1.1 line of /etc/hosts naming it, and as HostName, LocalHostName and ComputerName with scutil on macOS; a Tera template, so "{{ bootstrap.host.name }}" names a remote host after its inventory entry.
+- `bootstrap.settings.host.hostname` (`string`): the hostname, such as "elm" or "elm.example.com": set with hostnamectl on Linux, which also keeps the 127.0.1.1 line of /etc/hosts naming it, and as HostName and ComputerName with scutil on macOS, with its first label, such as "elm", as LocalHostName; a Tera template, so "{{ bootstrap.host.name }}" names a remote host after its inventory entry and leaves a local machine's hostname alone.
 - `bootstrap.settings.host.timezone` (`string`): the timezone, an IANA name such as "UTC" or "Europe/Berlin": set with timedatectl on Linux and systemsetup on macOS; a Tera template.
 - `bootstrap.settings.git` (`table`): global Git configuration that `git config --global` writes, by section, such as user.email or url."git@github.com:".insteadOf; `git` is built in, not a plugin.
 - `bootstrap.settings.git.<key>` (`table`): a Git section, such as user.
@@ -1616,6 +1616,28 @@ value = []
 [bootstrap.settings.macos.login_items]
 apps = ["/Applications/Rectangle.app", "~/Applications/Raycast.app"]
 exclusive = false
+```
+
+### `bootstrap.settings.host`
+
+```toml
+[bootstrap.settings.host]
+hostname = "{{ bootstrap.host.name }}"
+timezone = "Etc/UTC"
+```
+
+### `bootstrap.settings.host.hostname`
+
+```toml
+[bootstrap.settings.host]
+hostname = "web-1"
+```
+
+### `bootstrap.settings.host.timezone`
+
+```toml
+[bootstrap.settings.host]
+timezone = "America/Chicago"
 ```
 
 ### `bootstrap.settings.git`

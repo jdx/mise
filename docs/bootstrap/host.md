@@ -26,8 +26,9 @@ through the same privileged helper it uses for
 | `hostname` | A hostname, such as `web-1` or `web-1.example.com`      | `hostnamectl set-hostname`, and the `127.0.1.1` hosts entry | `scutil --set` for `HostName`, `LocalHostName`, `ComputerName` |
 | `timezone` | An IANA timezone name, such as `UTC` or `Europe/Berlin` | `timedatectl set-timezone`                                  | `systemsetup -settimezone`                                     |
 
-A hostname is one or more dot-separated parts of letters, digits, and hyphens,
-at most 64 characters in all. A timezone must exist under `/usr/share/zoneinfo`;
+A hostname is one or more dot-separated parts of letters, digits, and hyphens.
+Each part is 1 to 63 characters and does not start or end with a hyphen, and
+the whole name is at most 64 characters. A timezone must exist under `/usr/share/zoneinfo`;
 a minimal container image may need the `tzdata` package first.
 
 ## One config for every host {#templates}
@@ -52,7 +53,11 @@ timezone = "UTC"
 
 `mise bootstrap remote web-1` sets that host's name to `web-1`. On a local
 `mise bootstrap`, <code v-pre>{{ bootstrap.host.name }}</code> is the machine's
-current hostname, so the same config changes nothing there. A host's
+running hostname, and a hostname template that renders that name leaves the
+hostname alone: it does not copy a temporary running name into
+`/etc/hostname`, or on macOS over the computer's other names. The timezone is
+still set. Templates that run after the hostname changes, such as hooks, see the
+new name in `bootstrap.host.hostname`. A host's
 [`vars`](/bootstrap/remote.html#per-host-values) work too, such as
 <code v-pre>{{ bootstrap.host.vars.hostname | default(value=bootstrap.host.name) }}</code>.
 
@@ -76,6 +81,14 @@ for its public address. Other lines are not changed.
 The timezone is the zone `/etc/localtime` links to, set with
 `timedatectl set-timezone`. `UTC` and `Etc/UTC` are different links, so declare
 the name the machine already uses if you want no change on an existing machine.
+`posix/Europe/Berlin` is the same zone as `Europe/Berlin`. When
+`/etc/localtime` is a copy rather than a link, mise compares it with the
+declared zone's file.
+
+mise replaces `/etc/hosts` with a new file, so a failed write leaves the old one
+in place. When `/etc/hosts` is a mount point, as in a container, or a link, mise
+writes it in place, and keeps the old content in `/etc/hosts.mise-bak` until the
+write succeeds.
 
 ::: tip Cloud images
 cloud-init sets the hostname from the provider's metadata on every boot unless
@@ -135,7 +148,8 @@ bootstrap roots that set a key to different values are an error.
 ## On Windows
 
 Windows is not supported. Status reports each key as unknown, and
-`mise bootstrap` fails rather than skip a hostname you declared.
+`mise bootstrap` and `mise bootstrap settings apply` fail rather than skip a
+hostname you declared.
 
 ## See also
 

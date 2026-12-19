@@ -277,14 +277,28 @@ pub struct KeyStatus {
     pub current: Option<Json>,
     /// The value is likely a credential, so the display methods hide it.
     pub secret: bool,
+    /// Why mise cannot tell whether the key is set, or cannot set it: a zone that is not
+    /// installed, or a platform the built-in `host` section does not support.
+    pub unknown: Option<String>,
 }
 
 impl KeyStatus {
+    /// The key is not known to hold its declared value, so it counts as missing.
     pub fn differs(&self) -> bool {
-        !self
-            .current
-            .as_ref()
-            .is_some_and(|current| same_value(current, &self.declared))
+        self.unknown.is_some()
+            || !self
+                .current
+                .as_ref()
+                .is_some_and(|current| same_value(current, &self.declared))
+    }
+
+    /// `set`, `differs`, or `unknown (<reason>)`.
+    pub fn state(&self) -> String {
+        match &self.unknown {
+            Some(reason) => format!("unknown ({reason})"),
+            None if self.differs() => "differs".to_string(),
+            None => "set".to_string(),
+        }
     }
 
     pub fn current_display(&self) -> String {
@@ -353,9 +367,7 @@ impl BootstrapSettingsPlugin {
     /// The plugin named `name`, or why it cannot run here.
     pub async fn load(name: &str) -> std::result::Result<Self, Unavailable> {
         if name == host_settings::NAME {
-            if !host_settings::is_available() {
-                return Err(host_settings::unavailable_reason().into());
-            }
+            // on a platform it does not support, each key reads as unknown and apply refuses
             return Ok(Self {
                 name: name.to_string(),
                 backend: Backend::Host,
@@ -500,6 +512,28 @@ impl BootstrapSettingsPlugin {
 
     /// Each declared key with its current value.
     pub async fn status(&self, section: &SettingsSection) -> Result<Vec<KeyStatus>> {
+        if matches!(self.backend, Backend::Host) {
+            return Ok(host_settings::status(&host_settings_of(&section.values))
+                .into_iter()
+                .map(|status| {
+                    let current = match &status.state {
+                        host_settings::KeyState::Set => Some(status.desired.clone()),
+                        _ if status.current.is_empty() => None,
+                        _ => Some(status.current.clone()),
+                    };
+                    KeyStatus {
+                        key: status.key.to_string(),
+                        declared: Json::String(status.desired),
+                        current: current.map(Json::String),
+                        secret: false,
+                        unknown: match status.state {
+                            host_settings::KeyState::Unknown(reason) => Some(reason),
+                            _ => None,
+                        },
+                    }
+                })
+                .collect());
+        }
         let current = self.read(&section.values).await?;
         Ok(section
             .values
@@ -509,18 +543,32 @@ impl BootstrapSettingsPlugin {
                 declared: declared.clone(),
                 current: current.get(key).cloned(),
                 secret: matches!(self.backend, Backend::Git(_)) && git_settings::is_secret(key),
+                unknown: None,
             })
             .collect())
     }
 
     /// Writes the keys that differ, then reads them again to confirm the plugin wrote them.
     pub async fn apply(&self, section: &SettingsSection, dry_run: bool) -> Result<ApplyReport> {
-        let changed: Vec<KeyStatus> = self
+        let (unknown, changed): (Vec<KeyStatus>, Vec<KeyStatus>) = self
             .status(section)
             .await?
             .into_iter()
             .filter(KeyStatus::differs)
-            .collect();
+            .partition(|status| status.unknown.is_some());
+        // refuse before writing any key, so one that cannot be set leaves the rest as they were
+        for status in &unknown {
+            let reason = status.unknown.as_deref().unwrap_or_default();
+            if !dry_run {
+                bail!("{}: {}: {reason}", self.name, status.key);
+            }
+            warn!(
+                "{}: would not set {} to {}: {reason}",
+                self.name,
+                status.key,
+                status.declared_display()
+            );
+        }
         for status in &changed {
             info!(
                 "{}{}: {} {} -> {}",
@@ -685,8 +733,10 @@ mod tests {
             declared: json!(4),
             current: Some(json!("4")),
             secret: false,
+            unknown: None,
         };
         assert!(status.differs());
+        assert_eq!(status.state(), "differs");
         let unset = KeyStatus {
             current: None,
             ..status.clone()
@@ -704,6 +754,13 @@ mod tests {
             ..status
         };
         assert!(!same.differs());
+        assert_eq!(same.state(), "set");
+        let unknown = KeyStatus {
+            unknown: Some("no zone".into()),
+            ..same
+        };
+        assert!(unknown.differs());
+        assert_eq!(unknown.state(), "unknown (no zone)");
     }
 
     #[test]

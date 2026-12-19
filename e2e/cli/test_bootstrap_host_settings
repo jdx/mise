@@ -34,28 +34,43 @@ timezone = "Mise/Nowhere"
 EOF
 assert_contains 'mise bootstrap plan --json | jq -r ".resources[] | select(.id.kind == \"host\") | .action"' unknown
 assert_fail 'mise bootstrap plan --detailed-exitcode' 'unknown state'
+assert_contains 'mise bootstrap settings status host --json | jq -r ".[0].state"' 'unknown (/usr/share/zoneinfo/Mise/Nowhere does not exist'
+assert_fail 'mise bootstrap settings status host --missing'
+# refused before anything is written, so no sudo is needed
+assert_fail 'mise bootstrap settings apply host' 'Mise/Nowhere does not exist'
 
-# the template context names the local machine, so `bootstrap.host.name`
-# declares the hostname it already has
+# the template context names the local machine, so on a local run
+# `bootstrap.host.name` leaves the hostname alone
 cat >mise.toml <<'EOF'
 [bootstrap.settings.host]
 hostname = "{{ bootstrap.host.name }}"
 EOF
-assert 'mise bootstrap plan --json | jq -r ".resources[] | select(.id.name == \"hostname\") | .desired"' "$(hostname)"
+assert 'mise bootstrap plan --json | jq -r "[.resources[] | select(.id.kind == \"host\")] | length"' 0
+# a template that renders another name is managed
+cat >mise.toml <<'EOF'
+[bootstrap.settings.host]
+hostname = "{{ bootstrap.host.name }}-x"
+EOF
+assert 'mise bootstrap plan --json | jq -r ".resources[] | select(.id.name == \"hostname\") | .desired"' "$(hostname)-x"
 
 # a hostname and timezone the machine does not have: every read-only command
 # reports the drift, and none changes anything
 original_hostname=$(hostname)
+# a zone other than the machine's own
+tz=Pacific/Chatham
+if [[ $(readlink /etc/localtime 2>/dev/null) == */$tz ]]; then
+  tz=Pacific/Kiritimati
+fi
 # schema: invalid
-cat >mise.toml <<'EOF'
+cat >mise.toml <<EOF
 [bootstrap.settings.host]
 hostname = "mise-e2e-host"
-timezone = "Pacific/Chatham"
+timezone = "$tz"
 unknown_key = true
 EOF
 assert_contains 'mise bootstrap status 2>&1' 'unknown key in'
 assert 'mise bootstrap status --json | jq -r ".host[] | select(.key == \"hostname\") | .state"' differs
-assert 'mise bootstrap status --json | jq -r ".host[] | select(.key == \"timezone\") | .value"' Pacific/Chatham
+assert 'mise bootstrap status --json | jq -r ".host[] | select(.key == \"timezone\") | .value"' "$tz"
 assert_fail 'mise bootstrap status --missing'
 assert 'mise bootstrap plan --json | jq -r ".resources[] | select(.id.name == \"hostname\") | .action"' update
 assert 'mise bootstrap plan --json | jq -r ".resources[] | select(.id.name == \"hostname\") | .desired"' mise-e2e-host
@@ -89,7 +104,7 @@ cat >>"$SUDO_STDIN"
 EOF
 chmod +x bin/sudo
 assert_fail 'mise bootstrap --yes --only settings' 'after setting it to mise-e2e-host'
-assert 'jq -c ".actions" sudo.stdin' '[{"type":"set_hostname","hostname":"mise-e2e-host"},{"type":"set_timezone","timezone":"Pacific/Chatham"}]'
+assert 'jq -c ".actions" sudo.stdin' '[{"type":"set_hostname","hostname":"mise-e2e-host"},{"type":"set_timezone","timezone":"'"$tz"'"}]'
 assert "hostname" "$original_hostname"
 
 # a run without the settings part leaves them alone (the helper may still

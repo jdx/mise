@@ -179,9 +179,8 @@ impl BootstrapSettingsStatus {
             match system::bootstrap_settings::BootstrapSettingsPlugin::load(&section.plugin).await {
                 Ok(plugin) => {
                     for status in plugin.status(section).await? {
-                        let differs = status.differs();
-                        any_missing |= differs;
-                        let state = if differs { "differs" } else { "set" };
+                        any_missing |= status.differs();
+                        let state = status.state();
                         rows.push(vec![
                             section.plugin.clone(),
                             status.key.clone(),

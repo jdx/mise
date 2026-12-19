@@ -51,8 +51,9 @@ mise would set desk: appearance.blur_strength 2 -> 4
 differs from the config, for example after someone changes it in the program's
 own settings, or when a plugin cannot run. A section for a plugin made for
 another OS is listed as skipped but does not count, so one config can hold
-every platform's settings. `mise bootstrap status` and `mise bootstrap plan` do not check
-settings yet, so use this command to detect that drift.
+every platform's settings. `mise bootstrap status` and `mise bootstrap plan`
+check only the built-in [`host` section](/bootstrap/host.html), not plugin or
+Git settings, so use this command to detect that drift.
 
 `[bootstrap.settings.macos]` is built in rather than a plugin: it holds
 [macOS preferences](/bootstrap/macos-defaults.html), which the

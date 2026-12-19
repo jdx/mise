@@ -108,7 +108,16 @@ pub fn from_config(config: &Config) -> Result<HostSettings> {
 }
 
 /// One config file's `[bootstrap.settings.host]`, rendered and checked.
+///
+/// On a local run, a hostname template that renders this machine's own name, as
+/// `{{ bootstrap.host.name }}` does, leaves the hostname alone: that template is how one config
+/// names each remote host after its inventory entry, and run locally it would otherwise copy
+/// the running name into the static hostname, or on macOS over the computer's other names.
 fn declared(config: &Config, path: &Path, table: toml::Table) -> Result<HostSettings> {
+    let hostname_is_template = table
+        .get("hostname")
+        .and_then(toml::Value::as_str)
+        .is_some_and(mise_util::tera::contains_template_syntax);
     let section: Templated<HostSettingsTomlConfig> =
         Templated::deserialize(toml::Value::Table(table)).map_err(|err| {
             eyre!(
@@ -123,10 +132,23 @@ fn declared(config: &Config, path: &Path, table: toml::Table) -> Result<HostSett
         );
     }
     let section = section.render(config, path)?;
-    let settings = HostSettings {
+    let mut settings = HostSettings {
         hostname: section.hostname.map(|name| name.trim().to_string()),
-        timezone: section.timezone.map(|zone| zone.trim().to_string()),
+        timezone: section
+            .timezone
+            .map(|zone| normalize_timezone(zone.trim()).to_string()),
     };
+    if hostname_is_template
+        && !crate::host_context::is_remote()
+        && settings.hostname.as_deref() == Some(crate::host_context::hostname().as_str())
+    {
+        debug!(
+            "[bootstrap.settings.host] in {}: the hostname template names this machine, so a \
+             local bootstrap leaves the hostname alone",
+            path.display()
+        );
+        settings.hostname = None;
+    }
     if let Some(hostname) = &settings.hostname {
         validate_hostname(hostname)
             .map_err(|err| eyre!("[bootstrap.settings.host] in {}: {err}", path.display()))?;
@@ -161,6 +183,12 @@ pub fn validate_hostname(name: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `posix/Europe/Berlin` is the same zone as `Europe/Berlin`, the name `timedatectl` and
+/// `systemsetup` take.
+fn normalize_timezone(zone: &str) -> &str {
+    zone.strip_prefix("posix/").unwrap_or(zone)
 }
 
 /// An IANA timezone name, such as `UTC` or `Europe/Berlin`: a path under the zoneinfo database.
@@ -299,6 +327,9 @@ pub fn apply(settings: &HostSettings, dry_run: bool) -> Result<Vec<KeyStatus>> {
         return Ok(changed);
     }
     write(&changed_settings(&changed))?;
+    if let Some(hostname) = changed_settings(&changed).hostname {
+        crate::host_context::hostname_changed(&hostname);
+    }
     for status in status(&changed_settings(&changed)) {
         if !status.is_set() {
             bail!(
@@ -546,25 +577,32 @@ fn scutil_get(key: &str) -> Result<Option<String>> {
 // --- timezone ---------------------------------------------------------------------------------
 
 fn timezone_status(desired: &str) -> Result<(String, KeyState)> {
-    let current = current_timezone()?;
-    if current.as_deref() == Some(desired) {
-        return Ok((desired.to_string(), KeyState::Set));
-    }
-    let current = current.unwrap_or_else(|| "(unset)".to_string());
-    if !Path::new(ZONEINFO).join(desired).is_file() {
+    let zone_file = Path::new(ZONEINFO).join(desired);
+    let current = current_timezone(&zone_file)?;
+    let current_display = current.clone().unwrap_or_else(|| "(unset)".to_string());
+    // a link that names the zone does not make up for the zone missing
+    if !zone_file.is_file() {
         return Ok((
-            current,
+            current_display,
             KeyState::Unknown(format!(
-                "{ZONEINFO}/{desired} does not exist; check the name, or install the tzdata package"
+                "{} does not exist; check the name, or install the tzdata package",
+                zone_file.display()
             )),
         ));
     }
-    Ok((current, KeyState::Differs))
+    if current.as_deref() == Some(desired) {
+        return Ok((current_display, KeyState::Set));
+    }
+    Ok((current_display, KeyState::Differs))
 }
 
-/// The zone `/etc/localtime` links to, such as `Europe/Berlin`, or `None` when it is missing.
-fn current_timezone() -> Result<Option<String>> {
-    match std::fs::read_link("/etc/localtime") {
+/// The zone `/etc/localtime` holds, such as `Europe/Berlin`, or `None` when it is missing.
+///
+/// `/etc/localtime` is normally a link into the zoneinfo database. A copy is compared with
+/// `desired_file`, the desired zone's file, and otherwise named by Debian's `/etc/timezone`.
+fn current_timezone(desired_file: &Path) -> Result<Option<String>> {
+    let localtime = Path::new("/etc/localtime");
+    match std::fs::read_link(localtime) {
         Ok(target) => zone_from_link(&target).map(Some).ok_or_else(|| {
             eyre!(
                 "/etc/localtime links to {}, which is not in a zoneinfo directory",
@@ -572,18 +610,30 @@ fn current_timezone() -> Result<Option<String>> {
             )
         }),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        // a copy rather than a link: Debian also records the name in /etc/timezone
         Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => {
-            std::fs::read_to_string("/etc/timezone")
-                .ok()
-                .and_then(|content| parse_etc_hostname(&content))
-                .map(Some)
-                .ok_or_else(|| {
-                    eyre!("/etc/localtime is not a link, so mise cannot tell which zone it holds")
-                })
+            let copy = std::fs::read(localtime)
+                .map_err(|err| eyre!("cannot read /etc/localtime: {err}"))?;
+            if std::fs::read(desired_file).is_ok_and(|zone| zone == copy) {
+                return Ok(Some(zone_name(desired_file)));
+            }
+            Ok(Some(
+                std::fs::read_to_string("/etc/timezone")
+                    .ok()
+                    .and_then(|content| parse_etc_hostname(&content))
+                    .map(|zone| normalize_timezone(&zone).to_string())
+                    .unwrap_or_else(|| "(a copy of another zone)".to_string()),
+            ))
         }
         Err(err) => Err(eyre!("cannot read /etc/localtime: {err}")),
     }
+}
+
+/// The zone a file under [`ZONEINFO`] holds.
+fn zone_name(zone_file: &Path) -> String {
+    zone_file.strip_prefix(ZONEINFO).map_or_else(
+        |_| zone_file.display().to_string(),
+        |zone| zone.display().to_string(),
+    )
 }
 
 /// `Europe/Berlin` from `/usr/share/zoneinfo/Europe/Berlin`, `../usr/share/zoneinfo/Europe/Berlin`
@@ -612,7 +662,7 @@ pub(crate) fn set_hostname(hostname: &str) -> Result<()> {
         Err(err) => return Err(eyre!("cannot read /etc/hosts: {err}")),
     };
     if let Some(content) = hosts_edit(&hosts, hostname) {
-        write_in_place(hosts_path, &content)?;
+        replace_hosts(hosts_path, &content)?;
     }
     Ok(())
 }
@@ -680,20 +730,83 @@ fn run_tool(program: &str, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// Replaces `path`'s content, keeping its inode, owner and mode. `/etc/hosts` is often a bind
-/// mount, as in a container, which a rename cannot replace.
+/// Replaces `/etc/hosts` with `content`, so a failed write never leaves it half written.
+///
+/// A regular file is replaced by a new one with the same owner and mode. `/etc/hosts` is often a
+/// bind mount, as in a container, which a rename cannot replace, and a link may point anywhere:
+/// those are written in place, after keeping a copy of the old content next to them.
 #[cfg(target_os = "linux")]
-fn write_in_place(path: &Path, content: &str) -> Result<()> {
+fn replace_hosts(path: &Path, content: &str) -> Result<()> {
     use std::io::Write;
-    let mut file = std::fs::OpenOptions::new()
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Some(metadata),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(eyre!("cannot read {}: {err}", path.display())),
+    };
+    if metadata.as_ref().is_none_or(|metadata| metadata.is_file()) {
+        let dir = path.parent().unwrap_or(Path::new("/"));
+        let mut temp = tempfile::Builder::new()
+            .prefix(".hosts.mise-")
+            .tempfile_in(dir)
+            .map_err(|err| eyre!("cannot write {}: {err}", path.display()))?;
+        let mode = metadata
+            .as_ref()
+            .map_or(0o644, |metadata| metadata.mode() & 0o7777);
+        let written = temp
+            .write_all(content.as_bytes())
+            .and_then(|()| {
+                temp.as_file()
+                    .set_permissions(std::fs::Permissions::from_mode(mode))
+            })
+            .and_then(|()| match &metadata {
+                Some(metadata) => std::os::unix::fs::fchown(
+                    temp.as_file(),
+                    Some(metadata.uid()),
+                    Some(metadata.gid()),
+                ),
+                None => Ok(()),
+            })
+            .and_then(|()| temp.as_file().sync_all());
+        written.map_err(|err| eyre!("cannot write {}: {err}", path.display()))?;
+        match temp.persist(path) {
+            Ok(_) => return Ok(()),
+            // a mount point, or another file system
+            Err(err)
+                if [nix::errno::Errno::EBUSY, nix::errno::Errno::EXDEV]
+                    .iter()
+                    .any(|errno| err.error.raw_os_error() == Some(*errno as i32)) => {}
+            Err(err) => return Err(eyre!("cannot replace {}: {}", path.display(), err.error)),
+        }
+    }
+    let backup = path.with_file_name("hosts.mise-bak");
+    std::fs::copy(path, &backup).map_err(|err| {
+        eyre!(
+            "cannot copy {} to {}: {err}",
+            path.display(),
+            backup.display()
+        )
+    })?;
+    let written = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
         .truncate(true)
         .open(path)
-        .map_err(|err| eyre!("cannot write {}: {err}", path.display()))?;
-    file.write_all(content.as_bytes())
-        .and_then(|()| file.sync_all())
-        .map_err(|err| eyre!("cannot write {}: {err}", path.display()))
+        .and_then(|mut file| {
+            file.write_all(content.as_bytes())?;
+            file.sync_all()
+        });
+    match written {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&backup);
+            Ok(())
+        }
+        Err(err) => Err(eyre!(
+            "cannot write {}: {err}; its previous content is in {}",
+            path.display(),
+            backup.display()
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -890,5 +1003,54 @@ mod tests {
                 timezone: Some("UTC".into()),
             }
         );
+    }
+
+    #[test]
+    fn a_posix_zone_is_the_plain_zone() {
+        assert_eq!(normalize_timezone("posix/Europe/Berlin"), "Europe/Berlin");
+        assert_eq!(normalize_timezone("Europe/Berlin"), "Europe/Berlin");
+        assert_eq!(normalize_timezone("right/UTC"), "right/UTC");
+        assert_eq!(
+            zone_name(&Path::new(ZONEINFO).join("Europe/Berlin")),
+            "Europe/Berlin"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hosts_is_replaced_with_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let hosts = dir.path().join("hosts");
+        std::fs::write(&hosts, "127.0.0.1\tlocalhost\n").unwrap();
+        std::fs::set_permissions(&hosts, std::fs::Permissions::from_mode(0o640)).unwrap();
+        replace_hosts(&hosts, "127.0.0.1\tlocalhost\n127.0.1.1\telm\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&hosts).unwrap(),
+            "127.0.0.1\tlocalhost\n127.0.1.1\telm\n"
+        );
+        assert_eq!(
+            std::fs::metadata(&hosts).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        // nothing is left next to it
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linked_hosts_is_written_through_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real-hosts");
+        std::fs::write(&target, "127.0.0.1\tlocalhost\n").unwrap();
+        let hosts = dir.path().join("hosts");
+        std::os::unix::fs::symlink(&target, &hosts).unwrap();
+        replace_hosts(&hosts, "127.0.1.1\telm\n").unwrap();
+        assert!(std::fs::symlink_metadata(&hosts).unwrap().is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "127.0.1.1\telm\n"
+        );
+        assert!(!dir.path().join("hosts.mise-bak").exists());
     }
 }

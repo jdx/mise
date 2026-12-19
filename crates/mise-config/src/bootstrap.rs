@@ -182,7 +182,7 @@ fn plugin_settings(generator: &mut schemars::SchemaGenerator) -> schemars::Schem
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct HostSettingsTomlConfig {
-    /// the hostname, such as "elm" or "elm.example.com": set with hostnamectl on Linux, which also keeps the 127.0.1.1 line of /etc/hosts naming it, and as HostName, LocalHostName and ComputerName with scutil on macOS; a Tera template, so "{{ bootstrap.host.name }}" names a remote host after its inventory entry
+    /// the hostname, such as "elm" or "elm.example.com": set with hostnamectl on Linux, which also keeps the 127.0.1.1 line of /etc/hosts naming it, and as HostName and ComputerName with scutil on macOS, with its first label, such as "elm", as LocalHostName; a Tera template, so "{{ bootstrap.host.name }}" names a remote host after its inventory entry and leaves a local machine's hostname alone
     #[schemars(length(min = 1))]
     pub hostname: Option<String>,
     /// the timezone, an IANA name such as "UTC" or "Europe/Berlin": set with timedatectl on Linux and systemsetup on macOS; a Tera template

@@ -854,6 +854,7 @@ impl Bootstrap {
                 &config,
                 &secrets,
                 !skip.contains(&BootstrapPart::Firewall),
+                !skip.contains(&BootstrapPart::Settings) && !in_user_part,
                 system::managed_files::PlannedPrincipals::CheckedByFilesStep,
             )
             .await?;
