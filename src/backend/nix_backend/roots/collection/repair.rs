@@ -10,6 +10,7 @@ use mise_pkg::nix::Client;
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io;
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use walkdir::os::unix::MetadataExt as _;
 
@@ -26,11 +27,10 @@ impl NixRoot {
         let only = physical_store(path);
         let client = Client::default();
         let stores = Stores::lock(&dirs::DATA, &short_root()?, &client, Purpose::Repair)?;
-        let mut found = false;
-        // An older store may copy into prefixes while a newer one links the
-        // same object, so a store that cannot repair does not end the search.
-        let mut copying = Vec::new();
-        let mut repairable = false;
+        // Find and scan in every store before changing any, so an error
+        // leaves every object where it was.
+        let mut found = Vec::new();
+        let mut earlier = Vec::new();
         for store in &stores.managed {
             // A path in one store's directory repairs only that store.
             if let Some(only) = &only
@@ -38,47 +38,151 @@ impl NixRoot {
             {
                 continue;
             }
-            let objects = store.registry.objects(&client).map_err(gc::name_repair)?;
-            let Some(object) = objects
+            let mut objects = store.registry.objects(&client).map_err(gc::name_repair)?;
+            let record = record_path(&store.path, name);
+            let Some(index) = objects
                 .iter()
-                .find(|object| object.store_path.strip_prefix("/nix/store/") == Some(name))
+                .position(|object| object.store_path.strip_prefix("/nix/store/") == Some(name))
             else {
+                // An earlier repair moved it aside, and may have stopped
+                // before it printed what links it.
+                if let Some(text) = read_record(&record)? {
+                    earlier.push((record, text));
+                }
                 continue;
             };
-            found = true;
+            let object = objects.swap_remove(index);
             let tree = store.path.join("store").join(name);
-            // Find what links it first: repair moves the tree out of the
-            // store, and a retry would find nothing to match.
+            let prior = read_record(&record)?;
+            if let Some(text) = &prior
+                && !super::present(&tree)?
+            {
+                // Moved aside and not reinstalled yet.
+                earlier.push((record, text.clone()));
+                continue;
+            }
             let mut unreadable = Vec::new();
             let inodes = inodes(&tree, &mut unreadable);
-            let affected = linked(&store.path, &inodes, &mut unreadable)?;
-            let repaired = match store.registry.repair(object) {
+            let text = report(&linked(&store.path, &inodes, &mut unreadable)?, &unreadable);
+            found.push((store, object, tree, record, prior, text));
+        }
+        ensure!(
+            !found.is_empty() || !earlier.is_empty(),
+            "{name} is not an object of a managed Nix store"
+        );
+        for (record, text) in earlier {
+            info!(
+                "an earlier repair moved {name} aside. It recorded, in {}:",
+                record.display()
+            );
+            print(&text);
+        }
+        if found.is_empty() {
+            return Ok(());
+        }
+        // An older store may copy into prefixes while a newer one links the
+        // same object, so a store that cannot repair does not end the search.
+        let mut copying = Vec::new();
+        let mut repairable = false;
+        for (store, object, tree, record, prior, text) in found {
+            // Kept before the move, so an interrupted repair can be resumed,
+            // and added to what an earlier repair of this object recorded.
+            let kept = match &prior {
+                Some(prior) => format!("{prior}\n{text}"),
+                None => text.clone(),
+            };
+            write_record(&record, &kept)?;
+            let repaired = store.registry.repair(&object);
+            if !matches!(&repaired, Ok(true)) {
+                match &prior {
+                    Some(prior) => write_record(&record, prior)?,
+                    None => remove_record(&record),
+                }
+            }
+            match repaired {
+                Ok(false) => {
+                    info!("{} matches its signed hash", tree.display());
+                    if let Some(prior) = &prior {
+                        // A reinstall restored it. What else linked the
+                        // damaged copy still needs reinstalling.
+                        info!("an earlier repair of it recorded, in {}:", record.display());
+                        print(prior);
+                        info!("remove that file once everything listed is reinstalled");
+                    }
+                }
+                Ok(true) => {
+                    info!("moved the damaged {} aside", tree.display());
+                    print(&text);
+                    info!(
+                        "this list is kept in {} until you remove it",
+                        record.display()
+                    );
+                }
                 Err(e) if e.kind() == io::ErrorKind::Unsupported => {
                     copying.push(store.path.display().to_string());
                     continue;
-                }
-                repaired => repaired,
-            };
-            repairable = true;
-            match repaired {
-                Ok(false) => info!("{} matches its signed hash", tree.display()),
-                Ok(true) => {
-                    info!("moved the damaged {} aside", tree.display());
-                    report(&affected, &unreadable);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     bail!("cannot repair {} now: {e}", tree.display())
                 }
                 Err(e) => return Err(e.into()),
             }
+            repairable = true;
         }
-        ensure!(found, "{name} is not an object of a managed Nix store");
         ensure!(
             repairable,
             "{} does not link prefixes to its store. Reinstall the tools that use it",
             copying.join(" and ")
         );
         Ok(())
+    }
+}
+
+/// Where a repair keeps the list of what links the object it moves aside.
+/// Under `runtime`, which root scans and cleanup leave alone.
+fn record_path(root: &Path, name: &str) -> PathBuf {
+    root.join("runtime/repairs").join(name)
+}
+
+fn read_record(record: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(record) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn write_record(record: &Path, text: &str) -> Result<()> {
+    let dir = record
+        .parent()
+        .ok_or_else(|| eyre!("invalid repair record"))?;
+    let runtime = dir.parent().ok_or_else(|| eyre!("invalid repair record"))?;
+    // A runtime directory always holds the workload markers' store, which
+    // cleanup checks whenever runtime exists.
+    for dir in [runtime, &runtime.join("store"), dir] {
+        match fs::DirBuilder::new().mode(0o700).create(dir) {
+            Err(err) if err.kind() != io::ErrorKind::AlreadyExists => return Err(err.into()),
+            _ => super::private(dir)?,
+        }
+    }
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    io::Write::write_all(&mut file, text.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(record).map_err(|err| err.error)?;
+    gc::sync_dir(dir)
+}
+
+fn remove_record(record: &Path) {
+    if let Err(err) = fs::remove_file(record)
+        && err.kind() != io::ErrorKind::NotFound
+    {
+        warn!("cannot remove {}: {err}", record.display());
+    }
+}
+
+fn print(text: &str) {
+    for line in text.lines() {
+        info!("{line}");
     }
 }
 
@@ -95,11 +199,12 @@ fn object_name(path: &str) -> Result<&str> {
 /// logical `/nix/store/...` path or a bare name, which match every store.
 fn physical_store(path: &str) -> Option<PathBuf> {
     let parent = Path::new(path).parent()?;
-    if !parent.is_absolute() || parent == Path::new("/nix/store") {
+    if parent.as_os_str().is_empty() || parent == Path::new("/nix/store") {
         return None;
     }
-    // Store roots can be reached through a symlink. An unknown directory
-    // matches no store, so the repair reports the object as not found.
+    // Store roots can be reached through a symlink, and a relative path is
+    // from here. An unknown directory matches no store, so the repair
+    // reports the object as not found.
     Some(parent.canonicalize().unwrap_or_else(|_| parent.to_owned()))
 }
 
@@ -185,7 +290,8 @@ fn linked(
     Ok(affected)
 }
 
-fn report(affected: &BTreeSet<Affected>, unreadable: &[PathBuf]) {
+/// What to reinstall, as the lines a repair prints and records.
+fn report(affected: &BTreeSet<Affected>, unreadable: &[PathBuf]) -> String {
     let of = |pick: fn(&Affected) -> Option<&PathBuf>| affected.iter().filter_map(pick).collect();
     let installs: Vec<_> = of(|a| match a {
         Affected::Install(path) => Some(path),
@@ -199,32 +305,35 @@ fn report(affected: &BTreeSet<Affected>, unreadable: &[PathBuf]) {
         Affected::Prefix(prefix) => Some(prefix),
         _ => None,
     });
-    if !installs.is_empty() {
-        info!("reinstall these with `mise install --force <tool>@<version>`:");
-        for install in installs {
-            info!("  {}", install.display());
+    let mut lines = Vec::new();
+    let mut section = |title: &str, paths: &[&PathBuf]| {
+        if !paths.is_empty() {
+            lines.push(title.to_string());
+            lines.extend(paths.iter().map(|path| format!("  {}", path.display())));
         }
+    };
+    section(
+        "reinstall these with `mise install --force <tool>@<version>`:",
+        &installs,
+    );
+    section(
+        "these project package groups link it. Run `mise install` in each project, then \
+         restart anything already using them:",
+        &packages,
+    );
+    section(
+        "these prefixes link it, but whose they are is unknown. Reinstall what uses them:",
+        &unknown,
+    );
+    let unreadable: Vec<_> = unreadable.iter().collect();
+    section(
+        "some files could not be read, so other installs may link it too:",
+        &unreadable,
+    );
+    if lines.is_empty() {
+        lines.push("no install links it. Reinstall the tools that use it".to_string());
     }
-    if !packages.is_empty() {
-        info!("these project package groups link it. Run `mise install` in each project:");
-        for receipt in packages {
-            info!("  {}", receipt.display());
-        }
-    }
-    if !unknown.is_empty() {
-        warn!("these prefixes link it, but whose they are is unknown. Reinstall what uses them:");
-        for prefix in unknown {
-            warn!("  {}", prefix.display());
-        }
-    }
-    if !unreadable.is_empty() {
-        warn!("some files could not be read, so other installs may link it too:");
-        for path in unreadable {
-            warn!("  {}", path.display());
-        }
-    } else if affected.is_empty() {
-        info!("no install links it. Reinstall the tools that use it");
-    }
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -333,6 +442,42 @@ mod tests {
         for any in [format!("/nix/store/{name}"), name.to_string()] {
             assert_eq!(physical_store(&any), None);
         }
+        // A relative path is the store it names from here, not every store.
+        let relative = format!("./{name}");
+        assert_eq!(
+            physical_store(&relative),
+            Some(std::env::current_dir()?.canonicalize()?)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_repair_keeps_what_links_the_object_for_a_retry() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        fs::set_permissions(
+            tmp.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )?;
+        let record = record_path(tmp.path(), "aaaa-tool");
+        // Cleanup locks the runtime store whenever runtime exists.
+        let runtime_store = tmp.path().join("runtime/store");
+        assert_eq!(read_record(&record)?, None);
+        let affected = BTreeSet::from([
+            Affected::Install(PathBuf::from("/installs/jq/1.7")),
+            Affected::Package(PathBuf::from("/project/.mise-package")),
+        ]);
+        let text = report(&affected, &[]);
+        assert!(text.contains("/installs/jq/1.7") && text.contains("restart anything"));
+        write_record(&record, &text)?;
+        assert!(runtime_store.is_dir());
+        assert!(super::super::lock_runtime(tmp.path())?.is_some());
+        assert_eq!(read_record(&record)?.as_deref(), Some(text.as_str()));
+        remove_record(&record);
+        assert_eq!(read_record(&record)?, None);
+        assert_eq!(
+            report(&BTreeSet::new(), &[]),
+            "no install links it. Reinstall the tools that use it"
+        );
         Ok(())
     }
 
