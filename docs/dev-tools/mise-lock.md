@@ -625,6 +625,22 @@ mise upgrade --pr --dry-run --json
   until it lands, even next to a smaller update of the same package. A branch
   whose commit mise made for another group is left alone, and a group takes
   over mise's commit from a run without groups.
+- **Packages by repository.** With `source_urls`, a group takes only the cargo
+  packages whose crate names a matching `repository`, in addition to its
+  `cargo` globs, so one group can follow every crate a project or organization
+  publishes without listing them:
+
+  ```toml
+  [upgrade_prs.groups.jdx]
+  cargo = ["*"]
+  source_urls = ["https://github.com/jdx/*"]
+  ```
+
+  mise reads the repositories with `cargo metadata --locked`, which downloads
+  the crates it has not seen. A `git+` prefix, a `.git` suffix and a trailing
+  `/` are ignored, and case does not matter. Other providers do not have this
+  key.
+
 - **Failures.** A group that fails is reported, the others still run, and the
   command exits non-zero at the end.
 
@@ -642,6 +658,7 @@ Each group takes these keys:
 | `age_exclude`            | Crates, actions or images exempt from the release age                                                                                             |
 | `exclude_paths`          | Files or directories the docker provider skips                                                                                                    |
 | `exclude_packages`       | Actions, reusable workflows or images (`name` or `name:tag`) the group leaves as they are, such as one pinned to a commit no release tag names    |
+| `source_urls`            | Globs of the repositories the group's cargo packages come from, such as `["https://github.com/jdx/*"]`, read with `cargo metadata`                |
 | `verify`                 | A task to run before opening the pull request, as `--pr-verify`, without the GitHub token                                                         |
 
 A group's `verify` task is the project's choice, not the operator's, so it runs

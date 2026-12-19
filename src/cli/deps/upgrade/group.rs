@@ -109,6 +109,73 @@ pub(in crate::cli) async fn package_names(
     })
 }
 
+/// Where each of `provider`'s packages is developed, by name: the
+/// `repository` its published manifest names, as `cargo metadata` reads it.
+/// None for a provider mise cannot ask. A package without one is left out.
+pub(in crate::cli) async fn source_urls(
+    provider: &str,
+) -> Result<Option<BTreeMap<String, String>>> {
+    #[derive(Deserialize)]
+    struct Metadata {
+        packages: Vec<MetadataPackage>,
+    }
+    #[derive(Deserialize)]
+    struct MetadataPackage {
+        name: String,
+        source: Option<String>,
+        repository: Option<String>,
+    }
+    if provider != "cargo" {
+        return Ok(None);
+    }
+    let upgrades = discover(Some(provider), None).await?;
+    let manifest = &upgrades.locks[0].manifest;
+    let (env, remove) = planning_env().await?;
+    let mut cmd = std::process::Command::new("cargo");
+    for key in &remove {
+        cmd.env_remove(key);
+    }
+    // --locked: reading where packages come from must not change Cargo.lock.
+    let output = cmd
+        .envs(&env)
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--locked",
+            "--manifest-path",
+        ])
+        .arg(manifest)
+        .output()
+        .wrap_err("running cargo metadata")?;
+    if !output.status.success() {
+        bail!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let metadata: Metadata =
+        serde_json::from_slice(&output.stdout).wrap_err("reading cargo metadata")?;
+    Ok(Some(
+        metadata
+            .packages
+            .into_iter()
+            // Workspace members and path dependencies are not published.
+            .filter(|package| package.source.is_some())
+            .filter_map(|package| Some((package.name, normalize_source_url(&package.repository?))))
+            .collect(),
+    ))
+}
+
+/// `url` as source_urls globs match it: without a `git+` scheme prefix, a
+/// `.git` suffix or a trailing slash.
+pub(in crate::cli) fn normalize_source_url(url: &str) -> String {
+    let url = url.trim();
+    let url = url.strip_prefix("git+").unwrap_or(url);
+    let url = url.trim_end_matches('/');
+    url.strip_suffix(".git").unwrap_or(url).to_string()
+}
+
 /// The names a group with `bump` takes `provider`'s packages by, where they
 /// differ from `package_names`: the cargo requirements a bump knows how to
 /// raise, and the packages a `plan` command updates with a bump. A group with
