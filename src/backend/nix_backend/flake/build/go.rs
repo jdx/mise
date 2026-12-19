@@ -11,7 +11,11 @@ use std::io::{self, Cursor, Read};
 use std::sync::Arc;
 use tokio_util::io::{StreamReader, SyncIoBridge};
 
+/// Explicit --public-go-module approvals on one command line.
 const MAX_MODULES: usize = 128;
+/// Module versions approved through one reviewed go.sum. Large projects
+/// list hundreds, so this only guards against resource exhaustion.
+const MAX_REVIEWED_MODULES: usize = 10_000;
 const MAX_ZIP: u64 = 32 << 20;
 const MAX_TOTAL: u64 = 128 << 20;
 
@@ -80,8 +84,13 @@ impl Approvals {
             !modules.is_empty(),
             "the reviewed go.sum contains no modules"
         );
-        let mut approvals =
-            Self::new(&modules, vendor)?.ok_or_else(|| eyre!("missing Go module approvals"))?;
+        ensure!(
+            modules.len() <= MAX_REVIEWED_MODULES,
+            "the reviewed go.sum lists {} module versions, more than mise's safety bound of {MAX_REVIEWED_MODULES}",
+            modules.len()
+        );
+        let mut approvals = Self::from_versions(&modules, vendor)?
+            .ok_or_else(|| eyre!("missing Go module approvals"))?;
         approvals.reviewed_sum = Some(expected);
         Ok(Some(approvals))
     }
@@ -95,13 +104,17 @@ impl Approvals {
         args: &[String],
         vendor: Option<(String, String)>,
     ) -> Result<Option<Self>> {
-        if args.is_empty() && vendor.is_none() {
-            return Ok(None);
-        }
         ensure!(
             args.len() <= MAX_MODULES,
             "too many public Go module approvals"
         );
+        Self::from_versions(args, vendor)
+    }
+
+    fn from_versions(args: &[String], vendor: Option<(String, String)>) -> Result<Option<Self>> {
+        if args.is_empty() && vendor.is_none() {
+            return Ok(None);
+        }
         let versions = args
             .iter()
             .map(|arg| {

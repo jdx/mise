@@ -49,27 +49,43 @@ fn reviewed_sum_is_exclusive_and_bounded() -> Result<()> {
         assert!(options.validate().is_err());
     }
 
-    let project = tempfile::tempdir()?;
-    fs::write(project.path().join("flake.nix"), "{}")?;
-    let sums = (0..129)
-        .map(|i| {
-            format!(
-                "example.org/m{i} v1.0.0/go.mod h1:{}\n",
-                BASE64_STANDARD.encode([0; 32])
-            )
-        })
-        .collect::<String>();
-    fs::write(project.path().join("go.sum"), &sums)?;
-    let snapshot = LocalFlake::snapshot(project.path(), |_| true)?;
-    options.public_go_sum = Some(hex::encode(Sha256::digest(sums)));
-    options.validate()?;
-    let error = go::Approvals::for_snapshot(&snapshot, options)
-        .err()
-        .unwrap();
+    // A reviewed go.sum may approve far more versions than the command
+    // line, up to a safety bound against resource exhaustion.
+    let reviewed = |count: usize| -> Result<Option<go::Approvals>> {
+        let project = tempfile::tempdir()?;
+        fs::write(project.path().join("flake.nix"), "{}")?;
+        let sums = (0..count)
+            .map(|i| {
+                format!(
+                    "example.org/m{i} v1.0.0/go.mod h1:{}\n",
+                    BASE64_STANDARD.encode([0; 32])
+                )
+            })
+            .collect::<String>();
+        fs::write(project.path().join("go.sum"), &sums)?;
+        let snapshot = LocalFlake::snapshot(project.path(), |_| true)?;
+        let options = BuildOptions {
+            build_local: true,
+            public_go_sum: Some(hex::encode(Sha256::digest(sums))),
+            go_vendor: Some("vendor.drv".into()),
+            go_toolchain: Some("tool".into()),
+            ..Default::default()
+        };
+        options.validate()?;
+        go::Approvals::for_snapshot(&snapshot, options)
+    };
+    let above_explicit = reviewed(129)?.unwrap();
+    assert_eq!(above_explicit.versions.len(), 129);
+    let error = reviewed(10_001).err().unwrap().to_string();
+    assert!(error.contains("safety bound of 10000"), "{error}");
+    // Explicit approvals keep their command-line limit.
+    let args: Vec<_> = (0..129)
+        .map(|i| format!("example.org/m{i}@v1.0.0"))
+        .collect();
+    let error = go::Approvals::new(&args, None).err().unwrap().to_string();
     assert!(
-        error
-            .to_string()
-            .contains("too many public Go module approvals")
+        error.contains("too many public Go module approvals"),
+        "{error}"
     );
     Ok(())
 }
