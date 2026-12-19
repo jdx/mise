@@ -481,6 +481,41 @@ impl<'a> PipxOptions<'a> {
 /// Build the dependency request for an explicitly selected interpreter.  This
 /// keeps the request anchored to the PyPI tool's source, so its lockfile is
 /// consulted instead of whichever Python happens to be active in the shell.
+/// `index` with the HTTP Basic login that `http.credentials` holds for its host, written as
+/// the URL's user and password, for a uv process that is given the index through its
+/// environment. The environment is the child's own: the URL is never logged or written to a
+/// file, and a login already in `index` is left as it is.
+pub(crate) fn index_with_login(index: &str) -> String {
+    let Ok(mut url) = url::Url::parse(index) else {
+        return index.to_string();
+    };
+    let Some((login, password)) = mise_util::http_credentials::basic_login(&url) else {
+        return index.to_string();
+    };
+    if url.set_username(&login).is_err() || url.set_password(Some(&password)).is_err() {
+        return index.to_string();
+    }
+    url.into()
+}
+
+/// The `UV_INDEX_<NAME>_USERNAME` and `_PASSWORD` variables uv reads for the named index
+/// `name` at `url`, from the HTTP Basic login `http.credentials` holds for the URL's host.
+/// This is how uv takes a credential for an index of a tool's `indexes` option, whose URL
+/// cannot carry one.
+pub(crate) fn named_index_login_env(name: &str, url: &str) -> Vec<(String, String)> {
+    let Ok(url) = url::Url::parse(url) else {
+        return vec![];
+    };
+    let Some((login, password)) = mise_util::http_credentials::basic_login(&url) else {
+        return vec![];
+    };
+    let name = name.to_ascii_uppercase().replace('-', "_");
+    vec![
+        (format!("UV_INDEX_{name}_USERNAME"), login),
+        (format!("UV_INDEX_{name}_PASSWORD"), password),
+    ]
+}
+
 pub fn selected_python_dependency(request: &ToolRequest) -> Result<Option<ToolRequest>> {
     if request.ba().backend_type() != BackendType::Pipx {
         return Ok(None);
@@ -1809,7 +1844,7 @@ impl PIPXBackend {
             .env_values(tv.install_env())
             .env("UV_TOOL_DIR", tv.install_path())
             .env("UV_TOOL_BIN_DIR", tv.install_path().join("bin"))
-            .env("UV_INDEX", Self::get_index_url()?)
+            .env("UV_INDEX", index_with_login(&Self::get_index_url()?))
             // `uv tool install` takes a path as well as a requirement and resolves it from its
             // working directory, and a shim can start this install inside an untrusted project.
             .current_dir(tv.install_path())
@@ -3229,6 +3264,68 @@ cccccccccccccccccccccccccccccccccccccccc\trefs/heads/main\n";
         assert_eq!(latest(&backend).await.as_deref(), Some("2.0.0"));
         Settings::reset(None);
         registry.assert_async().await;
+    }
+
+    /// uv gets an index's `http.credentials` login through its own environment: as
+    /// the user and password of the index URL, or as `UV_INDEX_<NAME>_*` for a named index.
+    #[cfg(unix)]
+    #[test]
+    fn uv_index_takes_the_http_credentials_login() {
+        use super::{index_with_login, named_index_login_env};
+        use crate::config::settings::SettingsPartial;
+        use crate::config::{Settings, SettingsExt};
+        use confique::Layer;
+        use mise_settings::{HttpCredential, HttpCredentialScheme};
+
+        let _settings = crate::test::SettingsGuard::lock();
+        let mut partial = SettingsPartial::empty();
+        partial.http.credentials = Some(IndexMap::from([
+            (
+                "uv-basic.example.test".to_string(),
+                HttpCredential {
+                    command: Some("printf 'alice:p@ss/w:rd'".to_string()),
+                    scheme: Some(HttpCredentialScheme::Basic),
+                    ..Default::default()
+                },
+            ),
+            (
+                "uv-bearer.example.test".to_string(),
+                HttpCredential {
+                    command: Some("printf token".to_string()),
+                    ..Default::default()
+                },
+            ),
+        ]));
+        Settings::reset(Some(partial));
+
+        assert_eq!(
+            index_with_login("https://uv-basic.example.test/pypi/simple/"),
+            "https://alice:p%40ss%2Fw%3Ard@uv-basic.example.test/pypi/simple/"
+        );
+        // no entry, a bearer credential, and a login already in the URL stay as they are
+        for url in [
+            "https://pypi.org/simple/",
+            "https://uv-bearer.example.test/simple/",
+            "https://bob:secret@uv-basic.example.test/simple/",
+        ] {
+            assert_eq!(index_with_login(url), url);
+        }
+
+        assert_eq!(
+            named_index_login_env("my-private", "https://uv-basic.example.test/simple"),
+            [
+                (
+                    "UV_INDEX_MY_PRIVATE_USERNAME".to_string(),
+                    "alice".to_string()
+                ),
+                (
+                    "UV_INDEX_MY_PRIVATE_PASSWORD".to_string(),
+                    "p@ss/w:rd".to_string()
+                ),
+            ]
+        );
+        assert!(named_index_login_env("x", "https://pypi.org/simple").is_empty());
+        Settings::reset(None);
     }
 
     /// Only a dated latest release is kept for the window, and only under a

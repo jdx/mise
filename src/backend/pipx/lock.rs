@@ -529,16 +529,28 @@ impl PIPXBackend {
             // is pinned because `install_env` could otherwise pick `unsafe-best-match`.
             // Extra indexes would be searched before the default index, so they and the
             // deprecated spelling of the default index are dropped to keep that order.
-            cmd.env("UV_INDEX", index)
-                .env("UV_DEFAULT_INDEX", default_index)
+            cmd.env("UV_INDEX", index_with_login(&index))
+                .env("UV_DEFAULT_INDEX", index_with_login(&default_index))
                 .env("UV_INDEX_STRATEGY", "first-index")
                 .env_remove("UV_EXTRA_INDEX_URL")
                 .env_remove("UV_INDEX_URL")
         } else {
             // The registry replaces the default index, so every dependency has to
             // come from it.
-            cmd.env("UV_DEFAULT_INDEX", index)
+            cmd.env("UV_DEFAULT_INDEX", index_with_login(&index))
         };
+        // An index of the tool's `indexes` option has a name and a URL without a login, so
+        // uv takes its credential from variables named for it.
+        for table in PipxOptions::new(&raw).indexes()? {
+            if let (Some(name), Some(url)) = (
+                table.get("name").and_then(toml::Value::as_str),
+                table.get("url").and_then(toml::Value::as_str),
+            ) {
+                for (key, value) in named_index_login_env(name, url) {
+                    cmd = cmd.env(key, value);
+                }
+            }
+        }
         // The lock runs with `--no-config`, which also skips a `keyring-provider` in
         // the user's uv.toml, so the setting that authenticates mise's own index
         // requests has to reach uv here too.
