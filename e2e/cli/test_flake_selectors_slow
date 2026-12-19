@@ -31,7 +31,7 @@ cd project
 source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
 # The default shell also sets a variable that runs code (PAGER), and its
 # hook calls a stdenv function and exports over the shell's MIXED.
-perl -0pi -e 's/shellHook = "touch hook-ran";/PAGER = "flake-pager";\n          shellHook = "touch hook-ran; addToSearchPath HOOK_SEARCH \/from-hook; export HOOK_SEARCH MIXED=hook";/' flake.nix
+perl -0pi -e 's/shellHook = "touch hook-ran";/PAGER = "flake-pager";\n          shellHook = "touch hook-ran; mkdir -p from-hook; addToSearchPath HOOK_SEARCH \$PWD\/from-hook; export HOOK_SEARCH MIXED=hook";/' flake.nix
 grep -q flake-pager flake.nix
 git -c user.name=e2e -c user.email=e2e@example.invalid commit -qam hook
 
@@ -77,7 +77,7 @@ assert_fail "test -e hook-ran"
 # what it exports and the shell's PAGER reach the command.
 assert "mise x --flake --hook -- printenv MIXED" "hook"
 assert_succeed "test -e hook-ran"
-assert "mise x --flake --hook -- printenv HOOK_SEARCH" "/from-hook"
+assert "mise x --flake --hook -- printenv HOOK_SEARCH" "$PWD/from-hook"
 assert "mise x --flake --hook -- printenv PAGER" "flake-pager"
 # The approval is recorded.
 assert "MISE_YES=0 mise x --flake --hook -- printenv MIXED </dev/null" "hook"
