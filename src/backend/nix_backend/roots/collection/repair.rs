@@ -23,6 +23,7 @@ impl NixRoot {
             "cannot repair a custom MISE_NIX_ROOT"
         );
         let name = object_name(path)?;
+        let only = physical_store(path);
         let client = Client::default();
         let stores = Stores::lock(&dirs::DATA, &short_root()?, &client, Purpose::Repair)?;
         let mut found = false;
@@ -31,6 +32,12 @@ impl NixRoot {
         let mut copying = Vec::new();
         let mut repairable = false;
         for store in &stores.managed {
+            // A path in one store's directory repairs only that store.
+            if let Some(only) = &only
+                && store.path.join("store").canonicalize().ok().as_ref() != Some(only)
+            {
+                continue;
+            }
             let objects = store.registry.objects(&client).map_err(gc::name_repair)?;
             let Some(object) = objects
                 .iter()
@@ -84,6 +91,18 @@ fn object_name(path: &str) -> Result<&str> {
         .ok_or_else(|| eyre!("expected a Nix store path, not {path}"))
 }
 
+/// The store directory a path in mise's store names, or `None` for the
+/// logical `/nix/store/...` path or a bare name, which match every store.
+fn physical_store(path: &str) -> Option<PathBuf> {
+    let parent = Path::new(path).parent()?;
+    if !parent.is_absolute() || parent == Path::new("/nix/store") {
+        return None;
+    }
+    // Store roots can be reached through a symlink. An unknown directory
+    // matches no store, so the repair reports the object as not found.
+    Some(parent.canonicalize().unwrap_or_else(|_| parent.to_owned()))
+}
+
 type Inode = (u64, u64);
 
 /// What a prefix that links the object belongs to, from its marker.
@@ -93,7 +112,7 @@ enum Affected {
     Install(PathBuf),
     /// A project's package group, by its receipt, from `.mise-package`.
     Package(PathBuf),
-    /// A prefix with neither marker.
+    /// A prefix whose owner is unknown: neither marker could be read.
     Prefix(PathBuf),
 }
 
@@ -141,12 +160,23 @@ fn linked(
             }
         }
         if shares {
-            let marker = |name| fs::read(prefix.path().join(name)).ok();
-            let path = |bytes: Vec<u8>| PathBuf::from(String::from_utf8_lossy(&bytes).into_owned());
+            // A marker that is there but cannot be read leaves the owner
+            // unknown, like no marker, and is reported as unreadable.
+            let mut marker = |name| {
+                let path = prefix.path().join(name);
+                match fs::read(&path) {
+                    Ok(bytes) => Some(PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                    Err(_) => {
+                        unreadable.push(path);
+                        None
+                    }
+                }
+            };
             affected.insert(if let Some(owner) = marker(".owner") {
-                Affected::Install(path(owner))
+                Affected::Install(owner)
             } else if let Some(receipt) = marker(".mise-package") {
-                Affected::Package(path(receipt))
+                Affected::Package(receipt)
             } else {
                 Affected::Prefix(prefix.path())
             });
@@ -156,15 +186,19 @@ fn linked(
 }
 
 fn report(affected: &BTreeSet<Affected>, unreadable: &[PathBuf]) {
-    let installs = affected.iter().filter_map(|a| match a {
-        Affected::Install(path) | Affected::Prefix(path) => Some(path),
-        Affected::Package(_) => None,
+    let of = |pick: fn(&Affected) -> Option<&PathBuf>| affected.iter().filter_map(pick).collect();
+    let installs: Vec<_> = of(|a| match a {
+        Affected::Install(path) => Some(path),
+        _ => None,
     });
-    let packages = affected.iter().filter_map(|a| match a {
+    let packages: Vec<_> = of(|a| match a {
         Affected::Package(receipt) => Some(receipt),
         _ => None,
     });
-    let (installs, packages): (Vec<_>, Vec<_>) = (installs.collect(), packages.collect());
+    let unknown: Vec<_> = of(|a| match a {
+        Affected::Prefix(prefix) => Some(prefix),
+        _ => None,
+    });
     if !installs.is_empty() {
         info!("reinstall these with `mise install --force <tool>@<version>`:");
         for install in installs {
@@ -175,6 +209,12 @@ fn report(affected: &BTreeSet<Affected>, unreadable: &[PathBuf]) {
         info!("these project package groups link it. Run `mise install` in each project:");
         for receipt in packages {
             info!("  {}", receipt.display());
+        }
+    }
+    if !unknown.is_empty() {
+        warn!("these prefixes link it, but whose they are is unknown. Reinstall what uses them:");
+        for prefix in unknown {
+            warn!("  {}", prefix.display());
         }
     }
     if !unreadable.is_empty() {
@@ -254,6 +294,45 @@ mod tests {
         assert_eq!(inodes.len(), 1);
         assert!(installs?.is_empty());
         assert_eq!(unreadable, vec![object.join("locked"), hidden]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_owner_marker_leaves_the_owner_unknown() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let object = root.join("store/aaaa-tool");
+        fs::create_dir_all(&object)?;
+        fs::write(object.join("tool"), "tool")?;
+        let prefix = root.join("pabc");
+        fs::create_dir_all(prefix.join("r"))?;
+        fs::hard_link(object.join("tool"), prefix.join("r/tool"))?;
+        // A directory where the marker file should be cannot be read as one.
+        fs::create_dir(prefix.join(".mise-package"))?;
+        let mut unreadable = Vec::new();
+        let inodes = inodes(&object, &mut unreadable);
+        let affected = linked(root, &inodes, &mut unreadable)?;
+        assert_eq!(affected, BTreeSet::from([Affected::Prefix(prefix.clone())]));
+        assert_eq!(unreadable, vec![prefix.join(".mise-package")]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_path_in_mise_store_names_that_store_only() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = tmp.path().join("nix/store");
+        fs::create_dir_all(&store)?;
+        let name = "0123456789abcdfghijklmnpqrsvwxyz-jq-1.7";
+        let local = format!("{}/{name}", store.display());
+        assert_eq!(physical_store(&local), Some(store.canonicalize()?));
+        // Through a symlink to the store root, as data/nix can be.
+        let link = tmp.path().join("short");
+        std::os::unix::fs::symlink(tmp.path().join("nix"), &link)?;
+        let linked = format!("{}/store/{name}", link.display());
+        assert_eq!(physical_store(&linked), Some(store.canonicalize()?));
+        for any in [format!("/nix/store/{name}"), name.to_string()] {
+            assert_eq!(physical_store(&any), None);
+        }
         Ok(())
     }
 
