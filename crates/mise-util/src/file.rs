@@ -631,6 +631,24 @@ fn copy_tree_file(from: &Path, to: &Path) -> Result<()> {
 
     let c_from = CString::new(from.as_os_str().as_bytes())?;
     let c_to = CString::new(to.as_os_str().as_bytes())?;
+    // A clone shares the source's blocks and metadata, so it is cheap and keeps compression
+    // intact. It only works for a new destination on the same APFS volume; otherwise fall back.
+    // SAFETY: both paths are NUL-terminated and outlive the call, and a null state is allowed.
+    let cloned = unsafe {
+        nix::libc::copyfile(
+            c_from.as_ptr(),
+            c_to.as_ptr(),
+            std::ptr::null_mut(),
+            nix::libc::COPYFILE_ACL
+                | nix::libc::COPYFILE_STAT
+                | nix::libc::COPYFILE_XATTR
+                | nix::libc::COPYFILE_DATA
+                | nix::libc::COPYFILE_CLONE_FORCE,
+        )
+    } == 0;
+    if cloned {
+        return Ok(());
+    }
     let steps = [
         nix::libc::COPYFILE_DATA,
         nix::libc::COPYFILE_ACL | nix::libc::COPYFILE_STAT | nix::libc::COPYFILE_XATTR,
