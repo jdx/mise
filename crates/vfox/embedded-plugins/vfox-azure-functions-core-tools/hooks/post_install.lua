@@ -1,6 +1,5 @@
 --- Called after installation is complete to fix binary permissions.
---- @param ctx table
---- @field ctx.rootPath string Installation root path
+--- @param ctx {rootPath: string} Installation root path
 function PLUGIN:PostInstall(ctx)
     local os_type = RUNTIME.osType
 

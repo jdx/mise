@@ -1,7 +1,7 @@
 //! Resolve literal Docker Hub and GHCR image references. Never evaluate
 //! Dockerfile variables or send a registry request to a host from the file.
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use eyre::{ContextCompat, Result, WrapErr, bail};
@@ -374,32 +374,53 @@ fn dockerfile_images(text: &str) -> Vec<Image<'_>> {
     results
 }
 
+/// The workflows and Dockerfiles the update reads, and whether each is a workflow.
+fn image_files(root: &Path, opts: &DepsUpgrade) -> Result<Vec<(PathBuf, bool)>> {
+    let mut paths = files(root, false).collect::<Result<Vec<_>>>()?;
+    paths.sort();
+    Ok(paths
+        .into_iter()
+        .filter(|path| {
+            !opts
+                .exclude_path
+                .iter()
+                .any(|p| path.starts_with(p.strip_prefix(".").unwrap_or(p)))
+        })
+        .filter_map(|path| {
+            let yaml = workflow(&path);
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            (yaml
+                || name == "Dockerfile"
+                || name.starts_with("Dockerfile.")
+                || name.ends_with(".Dockerfile"))
+            .then_some((path, yaml))
+        })
+        .collect())
+}
+
+/// The names of the images the files reference, read without resolving any.
+pub(super) fn names(root: &Path, opts: &DepsUpgrade) -> Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    for (path, yaml) in image_files(root, opts)? {
+        let text = std::fs::read_to_string(root.join(&path))?;
+        let references = if yaml {
+            workflow_images(&text).wrap_err_with(|| format!("reading {}", path.display()))?
+        } else {
+            dockerfile_images(&text)
+        };
+        names.extend(references.into_iter().map(|image| image.reference.name));
+    }
+    Ok(names)
+}
+
 pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     let mut plan = Plan::default();
     let mut cache = BTreeMap::<Reference, Resolution>::new();
     let cutoff = cutoff(opts)?;
-    let mut paths = files(root, false).collect::<Result<Vec<_>>>()?;
-    paths.sort();
-    for path in paths {
-        if opts
-            .exclude_path
-            .iter()
-            .any(|p| path.starts_with(p.strip_prefix(".").unwrap_or(p)))
-        {
-            continue;
-        }
-        let yaml = workflow(&path);
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-        if !(yaml
-            || name == "Dockerfile"
-            || name.starts_with("Dockerfile.")
-            || name.ends_with(".Dockerfile"))
-        {
-            continue;
-        }
+    for (path, yaml) in image_files(root, opts)? {
         let text = std::fs::read_to_string(root.join(&path))?;
         let mut next = text.clone();
         let references = if yaml {

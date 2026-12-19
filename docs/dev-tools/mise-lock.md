@@ -283,7 +283,7 @@ MISE_SAFE=1 mise lock --bump --json
 
 `mise upgrade --pr` upgrades the project's tools and opens a GitHub pull request
 with the result, so a repository can keep `mise.toml` and `mise.lock` current
-without Renovate or Dependabot. Every backend mise can lock is relocked the way
+without Renovate or Dependabot ([overview and migration](/dev-tools/upgrade-prs.html)). Every backend mise can lock is relocked the way
 `mise lock` would, which tools that edit `mise.lock` from outside cannot do.
 
 ```sh
@@ -303,11 +303,25 @@ the upgrade lives on the branch, and the versions upgraded from stay installed.
   request, because the tools share `mise.toml` and `mise.lock`: a pull request
   per tool would conflict with the others as soon as one merged. To keep a tool
   apart, name it and give it its own branch:
-  `mise upgrade --bump --pr --pr-branch mise/upgrade-node node`.
+  `mise upgrade --bump --pr --pr-branch mise/upgrade-node node`, or split the
+  pull request into [groups](#upgrade-pull-request-groups) in `mise.toml`.
 - **Later runs update it.** A run that finds an open pull request from the same
   branch to the same base force-pushes the branch and replaces the title and
-  description instead of opening another. Do not push your own commits to the
-  branch.
+  description instead of opening another. A pull request someone else opened
+  from the branch keeps its title and description.
+- **Stale ones close.** When a run changes nothing and every file mise's
+  commit on the branch changed is already the same on the base branch, mise
+  closes the pull request it opened and comments why. A narrower run, such as one
+  that names a single tool, leaves a pull request with other updates open, and
+  so does one whose pull request also carries commits the base does not have.
+- **Your commits stay.** mise marks its commit with `Mise-Upgrade-Branch` and
+  `Mise-Upgrade-Tree` trailers. If the branch tip is not that commit, for
+  example a fix you pushed or an amended commit with changed files, mise warns
+  and leaves the branch and its pull request alone. An amend that changes only
+  the message keeps mise's files, so the next run replaces it. Closing the pull request is not enough:
+  keep what you need from the branch, then delete it to let mise update it
+  again. The push itself is leased on the tip mise checked, so a commit pushed
+  during the run is not overwritten either.
 - **Which versions.** Only tools from the project's config are upgraded, as with
   `--no-global`. If the upgrade changes a config file outside the repository,
   such as a parent directory's, no pull request is opened; name the tools to
@@ -349,7 +363,11 @@ includes must also be tracked. Remove local Cargo patches and source
 overrides outside these tracked inputs before updating. PR mode does not
 support Cargo directory sources or local registries. Unset `UV_CONFIG_FILE`
 so uv uses the project configuration.
-The pull request can contain just a package lockfile if all tools are current. An explicit
+The pull request can contain just a package lockfile if all tools are current. To give
+Docker images, GitHub Actions or requirement bumps a pull request of their own, name
+the provider, as in `mise deps upgrade github-actions --pr` or
+`mise deps upgrade cargo --bump --pr`; see
+[pull requests for one provider](/dev-tools/deps.html#pull-requests). An explicit
 `--minimum-release-age` also applies to [project updates](./deps.md#upgrade).
 `--bump` applies only to tools.
 
@@ -382,15 +400,28 @@ on:
   workflow_dispatch:
   schedule:
     - cron: "0 6 * * 1"
+  # Someone ticked the rebase box in an upgrade pull request's description.
+  pull_request:
+    types: [edited]
 
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || 'schedule' }}
   cancel-in-progress: false
 
 jobs:
   mise-upgrade:
+    # A description edit runs only when it ticked the rebase box of a pull
+    # request mise opened from this repository. mise checks the box again.
+    if: >-
+      github.event_name != 'pull_request' || (
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.head.ref == 'mise/upgrade' &&
+        github.event.sender.type != 'Bot' &&
+        github.event.changes.body &&
+        contains(github.event.pull_request.body, '- [x] <!-- mise rebase -->') &&
+        !contains(github.event.changes.body.from, '- [x] <!-- mise rebase -->'))
     permissions:
       contents: write
       pull-requests: write
@@ -398,22 +429,268 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A rebase starts from the pull request's base branch.
+          ref: ${{ github.event.pull_request.base.ref }}
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
       - run: |
-          mise upgrade --bump --pr --pr-verify test
+          if [ -n "$REBASE" ]; then
+            set -- --pr-rebase "$REBASE"
+          fi
+          exec mise upgrade --bump --pr --pr-verify test "$@"
         env:
           MISE_EXPERIMENTAL: 1
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REBASE: ${{ github.event.pull_request.number }}
 ```
 
 The repository must allow GitHub Actions to create pull requests (Settings →
 Actions → General → Workflow permissions). GitHub does not start workflows for
 pushes and pull requests made with the workflow's own `GITHUB_TOKEN`, so CI
 does not run on the pull request until someone pushes to it or closes and
-reopens it. To have CI run on its own, check out and run the command with a
-GitHub App token or a fine-grained personal access token with contents and
-pull request write access, passed to both `actions/checkout` (`token:`) and
-the `GITHUB_TOKEN` environment variable.
+reopens it. To have CI run on its own, store a GitHub App token or a
+fine-grained personal access token with contents and pull request write access
+as a repository secret, and name it with `--token-secret`:
+
+```sh
+mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN --write
+```
+
+The workflow then passes that secret to mise as `GITHUB_TOKEN`, and checks out
+with `persist-credentials: false`, so the push uses the secret rather than the
+workflow's own token.
+
+#### Rebasing a pull request {#rebasing-upgrade-pull-requests}
+
+The description of each pull request `mise upgrade --pr` opens ends with a box:
+
+```md
+- [ ] Tick to have mise redo this pull request from the latest `main`, replacing any commits pushed to its branch
+```
+
+Ticking it edits the description, which starts the generated workflow within
+seconds. The workflow runs only for a box someone ticked (not a bot), in a
+pull request from this repository on mise's branch. It checks out the pull
+request's base branch, not the pull request, and runs
+`mise upgrade --pr --pr-rebase <number>` with the pull request's number.
+
+Before it plans anything, mise checks that the pull request is open, on a
+branch of this repository, opened by mise, with its box ticked, and that the
+checkout is at the latest commit of its base, which the redone pull request
+starts from. It then redoes that pull request and no other: with
+`[upgrade_prs]`, it plans the group the branch belongs to, but publishes only
+that branch. Commits someone else pushed to the branch, which a run otherwise
+leaves alone, are replaced, so keep any you need on another branch before
+ticking the box. When nothing is left to update, they stay as they are.
+
+Publishing rewrites the description, which unticks the box. A run that
+publishes nothing, or fails after the check, unticks it, so ticking it again
+retries. A run stopped before it finished can leave the box ticked: untick it,
+then tick it again.
+
+GitHub starts no `pull_request` workflow while a pull request has merge
+conflicts, so ticking the box of a conflicting pull request does nothing. Every
+run of the workflow builds each pull request it updates from the latest base, so
+the next scheduled run resolves the conflict; to resolve it sooner, run the
+workflow by hand from the Actions tab. Neither replaces commits someone else
+pushed to the branch, since only a rebase does that. For such a pull request,
+tick its box, then run the workflow's command yourself with `--pr-rebase` and
+the pull request's number, from a checkout of the latest base. With
+`[upgrade_prs]`:
+
+```sh
+mise upgrade --pr --pr-rebase 123
+```
+
+The workflow takes the `pull_request` event rather than `pull_request_target`,
+which GitHub blocks in public repositories by default. On a `pull_request`
+event the workflow file comes from the pull request, but only someone who can
+push branches to the repository can put one there, and they can already run
+workflows. A fork's pull request fails the workflow's check, since its branch
+is not in this repository, and would get no secrets anyway.
+
+#### Pull request groups <Badge type="warning" text="experimental" /> {#upgrade-pull-request-groups}
+
+With an `[upgrade_prs]` table in `mise.toml`, `mise upgrade --pr` opens one pull
+request per group instead of one for everything. Each group names the tools and
+the [dependency provider](/dev-tools/deps.html#upgrade) packages it takes, and how
+to upgrade them:
+
+```toml
+[upgrade_prs]
+minimum_release_age = "7d"
+
+# The aube tool and its crates move together, in one pull request.
+[upgrade_prs.groups.aube]
+tools = ["aube"]
+cargo = ["aube", "aube-*"]
+bump = true
+minimum_release_age = "0s"
+
+# Every other tool, within its configured range.
+[upgrade_prs.groups.tools]
+tools = ["*"]
+
+# A new major Node.js, such as node = "24" becoming "26", in a pull request of
+# its own; the tools group above keeps updating it within "24" meanwhile.
+[upgrade_prs.groups.node-major]
+tools = ["node"]
+bump = true
+
+# Every crate no group above took. A breaking update gets its own pull request.
+[upgrade_prs.groups.cargo]
+cargo = ["*"]
+bump = true
+breaking = "separate"
+
+[upgrade_prs.groups.actions]
+github-actions = ["*"]
+
+# The tools that benchmarks/mise.toml declares.
+[upgrade_prs.groups.benchmarks]
+dir = "benchmarks"
+tools = ["*"]
+pin = true
+```
+
+`mise upgrade --pr` then runs every group, `--group` (repeatable) runs only the
+groups whose names match a glob, and `--dry-run --json` lists the pull request
+each group would open, with its branch, tools and packages, without changing
+anything:
+
+```sh
+mise upgrade --pr --group 'cargo*'
+mise upgrade --pr --dry-run --json
+```
+
+- **First match wins.** Groups are matched in the order they are written, and a
+  package belongs to the first group whose globs match it, as does a tool
+  among the groups of its kind (see the next point), so a
+  catch-all group such as `cargo = ["*"]` gets only what the groups before it
+  left. `exclude_tools` leaves tools to a later group. `--group` picks which
+  groups run, but every group still claims its packages, so `--group cargo`
+  does not take the `aube` crates.
+- **A tool in two groups.** Tools are matched twice: once for the groups with
+  `bump` or `pin`, and once for those without. A tool can so belong to a group
+  that updates it within its requirement and to one that raises the
+  requirement itself, each with its own pull request. The group with `bump`
+  then proposes only a new requirement, and has nothing to update while the
+  requirement already names the latest version; without a group that takes
+  the tool without `bump`, it does both. A group that pins writes the exact
+  newest version into the requirement, so it always takes the newer version
+  too.
+- **One branch each.** A group's pull request is on `mise/upgrade-<group>`
+  (`branch_prefix` changes the `mise/upgrade-` part), and each group runs from
+  the checkout as it was, so the rules above apply to each: later runs update
+  the pull request, a group with nothing left to update closes its stale one,
+  and a branch with someone else's commits is left alone until someone ticks
+  its [rebase box](#rebasing-upgrade-pull-requests). A group name is
+  letters and digits with a single `.`, `_` or `-` between them.
+- **Providers.** Any key other than the ones below names a provider and lists
+  globs of package names. `cargo` and `npm` match the requirements in the
+  manifests, `go` the modules `go.mod` requires, `bundler` the gems in
+  `Gemfile.lock`, `docker` the image names, and `github-actions` and a
+  [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider with a
+  `plan` command the packages with an update. A `plan` provider plans again
+  when its update is applied, after the group's tool upgrade, and its commit
+  names what it applied then. It applies only the packages the group planned,
+  and with `breaking = "separate"`, only the changes still on the right side of
+  that line: one that turned breaking, or stopped being, waits for a later run. `uv` and a provider with a `run`
+  command update their files as a whole, so a group takes them with `["*"]`.
+  Without `bump`, the first group to take all of a provider's packages
+  refreshes the lockfile as `mise deps upgrade` does. A group that takes only
+  some of them updates just those with `cargo`, `bundler`, `go`,
+  `github-actions`, `docker` and a provider with a `plan` command; `npm`
+  refreshes its lockfile as a whole, so it needs `bump` for that. A `cargo`
+  or `npm` group with `bump` raises the requirements of the packages it takes
+  where a new release needs it, and also refreshes them within their
+  requirements, so a release the requirement already allows still arrives:
+  `cargo` refreshes each crate the group takes, and `npm` refreshes its
+  lockfile when the group takes every npm package. `cargo` packages are the
+  crates the manifests require and the ones only `Cargo.lock` holds. For a
+  provider with a `plan` command, a group with `bump` takes the packages that
+  command updates with a bump, leaving the rest to a later group. A group with
+  `bump` cannot take a provider that updates its files as a whole.
+- **Breaking updates.** With `breaking = "separate"`, each package update its
+  provider calls breaking, such as a new major Cargo or npm requirement, gets a
+  pull request of its own on `mise/upgrade-<group>--<provider>/<package>`.
+  A name a branch cannot hold as it is, such as `@types/node`, is written
+  with `-` and a short hash of the name: `npm/types-node-<hash>`.
+  Tools are never split: which tool version breaks anything is the backend's
+  business, not a version-number rule. Each run of the group also checks the
+  pull requests on its `--` branches that its plan no longer has: the update
+  landed, stopped being breaking, went to another group, or the group no longer
+  separates them. Either way, a pull request that holds anything besides
+  mise's commit for the group stays open. One whose update landed closes. Before
+  that, one closes only when another of the group's pull requests published its
+  breaking update (or, for a split with none, every update it makes) in the
+  same run, from and to the same versions; its files need not match the base. An
+  update the release age holds back, or that went to another group, stays open
+  until it lands, even next to a smaller update of the same package. A branch
+  whose commit mise made for another group is left alone, and a group takes
+  over mise's commit from a run without groups.
+- **Packages by repository.** With `source_urls`, a group takes only the cargo
+  packages whose crate names a matching `repository`, in addition to its
+  `cargo` globs, so one group can follow every crate a project or organization
+  publishes without listing them:
+
+  ```toml
+  [upgrade_prs.groups.jdx]
+  cargo = ["*"]
+  source_urls = ["https://github.com/jdx/*"]
+  ```
+
+  mise reads the repositories with `cargo metadata --locked --all-features`,
+  which downloads the crates it has not seen. A `git+` prefix, a `.git` suffix
+  and a trailing `/` are ignored, and case does not matter. A crate locked
+  from more than one repository goes to the group only when each of them
+  matches, and the group always names the crates it updates, so crates it did
+  not match, such as git dependencies, stay as they are. Other providers do
+  not have this key.
+
+- **Failures.** A group that fails is reported, the others still run, and the
+  command exits non-zero at the end.
+
+Each group takes these keys:
+
+| Key                      | What it does                                                                                                                                                                                                                      |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tools`, `exclude_tools` | Globs of the tools the group upgrades, as named in `[tools]`                                                                                                                                                                      |
+| `<provider>`             | Globs of that provider's packages, such as `cargo = ["serde*"]`                                                                                                                                                                   |
+| `bump`                   | Upgrade past the configured ranges, as `--bump` does for tools and `mise deps upgrade --bump` for cargo, npm, docker and github-actions                                                                                           |
+| `pin`                    | Write the exact version each tool resolves to; implies `bump` for tools                                                                                                                                                           |
+| `breaking`               | `"together"` (the default) or `"separate"`                                                                                                                                                                                        |
+| `dir`                    | Run the group in this directory, relative to the project of the config with `[upgrade_prs]`; its tools are those that directory's config declares                                                                                 |
+| `minimum_release_age`    | Overrides `upgrade_prs.minimum_release_age` and, for tools, the `minimum_release_age` setting; a tool's own `minimum_release_age` option still wins. In safe mode, a value shorter than the operator's is ignored, with a warning |
+| `age_exclude`            | Crates, actions or images exempt from the release age                                                                                                                                                                             |
+| `exclude_paths`          | Files or directories the docker provider skips                                                                                                                                                                                    |
+| `exclude_packages`       | Actions, reusable workflows or images (`name` or `name:tag`) the group leaves as they are, such as one pinned to a commit no release tag names; no group in the directory updates an excluded action                              |
+| `source_urls`            | Globs of the repositories the group's cargo packages come from, such as `["https://github.com/jdx/*"]`, read with `cargo metadata`                                                                                                |
+| `verify`                 | A task to run before opening the pull request, as `--pr-verify`, without the GitHub token                                                                                                                                         |
+
+A group's `verify` task is the project's choice, not the operator's, so it runs
+without the GitHub token variables. It still runs in the checkout, with the Git
+credentials the checkout has. Run groups only for trusted projects, in a
+dedicated checkout that holds no write credential: in GitHub Actions, check out
+with `persist-credentials: false`, and mise authenticates its own push to
+github.com.
+
+The groups set what to upgrade, so `mise upgrade --pr` refuses `--bump`,
+`--deps`, tool names and the other flags a group sets while the config has
+`[upgrade_prs]`. `[skills]` move with the first group that takes a tool. The
+closest project config file with an `[upgrade_prs]` table is the one used,
+including for a group's `dir`, even when that directory has a table of its
+own; global config cannot declare groups.
+
+With `[upgrade_prs]` in `mise.toml`, `mise generate github-action --upgrade-pr`
+writes a workflow that runs `mise upgrade --pr` every Monday, with no `--bump`,
+`--deps` or `--task`, since the groups set those. `--daily-group` (repeatable)
+runs the groups it matches on the other days too, for groups that should not
+wait a week:
+
+```sh
+mise generate github-action --upgrade-pr --daily-group 'cargo-aube' --token-secret UPGRADE_TOKEN --write
+```
 
 ### Pinning a locked version
 

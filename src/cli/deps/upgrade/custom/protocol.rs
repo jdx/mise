@@ -18,6 +18,19 @@ pub(in crate::cli::deps::upgrade) struct Selection {
     pub bump: bool,
     pub packages: Vec<String>,
     pub json: bool,
+    /// When it applies, only the changes whose `breaking` is this.
+    pub breaking: Option<bool>,
+}
+
+/// A change a structured provider plans, as a pull request group splits them.
+#[derive(Debug, Clone)]
+pub(in crate::cli) struct Planned {
+    /// The file it is in, relative to the project.
+    pub path: String,
+    pub name: String,
+    pub from: String,
+    pub to: String,
+    pub breaking: bool,
 }
 
 #[derive(Serialize)]
@@ -122,6 +135,113 @@ impl Runner<'_> {
         dry_run: bool,
     ) -> Result<bool> {
         let options = &provider.selection;
+        let mut request = self.plan(provider, plan)?;
+        if !dry_run && let Some(breaking) = options.breaking {
+            // As the group splits them: a package with a breaking change in
+            // any file moves as a whole, its other changes with it.
+            let breaking_packages = request
+                .changes
+                .iter()
+                .filter(|change| change.breaking)
+                .map(|change| change.name.clone())
+                .collect::<BTreeSet<_>>();
+            let (keep, defer): (Vec<_>, Vec<_>) = std::mem::take(&mut request.changes)
+                .into_iter()
+                .partition(|change| breaking_packages.contains(&change.name) == breaking);
+            for change in defer {
+                info!(
+                    "{}: {} {} -> {} is {} now, so it waits for a later run on its own branch",
+                    provider.name,
+                    change.name,
+                    change.from,
+                    change.to,
+                    if breaking {
+                        "no longer breaking"
+                    } else {
+                        "breaking"
+                    }
+                );
+            }
+            request.changes = keep;
+        }
+        if options.json {
+            miseprintln!("{}", serde_json::to_string(&request.changes)?);
+        } else {
+            for change in &request.changes {
+                miseprintln!(
+                    "{}: {} {} -> {}",
+                    change.path.display(),
+                    change.name,
+                    change.from,
+                    change.to
+                );
+            }
+        }
+        if dry_run {
+            return Ok(false);
+        }
+        if request.changes.is_empty() {
+            provider.record_applied(vec![]);
+            return Ok(false);
+        }
+        self.invoke(apply, &request, Stdio::inherit())?;
+        // Apply has to make every change it was given: one it left, which
+        // the planner proposes again from where it was, to any version,
+        // would be in the commit's update trailers without being in it.
+        let left = self
+            .plan(provider, plan)?
+            .changes
+            .into_iter()
+            .filter(|again| {
+                request.changes.iter().any(|change| {
+                    (&change.path, &change.name, &change.from)
+                        == (&again.path, &again.name, &again.from)
+                })
+            })
+            .map(|change| format!("{} {} -> {}", change.name, change.from, change.to))
+            .collect::<Vec<_>>();
+        if !left.is_empty() {
+            bail!(
+                "{} applied its update without making {}",
+                provider.name,
+                left.join(", ")
+            );
+        }
+        provider.record_applied(
+            request
+                .changes
+                .into_iter()
+                .map(|change| Planned {
+                    path: change.path.to_string_lossy().into_owned(),
+                    name: change.name,
+                    from: change.from,
+                    to: change.to,
+                    breaking: change.breaking,
+                })
+                .collect(),
+        );
+        Ok(true)
+    }
+
+    /// The changes `provider`'s planner proposes for its selection, as mise
+    /// keeps them, without applying anything.
+    pub(super) fn changes(&self, provider: &Provider, plan: &DepsCommand) -> Result<Vec<Planned>> {
+        Ok(self
+            .plan(provider, plan)?
+            .changes
+            .into_iter()
+            .map(|change| Planned {
+                path: change.path.to_string_lossy().into_owned(),
+                name: change.name,
+                from: change.from,
+                to: change.to,
+                breaking: change.breaking,
+            })
+            .collect())
+    }
+
+    fn plan<'a>(&self, provider: &'a Provider, plan: &DepsCommand) -> Result<Request<'a>> {
+        let options = &provider.selection;
         let mut request = Request {
             version: 1,
             provider: &provider.name,
@@ -170,23 +290,6 @@ impl Runner<'_> {
         let changes = serde_json::from_reader(output)
             .wrap_err_with(|| format!("invalid upgrade plan from {}", provider.name))?;
         request.select(changes)?;
-        if options.json {
-            miseprintln!("{}", serde_json::to_string(&request.changes)?);
-        } else {
-            for change in &request.changes {
-                miseprintln!(
-                    "{}: {} {} -> {}",
-                    change.path.display(),
-                    change.name,
-                    change.from,
-                    change.to
-                );
-            }
-        }
-        if dry_run || request.changes.is_empty() {
-            return Ok(false);
-        }
-        self.invoke(apply, &request, Stdio::inherit())?;
-        Ok(true)
+        Ok(request)
     }
 }

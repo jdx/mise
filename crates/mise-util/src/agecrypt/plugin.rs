@@ -244,7 +244,9 @@ fn walk_for(dir: &Path, names: &[String], depth: usize) -> Vec<PathBuf> {
 /// Whether mise can prompt on a terminal. Never in unit tests, whose
 /// stderr may be the developer's terminal.
 fn has_terminal() -> bool {
-    !crate::testing::in_tests() && console::user_attended_stderr()
+    !crate::testing::in_tests()
+        && !crate::env::prompts_disabled()
+        && console::user_attended_stderr()
 }
 
 /// Forgets every file key and outcome, for tests that decrypt the same
