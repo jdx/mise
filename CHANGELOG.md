@@ -1,5 +1,32 @@
 # Changelog
 
+## [2026.12.14](https://github.com/jdx/mise/releases/tag/v2026.12.14) - 2026-12-19
+
+### 🚀 Features
+
+- **(cli)** add -g shorthand for --global on upgrade, outdated and run by @jdx in [#17187](https://github.com/jdx/mise/pull/17187)
+- **(pypi)** give uv the http.credentials login for its package index by @jdx in [#17171](https://github.com/jdx/mise/pull/17171)
+- **(upgrade)** let an upgrade group raise a tool's requirement while another updates it by @jdx in [#17160](https://github.com/jdx/mise/pull/17160)
+- **(upgrade)** leave named actions and images out of an upgrade group by @jdx in [#17162](https://github.com/jdx/mise/pull/17162)
+- **(upgrade)** let an upgrade group take cargo packages by source repository by @jdx in [#17166](https://github.com/jdx/mise/pull/17166)
+
+### 🐛 Bug Fixes
+
+- **(bootstrap)** drop the prune journal when removal fails before touching anything by @jdx in [#17185](https://github.com/jdx/mise/pull/17185)
+- **(github)** stop a mise credential-helper shim from deadlocking on its own install by @jdx in [#17184](https://github.com/jdx/mise/pull/17184)
+- **(macos-app)** keep compressed files when extracting an HFS+ DMG by @jdx in [#17189](https://github.com/jdx/mise/pull/17189)
+- **(upgrade)** prune replaced versions when a lockfile is shared with other configs by @jdx in [#17186](https://github.com/jdx/mise/pull/17186)
+- **(upgrade)** let a tool's own minimum_release_age win over its upgrade group's by @jdx in [#17173](https://github.com/jdx/mise/pull/17173)
+- **(upgrade)** refresh the crates a cargo bump group takes within their requirements by @jdx in [#17168](https://github.com/jdx/mise/pull/17168)
+
+### 📚 Documentation
+
+- add an update pull requests page that replaces Renovate and Dependabot by @jdx in [#17167](https://github.com/jdx/mise/pull/17167)
+
+### Ci
+
+- replace the dependency-updates pipeline with mise upgrade pull requests by @jdx in [#17164](https://github.com/jdx/mise/pull/17164)
+
 ## [2026.12.13](https://github.com/jdx/mise/releases/tag/v2026.12.13) - 2026-12-19
 
 ### 🚀 Features
