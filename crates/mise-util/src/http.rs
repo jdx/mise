@@ -4177,6 +4177,30 @@ pub fn clear_cross_host_credentials(headers: &mut HeaderMap, original_url: &Url,
 /// added where netrc applies ([`replacement_netrc_credentials`]). For
 /// [`Client`] and for a library that drives a client of its own.
 pub fn with_netrc_fallback(headers: HeaderMap, original_url: &Url, url: &Url) -> Result<HeaderMap> {
+    // Another port of the same host is another server, which takes no netrc login (netrc names
+    // a host). An `http.credentials` entry can name the port, though, and one the operator
+    // wrote for this destination is the credential for it, as for a rewrite to another host.
+    if url.host() == original_url.host() && !same_server(original_url, url) {
+        // Only an entry that names this port: a bare-host entry was written for the server
+        // the request was meant for.
+        let configured = if !netrc_can_apply(&headers, original_url, url)
+            || crate::untrusted_hosts::netrc_denied(url)
+        {
+            HeaderMap::new()
+        } else {
+            let mut configured = HeaderMap::new();
+            if let Some(value) = crate::http_credentials::port_authorization(url) {
+                configured.insert(AUTHORIZATION, value);
+            }
+            configured
+        };
+        let headers = apply_netrc_credentials(headers, original_url, url, configured);
+        // It is still the host the request was for, so a rewrite from HTTPS to HTTP sends
+        // nothing in the clear, as for the same server. Another host is the way to reach a
+        // plain HTTP mirror (#7164).
+        ensure_secure_replacement_credentials(original_url, url, &headers)?;
+        return Ok(headers);
+    }
     // In safe mode a project tool gets netrc credentials only on a host that
     // an operator's replacement rule sent the request to.
     let netrc = || {
@@ -4206,6 +4230,12 @@ fn replacement_netrc_credentials(
     url: &Url,
     netrc: impl FnOnce() -> HeaderMap,
 ) -> Result<HeaderMap> {
+    // The lookup can run a credential command, so it is skipped when its result could not be
+    // applied anyway (an `Authorization` that stays, or a login in the URL).
+    let can_apply = netrc_can_apply(&final_headers, original_url, url);
+    let netrc = || {
+        if can_apply { netrc() } else { HeaderMap::new() }
+    };
     if url.host() != original_url.host() {
         return Ok(apply_netrc_credentials(
             final_headers,
@@ -4220,6 +4250,16 @@ fn replacement_netrc_credentials(
     let final_headers = apply_netrc_credentials(final_headers, original_url, url, netrc());
     ensure_secure_replacement_credentials(original_url, url, &final_headers)?;
     Ok(final_headers)
+}
+
+/// Whether [`apply_netrc_credentials`] could take a netrc credential for this request, which
+/// is when looking one up is worth doing.
+fn netrc_can_apply(final_headers: &HeaderMap, original_url: &Url, url: &Url) -> bool {
+    url.password().is_none()
+        && netrc_should_apply(
+            url.host() != original_url.host(),
+            final_headers.contains_key(AUTHORIZATION),
+        )
 }
 
 /// Merge `netrc` credentials into `final_headers`, honoring the fallback
@@ -4313,6 +4353,28 @@ pub fn rewritten_request_netrc_headers(request: &Url, named: &Url) -> HeaderMap 
     apply_url_replacements(&mut mirror);
     if mirror.host() != named.host() && request.origin() == mirror.origin() {
         replacement_netrc_headers(request)
+    } else if mirror.host() == named.host()
+        && request.origin() == mirror.origin()
+        && !same_server(named, request)
+    {
+        // A rewrite to another port or scheme of the same host reaches another server, which
+        // takes no netrc login and only an `http.credentials` entry that names its port, and
+        // nothing in the clear for a request that was for HTTPS, as in the shared client.
+        let mut headers = HeaderMap::new();
+        if !(named.scheme() == "https" && request.scheme() == "http")
+            && request.password().is_none()
+            && !crate::untrusted_hosts::netrc_denied(request)
+            && let Some(value) = crate::http_credentials::port_authorization(request)
+        {
+            headers.insert(AUTHORIZATION, value);
+        }
+        headers
+    } else if mirror.scheme() == "https" && request.scheme() == "http" {
+        // A redirect from an HTTPS download to HTTP (the URL after the operator's replacements,
+        // which is the one the first request goes to): the server chose that, so no credential
+        // follows it, as the shared client refuses to send one there. Only an operator's own
+        // replacement (above) may move a request to a plain HTTP mirror.
+        HeaderMap::new()
     } else {
         netrc_headers(request)
     }
@@ -4320,6 +4382,12 @@ pub fn rewritten_request_netrc_headers(request: &Url, named: &Url) -> HeaderMap 
 
 fn netrc_credential_headers(url: &Url) -> HeaderMap {
     let mut headers = HeaderMap::new();
+    // A host's `http.credentials` entry is the user's explicit choice for it,
+    // so it comes before whatever the netrc file holds for the same host.
+    if let Some(value) = crate::http_credentials::authorization(url) {
+        headers.insert(reqwest::header::AUTHORIZATION, value);
+        return headers;
+    }
     if let Some(host) = url.host_str()
         && let Some((login, password)) = netrc::get_credentials(host, url.port_or_known_default())
         && let Some(value) = netrc_authorization(url, &login, &password)
@@ -4332,7 +4400,7 @@ fn netrc_credential_headers(url: &Url) -> HeaderMap {
 /// The Basic Authorization header for a netrc entry. A URL that names a user
 /// takes the entry only when its login is that user, as curl does; otherwise
 /// the URL's user would be sent with another user's password.
-fn netrc_authorization(url: &Url, login: &str, password: &str) -> Option<HeaderValue> {
+pub(crate) fn netrc_authorization(url: &Url, login: &str, password: &str) -> Option<HeaderValue> {
     // A URL with a user and a password carries the login written for this
     // request, as on the default download path: netrc does not replace it.
     if url.password().is_some() {
@@ -4346,7 +4414,10 @@ fn netrc_authorization(url: &Url, login: &str, password: &str) -> Option<HeaderV
         return None;
     }
     let credentials = BASE64_STANDARD.encode(format!("{login}:{password}"));
-    HeaderValue::from_str(&format!("Basic {credentials}")).ok()
+    let mut value = HeaderValue::from_str(&format!("Basic {credentials}")).ok()?;
+    // Debug output of the request must not show a login that base64 only encodes.
+    value.set_sensitive(true);
+    Some(value)
 }
 
 /// Resolve the `rel="next"` target of a `Link` header against the URL it came from.
