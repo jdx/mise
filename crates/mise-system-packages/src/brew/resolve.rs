@@ -87,9 +87,9 @@ fn configured_options<'a>(
 }
 
 /// The options the config names for `key`, as it is spelled in the queue: a
-/// tap formula's tap evaluates its definition with them selected. An alias or
-/// old name can hide the formula's own options here; those are caught once the
-/// formula is fetched, by `configured_options`.
+/// tap formula's definition is evaluated with them selected. A tap definition
+/// reports only the name it was asked for, never aliases, so this is the whole
+/// lookup for it.
 fn options_for_key(
     key: &FormulaKey,
     formula_options: &BTreeMap<String, Vec<String>>,
@@ -379,23 +379,6 @@ async fn resolve_closure(
                 // before the dependencies are read: options mean a source
                 // build, which needs the build dependencies
                 if let Some(options) = configured_options(&formula, formula_options)? {
-                    // A tap definition was evaluated with the options the key
-                    // spelled; one reached by another of its names is evaluated
-                    // again with the formula's own, so its option-gated
-                    // dependencies match what the build sees.
-                    let mut wanted = options.clone();
-                    wanted.sort();
-                    wanted.dedup();
-                    if formula.from_tap_source && wanted != options_for_key(&key, formula_options) {
-                        let (again, _, _) =
-                            fetch_validated_formula(&key, requested, provision_ruby, &wanted)
-                                .await?;
-                        let selected_tap = formula.tap.clone();
-                        formula = again;
-                        if formula.tap.is_none() {
-                            formula.tap = selected_tap;
-                        }
-                    }
                     formula.select_options(options)?;
                 }
                 let tag = dep_tag(&formula, &host_tag);
