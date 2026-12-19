@@ -1,0 +1,187 @@
+//! The temporary sudo rule `mise bootstrap remote --initial-user` writes for
+//! one run (see [`crate::remote_first_run`]), and the cleanup of one that a
+//! run could not remove, such as after a dropped connection.
+//!
+//! mise recognizes the file only by its whole content: the marker line, then
+//! one `NOPASSWD:ALL` rule for a plain account name. A file at the same path
+//! with anything else in it is reported and left alone.
+
+use eyre::Result;
+
+/// Where the grant lives. sudo skips files in `/etc/sudoers.d` whose names
+/// hold a `.`, so the temporary file it is written to first is never read.
+pub const PATH: &str = "/etc/sudoers.d/mise-first-run";
+
+/// The first line of every grant mise writes.
+pub const MARKER: &str =
+    "# Written by mise bootstrap remote --initial-user for one run; mise removes it.";
+
+/// Set (to `1`) for the bootstrap that a first run starts as the inventory
+/// user: the grant is that run's own, and the remote side removes it after.
+pub const IN_USE_ENV: &str = "MISE_BOOTSTRAP_FIRST_RUN_GRANT";
+
+/// The grant's content for `user`.
+pub fn content(user: &str) -> String {
+    format!("{MARKER}\n{user} ALL=(ALL) NOPASSWD:ALL\n")
+}
+
+/// The account a grant names, when `content` is exactly what [`content`]
+/// writes for a plain account name.
+pub fn grantee(content: &str) -> Option<&str> {
+    let rule = content.strip_prefix(MARKER)?.strip_prefix('\n')?;
+    let user = rule.strip_suffix(" ALL=(ALL) NOPASSWD:ALL\n")?;
+    is_account_name(user).then_some(user)
+}
+
+/// The account names `[bootstrap.users]` accepts, plus `.`, which sudoers
+/// reads unquoted.
+pub fn is_account_name(name: &str) -> bool {
+    let name = name.strip_suffix('$').unwrap_or(name);
+    let mut chars = name.chars();
+    !name.is_empty()
+        && name.len() <= 32
+        && chars
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+/// What is at [`PATH`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum Found {
+    /// A grant mise wrote for this account, which no run is using
+    Leftover(String),
+    /// A file mise did not write, or one it can no longer recognize
+    NotOurs,
+    /// A file that could not be read (sudo needs a password, say)
+    Unreadable(String),
+}
+
+/// Whether a run's grant is left at [`PATH`]. Reading it needs root; with
+/// `prompt` false, sudo is used only when it needs no password.
+pub fn find(prompt: bool) -> Option<Found> {
+    if !cfg!(unix) || std::env::var(IN_USE_ENV).is_ok_and(|value| value == "1") {
+        return None;
+    }
+    let metadata = match std::fs::symlink_metadata(PATH) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                debug!("could not check for {PATH}: {error}");
+            }
+            return None;
+        }
+    };
+    if !metadata.is_file() {
+        return Some(Found::NotOurs);
+    }
+    let content = match read(prompt) {
+        Ok(content) => content,
+        Err(error) => return Some(Found::Unreadable(format!("{error:#}"))),
+    };
+    Some(match grantee(&content) {
+        Some(user) => Found::Leftover(user.to_string()),
+        None => Found::NotOurs,
+    })
+}
+
+fn read(prompt: bool) -> Result<String> {
+    if let Ok(content) = std::fs::read_to_string(PATH) {
+        return Ok(content);
+    }
+    if !prompt && !mise_ui::sudo::elevates_without_prompt() {
+        eyre::bail!("reading it needs sudo, which would ask for a password");
+    }
+    let output = mise_ui::sudo::output("cat", &["--".to_string(), PATH.to_string()], &[])?;
+    if !output.status.success() {
+        eyre::bail!(
+            "sudo cat {PATH} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+/// One line about what [`find`] found, for status output.
+pub fn describe(found: &Found) -> String {
+    match found {
+        Found::Leftover(user) => format!(
+            "{PATH} lets {user} sudo without a password: a `mise bootstrap remote --initial-user` run left it behind, and the next `mise bootstrap` removes it"
+        ),
+        Found::NotOurs => format!(
+            "{PATH} exists but is not the grant `mise bootstrap remote --initial-user` writes; mise leaves it alone"
+        ),
+        Found::Unreadable(reason) => format!(
+            "{PATH} exists and may be a grant a `mise bootstrap remote --initial-user` run left behind, but mise could not read it: {reason}"
+        ),
+    }
+}
+
+/// Remove a grant a first run left behind, before `mise bootstrap` changes
+/// anything else. Anything else at [`PATH`] is reported and kept.
+pub fn clean_up(dry_run: bool) -> Result<()> {
+    let Some(found) = find(!dry_run) else {
+        return Ok(());
+    };
+    let Found::Leftover(user) = &found else {
+        warn!("{}", describe(&found));
+        return Ok(());
+    };
+    if dry_run {
+        warn!(
+            "{PATH} lets {user} sudo without a password, left behind by a `mise bootstrap remote --initial-user` run; would remove it"
+        );
+        return Ok(());
+    }
+    warn!(
+        "removing {PATH}, which a `mise bootstrap remote --initial-user` run left behind and which lets {user} sudo without a password"
+    );
+    if std::fs::remove_file(PATH).is_err() {
+        mise_ui::sudo::run(
+            "rm",
+            &["-f".to_string(), "--".to_string(), PATH.to_string()],
+            &[],
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grantee_needs_the_exact_content() {
+        assert_eq!(grantee(&content("ops")), Some("ops"));
+        assert_eq!(grantee(&content("first.last")), Some("first.last"));
+        // the rule alone, as someone might write it by hand
+        assert_eq!(grantee("ops ALL=(ALL) NOPASSWD:ALL\n"), None);
+        // anything more, anything less, or another rule
+        assert_eq!(grantee(&format!("{}extra\n", content("ops"))), None);
+        assert_eq!(grantee(content("ops").trim_end()), None);
+        assert_eq!(
+            grantee(&format!("{MARKER}\nops ALL=(ALL) ALL\n")),
+            None,
+            "a password rule is not mise's"
+        );
+        assert_eq!(
+            grantee(&format!("{MARKER}\n%admin ALL=(ALL) NOPASSWD:ALL\n")),
+            None
+        );
+        assert_eq!(
+            grantee(&format!("{MARKER}\nops,root ALL=(ALL) NOPASSWD:ALL\n")),
+            None
+        );
+    }
+
+    #[test]
+    fn account_names_sudoers_reads_as_written() {
+        for name in ["jdx", "_svc", "ci-runner", "first.last", "machine$"] {
+            assert!(is_account_name(name), "{name}");
+        }
+        for name in ["", "1jdx", "ALL,root", "a:b", "a b", "%admin", "#0"] {
+            assert!(!is_account_name(name), "{name}");
+        }
+        assert!(!is_account_name(&"a".repeat(33)));
+    }
+}

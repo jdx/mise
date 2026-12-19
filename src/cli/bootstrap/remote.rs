@@ -151,7 +151,9 @@ pub(super) struct BootstrapRemote {
     /// `/etc/sudoers.d/mise-first-run` if it cannot. Only then does it run the
     /// whole bootstrap as that user, and it removes the grant afterwards. If a
     /// check fails, the run stops and this account can still log in. When
-    /// the host's own user can already log in, this does nothing. See
+    /// the host's own user can already log in and sudo, this does nothing. A
+    /// grant a run could not remove is removed by the next `mise bootstrap`
+    /// on the host. See
     /// https://mise.jdx.dev/bootstrap/remote.html#hosts-that-start-with-only-root.
     #[usage(
         long,

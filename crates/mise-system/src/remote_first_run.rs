@@ -10,8 +10,8 @@
 //!
 //! So the first run hands over instead:
 //!
-//! 1. Connect as the inventory user. When that already works, there is
-//!    nothing to hand over and the run goes on as usual.
+//! 1. Connect as the inventory user. When it can log in and sudo without a
+//!    password, there is nothing to hand over and the run goes on as usual.
 //! 2. Connect as the initial user and apply only `[bootstrap.users]`,
 //!    `[bootstrap.groups]` and `[bootstrap.ssh.authorized_keys]`. None of
 //!    these touches sshd, the firewall, or root's own keys in a way that could
@@ -23,19 +23,20 @@
 //! 4. Run the whole bootstrap as the inventory user, then remove the
 //!    temporary grant. A sudo rule the configuration declares itself, such as
 //!    `/etc/sudoers.d/90-jdx`, is in place by then.
+//!
+//! The grant never outlives the run on purpose: every error after it is
+//! written, an interrupt included, removes it, and the main run removes it
+//! however it ends. If the connection is lost first, the next `mise bootstrap`
+//! on the host removes it ([`crate::first_run_grant::clean_up`]).
 
 use eyre::{Result, bail, eyre};
 
+use crate::first_run_grant::{self, PATH as GRANT_PATH, is_account_name};
 use crate::remote::{
     RemoteArtifactResolver, RemoteHost, RemoteRunOptions, SshSession, bootstrap_env,
-    finish_session, interruptible, provision_mise, shell_quote, staging_creation_script,
-    upload_source, validate_ssh_atom, validate_staging_path,
+    finish_session, interruptible, provision_mise, staging_creation_script, upload_source,
+    validate_ssh_atom, validate_staging_path,
 };
-
-/// The sudoers drop-in that lets the inventory user sudo for the length of a
-/// first run. sudo skips files in `/etc/sudoers.d` whose names hold a `.`, so
-/// the temporary file it is written to is never read half-written.
-pub const GRANT_PATH: &str = "/etc/sudoers.d/mise-first-run";
 
 /// What the first-run step decided for the main run.
 #[derive(Debug, PartialEq, Eq)]
@@ -45,8 +46,8 @@ pub(crate) enum FirstRun {
     /// A dry run showed the first-run step; the inventory user does not exist
     /// yet, so the rest cannot be previewed
     Previewed,
-    /// The inventory user can log in and sudo. `grant` is the temporary
-    /// sudoers file to remove after the run, when one was written.
+    /// The inventory user can log in and sudo. `grant` is the content of the
+    /// temporary sudoers file to remove after the run, when one was written.
     HandedOver { grant: Option<String> },
 }
 
@@ -72,18 +73,6 @@ pub fn check(host: &RemoteHost, initial_user: &str) -> Result<()> {
         );
     }
     Ok(())
-}
-
-/// The account names `[bootstrap.users]` accepts, plus `.`, which sudoers
-/// reads unquoted.
-fn is_account_name(name: &str) -> bool {
-    let name = name.strip_suffix('$').unwrap_or(name);
-    let mut chars = name.chars();
-    name.len() <= 32
-        && chars
-            .next()
-            .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
 /// A connection to `host` as `user` that shares nothing with another one:
@@ -122,20 +111,31 @@ fn ssh_command() -> Result<std::path::PathBuf> {
 /// Exits 0 when the account can sudo without a password, or is root.
 const SUDO_CHECK_SCRIPT: &str = r#"[ "$(id -u)" = 0 ] && exit 0; command -v sudo >/dev/null 2>&1 || exit 1; sudo -k -n true </dev/null"#;
 
-/// Writes [`GRANT_PATH`] for the account named by `$1`, checked by `visudo`
+/// Writes `$1`, the grant's content, to [`GRANT_PATH`], checked by `visudo`
 /// before sudo can read it. Run as root.
 const GRANT_SCRIPT: &str = r#"set -eu
-user=$1
+content=$1
 dir=/etc/sudoers.d
 command -v visudo >/dev/null 2>&1 || { echo "visudo was not found; install sudo on the host" >&2; exit 1; }
 test -d "$dir" || { echo "$dir does not exist, so no sudo rule can be added" >&2; exit 1; }
 tmp=$(mktemp "$dir/.mise-first-run.XXXXXX")
 trap 'rm -f "$tmp"' EXIT
-printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$user" >"$tmp"
+printf '%s' "$content" >"$tmp"
 chmod 0440 "$tmp"
 visudo -c -q -f "$tmp" >&2
 mv -f "$tmp" "$dir/mise-first-run"
 trap - EXIT"#;
+
+/// Removes the file `$1` when it holds exactly `$2`, the grant mise wrote,
+/// and refuses (exit 3) to remove anything else. Run as root.
+const REVOKE_SCRIPT: &str = r#"f=$1
+test -e "$f" || exit 0
+current=$(cat -- "$f" && echo x) || exit 1
+if test "$current" != "${2}x"; then
+  echo "$f is not the grant mise wrote; leaving it" >&2
+  exit 3
+fi
+rm -f -- "$f""#;
 
 /// Hand `host` over from `initial_user` to its inventory user; see the
 /// module documentation.
@@ -151,10 +151,15 @@ pub(crate) async fn hand_over(
     let user = host.user.as_deref().expect("checked above");
     let ssh = ssh_command()?;
     let as_user = fresh_host(host, user);
+    // logging in is not enough: after a run that failed once the grant was
+    // gone, the user exists but has no sudo, and the run needs one again
     let probe = fresh_session(ssh.clone(), &as_user, options.connect_timeout);
-    if interruptible(probe.output_async(&["true"])).await.is_ok() {
+    if interruptible(probe.output_async(&["sh", "-c", SUDO_CHECK_SCRIPT]))
+        .await
+        .is_ok()
+    {
         info!(
-            "{}: {} can log in already; no first run as {initial_user} needed",
+            "{}: {} can log in and sudo already; no first run as {initial_user} needed",
             host.name,
             host.destination()
         );
@@ -195,6 +200,9 @@ pub(crate) async fn hand_over(
         host.destination()
     );
     let mut staging = None;
+    let grant = first_run_grant::content(user);
+    let mut granted = false;
+    let mut is_root = true;
     let result = interruptible(async {
         let path = session
             .output_async(&["sh", "-c", staging_creation_script()])
@@ -203,7 +211,7 @@ pub(crate) async fn hand_over(
             .to_string();
         validate_staging_path(&path)?;
         staging = Some(path.clone());
-        let is_root = session.output_async(&["id", "-u"]).await?.trim() == "0";
+        is_root = session.output_async(&["id", "-u"]).await?.trim() == "0";
         if !is_root
             && session
                 .output_async(&["sh", "-c", SUDO_CHECK_SCRIPT])
@@ -268,54 +276,76 @@ pub(crate) async fn hand_over(
             "{}: letting {user} sudo without a password for this run ({GRANT_PATH})",
             host.name
         );
-        let mut grant = vec!["sh", "-c", GRANT_SCRIPT, "sh", user];
-        if !is_root {
-            grant.splice(0..0, ["sudo", "-n"]);
-        }
-        session.output_async(&grant).await.map_err(|error| {
-            error.wrap_err(format!(
-                "could not let {user} sudo for the run, so it did not start; {} can still log in",
-                initial.destination()
-            ))
-        })?;
+        // from here on, every way out of this step removes the grant again
+        granted = true;
+        session
+            .output_async(&elevated(is_root, &["sh", "-c", GRANT_SCRIPT, "sh", &grant]))
+            .await
+            .map_err(|error| {
+                error.wrap_err(format!(
+                    "could not let {user} sudo for the run, so it did not start; {} can still log in",
+                    initial.destination()
+                ))
+            })?;
         if let Err(error) = verify.output_async(&["sh", "-c", SUDO_CHECK_SCRIPT]).await {
-            let mut remove = vec!["rm", "-f", GRANT_PATH];
-            if !is_root {
-                remove.splice(0..0, ["sudo", "-n"]);
-            }
-            let _ = session.output_async(&remove).await;
             bail!(
                 "{user} still cannot sudo after mise added {GRANT_PATH} (does the host's sudoers read /etc/sudoers.d?), so the run did not start; {} can still log in\n{error:#}",
                 initial.destination()
             );
         }
         Ok(FirstRun::HandedOver {
-            grant: Some(GRANT_PATH.to_string()),
+            grant: Some(grant.clone()),
         })
     })
     .await;
     // the staging directory is the initial user's, so it goes now: after the
     // run, that account may no longer log in
-    finish_session(&session, staging.as_deref(), options.keep_staging, result).await
+    let result = finish_session(&session, staging.as_deref(), options.keep_staging, result).await;
+    if granted && result.is_err() {
+        // nothing has changed sshd yet, so the initial user still logs in
+        let removed = session
+            .output_async(&elevated(
+                is_root,
+                &["sh", "-c", REVOKE_SCRIPT, "sh", GRANT_PATH, &grant],
+            ))
+            .await;
+        session.close().await;
+        if let Err(error) = removed {
+            warn!(
+                "{}: could not remove {GRANT_PATH}, which lets {user} sudo without a password; the next `mise bootstrap` there removes it, or remove it by hand: {error:#}",
+                host.name
+            );
+        }
+    }
+    result
 }
 
-/// Remove the temporary sudo grant [`hand_over`] wrote, as the inventory user.
+/// `argv`, through `sudo -n` unless the account is root.
+fn elevated<'a>(is_root: bool, argv: &[&'a str]) -> Vec<&'a str> {
+    let sudo: &[&str] = if is_root { &[] } else { &["sudo", "-n"] };
+    sudo.iter().chain(argv).copied().collect()
+}
+
+/// Remove the temporary sudo grant [`hand_over`] wrote, whose content is
+/// `grant`, as the inventory user.
 pub(crate) async fn revoke(host: &RemoteHost, connect_timeout: u16, grant: &str) -> Result<()> {
     let user = host.user.as_deref().unwrap_or_default();
     let as_user = fresh_host(host, user);
     let session = fresh_session(ssh_command()?, &as_user, connect_timeout);
-    let command = format!("sudo -n rm -f -- {}", shell_quote(grant));
     session
-        .output_async(&["sh", "-c", &command])
+        .output_async(&elevated(
+            false,
+            &["sh", "-c", REVOKE_SCRIPT, "sh", GRANT_PATH, grant],
+        ))
         .await
         .map_err(|error| {
             error.wrap_err(format!(
-                "could not remove {grant} from {}, which lets {user} sudo without a password; remove it by hand",
+                "could not remove {GRANT_PATH} from {}, which lets {user} sudo without a password; the next `mise bootstrap` there removes it, or remove it by hand",
                 host.name
             ))
         })?;
     info!(
-        "{}: removed the first run's sudo grant ({grant})",
+        "{}: removed the first run's sudo grant ({GRANT_PATH})",
         host.name
     );
     Ok(())
@@ -351,17 +381,6 @@ mod tests {
     }
 
     #[test]
-    fn account_names_sudoers_reads_as_written() {
-        for name in ["jdx", "_svc", "ci-runner", "first.last", "machine$"] {
-            assert!(is_account_name(name), "{name}");
-        }
-        for name in ["", "1jdx", "ALL,root", "a:b", "a b", "%admin", "#0"] {
-            assert!(!is_account_name(name), "{name}");
-        }
-        assert!(!is_account_name(&"a".repeat(33)));
-    }
-
-    #[test]
     fn grant_is_written_where_sudo_ignores_it_until_checked() {
         assert!(GRANT_SCRIPT.contains("mktemp \"$dir/.mise-first-run.XXXXXX\""));
         assert!(GRANT_SCRIPT.contains("visudo -c -q -f \"$tmp\""));
@@ -369,6 +388,45 @@ mod tests {
         let moved = GRANT_SCRIPT.find("mv -f").unwrap();
         assert!(checked < moved);
         assert_eq!(GRANT_PATH, "/etc/sudoers.d/mise-first-run");
+        // the content goes in whole, as written by first_run_grant::content
+        assert!(GRANT_SCRIPT.contains("printf '%s' \"$content\" >\"$tmp\""));
+    }
+
+    /// Runs [`REVOKE_SCRIPT`] on `file`, expecting `content`.
+    #[cfg(unix)]
+    fn revoke_locally(file: &std::path::Path, content: &str) -> Option<i32> {
+        std::process::Command::new("sh")
+            .args(["-c", REVOKE_SCRIPT, "sh"])
+            .arg(file)
+            .arg(content)
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .code()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn revoke_removes_only_the_grant_mise_wrote() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("mise-first-run");
+        let grant = first_run_grant::content("ops");
+        // already gone
+        assert_eq!(revoke_locally(&file, &grant), Some(0));
+        // exactly mise's
+        std::fs::write(&file, &grant).unwrap();
+        assert_eq!(revoke_locally(&file, &grant), Some(0));
+        assert!(!file.exists());
+        // the same rule with a line someone added, or for another account
+        for other in [
+            format!("{grant}root ALL=(ALL) NOPASSWD:ALL\n"),
+            first_run_grant::content("admin"),
+            grant.trim_end().to_string(),
+        ] {
+            std::fs::write(&file, &other).unwrap();
+            assert_eq!(revoke_locally(&file, &grant), Some(3), "{other:?}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), other);
+        }
     }
 
     #[test]

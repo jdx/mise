@@ -102,6 +102,20 @@ content = "ops was here\n"
 [bootstrap.hooks.final]
 run = "sudo kill -HUP 1"
 EOF
+  if test "${2:-}" = fail; then
+    # fails the full bootstrap after the handover, before any file is written
+    cat >>"$source/mise.toml" <<'EOF'
+
+[bootstrap.hooks.pre-packages]
+run = "echo failing on purpose; exit 7"
+EOF
+  fi
+}
+# what `mise bootstrap remote --initial-user` writes, and a file mise did not
+grant="# Written by mise bootstrap remote --initial-user for one run; mise removes it.
+ops ALL=(ALL) NOPASSWD:ALL"
+plant() {
+  docker exec "$name" sh -c 'printf "%s\n" "$1" >/etc/sudoers.d/mise-first-run && chmod 0440 /etc/sudoers.d/mise-first-run' sh "$1"
 }
 cp key.pub source/keys/e2e.pub
 cp other-key.pub source/keys/other.pub
@@ -123,11 +137,25 @@ assert_succeed "docker exec $name id ops"
 assert_fail "docker exec $name test -e /etc/ssh/sshd_config.d/010-lockdown.conf"
 assert_succeed "$ssh_to root true"
 
-# The real thing: one apply hands the host over to ops.
+# The full bootstrap fails after the grant: the grant goes with the run, and
+# nothing that refuses root was written.
+write_config e2e.pub fail
+output=$(mise bootstrap remote box --initial-user root --yes 2>&1) && fail "the failing run succeeded: $output"
+assert_contains_text "$output" "letting ops sudo without a password for this run (/etc/sudoers.d/mise-first-run)"
+assert_contains_text "$output" "failing on purpose"
+assert_contains_text "$output" "removed the first run's sudo grant (/etc/sudoers.d/mise-first-run)"
+assert_fail "docker exec $name test -e /etc/sudoers.d/mise-first-run"
+assert_fail "$ssh_to ops sudo -n true"
+assert_succeed "$ssh_to root true"
+
+# The real thing: one apply hands the host over to ops. ops can log in now but
+# has no sudo, so the handover runs again rather than being skipped.
 write_config e2e.pub
 output=$(mise bootstrap remote box --initial-user root --yes 2>&1) || fail "first run failed: $output"
 assert_contains_text "$output" "letting ops sudo without a password for this run (/etc/sudoers.d/mise-first-run)"
 assert_contains_text "$output" "removed the first run's sudo grant (/etc/sudoers.d/mise-first-run)"
+# the run's own grant is not taken for a leftover by the host's bootstrap
+assert_not_contains_text "$output" "left behind"
 assert "$ssh_to ops id -un" "ops"
 assert_fail "$ssh_to root true"
 assert "$ssh_to ops cat /home/ops/marker" "ops was here"
@@ -137,5 +165,19 @@ assert "$ssh_to ops sudo -n id -un" "root"
 
 # Later runs connect as ops; root is refused and no longer needed.
 output=$(mise bootstrap remote box --initial-user root --yes 2>&1) || fail "second run failed: $output"
-assert_contains_text "$output" "ops@127.0.0.1 can log in already; no first run as root needed"
-assert_succeed "mise bootstrap remote box --yes"
+assert_contains_text "$output" "ops@127.0.0.1 can log in and sudo already; no first run as root needed"
+assert_succeed "mise bootstrap remote box --yes --install-mise"
+
+# A grant a run could not remove (its connection dropped, say): `bootstrap
+# status` reports it, and the next `mise bootstrap` removes it.
+plant "$grant"
+assert_contains "$ssh_to ops '~/.local/bin/mise bootstrap status 2>&1'" 'lets ops sudo without a password: a `mise bootstrap remote --initial-user` run left it behind'
+output=$(mise bootstrap remote box --yes 2>&1) || fail "cleanup run failed: $output"
+assert_contains_text "$output" 'removing /etc/sudoers.d/mise-first-run, which a `mise bootstrap remote --initial-user` run left behind'
+assert_fail "docker exec $name test -e /etc/sudoers.d/mise-first-run"
+
+# A file at that path that mise did not write is reported and kept.
+plant "ops ALL=(ALL) NOPASSWD:ALL"
+output=$(mise bootstrap remote box --yes 2>&1) || fail "run with a foreign file failed: $output"
+assert_contains_text "$output" 'is not the grant `mise bootstrap remote --initial-user` writes; mise leaves it alone'
+assert "docker exec $name cat /etc/sudoers.d/mise-first-run" "ops ALL=(ALL) NOPASSWD:ALL"

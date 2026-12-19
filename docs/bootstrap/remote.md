@@ -103,8 +103,9 @@ mise bootstrap remote web1 --initial-user root
 
 mise then hands the host over in steps, and stops at the first one that fails:
 
-1. It connects as `ops`. If that works, there is nothing to hand over, and the
-   run goes on as usual, so the flag is safe to leave in a script.
+1. It connects as `ops`. If `ops` can log in and use sudo without a password,
+   there is nothing to hand over, and the run goes on as usual, so the flag is
+   safe to leave in a script.
 2. It connects as `root` and applies only
    [`[bootstrap.users]` and `[bootstrap.groups]`](/bootstrap/accounts.html) and
    [`[bootstrap.ssh.authorized_keys]`](/bootstrap/ssh.html#authorized-keys).
@@ -114,12 +115,21 @@ mise then hands the host over in steps, and stops at the first one that fails:
    for this run in `/etc/sudoers.d/mise-first-run`, checked with `visudo`
    first, and checks again.
 4. It runs the whole `mise bootstrap` as `ops`, then removes
-   `/etc/sudoers.d/mise-first-run`, also after a failed run. A sudo rule the
-   configuration declares, such as `/etc/sudoers.d/90-ops` above, is in place
-   by then. If mise cannot remove the grant, the run fails and says so.
+   `/etc/sudoers.d/mise-first-run`. A sudo rule the configuration declares,
+   such as `/etc/sudoers.d/90-ops` above, is in place by then.
 
 If step 2 or 3 fails, nothing that could lock `root` out has run, and
 `root` can still log in: fix the configuration and run the command again.
+
+The grant lasts for one run only. mise removes it whenever the run stops
+after writing it: an error, a failed bootstrap in step 4, or an interrupt. If
+it cannot (the connection dropped, say), the run fails and says so, and the
+grant is removed the next time `mise bootstrap` runs on the host, before
+anything else; `mise bootstrap status` there reports it until then. mise
+recognizes the grant by its whole content, a marker comment and one rule, and
+reports but never removes any other file at that path. After a step 4 that
+failed before the configuration's own sudo rule was written, `ops` can log in
+but not sudo, so the next `--initial-user` run hands over again.
 
 The initial account must be root or have passwordless sudo, and the host's
 inventory entry (or `--host user@host`) must name the user to hand over to.

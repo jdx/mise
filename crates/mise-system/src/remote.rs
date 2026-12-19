@@ -448,7 +448,7 @@ pub async fn run(
         },
         None => None,
     };
-    let result = run_inner(host, options, artifacts, repository, fleet).await;
+    let result = run_inner(host, options, artifacts, repository, fleet, grant.is_some()).await;
     let Some(grant) = grant else {
         return result;
     };
@@ -654,6 +654,7 @@ async fn run_inner(
     artifacts: &tokio::sync::Mutex<RemoteArtifactResolver>,
     repository: Option<&super::remote_repository::Source>,
     fleet: HostRun,
+    first_run_grant: bool,
 ) -> Result<Option<u64>> {
     let ssh = mise_util::file::which_spawnable("ssh")
         .ok_or_else(|| eyre!("required command 'ssh' not found"))?;
@@ -697,7 +698,10 @@ async fn run_inner(
             options,
             artifacts,
             repository,
-            fleet.sudo_password,
+            StagedAccess {
+                sudo_password: fleet.sudo_password,
+                first_run_grant,
+            },
         )
         .await
     })
@@ -776,6 +780,14 @@ printf 'mktemp returned an unsafe staging path: %s\n' "$staging" >&2
 exit 1"#
 }
 
+/// How the bootstrap on the host gets root.
+struct StagedAccess {
+    /// The checked sudo password, to answer the host's sudo with
+    sudo_password: Option<super::remote_sudo::Password>,
+    /// The run uses the temporary sudo grant of `--initial-user`
+    first_run_grant: bool,
+}
+
 async fn run_staged(
     session: &SshSession<'_>,
     tar: &Path,
@@ -783,8 +795,12 @@ async fn run_staged(
     options: &RemoteRunOptions,
     artifacts: &tokio::sync::Mutex<RemoteArtifactResolver>,
     repository: Option<&super::remote_repository::Source>,
-    sudo_password: Option<super::remote_sudo::Password>,
+    access: StagedAccess,
 ) -> Result<Option<u64>> {
+    let StagedAccess {
+        sudo_password,
+        first_run_grant,
+    } = access;
     let project = format!("{staging}/project");
     let preview_setup = options.dry_run
         && match repository {
@@ -921,6 +937,11 @@ async fn run_staged(
         sudo_env,
     )?;
     argv.extend(provisioned.durable_env());
+    if first_run_grant {
+        // the grant is this run's own, removed after it: the host's bootstrap
+        // must not take it for one an earlier run left behind
+        argv.push(format!("{}=1", super::first_run_grant::IN_USE_ENV));
+    }
     let source = match repository {
         Some(repository) => super::last_applied::Source {
             commit: Some(repository.revision.clone()),
