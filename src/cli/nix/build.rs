@@ -154,12 +154,13 @@ impl Build {
 /// Point `link` at `target`, replacing only a symlink that is already there.
 ///
 /// Anything else at `link` is refused before mise touches it. A new link is
-/// created only where nothing is, and an existing symlink is replaced by an
-/// atomic swap (RENAME_EXCHANGE on Linux, RENAME_SWAP on macOS), never by a
-/// rename over whatever is there. Only if another process puts something
-/// else at `link` between the check and the swap does that swap take it out;
-/// mise then swaps it back while `link` still holds the link it made, and
-/// otherwise names where it is rather than undo a newer change.
+/// created only where nothing is. An existing symlink is replaced by an
+/// atomic swap (RENAME_EXCHANGE on Linux, RENAME_SWAP on macOS) with a link
+/// made in a fresh private directory beside it: never by a rename over
+/// whatever is there, and never by deleting a path found by its name. If
+/// another process puts something other than a symlink at `link` between
+/// the check and the swap, it is kept in that directory and named, not
+/// swapped back over a change that may be newer still.
 #[cfg(nix_store)]
 fn out_link(target: &std::path::Path, link: &std::path::Path) -> Result<()> {
     use eyre::WrapErr;
@@ -169,14 +170,10 @@ fn out_link(target: &std::path::Path, link: &std::path::Path) -> Result<()> {
     };
     use std::os::unix::fs::symlink;
     let context = || format!("linking {}", link.display());
-    let is_symlink =
-        |path: &std::path::Path| path.symlink_metadata().is_ok_and(|meta| meta.is_symlink());
-    let swap = |from: &std::path::Path, to: &std::path::Path| {
-        renameat_with(CWD, from, CWD, to, RenameFlags::EXCHANGE).map_err(std::io::Error::from)
+    let parent = match link.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => std::path::Path::new("."),
     };
-    // A short sibling name, so a destination name near the length limit
-    // can still be replaced.
-    let temp = link.with_file_name(format!(".mise-link-{}", std::process::id()));
     // Each pass either finishes or saw `link` vanish after finding it.
     for _ in 0..3 {
         match symlink(target, link) {
@@ -190,20 +187,19 @@ fn out_link(target: &std::path::Path, link: &std::path::Path) -> Result<()> {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err).wrap_err_with(context),
         }
-        // A link left by an earlier process with this pid is stale.
-        if is_symlink(&temp) {
-            std::fs::remove_file(&temp).wrap_err_with(context)?;
-        }
+        // Created exclusively, so it is never `link` or anything else's;
+        // dropping it removes it with whatever the swap put inside.
+        let scratch = tempfile::Builder::new()
+            .prefix(".mise-link-")
+            .tempdir_in(parent)
+            .wrap_err_with(context)?;
+        let temp = scratch.path().join("link");
         symlink(target, &temp).wrap_err_with(context)?;
-        match swap(&temp, link) {
+        match renameat_with(CWD, &temp, CWD, link, RenameFlags::EXCHANGE) {
             Ok(()) => {}
-            Err(err) if err.raw_os_error() == Some(Errno::NOENT.raw_os_error()) => {
-                let _ = std::fs::remove_file(&temp);
-                continue;
-            }
+            Err(Errno::NOENT) => continue,
             Err(err) => {
-                let _ = std::fs::remove_file(&temp);
-                return Err(err).wrap_err_with(|| {
+                return Err(std::io::Error::from(err)).wrap_err_with(|| {
                     format!(
                         "replacing {} atomically; remove it and run the build again",
                         link.display()
@@ -211,26 +207,17 @@ fn out_link(target: &std::path::Path, link: &std::path::Path) -> Result<()> {
                 });
             }
         }
-        // `temp` now holds what was at `link`.
-        if is_symlink(&temp) {
-            std::fs::remove_file(&temp).wrap_err_with(context)?;
+        // `temp` now holds what was at `link`: the old link, unless something
+        // else arrived after the check.
+        if temp.symlink_metadata().is_ok_and(|meta| meta.is_symlink()) {
             return Ok(());
         }
-        // Something else arrived at `link` after the check. Put it back,
-        // unless `link` changed again since: never undo a newer save.
-        if std::fs::read_link(link).is_ok_and(|current| current == target) {
-            swap(&temp, link).wrap_err_with(|| {
-                format!("restoring {}; it is at {}", link.display(), temp.display())
-            })?;
-            if is_symlink(&temp) {
-                let _ = std::fs::remove_file(&temp);
-            }
-            eyre::bail!("{} exists and is not a symlink", link.display());
-        }
+        let kept = scratch.keep().join("link");
         eyre::bail!(
-            "{} changed while it was linked; what was there before is at {}",
+            "{} changed to something other than a symlink while it was linked; \
+             it now links to the build, and what had appeared there is at {}",
             link.display(),
-            temp.display()
+            kept.display()
         );
     }
     eyre::bail!("{} kept changing while it was linked", link.display())
@@ -263,6 +250,14 @@ fn out_link_replaces_only_a_symlink() -> Result<()> {
     assert!(out_link(&first, &sub).is_err());
     assert_eq!(std::fs::read_to_string(sub.join("inside"))?, "kept");
     assert_eq!(std::fs::read_dir(dir.path())?.count(), 3);
+    // A destination named like mise's scratch space is just a destination.
+    let scratchy = dir
+        .path()
+        .join(format!(".mise-link-{}", std::process::id()));
+    out_link(&first, &scratchy)?;
+    out_link(&second, &scratchy)?;
+    assert_eq!(std::fs::read_link(&scratchy)?, second);
+    std::fs::remove_file(&scratchy)?;
     // A name at the length limit can be replaced too.
     let long = dir.path().join("l".repeat(255));
     out_link(&first, &long)?;

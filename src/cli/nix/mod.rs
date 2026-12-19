@@ -10,7 +10,7 @@ use eyre::Result;
 ///
 /// The same verbs and flags as jdix, without installing Nix. To use a flake's
 /// development shell in mise's own commands, pass --flake to mise exec, mise
-/// run or mise env, or set [flake] in mise.toml.
+/// run or mise env.
 #[derive(Debug, usage_rs::Args)]
 #[usage(verbatim_doc_comment)]
 pub(crate) struct Nix {
