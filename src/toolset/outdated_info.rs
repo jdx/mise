@@ -198,6 +198,17 @@ impl OutdatedInfo {
                 oi.tool_version.request.version()
             );
         }
+        // The version resolved for this request, usually the lockfile's, can
+        // be newer than a release-age cutoff allows and not be installed (an
+        // upgrade PR job installs nothing), which leaves `current` empty. The
+        // cutoff holds back new releases; it must not move that version back.
+        if !unordered && is_older(&oi.latest, &oi.tool_version.version) {
+            trace!(
+                "skipping {}: {} is older than {}",
+                oi.name, oi.latest, oi.tool_version.version
+            );
+            return Ok(None);
+        }
         // Asked for after the up-to-date checks above, so a tool that is not
         // going to be reported does not pay for the lookup, and only by callers
         // that report it: it can read a version list resolution did not need.
@@ -554,6 +565,12 @@ fn is_up_to_date(unordered: bool, current: &str, latest: &str) -> bool {
     }
 }
 
+/// Whether `version` orders strictly before `than`. Versions that cannot be
+/// ordered (each counts as outdated against the other) are not older.
+fn is_older(version: &str, than: &str) -> bool {
+    is_outdated_version(version, than) && !is_outdated_version(than, version)
+}
+
 /// Checks whether the current version is older than a backend-selected candidate.
 /// Uses SemVer precedence when possible, then the general version comparison;
 /// versions that cannot be ordered are considered outdated when they differ.
@@ -581,6 +598,16 @@ mod tests {
         assert!(is_up_to_date(false, "2.0.0", "1.9.1"));
         assert!(!is_up_to_date(true, "2.0.0", "1.9.1"));
         assert!(is_up_to_date(true, "1.9.1", "1.9.1"));
+    }
+
+    #[test]
+    fn is_older_needs_an_ordering() {
+        assert!(super::is_older("2.7.1", "2.7.2"));
+        assert!(!super::is_older("2.7.2", "2.7.2"));
+        assert!(!super::is_older("2.7.3", "2.7.2"));
+        // An unresolved request or a channel name orders against nothing.
+        assert!(!super::is_older("2.7.1", "latest"));
+        assert!(!super::is_older("nightly", "2.7.2"));
     }
 
     use pretty_assertions::assert_eq;
