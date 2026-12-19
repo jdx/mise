@@ -95,7 +95,8 @@ Description: mise e2e app
 EOF2
 dpkg-deb --build debs/lib lib.deb >/dev/null
 dpkg-deb --build debs/app app.deb >/dev/null
-dpkg -i lib.deb app.deb >/dev/null
+# dpkg runs ldconfig and start-stop-daemon from the sbin directories
+PATH="/usr/sbin:/sbin:$PATH" dpkg -i lib.deb app.deb >/dev/null
 cat <<EOF2 >mise.toml
 [bootstrap.packages]
 "apt:mise-e2e-lib" = { state = "absent" }
