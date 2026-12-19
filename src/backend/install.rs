@@ -1,7 +1,7 @@
 //! Installing and uninstalling a tool version: the default install flow, install directories,
 //! install locks, progress weights and provenance checks.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::Backend;
 use crate::config::{Settings, SettingsExt};
@@ -497,6 +497,10 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
             ctx.pr
                 .set_message("running custom postinstall hook".to_string());
             backend.run_postinstall_hook(&ctx, &tv, script).await?;
+            // A command the hook added joins the links mise generated earlier.
+            if install_tree::generated_bins_marked(&tv.install_path()) {
+                keep_receipt_off_path(&ctx, backend, &tv).await?;
+            }
             "postinstall complete"
         } else {
             "already installed"
@@ -674,6 +678,12 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         Ok(guard) => {
             _completion = guard;
             postinstalled = true;
+            // After the postinstall hook, so a command it adds is linked too.
+            if allocated.is_some()
+                && let Err(err) = keep_receipt_off_path(&ctx, backend, &tv).await
+            {
+                warn!("{}: {err:#}", tv.style());
+            }
             // Keep the incomplete marker through the postinstall hook, so a
             // failed hook leaves a version no later resolution selects. A
             // verification failure is the backend's to track (packslip keeps
@@ -708,4 +718,133 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
     ctx.pr
         .finish_with_message(selection_note.unwrap_or("installed").to_string());
     Ok(tv)
+}
+
+/// Identity layout: a tool whose executables sit at the top of the install
+/// directory would put the receipt (`.mise-install.toml`) on `PATH` with them,
+/// where shells list it as a command. Give such an install a `.mise-bins`
+/// directory that links only its executables. The link directory is kept only
+/// when the backend puts it on `PATH`; a backend that does not read
+/// `.mise-bins` for this install keeps its own layout.
+async fn keep_receipt_off_path<B: Backend + ?Sized>(
+    ctx: &InstallContext,
+    backend: &B,
+    tv: &ToolVersion,
+) -> eyre::Result<()> {
+    use crate::backend::MISE_BINS_DIR;
+    // A link's target must not depend on the directory it is read from.
+    let absolute = |path: PathBuf| std::path::absolute(&path).unwrap_or(path);
+    // Windows copies instead of linking, and a copy cannot find the files beside
+    // the original; the receipt is no command there either.
+    if cfg!(windows) || crate::backend::static_helpers::unpacks_for_windows() {
+        return Ok(());
+    }
+    let install_path = tv.install_path();
+    let bins_dir = install_path.join(MISE_BINS_DIR);
+    // What mise's own records are called; any other hidden entry may be a file a
+    // program reads beside itself.
+    let own = install_tree::is_own_name;
+    let top_level = || -> Option<Vec<std::fs::DirEntry>> {
+        Some(
+            std::fs::read_dir(&install_path)
+                .ok()?
+                .flatten()
+                .filter(|entry| !own(&entry.file_name()))
+                .collect(),
+        )
+    };
+    let only_executables = |entries: &[std::fs::DirEntry]| {
+        !entries.is_empty()
+            && entries.iter().all(|entry| {
+                let path = entry.path();
+                path.is_file() && file::is_executable(&path)
+            })
+    };
+    // A later install of the same directory (an always-run postinstall): link the
+    // commands the hook added. The directory stays as it is otherwise, so a shell
+    // that already holds it on PATH keeps its commands.
+    // Anything already named so, a dangling link included, is not ours to touch.
+    if std::fs::symlink_metadata(&bins_dir).is_ok() {
+        if install_tree::generated_bins_marked(&install_path)
+            && let Some(entries) = top_level()
+            // Only while the install is still nothing but executables: a script the
+            // hook added next to a resource file would not find it from `.mise-bins`.
+            && only_executables(&entries)
+        {
+            for entry in &entries {
+                let link = bins_dir.join(entry.file_name());
+                if std::fs::symlink_metadata(&link).is_err() {
+                    super::mise_bins::link(&absolute(entry.path()), &link).map_err(|err| {
+                        eyre::eyre!(
+                            "could not link {} into {MISE_BINS_DIR}: {err:#}",
+                            entry.file_name().to_string_lossy()
+                        )
+                    })?;
+                }
+            }
+        }
+        return Ok(());
+    }
+    // The install is already linked by now, so compare where paths lead.
+    let same = |a: &Path, b: &Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    };
+    let on_root = |paths: &[PathBuf]| paths.len() == 1 && same(&paths[0], &install_path);
+    match backend.list_bin_paths(&ctx.config, tv).await {
+        Ok(paths) if on_root(&paths) => {}
+        _ => return Ok(()),
+    }
+    let Some(visible) = top_level() else {
+        return Ok(());
+    };
+    // A program that looks for files beside itself (`$(dirname "$0")/lib`) would
+    // not find them from `.mise-bins`, so only an install that is nothing but
+    // executables is redirected.
+    if !only_executables(&visible) {
+        return Ok(());
+    }
+    let executables = visible.iter().collect::<Vec<_>>();
+    // The marker is created, never written through: a file or link already there
+    // belongs to the artifact.
+    let marker = install_path.join(install_tree::GENERATED_BINS);
+    if std::fs::symlink_metadata(&marker).is_ok() {
+        return Ok(());
+    }
+    let linked = file::create_dir_all(&bins_dir).is_ok()
+        && executables.iter().all(|entry| {
+            super::mise_bins::link(&absolute(entry.path()), &bins_dir.join(entry.file_name()))
+                .is_ok()
+        });
+    let used = linked
+        && backend
+            .list_bin_paths(&ctx.config, tv)
+            .await
+            .is_ok_and(|paths| paths.len() == 1 && same(&paths[0], &bins_dir));
+    // Marked, so the install-tree digest leaves this directory out: unpacking the
+    // artifact for `mise lock` does not make it.
+    let marked = used
+        && std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&marker)
+            .and_then(|mut f| {
+                std::io::Write::write_all(&mut f, install_tree::GENERATED_BINS_TOKEN.as_bytes())
+            })
+            .is_ok();
+    if !marked {
+        let _ = std::fs::remove_file(&marker);
+        if let Err(err) = file::remove_all(&bins_dir) {
+            // Moved off the name the backends read, so a partial directory is
+            // never taken for the command directory.
+            let aside = install_path.join(format!(".mise-bins-partial-{}", std::process::id()));
+            if std::fs::rename(&bins_dir, &aside).is_err() {
+                warn!(
+                    "{}: could not remove the partial {MISE_BINS_DIR}: {err:#}",
+                    tv.style()
+                );
+            }
+        }
+    }
+    Ok(())
 }

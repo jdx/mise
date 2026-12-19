@@ -396,6 +396,32 @@ impl Display for Settings {
     }
 }
 
+/// A credential for one host of [`http.credentials`](Settings): what to run or ask
+/// for the secret, and how to send it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpCredential {
+    /// Shell command that prints the secret on stdout.
+    #[serde(default)]
+    pub command: Option<String>,
+    /// Ask `git credential fill` for the host.
+    #[serde(default)]
+    pub git_credentials: bool,
+    /// How the secret is sent. `bearer` for a `command`, `basic` for `git_credentials`, by default.
+    #[serde(default)]
+    pub scheme: Option<HttpCredentialScheme>,
+    /// With `basic` and a `command`: the user name, so the command prints only the password.
+    #[serde(default)]
+    pub username: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HttpCredentialScheme {
+    Bearer,
+    Basic,
+}
+
 /// String settings that accept only the choices their settings.toml `enum` lists.
 ///
 /// mise matches these against fixed values, so an unknown one is rejected when

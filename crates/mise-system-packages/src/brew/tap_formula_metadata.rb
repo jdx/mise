@@ -272,8 +272,33 @@ class BottleSpec
   def respond_to_missing?(*) = true
 end
 
+# What `build` answers in a formula's class body (`depends_on "x" if
+# build.with?("y")`). The metadata is the same whatever options a config
+# selects, so it describes the formula as built with none: an option is off
+# unless the formula declares `without-<name>`, which `recommended` dependencies
+# do as well.
+class MetadataBuildOptions
+  def initialize(klass) = @klass = klass
+
+  def with?(name)
+    name = name.respond_to?(:option_name) ? name.option_name : name.to_s
+    return false if @klass.declared_options.include?("with-#{name}")
+    @klass.declared_options.include?("without-#{name}")
+  end
+
+  def without?(name) = !with?(name)
+  def head? = false
+  def stable? = true
+  def bottle? = false
+  def include?(_name) = false
+  def used_options = []
+  def unused_options = []
+end
+
 class Formula
   class << self
+    def build = (@build ||= MetadataBuildOptions.new(self))
+
     attr_reader :source_url, :source_using, :source_tag, :source_sha256, :explicit_version, :revision_value,
                 :runtime_dependencies, :build_dependencies, :keg_only_value,
                 :keg_only_reason_value
@@ -345,8 +370,20 @@ class Formula
       target << name.to_s
     end
 
-    def uses_from_macos(spec = nil, **)
-      depends_on(spec) if OS.linux?
+    # older formulae pass the bounds as a trailing positional hash
+    def uses_from_macos(spec = nil, _bounds = nil, **options)
+      return unless OS.linux?
+      # A positional spec is recorded as it always was. The keyword form
+      # (`uses_from_macos "zlib" => :optional`) was dropped before; its optional
+      # ones stay off, since the metadata cannot know the selected options, but
+      # still declare their option.
+      return depends_on(spec) unless spec.nil?
+      keyword_spec = options.select { |key, _| key.is_a?(String) }
+      if Array(keyword_spec.values.first).include?(:optional)
+        declared_options << "with-#{keyword_spec.keys.first.split("/").last}"
+        return
+      end
+      depends_on(keyword_spec)
     end
 
     def stable(&block)

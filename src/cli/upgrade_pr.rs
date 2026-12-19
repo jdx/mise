@@ -64,7 +64,55 @@ impl PrOptions {
                 files.manifests.insert(relative(&manifest)?);
             }
         }
+        // A planned update may rewrite the files it names, such as the
+        // manifests a bump raises or the workflows an action update pins.
+        for planned in &self.upgrades.planned {
+            let edited = planned
+                .edited()
+                .into_iter()
+                .map(|path| relative(path))
+                .collect::<Result<BTreeSet<_>>>()?;
+            if let Some(lock) = planned.lock() {
+                for file in lock.outputs() {
+                    files.locks.insert(relative(file)?);
+                }
+                for manifest in lock.manifests(&root)? {
+                    let manifest = relative(&manifest)?;
+                    if !edited.contains(&manifest) {
+                        files.manifests.insert(manifest);
+                    }
+                }
+            }
+            // Unchanged inputs, such as the other workflows an actions.lock
+            // covers, decide the result too: they must be committed.
+            for path in planned.inputs() {
+                let path = relative(path)?;
+                if !edited.contains(&path) {
+                    files.manifests.insert(path);
+                }
+            }
+            files.locks.extend(edited);
+        }
+        // A manifest a refresh reads and a bump in the same update raises is
+        // the bump's to change.
+        let locks = &files.locks;
+        files.manifests.retain(|path| !locks.contains(path));
         Ok(files)
+    }
+
+    /// Whether the description gets a rebase box: `mise upgrade --pr` runs,
+    /// which the generated workflow repeats with `--pr-rebase`.
+    fn rebasable(&self) -> bool {
+        self.tools || self.group.is_some()
+    }
+
+    /// The command the messages name.
+    fn command(&self) -> &'static str {
+        if self.tools {
+            "`mise upgrade --pr`"
+        } else {
+            "`mise deps upgrade --pr`"
+        }
     }
 
     fn scope(&self) -> ConfigScope {
@@ -78,6 +126,26 @@ pub(super) const DEFAULT_BRANCH: &str = "mise/upgrade";
 const REMOTE: &str = "origin";
 /// Marks a pull request description as written by `mise upgrade --pr`.
 const BODY_MARKER: &str = "<!-- mise upgrade --pr -->";
+/// Marks the rebase box in a pull request description. The workflow
+/// `mise generate github-action --upgrade-pr` writes runs `--pr-rebase` when
+/// someone ticks it.
+pub(super) const REBASE_MARKER: &str = "<!-- mise rebase -->";
+/// What mise says when it closes a pull request nothing is left in.
+/// Posted on a pull request mise closes; `{commit}` is the commit it checked.
+const CLOSE_COMMENT: &str = "Every file this pull request changes is already the same on {base} at {commit}, so mise closed it. A later run opens a new pull request when there is something to update.";
+/// Posted on a pull request that a run of its group no longer plans.
+const RETIRE_COMMENT: &str = "mise no longer plans this update on a branch of its own: it is no longer a breaking update, another pull request of the group or another group now takes it, or there is nothing left to update. A later run opens a new pull request when there is something to update.";
+/// The commit trailer that marks a commit as mise's, naming its branch. A
+/// branch whose tip lacks it has someone else's work on it.
+const TRAILER: &str = "Mise-Upgrade-Branch";
+/// Names the tree of the commit, so an amended commit is not taken for mise's.
+const TREE_TRAILER: &str = "Mise-Upgrade-Tree";
+/// Names the `[upgrade_prs]` group a commit is for.
+const GROUP_TRAILER: &str = "Mise-Upgrade-Group";
+/// Names a package update a group's commit makes, as `package -> version`.
+const UPDATE_TRAILER: &str = "Mise-Upgrade-Update";
+/// Ends an update trailer whose update is breaking.
+const BREAKING_MARK: &str = " (breaking)";
 
 /// What `--pr` and the flags that go with it ask for.
 #[derive(Debug, Default)]
@@ -89,7 +157,35 @@ pub(super) struct PrOptions {
     pub scope: Option<ConfigScope>,
     /// Leave a lazy tool with nothing installed unresolved, as a bare upgrade does.
     pub defer_lazy: bool,
+    /// Whether tools are upgraded. Without them, only the files the
+    /// dependency updates own go into the pull request.
+    pub tools: bool,
     pub upgrades: deps_upgrade::Upgrades,
+    /// The run no longer plans this branch's update: a branch without an
+    /// open pull request is left as it is.
+    pub unplanned: bool,
+    /// With `unplanned`, the update went elsewhere, so the pull request closes
+    /// when it has nothing to update even if the update has not landed, as
+    /// long as mise's commit for `group` is still all it has.
+    pub retire: bool,
+    /// With `retire`, the updates (see `update_id`) the group's other pull
+    /// requests published in this run: one closes before it lands only if
+    /// they hold every breaking update its commit names (or every update, if
+    /// it names none breaking).
+    pub carries: Vec<String>,
+    /// The package updates (see `update_id`), and whether each is breaking,
+    /// that a group's commit names, for a later run to compare with `carries`.
+    pub updates: Vec<(String, bool)>,
+    /// The `[upgrade_prs]` group the pull request is for, which its commit
+    /// names, so a run of the group retires only its own.
+    pub group: Option<String>,
+    /// The pull request whose [`RebaseRequest`] for this branch was checked:
+    /// the run replaces commits mise did not make, as long as that pull
+    /// request is still the branch's open one.
+    pub rebase: Option<u64>,
+    /// Set once the pull request is published, even if the run fails
+    /// afterwards, as when the checkout cannot be put back.
+    pub published: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 /// One tool whose resolved versions the upgrade changed.
@@ -123,6 +219,12 @@ impl Snapshot {
     /// The versions of the tools whose request comes from a file in `root`:
     /// only those files go into the pull request.
     async fn take(config: &Arc<Config>, opts: &PrOptions, root: &Path) -> Result<Self> {
+        if !opts.tools {
+            return Ok(Self {
+                config: config.clone(),
+                items: vec![],
+            });
+        }
         let builder = ToolsetBuilder::new().with_scope(opts.scope());
         let builder = if opts.defer_lazy {
             builder.with_deferred_lazy_resolution_online()
@@ -323,17 +425,33 @@ fn tool_name(tv: &ToolVersion) -> String {
 }
 
 /// Runs the upgrade `run` performs, then turns what it changed into a pull request.
-pub(super) async fn run<F>(opts: PrOptions, run: F) -> Result<()>
+/// What a run did with its branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Outcome {
+    /// The branch has what the run planned, and its pull request is open,
+    /// with the update ids (see `update_id`) its commit names.
+    Published(Vec<String>),
+    /// There was nothing to publish.
+    Done,
+    /// The branch has commits mise did not make, so the run left it alone.
+    LeftAlone,
+}
+
+pub(super) async fn run<F>(opts: PrOptions, run: F) -> Result<Outcome>
 where
     F: std::future::Future<Output = Result<()>>,
 {
-    Settings::get().ensure_experimental("mise upgrade --pr")?;
+    let command = opts.command();
+    // `mise deps upgrade` checks its own experimental flag before planning.
+    if opts.tools {
+        Settings::get().ensure_experimental("mise upgrade --pr")?;
+    }
     #[cfg(target_os = "linux")]
     if !opts.upgrades.is_empty() {
         mise_util::sandbox::hide_environment_from_children()?;
     }
-    let root =
-        crate::git::Git::get_root().wrap_err("`mise upgrade --pr` runs in a git repository")?;
+    let root = crate::git::Git::get_root()
+        .wrap_err_with(|| format!("{command} runs in a git repository"))?;
     let git = GitRepo::new(root, !opts.upgrades.is_empty())?;
     let base = match opts.base.clone() {
         Some(base) => base,
@@ -352,7 +470,7 @@ where
     git.check_push_urls(&repo)?;
     if crate::github::resolve_token_for_api_url(&repo.api_url).is_none() {
         bail!(
-            "`mise upgrade --pr` needs a GitHub token for {}; set GITHUB_TOKEN or see https://mise.jdx.dev/dev-tools/github-tokens.html",
+            "{command} needs a GitHub token for {}; set GITHUB_TOKEN or see https://mise.jdx.dev/dev-tools/github-tokens.html",
             repo.host
         );
     }
@@ -365,13 +483,17 @@ where
         .collect_vec();
     if !dirty.is_empty() {
         bail!(
-            "commit or stash these changes before `mise upgrade --pr`, which commits what the upgrade changes:\n{}",
+            "commit or stash these changes before {command}, which commits what the upgrade changes:\n{}",
             dirty
                 .iter()
                 .map(|p| format!("  {}", p.display()))
                 .join("\n")
         );
     }
+    // git status does not show a change to a file the index marks
+    // assume-unchanged or skip-worktree, so neither the checks nor the
+    // cleanup would see it.
+    git.check_unflagged(command)?;
 
     let config = Config::get().await?;
     let before = Snapshot::take(&config, &opts, &git.root).await?;
@@ -409,6 +531,7 @@ where
                     if root.join(".git").exists() && !submodules.contains_key(&root) {
                         let module = GitRepo::new(root.clone(), true)?;
                         let head = module.head()?;
+                        module.check_unflagged(command)?;
                         submodules.insert(root, head);
                     }
                 }
@@ -420,7 +543,7 @@ where
         }
         if !missing.is_empty() {
             bail!(
-                "commit these files before running `mise upgrade --deps --pr`:\n  {}",
+                "commit these files before running {command}:\n  {}",
                 missing.iter().join("\n  ")
             );
         }
@@ -435,7 +558,7 @@ where
         .collect_vec();
     if !untracked.is_empty() {
         bail!(
-            "commit, ignore or remove these files before `mise upgrade --pr`, which would otherwise commit them:\n{}",
+            "commit, ignore or remove these files before {command}, which would otherwise commit them:\n{}",
             untracked
                 .iter()
                 .map(|p| format!("  {}", p.display()))
@@ -467,7 +590,21 @@ where
     };
 
     let target = Target { branch, base };
-    let result = publish(&opts, &git, &repo, &target, &start, run).await;
+    let left_alone = std::cell::Cell::new(false);
+    let named = std::cell::RefCell::new(vec![]);
+    let result = publish(
+        &opts,
+        &git,
+        &repo,
+        &target,
+        &start,
+        (&left_alone, &named),
+        run,
+    )
+    .await;
+    if let Ok(Some(_)) = &result {
+        opts.published.set(true);
+    }
     // A failed resolver must not leave a new push URL for the next git command.
     let config_result = start.git_configs.restore();
     // A failed config restore says nothing about which checkout is active.
@@ -489,7 +626,7 @@ where
             }
             let module = GitRepo::new(root, true)?;
             module.check_head(&head)?;
-            if !module.changed_paths()?.is_empty() {
+            if !module.changed_paths()?.is_empty() || !module.flagged()?.is_empty() {
                 module.restore(&BTreeMap::new())?;
             }
             Ok(())
@@ -517,7 +654,136 @@ where
             Ok(_) => eyre!(restoring),
         });
     }
-    result.map(|_| ())
+    result.map(|pr| match (left_alone.get(), pr) {
+        (true, _) => Outcome::LeftAlone,
+        (false, Some(_)) => Outcome::Published(named.take()),
+        (false, None) => Outcome::Done,
+    })
+}
+
+/// A rebase someone asked for by ticking the box of pull request `number`.
+pub(super) struct RebaseRequest {
+    pub number: u64,
+    /// The pull request's branch, which the rebase replaces.
+    pub branch: String,
+    /// The branch it targets, which the rebase starts from.
+    pub base: String,
+    repo: GithubRepo,
+    /// The description with the box ticked, as this run found it.
+    body: String,
+}
+
+impl RebaseRequest {
+    /// Checks, before anything is planned or pushed, that pull request
+    /// `number` is open, comes from this repository, was opened by mise and
+    /// has its rebase box ticked, and that the checkout is at the latest
+    /// commit of its base: the redone pull request is built on the checkout.
+    pub(super) async fn check(number: u64) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Ref {
+            #[serde(rename = "ref")]
+            name: String,
+            repo: Option<RefRepo>,
+        }
+        #[derive(Deserialize)]
+        struct RefRepo {
+            full_name: String,
+        }
+        #[derive(Deserialize)]
+        struct Pull {
+            state: String,
+            body: Option<String>,
+            head: Ref,
+            base: Ref,
+        }
+        let root = crate::git::Git::get_root()
+            .wrap_err("`mise upgrade --pr-rebase` runs in a git repository")?;
+        // The fetch runs with the token, so no hook in the checkout runs.
+        let git = GitRepo::new(root, true)?;
+        let repo = GithubRepo::from_remote_url(&git.remote_url(REMOTE)?)?;
+        git.check_push_urls(&repo)?;
+        if crate::github::resolve_token_for_api_url(&repo.api_url).is_none() {
+            bail!(
+                "--pr-rebase needs a GitHub token for {}; set GITHUB_TOKEN or see https://mise.jdx.dev/dev-tools/github-tokens.html",
+                repo.host
+            );
+        }
+        let pull: Pull = repo
+            .request(Method::GET, repo.url(&format!("pulls/{number}"))?, None)
+            .await?;
+        let ours = format!("{}/{}", repo.owner, repo.name);
+        let refuse = |why: &str| eyre!("pull request #{number} {why}, so it was not rebased");
+        if pull.state != "open" {
+            return Err(refuse("is not open"));
+        }
+        if !pull
+            .head
+            .repo
+            .as_ref()
+            .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&ours))
+        {
+            return Err(refuse(&format!("does not come from a branch of {ours}")));
+        }
+        let body = pull.body.unwrap_or_default();
+        if !body.contains(BODY_MARKER) {
+            return Err(refuse("was not opened by mise"));
+        }
+        if !rebase_ticked(&body) {
+            return Err(refuse("does not have its rebase box ticked"));
+        }
+        let (branch, base) = (pull.head.name, pull.base.name);
+        let tip = git
+            .remote_tip(&repo, &base)?
+            .ok_or_else(|| refuse(&format!("targets {base}, which is not on the remote")))?;
+        let tip = git.fetch_tip(&repo, &base, &tip)?;
+        if git.head()?.commit != tip {
+            bail!(
+                "this checkout is not at the latest {base} ({tip}), which the rebase of #{number} starts from; check out {base} and pull first"
+            );
+        }
+        Ok(Self {
+            number,
+            branch,
+            base,
+            repo,
+            body,
+        })
+    }
+
+    /// Unticks the box once the run is over, so ticking it again retries. A
+    /// run that published rewrote the description, which unticked it already;
+    /// looking again could untick a request made since. So could a run whose
+    /// description changed meanwhile, so the box is unticked only in the
+    /// description this run found.
+    pub(super) async fn finish(&self, published: bool) {
+        if published {
+            return;
+        }
+        if let Err(err) = self.repo.untick_rebase(self.number, &self.body).await {
+            warn!(
+                "could not untick the rebase box of pull request #{}; untick it before ticking it again: {err:#}",
+                self.number
+            );
+        }
+    }
+}
+
+/// The branches on the remote whose names start with `prefix`.
+pub(super) fn remote_branches(prefix: &str) -> Result<Vec<String>> {
+    let root = crate::git::Git::get_root()?;
+    let git = GitRepo::new(root, false)?;
+    let repo = GithubRepo::from_remote_url(&git.remote_url(REMOTE)?)?;
+    let mut cmd = git.remote_cmd(&repo)?;
+    let pattern = format!("refs/heads/{prefix}*");
+    cmd.args(["ls-remote", "--quiet", "--heads", REMOTE, &pattern]);
+    let out = git.read(cmd, None)?;
+    Ok(out
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .filter_map(|(_, name)| name.strip_prefix("refs/heads/"))
+        .filter(|name| name.starts_with(prefix))
+        .map(str::to_string)
+        .collect())
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -570,7 +836,7 @@ impl UntrackedFiles {
             let kept = if meta.file_type().is_symlink() {
                 if cfg!(windows) {
                     bail!(
-                        "commit, ignore or remove {} before `mise upgrade --pr`: an untracked link cannot be put back on Windows",
+                        "commit, ignore or remove {} before opening an upgrade pull request: an untracked link cannot be put back on Windows",
                         display_path(&path)
                     );
                 }
@@ -679,11 +945,83 @@ async fn publish<F>(
     repo: &GithubRepo,
     target: &Target,
     start: &Start,
+    (left_alone, named): (&std::cell::Cell<bool>, &std::cell::RefCell<Vec<String>>),
     run: F,
 ) -> Result<Option<PullRequest>>
 where
     F: std::future::Future<Output = Result<()>>,
 {
+    // A branch the run no longer plans matters only while its pull request
+    // is open: a closed one's branch stays, and need not be fetched again.
+    if opts.unplanned
+        && repo
+            .open_pull(&target.branch, &target.base)
+            .await?
+            .filter(PullRequest::is_mise)
+            .is_none()
+    {
+        debug!("{} has no open pull request to close", target.branch);
+        return Ok(None);
+    }
+    // Someone else's commits on the branch are theirs: leave them, and the
+    // pull request, alone rather than force-push over them.
+    let tip = match git.remote_tip(repo, &target.branch)? {
+        Some(sha) => Some(git.fetch_tip(repo, &target.branch, &sha)?),
+        None => None,
+    };
+    // A ticked rebase box asks for them to be replaced.
+    let foreign = match &tip {
+        Some(tip) => !git.made_by_mise(tip, &target.branch)?,
+        None => false,
+    };
+    if foreign && opts.rebase.is_none() {
+        let undo = match opts.rebasable() {
+            true => "delete the branch or tick the rebase box in its pull request",
+            false => "delete the branch",
+        };
+        warn!(
+            "{} has commits mise did not make, so it was left alone; keep what you need from it, then {undo} to let mise update it again",
+            target.branch
+        );
+        left_alone.set(true);
+        return Ok(None);
+    }
+    // A branch of the same name that a run for another group made is that
+    // run's: leave it, and its pull request, alone. So is a group's branch to
+    // a plain `--pr` run. A group takes over mise's commit from a plain run,
+    // as when it replaces a script of `--pr-branch` runs.
+    let owner = match &tip {
+        Some(tip) => git.group_of(tip)?,
+        None => None,
+    };
+    if let Some(owner) = &owner
+        && Some(owner) != opts.group.as_ref()
+    {
+        let ours = match &opts.group {
+            Some(group) => format!("upgrade group {group}"),
+            None => "a mise upgrade --pr run without groups".to_string(),
+        };
+        warn!(
+            "{} holds the commit of upgrade group {owner}, not of {ours}, so it was left alone",
+            target.branch
+        );
+        left_alone.set(true);
+        return Ok(None);
+    }
+    // Only the group's own commit is retired before it lands, and only when
+    // another pull request of the group published the update it makes.
+    let retire = match &tip {
+        Some(tip) if opts.retire && owner.is_some() => {
+            carries_its_update(&git.message(tip)?, &opts.carries)
+        }
+        _ => false,
+    };
+    // What mise's commit changed, read now: fetching the base into a shallow
+    // checkout can cut off the commit's parent.
+    let tip_files = match &tip {
+        Some(tip) if !foreign => git.changed_by(tip)?,
+        _ => vec![],
+    };
     run.await?;
     // A project manifest can itself be a mise config (for example, a
     // custom pyproject.toml). Keep the tool bump but reject subsequent
@@ -700,12 +1038,9 @@ where
     let mut verified_cargo = None;
     if !opts.upgrades.is_empty() {
         let fragments = config_fragments(&git.root);
-        let update = deps_upgrade::run_updates(
-            &opts.upgrades.locks,
-            &opts.upgrades.custom,
-            Some((&git.root, &start.project.manifests)),
-        )
-        .await;
+        let update =
+            deps_upgrade::run_all(&opts.upgrades, Some((&git.root, &start.project.manifests)))
+                .await;
         git.check_head(&start.head)?;
         let created = remove_new_fragments(&git.root, &fragments);
         verified_cargo = update?;
@@ -767,13 +1102,130 @@ where
             .changed_paths()?
             .into_keys()
             .filter(|path| candidates.contains(&git.root.join(path)))
+            // Without a tool upgrade, a new config or lockfile the update
+            // created is not one of its files and stays out.
+            .filter(|path| opts.tools || start.project.locks.contains(path))
             .collect())
+    };
+    // Without a tool upgrade, nothing but the update's own files belongs in
+    // it. Look at every tracked file, not only the ones a commit would take.
+    // A flag set during the run would hide a change from git status.
+    let check_owned = |when: &str| -> Result<()> {
+        git.check_unflagged(opts.command())?;
+        if opts.tools {
+            return Ok(());
+        }
+        let changed = git
+            .changed_paths()?
+            .into_iter()
+            .filter(|(_, untracked)| !untracked)
+            .map(|(path, _)| path);
+        for file in changed {
+            if !start.project.locks.contains(&file) {
+                bail!(
+                    "{} changed {when}, so no pull request was opened",
+                    file.display()
+                );
+            }
+        }
+        Ok(())
     };
     let files = changed_files()?;
     if opts.project_files(git)? != start.project {
         bail!("workspace membership changed during the upgrade, so no pull request was opened");
     }
+    check_owned("during the dependency update")?;
+    if files.is_empty() && foreign {
+        // A rebase with nothing to commit has nothing to replace them with.
+        warn!(
+            "nothing is left to update from {}, so the commits on {} were left as they are; close its pull request if it is no longer needed",
+            target.base, target.branch
+        );
+        return Ok(None);
+    }
     if files.is_empty() {
+        // The pull request is stale only when everything mise's commit
+        // changed is already on the base it targets: a narrower run, or one
+        // with a later release-age cutoff, changes nothing either, and the
+        // checkout may be ahead of the base.
+        if let Some(tip) = &tip {
+            let base = match git.remote_tip(repo, &target.base)? {
+                Some(sha) => git.fetch_tip(repo, &target.base, &sha)?,
+                None => String::new(),
+            };
+            let landed = !base.is_empty() && git.landed(&tip_files, tip, &base)?;
+            let close = landed || retire;
+            if !close {
+                info!(
+                    "{} still has updates that are not on {}, so its pull request stays open",
+                    target.branch, target.base
+                );
+            }
+            let pull = match close {
+                true => repo
+                    .open_pull(&target.branch, &target.base)
+                    .await?
+                    .filter(PullRequest::is_mise),
+                false => None,
+            };
+            // More than mise's commit means the pull request also carries
+            // commits from the checkout it was made in that the base lacks.
+            let pull = match pull {
+                Some(pull) if repo.commit_count(pull.number).await? != 1 => {
+                    info!(
+                        "pull request #{} has commits besides mise's that are not on {}, so it stays open",
+                        pull.number, target.base
+                    );
+                    None
+                }
+                pull => pull,
+            };
+            let unchanged = |git: &GitRepo| -> Result<bool> {
+                Ok(git.remote_tip(repo, &target.branch)?.as_ref() == Some(tip)
+                    && git.remote_tip(repo, &target.base)?.as_deref() == Some(base.as_str()))
+            };
+            if let Some(pull) = pull
+                && unchanged(git)?
+            {
+                info!(
+                    "closing pull request #{}, which has nothing left to update",
+                    pull.number
+                );
+                repo.set_state(pull.number, "closed").await?;
+                // GitHub cannot make the close depend on the branch tips, so
+                // look again: a commit pushed meanwhile reopens it. So does a
+                // failed look, since a later run only finds open ones.
+                match unchanged(git) {
+                    Ok(true) => {
+                        let body = match landed {
+                            true => CLOSE_COMMENT
+                                .replace("{base}", &target.base)
+                                .replace("{commit}", &base),
+                            false => RETIRE_COMMENT.to_string(),
+                        };
+                        repo.comment(pull.number, &body).await?;
+                    }
+                    Ok(false) => {
+                        warn!(
+                            "{} changed while its pull request was being closed, so #{} was reopened",
+                            target.branch, pull.number
+                        );
+                        repo.set_state(pull.number, "open").await?;
+                    }
+                    Err(err) => {
+                        repo.set_state(pull.number, "open").await?;
+                        return Err(err.wrap_err(format!(
+                            "could not check {} after closing #{}, so it was reopened",
+                            target.branch, pull.number
+                        )));
+                    }
+                }
+            }
+        }
+        if !opts.tools {
+            info!("the update changed nothing, so there is no pull request to open");
+            return Ok(None);
+        }
         info!(
             "the upgrade changed no config or lockfile, so there is no pull request to open; without a lockfile, pass --bump to write new versions to the config"
         );
@@ -798,14 +1250,43 @@ where
             "Upgrade tools and project dependencies".to_string()
         }
     });
-    let body = pr_body(&tools, &advisories, &files);
-    let message = commit_message(&title, &tools);
+    let changes = opts
+        .upgrades
+        .planned
+        .iter()
+        .flat_map(|planned| planned.changes.iter().cloned())
+        .collect_vec();
+    let body = pr_body(
+        &tools,
+        &changes,
+        &advisories,
+        &files,
+        opts.command(),
+        opts.rebasable().then_some(target.base.as_str()),
+    );
+    let mut message = commit_message(&title, &tools, &changes);
+    if let Some(group) = &opts.group {
+        let updates = group_updates(opts);
+        *named.borrow_mut() = updates.iter().map(|(id, _)| id.clone()).collect();
+        let updates = updates
+            .iter()
+            .map(|(update, breaking)| {
+                let breaking = if *breaking { BREAKING_MARK } else { "" };
+                format!("{UPDATE_TRAILER}: {update}{breaking}\n")
+            })
+            .collect::<String>();
+        message = format!(
+            "{}\n\n{updates}{GROUP_TRAILER}: {group}\n",
+            message.trim_end()
+        );
+    }
     // Committed before verification, so nothing the task writes can get in.
     git.check_head(&start.head)?;
     let commit = git.commit_paths(
         &start.head.commit,
         &files,
         &message,
+        &target.branch,
         !opts.upgrades.is_empty() && opts.verify.is_some(),
     )?;
 
@@ -861,7 +1342,9 @@ where
         verify
             .args(["run", "--force", "--task-cache", "off", task])
             .envs(crate::env::mise_env_for_child());
-        if !opts.upgrades.is_empty() {
+        // A dependency update's task, and one an [upgrade_prs] group names,
+        // which the project picked rather than the operator, get no token.
+        if !opts.upgrades.is_empty() || opts.group.is_some() {
             // The child reloads config and task env after it starts. Mark the
             // names as inherited secrets so task preparation strips them again.
             let tokens = deps_upgrade::github_token_vars();
@@ -898,6 +1381,7 @@ where
                 "workspace membership changed during verification, so no pull request was opened"
             );
         }
+        check_owned("during verification")?;
         let now = changed_files()?;
         let rewritten = now
             .iter()
@@ -922,9 +1406,28 @@ where
         Config::reset().await?;
     }
 
+    repo.check_base(&target.branch, &target.base).await?;
     git.check_head(&start.head)?;
-    git.push(repo, &commit, &target.branch)?;
-    repo.open_or_update(&target.branch, &target.base, &title, &body)
+    if let Some(number) = opts.rebase {
+        // The box was checked on this pull request: redo it only while it is
+        // still the branch's open one, rather than open another, and replace
+        // the commits on its branch only then.
+        let open = repo.open_pull(&target.branch, &target.base).await?;
+        if open.as_ref().map(|pr| pr.number) != Some(number) {
+            bail!(
+                "pull request #{number} is no longer the open pull request of {}, so it was not rebased",
+                target.branch
+            );
+        }
+        if foreign {
+            info!(
+                "replacing the commits mise did not make on {}, as its rebase box asks",
+                target.branch
+            );
+        }
+    }
+    git.push(repo, &commit, &target.branch, tip.as_deref())?;
+    repo.open_or_update(&target.branch, &target.base, &title, &body, opts.rebase)
         .await
         .map(Some)
 }
@@ -1354,9 +1857,13 @@ fn versions_text(versions: &[String]) -> String {
     }
 }
 
-pub(super) fn commit_message(title: &str, tools: &[ToolChange]) -> String {
+pub(super) fn commit_message(
+    title: &str,
+    tools: &[ToolChange],
+    changes: &[deps_upgrade::PlannedChange],
+) -> String {
     let mut message = format!("{title}\n");
-    if !tools.is_empty() {
+    if !tools.is_empty() || !changes.is_empty() {
         message.push('\n');
         for tool in tools {
             let _ = writeln!(
@@ -1365,6 +1872,13 @@ pub(super) fn commit_message(title: &str, tools: &[ToolChange]) -> String {
                 tool.name,
                 versions_text(&tool.from),
                 versions_text(&tool.to)
+            );
+        }
+        for change in changes {
+            let _ = writeln!(
+                message,
+                "- {}: {} -> {}",
+                change.name, change.from, change.to
             );
         }
     }
@@ -1378,8 +1892,11 @@ fn cell(text: &str) -> String {
 
 pub(super) fn pr_body(
     tools: &[ToolChange],
+    changes: &[deps_upgrade::PlannedChange],
     advisories: &[FixedAdvisory],
     files: &[PathBuf],
+    command: &str,
+    rebase_base: Option<&str>,
 ) -> String {
     let mut body = String::new();
     if !tools.is_empty() {
@@ -1404,6 +1921,22 @@ pub(super) fn pr_body(
             );
         }
     }
+    if !changes.is_empty() {
+        if !tools.is_empty() {
+            body.push('\n');
+        }
+        body.push_str("| Dependency | From | To | File |\n| --- | --- | --- | --- |\n");
+        for change in changes {
+            let _ = writeln!(
+                body,
+                "| {} | {} | {} | `{}` |",
+                cell(&change.name),
+                cell(&change.from),
+                cell(&change.to),
+                cell(&change.path.display().to_string())
+            );
+        }
+    }
     if !advisories.is_empty() {
         body.push_str("\n### Fixed advisories\n\n");
         for a in advisories {
@@ -1425,9 +1958,39 @@ pub(super) fn pr_body(
     }
     let _ = write!(
         body,
-        "\nOpened by `mise upgrade --pr`. A later run replaces this branch and description.\n\n{BODY_MARKER}\n"
+        "\nOpened by {command}. A later run replaces this branch and description.\n\n"
     );
+    if let Some(base) = rebase_base {
+        let _ = write!(
+            body,
+            "- [ ] {REBASE_MARKER} Tick to have mise redo this pull request from the latest `{base}`, replacing any commits pushed to its branch (needs the workflow `mise generate github-action --upgrade-pr` writes)\n\n"
+        );
+    }
+    let _ = writeln!(body, "{BODY_MARKER}");
     body
+}
+
+/// Whether `body` has its rebase box ticked.
+pub(super) fn rebase_ticked(body: &str) -> bool {
+    body.lines().any(|line| {
+        let line = line.trim_start();
+        (line.starts_with("- [x] ") || line.starts_with("- [X] ")) && line.contains(REBASE_MARKER)
+    })
+}
+
+/// `body` with its rebase box unticked.
+fn untick_rebase(body: &str) -> String {
+    body.split_inclusive('\n')
+        .map(|line| {
+            let trimmed = line.trim_start();
+            if rebase_ticked(trimmed) {
+                let indent = &line[..line.len() - trimmed.len()];
+                format!("{indent}- [ ] {}", &trimmed["- [x] ".len()..])
+            } else {
+                line.to_string()
+            }
+        })
+        .collect()
 }
 
 /// A GitHub repository, as named by a git remote URL.
@@ -1445,6 +2008,127 @@ pub(super) struct GithubRepo {
 struct PullRequest {
     number: u64,
     html_url: String,
+    #[serde(default)]
+    body: Option<String>,
+}
+
+impl PullRequest {
+    /// Whether mise wrote this pull request's description.
+    fn is_mise(&self) -> bool {
+        self.body
+            .as_deref()
+            .is_some_and(|b| b.contains(BODY_MARKER))
+    }
+}
+
+/// Whether `message` carries the trailers mise writes for `branch` and `tree`.
+fn has_trailers(message: &str, branch: &str, tree: &str) -> bool {
+    let branch = format!("{TRAILER}: {branch}");
+    let tree = format!("{TREE_TRAILER}: {tree}");
+    let lines = message.lines().map(str::trim_end).collect_vec();
+    lines.contains(&branch.as_str()) && lines.contains(&tree.as_str())
+}
+
+/// How a group's commit names a package update in its update trailers: a
+/// JSON array of the provider, the file, the package and the versions it
+/// moves from and to, as `["mix","mix.exs","plug","1.0","2.0"]`, which no
+/// other update writes the same way. JSON escapes what a trailer line cannot
+/// hold.
+pub(super) fn update_id(
+    provider: &str,
+    path: Option<&str>,
+    name: &str,
+    from: Option<&str>,
+    to: &str,
+) -> String {
+    serde_json::json!([provider, path, name, from, to]).to_string()
+}
+
+/// The updates a group's commit names: the ones it planned, but for a
+/// structured provider that applied, the changes it applied, which may differ
+/// from the plan once the group's tool upgrade changed what it plans with.
+fn group_updates(opts: &PrOptions) -> Vec<(String, bool)> {
+    let applied = opts
+        .upgrades
+        .custom
+        .iter()
+        .filter_map(|provider| Some((provider.name(), provider.applied()?)))
+        .collect_vec();
+    let provider_of = |id: &str| {
+        serde_json::from_str::<Vec<serde_json::Value>>(id)
+            .ok()
+            .and_then(|parts| parts.first()?.as_str().map(str::to_string))
+    };
+    opts.updates
+        .iter()
+        .filter(|(id, _)| {
+            provider_of(id).is_none_or(|p| !applied.iter().any(|(name, _)| *name == p))
+        })
+        .cloned()
+        .chain(applied.iter().flat_map(|(provider, changes)| {
+            changes.iter().map(|c| {
+                (
+                    update_id(provider, Some(&c.path), &c.name, Some(&c.from), &c.to),
+                    c.breaking,
+                )
+            })
+        }))
+        .collect()
+}
+
+/// The lines of `message`'s last paragraph, where git reads trailers: a line
+/// in the body that looks like one is not.
+fn trailer_block(message: &str) -> impl Iterator<Item = &str> {
+    let message = message.trim_end();
+    let start = message.rfind("\n\n").map_or(0, |i| i + 2);
+    message[start..].lines().map(str::trim_end)
+}
+
+/// Whether `carried` holds what mise's commit `message` is for: every
+/// breaking update its update trailers name, or, with none breaking, every
+/// update they name, each as many times as it names it. A companion update of
+/// the same package is not enough.
+fn carries_its_update(message: &str, carried: &[String]) -> bool {
+    let named = trailer_block(message)
+        .filter_map(|line| line.strip_prefix(UPDATE_TRAILER)?.strip_prefix(": "))
+        .map(|update| match update.strip_suffix(BREAKING_MARK) {
+            Some(update) => (update, true),
+            None => (update, false),
+        })
+        .collect_vec();
+    let breaking = named.iter().any(|(_, breaking)| *breaking);
+    let needed = named
+        .iter()
+        .filter(|(_, b)| *b || !breaking)
+        .map(|(update, _)| *update)
+        .collect_vec();
+    let mut carried = carried.iter().map(String::as_str).counts();
+    !needed.is_empty()
+        && needed.iter().all(|update| match carried.get_mut(update) {
+            Some(count) if *count > 0 => {
+                *count -= 1;
+                true
+            }
+            _ => false,
+        })
+}
+
+/// The group `message` names in mise's group trailer.
+fn group_trailer(message: &str) -> Option<&str> {
+    let prefix = format!("{GROUP_TRAILER}: ");
+    trailer_block(message).find_map(|line| line.strip_prefix(&prefix))
+}
+
+/// The message of the commit mise makes: the title and changes, then the
+/// trailers that let a later run tell its own commit from someone else's.
+/// A group trailer already at the end of `message` joins them.
+fn with_trailers(message: &str, branch: &str, tree: &str) -> String {
+    let message = message.trim_end();
+    let separator = match message.lines().last() {
+        Some(last) if last.starts_with(&format!("{GROUP_TRAILER}: ")) => "\n",
+        _ => "\n\n",
+    };
+    format!("{message}{separator}{TRAILER}: {branch}\n{TREE_TRAILER}: {tree}\n")
 }
 
 impl GithubRepo {
@@ -1556,21 +2240,122 @@ impl GithubRepo {
         Ok(response.json::<T>().await?)
     }
 
-    /// Updates the open pull request from `branch` to `base`, or opens one.
-    async fn open_or_update(
-        &self,
-        branch: &str,
-        base: &str,
-        title: &str,
-        body: &str,
-    ) -> Result<PullRequest> {
+    /// The open pull request from `branch` to `base`, if there is one.
+    async fn open_pull(&self, branch: &str, base: &str) -> Result<Option<PullRequest>> {
         let mut url = self.url("pulls")?;
         url.query_pairs_mut()
             .append_pair("state", "open")
             .append_pair("head", &format!("{}:{branch}", self.owner))
             .append_pair("base", base);
         let open: Vec<PullRequest> = self.request(Method::GET, url, None).await?;
-        if let Some(existing) = open.first() {
+        Ok(open.into_iter().next())
+    }
+
+    /// How many commits pull request `number` has.
+    async fn commit_count(&self, number: u64) -> Result<u64> {
+        #[derive(Deserialize)]
+        struct Commits {
+            commits: u64,
+        }
+        let url = self.url(&format!("pulls/{number}"))?;
+        let pull: Commits = self.request(Method::GET, url, None).await?;
+        Ok(pull.commits)
+    }
+
+    /// Unticks the rebase box of pull request `number`, if mise wrote its
+    /// description and the box is ticked.
+    async fn untick_rebase(&self, number: u64, seen: &str) -> Result<()> {
+        let url = self.url(&format!("pulls/{number}"))?;
+        let pull: PullRequest = self.request(Method::GET, url.clone(), None).await?;
+        if !pull.is_mise() {
+            return Ok(());
+        }
+        let Some(body) = pull.body.as_deref().filter(|body| rebase_ticked(body)) else {
+            return Ok(());
+        };
+        if body != seen {
+            debug!(
+                "the description of pull request #{number} changed during the run, so its rebase box was left as it is"
+            );
+            return Ok(());
+        }
+        let _: serde_json::Value = self
+            .request(
+                Method::PATCH,
+                url,
+                Some(json!({ "body": untick_rebase(body) })),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Closes or reopens pull request `number`.
+    async fn set_state(&self, number: u64, state: &str) -> Result<()> {
+        let url = self.url(&format!("pulls/{number}"))?;
+        let _: serde_json::Value = self
+            .request(Method::PATCH, url, Some(json!({ "state": state })))
+            .await?;
+        Ok(())
+    }
+
+    /// Comments on pull request `number`.
+    async fn comment(&self, number: u64, body: &str) -> Result<()> {
+        let url = self.url(&format!("issues/{number}/comments"))?;
+        let _: serde_json::Value = self
+            .request(Method::POST, url, Some(json!({ "body": body })))
+            .await?;
+        Ok(())
+    }
+
+    /// Updates the open pull request from `branch` to `base`, or opens one.
+    /// Fails when `branch` is already the head of an open pull request
+    /// against another base: pushing would change what that one shows.
+    async fn check_base(&self, branch: &str, base: &str) -> Result<()> {
+        let mut url = self.url("pulls")?;
+        url.query_pairs_mut()
+            .append_pair("state", "open")
+            .append_pair("head", &format!("{}:{branch}", self.owner));
+        let open: Vec<serde_json::Value> = self.request(Method::GET, url, None).await?;
+        if let Some(other) = open
+            .iter()
+            .filter_map(|pull| pull["base"]["ref"].as_str())
+            .find(|other| *other != base)
+        {
+            bail!(
+                "{branch} already has a pull request against {other}; pass --pr-branch to update {base} from another branch"
+            );
+        }
+        Ok(())
+    }
+
+    async fn open_or_update(
+        &self,
+        branch: &str,
+        base: &str,
+        title: &str,
+        body: &str,
+        rebase: Option<u64>,
+    ) -> Result<PullRequest> {
+        let existing = self.open_pull(branch, base).await?;
+        // A rebase redoes its own pull request: one that closed since the
+        // push gets no other in its place.
+        if let Some(number) = rebase
+            && existing.as_ref().map(|pr| pr.number) != Some(number)
+        {
+            bail!(
+                "pull request #{number} closed while it was rebased, so no pull request was opened or updated; {branch} already holds the rebased commit"
+            );
+        }
+        if let Some(existing) = existing {
+            // A pull request someone else opened keeps its title and
+            // description, so mise never marks one as its own.
+            if !existing.is_mise() {
+                info!(
+                    "pull request #{} was not opened by mise, so its title and description were left as they are",
+                    existing.number
+                );
+                return Ok(existing);
+            }
             info!("updating pull request #{}", existing.number);
             let url = self.url(&format!("pulls/{}", existing.number))?;
             return self
@@ -1775,9 +2560,15 @@ impl GitRepo {
             }
             let (status, path) = entry.split_at(3);
             paths.insert(PathBuf::from(path), status.starts_with("??"));
-            // A rename lists where it came from next.
+            // A rename or copy lists where it came from next. A renamed
+            // file is gone from where it was, which is a change too.
             if status.starts_with('R') || status.starts_with('C') {
-                entries.next();
+                let from = entries.next();
+                if status.starts_with('R')
+                    && let Some(from) = from.filter(|from| !from.is_empty())
+                {
+                    paths.insert(PathBuf::from(from), false);
+                }
             }
         }
         Ok(paths)
@@ -1790,6 +2581,7 @@ impl GitRepo {
         head: &str,
         files: &[PathBuf],
         message: &str,
+        branch: &str,
         verify_tree: bool,
     ) -> Result<String> {
         let tmp = tempfile::tempdir()?;
@@ -1800,7 +2592,9 @@ impl GitRepo {
             cmd
         };
         self.read(with_index(&["read-tree", head]), None)?;
-        let mut add = with_index(&["add", "--all", "--"]);
+        // The paths are file names, not patterns: `[` or `*` in one must not
+        // stage another file.
+        let mut add = with_index(&["--literal-pathspecs", "add", "--all", "--"]);
         add.args(files);
         self.read(add, None)?;
         if verify_tree {
@@ -1848,12 +2642,24 @@ impl GitRepo {
                 commit.env(key, value);
             }
         }
-        self.read(commit, Some(message))
+        self.read(commit, Some(&with_trailers(message, branch, &tree)))
     }
 
     fn check_push_urls(&self, repo: &GithubRepo) -> Result<()> {
         // `git push origin` force-pushes to every push URL, so each has to be the
         // repository the pull request is opened in.
+        // The fetch URL has to stay the same too: a fetched base decides
+        // whether to close a pull request there.
+        let fetch = self.git(&["remote", "get-url", REMOTE])?;
+        if !GithubRepo::from_remote_url(&fetch).is_ok_and(|fetched| fetched.same_repository(repo)) {
+            bail!(
+                "the {REMOTE} remote now fetches from {}, not {}/{} on {}, so no pull request was changed",
+                mise_util::redactions::redact_url_userinfo_in_arg(&fetch),
+                repo.owner,
+                repo.name,
+                repo.host
+            );
+        }
         for url in self.push_urls(REMOTE)? {
             if !GithubRepo::from_remote_url(&url).is_ok_and(|pushed| pushed.same_repository(repo)) {
                 bail!(
@@ -1868,8 +2674,8 @@ impl GitRepo {
         Ok(())
     }
 
-    /// Force-pushes `commit` to `branch`, which belongs to `mise upgrade --pr`.
-    fn push(&self, repo: &GithubRepo, commit: &str, branch: &str) -> Result<()> {
+    /// A git command that talks to the remote with mise's credentials.
+    fn remote_cmd(&self, repo: &GithubRepo) -> Result<Command> {
         // A package manager or verification task may have changed the remote.
         self.check_push_urls(repo)?;
         let mut cmd = self.cmd();
@@ -1883,9 +2689,117 @@ impl GitRepo {
             cmd.arg("-c")
                 .arg(crate::git::github_credential_config("github.com"));
         }
+        Ok(cmd)
+    }
+
+    /// Fetches `branch`, which the remote had at `expected`, and returns that
+    /// commit. A shallow checkout gets the commit's parent too, to see what
+    /// it changed.
+    fn fetch_tip(&self, repo: &GithubRepo, branch: &str, expected: &str) -> Result<String> {
+        let shallow = self.git(&["rev-parse", "--is-shallow-repository"])? == "true";
+        let mut cmd = self.remote_cmd(repo)?;
+        cmd.args(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules"]);
+        if shallow {
+            cmd.arg("--depth=2");
+        }
+        cmd.args([REMOTE, &format!("refs/heads/{branch}")]);
+        self.read(cmd, None)?;
+        // FETCH_HEAD is shared with any other fetch in the checkout, and the
+        // branch may have moved since it was listed.
+        let fetched = self.git(&["rev-parse", "--verify", "FETCH_HEAD^0"])?;
+        if fetched != expected {
+            bail!("{branch} changed while mise was reading it; run again");
+        }
+        Ok(fetched)
+    }
+
+    /// The files mise's commit `tip` changed.
+    fn changed_by(&self, tip: &str) -> Result<Vec<String>> {
+        let changed = self.git(&[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            &format!("{tip}^"),
+            tip,
+        ])?;
+        Ok(changed.split_terminator('\0').map(str::to_string).collect())
+    }
+
+    /// Whether `tip` is a commit mise made for `branch`: one parent, and the
+    /// trailers naming the branch and the commit's own tree, which an
+    /// amended commit no longer matches.
+    /// The message of the commit `tip`.
+    fn message(&self, tip: &str) -> Result<String> {
+        self.git(&["show", "-s", "--format=%B", tip])
+    }
+
+    /// The `[upgrade_prs]` group mise's commit `tip` names, if any.
+    fn group_of(&self, tip: &str) -> Result<Option<String>> {
+        Ok(group_trailer(&self.message(tip)?).map(str::to_string))
+    }
+
+    fn made_by_mise(&self, tip: &str, branch: &str) -> Result<bool> {
+        let shown = self.git(&["show", "-s", "--format=%T %P%n%B", tip])?;
+        let (first, message) = shown.split_once('\n').unwrap_or((&shown, ""));
+        // A root commit has no parent to count.
+        let mut ids = first.split_whitespace();
+        let tree = ids.next().unwrap_or_default();
+        Ok(ids.count() == 1 && has_trailers(message, branch, tree))
+    }
+
+    /// Whether `files`, which mise's commit `tip` changed, are already the
+    /// same in `base`.
+    fn landed(&self, files: &[String], tip: &str, base: &str) -> Result<bool> {
+        if files.is_empty() {
+            return Ok(true);
+        }
+        // Without a diff driver or text conversion from the checkout's
+        // config or attributes, which could call different contents equal.
+        let mut cmd = self.cmd();
+        cmd.args([
+            "--literal-pathspecs",
+            "diff",
+            "--quiet",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            base,
+            tip,
+            "--",
+        ])
+        .args(files);
+        let shown = format!("{cmd:?}");
+        match cmd.output()?.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => bail!("{shown} failed"),
+        }
+    }
+
+    /// The commit `branch` points at on the remote, if it exists there.
+    fn remote_tip(&self, repo: &GithubRepo, branch: &str) -> Result<Option<String>> {
+        let mut cmd = self.remote_cmd(repo)?;
+        let refname = format!("refs/heads/{branch}");
+        cmd.args(["ls-remote", "--quiet", REMOTE, &refname]);
+        let out = self.read(cmd, None)?;
+        Ok(out
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .find(|(_, name)| *name == refname)
+            .map(|(sha, _)| sha.to_string()))
+    }
+
+    /// Force-pushes `commit` to `branch`, which belongs to `mise upgrade --pr`,
+    /// as long as the remote branch is still at `tip` (or still missing).
+    fn push(&self, repo: &GithubRepo, commit: &str, branch: &str, tip: Option<&str>) -> Result<()> {
+        let mut cmd = self.remote_cmd(repo)?;
         cmd.args([
             "push",
-            "--force",
+            &format!(
+                "--force-with-lease=refs/heads/{branch}:{}",
+                tip.unwrap_or_default()
+            ),
             "--quiet",
             REMOTE,
             &format!("{commit}:refs/heads/{branch}"),
@@ -1895,10 +2809,47 @@ impl GitRepo {
         Ok(())
     }
 
+    /// Fails when the index marks a file assume-unchanged or skip-worktree,
+    /// which hides its changes from git status.
+    fn check_unflagged(&self, command: &str) -> Result<()> {
+        let flagged = self.flagged()?.into_iter().take(5).collect_vec();
+        if !flagged.is_empty() {
+            bail!(
+                "{command} needs every file in the index without the assume-unchanged or skip-worktree flag, which hides changes from git status; clear it with `git update-index --no-assume-unchanged` and then `git update-index --no-skip-worktree` on:\n{}",
+                flagged.iter().map(|p| format!("  {p}")).join("\n")
+            );
+        }
+        Ok(())
+    }
+
+    /// The files the index marks assume-unchanged or skip-worktree.
+    fn flagged(&self) -> Result<Vec<String>> {
+        let mut list = self.cmd();
+        list.args(["ls-files", "-v", "-z"]);
+        let files = self.read(list, None)?;
+        Ok(files
+            .split_terminator('\0')
+            .filter_map(|entry| entry.split_once(' '))
+            .filter(|(tag, _)| tag.chars().any(|c| c.is_ascii_lowercase() || c == 'S'))
+            .map(|(_, path)| path.to_string())
+            .collect())
+    }
+
     /// Puts the index and every tracked file back as HEAD has them, and
     /// removes the untracked files that were not there in `before`. The
     /// checkout had no tracked changes to begin with, so its index was HEAD's.
     fn restore(&self, before: &BTreeMap<PathBuf, bool>) -> Result<()> {
+        // The checkout started with no flagged files, so a flag was set during
+        // the run and would hide that file's change from the cleanup.
+        let flagged = self.flagged()?;
+        if !flagged.is_empty() {
+            // One call each: given both, git applies only the first.
+            for flag in ["--no-assume-unchanged", "--no-skip-worktree"] {
+                let mut clear = self.cmd();
+                clear.args(["update-index", flag, "--"]).args(&flagged);
+                self.read(clear, None)?;
+            }
+        }
         // Drops anything staged; a staged new file becomes untracked.
         self.git(&["reset", "--quiet"])?;
         let tracked = self
@@ -2253,6 +3204,7 @@ mod tests {
         node.release_urls = vec![Some("https://example.com/v22.3.0".into())];
         let body = pr_body(
             &[node, change("a|b", &[], &["1.0.0"])],
+            &[],
             &[FixedAdvisory {
                 id: "GHSA-1".into(),
                 tool: "node".into(),
@@ -2261,6 +3213,8 @@ mod tests {
                 url: "https://osv.dev/GHSA-1".into(),
             }],
             &[PathBuf::from("mise.toml"), PathBuf::from("mise.lock")],
+            "`mise upgrade --pr`",
+            Some("main"),
         );
         assert!(
             body.contains("| node | 20.1.0 | 22.3.0 | [22.3.0](https://example.com/v22.3.0) |")
@@ -2269,6 +3223,23 @@ mod tests {
         assert!(body.contains("- [GHSA-1](https://osv.dev/GHSA-1) in node@20.1.0: bad"));
         assert!(body.contains("- `mise.lock`"));
         assert!(body.ends_with(&format!("{BODY_MARKER}\n")));
+        assert!(body.contains(&format!("- [ ] {REBASE_MARKER} Tick to have mise redo")));
+        assert!(body.contains("from the latest `main`"));
+        assert!(!rebase_ticked(&body));
+    }
+
+    #[test]
+    fn rebase_box_is_read_and_unticked() {
+        let body = format!("table\n\n- [x] {REBASE_MARKER} Tick\n\n{BODY_MARKER}\n");
+        assert!(rebase_ticked(&body));
+        assert!(rebase_ticked(&body.replace("[x]", "[X]")));
+        let unticked = untick_rebase(&body);
+        assert_eq!(unticked, body.replace("[x]", "[ ]"));
+        assert!(!rebase_ticked(&unticked));
+        // Another ticked box, or the marker quoted elsewhere, is not the box.
+        assert!(!rebase_ticked(&format!("- [x] other\n`{REBASE_MARKER}`\n")));
+        let crlf = format!("- [x] {REBASE_MARKER} Tick\r\n{BODY_MARKER}\r\n");
+        assert_eq!(untick_rebase(&crlf), crlf.replace("[x]", "[ ]"));
     }
 
     #[test]
@@ -2276,9 +3247,126 @@ mod tests {
         assert_eq!(
             commit_message(
                 "Upgrade node to 22.3.0",
-                &[change("node", &["20.1.0"], &["22.3.0"])]
+                &[change("node", &["20.1.0"], &["22.3.0"])],
+                &[]
             ),
             "Upgrade node to 22.3.0\n\n- node: 20.1.0 -> 22.3.0\n"
+        );
+    }
+
+    #[test]
+    fn a_group_commit_names_its_group_with_the_other_trailers() {
+        let message = with_trailers(
+            "Update plug\n\n- plug: 1 -> 2\n\nMise-Upgrade-Update: plug 1 -> 2 (breaking)\nMise-Upgrade-Update: plug 1 -> 1.5\nMise-Upgrade-Group: mix\n",
+            "mise/upgrade-mix--mix/plug",
+            "abc",
+        );
+        assert_eq!(
+            message,
+            "Update plug\n\n- plug: 1 -> 2\n\nMise-Upgrade-Update: plug 1 -> 2 (breaking)\nMise-Upgrade-Update: plug 1 -> 1.5\nMise-Upgrade-Group: mix\nMise-Upgrade-Branch: mise/upgrade-mix--mix/plug\nMise-Upgrade-Tree: abc\n"
+        );
+        assert!(has_trailers(&message, "mise/upgrade-mix--mix/plug", "abc"));
+        assert_eq!(group_trailer(&message), Some("mix"));
+        assert_eq!(group_trailer("Update plug\n"), None);
+        // A line in the body is not a trailer.
+        assert_eq!(
+            group_trailer("Update plug\n\nMise-Upgrade-Group: mix\n\nMise-Upgrade-Tree: abc\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_split_retires_only_once_its_updates_are_published_elsewhere() {
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect_vec();
+        let split = "Update plug\n\nMise-Upgrade-Update: mix plug 1 -> 2 (breaking)\nMise-Upgrade-Update: mix plug 1 -> 1.5\nMise-Upgrade-Group: mix\n";
+        assert!(carries_its_update(split, &ids(&["mix plug 1 -> 2"])));
+        // The companion update alone does not carry the breaking one.
+        assert!(!carries_its_update(split, &ids(&["mix plug 1 -> 1.5"])));
+        assert!(!carries_its_update(split, &ids(&["mix plu 1 -> 2"])));
+        // Nor does the same update from another provider.
+        assert!(!carries_its_update(split, &ids(&["hex plug 1 -> 2"])));
+        assert!(!carries_its_update(split, &[]));
+        // Without a breaking update, every update has to be carried, each
+        // as many times as the commit names it.
+        let minor = "Update\n\nMise-Upgrade-Update: a 1 -> 2\nMise-Upgrade-Update: a 1 -> 2\nMise-Upgrade-Update: b -> 3\n";
+        assert!(carries_its_update(
+            minor,
+            &ids(&["a 1 -> 2", "a 1 -> 2", "b -> 3"])
+        ));
+        assert!(!carries_its_update(minor, &ids(&["a 1 -> 2", "b -> 3"])));
+        assert!(!carries_its_update("Update a\n", &ids(&["a 1 -> 2"])));
+        // Only the trailer block names updates.
+        let body = "Update\n\nMise-Upgrade-Update: a 1 -> 2\n\nMise-Upgrade-Group: mix\n";
+        assert!(!carries_its_update(body, &ids(&["a 1 -> 2"])));
+        assert_eq!(
+            update_id("mix", Some("mix.exs"), "plug", Some("1"), "2"),
+            r#"["mix","mix.exs","plug","1","2"]"#
+        );
+        assert_eq!(
+            update_id("cargo", None, "a\nMise-Upgrade-Group: x", None, "2"),
+            r#"["cargo",null,"a\nMise-Upgrade-Group: x",null,"2"]"#
+        );
+        // The same change in another file is another update.
+        let plug = |path: &str| update_id("mix", Some(path), "plug", Some("1"), "2");
+        let split = format!(
+            "Update plug\n\n{UPDATE_TRAILER}: {}\n{UPDATE_TRAILER}: {}\n",
+            plug("a.lock"),
+            plug("b.lock")
+        );
+        assert!(carries_its_update(
+            &split,
+            &[plug("a.lock"), plug("b.lock")]
+        ));
+        assert!(!carries_its_update(
+            &split,
+            &[plug("a.lock"), plug("c.lock")]
+        ));
+    }
+
+    #[test]
+    fn the_trailers_name_the_branch_and_tree() {
+        let message = with_trailers(
+            "Update GitHub Actions\n\n- a: 1 -> 2\n",
+            "mise/deps-x",
+            "abc",
+        );
+        assert_eq!(
+            message,
+            "Update GitHub Actions\n\n- a: 1 -> 2\n\nMise-Upgrade-Branch: mise/deps-x\nMise-Upgrade-Tree: abc\n"
+        );
+        assert!(has_trailers(&message, "mise/deps-x", "abc"));
+        assert!(!has_trailers(&message, "mise/deps", "abc"));
+        assert!(!has_trailers(&message, "mise/deps-x", "def"));
+        assert!(!has_trailers("fix the build\n", "mise/deps-x", "abc"));
+    }
+
+    fn planned(name: &str, from: &str, to: &str) -> deps_upgrade::PlannedChange {
+        deps_upgrade::PlannedChange {
+            path: PathBuf::from(".github/workflows/ci.yml"),
+            name: name.into(),
+            from: from.into(),
+            to: to.into(),
+        }
+    }
+
+    #[test]
+    fn dependency_changes_go_in_the_body_and_commit() {
+        let changes = [planned("actions/checkout", "abc", "def")];
+        let body = pr_body(
+            &[],
+            &changes,
+            &[],
+            &[PathBuf::from(".github/workflows/ci.yml")],
+            "`mise deps upgrade --pr`",
+            None,
+        );
+        assert!(body.starts_with("| Dependency | From | To | File |"));
+        assert!(body.contains("| actions/checkout | abc | def | `.github/workflows/ci.yml` |"));
+        assert!(body.contains("Opened by `mise deps upgrade --pr`."));
+        assert!(!body.contains(REBASE_MARKER));
+        assert_eq!(
+            commit_message("Update GitHub Actions", &[], &changes),
+            "Update GitHub Actions\n\n- actions/checkout: abc -> def\n"
         );
     }
 }
