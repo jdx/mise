@@ -137,30 +137,73 @@ impl Build {
     }
 }
 
-/// Point `link` at `target`. Only an existing symlink is replaced, through a
-/// rename, so the link is never missing or half made.
+/// Point `link` at `target`, replacing only a symlink that is already there.
+///
+/// Nothing is checked and then renamed over, so a file another process puts
+/// at `link` meanwhile is never lost: a new link is created only where
+/// nothing is, and a replacement swaps atomically with what is there, then
+/// swaps back unless what it took out was a symlink.
 #[cfg(nix_store)]
 fn out_link(target: &std::path::Path, link: &std::path::Path) -> Result<()> {
     use eyre::WrapErr;
-    let exists = |path: &std::path::Path| path.symlink_metadata().map(|meta| meta.is_symlink());
-    match exists(link) {
-        Ok(true) => {}
-        Ok(false) => eyre::bail!("{} exists and is not a symlink", link.display()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
-    }
+    use rustix::{
+        fs::{CWD, RenameFlags, renameat_with},
+        io::Errno,
+    };
+    use std::os::unix::fs::symlink;
+    let context = || format!("linking {}", link.display());
+    let is_symlink =
+        |path: &std::path::Path| path.symlink_metadata().is_ok_and(|meta| meta.is_symlink());
     let name = link
         .file_name()
         .ok_or_else(|| eyre::eyre!("{} names no file", link.display()))?;
     let mut temp = name.to_owned();
     temp.push(format!(".mise-link-{}", std::process::id()));
     let temp = link.with_file_name(temp);
-    std::os::unix::fs::symlink(target, &temp)
-        .wrap_err_with(|| format!("linking {}", link.display()))?;
-    std::fs::rename(&temp, link).or_else(|err| {
-        let _ = std::fs::remove_file(&temp);
-        Err(err).wrap_err_with(|| format!("linking {}", link.display()))
-    })
+    // Each pass either finishes or saw `link` vanish after symlink() found it.
+    for _ in 0..3 {
+        match symlink(target, link) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err).wrap_err_with(context),
+        }
+        symlink(target, &temp).wrap_err_with(context)?;
+        match renameat_with(CWD, &temp, CWD, link, RenameFlags::EXCHANGE) {
+            Ok(()) => {}
+            Err(Errno::NOENT) => {
+                let _ = std::fs::remove_file(&temp);
+                continue;
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&temp);
+                return Err(std::io::Error::from(err)).wrap_err_with(|| {
+                    format!(
+                        "replacing {} atomically; remove it and run the build again",
+                        link.display()
+                    )
+                });
+            }
+        }
+        // `temp` now holds what was at `link`.
+        if is_symlink(&temp) {
+            std::fs::remove_file(&temp).wrap_err_with(context)?;
+            return Ok(());
+        }
+        renameat_with(CWD, &temp, CWD, link, RenameFlags::EXCHANGE)
+            .map_err(std::io::Error::from)
+            .wrap_err_with(|| {
+                format!(
+                    "restoring {}; it was moved to {}",
+                    link.display(),
+                    temp.display()
+                )
+            })?;
+        if is_symlink(&temp) {
+            let _ = std::fs::remove_file(&temp);
+        }
+        eyre::bail!("{} exists and is not a symlink", link.display());
+    }
+    eyre::bail!("{} kept changing while it was linked", link.display())
 }
 
 #[cfg(nix_store)]
@@ -173,11 +216,23 @@ fn out_link_replaces_only_a_symlink() -> Result<()> {
     assert_eq!(std::fs::read_link(&link)?, first);
     out_link(&second, &link)?;
     assert_eq!(std::fs::read_link(&link)?, second);
+    // A dangling link is a symlink too.
+    std::fs::remove_file(&link)?;
+    std::os::unix::fs::symlink(dir.path().join("gone"), &link)?;
+    out_link(&first, &link)?;
+    assert_eq!(std::fs::read_link(&link)?, first);
+    // Anything else is swapped back untouched, and no temporary link stays.
     let file = dir.path().join("file");
     std::fs::write(&file, "kept")?;
-    assert!(out_link(&first, &file).is_err());
+    let err = out_link(&first, &file).unwrap_err();
+    assert!(err.to_string().contains("is not a symlink"), "{err:#}");
     assert_eq!(std::fs::read_to_string(&file)?, "kept");
-    assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
+    let sub = dir.path().join("dir");
+    std::fs::create_dir(&sub)?;
+    std::fs::write(sub.join("inside"), "kept")?;
+    assert!(out_link(&first, &sub).is_err());
+    assert_eq!(std::fs::read_to_string(sub.join("inside"))?, "kept");
+    assert_eq!(std::fs::read_dir(dir.path())?.count(), 3);
     Ok(())
 }
 
