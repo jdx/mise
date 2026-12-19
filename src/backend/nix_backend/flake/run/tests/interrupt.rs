@@ -312,7 +312,7 @@ fn exercise(mode: &str) -> Result<i32> {
             read -r reply </dev/tty && [ "$reply" = answer ] || exit 89
         fi
         trap 'exit 99' TERM
-        trap '/bin/sleep 0.1 && echo done > cleaned; exit 0' INT
+        trap '/bin/sleep "$3" && echo done > cleaned; exit 0' INT
         if [ "$1" = stuck ]; then trap '' TERM INT; fi
         echo "$$" > pid
         if [ "$1" = worker ]; then
@@ -338,6 +338,9 @@ fn exercise(mode: &str) -> Result<i32> {
         } else {
             ""
         },
+        // Cleanup takes longer than the time left in the grace period after
+        // a late delivery, so only the cleanup window lets it finish.
+        if mode == "delayed" { "0.5" } else { "0.1" },
     ]);
     if mode == "early" {
         interrupt_parent();
@@ -355,8 +358,12 @@ fn exercise(mode: &str) -> Result<i32> {
         let status = if mode == "late" {
             RunningPidGuard::wait_foreground(&mut child, Duration::from_millis(500))?.0
         } else {
+            // Deliver at most 60 ms before the grace period ends. A cleanup
+            // window much longer than the trap's work keeps a loaded runner
+            // from failing the test, which still fails without the window.
             let start = Instant::now();
-            RunningPidGuard::wait_supervised(&mut child, Duration::from_millis(500), |pid| {
+            let windows = (Duration::from_millis(500), Duration::from_secs(5));
+            RunningPidGuard::wait_supervised(&mut child, windows, |pid| {
                 start.elapsed() >= Duration::from_millis(440)
                     && kill(Pid::from_raw(pid as i32), SIGINT).is_ok()
             })?
