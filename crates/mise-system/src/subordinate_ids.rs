@@ -172,12 +172,12 @@ pub struct Inspection {
     /// The lines among those that name a UID rather than the user. newuidmap
     /// honors them, but `usermod` edits only lines that name the user.
     pub numeric: Vec<Entry>,
-    /// The first line of another owner whose range overlaps the declared one.
-    pub conflict: Option<Entry>,
-    /// Whether this run frees `conflict` before this user's step, by removing
-    /// its owner or moving it to another range. Planning sets it; the file
-    /// cannot tell.
-    pub conflict_released: bool,
+    /// Every line of another owner whose range overlaps the declared one.
+    pub conflicts: Vec<Entry>,
+    /// Whether this run frees every one of `conflicts` before this user's
+    /// step, by removing their owners or moving them to other ranges.
+    /// Planning sets it; the file cannot tell.
+    pub conflicts_released: bool,
 }
 
 impl Inspection {
@@ -199,11 +199,12 @@ impl Inspection {
                 .filter(|entry| is_numeric(entry))
                 .cloned()
                 .collect(),
-            conflict: entries
+            conflicts: entries
                 .iter()
-                .find(|entry| !is_own(entry) && entry.range.overlaps(desired))
-                .cloned(),
-            conflict_released: false,
+                .filter(|entry| !is_own(entry) && entry.range.overlaps(desired))
+                .cloned()
+                .collect(),
+            conflicts_released: false,
         }
     }
 
@@ -247,8 +248,8 @@ impl Declared {
     /// line even when the range is right.
     pub fn blocker(&self, renumbering: bool) -> Option<String> {
         let path = self.kind.path().display();
-        if let Some(entry) = &self.inspection.conflict
-            && !self.inspection.conflict_released
+        if let Some(entry) = self.inspection.conflicts.first()
+            && !self.inspection.conflicts_released
         {
             return Some(format!(
                 "{} {} overlaps {}'s range {} in {path}",
@@ -273,17 +274,22 @@ impl Declared {
     /// For a plan: the range this user takes over from an owner that this
     /// run removes or moves first.
     pub fn handover(&self) -> Option<String> {
-        let entry = self.inspection.conflict.as_ref()?;
-        self.inspection.conflict_released.then(|| {
-            format!(
-                "{} {} takes over {}'s range {} in {}, which this run releases first",
-                self.kind.key(),
-                self.desired,
-                entry.owner,
-                entry.range,
-                self.kind.path().display()
-            )
-        })
+        if self.inspection.conflicts.is_empty() || !self.inspection.conflicts_released {
+            return None;
+        }
+        let ranges = self
+            .inspection
+            .conflicts
+            .iter()
+            .map(|entry| format!("{}'s range {}", entry.owner, entry.range))
+            .collect::<Vec<_>>()
+            .join(" and ");
+        Some(format!(
+            "{} {} takes over {ranges} in {}, which this run releases first",
+            self.kind.key(),
+            self.desired,
+            self.kind.path().display()
+        ))
     }
 }
 
@@ -572,7 +578,7 @@ mod tests {
             inspection.own,
             vec![range(100000, 65536), range(300000, 10)]
         );
-        assert_eq!(inspection.conflict, None);
+        assert_eq!(inspection.conflicts, []);
         assert!(!inspection.converged(desired));
         assert_eq!(inspection.describe(), "100000-165535,300000-300009");
     }
@@ -599,11 +605,11 @@ mod tests {
         let entries = parse("alice:100000:65536\nbob:3097151:1\n");
         let inspection = Inspection::new(&entries, "e2e", &[], range(1000000, 2097152));
         assert_eq!(
-            inspection.conflict,
-            Some(Entry {
+            inspection.conflicts,
+            [Entry {
                 owner: "bob".to_string(),
                 range: range(3097151, 1)
-            })
+            }]
         );
         let declared = Declared {
             kind: Kind::Gid,
@@ -621,7 +627,7 @@ mod tests {
             &[],
             range(1000000, 2097152),
         );
-        assert_eq!(touching.conflict, None);
+        assert_eq!(touching.conflicts, []);
     }
 
     #[test]
@@ -686,7 +692,7 @@ mod tests {
         // A numeric line for the declared UID is the user's, not another
         // owner's; it blocks a change but not a range that is already right.
         let stale = declared("1600:1000000:65536\n");
-        assert_eq!(stale.inspection.conflict, None);
+        assert_eq!(stale.inspection.conflicts, []);
         assert_eq!(
             stale.blocker(false).unwrap(),
             "/etc/subuid lists range 1000000-1065535 for UID 1600 by number, which usermod cannot remove; delete that line by hand"

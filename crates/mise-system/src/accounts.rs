@@ -330,18 +330,19 @@ fn mark_released_subordinate_ids(users: &mut [UserRequest]) {
         for i in 0..users.len() {
             for j in 0..users[i].subordinate_ids.len() {
                 let declared = &users[i].subordinate_ids[j];
-                if declared.inspection.conflict_released {
+                if declared.inspection.conflicts_released
+                    || declared.inspection.conflicts.is_empty()
+                {
                     continue;
                 }
-                let Some(entry) = &declared.inspection.conflict else {
-                    continue;
-                };
-                let (kind, range) = (declared.kind, entry.range);
-                if users
-                    .iter()
-                    .any(|owner| owner.name == entry.owner && owner.releases(kind, range))
-                {
-                    users[i].subordinate_ids[j].inspection.conflict_released = true;
+                // Every overlapping line has to go, not only the first.
+                let kind = declared.kind;
+                if declared.inspection.conflicts.iter().all(|entry| {
+                    users
+                        .iter()
+                        .any(|owner| owner.name == entry.owner && owner.releases(kind, entry.range))
+                }) {
+                    users[i].subordinate_ids[j].inspection.conflicts_released = true;
                     changed = true;
                 }
             }
@@ -923,14 +924,11 @@ impl UserRequest {
 
     /// The users that must release a range before this one's step.
     fn released_by(&self) -> impl Iterator<Item = &str> {
-        self.subordinate_ids.iter().filter_map(|declared| {
-            declared
-                .inspection
-                .conflict
-                .as_ref()
-                .filter(|_| declared.inspection.conflict_released)
-                .map(|entry| entry.owner.as_str())
-        })
+        self.subordinate_ids
+            .iter()
+            .filter(|declared| declared.inspection.conflicts_released)
+            .flat_map(|declared| &declared.inspection.conflicts)
+            .map(|entry| entry.owner.as_str())
     }
 
     /// Whether an update changes the UID of an existing user.
@@ -3139,6 +3137,41 @@ mod tests {
         let mut users = vec![user_with_subuids(present_user(1500, &[]), file), kept];
         mark_released_subordinate_ids(&mut users);
         assert_eq!(users[0].plan().action, ResourceAction::Unknown);
+    }
+
+    #[test]
+    fn every_overlapping_owner_must_release() {
+        // The declared range spans two owners' lines.
+        let file = "first:1000000:10\nsecond:1000010:10\n";
+        let absent = |name: &str| {
+            let mut user = UserRequest::absent(name);
+            user.inspection = present_user(1600, &[]);
+            user
+        };
+        let mut users = vec![
+            user_with_subuids(present_user(1500, &[]), file),
+            absent("first"),
+        ];
+        mark_released_subordinate_ids(&mut users);
+        let plan = users[0].plan();
+        assert_eq!(plan.action, ResourceAction::Unknown, "{plan:?}");
+        assert!(plan.current.contains("overlaps first's range"), "{plan:?}");
+
+        let mut users = vec![
+            user_with_subuids(present_user(1500, &[]), file),
+            absent("first"),
+            absent("second"),
+        ];
+        mark_released_subordinate_ids(&mut users);
+        let plan = users[0].plan();
+        assert_eq!(plan.action, ResourceAction::Update, "{plan:?}");
+        assert!(
+            plan.current.contains(
+                "takes over first's range 1000000-1000009 and second's range 1000010-1000019"
+            ),
+            "{plan:?}"
+        );
+        assert_eq!(names(user_order(&users)), ["first", "second", "example"]);
     }
 
     #[test]
