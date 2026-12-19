@@ -1683,6 +1683,21 @@ pub(super) fn apply_cask_prune_plan_in(
             version: &candidate.version,
             completed: Vec::new(),
         };
+        // What each target looked like before this attempt: the receipt's
+        // fingerprint when validation just confirmed it, a fresh one for a
+        // forced prune (its targets may already differ, e.g. self-updated apps).
+        let baseline: Vec<Option<CaskTargetFingerprint>> = candidate
+            .receipt
+            .targets
+            .iter()
+            .map(|target| {
+                if candidate.forced.is_some() {
+                    cask_target_fingerprint(&target.path).ok()
+                } else {
+                    Some(target.fingerprint.clone())
+                }
+            })
+            .collect();
         let mut remove = || -> Result<()> {
             write_cask_journal_in(state_dir, CaskManager::BrewCask, &journal)?;
             for (index, target) in candidate.receipt.targets.iter().enumerate() {
@@ -1731,14 +1746,15 @@ pub(super) fn apply_cask_prune_plan_in(
                 // resume; a leftover journal would make the cask look missing.
                 // An empty `completed` list alone does not prove that: a
                 // recursive removal can fail halfway through its first target,
-                // so every target must still match its recorded fingerprint.
-                // Only this attempt's own journal is deleted.
+                // so every target must still match its pre-attempt fingerprint.
+                // Only this attempt's own journal (and its temp file) is deleted.
                 if journal.completed.is_empty()
-                    && candidate
-                        .receipt
-                        .targets
-                        .iter()
-                        .all(|target| cask_target_record_matches(target).unwrap_or(false))
+                    && candidate.receipt.targets.iter().zip(&baseline).all(
+                        |(target, before)| match (before, cask_target_fingerprint(&target.path)) {
+                            (Some(before), Ok(now)) => *before == now,
+                            _ => false,
+                        },
+                    )
                 {
                     let path = cask_journal_path_in(
                         state_dir,
@@ -1746,15 +1762,19 @@ pub(super) fn apply_cask_prune_plan_in(
                         &candidate.token,
                         &candidate.version,
                     );
-                    if let Err(err) = file::remove_file(&path) {
-                        debug!(
-                            "brew-cask:{}: could not remove unused journal: {err:#}",
-                            candidate.token
-                        );
-                    } else {
-                        // Drops the token directory only when no other journal is left.
-                        let _ = path.parent().map(file::remove_dir);
+                    // A failed first write can leave only the temp file behind.
+                    for stale in [path.clone(), path.with_extension("tmp")] {
+                        if let Err(err) = std::fs::remove_file(&stale)
+                            && err.kind() != std::io::ErrorKind::NotFound
+                        {
+                            debug!(
+                                "brew-cask:{}: could not remove unused journal: {err:#}",
+                                candidate.token
+                            );
+                        }
                     }
+                    // Drops the token directory only when no other journal is left.
+                    let _ = path.parent().map(file::remove_dir);
                 }
             }
         }
