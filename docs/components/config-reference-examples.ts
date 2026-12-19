@@ -1019,6 +1019,40 @@ team = "platform"
 owners = ["alice", "bob"]
 `,
 
+  // ---------------------------------------------------------------- upgrade pull requests
+  upgrade_prs: toml`
+[settings]
+experimental = true
+
+[upgrade_prs]
+minimum_release_age = "7d"
+
+[upgrade_prs.groups.tools]
+tools = ["*"]
+
+[upgrade_prs.groups.cargo]
+cargo = ["*"]
+bump = true
+breaking = "separate"
+`,
+  "upgrade_prs.groups": toml`
+# The aube tool and its crates in one pull request, every other crate in another
+[upgrade_prs.groups.aube]
+tools = ["aube"]
+cargo = ["aube", "aube-*"]
+bump = true
+
+[upgrade_prs.groups.cargo]
+cargo = ["*"]
+bump = true
+`,
+  "upgrade_prs.groups.<key>": toml`
+[upgrade_prs.groups.node-major]
+tools = ["node"]
+bump = true
+verify = "test"
+`,
+
   // ---------------------------------------------------------------- monorepo
   monorepo_root: toml`
 monorepo_root = true
@@ -1077,7 +1111,7 @@ auto = true
   "deps.github-actions": toml`
 # Optional installation hook, independent of the built-in upgrade command
 [deps.github-actions]
-run = "jactionlint"
+run = "arbitre"
 sources = [".github/workflows/*.yml"]
 `,
   "deps.docker": toml`

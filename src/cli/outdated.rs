@@ -91,7 +91,7 @@ pub(crate) struct Outdated {
     /// (~/.config/mise/config.toml, /etc/mise/config.toml), even where a project
     /// config or a `MISE_<TOOL>_VERSION` environment variable sets its own
     /// version of the tool: what `mise upgrade --global` would install.
-    #[usage(long, conflicts = ["local", "no_global", "inactive"])]
+    #[usage(long, short = 'g', conflicts = ["local", "no_global", "inactive"])]
     pub global: bool,
 
     /// Deprecated alias for --no-global
