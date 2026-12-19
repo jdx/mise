@@ -4715,7 +4715,7 @@ trusted flake on Linux or macOS. No hooks or result links are used.
             conflicts "--no-build" "--public-go-module" "--go-vendor" "--go-toolchain"
             arg <PIN>
         }
-        flag --public-go-module help="For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing --go-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. No redirects or fallback to Go or Git." var=#true conflicts=--no-build {
+        flag --public-go-module help="For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing --go-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. The only redirect followed is the proxy's own hop to storage.googleapis.com over HTTPS. No fallback to Go or Git." var=#true conflicts=--no-build {
             arg <MODULE@VERSION>
         }
         flag --public-go-sum help="With --go-vendor, approve sending ALL module names and versions in the snapshot's root go.sum to proxy.golang.org, including go.mod-only entries. Never use this for private modules. First review every line of go.sum in the selected flake root. From that directory, run sha256sum go.sum and supply its 64 hex digits. Repeat that reviewed digest offline. Do not compute it inline or combine it with --public-go-module." var=#true var_max=1 requires=--go-vendor {
@@ -4796,7 +4796,7 @@ If you cannot identify it, leave it in place.
             arg <DRV^OUTPUT>
         }
         flag --no-build help="Only use the signed cache: fail, naming what is missing, instead of building it. Same as nix.local_builds = false or Nix's --max-jobs 0"
-        flag --public-go-module help="For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing shell input, such as a gomod2nix module (.zip file). Repeat for each public module and repeat the approvals offline. Never supply private names. No redirects or fallback to Go or Git" var=#true conflicts=--no-build {
+        flag --public-go-module help="For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing shell input, such as a gomod2nix module (.zip file). Repeat for each public module and repeat the approvals offline. Never supply private names. The only redirect followed is the proxy's own hop to storage.googleapis.com over HTTPS. No fallback to Go or Git" var=#true conflicts=--no-build {
             arg <MODULE@VERSION>
         }
         flag --public-go-sum help="Approve sending ALL module names and versions in the snapshot's root go.sum to proxy.golang.org, including go.mod-only entries. Only versions a missing shell input needs are downloaded. Never use this for private modules. First review every line of go.sum in the selected flake root. From that directory, run sha256sum go.sum and supply its 64 hex digits. Repeat that reviewed digest offline. Do not compute it inline or combine it with --public-go-module" var=#true var_max=1 {
@@ -4877,7 +4877,7 @@ A sandbox error stops the command without retrying it on the host.
             conflicts "--no-build" "--public-go-module" "--go-vendor" "--go-toolchain"
             arg <PIN>
         }
-        flag --public-go-module help="For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing --go-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. No redirects or fallback to Go or Git." var=#true conflicts=--no-build {
+        flag --public-go-module help="For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing --go-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. The only redirect followed is the proxy's own hop to storage.googleapis.com over HTTPS. No fallback to Go or Git." var=#true conflicts=--no-build {
             arg <MODULE@VERSION>
         }
         flag --public-go-sum help="With --go-vendor, approve sending ALL module names and versions in the snapshot's root go.sum to proxy.golang.org, including go.mod-only entries. Never use this for private modules. First review every line of go.sum in the selected flake root. From that directory, run sha256sum go.sum and supply its 64 hex digits. Repeat that reviewed digest offline. Do not compute it inline or combine it with --public-go-module." var=#true var_max=1 requires=--go-vendor {

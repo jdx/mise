@@ -90,8 +90,9 @@ pub(super) struct Develop {
     /// For local builds, allow this exact public Go module and version
     /// to be sent to proxy.golang.org for a missing shell input, such as a
     /// gomod2nix module (.zip file). Repeat for each public module and
-    /// repeat the approvals offline. Never supply private names. No
-    /// redirects or fallback to Go or Git
+    /// repeat the approvals offline. Never supply private names. The only
+    /// redirect followed is the proxy's own hop to storage.googleapis.com
+    /// over HTTPS. No fallback to Go or Git
     #[usage(long, value_name = "MODULE@VERSION", conflicts = ["no_build"])]
     public_go_module: Vec<String>,
 
