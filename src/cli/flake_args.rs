@@ -69,9 +69,13 @@ impl FlakeArgs {
                 downloads: nix_flake::local_builds_enabled(false),
                 prompt_trust: true,
             };
-            Ok(Some(
-                nix_flake::prepare_layer(config.clone(), request).await?,
-            ))
+            let layer = nix_flake::prepare_layer(config.clone(), request, self.hook).await?;
+            if self.hook
+                && let Some(hook) = layer.hook.as_deref()
+            {
+                nix_flake::approve_hook(layer.env.root(), &layer.attribute, hook)?;
+            }
+            Ok(Some(layer))
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
@@ -96,8 +100,9 @@ pub(crate) fn apply(layer: &FlakeLayer, ts: &mut crate::toolset::Toolset) {
     ts.flake = Some(env(layer));
 }
 
-/// Run the shell hook in bash on the host, then replace bash with `argv`,
-/// in the complete environment `env`. mise waits for the command, keeping
+/// Run the shell hook in bash on the host, with stdenv's functions defined,
+/// set `above` (what the layers above the shell set) again, then replace
+/// bash with `argv`, in the complete environment `env`. mise waits for the command, keeping
 /// the layer's inputs in place, and exits with its status.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) async fn run_with_hook(
@@ -105,6 +110,7 @@ pub(crate) async fn run_with_hook(
     hook: &str,
     argv: Vec<std::ffi::OsString>,
     env: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+    above: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
 ) -> Result<()> {
     use mise_pkg_nix_build::{DevShellLaunch, DevShellProgram};
     use std::os::unix::fs::PermissionsExt;
@@ -120,6 +126,8 @@ pub(crate) async fn run_with_hook(
         env: &env,
         bash: &bash,
         hook: Some(hook),
+        functions: &layer.functions,
+        above: &above,
         record: false,
         runtime: runtime.path(),
     };

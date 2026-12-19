@@ -13,10 +13,13 @@ use crate::env::{PATH_KEY, WARN_ON_MISSING_REQUIRED_ENV};
 use crate::env_diff::EnvMap;
 use crate::install_context::InstallDependencyContext;
 use crate::path_env::PathEnv;
-use crate::toolset::Toolset;
+use crate::toolset::{FlakeEnv, Toolset};
 use crate::toolset::env_cache::{CachedEnv, caller_values, compute_settings_hash, get_file_mtime};
 use crate::toolset::tool_request::ToolRequest;
 use crate::{dirs, env, file, github, parallel, uv};
+
+/// A tool's environment variable: name, value and the tool's backend id.
+type ToolEnvEntry = (String, String, String);
 
 /// PATH without the mise-managed install dirs that would sit ahead of the ones mise adds.
 /// mise re-adds the current toolset's bin dirs below, so a stale `installs/<tool>/<ver>/bin`
@@ -757,15 +760,7 @@ impl Toolset {
             None => tool_env(entries),
             // Outer tools, then the flake shell, then the project's tools.
             Some(layer) => {
-                let outer_tools: HashSet<String> = self
-                    .list_current_installed_versions(config)
-                    .into_iter()
-                    .filter(|(_, tv)| layer.is_outer(tv.request.source()))
-                    .map(|(b, _)| b.id().to_string())
-                    .collect();
-                let (outer, project): (Vec<_>, Vec<_>) = entries
-                    .into_iter()
-                    .partition(|(_, _, id)| outer_tools.contains(id));
+                let (outer, project) = self.split_at_flake(config, layer, entries);
                 let mut env = tool_env(outer);
                 let mut below = env::PRISTINE_ENV.clone();
                 below.extend(env.clone());
@@ -787,6 +782,46 @@ impl Toolset {
         }
         time!("env end");
         Ok((env, paths_to_add))
+    }
+
+    /// Split tool env entries into the outer tools' and the project's.
+    fn split_at_flake(
+        &self,
+        config: &Arc<Config>,
+        layer: &FlakeEnv,
+        entries: Vec<ToolEnvEntry>,
+    ) -> (Vec<ToolEnvEntry>, Vec<ToolEnvEntry>) {
+        let outer_tools: HashSet<String> = self
+            .list_current_installed_versions(config)
+            .into_iter()
+            .filter(|(_, tv)| layer.is_outer(tv.request.source()))
+            .map(|(b, _)| b.id().to_string())
+            .collect();
+        entries
+            .into_iter()
+            .partition(|(_, _, id)| outer_tools.contains(id))
+    }
+
+    /// The environment up to and including the flake layer: the inherited
+    /// environment, the outer tools, then the flake shell. What a live hook
+    /// may override. `None` without a flake layer.
+    pub async fn flake_base_env(&self, config: &Arc<Config>) -> Result<Option<EnvMap>> {
+        let Some(layer) = &self.flake else {
+            return Ok(None);
+        };
+        let entries = self.env_from_tools(config).await;
+        let (outer, _) = self.split_at_flake(config, layer, entries);
+        let mut env = env::PRISTINE_ENV.clone();
+        env.extend(
+            outer
+                .into_iter()
+                .filter(|(k, _, _)| k != "MISE_ADD_PATH" && !k.starts_with("MISE_TOOL_OPTS__"))
+                .map(|(k, v, _)| (k, v))
+                .rev(),
+        );
+        let overrides = layer.overrides(&env)?;
+        env.extend(overrides);
+        Ok(Some(env))
     }
 
     /// Prepend normalized man roots from the active Packslip installs.

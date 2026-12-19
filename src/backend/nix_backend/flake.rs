@@ -174,6 +174,45 @@ fn trust_on_prompt(root: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Approve running `hook`, the shell hook of `attribute` in `root`, on the
+/// host: the second trust step, after evaluation. Trusting the directory
+/// covers its sandboxed setup but not this. A recorded approval covers the
+/// project, or in paranoid mode only this hook text. It is asked on a
+/// terminal, showing the hook's size and digest.
+pub fn approve_hook(root: &Path, attribute: &str, hook: &str) -> Result<()> {
+    use crate::ui::prompt::{self, Confirmation};
+    use crate::ui::style;
+    use sha2::{Digest, Sha256};
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let digest = hex(&Sha256::digest(hook.as_bytes()));
+    let identity = root.canonicalize()?;
+    let name = hex(&Sha256::digest(identity.as_os_str().as_encoded_bytes()));
+    let dir = crate::dirs::STATE.join("flake-hooks");
+    let record = dir.join(name);
+    let paranoid = Settings::get().paranoid.config();
+    if let Ok(recorded) = std::fs::read_to_string(&record)
+        && (!paranoid || recorded.trim() == digest)
+    {
+        return Ok(());
+    }
+    let answer = prompt::confirm(format!(
+        "The shellHook of {path}#{attribute} runs on this host with your permissions, \
+         network and files ({lines} lines, sha256 {short}). Run it?",
+        path = style::epath(root),
+        lines = hook.lines().count(),
+        short = &digest[..12],
+    ))?;
+    ensure!(
+        answer == Confirmation::Yes,
+        "the shellHook of {}#{attribute} is not approved. Run the command on a terminal to \
+         review it, or drop --hook",
+        root.display()
+    );
+    crate::file::create_dir_all(&dir)?;
+    crate::file::write(&record, format!("{digest}\n"))?;
+    Ok(())
+}
+
 async fn evaluate_with_trees<T: Send + 'static, A>(
     config: Arc<Config>,
     request: Request,

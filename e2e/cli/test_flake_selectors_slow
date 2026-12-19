@@ -4,8 +4,9 @@
 # as one layer: above the inherited environment and tools from global or
 # parent configs, below the project's tools and every [env]. Setup runs in
 # a sandbox and only its exports reach the command. The hook runs only with
-# --hook. An untrusted flake named on the command line asks on a terminal
-# and fails without one.
+# --hook, after its own approval, and then the layers above still win.
+# Variables that run code apply only with --hook. An untrusted flake named
+# on the command line asks on a terminal and fails without one.
 detect_platform
 case $MISE_PLATFORM in
   linux-x64 | macos-arm64) ;;
@@ -28,6 +29,11 @@ mkdir project
 cd project
 # shellcheck source=e2e/fixtures/nix_flake_workflow.sh
 source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
+# The default shell also sets a variable that runs code (PAGER), and its
+# hook calls a stdenv function and exports over the shell's MIXED.
+perl -0pi -e 's/shellHook = "touch hook-ran";/PAGER = "flake-pager";\n          shellHook = "touch hook-ran; addToSearchPath HOOK_SEARCH \/from-hook; export HOOK_SEARCH MIXED=hook";/' flake.nix
+grep -q flake-pager flake.nix
+git -c user.name=e2e -c user.email=e2e@example.invalid commit -qam hook
 
 # The harness trusts its whole directory and answers every prompt yes.
 export MISE_TRUSTED_CONFIG_PATHS=/nonexistent MISE_YES=0
@@ -57,10 +63,23 @@ assert "mise env --flake --json | jq -r .MIXED" "flake"
 assert_not_contains "mise env --flake --json" '"/build'
 assert_not_contains "mise env --flake --json" "NIX_BUILD_TOP"
 
-# The hook never runs without --hook, and runs on the host with it.
+# Variables that run code are left out, and said so, without --hook.
+assert_fail "mise x --flake -- printenv PAGER"
+assert_contains "mise x --flake -- true 2>&1" "applied only with --hook: PAGER"
+
+# The hook never runs without --hook. Trusting the project does not approve
+# it: that is asked on a terminal, and fails without one.
 assert_fail "test -e hook-ran"
-assert "mise x --flake --hook -- printenv MIXED" "flake"
+assert_fail_contains "MISE_YES=0 mise x --flake --hook -- true </dev/null" "shellHook"
+assert_fail "test -e hook-ran"
+# Approved, it runs on the host after stdenv's functions are defined, and
+# what it exports and the shell's PAGER reach the command.
+assert "mise x --flake --hook -- printenv MIXED" "hook"
 assert_succeed "test -e hook-ran"
+assert "mise x --flake --hook -- printenv HOOK_SEARCH" "/from-hook"
+assert "mise x --flake --hook -- printenv PAGER" "flake-pager"
+# The approval is recorded.
+assert "MISE_YES=0 mise x --flake --hook -- printenv MIXED </dev/null" "hook"
 rm hook-ran
 assert_fail_contains "mise env --flake --hook" "--hook needs a command"
 
@@ -89,6 +108,10 @@ export MISE_TRUSTED_CONFIG_PATHS="$PWD"
 mise install
 assert_contains "mise x --flake -- sh -c 'command -v jq'" "$MISE_DATA_DIR/"
 assert "mise x --flake -- printenv MIXED" "mise"
+# The live hook stays at the flake's layer: [env] and project tools win.
+assert "mise x --flake --hook -- printenv MIXED" "mise"
+assert_contains "mise x --flake --hook -- sh -c 'command -v jq'" "$MISE_DATA_DIR/"
+rm hook-ran
 assert_contains "mise x --flake -- printenv NIX_CC" "$MISE_NIX_ROOT/"
 assert_contains "mise run --flake show" "MIXED=mise jq=$MISE_DATA_DIR/"
 assert_contains "mise run --flake show" "cc=set"

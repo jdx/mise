@@ -19,6 +19,10 @@ pub struct FlakeEnv {
     pub root: PathBuf,
     /// What stdenv setup exported, naming host-visible inputs.
     pub variables: EnvMap,
+    /// Whether the command runs the shell's hook, explicitly and trusted.
+    /// Only then does the layer apply variables that carry code (see
+    /// [mise_pkg_core::is_code_bearing]). Otherwise it is data only.
+    pub trusted: bool,
 }
 
 impl FlakeEnv {
@@ -55,9 +59,11 @@ impl FlakeEnv {
             variables: &self.variables,
             hook_variables: None,
             hook_path_prepend: None,
+            hook_path_remove: None,
+            policy: (!self.trusted).then_some(mise_pkg_core::EnvPolicy::Denylist),
         };
         let mut overrides = EnvMap::new();
-        for (key, value) in mise_pkg_env::dev_shell_layer(layer, &inherited)? {
+        for (key, value) in mise_pkg_env::dev_shell_layer(layer, &inherited)?.variables {
             if key == "PATH" {
                 continue;
             }
@@ -82,6 +88,46 @@ impl FlakeEnv {
             .collect()
     }
 
+    /// What the layers above this one set in `full`, the command's complete
+    /// environment, compared with `base`, the environment up to and
+    /// including this layer. A live hook runs after `full` is composed, so
+    /// these are set again after it: the hook stays at this layer. `PATH`
+    /// holds the entries ahead of the shell's own, such as project tools.
+    pub fn above(
+        &self,
+        base: &EnvMap,
+        full: &BTreeMap<OsString, OsString>,
+    ) -> BTreeMap<OsString, OsString> {
+        let mut above: BTreeMap<OsString, OsString> = full
+            .iter()
+            .filter(|(key, value)| {
+                *key != "PATH"
+                    && base.get(&*key.to_string_lossy()).map(OsString::from).as_ref()
+                        != Some(*value)
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let ours = self.path();
+        let inherited: Vec<PathBuf> = base
+            .get("PATH")
+            .map(|value| std::env::split_paths(value).collect())
+            .unwrap_or_default();
+        let ahead: Vec<PathBuf> = full
+            .get(std::ffi::OsStr::new("PATH"))
+            .map(|value| std::env::split_paths(value).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .take_while(|path| !ours.contains(path))
+            .filter(|path| !path.as_os_str().is_empty() && !inherited.contains(path))
+            .collect();
+        if !ahead.is_empty()
+            && let Ok(value) = std::env::join_paths(ahead)
+        {
+            above.insert("PATH".into(), value);
+        }
+        above
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -103,6 +149,7 @@ mod tests {
             .into_iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
+            trusted: false,
         }
     }
 
@@ -148,5 +195,55 @@ mod tests {
         assert_eq!(overrides["XDG_DATA_DIRS"], "/s/share:/usr/share");
         assert!(!overrides.contains_key("PATH"));
         Ok(())
+    }
+
+    #[test]
+    fn variables_that_run_code_apply_only_with_the_hook() -> Result<()> {
+        let mut layer = layer();
+        layer.variables.insert("BASH_ENV".into(), "/s/rc".into());
+        layer.variables.insert("LD_PRELOAD".into(), "/s/x.so".into());
+        let below = EnvMap::new();
+        let data = layer.overrides(&below)?;
+        assert!(!data.contains_key("BASH_ENV") && !data.contains_key("LD_PRELOAD"));
+        assert_eq!(data["GOROOT"], "/s/go/share/go");
+        layer.trusted = true;
+        let trusted = layer.overrides(&below)?;
+        assert_eq!(trusted["BASH_ENV"], "/s/rc");
+        assert_eq!(trusted["LD_PRELOAD"], "/s/x.so");
+        Ok(())
+    }
+
+    #[test]
+    fn layers_above_are_what_the_command_sets_over_the_shell() {
+        let layer = layer();
+        let base: EnvMap = [
+            ("PATH", "/s/go/bin:/s/coreutils/bin:/usr/bin"),
+            ("GOROOT", "/s/go/share/go"),
+            ("HOME", "/h"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let full: BTreeMap<OsString, OsString> = [
+            ("PATH", "/m/go/bin:/proj/bin:/s/go/bin:/s/coreutils/bin:/g/node/bin:/usr/bin"),
+            ("GOROOT", "/m/go"),
+            ("HOME", "/h"),
+            ("RUST_LOG", "debug"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
+        let above = layer.above(&base, &full);
+        assert_eq!(
+            above,
+            [
+                ("GOROOT", "/m/go"),
+                ("PATH", "/m/go/bin:/proj/bin"),
+                ("RUST_LOG", "debug")
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect()
+        );
     }
 }

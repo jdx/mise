@@ -22,6 +22,8 @@ pub struct FlakeLayer {
     pub env: Arc<FlakeEnv>,
     /// The shell hook, for `--hook`. Running it is the caller's decision.
     pub hook: Option<String>,
+    /// stdenv's functions, defined before the hook. Code: never exported.
+    pub functions: String,
     /// The selected `devShells` attribute.
     pub attribute: String,
     hold: slots::Hold,
@@ -38,7 +40,14 @@ impl FlakeLayer {
 /// Evaluate the selected shell, realize its inputs as `mise flake develop`
 /// does, keep them in place on the host and capture the environment setup
 /// leaves. Every step fails closed. Offline, only recorded inputs are used.
-pub async fn prepare_layer(config: Arc<Config>, request: Request) -> Result<FlakeLayer> {
+/// With `hook`, the command runs the hook after [super::super::approve_hook]
+/// and the layer applies every variable. Otherwise the layer is data only,
+/// and variables that carry code are left out and reported.
+pub async fn prepare_layer(
+    config: Arc<Config>,
+    request: Request,
+    hook: bool,
+) -> Result<FlakeLayer> {
     let build_local = request.downloads;
     let approvals = GoApprovals::default();
     evaluate_with_trees(
@@ -82,6 +91,14 @@ pub async fn prepare_layer(config: Arc<Config>, request: Request) -> Result<Flak
             if !env.dropped.is_empty() {
                 debug!("flake shell variables left out: {}", env.dropped.join(", "));
             }
+            let code = env.code_bearing();
+            if !hook && !code.is_empty() {
+                warn!(
+                    "flake shell {} sets variables that run code, applied only with --hook: {}",
+                    closure.attribute,
+                    code.join(", ")
+                );
+            }
             debug!(
                 "flake shell {} uses inputs in {}",
                 closure.attribute,
@@ -91,8 +108,10 @@ pub async fn prepare_layer(config: Arc<Config>, request: Request) -> Result<Flak
                 env: Arc::new(FlakeEnv {
                     root: project.root.clone(),
                     variables: env.variables,
+                    trusted: hook,
                 }),
                 hook: env.hook,
+                functions: env.functions,
                 attribute: closure.attribute.clone(),
                 hold,
                 _root: root,

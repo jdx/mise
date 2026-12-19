@@ -700,12 +700,14 @@ impl Exec {
                     full.remove(std::ffi::OsStr::new(key));
                 }
                 full.extend(env.iter().map(|(k, v)| (k.into(), v.into())));
+                let base = ts.flake_base_env(&config).await?.unwrap_or_default();
+                let above = layer.env.above(&base, &full);
                 let argv = std::iter::once(program.into())
                     .chain(env::args_as_given(
                         args.into_iter().map(Into::into).collect(),
                     ))
                     .collect();
-                return flake_args::run_with_hook(layer, hook, argv, full).await;
+                return flake_args::run_with_hook(layer, hook, argv, full, above).await;
             }
             layer.keep_across_exec()?;
         }
