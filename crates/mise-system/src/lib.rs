@@ -3035,12 +3035,23 @@ fn preview_package_configs(
 
 /// Give the apt and dnf entries of `mgrs` the `[bootstrap.apt.sources]` and
 /// `[bootstrap.dnf.repos]` they install from, for callers that build requests
-/// without the config.
+/// without the config: a tool's system dependencies and `packages use`. They
+/// install named packages, so they add sources but remove none; a source
+/// declared absent is left to a run of the whole config.
 pub fn attach_package_sources(config: &Config, mgrs: &mut [ManagerPackages]) {
-    for (manager, sources) in package_sources_from_config_files(&config.config_files()) {
+    for (manager, mut sources) in package_sources_from_config_files(&config.config_files()) {
+        drop_absent_sources(&mut sources);
         for mp in mgrs.iter_mut().filter(|mp| mp.manager.name() == manager) {
             mp.options = sources.clone();
         }
+    }
+}
+
+/// Leave out the apt sources declared absent, for a run that installs named
+/// packages and must not remove sources.
+fn drop_absent_sources(options: &mut ManagerPackageOptions) {
+    if let ManagerPackageOptions::Apt { sources } = options {
+        sources.retain(|source| source.kind != packages::apt_sources::AptSourceKind::Absent);
     }
 }
 
@@ -3142,8 +3153,8 @@ fn resolve_managers(
     let ResolveOpts { strict } = opts;
     // a run for named packages adds the sources they may come from, but does
     // not remove sources: that is left to a run of the whole config
-    if strict && let Some(ManagerPackageOptions::Apt { sources }) = manager_options.get_mut("apt") {
-        sources.retain(|source| source.kind != packages::apt_sources::AptSourceKind::Absent);
+    if strict && let Some(options) = manager_options.get_mut("apt") {
+        drop_absent_sources(options);
     }
     let enabled = mise_settings::Settings::get()
         .system_packages
@@ -4486,6 +4497,19 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
             .find(|mp| mp.manager.name() == "apt")
             .expect("apt runs for apt:git");
         let ManagerPackageOptions::Apt { sources } = &named.options else {
+            panic!("expected apt sources");
+        };
+        assert_eq!(
+            sources.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["git-core"]
+        );
+        // so do system dependencies and `packages use`, which attach sources
+        let (_, mut attached) = package_sources_from_config_files(&config_files)
+            .into_iter()
+            .find(|(manager, _)| *manager == "apt")
+            .expect("apt sources");
+        drop_absent_sources(&mut attached);
+        let ManagerPackageOptions::Apt { sources } = &attached else {
             panic!("expected apt sources");
         };
         assert_eq!(

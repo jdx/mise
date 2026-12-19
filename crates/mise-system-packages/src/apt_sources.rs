@@ -757,7 +757,17 @@ pub(crate) async fn apply(sources: &[AptSource], dry_run: bool, ask: bool) -> Re
         // a source left as it was must not be warned about for its lists
         declared.retain(|(source, _)| !pending.iter().any(|p| p.source.name == source.name));
     } else {
-        for r in &removals {
+        for planned in &removals {
+            // read the file again: while the prompt waited, someone may have
+            // replaced it with one mise did not write, or removed it
+            let r = match removal(planned.source) {
+                Ok(Some(current)) => current,
+                Ok(None) => continue,
+                Err(err) => {
+                    applied.failures.push(err);
+                    continue;
+                }
+            };
             let paths = r.paths();
             let mut args = vec!["-f".to_string(), "--".to_string()];
             args.extend(paths.iter().map(|path| path.display().to_string()));
