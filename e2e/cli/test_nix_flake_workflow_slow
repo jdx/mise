@@ -40,15 +40,11 @@ use_flake() {
 
 use_flake
 # A shell input that only a local build can provide is built in the
-# sandbox by default on Linux. With --no-build, or on macOS, which has no
-# local builds yet, it is named in the error instead.
+# sandbox by default: Bubblewrap on Linux, Seatbelt on macOS. With
+# --no-build it is named in the error instead.
 assert_fail_contains "mise flake develop --no-build '.#local' -- proj" "proj"
 assert_fail_contains "mise flake develop --no-build '.#local' -- proj" "missing from the signed cache"
-if [[ $MISE_PLATFORM_OS == linux ]]; then
-  assert_contains "mise flake develop '.#local' -- proj" "proj"
-else
-  assert_fail_contains "mise flake develop '.#local' -- proj" "local builds require Linux"
-fi
+assert_contains "mise flake develop '.#local' -- proj" "proj"
 
 # The checkout is untouched: no config, lock, result link, cache or hook.
 assert_empty "git status --porcelain --ignored --untracked-files=all"
@@ -64,10 +60,6 @@ assert_succeed "diff ../empty.env ../here.env"
 # Warm runs need no network. Any connection attempt fails at the proxy.
 export MISE_OFFLINE=1 HTTPS_PROXY=http://127.0.0.1:1 HTTP_PROXY=http://127.0.0.1:1 NO_PROXY=''
 use_flake
-# The local build is reused offline. macOS has none to reuse.
-if [[ $MISE_PLATFORM_OS == linux ]]; then
-  assert_contains "mise flake develop '.#local' -- proj" "proj"
-else
-  assert_fail_contains "mise flake develop '.#local' -- proj" "missing signed development shell receipt in offline mode"
-fi
+# The local build is reused offline.
+assert_contains "mise flake develop '.#local' -- proj" "proj"
 assert_empty "git status --porcelain --ignored --untracked-files=all"
