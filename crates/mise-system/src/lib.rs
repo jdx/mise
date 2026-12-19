@@ -3048,8 +3048,8 @@ pub fn attach_package_sources(config: &Config, mgrs: &mut [ManagerPackages]) {
 }
 
 /// Leave out the apt sources declared absent, for a run that installs named
-/// packages and must not remove sources.
-fn drop_absent_sources(options: &mut ManagerPackageOptions) {
+/// packages or upgrades, and must not remove sources.
+pub(crate) fn drop_absent_sources(options: &mut ManagerPackageOptions) {
     if let ManagerPackageOptions::Apt { sources } = options {
         sources.retain(|source| source.kind != packages::apt_sources::AptSourceKind::Absent);
     }

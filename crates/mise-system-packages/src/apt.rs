@@ -384,13 +384,20 @@ fn parse_apt_cache_policy(output: &str) -> std::collections::HashSet<String> {
     installable
 }
 
-fn parse_dpkg_query(output: &str, requests: &[PackageRequest]) -> Vec<PackageStatus> {
+fn parse_dpkg_query(
+    output: &str,
+    requests: &[PackageRequest],
+    native: Option<&str>,
+) -> Vec<PackageStatus> {
     // keyed by both "name" and "name:arch" so arch-qualified requests
     // (gcc:arm64) only match that architecture. A package can be installed
     // for several architectures (multi-arch) at different versions, so keep
     // every installed version — a version pin must match if *any* arch
     // satisfies it, regardless of dpkg-query's output order
     let mut installed: HashMap<String, Vec<&str>> = HashMap::new();
+    // `apt-get remove gcc` removes only the native gcc, so a bare name
+    // declared absent is installed only when the native (or `all`) package is
+    let mut installed_native: HashMap<&str, Vec<&str>> = HashMap::new();
     for line in output.lines() {
         let mut parts = line.split('\t');
         if let (Some(name), Some(status), Some(version)) =
@@ -399,19 +406,29 @@ fn parse_dpkg_query(output: &str, requests: &[PackageRequest]) -> Vec<PackageSta
             if status != "installed" {
                 continue;
             }
-            if let Some(arch) = parts.next() {
+            let arch = parts.next();
+            if let Some(arch) = arch {
                 installed
                     .entry(format!("{name}:{arch}"))
                     .or_default()
                     .push(version);
             }
             installed.entry(name.to_string()).or_default().push(version);
+            if native.is_none() || arch.is_none_or(|arch| arch == "all" || Some(arch) == native) {
+                installed_native.entry(name).or_default().push(version);
+            }
         }
     }
     requests
         .iter()
         .map(|req| {
-            let state = match installed.get(&req.name) {
+            let versions =
+                if req.desired == crate::PackageDesiredState::Absent && !req.name.contains(':') {
+                    installed_native.get(req.name.as_str())
+                } else {
+                    installed.get(&req.name)
+                };
+            let state = match versions {
                 Some(versions) => match &req.version {
                     Some(requested) if !versions.contains(&requested.as_str()) => {
                         PackageState::VersionMismatch {
@@ -591,7 +608,12 @@ impl SystemPackageManager for AptManager {
             );
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
-        Ok(parse_dpkg_query(&stdout, pkgs))
+        let native = pkgs
+            .iter()
+            .any(|p| p.desired == crate::PackageDesiredState::Absent)
+            .then(|| NATIVE_ARCH.as_deref())
+            .flatten();
+        Ok(parse_dpkg_query(&stdout, pkgs, native))
     }
 
     async fn available(&self, names: &[String]) -> Result<Vec<bool>> {
@@ -952,7 +974,7 @@ curl:
             req("curl", Some("9.9.9")),
         ];
         let output = "bc\tinstalled\t1.07.1-3\tamd64\nremoved-pkg\tdeinstall\t2.0\tamd64\ncurl\tinstalled\t8.5.0-2\tamd64\n";
-        let statuses = parse_dpkg_query(output, &requests);
+        let statuses = parse_dpkg_query(output, &requests, Some("amd64"));
         assert_eq!(
             statuses[0].state,
             PackageState::Installed {
@@ -978,7 +1000,7 @@ curl:
             "libssl3\tinstalled\t3.0.2\tamd64\nlibssl3\tdeinstall\t3.0.1\ti386\n",
             "libssl3\tdeinstall\t3.0.1\ti386\nlibssl3\tinstalled\t3.0.2\tamd64\n",
         ] {
-            let statuses = parse_dpkg_query(output, &requests);
+            let statuses = parse_dpkg_query(output, &requests, Some("amd64"));
             assert_eq!(
                 statuses[0].state,
                 PackageState::Installed {
@@ -997,7 +1019,7 @@ curl:
             "libssl3\tinstalled\t3.0.1\ti386\nlibssl3\tinstalled\t3.0.2\tamd64\n",
             "libssl3\tinstalled\t3.0.2\tamd64\nlibssl3\tinstalled\t3.0.1\ti386\n",
         ] {
-            let statuses = parse_dpkg_query(output, &requests);
+            let statuses = parse_dpkg_query(output, &requests, Some("amd64"));
             assert_eq!(
                 statuses[0].state,
                 PackageState::Installed {
@@ -1011,7 +1033,7 @@ curl:
     fn test_parse_dpkg_query_arch_qualified() {
         let requests = vec![req("gcc:arm64", None), req("gcc:amd64", None)];
         let output = "gcc\tinstalled\t12.3\tarm64\n";
-        let statuses = parse_dpkg_query(output, &requests);
+        let statuses = parse_dpkg_query(output, &requests, Some("amd64"));
         // gcc:arm64 matches the installed arm64 package
         assert_eq!(
             statuses[0].state,
@@ -1021,5 +1043,30 @@ curl:
         );
         // gcc:amd64 does not match the arm64 install
         assert_eq!(statuses[1].state, PackageState::Missing);
+    }
+
+    #[test]
+    fn absent_bare_name_ignores_foreign_architectures() {
+        let absent = |name: &str| PackageRequest {
+            desired: crate::PackageDesiredState::Absent,
+            ..req(name, None)
+        };
+        let requests = vec![
+            absent("gcc"),
+            absent("gcc:i386"),
+            req("gcc", None),
+            absent("tzdata"),
+        ];
+        let output = "gcc\tinstalled\t12.3\ti386\ntzdata\tinstalled\t2024a\tall\n";
+        let statuses = parse_dpkg_query(output, &requests, Some("amd64"));
+        // apt-get remove gcc would not touch gcc:i386, so gcc is absent
+        assert_eq!(statuses[0].state, PackageState::Missing);
+        assert!(matches!(statuses[1].state, PackageState::Installed { .. }));
+        // a present bare name still counts any architecture, as before
+        assert!(matches!(statuses[2].state, PackageState::Installed { .. }));
+        assert!(matches!(statuses[3].state, PackageState::Installed { .. }));
+        // without a native architecture, every architecture counts
+        let statuses = parse_dpkg_query(output, &requests, None);
+        assert!(matches!(statuses[0].state, PackageState::Installed { .. }));
     }
 }

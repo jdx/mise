@@ -153,7 +153,7 @@ first line is not the comment mise puts there, is left in place with a warning.
 asks first unless you pass `--yes`, as it does for added sources. An absent source is removed even when the
 config declares no `apt:` packages. A run for named packages, such as
 `mise bootstrap packages apply apt:curl`, adds sources but removes none, and so
-do `mise bootstrap packages use` and a tool's
+do `mise bootstrap packages upgrade`, `mise bootstrap packages use` and a tool's
 [system dependencies](/configuration/settings.html#system_deps).
 
 Removing a source does not remove the packages installed from it. Declare them
