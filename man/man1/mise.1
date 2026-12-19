@@ -8927,7 +8927,7 @@ mise \-\-cd /path/to/project mcp
 
 The same verbs and flags as jdix, without installing Nix. To use a flake's
 development shell in mise's own commands, pass \-\-flake to mise exec, mise
-run or mise env, or set [flake] in mise.toml.
+run or mise env.
 .PP
 \fBUsage:\fR mise nix [OPTIONS] <COMMAND>
 .PP
@@ -8971,7 +8971,7 @@ Allow one generated input during evaluation on Linux. Review the generator first
 Select one output instead of the package’s default output
 .TP
 \fB\-o, \-\-out\-link\fR \fI<PATH>\fR
-Also make a symlink at PATH to the built output. Only a symlink already at PATH is replaced; anything else there is refused.
+Also make a symlink at PATH to the built output. Only a symlink already at PATH is replaced; anything else there is refused. If another process puts something else at PATH while mise replaces the link, mise keeps that in a .mise\-link\-* directory beside PATH and names it.
 .TP
 \fB\-\-no\-build\fR
 Only use the signed cache: fail, naming what is missing, instead of building it. Same as nix.local_builds = false or Nix's \-\-max\-jobs 0

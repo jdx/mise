@@ -13,7 +13,7 @@ description: "[experimental] Develop, build, run and inspect local flakes, and m
 
 The same verbs and flags as jdix, without installing Nix. To use a flake's
 development shell in mise's own commands, pass --flake to mise exec, mise
-run or mise env, or set [flake] in mise.toml.
+run or mise env.
 
 ## Flags
 - **`-h --help`** — Print help
