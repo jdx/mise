@@ -606,7 +606,7 @@ fn copy_dir_all_preserve_symlinks_skipping(
             make_symlink(&fs::read_link(entry.path())?, &dest)?;
         } else if entry.file_type().is_file() {
             create_dir_all(dest.parent().unwrap())?;
-            copy(entry.path(), &dest)?;
+            copy_tree_file(entry.path(), &dest)?;
             if let Some((pr, _)) = progress {
                 pr.inc(entry.metadata()?.len());
             }
@@ -618,6 +618,62 @@ fn copy_dir_all_preserve_symlinks_skipping(
         fs::set_permissions(path, permissions)?;
     }
     Ok(())
+}
+
+/// Copies one file of a tree copy. On macOS `fs::copy` runs `fcopyfile(COPYFILE_ALL)`, which
+/// copies the `UF_COMPRESSED` flag along with decompressed data. For a file stored with APFS/HFS+
+/// compression, such as `Keka.app/Contents/MacOS/keka7zz`, that leaves a corrupt file that fails
+/// every read with `Attribute not found` (and that `ditto` silently drops). Copy the data first,
+/// then the metadata, so the flag is only set for data that is actually compressed.
+#[cfg(target_os = "macos")]
+fn copy_tree_file(from: &Path, to: &Path) -> Result<()> {
+    use std::ffi::CString;
+
+    let c_from = CString::new(from.as_os_str().as_bytes())?;
+    let c_to = CString::new(to.as_os_str().as_bytes())?;
+    // A clone shares the source's blocks and metadata, so it is cheap and keeps compression
+    // intact. It only works for a new destination on the same APFS volume; otherwise fall back.
+    // SAFETY: both paths are NUL-terminated and outlive the call, and a null state is allowed.
+    let cloned = unsafe {
+        nix::libc::copyfile(
+            c_from.as_ptr(),
+            c_to.as_ptr(),
+            std::ptr::null_mut(),
+            nix::libc::COPYFILE_ACL
+                | nix::libc::COPYFILE_STAT
+                | nix::libc::COPYFILE_XATTR
+                | nix::libc::COPYFILE_DATA
+                | nix::libc::COPYFILE_CLONE_FORCE,
+        )
+    } == 0;
+    if cloned {
+        return Ok(());
+    }
+    let steps = [
+        nix::libc::COPYFILE_DATA,
+        nix::libc::COPYFILE_ACL | nix::libc::COPYFILE_STAT | nix::libc::COPYFILE_XATTR,
+    ];
+    for flags in steps {
+        // SAFETY: both paths are NUL-terminated and outlive the call, and a null state is allowed.
+        let result = unsafe {
+            nix::libc::copyfile(c_from.as_ptr(), c_to.as_ptr(), std::ptr::null_mut(), flags)
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error()).wrap_err_with(|| {
+                format!(
+                    "failed copy: {} -> {}",
+                    display_path(from),
+                    display_path(to)
+                )
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn copy_tree_file(from: &Path, to: &Path) -> Result<()> {
+    copy(from, to)
 }
 
 /// The total size of the regular files in `entries`. Only sizes a progress bar, so

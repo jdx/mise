@@ -60,7 +60,7 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
 
   It runs in the worktree's copy of the directory mise was started from (not a task's `dir`), outside mise's environment, with `MISE_RUN_AT_SOURCE` set to the repository the worktree came from. `--timeout` does not limit it, only the tasks after it.
 - **`--all`** — Open the task picker with tasks from every project in the monorepo
-- **`--global`** — Use only the global tasks
+- **`-g --global`** — Use only the global tasks
 
   A task you name is looked up among the global tasks, so it runs even when the project has a task of the same name. With no task name, opens the task picker.
 

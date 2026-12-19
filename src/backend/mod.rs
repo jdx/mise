@@ -1037,6 +1037,7 @@ pub trait Backend: Debug + Send + Sync {
                 has_local_version_listing_override,
             )
             .await?;
+        let versions = self.retain_registry_served_versions(versions);
         Ok(self.version_order(opts)?.order_infos(versions))
     }
 
@@ -1075,6 +1076,7 @@ pub trait Backend: Debug + Send + Sync {
                 has_local_version_listing_override,
             )
             .await?;
+        let versions = self.retain_registry_served_versions(versions);
         Ok(self.version_order(opts)?.order_infos(versions))
     }
 
@@ -2839,10 +2841,14 @@ pub trait Backend: Debug + Send + Sync {
         let resolved_query = query.as_deref().unwrap_or("latest");
         self.version_order(selection_opts)?;
         if self.should_use_latest_stable_fast_path(resolved_query, selection_opts) {
-            if let Some(info) = self.latest_stable_version_info(config).await? {
+            if let Some(info) = self.latest_stable_version_info(config).await?
+                && self.registry_serves_version(&info.version)
+            {
                 return Ok(Some(info.version));
             }
-            if let Some(version) = self.latest_stable_version(config).await? {
+            if let Some(version) = self.latest_stable_version(config).await?
+                && self.registry_serves_version(&version)
+            {
                 return Ok(Some(version));
             }
         }
@@ -2875,6 +2881,43 @@ pub trait Backend: Debug + Send + Sync {
         let opts = config.get_tool_opts_with_overrides(self.ba()).await?;
         self.latest_version_with_selection_options(config, query, &opts, before_date, refresh)
             .await
+    }
+
+    /// Whether the registry lets this backend serve `version`. A registry
+    /// entry's `min_version` and `max_version` bound the versions its backend
+    /// serves, so a release outside them (a `max_version` that stops at the
+    /// last release before a rename, say) is neither listed nor picked as
+    /// `latest`. A backend identifier the user wrote (`registry_tool` is `None`
+    /// for it), a `MISE_BACKENDS_<TOOL>` override and a backend the registry
+    /// does not list serve every version. A backend restored from a lockfile or
+    /// install state under a bare shorthand is still the registry's.
+    fn registry_serves_version(&self, version: &str) -> bool {
+        let ba = self.ba();
+        if ba.has_env_backend_override() {
+            return true;
+        }
+        ba.registry_tool()
+            .is_none_or(|tool| tool.backend_supports_version(&ba.full_without_opts(), version))
+    }
+
+    /// `versions` without the ones the registry does not let this backend serve.
+    ///
+    /// Not with `--strict-metadata`, which builds the list mise-versions
+    /// publishes: clients with an explicit backend or an override read that
+    /// list as the backend's own, so it keeps every release the backend lists.
+    /// A client with the shorthand applies the registry's bounds when it reads
+    /// the list.
+    fn retain_registry_served_versions(&self, mut versions: Vec<VersionInfo>) -> Vec<VersionInfo> {
+        let ba = self.ba();
+        let bounded = !strict_metadata()
+            && !ba.has_env_backend_override()
+            && ba
+                .registry_tool()
+                .is_some_and(|tool| tool.has_version_bounds());
+        if bounded {
+            versions.retain(|v| self.registry_serves_version(&v.version));
+        }
+        versions
     }
 
     /// Whether the active request can use a backend's stable-latest shortcut.
@@ -2919,6 +2962,9 @@ pub trait Backend: Debug + Send + Sync {
                         ..Default::default()
                     }),
             }
+            // A latest release the registry does not let this backend serve
+            // (above its `max_version`) falls back to the filtered list.
+            .filter(|info| self.registry_serves_version(&info.version))
         } else {
             None
         };

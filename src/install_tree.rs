@@ -23,7 +23,7 @@
 //! the install directory and joined with `/`. The files mise writes at the top
 //! of the install directory as its records of the install (`.mise-install.toml`,
 //! `.mise.published-at`, `.mise.checksum`, `.mise-additional-assets.toml`,
-//! `.mise-go-files`) are
+//! `.mise-go-files`, `.mise-generated-bins` and the `.mise-bins` it marks) are
 //! left out when they are plain, non-executable files. Anything else is recorded,
 //! whatever its name: `.mise-bins`, or a `.mise-env` an artifact brings.
 //! Every other file is recorded: unpacking removes the AppleDouble sidecars
@@ -480,6 +480,20 @@ impl Walk<'_> {
             let relative = path.strip_prefix(self.root)?;
             let meta = std::fs::symlink_metadata(&path)?;
             let file_type = meta.file_type();
+            // mise's generated `.mise-bins` and its marker, only when both are what
+            // mise makes: anything else is the artifact's and is recorded.
+            if dir == self.root
+                && (entry.file_name() == crate::backend::MISE_BINS_DIR
+                    || entry.file_name() == GENERATED_BINS)
+                && self.rule == Rule::Unix
+                && generated_bins_marked(self.root)
+                && only_links_to_root_files(
+                    &self.root.join(crate::backend::MISE_BINS_DIR),
+                    self.root,
+                )
+            {
+                continue;
+            }
             if dir == self.root
                 && (is_mise_record(&entry.file_name(), &meta, self.rule)
                     || is_packslip_instance(&entry.file_name(), &meta, self.root, self.rule))
@@ -592,6 +606,13 @@ fn ensure_case_distinct(records: &[Record]) -> Result<()> {
     Ok(())
 }
 
+/// Marks a `.mise-bins` that mise made for an identity-layout install, so that
+/// the digest leaves it out. Unpacking the artifact does not make one.
+pub(crate) const GENERATED_BINS: &str = ".mise-generated-bins";
+/// What mise writes in [`GENERATED_BINS`]. A file of that name with other
+/// contents came from the artifact and hides nothing.
+pub(crate) const GENERATED_BINS_TOKEN: &str = "mise: .mise-bins made for the identity layout\n";
+
 /// mise's own records of an install at the top of its directory, which an
 /// install writes and `mise lock` does not unpack. Each is named, rather than
 /// every `.mise*` file, so that one an artifact brings still counts;
@@ -622,6 +643,87 @@ fn is_packslip_instance(
         && root
             .join(crate::backend::packslip::STATEMENT_FILE)
             .is_file()
+}
+
+/// Whether the install has the `.mise-bins` mise generated: its marker, and only
+/// links to top-level files (a later hook may have added files they do not cover).
+pub(crate) fn generated_bins_in(root: &Path) -> bool {
+    generated_bins_marked(root)
+        && every_entry_links_to_root(&root.join(crate::backend::MISE_BINS_DIR), root)
+}
+
+/// Whether `name` at the top of an install is one of mise's own files: a record
+/// or the generated links. Nothing else counts as one, whatever it is called.
+pub(crate) fn is_own_name(name: &std::ffi::OsStr) -> bool {
+    name == crate::backend::MISE_BINS_DIR
+        || name == GENERATED_BINS
+        || MISE_RECORDS.iter().any(|record| name == *record)
+        // What a packslip install writes beside its files.
+        || [
+            crate::backend::packslip::STATEMENT_FILE,
+            crate::backend::packslip::SELECTED_ARTIFACT_FILE,
+            crate::backend::packslip::INSTANCE_FILE,
+        ]
+        .iter()
+        .any(|record| name == *record)
+}
+
+/// Whether the install's marker file holds mise's text. Only a regular file is
+/// read: a link or a FIFO could name another file or block the open.
+pub(crate) fn generated_bins_marked(root: &Path) -> bool {
+    let marker = root.join(GENERATED_BINS);
+    std::fs::symlink_metadata(&marker).is_ok_and(|meta| meta.file_type().is_file())
+        && std::fs::read_to_string(&marker).is_ok_and(|text| text == GENERATED_BINS_TOKEN)
+}
+
+/// Whether every entry of the generated `.mise-bins` at `dir` is a link to the
+/// top-level file of the same name, which the digest records itself. Any other
+/// entry could put something unrecorded on PATH, so it is recorded too.
+fn only_links_to_root_files(dir: &Path, root: &Path) -> bool {
+    // One link for each top-level entry that is not one of mise's own records
+    // (the rule `keep_receipt_off_path` links by), no more and no fewer: mise makes
+    // the directory only for an install of nothing but executables, and a link
+    // gone from it would take a command off PATH without the digest noticing.
+    let names = |dir: &Path, visible_only: bool| {
+        std::fs::read_dir(dir).map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name())
+                .filter(|name| !visible_only || !is_own_name(name))
+                .collect::<std::collections::BTreeSet<_>>()
+        })
+    };
+    match (names(dir, false), names(root, true)) {
+        (Ok(linked), Ok(top)) if !linked.is_empty() && linked == top => {}
+        _ => return false,
+    }
+    every_entry_links_to_root(dir, root)
+}
+
+/// Whether the directory is not empty and each of its entries is a link to the
+/// top-level file of the same name. It need not cover every top-level file.
+fn every_entry_links_to_root(dir: &Path, root: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut any = false;
+    let all = entries.flatten().all(|entry| {
+        any = true;
+        let path = entry.path();
+        let Ok(target) = std::fs::read_link(&path) else {
+            return false;
+        };
+        let want = root.join(entry.file_name());
+        let target = if target.is_absolute() {
+            target
+        } else {
+            dir.join(target)
+        };
+        matches!((std::fs::canonicalize(&target), std::fs::canonicalize(&want)), (Ok(t), Ok(w)) if t == w)
+            && std::fs::symlink_metadata(&want)
+                .is_ok_and(|meta| meta.file_type().is_file() || meta.file_type().is_symlink())
+    });
+    any && all
 }
 
 /// Whether `name`, at the top of an install, is one of mise's records of it.
@@ -797,11 +899,98 @@ mod tests {
     }
 
     #[test]
+    fn generated_bins_are_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join("tool"), "#!/bin/sh\n", 0o755);
+        let before = digest(root).unwrap();
+        let bins = root.join(".mise-bins");
+        let marker = root.join(GENERATED_BINS);
+        // `.mise-bins` made for the identity layout, with its marker.
+        std::fs::create_dir_all(&bins).unwrap();
+        symlink(root.join("tool"), bins.join("tool")).unwrap();
+        assert_ne!(before, digest(root).unwrap());
+        // A same-named file from an artifact hides nothing.
+        write(&marker, "x", 0o644);
+        assert_ne!(before, digest(root).unwrap());
+        // Nor does a link carrying the text.
+        std::fs::remove_file(&marker).unwrap();
+        write(&root.join("marker-text"), GENERATED_BINS_TOKEN, 0o644);
+        symlink("marker-text", &marker).unwrap();
+        assert_ne!(before, digest(root).unwrap());
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::remove_file(root.join("marker-text")).unwrap();
+        write(&marker, GENERATED_BINS_TOKEN, 0o644);
+        assert_eq!(before, digest(root).unwrap());
+        // An entry that is not a link to a top-level file counts.
+        write(&bins.join("extra"), "x", 0o755);
+        assert_ne!(before, digest(root).unwrap());
+        std::fs::remove_file(bins.join("extra")).unwrap();
+        assert_eq!(before, digest(root).unwrap());
+        // A link gone from the directory is noticed.
+        std::fs::remove_file(bins.join("tool")).unwrap();
+        assert_ne!(before, digest(root).unwrap());
+        // A dangling link is not a link to a recorded file.
+        symlink(root.join("gone"), bins.join("tool")).unwrap();
+        assert_ne!(before, digest(root).unwrap());
+    }
+
+    #[test]
+    fn a_file_named_like_the_marker_is_recorded_without_generated_bins() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join("tool"), "#!/bin/sh\n", 0o755);
+        let before = digest(root).unwrap();
+        write(&root.join(GENERATED_BINS), GENERATED_BINS_TOKEN, 0o644);
+        assert_ne!(before, digest(root).unwrap());
+        write(&root.join(".mise-data"), "x", 0o644);
+        assert!(!is_own_name(std::ffi::OsStr::new(".mise-data")));
+        for packslip in [
+            crate::backend::packslip::STATEMENT_FILE,
+            crate::backend::packslip::SELECTED_ARTIFACT_FILE,
+            crate::backend::packslip::INSTANCE_FILE,
+        ] {
+            assert!(is_own_name(std::ffi::OsStr::new(packslip)), "{packslip}");
+        }
+    }
+
+    #[test]
+    fn generated_bins_link_hidden_executables_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join("tool"), "#!/bin/sh\n", 0o755);
+        write(&root.join(".helper"), "#!/bin/sh\n", 0o755);
+        let before = digest(root).unwrap();
+        let bins = root.join(".mise-bins");
+        std::fs::create_dir_all(&bins).unwrap();
+        symlink(root.join("tool"), bins.join("tool")).unwrap();
+        symlink(root.join(".helper"), bins.join(".helper")).unwrap();
+        write(&root.join(GENERATED_BINS), GENERATED_BINS_TOKEN, 0o644);
+        assert_eq!(before, digest(root).unwrap());
+    }
+
+    #[test]
+    fn generated_bins_may_link_a_top_level_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join("tool-real"), "#!/bin/sh\n", 0o755);
+        symlink("tool-real", root.join("tool")).unwrap();
+        let before = digest(root).unwrap();
+        let bins = root.join(".mise-bins");
+        std::fs::create_dir_all(&bins).unwrap();
+        symlink(root.join("tool"), bins.join("tool")).unwrap();
+        symlink(root.join("tool-real"), bins.join("tool-real")).unwrap();
+        write(&root.join(GENERATED_BINS), GENERATED_BINS_TOKEN, 0o644);
+        assert_eq!(before, digest(root).unwrap());
+    }
+
+    #[test]
     fn mise_records_are_left_out() {
         let dir = tempfile::tempdir().unwrap();
         tree(dir.path());
         let before = digest(dir.path()).unwrap();
-        for record in MISE_RECORDS {
+        // The generated-bins marker also hides `.mise-bins`: see the next test.
+        for record in MISE_RECORDS.into_iter().filter(|r| *r != GENERATED_BINS) {
             write(&dir.path().join(record), "x", 0o644);
         }
         assert_eq!(before, digest(dir.path()).unwrap());

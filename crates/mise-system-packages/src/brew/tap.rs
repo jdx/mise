@@ -2646,4 +2646,52 @@ end
         assert_eq!(formula.dependencies, ["python"]);
         Ok(())
     }
+
+    /// `build.with?` is legal in a class body. The metadata describes the
+    /// formula with no option selected, so it is false unless the formula
+    /// makes the option default-on with `without-<name>` or `:recommended`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn answers_build_options_in_the_class_body() -> Result<()> {
+        let Some(ruby) = test_ruby().await? else {
+            return Ok(());
+        };
+        let source = r#"
+class Widget < Formula
+  version "1.2.3"
+  url "https://example.com/widget-1.2.3.tar.gz"
+  sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  option "with-fancy", "Build fancy"
+  depends_on "libplain"
+  depends_on "libfancy" if build.with?("fancy")
+  depends_on "libcustom" if build.with?("custom-kernel")
+  depends_on "libnocustom" if build.without?("custom-kernel")
+  depends_on "libssl" => :recommended
+  depends_on "libssl-extra" if build.with?("libssl")
+  depends_on xcode: :build if build.with?("custom-kernel")
+end
+"#;
+        let mut runner = CmdLineRunner::new(&ruby)
+            .with_on_stderr(|line| eprintln!("{line}"))
+            .arg("--disable-gems")
+            .arg("-e")
+            .arg(METADATA_SHIM_RB)
+            .stdin_string(source.to_string())
+            .env("MISE_BREW_NAME", "widget")
+            .env("MISE_BREW_TAP", "acme/tools")
+            .env("MISE_BREW_SOURCE_PATH", "Formula/widget.rb")
+            .env("MISE_BREW_SOURCE_CHECKSUM", "bbbb")
+            .env("MISE_BREW_TAP_COMMIT", "deadbeef")
+            .env("MISE_BREW_MACOS_VERSION", "15.3")
+            .env("MISE_BREW_OS", "macos")
+            .env("MISE_BREW_ARCH", std::env::consts::ARCH)
+            .with_sandbox(metadata_sandbox()?);
+        runner.apply_sandbox().await?;
+        let formula: Formula = serde_json::from_str(&runner.read().await?)?;
+        assert_eq!(
+            formula.dependencies,
+            ["libplain", "libnocustom", "libssl", "libssl-extra"]
+        );
+        Ok(())
+    }
 }
