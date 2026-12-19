@@ -23,6 +23,10 @@ pub async fn plan(
     principals: super::managed_files::PlannedPrincipals,
 ) -> Result<BootstrapPlan> {
     let mut plan = BootstrapPlan::default();
+    // `[bootstrap.settings.host]` runs first. A value mise cannot read or set plans as unknown.
+    for status in super::host_settings::status(&super::host_settings::from_config(config)?) {
+        plan.insert(status.plan())?;
+    }
     let accounts = super::accounts::prepare_requests_from_config(config)?;
     let group_states = accounts
         .groups

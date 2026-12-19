@@ -894,6 +894,20 @@ impl Bootstrap {
         let mut dry_run_config_files = None;
         let mut post_packages_ran = false;
 
+        // first, so the rest of the run, its logs, and the services it starts see the machine's
+        // own name and timezone
+        if skip.contains(&BootstrapPart::Settings) {
+            debug!("bootstrap: host settings skipped");
+        } else if in_user_part {
+            debug!("bootstrap: host settings are applied by the root bootstrap");
+        } else {
+            let host = system::host_settings::from_config(&config)?;
+            if !host.is_empty() {
+                info!("bootstrap: host");
+                system::host_settings::apply(&host, self.dry_run)?;
+            }
+        }
+
         let allow_pending_accounts = if let Some(accounts) = managed_accounts {
             if accounts.groups.is_empty() && accounts.users.is_empty() {
                 debug!("bootstrap: no [bootstrap.groups] or [bootstrap.users] configured");
@@ -1549,7 +1563,7 @@ impl Bootstrap {
         if skip.contains(&BootstrapPart::Settings) {
             debug!("bootstrap: settings plugins skipped");
         } else {
-            for item in apply_bootstrap_settings(&config, &[], self.dry_run).await? {
+            for item in apply_bootstrap_settings(&config, &[], false, self.dry_run).await? {
                 follow_up.add_skipped(item);
             }
         }

@@ -1,0 +1,145 @@
+---
+description: "Set a machine's hostname and timezone from mise.toml, with hostnamectl and timedatectl on Linux and scutil and systemsetup on macOS."
+socialDescription: "Set a machine's hostname and timezone with mise bootstrap."
+---
+
+# Hostname and timezone
+
+A new server comes with whatever hostname and timezone its provider gave it.
+`[bootstrap.settings.host]` declares them, so `mise bootstrap` sets them instead
+of `hostnamectl set-hostname` and `timedatectl set-timezone` by hand:
+
+```toml
+[bootstrap.settings.host]
+hostname = "web-1"
+timezone = "UTC"
+```
+
+Both keys are optional. mise reads each value from the machine, compares it with
+the config, and changes only the ones that differ, so a second run changes
+nothing. Changing them needs root, so mise runs the commands with `sudo`,
+through the same privileged helper it uses for
+[system files](/bootstrap/files.html).
+
+| Key        | Value                                                   | Linux                                                       | macOS                                                          |
+| ---------- | ------------------------------------------------------- | ----------------------------------------------------------- | -------------------------------------------------------------- |
+| `hostname` | A hostname, such as `web-1` or `web-1.example.com`      | `hostnamectl set-hostname`, and the `127.0.1.1` hosts entry | `scutil --set` for `HostName`, `LocalHostName`, `ComputerName` |
+| `timezone` | An IANA timezone name, such as `UTC` or `Europe/Berlin` | `timedatectl set-timezone`                                  | `systemsetup -settimezone`                                     |
+
+A hostname is one or more dot-separated parts of letters, digits, and hyphens,
+at most 64 characters in all. A timezone must exist under `/usr/share/zoneinfo`;
+a minimal container image may need the `tzdata` package first.
+
+## One config for every host {#templates}
+
+Both values are [templates](/bootstrap.html#templates), so one configuration can
+name each machine of a [remote inventory](/bootstrap/remote.html) after its
+entry:
+
+```toml
+[bootstrap.remote.hosts.web-1]
+host = "203.0.113.10"
+user = "admin"
+
+[bootstrap.remote.hosts.web-2]
+host = "203.0.113.11"
+user = "admin"
+
+[bootstrap.settings.host]
+hostname = "{{ bootstrap.host.name }}"
+timezone = "UTC"
+```
+
+`mise bootstrap remote web-1` sets that host's name to `web-1`. On a local
+`mise bootstrap`, <code v-pre>{{ bootstrap.host.name }}</code> is the machine's
+current hostname, so the same config changes nothing there. A host's
+[`vars`](/bootstrap/remote.html#per-host-values) work too, such as
+<code v-pre>{{ bootstrap.host.vars.hostname | default(value=bootstrap.host.name) }}</code>.
+
+## Linux
+
+mise reads the configured hostname from `/etc/hostname` and the running one from
+the kernel, and sets both with `hostnamectl set-hostname`, which needs systemd.
+
+It also keeps `/etc/hosts` naming the machine, so tools such as `sudo` can
+resolve it. The first `127.0.1.1` line gets the new name in place of its
+names, with the short name after a fully qualified one, as Debian writes it:
+
+```text
+127.0.1.1 web-1.example.com web-1
+```
+
+A `127.0.1.1` line that already lists the name is left alone. Without such a
+line, mise adds one, unless another line already names the machine, such as one
+for its public address. Other lines are not changed.
+
+The timezone is the zone `/etc/localtime` links to, set with
+`timedatectl set-timezone`. `UTC` and `Etc/UTC` are different links, so declare
+the name the machine already uses if you want no change on an existing machine.
+
+::: tip Cloud images
+cloud-init sets the hostname from the provider's metadata on every boot unless
+`preserve_hostname` is true. If a rebooted server gets its old name back, keep
+cloud-init's hands off it with a [system file](/bootstrap/files.html):
+
+```toml
+[bootstrap.files."/etc/cloud/cloud.cfg.d/99-preserve-hostname.cfg"]
+content = "preserve_hostname: true\n"
+```
+
+:::
+
+## macOS
+
+`hostname` sets three names with `scutil --set`: `HostName` and `ComputerName`
+to the hostname, and `LocalHostName`, the Bonjour name, to its first part,
+since that one cannot hold dots. Status compares all three.
+
+The timezone is the zone `/etc/localtime` links to, set with
+`systemsetup -settimezone`.
+
+## Preview and apply
+
+`mise bootstrap` applies the section first, before accounts and packages, so
+the rest of the run and the services it starts see the new name and timezone.
+It belongs to the `settings` part, so `--skip settings` leaves it out.
+
+`mise bootstrap status`, `mise bootstrap plan`, and `mise bootstrap --dry-run`
+show what would change:
+
+```text
+$ mise bootstrap plan
+Action  Resource       Phase  Current                                Desired  Config
+update  host:hostname         debian (/etc/hosts 127.0.1.1: debian)  web-1
+update  host:timezone         Europe/Berlin                          UTC
+
+$ mise bootstrap --dry-run --only settings
+mise bootstrap: host
+mise host: would set hostname debian (/etc/hosts 127.0.1.1: debian) -> web-1
+mise host: would set timezone Europe/Berlin -> UTC
+```
+
+The current value names each part that disagrees, such as a running hostname
+that differs from `/etc/hostname`, or a `/etc/hosts` line for another name.
+
+`mise bootstrap settings` works on the section too:
+
+```sh
+mise bootstrap settings status host
+mise bootstrap settings apply host --dry-run
+```
+
+Across config files, a more local config's value for a key wins. Independent
+bootstrap roots that set a key to different values are an error.
+
+## On Windows
+
+Windows is not supported. Status reports each key as unknown, and
+`mise bootstrap` fails rather than skip a hostname you declared.
+
+## See also
+
+- [Remote bootstrap](/bootstrap/remote.html) to apply a config to a fleet of
+  machines.
+- [macOS power and host checks](/bootstrap/macos-host.html) for other
+  machine-wide settings on a Mac.

@@ -120,6 +120,14 @@ pub(crate) enum PrivilegedAction {
     SetSpotlightIndexing {
         enabled: bool,
     },
+    /// Set the machine's hostname, and its `127.0.1.1` line in `/etc/hosts` on Linux.
+    SetHostname {
+        hostname: String,
+    },
+    /// Set the machine's timezone.
+    SetTimezone {
+        timezone: String,
+    },
 }
 
 /// The current state of a resource that only root can inspect, in a plan
@@ -1755,7 +1763,9 @@ impl PrivilegedAction {
             // could be retried: they need root from the start.
             Self::WriteSystemPreferences { .. }
             | Self::SetPower { .. }
-            | Self::SetSpotlightIndexing { .. } => Ok(!is_root()),
+            | Self::SetSpotlightIndexing { .. }
+            | Self::SetHostname { .. }
+            | Self::SetTimezone { .. } => Ok(!is_root()),
         }
     }
 
@@ -1795,6 +1805,8 @@ impl PrivilegedAction {
                 "turn Spotlight indexing {}",
                 crate::spotlight::on_off(*enabled)
             ),
+            Self::SetHostname { hostname } => format!("set the hostname to {hostname}"),
+            Self::SetTimezone { timezone } => format!("set the timezone to {timezone}"),
         }
     }
 }
@@ -1955,6 +1967,8 @@ impl PrivilegedAction {
             }
             Self::SetPower { settings } => crate::power::set(settings),
             Self::SetSpotlightIndexing { enabled } => crate::spotlight::set(*enabled),
+            Self::SetHostname { hostname } => crate::host_settings::set_hostname(hostname),
+            Self::SetTimezone { timezone } => crate::host_settings::set_timezone(timezone),
         }
     }
 }

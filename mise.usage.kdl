@@ -2232,9 +2232,9 @@ fi
         long_help #"""
 Show what applying bootstrap resources would change
 
-Covers accounts, packages, files and directories, system and user services,
-the firewall, Compose projects, Git repositories, and macOS Spotlight
-indexing, in dependency order. Hooks are listed with the action `run`, since a command cannot be diffed;
+Covers the hostname and timezone, accounts, packages, files and
+directories, system and user services, the firewall, Compose projects, Git
+repositories, and macOS Spotlight indexing, in dependency order. Hooks are listed with the action `run`, since a command cannot be diffed;
 they do not count as changes for `--detailed-exitcode`. Dotfiles, shell
 activation, macOS defaults, LaunchAgents and LaunchDaemons, systemd user
 units, the login shell, tools, and the `bootstrap` task are not planned;
@@ -2990,7 +2990,8 @@ also removes one that [bootstrap.linux.systemd.units] or
 A bootstrap settings plugin reads and writes the settings of one program or
 desktop, such as a Linux distro's appearance settings. mise compares the
 values in `[bootstrap.settings.<plugin>]` with the values the plugin reports
-and asks it to write only the ones that differ.
+and asks it to write only the ones that differ. The built-in `git` and
+`host` sections work the same way and are not experimental.
 See https://mise.jdx.dev/bootstrap/settings-plugins.html
 """#
         flag "-h --help" help="Print help" action=help builtin=#true
@@ -3048,13 +3049,14 @@ lock you out. `--force` applies it anyway.
         long_help #"""
 Show the state of every configured bootstrap part
 
-Lists secret inputs, packages, accounts, files and directories, services,
-the firewall, Compose projects, repositories, dotfiles, shell activation,
-macOS defaults, LaunchAgents and LaunchDaemons, systemd user units, the
-login shell, `[tools]`, and the system dependencies of those tools, without
-changing anything.
+Lists the hostname and timezone, secret inputs, packages, accounts, files
+and directories, services, the firewall, Compose projects, repositories,
+dotfiles, shell activation, macOS defaults, LaunchAgents and LaunchDaemons,
+systemd user units, the login shell, `[tools]`, and the system dependencies
+of those tools, without changing anything.
 Checking dotfiles can render trusted templates, which may run `exec()`.
-`[bootstrap.settings]` is not checked yet: use `mise bootstrap settings status`.
+The rest of `[bootstrap.settings]` is not checked yet: use
+`mise bootstrap settings status`.
 
 `--missing` exits with status 1 if anything differs from the config; it
 still lists every entry.

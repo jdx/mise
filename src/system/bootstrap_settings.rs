@@ -6,7 +6,8 @@
 //! status check never runs plugin code that can change anything.
 //!
 //! `[bootstrap.settings.git]` is built in rather than a plugin: the same comparison runs over the
-//! global Git configuration (see `git_settings`).
+//! global Git configuration (see `git_settings`). So is `[bootstrap.settings.host]`, the machine's
+//! hostname and timezone (see `mise_system::host_settings`), which `mise bootstrap` applies first.
 
 use std::sync::Arc;
 
@@ -16,6 +17,7 @@ use serde_json::Value as Json;
 use vfox::{SettingChange, SettingsReadContext, SettingsWriteContext};
 
 use super::git_settings;
+use super::host_settings;
 use crate::config::Config;
 use crate::plugins::PluginType;
 use crate::plugins::mise_plugin_toml::MisePluginToml;
@@ -31,9 +33,9 @@ pub struct SettingsSection {
 
 impl SettingsSection {
     /// Whether applying this section needs `experimental = true`: a plugin's section does, the
-    /// built-in Git one does not.
+    /// built-in Git and host ones do not.
     pub fn is_experimental(&self) -> bool {
-        self.plugin != git_settings::NAME
+        self.plugin != git_settings::NAME && self.plugin != host_settings::NAME
     }
 }
 
@@ -44,6 +46,9 @@ type KeyedValues = IndexMap<String, (String, Json)>;
 /// replaces the others, and tables merge key by key. `desk_plugin` and `desk-plugin` are one
 /// plugin, so their sections merge under the kebab-case name. Independent `[bootstrap].config_roots` must
 /// not set the same key to different values.
+///
+/// `[bootstrap.settings.host]` is read by `host_settings::from_config`, which renders its
+/// templates, and comes last.
 ///
 /// Git keys merge by the key Git reads (see `git_settings::identity`), so `init.defaultBranch` in
 /// one file and `init.defaultbranch` in a more local one are one key, spelled as the local file
@@ -59,6 +64,9 @@ pub fn sections_from_config(config: &Config) -> Result<Vec<SettingsSection>> {
             };
             for (plugin, table) in bootstrap.settings {
                 let plugin = system_plugins::identity(&plugin);
+                if plugin == host_settings::NAME {
+                    continue;
+                }
                 if plugin == git_settings::NAME {
                     // Checked here, before another root's value is compared with it: a date
                     // would otherwise reach Git as its string, and a float could match an
@@ -112,14 +120,26 @@ pub fn sections_from_config(config: &Config) -> Result<Vec<SettingsSection>> {
             }
         }
     }
-    Ok(sections
+    let mut sections: Vec<SettingsSection> = sections
         .into_iter()
         .filter(|(_, values)| !values.is_empty())
         .map(|(plugin, values)| SettingsSection {
             plugin,
             values: values.into_values().collect(),
         })
-        .collect())
+        .collect();
+    let host = host_settings::from_config(config)?;
+    if !host.is_empty() {
+        sections.push(SettingsSection {
+            plugin: host_settings::NAME.to_string(),
+            values: host
+                .entries()
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), Json::String(value.to_string())))
+                .collect(),
+        });
+    }
+    Ok(sections)
 }
 
 fn flatten(prefix: &str, table: toml::Table, out: &mut IndexMap<String, Json>) {
@@ -326,11 +346,21 @@ enum Backend {
         env: IndexMap<String, String>,
     },
     Git(git_settings::GitConfig),
+    Host,
 }
 
 impl BootstrapSettingsPlugin {
     /// The plugin named `name`, or why it cannot run here.
     pub async fn load(name: &str) -> std::result::Result<Self, Unavailable> {
+        if name == host_settings::NAME {
+            if !host_settings::is_available() {
+                return Err(host_settings::unavailable_reason().into());
+            }
+            return Ok(Self {
+                name: name.to_string(),
+                backend: Backend::Host,
+            });
+        }
         if name == git_settings::NAME {
             // The PATH a plugin would get, so a git from global [tools] counts.
             let env = crate::system::package_plugin::bootstrap_plugin_env()
@@ -413,6 +443,18 @@ impl BootstrapSettingsPlugin {
                 Ok(response.values)
             }
             Backend::Git(git) => git.read(declared),
+            Backend::Host => Ok(host_settings::status(&host_settings_of(declared))
+                .into_iter()
+                .filter(|status| !matches!(status.state, host_settings::KeyState::Unknown(_)))
+                .map(|status| {
+                    let current = if status.is_set() {
+                        status.desired
+                    } else {
+                        status.current
+                    };
+                    (status.key.to_string(), Json::String(current))
+                })
+                .collect()),
         }
     }
 
@@ -443,6 +485,14 @@ impl BootstrapSettingsPlugin {
                         .iter()
                         .map(|status| (status.key.as_str(), &status.declared)),
                 )?;
+                Ok(vec![])
+            }
+            Backend::Host => {
+                let declared = changes
+                    .iter()
+                    .map(|status| (status.key.clone(), status.declared.clone()))
+                    .collect();
+                host_settings::write(&host_settings_of(&declared))?;
                 Ok(vec![])
             }
         }
@@ -540,6 +590,15 @@ impl BootstrapSettingsPlugin {
             changed,
             follow_up: follow_up_items,
         })
+    }
+}
+
+/// The `[bootstrap.settings.host]` values among `declared`.
+fn host_settings_of(declared: &IndexMap<String, Json>) -> host_settings::HostSettings {
+    let value = |key: &str| declared.get(key).and_then(Json::as_str).map(str::to_string);
+    host_settings::HostSettings {
+        hostname: value("hostname"),
+        timezone: value("timezone"),
     }
 }
 

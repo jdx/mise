@@ -86,6 +86,7 @@ pub mod history;
 pub mod hooks;
 pub mod host;
 pub mod host_context;
+pub mod host_settings;
 pub mod last_applied;
 pub mod launchd;
 pub mod launchd_daemons;

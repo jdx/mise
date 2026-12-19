@@ -563,7 +563,7 @@ empty without `allow_empty`; fnox runs only when a template needs the value.
 - `bootstrap.tools.<account>.env` (`table`): environment variables the install runs with, such as CARGO_HOME, RUSTUP_HOME or MISE_DATA_DIR; HOME, USER and LOGNAME come from the account and cannot be set, and SHELL (default /bin/sh) and PATH (default: a system path) can be.
 - `bootstrap.tools.<account>.env.<NAME>` (`string`)
 - `bootstrap.tools.<account>.mise` (`string`): absolute path of the mise executable the account runs, such as /usr/local/libexec/mise; defaults to the mise that runs bootstrap, which the account cannot run when it is under your home directory.
-- `bootstrap.settings` (`table`): settings that mise bootstrap applies: the built-in git and macos, and each bootstrap settings plugin's, keyed by plugin name; which keys a plugin accepts is up to the plugin.
+- `bootstrap.settings` (`table`): settings that mise bootstrap applies: the built-in git, host and macos, and each bootstrap settings plugin's, keyed by plugin name; which keys a plugin accepts is up to the plugin.
 - `bootstrap.settings.macos` (`table`): macOS preferences, written the way `defaults write` writes them; `macos` is built in, not a plugin.
 - `bootstrap.settings.macos.dock` (`table`): Dock preferences (com.apple.dock).
 - `bootstrap.settings.macos.dock.apps` (`string[]`): Pinned application paths in order; absolute or ~/ paths ending in .app. An empty array removes application tiles.
@@ -618,6 +618,9 @@ empty without `allow_empty`; fnox runs only when a template needs the value.
 - `bootstrap.settings.macos.expect.screen_lock` (`boolean`): whether the screen locks when the display sleeps or the screen saver starts, as `sysadminctl -screenLock status` reports it for the user running bootstrap (pull mode's `--user` account under `mise bootstrap pull`).
 - `bootstrap.settings.macos.spotlight` (`table`): Spotlight, the machine-wide search index; set with sudo.
 - `bootstrap.settings.macos.spotlight.indexing` (`boolean`): whether Spotlight indexes the mounted volumes, as `mdutil -a -i on|off` sets it; false stops `mds_stores` from indexing build output on a CI machine.
+- `bootstrap.settings.host` (`table`): the machine's hostname and timezone, which mise sets with sudo at the start of `mise bootstrap`; `host` is built in, not a plugin.
+- `bootstrap.settings.host.hostname` (`string`): the hostname, such as "elm" or "elm.example.com": set with hostnamectl on Linux, which also keeps the 127.0.1.1 line of /etc/hosts naming it, and as HostName, LocalHostName and ComputerName with scutil on macOS; a Tera template, so "{{ bootstrap.host.name }}" names a remote host after its inventory entry.
+- `bootstrap.settings.host.timezone` (`string`): the timezone, an IANA name such as "UTC" or "Europe/Berlin": set with timedatectl on Linux and systemsetup on macOS; a Tera template.
 - `bootstrap.settings.git` (`table`): global Git configuration that `git config --global` writes, by section, such as user.email or url."git@github.com:".insteadOf; `git` is built in, not a plugin.
 - `bootstrap.settings.git.<key>` (`table`): a Git section, such as user.
 - `bootstrap.settings.git.<key>.<key>` (`string | boolean | integer | string[] | boolean[] | integer[] | table`): a Git variable's value, such as user.email, or a subsection, such as url."git@github.com:".
