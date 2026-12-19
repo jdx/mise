@@ -1081,39 +1081,29 @@ async fn publish_job(
         jobs: ctx.args.jobs,
         raw: ctx.args.raw,
     });
-    // The group's age stands in for the minimum_release_age setting, not for
-    // --minimum-release-age, so a tool's own minimum_release_age still wins.
-    let _age = match minimum_release_age {
-        Some(age) => Some(ReleaseAgeSetting::set(age)?),
-        None => None,
-    };
+    // The group's age applies below a tool's own minimum_release_age, not as
+    // --minimum-release-age does, which would override it.
+    let _age = minimum_release_age.map(GroupReleaseAge::set);
     super::upgrade_pr::run(opts, Box::pin(upgrade.run_tools())).await
 }
 
-/// The minimum_release_age setting a group applies while its tools upgrade,
-/// put back as it was when dropped.
-struct ReleaseAgeSetting {
+/// The release age a group gives its tools while they upgrade, put back as
+/// it was when dropped.
+struct GroupReleaseAge {
     previous: Option<String>,
 }
 
-impl ReleaseAgeSetting {
-    fn set(age: String) -> Result<Self> {
-        let mut previous = None;
-        Settings::override_with(|settings| {
-            previous = settings.minimum_release_age.replace(age);
-        })?;
-        Ok(Self { previous })
+impl GroupReleaseAge {
+    fn set(age: String) -> Self {
+        Self {
+            previous: crate::install_before::set_group_minimum_release_age(Some(age)),
+        }
     }
 }
 
-impl Drop for ReleaseAgeSetting {
+impl Drop for GroupReleaseAge {
     fn drop(&mut self) {
-        let previous = self.previous.take();
-        if let Err(err) = Settings::override_with(|settings| {
-            settings.minimum_release_age = previous;
-        }) {
-            warn!("could not restore the minimum_release_age setting: {err:#}");
-        }
+        crate::install_before::set_group_minimum_release_age(self.previous.take());
     }
 }
 

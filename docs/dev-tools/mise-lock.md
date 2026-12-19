@@ -614,18 +614,18 @@ mise upgrade --pr --dry-run --json
 
 Each group takes these keys:
 
-| Key                      | What it does                                                                                                                                                       |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `tools`, `exclude_tools` | Globs of the tools the group upgrades, as named in `[tools]`                                                                                                       |
-| `<provider>`             | Globs of that provider's packages, such as `cargo = ["serde*"]`                                                                                                    |
-| `bump`                   | Upgrade past the configured ranges, as `--bump` does for tools and `mise deps upgrade --bump` for cargo, npm, docker and github-actions                            |
-| `pin`                    | Write the exact version each tool resolves to; implies `bump` for tools                                                                                            |
-| `breaking`               | `"together"` (the default) or `"separate"`                                                                                                                         |
-| `dir`                    | Run the group in this directory, relative to the project of the config with `[upgrade_prs]`; its tools are those that directory's config declares                  |
-| `minimum_release_age`    | Overrides `upgrade_prs.minimum_release_age`. For tools it stands in for the `minimum_release_age` setting, so a tool's own `minimum_release_age` option still wins |
-| `age_exclude`            | Crates, actions or images exempt from the release age                                                                                                              |
-| `exclude_paths`          | Files or directories the docker provider skips                                                                                                                     |
-| `verify`                 | A task to run before opening the pull request, as `--pr-verify`, without the GitHub token                                                                          |
+| Key                      | What it does                                                                                                                                        |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tools`, `exclude_tools` | Globs of the tools the group upgrades, as named in `[tools]`                                                                                        |
+| `<provider>`             | Globs of that provider's packages, such as `cargo = ["serde*"]`                                                                                     |
+| `bump`                   | Upgrade past the configured ranges, as `--bump` does for tools and `mise deps upgrade --bump` for cargo, npm, docker and github-actions             |
+| `pin`                    | Write the exact version each tool resolves to; implies `bump` for tools                                                                             |
+| `breaking`               | `"together"` (the default) or `"separate"`                                                                                                          |
+| `dir`                    | Run the group in this directory, relative to the project of the config with `[upgrade_prs]`; its tools are those that directory's config declares   |
+| `minimum_release_age`    | Overrides `upgrade_prs.minimum_release_age` and, for tools, the `minimum_release_age` setting; a tool's own `minimum_release_age` option still wins |
+| `age_exclude`            | Crates, actions or images exempt from the release age                                                                                               |
+| `exclude_paths`          | Files or directories the docker provider skips                                                                                                      |
+| `verify`                 | A task to run before opening the pull request, as `--pr-verify`, without the GitHub token                                                           |
 
 A group's `verify` task is the project's choice, not the operator's, so it runs
 without the GitHub token variables. It still runs in the checkout, with the Git
