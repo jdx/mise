@@ -285,7 +285,10 @@ fn check_volume(path: &Path, parent: &File) -> Result<()> {
     let volume = nix::sys::statfs::fstatfs(parent)?;
     #[cfg(target_os = "linux")]
     let supported = {
-        use nix::sys::statfs::{EXT4_SUPER_MAGIC, XFS_SUPER_MAGIC};
+        use nix::sys::statfs::{EXT4_SUPER_MAGIC, FsType};
+        // nix leaves XFS_SUPER_MAGIC out on musl, so spell out the magic
+        // ("XFSB") to keep the musl release targets building.
+        const XFS_SUPER_MAGIC: FsType = FsType(0x5846_5342);
         let mounts = fs::read("/proc/self/mountinfo")?;
         let visible = crate::linux_mounts::visible(&mounts);
         ensure!(
