@@ -208,7 +208,7 @@ enum HelperStop {
 }
 
 /// [`run_with_deadline`] for a caller that does not care why there is no output.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn output_with_deadline(
     command: std::process::Command,
     input: Option<&[u8]>,
