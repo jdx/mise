@@ -189,18 +189,35 @@ fn output_with_deadline(
     if let Some(input) = input {
         child.stdin.take()?.write_all(input).ok()?;
     }
-    // Read each pipe on its own thread so a full pipe never stalls the helper.
-    fn drain(mut pipe: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<Vec<u8>> {
-        let (tx, rx) = std::sync::mpsc::channel();
+    // Read each pipe on its own thread so a full pipe never stalls the helper. The bytes go
+    // into a buffer the reader and this function share, so what a helper wrote before it
+    // exited is kept even when one of its own children holds the pipe open.
+    type Drained = std::sync::Arc<(std::sync::Mutex<Vec<u8>>, std::sync::atomic::AtomicBool)>;
+    fn drain(mut pipe: impl Read + Send + 'static) -> Drained {
+        let shared: Drained = Default::default();
+        let writer = shared.clone();
         std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            let _ = tx.send(buf);
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                writer.0.lock().unwrap().extend_from_slice(&chunk[..n]);
+            }
+            writer.1.store(true, std::sync::atomic::Ordering::SeqCst);
         });
-        rx
+        shared
     }
     let stdout = child.stdout.take().map(drain);
     let stderr = child.stderr.take().map(drain);
+    // A helper that starts other processes leaves them running if only it is killed, so the
+    // whole group it runs in goes.
+    let stop = |child: &mut std::process::Child| {
+        #[cfg(unix)]
+        crate::cmd::signal_child_tree(child.id(), nix::sys::signal::Signal::SIGKILL);
+        let _ = child.kill();
+        let _ = child.wait();
+    };
     let start = std::time::Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -210,17 +227,25 @@ fn output_with_deadline(
             }
             Ok(None) => {
                 debug!("credential helper did not finish within {deadline:?}; stopping it");
-                let _ = child.kill();
-                let _ = child.wait();
+                stop(&mut child);
                 return None;
             }
             Err(_) => return None,
         }
     };
-    // A helper's own child can hold the pipe open after the helper exits.
-    let collect = |rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>| {
-        rx.and_then(|rx| rx.recv_timeout(std::time::Duration::from_secs(2)).ok())
-            .unwrap_or_default()
+    // A helper's own child can hold the pipe open after the helper exits: wait a moment for
+    // the end of the output, then take what has arrived.
+    let collect = |drained: Option<Drained>| {
+        let Some(drained) = drained else {
+            return vec![];
+        };
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !drained.1.load(std::sync::atomic::Ordering::SeqCst)
+            && std::time::Instant::now() < until
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::mem::take(&mut *drained.0.lock().unwrap())
     };
     Some(std::process::Output {
         status,
@@ -591,6 +616,49 @@ mod tests {
                 .unwrap();
         assert_eq!(output.stdout, b"echo");
         assert_eq!(output.stderr, b"done");
+    }
+
+    /// What a helper started is stopped with it, and what it wrote is kept when one of those
+    /// holds its output open after it exits.
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_that_starts_other_processes_is_stopped_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let mut command = std::process::Command::new("sh");
+        command
+            .args([
+                "-c",
+                &format!("sleep 30 & echo $! > {}; wait", pidfile.display()),
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        assert!(
+            output_with_deadline(command, None, std::time::Duration::from_millis(500)).is_none()
+        );
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let pid = nix::unistd::Pid::from_raw(pid);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while nix::sys::signal::kill(pid, None).is_ok() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            nix::sys::signal::kill(pid, None).is_err(),
+            "the helper's own child outlived it"
+        );
+
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", "printf token; sleep 5 & exit 0"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let output =
+            output_with_deadline(command, None, std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(output.stdout, b"token");
     }
 
     /// A helper that stalls holds up its own key and no other.
