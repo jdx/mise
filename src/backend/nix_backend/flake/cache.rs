@@ -21,7 +21,8 @@ impl Cache {
     }
 
     /// A cache that holds nothing and is never created, for tests.
-    #[cfg(test)]
+    // Only the build and import tests use it, which run on x86_64 Linux.
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
     pub(super) fn missing() -> Self {
         Self(PathBuf::from("/nonexistent/mise-test-nix-inputs"))
     }
