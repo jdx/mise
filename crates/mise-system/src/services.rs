@@ -919,13 +919,18 @@ fn skipped_by_condition(
     // systemd 248, but before that leaves it `yes`. `Result` alone is not
     // enough: a later start that fails an `Assert*=` never resets it, but
     // sets `AssertResult=no`, which an `ExecCondition=` skip passed.
-    let skipped = properties.get("ConditionResult") == Some(&"no")
-        || (exec_condition && properties.get("AssertResult") == Some(&"yes"));
-    match (skipped, exec_condition) {
-        (false, _) => None,
-        (true, true) => Some("ExecCondition= command exited 1 to 254"),
-        (true, false) => Some("start condition unmet"),
+    if properties.get("ConditionResult") == Some(&"no") {
+        // a later start that an unmet `Condition*=` skipped keeps the
+        // `Result` of an earlier `ExecCondition=` skip, so this pair does not
+        // say which one skipped it
+        return Some(if exec_condition {
+            "Condition*= or ExecCondition= unmet"
+        } else {
+            "start condition unmet"
+        });
     }
+    (exec_condition && properties.get("AssertResult") == Some(&"yes"))
+        .then_some("ExecCondition= command exited 1 to 254")
 }
 
 fn run_systemctl(systemctl: &std::path::Path, args: &[String], user: bool) -> Result<()> {
@@ -1584,7 +1589,7 @@ mod tests {
         assert_eq!(plan.action, ResourceAction::Noop);
         assert_eq!(
             plan.current,
-            "inactive; enabled; skipped by its own condition (ExecCondition= command exited 1 to 254)"
+            "inactive; enabled; skipped by its own condition (Condition*= or ExecCondition= unmet)"
         );
     }
 
@@ -1596,7 +1601,12 @@ mod tests {
              AssertResult=yes\nConditionTimestampMonotonic=4826512\n\
              LoadState=loaded\nActiveState=inactive\nUnitFileState=enabled\n",
         );
-        assert_eq!(request.plan().action, ResourceAction::Noop);
+        let plan = request.plan();
+        assert_eq!(plan.action, ResourceAction::Noop);
+        assert_eq!(
+            plan.current,
+            "inactive; enabled; skipped by its own condition (ExecCondition= command exited 1 to 254)"
+        );
     }
 
     #[test]
