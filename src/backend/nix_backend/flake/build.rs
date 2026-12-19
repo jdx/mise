@@ -1,8 +1,6 @@
 //! Explicit package realization against the current evaluation and trust keys.
 use super::super::roots::NixRoot;
-#[cfg(target_os = "linux")]
-use super::Selection;
-use super::{Config, Settings, SettingsExt, Target, evaluate_with_trees};
+use super::{Config, Selection, Settings, SettingsExt, Target, evaluate_with_trees};
 use super::{output, runtime};
 use eyre::{Result, WrapErr, ensure, eyre};
 use mise_pkg::nix::Client;
@@ -15,12 +13,9 @@ use std::sync::Arc;
 mod app;
 #[cfg(target_os = "linux")]
 pub(super) use app::sandbox_program;
-#[cfg(target_os = "linux")]
 mod go;
-#[cfg(target_os = "linux")]
 mod local;
 
-#[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
 pub(super) struct Local<'a> {
     snapshot: &'a LocalFlake,
@@ -32,22 +27,16 @@ pub(super) struct Local<'a> {
     fetched: &'a super::fetches::Fetches<'a>,
 }
 
-#[cfg(not(target_os = "linux"))]
-pub(super) type Local<'a> = &'a LocalFlake;
-
 /// Whether a missing output may be fetched or built locally, as Nix does by
-/// default: Linux only, unless --no-build or `nix.local_builds = false`.
+/// default, unless --no-build or `nix.local_builds = false`. Builds run in
+/// Bubblewrap on Linux and under Seatbelt on macOS.
 pub fn local_builds_enabled(no_build: bool) -> bool {
-    cfg!(target_os = "linux") && !no_build && Settings::get().nix.local_builds
+    !no_build && Settings::get().nix.local_builds
 }
 
 /// Why a cache miss cannot fall back to a local build.
 pub(super) fn no_local_builds_reason() -> &'static str {
-    if cfg!(target_os = "linux") {
-        "local builds are disabled by --no-build or nix.local_builds = false"
-    } else {
-        "local builds require Linux"
-    }
+    "local builds are disabled by --no-build or nix.local_builds = false"
 }
 
 /// Host settings and explicit approvals for one package or app build.
@@ -65,11 +54,11 @@ pub struct BuildOptions {
 
 impl BuildOptions {
     fn validate(&self) -> Result<()> {
-        let enabled = self.build_local && cfg!(target_os = "linux");
+        let enabled = self.build_local;
         if !self.allow_shallow_git.is_empty() {
             ensure!(
                 enabled,
-                "--allow-shallow-git requires local builds on Linux, without --no-build"
+                "--allow-shallow-git requires local builds, without --no-build"
             );
             ensure!(
                 self.public_go_module.is_empty()
@@ -81,7 +70,7 @@ impl BuildOptions {
         }
         ensure!(
             self.public_go_module.is_empty() || enabled,
-            "--public-go-module requires local builds on Linux, without --no-build"
+            "--public-go-module requires local builds, without --no-build"
         );
         if let Some(digest) = &self.public_go_sum {
             ensure!(
@@ -94,6 +83,11 @@ impl BuildOptions {
             );
         }
         if self.go_vendor.is_some() || self.go_toolchain.is_some() {
+            // Vendoring runs the signed Go toolchain in the Linux sandbox.
+            ensure!(
+                cfg!(target_os = "linux"),
+                "--go-vendor and --go-toolchain require Linux"
+            );
             ensure!(
                 enabled && self.go_vendor.is_some() && self.go_toolchain.is_some(),
                 "--go-vendor and --go-toolchain require each other and local builds on Linux, without --no-build"
@@ -146,27 +140,19 @@ pub(super) async fn with_selection<T: Send + 'static>(
     options.validate()?;
     let build_local = options.build_local;
     let grants = std::mem::take(&mut options.allow_shallow_git);
-    #[cfg(target_os = "linux")]
     let grant_count = grants.len();
     evaluate_with_trees(
         config,
         request,
         target,
         grants,
-        #[cfg(target_os = "linux")]
         move |root| go::Approvals::for_snapshot(root, options),
-        #[cfg(not(target_os = "linux"))]
-        |_| Ok(()),
         move |selection, _, project, flake, fetched, go| {
-            #[cfg(not(target_os = "linux"))]
-            let _ = (fetched, go);
-            #[cfg(target_os = "linux")]
             let trees = selection.build_trees(grant_count)?;
             let root = NixRoot::for_project(&project.root)?;
             finish(
                 selection.resolved(),
                 &root,
-                #[cfg(target_os = "linux")]
                 build_local.then_some(Local {
                     snapshot: flake,
                     project: &project.root,
@@ -175,15 +161,12 @@ pub(super) async fn with_selection<T: Send + 'static>(
                     trees: trees.as_ref(),
                     fetched,
                 }),
-                #[cfg(not(target_os = "linux"))]
-                build_local.then_some(flake),
             )
         },
     )
     .await
 }
 
-#[cfg(target_os = "linux")]
 impl Selection {
     // Check before opening the output cache, including fully signed hits.
     fn build_trees(
@@ -263,7 +246,6 @@ pub(super) fn stage<R: Read>(
         output::Purpose::Run(app) => app.output(),
     };
     let logical = &resolved.closure.outputs()[name];
-    #[cfg(target_os = "linux")]
     let prepared = local
         .as_ref()
         .map(|policy| policy.prepare(resolved, name))
@@ -273,7 +255,7 @@ pub(super) fn stage<R: Read>(
         purpose,
         root,
         client,
-        if offline && local.is_some() && cfg!(target_os = "linux") {
+        if offline && local.is_some() {
             output::Lookup::LocalOffline
         } else {
             output::Lookup::signed(offline)
@@ -290,32 +272,24 @@ pub(super) fn stage<R: Read>(
             no_local_builds_reason()
         )
     })?;
-    #[cfg(target_os = "linux")]
-    {
-        let report = policy.realize(
-            prepared.expect("local policy checked above"),
-            root,
-            client,
-            &dir,
-            offline,
-            (fetch, go::get),
-        )?;
-        let mut dir = dir;
-        let path = match purpose {
-            output::Purpose::Run(app) => app.path(&report, &dir.path.join("r"))?,
-            output::Purpose::Build(_) => {
-                let selected = output::selected(&report, logical)?;
-                dir.retain(logical)?;
-                selected
-            }
-        };
-        Ok((dir, path))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (policy, dir);
-        eyre::bail!("local builds require Linux")
-    }
+    let report = policy.realize(
+        prepared.expect("local policy checked above"),
+        root,
+        client,
+        &dir,
+        offline,
+        (fetch, go::get),
+    )?;
+    let mut dir = dir;
+    let path = match purpose {
+        output::Purpose::Run(app) => app.path(&report, &dir.path.join("r"))?,
+        output::Purpose::Build(_) => {
+            let selected = output::selected(&report, logical)?;
+            dir.retain(logical)?;
+            selected
+        }
+    };
+    Ok((dir, path))
 }
 
 #[cfg(test)]
