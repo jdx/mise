@@ -46,6 +46,14 @@ cat >mise.toml <<'EOF'
 hostname = "{{ bootstrap.host.name }}"
 EOF
 assert 'mise bootstrap plan --json | jq -r "[.resources[] | select(.id.kind == \"host\")] | length"' 0
+# and it still overrides a hostname from a global config
+mkdir -p "$MISE_CONFIG_DIR"
+cat >"$MISE_CONFIG_DIR/config.toml" <<'EOF'
+[bootstrap.settings.host]
+hostname = "mise-e2e-global"
+EOF
+assert 'mise bootstrap plan --json | jq -r "[.resources[] | select(.id.kind == \"host\")] | length"' 0
+rm "$MISE_CONFIG_DIR/config.toml"
 # a template that renders another name is managed
 cat >mise.toml <<'EOF'
 [bootstrap.settings.host]

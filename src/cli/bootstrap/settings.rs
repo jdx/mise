@@ -64,8 +64,9 @@ pub(super) struct BootstrapSettingsStatus {
 fn selected_settings_sections(
     config: &Config,
     plugins: &[String],
+    include_host: bool,
 ) -> Result<Vec<system::bootstrap_settings::SettingsSection>> {
-    let sections = system::bootstrap_settings::sections_from_config(config)?;
+    let sections = system::bootstrap_settings::sections_from_config(config, include_host)?;
     // sections are keyed by the plugin's kebab-case name, so any spelling selects one
     let ids: Vec<String> = plugins
         .iter()
@@ -102,10 +103,7 @@ pub(super) async fn apply_bootstrap_settings(
     include_host: bool,
     dry_run: bool,
 ) -> Result<Vec<String>> {
-    let mut sections = selected_settings_sections(config, plugins)?;
-    if !include_host {
-        sections.retain(|section| section.plugin != system::host_settings::NAME);
-    }
+    let sections = selected_settings_sections(config, plugins, include_host)?;
     if sections.is_empty() {
         debug!("bootstrap: no [bootstrap.settings] configured, skipping");
         return Ok(vec![]);
@@ -170,7 +168,7 @@ impl BootstrapSettingsApply {
 impl BootstrapSettingsStatus {
     async fn run(self) -> Result<()> {
         let config = Config::get().await?;
-        let sections = selected_settings_sections(&config, &self.plugins)?;
+        let sections = selected_settings_sections(&config, &self.plugins, true)?;
         ensure_settings_experimental(&sections)?;
         let mut any_missing = false;
         let mut rows = vec![];

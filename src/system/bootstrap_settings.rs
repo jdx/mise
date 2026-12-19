@@ -48,12 +48,13 @@ type KeyedValues = IndexMap<String, (String, Json)>;
 /// not set the same key to different values.
 ///
 /// `[bootstrap.settings.host]` is read by `host_settings::from_config`, which renders its
-/// templates, and comes last.
+/// templates, and comes last. `include_host = false` leaves it out without rendering it, as for
+/// the settings step of `mise bootstrap`, which runs after the hostname may have changed.
 ///
 /// Git keys merge by the key Git reads (see `git_settings::identity`), so `init.defaultBranch` in
 /// one file and `init.defaultbranch` in a more local one are one key, spelled as the local file
 /// spells it.
-pub fn sections_from_config(config: &Config) -> Result<Vec<SettingsSection>> {
+pub fn sections_from_config(config: &Config, include_host: bool) -> Result<Vec<SettingsSection>> {
     let mut sections: IndexMap<String, KeyedValues> = IndexMap::new();
     for config_files in config.bootstrap_config_maps() {
         let mut merged: IndexMap<String, toml::Table> = IndexMap::new();
@@ -128,6 +129,9 @@ pub fn sections_from_config(config: &Config) -> Result<Vec<SettingsSection>> {
             values: values.into_values().collect(),
         })
         .collect();
+    if !include_host {
+        return Ok(sections);
+    }
     let host = host_settings::from_config(config)?;
     if !host.is_empty() {
         sections.push(SettingsSection {

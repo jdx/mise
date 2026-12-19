@@ -78,6 +78,9 @@ pub fn from_config(config: &Config) -> Result<HostSettings> {
     let mut merged = HostSettings::default();
     for config_files in config.bootstrap_config_maps() {
         let mut root = HostSettings::default();
+        // a local hostname template that leaves the hostname alone still overrides a lower
+        // config's hostname
+        let mut hostname_decided = false;
         // config_files is ordered local -> global
         for cf in config_files.values() {
             let Some(bootstrap) = cf.bootstrap_config() else {
@@ -85,7 +88,15 @@ pub fn from_config(config: &Config) -> Result<HostSettings> {
             };
             for (name, table) in bootstrap.settings {
                 if plugin_identity(&name) == NAME {
-                    root.fill(declared(config, cf.get_path(), table)?);
+                    let Declared {
+                        mut settings,
+                        leaves_hostname,
+                    } = declared(config, cf.get_path(), table)?;
+                    if hostname_decided {
+                        settings.hostname = None;
+                    }
+                    hostname_decided |= settings.hostname.is_some() || leaves_hostname;
+                    root.fill(settings);
                 }
             }
         }
@@ -113,7 +124,7 @@ pub fn from_config(config: &Config) -> Result<HostSettings> {
 /// `{{ bootstrap.host.name }}` does, leaves the hostname alone: that template is how one config
 /// names each remote host after its inventory entry, and run locally it would otherwise copy
 /// the running name into the static hostname, or on macOS over the computer's other names.
-fn declared(config: &Config, path: &Path, table: toml::Table) -> Result<HostSettings> {
+fn declared(config: &Config, path: &Path, table: toml::Table) -> Result<Declared> {
     let hostname_is_template = table
         .get("hostname")
         .and_then(toml::Value::as_str)
@@ -148,7 +159,19 @@ fn declared(config: &Config, path: &Path, table: toml::Table) -> Result<HostSett
             path.display()
         );
         settings.hostname = None;
+        return finish(settings, path, true);
     }
+    finish(settings, path, false)
+}
+
+/// One config file's `[bootstrap.settings.host]`.
+struct Declared {
+    settings: HostSettings,
+    /// It declares a hostname, which a local run leaves alone.
+    leaves_hostname: bool,
+}
+
+fn finish(settings: HostSettings, path: &Path, leaves_hostname: bool) -> Result<Declared> {
     if let Some(hostname) = &settings.hostname {
         validate_hostname(hostname)
             .map_err(|err| eyre!("[bootstrap.settings.host] in {}: {err}", path.display()))?;
@@ -157,7 +180,10 @@ fn declared(config: &Config, path: &Path, table: toml::Table) -> Result<HostSett
         validate_timezone(timezone)
             .map_err(|err| eyre!("[bootstrap.settings.host] in {}: {err}", path.display()))?;
     }
-    Ok(settings)
+    Ok(Declared {
+        settings,
+        leaves_hostname,
+    })
 }
 
 /// A hostname of DNS labels: letters, digits and hyphens, at most 63 characters each and 64 in
