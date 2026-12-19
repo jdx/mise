@@ -28,8 +28,10 @@ through the same privileged helper it uses for
 
 A hostname is one or more dot-separated parts of letters, digits, and hyphens.
 Each part is 1 to 63 characters and does not start or end with a hyphen, and
-the whole name is at most 64 characters. A timezone must exist under `/usr/share/zoneinfo`;
-a minimal container image may need the `tzdata` package first.
+the whole name is at most 64 characters. A timezone must be a zone file under
+`/usr/share/zoneinfo`, not one of its tables such as `zone.tab`; a minimal
+container image may need the `tzdata` package first. A missing zone stops the
+apply before either key changes.
 
 ## One config for every host {#templates}
 
@@ -65,8 +67,10 @@ Dotfiles and hooks render when they run, so those after the host step see the
 new name in `bootstrap.host.hostname`, and so does a dry run's preview of them.
 [System files](/bootstrap/files.html), services and
 Compose projects are rendered and checked before anything changes, so on the run
-that renames the machine they still see the old one. In those templates, use
-`bootstrap.host.name` or the hostname itself.
+that renames the machine they still see the old one, and so does
+`bootstrap.host.name` on a local run. In those templates, write the hostname
+itself. Under `mise bootstrap remote`, `bootstrap.host.name` is the inventory
+name, which works there when it is also the hostname you set.
 
 ## Linux
 
@@ -120,7 +124,10 @@ to the hostname, and `LocalHostName`, the Bonjour name, to its first part,
 since that one cannot hold dots. Status compares all three.
 
 The timezone is the zone `/etc/localtime` links to, set with
-`systemsetup -settimezone`.
+`systemsetup -settimezone`. systemsetup accepts only the zones
+`systemsetup -listtimezones` shows, which leave out some that macOS has, such as
+`UTC` and `Etc/UTC`; for those, mise links `/etc/localtime` to the zone's file,
+which is what systemsetup does for the zones it accepts.
 
 ## Preview and apply
 

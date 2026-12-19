@@ -702,10 +702,27 @@ fn timezone_status(desired: &str) -> Result<(String, KeyState)> {
             )),
         ));
     }
+    // such as zone.tab or tzdata.zi, which timedatectl and systemsetup refuse
+    if !is_tzif(&zone_file) {
+        return Ok((
+            current_display,
+            KeyState::Unknown(format!("{} is not a timezone", zone_file.display())),
+        ));
+    }
     if current.as_deref() == Some(desired) {
         return Ok((current_display, KeyState::Set));
     }
     Ok((current_display, KeyState::Differs))
+}
+
+/// Whether `path` is a compiled zone: TZif files start with that magic.
+fn is_tzif(path: &Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0; 4];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut magic))
+        .is_ok()
+        && &magic == b"TZif"
 }
 
 /// The zone `/etc/localtime` holds, such as `Europe/Berlin`, or `None` when it is missing.
@@ -826,7 +843,37 @@ pub(crate) fn set_timezone(timezone: &str) -> Result<()> {
 #[cfg(target_os = "macos")]
 pub(crate) fn set_timezone(timezone: &str) -> Result<()> {
     validate_timezone(timezone)?;
-    run_tool("/usr/sbin/systemsetup", &["-settimezone", timezone])
+    let zones = tool_output("/usr/sbin/systemsetup", &["-listtimezones"])?;
+    if lists_zone(&zones, timezone) {
+        return run_tool("/usr/sbin/systemsetup", &["-settimezone", timezone]);
+    }
+    // systemsetup refuses zones its list leaves out, such as UTC and Etc/UTC, though macOS has
+    // them. Setting a zone is linking /etc/localtime to its file, so mise does that itself.
+    let zoneinfo = std::fs::canonicalize(ZONEINFO).unwrap_or_else(|_| ZONEINFO.into());
+    link_localtime(Path::new("/etc/localtime"), &zoneinfo.join(timezone))
+}
+
+/// Whether `systemsetup -listtimezones` output names `zone`: one indented name per line.
+#[cfg(any(target_os = "macos", test))]
+fn lists_zone(listing: &str, zone: &str) -> bool {
+    listing.lines().any(|line| line.trim() == zone)
+}
+
+/// Points `localtime` at `zone_file`, replacing the old link in one rename.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn link_localtime(localtime: &Path, zone_file: &Path) -> Result<()> {
+    if !zone_file.is_file() {
+        bail!("{} does not exist", zone_file.display());
+    }
+    let dir = localtime.parent().unwrap_or(Path::new("/"));
+    let temp = dir.join(format!(".localtime.mise-{}", std::process::id()));
+    let _ = std::fs::remove_file(&temp);
+    std::os::unix::fs::symlink(zone_file, &temp)
+        .map_err(|err| eyre!("cannot create {}: {err}", temp.display()))?;
+    std::fs::rename(&temp, localtime).map_err(|err| {
+        let _ = std::fs::remove_file(&temp);
+        eyre!("cannot replace {}: {err}", localtime.display())
+    })
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -839,6 +886,12 @@ pub(crate) fn set_timezone(_timezone: &str) -> Result<()> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_tool(program: &str, args: &[&str]) -> Result<()> {
+    tool_output(program, args).map(|_| ())
+}
+
+/// Runs `program` and returns its standard output.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn tool_output(program: &str, args: &[&str]) -> Result<String> {
     let output = match std::process::Command::new(program).args(args).output() {
         Ok(output) => output,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => bail!(
@@ -848,14 +901,21 @@ fn run_tool(program: &str, args: &[&str]) -> Result<()> {
         Err(err) => bail!("cannot run {program}: {err}"),
     };
     if !output.status.success() {
+        // systemsetup reports its errors on standard output
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let message = [stderr.trim(), stdout.trim()]
+            .into_iter()
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
         bail!(
-            "{program} {} failed with {}: {}",
+            "{program} {} failed with {}: {message}",
             args.join(" "),
             output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    Ok(())
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Replaces `/etc/hosts` with `content`, so a failed write never leaves it half written.
@@ -978,14 +1038,17 @@ fn replace_by_rename(
 #[cfg(target_os = "linux")]
 fn keep_backup(path: &Path, old: &[u8]) -> Result<std::path::PathBuf> {
     use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     for n in 0..100 {
         let backup = match n {
             0 => path.with_file_name("hosts.mise-bak"),
             n => path.with_file_name(format!("hosts.mise-bak.{n}")),
         };
+        // readable by root only, as the temporary file below is: /etc/hosts may be restricted
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&backup)
         {
             Ok(mut file) => {
@@ -1192,6 +1255,54 @@ mod tests {
     }
 
     #[test]
+    fn only_compiled_zones_are_timezones() {
+        let dir = tempfile::tempdir().unwrap();
+        let zone = dir.path().join("UTC");
+        std::fs::write(&zone, b"TZif2\0\0\0").unwrap();
+        assert!(is_tzif(&zone));
+        let table = dir.path().join("zone.tab");
+        std::fs::write(&table, "# tz zone descriptions\n").unwrap();
+        assert!(!is_tzif(&table));
+        let short = dir.path().join("short");
+        std::fs::write(&short, "TZ").unwrap();
+        assert!(!is_tzif(&short));
+        assert!(!is_tzif(&dir.path().join("missing")));
+    }
+
+    #[test]
+    fn the_systemsetup_listing_is_one_zone_per_line() {
+        let listing = "Time Zones:\n Africa/Abidjan\n GMT\n Pacific/Chatham\n";
+        assert!(lists_zone(listing, "GMT"));
+        assert!(lists_zone(listing, "Pacific/Chatham"));
+        assert!(!lists_zone(listing, "UTC"));
+        assert!(!lists_zone(listing, "Pacific"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn localtime_is_relinked_in_one_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let zones = dir.path().join("zoneinfo");
+        std::fs::create_dir_all(zones.join("Pacific")).unwrap();
+        std::fs::write(zones.join("UTC"), "utc").unwrap();
+        std::fs::write(zones.join("Pacific/Chatham"), "chatham").unwrap();
+        let localtime = dir.path().join("localtime");
+        std::os::unix::fs::symlink(zones.join("Pacific/Chatham"), &localtime).unwrap();
+
+        link_localtime(&localtime, &zones.join("UTC")).unwrap();
+        assert_eq!(std::fs::read_link(&localtime).unwrap(), zones.join("UTC"));
+        assert_eq!(
+            zone_from_link(&std::fs::read_link(&localtime).unwrap()).as_deref(),
+            Some("UTC")
+        );
+        // nothing is left beside it
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        // a zone with no file is refused and the link stays
+        assert!(link_localtime(&localtime, &zones.join("Nowhere")).is_err());
+        assert_eq!(std::fs::read_link(&localtime).unwrap(), zones.join("UTC"));
+    }
+
+    #[test]
     fn changed_settings_keep_only_the_changed_keys() {
         let changed = vec![KeyStatus {
             key: "timezone",
@@ -1264,6 +1375,12 @@ mod tests {
         std::fs::write(dir.path().join("hosts.mise-bak"), "original\n").unwrap();
         let backup = keep_backup(&hosts, b"current\n").unwrap();
         assert_eq!(backup, dir.path().join("hosts.mise-bak.1"));
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(
+                &std::fs::metadata(&backup).unwrap().permissions()
+            ) & 0o777,
+            0o600
+        );
         assert_eq!(std::fs::read_to_string(backup).unwrap(), "current\n");
         assert_eq!(
             std::fs::read_to_string(dir.path().join("hosts.mise-bak")).unwrap(),
