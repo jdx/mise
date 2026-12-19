@@ -1517,9 +1517,13 @@ end
         mise_util::file::write(&shim, SHIM_RB)?;
         mise_util::file::write(
             &formula_rb,
-            "class Example < Formula\n  option \"with-fancy\"\n  uses_from_macos \"zlib\" => :recommended\n  uses_from_macos \"bzip2\", { since: :catalina }\n  uses_from_macos \"expat\", since: :catalina\n  FANCY = build.with?(\"fancy\")\n  ZLIB = build.with?(\"zlib\")\n  def install\n    (prefix/\"fancy\").write(FANCY.to_s)\n    (prefix/\"zlib\").write(ZLIB.to_s)\n  end\nend\n",
+            "class Example < Formula\n  option \"with-fancy\"\n  depends_on \"python@3.12\" => :optional\n  uses_from_macos \"zlib\" => :recommended\n  uses_from_macos \"bzip2\", { since: :catalina }\n  uses_from_macos \"expat\", since: :catalina\n  FANCY = build.with?(\"fancy\")\n  ZLIB = build.with?(\"zlib\")\n  def install\n    (prefix/\"fancy\").write(FANCY.to_s)\n    (prefix/\"zlib\").write(ZLIB.to_s)\n    (prefix/\"declared\").write(self.class.declared_dependency_names.join(\",\"))\n  end\nend\n",
         )?;
-        for (options, expected) in [("", "false"), ("with-fancy", "true")] {
+        for (options, expected) in [
+            ("", "false"),
+            ("with-fancy", "true"),
+            ("with-python@3.12", "false"),
+        ] {
             let output = std::process::Command::new(&ruby)
                 .arg(&shim)
                 .current_dir(&buildpath)
@@ -1541,6 +1545,14 @@ end
             let got =
                 mise_util::file::read_to_string(tmp.path().join("Cellar/example/1.0.0/fancy"))?;
             assert_eq!(got, expected, "options: {options:?}");
+            // an unselected optional dependency does not steer the python helpers
+            let declared =
+                mise_util::file::read_to_string(tmp.path().join("Cellar/example/1.0.0/declared"))?;
+            assert_eq!(
+                declared.contains("python@3.12"),
+                options == "with-python@3.12",
+                "{declared}"
+            );
             // a recommended `uses_from_macos` is default-on on Linux only
             let zlib =
                 mise_util::file::read_to_string(tmp.path().join("Cellar/example/1.0.0/zlib"))?;

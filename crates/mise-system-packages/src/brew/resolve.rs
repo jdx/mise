@@ -86,6 +86,24 @@ fn configured_options<'a>(
     Ok(found)
 }
 
+/// The options the config names for `key`, as it is spelled in the queue: a
+/// tap formula's tap evaluates its definition with them selected. An alias or
+/// old name can hide the formula's own options here; those are caught once the
+/// formula is fetched, by `configured_options`.
+fn options_for_key(
+    key: &FormulaKey,
+    formula_options: &BTreeMap<String, Vec<String>>,
+) -> Vec<String> {
+    let full = match &key.tap_name {
+        Some(tap) if api::split_tap_name(&key.name).is_none() => format!("{tap}/{}", key.name),
+        _ => key.name.clone(),
+    };
+    let mut options = formula_options.get(&full).cloned().unwrap_or_default();
+    options.sort();
+    options.dedup();
+    options
+}
+
 fn accept_resolved_alias_failures(
     failed: Vec<(FormulaKey, bool, Report)>,
     canonical: &HashMap<FormulaKey, FormulaKey>,
@@ -297,7 +315,9 @@ async fn resolve_closure(
             .into_iter()
             .enumerate()
             .map(|(index, (key, requested))| async move {
-                let result = fetch_validated_formula(&key, requested, provision_ruby).await;
+                let options = options_for_key(&key, formula_options);
+                let result =
+                    fetch_validated_formula(&key, requested, provision_ruby, &options).await;
                 (index, key, requested, result)
             })
             .collect();
@@ -329,7 +349,7 @@ async fn resolve_closure(
                 effective_tap_name.clone(),
                 effective_tap_url.clone(),
             );
-            canonical.insert(key, canonical_key.clone());
+            canonical.insert(key.clone(), canonical_key.clone());
             canonical.insert(canonical_key.clone(), canonical_key.clone());
             for alias in &formula.aliases {
                 canonical.insert(
@@ -359,6 +379,23 @@ async fn resolve_closure(
                 // before the dependencies are read: options mean a source
                 // build, which needs the build dependencies
                 if let Some(options) = configured_options(&formula, formula_options)? {
+                    // A tap definition was evaluated with the options the key
+                    // spelled; one reached by another of its names is evaluated
+                    // again with the formula's own, so its option-gated
+                    // dependencies match what the build sees.
+                    let mut wanted = options.clone();
+                    wanted.sort();
+                    wanted.dedup();
+                    if formula.from_tap_source && wanted != options_for_key(&key, formula_options) {
+                        let (again, _, _) =
+                            fetch_validated_formula(&key, requested, provision_ruby, &wanted)
+                                .await?;
+                        let selected_tap = formula.tap.clone();
+                        formula = again;
+                        if formula.tap.is_none() {
+                            formula.tap = selected_tap;
+                        }
+                    }
                     formula.select_options(options)?;
                 }
                 let tag = dep_tag(&formula, &host_tag);
@@ -461,8 +498,9 @@ async fn fetch_validated_formula(
     key: &FormulaKey,
     requested: bool,
     provision_ruby: bool,
+    options: &[String],
 ) -> Result<(Formula, Option<String>, Option<String>)> {
-    let resolved = fetch_formula_with_fallback(key, requested, provision_ruby).await?;
+    let resolved = fetch_formula_with_fallback(key, requested, provision_ruby, options).await?;
     validate_formula_identity(&resolved.0)?;
     Ok(resolved)
 }
@@ -471,6 +509,7 @@ async fn fetch_formula_with_fallback(
     key: &FormulaKey,
     requested: bool,
     provision_ruby: bool,
+    options: &[String],
 ) -> Result<(Formula, Option<String>, Option<String>)> {
     if !requested && key.tap_name.is_some() && api::split_tap_name(&key.name).is_none() {
         // Exact names, and aliases the bulk index on disk already knows
@@ -493,6 +532,7 @@ async fn fetch_formula_with_fallback(
         key.tap_name.as_deref(),
         key.tap_url.as_deref(),
         provision_ruby,
+        options,
     )
     .await
     {
@@ -841,5 +881,35 @@ mod tests {
             ("acme/tools/gadget", "with-docs"),
         ]);
         assert!(configured_options(&formula, &conflicting).is_err());
+    }
+
+    /// A tap definition is first evaluated with the options its queue key
+    /// spells: the tapped name, or the fully qualified one, never a core name.
+    #[test]
+    fn options_for_key_reads_the_spelled_name() {
+        let options: BTreeMap<String, Vec<String>> = [
+            ("acme/tools/widget", vec!["with-b", "with-a", "with-a"]),
+            ("jq", vec!["with-core"]),
+        ]
+        .into_iter()
+        .map(|(key, options)| {
+            (
+                key.to_string(),
+                options.into_iter().map(String::from).collect(),
+            )
+        })
+        .collect();
+        let tapped = |name: &str| FormulaKey::new(name.into(), Some("acme/tools".into()), None);
+        assert_eq!(
+            options_for_key(&tapped("widget"), &options),
+            ["with-a", "with-b"]
+        );
+        assert_eq!(
+            options_for_key(&tapped("acme/tools/widget"), &options),
+            ["with-a", "with-b"]
+        );
+        assert!(options_for_key(&tapped("other"), &options).is_empty());
+        let core = FormulaKey::new("jq".into(), None, None);
+        assert_eq!(options_for_key(&core, &options), ["with-core"]);
     }
 }
