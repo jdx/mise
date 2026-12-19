@@ -6212,9 +6212,9 @@ cmd nix subcommand_required=#true help="[experimental] Manage the Nix store mise
     flag "-h --help" help="Print help" action=help builtin=#true
     cmd store subcommand_required=#true help="[experimental] Check and repair objects in mise's Nix store" effect=read {
         flag "-h --help" help="Print help" action=help builtin=#true
-        cmd repair help="[experimental] Set aside a store object that no longer matches its signed hash" effect=destructive {
+        cmd repair help="[experimental] Set aside a damaged Nix store object" effect=destructive {
             long_help #"""
-[experimental] Set aside a store object that no longer matches its signed hash
+[experimental] Set aside a damaged Nix store object
 
 Tool installs hard-link files that relocation left unchanged from mise's
 Nix store, so editing an installed file can change the store object too.
