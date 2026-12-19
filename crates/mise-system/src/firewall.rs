@@ -850,10 +850,24 @@ fn apply_privileged(request: &FirewallRequest) -> Result<()> {
     validate_backend_request(request, backend)?;
     let effective = effective_request(request, state.as_ref());
     validate_effective_backend_request(request, &effective, backend)?;
+    // refuse an nftables apply that would fail before a switch removes the
+    // old backend's rules, so a refused switch leaves them in force
+    let nftables = (backend == FirewallBackend::Nftables
+        && request.state != FirewallState::Absent
+        && effective.state == FirewallState::Enabled)
+        .then(|| nftables_preflight(&effective, &request_digest(&effective, backend)?))
+        .transpose()?;
     if let Some(state) = &state
         && state.backend != backend
     {
-        remove_backend(state.backend, Removal::Switch)?;
+        // with `state = "absent"`, a unit that will not stop is an error
+        // rather than a warning, as for the backend named in the config
+        let removal = if request.state == FirewallState::Absent {
+            Removal::Absent
+        } else {
+            Removal::Switch
+        };
+        remove_backend(state.backend, removal)?;
         restore_boot_units(Path::new(ENABLED_UNIT_PATH), boot_unit(state.backend));
     }
     if request.state == FirewallState::Absent {
@@ -878,7 +892,7 @@ fn apply_privileged(request: &FirewallRequest) -> Result<()> {
     }
     let digest = request_digest(&effective, backend)?;
     match effective.state {
-        FirewallState::Enabled => apply_backend(backend, &effective, &digest)?,
+        FirewallState::Enabled => apply_backend(backend, &effective, &digest, nftables)?,
         FirewallState::Disabled => disable_backend(backend)?,
         FirewallState::Absent => unreachable!(),
     }
@@ -957,6 +971,16 @@ fn nftables_leftover() -> bool {
     Path::new(NFT_UNIT_PATH).exists()
         || Path::new(NFT_RULES_PATH).exists()
         || managed_backend_present(FirewallBackend::Nftables)
+        || nftables_unit_running()
+}
+
+/// Whether mise's nftables unit is still active, which it stays after its
+/// file is deleted until something stops it.
+fn nftables_unit_running() -> bool {
+    // `boot_unit_state` reports a unit whose file is gone as not installed
+    systemd_booted()
+        && command_output("systemctl", &["is-active", "--quiet", "--", NFT_UNIT])
+            .is_ok_and(|output| output.status.success())
 }
 
 fn effective_request(
@@ -1237,9 +1261,17 @@ fn fingerprint(body: &[u8]) -> String {
     hex::encode(Sha256::digest(body))
 }
 
-fn apply_backend(backend: FirewallBackend, request: &FirewallRequest, digest: &str) -> Result<()> {
+fn apply_backend(
+    backend: FirewallBackend,
+    request: &FirewallRequest,
+    digest: &str,
+    nftables: Option<NftablesPlan>,
+) -> Result<()> {
     match backend {
-        FirewallBackend::Nftables => apply_nftables(request, digest),
+        FirewallBackend::Nftables => apply_nftables(match nftables {
+            Some(plan) => plan,
+            None => nftables_preflight(request, digest)?,
+        }),
         FirewallBackend::Firewalld => apply_firewalld(request, digest),
         FirewallBackend::Ufw => apply_ufw(request),
         FirewallBackend::Auto => unreachable!(),
@@ -1290,17 +1322,38 @@ fn disable_backend(backend: FirewallBackend) -> Result<()> {
 /// the unit afterwards, or starting it, loads the published file last, so a
 /// reload that read the old file in between cannot outlast the apply; it swaps
 /// the table for an identical one without a gap.
-fn apply_nftables(request: &FirewallRequest, digest: &str) -> Result<()> {
+/// What an nftables apply needs, checked before anything changes.
+struct NftablesPlan {
+    nft: PathBuf,
+    systemctl: PathBuf,
+    rules: String,
+}
+
+/// Finds `nft` and `systemctl`, refuses a masked boot unit, and checks the
+/// rules with `nft -c`, all without changing anything.
+fn nftables_preflight(request: &FirewallRequest, digest: &str) -> Result<NftablesPlan> {
     let nft = mise_util::file::which("nft").ok_or_else(|| eyre!("nft not found"))?;
     let systemctl = mise_util::file::which("systemctl")
         .ok_or_else(|| eyre!("nftables persistence requires systemctl"))?;
-    // writing the unit file would replace a mask's link to /dev/null, so
-    // refuse before anything changes
+    // writing the unit file would replace a mask's link to /dev/null
     if boot_unit_state(FirewallBackend::Nftables).is_some_and(|unit| unit.enabled == "masked") {
         bail!("{NFT_UNIT} is masked; run `systemctl unmask {NFT_UNIT}` before applying");
     }
     let rules = render_nftables(request, digest);
     run_with_stdin(&nft, &["-c", "-f", "-"], rules.as_bytes())?;
+    Ok(NftablesPlan {
+        nft,
+        systemctl,
+        rules,
+    })
+}
+
+fn apply_nftables(plan: NftablesPlan) -> Result<()> {
+    let NftablesPlan {
+        nft,
+        systemctl,
+        rules,
+    } = plan;
     run_with_stdin(&nft, &["-f", "-"], rules.as_bytes())?;
     write_atomic(Path::new(NFT_RULES_PATH), rules.as_bytes(), 0o600)?;
     let unit = render_nftables_unit(&nft);
@@ -1323,7 +1376,7 @@ fn remove_nftables(removal: Removal) -> Result<()> {
     }
     // stopping the unit leaves it inactive to match
     let stopped = match mise_util::file::which("systemctl") {
-        Some(systemctl) if Path::new(NFT_UNIT_PATH).exists() => {
+        Some(systemctl) if Path::new(NFT_UNIT_PATH).exists() || nftables_unit_running() => {
             run(&systemctl, &["disable", "--now", NFT_UNIT])
         }
         _ => Ok(()),

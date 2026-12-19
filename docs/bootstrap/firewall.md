@@ -123,13 +123,17 @@ enabled`. A unit that is stopped or would not start at boot counts as drift,
 and the next apply fixes it. Only `enabled` counts as starting at boot:
 `enabled-runtime` ends at the next reboot, so an apply enables the unit for
 good. A masked unit also counts as drift, and the apply fails to enable it
-rather than skipping it; unmask it with `systemctl unmask`. With
+rather than skipping it; unmask it with `systemctl unmask`. A masked
+`mise-bootstrap-firewall.service`, or nftables rules that `nft -c` rejects,
+stops a switch to nftables before it removes the old backend's rules. With
 `state = "absent"`, a `mise-bootstrap-firewall.service`, rules file or table
 that an earlier apply left behind is disabled and deleted, whichever backend is
 in use now, so it cannot load the rules again at boot. When the old backend's
 rules are gone but its unit cannot be stopped, a switch to another backend
 still goes ahead once the unit and rules files are deleted, and warns;
-`state = "absent"` reports the failure instead. If the
+`state = "absent"` reports the failure instead, whichever backend it names,
+and the next apply stops the unit, which stays active after its file is
+deleted. If the
 table cannot be deleted, the apply stops before it touches the unit or its
 files, so the old rules stay in force now and at boot.
 
