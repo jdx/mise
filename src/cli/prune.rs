@@ -299,6 +299,9 @@ async fn delete(
         }
     }
 
+    for (backend, tv) in &confirmed {
+        backend.check_install_resources(tv)?;
+    }
     let uninstalling = confirmed
         .iter()
         .map(|(_, tv)| UninstalledToolInfo::from(tv))

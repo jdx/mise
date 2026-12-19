@@ -2023,6 +2023,13 @@ impl Upgrade {
                 );
             }
 
+            immediate.retain(|tv| {
+                if let Err(err) = tv.backend().and_then(|backend| backend.check_install_resources(tv)) {
+                    warn!("Failed to uninstall old version of {tv}: {err:#}");
+                    return false;
+                }
+                true
+            });
             if !immediate.is_empty() {
                 let mut progress = removal_progress(
                     &mpr,

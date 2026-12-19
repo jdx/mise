@@ -194,6 +194,13 @@ impl Uninstall {
             }
         }
 
+        // Do not run batch teardown for a private copy we cannot remove.
+        // Removal checks again under the install lock after the hook.
+        if !self.is_dry_run() {
+            for (plugin, tv) in &to_remove {
+                plugin.check_install_resources(tv)?;
+            }
+        }
         let uninstalling = to_remove
             .iter()
             .map(|(_, tv)| UninstalledToolInfo::from(tv))

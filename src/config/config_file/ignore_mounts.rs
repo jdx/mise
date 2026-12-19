@@ -7,7 +7,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
@@ -186,68 +185,13 @@ fn names(path: &Path) -> impl Iterator<Item = OsString> + '_ {
     })
 }
 
-/// One line of `/proc/self/mountinfo`.
-struct MountLine<'a> {
-    id: &'a [u8],
-    parent: &'a [u8],
-    mount_point: PathBuf,
-    fstype: &'a OsStr,
-}
-
-/// The mounts listed in `/proc/self/mountinfo` that paths still lead to.
 fn parse_mounts(mountinfo: &[u8]) -> Mounts {
-    let lines: Vec<_> = mountinfo
-        .split(|b| *b == b'\n')
-        .filter_map(|line| {
-            let mut fields = line.split(|b| *b == b' ');
-            let id = fields.next()?;
-            let parent = fields.next()?;
-            let mount_point = unescape(fields.nth(2)?);
-            // Optional fields end with a lone `-`, and the filesystem type follows it.
-            let fstype = fields.skip_while(|f| *f != b"-").nth(1)?;
-            Some(MountLine {
-                id,
-                parent,
-                mount_point,
-                fstype: OsStr::from_bytes(fstype),
-            })
-        })
-        .collect();
-    let by_id: HashMap<_, _> = lines.iter().map(|line| (line.id, line)).collect();
-    let mut children: HashMap<_, Vec<_>> = HashMap::new();
-    // The root of a namespace can name itself as its parent.
-    for line in lines.iter().filter(|line| line.id != line.parent) {
-        children.entry(line.parent).or_default().push(line);
-    }
     Mounts(
-        lines
-            .iter()
-            .filter(|line| !is_hidden(line, &by_id, &children))
-            .map(|line| (line.mount_point.clone(), kind(line.fstype)))
+        crate::linux_mounts::visible(mountinfo)
+            .into_iter()
+            .map(|line| (line.mount_point, kind(line.fstype)))
             .collect(),
     )
-}
-
-/// Whether another mount covers `line`: one made over it at the same point, or one made over a
-/// directory above it or above a mount it sits in.
-fn is_hidden(
-    line: &MountLine,
-    by_id: &HashMap<&[u8], &MountLine>,
-    children: &HashMap<&[u8], Vec<&MountLine>>,
-) -> bool {
-    let children_of = |id| children.get(id).into_iter().flatten();
-    if children_of(line.id).any(|over| over.mount_point == line.mount_point) {
-        return true;
-    }
-    std::iter::successors(Some(line), |line| by_id.get(line.parent).copied())
-        // The table is a tree, but do not loop forever on one that is not.
-        .take(by_id.len())
-        .any(|line| {
-            children_of(line.parent).any(|other| {
-                other.mount_point != line.mount_point
-                    && line.mount_point.starts_with(&other.mount_point)
-            })
-        })
 }
 
 /// `fuseblk`, a FUSE driver for a local disk such as ntfs-3g, counts as local.
@@ -258,30 +202,6 @@ fn kind(fstype: &OsStr) -> Kind {
         fstype if fstype.starts_with("fuse.") => Kind::Remote,
         _ => Kind::Local,
     }
-}
-
-/// The mount table writes space, tab, newline and backslash as `\` and three octal digits.
-fn unescape(field: &[u8]) -> PathBuf {
-    let mut bytes = Vec::with_capacity(field.len());
-    let mut rest = field;
-    while let Some((&first, tail)) = rest.split_first() {
-        let escaped = (first == b'\\')
-            .then(|| tail.get(..3))
-            .flatten()
-            .and_then(|digits| std::str::from_utf8(digits).ok())
-            .and_then(|digits| u8::from_str_radix(digits, 8).ok());
-        match escaped {
-            Some(byte) => {
-                bytes.push(byte);
-                rest = &tail[3..];
-            }
-            None => {
-                bytes.push(first);
-                rest = tail;
-            }
-        }
-    }
-    PathBuf::from(OsString::from_vec(bytes))
 }
 
 #[cfg(test)]

@@ -7183,6 +7183,7 @@ dependencies = [
  "mise-interactive-config",
  "mise-lsp",
  "mise-oci",
+ "mise-pkg",
  "mise-settings",
  "mise-system",
  "mise-tls",
@@ -7219,6 +7220,7 @@ dependencies = [
  "rmp-serde",
  "rops",
  "rust-embed",
+ "rustix 1.1.6",
  "same-file",
  "self-replace",
  "semver",
@@ -7242,6 +7244,7 @@ dependencies = [
  "test-log",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "toml 1.2.3+spec-1.1.0",
  "toml_edit 0.25.21+spec-1.1.0",
  "toml_writer",
@@ -7460,6 +7463,121 @@ dependencies = [
  "tokio-util",
  "url",
  "walkdir 3.1.1",
+ "zstd",
+]
+
+[[package]]
+name = "mise-pkg"
+version = "0.0.2"
+source = "git+https://github.com/jdx/mise-pkg?rev=dee1a1899d2de0100eaa8457196d71141c030c92#dee1a1899d2de0100eaa8457196d71141c030c92"
+dependencies = [
+ "getrandom 0.4.4",
+ "mise-pkg-brew",
+ "mise-pkg-conda",
+ "mise-pkg-core",
+ "mise-pkg-env",
+ "mise-pkg-index",
+ "mise-pkg-relocate",
+ "mise-pkg-store",
+ "rattler_conda_types",
+ "rustix 1.1.6",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "mise-pkg-brew"
+version = "0.0.2"
+source = "git+https://github.com/jdx/mise-pkg?rev=dee1a1899d2de0100eaa8457196d71141c030c92#dee1a1899d2de0100eaa8457196d71141c030c92"
+dependencies = [
+ "flate2",
+ "hex",
+ "mise-pkg-core",
+ "object 0.41.1",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+]
+
+[[package]]
+name = "mise-pkg-conda"
+version = "0.0.2"
+source = "git+https://github.com/jdx/mise-pkg?rev=dee1a1899d2de0100eaa8457196d71141c030c92#dee1a1899d2de0100eaa8457196d71141c030c92"
+dependencies = [
+ "bzip2",
+ "hex",
+ "mise-pkg-core",
+ "rattler_conda_types",
+ "rattler_solve",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zip",
+ "zstd",
+]
+
+[[package]]
+name = "mise-pkg-core"
+version = "0.0.2"
+source = "git+https://github.com/jdx/mise-pkg?rev=dee1a1899d2de0100eaa8457196d71141c030c92#dee1a1899d2de0100eaa8457196d71141c030c92"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "mise-pkg-env"
+version = "0.0.2"
+source = "git+https://github.com/jdx/mise-pkg?rev=dee1a1899d2de0100eaa8457196d71141c030c92#dee1a1899d2de0100eaa8457196d71141c030c92"
+dependencies = [
+ "mise-pkg-core",
+]
+
+[[package]]
+name = "mise-pkg-index"
+version = "0.0.2"
+source = "git+https://github.com/jdx/mise-pkg?rev=dee1a1899d2de0100eaa8457196d71141c030c92#dee1a1899d2de0100eaa8457196d71141c030c92"
+dependencies = [
+ "ed25519-dalek 3.0.0",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "mise-pkg-relocate"
+version = "0.0.2"
+source = "git+https://github.com/jdx/mise-pkg?rev=dee1a1899d2de0100eaa8457196d71141c030c92#dee1a1899d2de0100eaa8457196d71141c030c92"
+dependencies = [
+ "data-encoding",
+ "memchr",
+ "object 0.41.1",
+ "rustix 1.1.6",
+ "sha2 0.11.3",
+]
+
+[[package]]
+name = "mise-pkg-store"
+version = "0.0.2"
+source = "git+https://github.com/jdx/mise-pkg?rev=dee1a1899d2de0100eaa8457196d71141c030c92#dee1a1899d2de0100eaa8457196d71141c030c92"
+dependencies = [
+ "base64 0.23.1",
+ "ed25519-dalek 3.0.0",
+ "flate2",
+ "lzma-rust2 0.26.1",
+ "rustix 1.1.6",
+ "sha2 0.11.3",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
  "zstd",
 ]
 
@@ -9707,6 +9825,7 @@ dependencies = [
  "rattler_digest",
  "rattler_macros",
  "rattler_redaction",
+ "rayon",
  "regex",
  "serde",
  "serde-untagged",

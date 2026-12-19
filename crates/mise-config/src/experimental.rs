@@ -64,6 +64,8 @@ experimental! {
     SECRETS = "mise secrets", revisit "2027.12.0";
     /// `[skills]`.
     SKILLS = "declared skills", revisit "2027.12.0";
+    /// Tools of the `nix:` backend.
+    NIX = "the nix backend", revisit "2027.12.0";
     /// Tools of the `spinel:` backend.
     SPINEL = "the spinel backend", revisit "2027.12.0";
     /// A task's `cache` and `[task_config].cache`.

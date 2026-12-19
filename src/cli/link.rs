@@ -54,6 +54,9 @@ impl Link {
         };
         let config = Config::get().await?;
         let backend = tvr.backend()?;
+        if backend.get_type() == backend::backend_type::BackendType::Nix {
+            bail!("mise link does not support catalog-managed Nix installations");
+        }
         let version_pathname = match tvr {
             ToolRequest::Version { version, .. } => {
                 let resolved_alias = config.resolve_alias(&backend, version).await?;
