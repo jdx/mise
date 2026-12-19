@@ -244,6 +244,8 @@ pub(crate) async fn hand_over(
     let mut staging = None;
     let grant = first_run_grant::content(user);
     let mut granted = false;
+    // the grant step wrote its file, rather than refusing to replace one
+    let mut installed = false;
     let mut is_root = true;
     let result = interruptible(async {
         let path = session
@@ -359,6 +361,7 @@ pub(crate) async fn hand_over(
                     initial.destination()
                 ))
             })?;
+        installed = true;
         if let Err(error) = verify.output_async(&["sh", "-c", SUDO_CHECK_SCRIPT]).await {
             bail!(
                 "{user} still cannot sudo after mise added {GRANT_PATH} (does the host's sudoers read /etc/sudoers.d?), so the run did not start; {} can still log in\n{error:#}",
@@ -375,18 +378,18 @@ pub(crate) async fn hand_over(
     let result = finish_session(&session, staging.as_deref(), options.keep_staging, result).await;
     if granted && result.is_err() {
         // nothing has changed sshd yet, so the initial user still logs in.
-        // A file that is not the grant is one the grant step refused to
-        // replace, so there is nothing of this run's to remove
-        let removed = session
-            .output_async(&elevated(
-                is_root,
-                &["sh", "-c", REVOKE_SCRIPT, "sh", GRANT_PATH, &grant, "ours"],
-            ))
-            .await;
+        // Before the grant was written, a file that is not the grant is one
+        // the grant step refused to replace: nothing of this run's to remove.
+        // After, a changed file is kept and reported
+        let mut argv = vec!["sh", "-c", REVOKE_SCRIPT, "sh", GRANT_PATH, &grant];
+        if !installed {
+            argv.push("ours");
+        }
+        let removed = session.output_async(&elevated(is_root, &argv)).await;
         session.close().await;
         if let Err(error) = removed {
             warn!(
-                "{}: could not remove {GRANT_PATH}, which lets {user} sudo without a password; the next `mise bootstrap` there removes it, or remove it by hand: {error:#}",
+                "{}: could not remove the grant this run wrote at {GRANT_PATH}; check that file by hand (the next `mise bootstrap` there removes it if it is still mise's grant): {error:#}",
                 host.name
             );
         }

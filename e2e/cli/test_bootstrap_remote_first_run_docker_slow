@@ -151,7 +151,7 @@ assert_succeed "$ssh_to root true"
 # A sudoers file someone else put at the grant's path is never replaced: the
 # run stops before it, and root can still log in.
 plant "root ALL=(ALL) ALL"
-assert_fail_contains "mise bootstrap remote box --initial-user root --yes" "/etc/sudoers.d/mise-first-run already exists and is not mise's"
+assert_fail_contains "mise bootstrap remote box --initial-user root --yes" "/etc/sudoers.d/mise-first-run already exists and does not let ops sudo; mise leaves it alone"
 assert "docker exec $name cat /etc/sudoers.d/mise-first-run" "root ALL=(ALL) ALL"
 assert_succeed "$ssh_to root true"
 docker exec "$name" rm /etc/sudoers.d/mise-first-run

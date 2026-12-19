@@ -139,8 +139,9 @@ fn read(prompt: bool) -> Result<String> {
 /// Removes the file `$1` when it holds exactly `$2`, the grant mise wrote,
 /// and refuses (exit 3) to remove anything else; with `$3` set to `ours`,
 /// anything else is left without an error, for a grant that may never have
-/// been written. Run as root; the check and the removal are one step, so a file put there
-/// after mise looked is never removed unchecked.
+/// been written. Run as root. It checks the content just before removing
+/// the file, which narrows the window but does not close it: a root process
+/// that replaces the file between the two could still lose its file.
 pub(crate) const REMOVE_SCRIPT: &str = r#"f=$1
 test -e "$f" || exit 0
 current=$(cat -- "$f" && echo x) || exit 1
