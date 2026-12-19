@@ -303,14 +303,13 @@ impl BrewManager {
         // installed. A prefix that is not set up yet has nothing to wait for.
         // A receipt that records a moved formula's new tap is written under
         // the same lock, in a prefix that passed the ownership checks.
-        let to_pour = if !opts.dry_run && prefix::can_commit() {
+        let commit_ready = !opts.dry_run && prefix::can_commit();
+        let to_pour = if commit_ready {
             mise_util::file::run_blocking(|| {
                 let _lock = pour::commit_lock(&QuietReport::new())?;
                 pour::recover_set_aside_kegs()?;
                 let to_pour = formulae_to_pour(&closure, pour::keg_installed)?;
-                for (name, tap) in kegs_to_retap(&closure, &to_pour, pour::linked_tap) {
-                    pour::retap_linked(name, tap)?;
-                }
+                retap_moved_kegs(&closure, &to_pour)?;
                 Ok::<_, eyre::Report>(to_pour)
             })?
         } else {
@@ -322,7 +321,11 @@ impl BrewManager {
             }
             to_pour
         };
-        if to_pour.is_empty() {
+        // A prefix not ready for that yet gets the new taps once it is set up.
+        let retap_after_setup = !opts.dry_run
+            && !commit_ready
+            && !kegs_to_retap(&closure, &to_pour, pour::linked_tap).is_empty();
+        if to_pour.is_empty() && !retap_after_setup {
             if unplanned.is_empty() {
                 info!("brew: all formulae already poured");
             }
@@ -382,6 +385,15 @@ impl BrewManager {
             );
         }
         prefix::bootstrap(false)?;
+        if retap_after_setup {
+            mise_util::file::run_blocking(|| {
+                let _lock = pour::commit_lock(&QuietReport::new())?;
+                retap_moved_kegs(&closure, &to_pour)
+            })?;
+            if to_pour.is_empty() {
+                return Ok(());
+            }
+        }
         prefix::setup_linux_runtime()?;
         if !source_builds.is_empty() {
             info!(
@@ -792,6 +804,19 @@ fn moved_request<'a>(rf: &resolve::ResolvedFormula, roots: &'a [String]) -> Opti
                 .any(|from| resolve::tap_spelling(from) == root)
         })
         .map(String::as_str)
+}
+
+/// Record the new tap of each moved formula whose linked keg the old tap
+/// installed. The caller holds the commit lock, in a prefix that passed the
+/// ownership checks.
+fn retap_moved_kegs(
+    closure: &[resolve::ResolvedFormula],
+    to_pour: &[resolve::ResolvedFormula],
+) -> Result<()> {
+    for (name, tap) in kegs_to_retap(closure, to_pour, pour::linked_tap) {
+        pour::retap_linked(name, tap)?;
+    }
+    Ok(())
 }
 
 /// The moved formulae in `closure` whose linked keg is the version the new
