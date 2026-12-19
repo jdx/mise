@@ -788,15 +788,6 @@ Run the language server for mise config files over stdin/stdout
 \fBmcp\fR
 Run the Model Context Protocol server over stdin/stdout
 .TP
-\fBnix\fR
-[experimental] Manage the Nix store mise keeps for Nix tools
-.TP
-\fBnix store\fR
-[experimental] Check and repair objects in mise's Nix store
-.TP
-\fBnix store repair\fR
-[experimental] Set aside a store object that no longer matches its signed hash
-.TP
 \fBoci\fR
 [experimental] Build, push, and run OCI images of a project's tools
 .TP
@@ -7246,8 +7237,9 @@ Print help
 .SH "MISE FLAKE BUILD"
 [experimental] Build a local flake package using the signed Nix cache
 
-Like Nix, mise installs what the signed cache has and, on Linux, builds the
-rest in Bubblewrap with no network, credentials or home directory. It lists
+Like Nix, mise installs what the signed cache has and builds the rest in a
+sandbox with no network, credentials or home directory: Bubblewrap on
+Linux, Seatbelt on macOS. It lists
 what it will download and build first. Uncached fixed outputs, such as
 source tarballs, are downloaded over HTTPS and checked against their pinned
 hashes. Use \-\-no\-build or nix.local_builds = false to only substitute.
@@ -7276,7 +7268,7 @@ Select one output instead of the package’s default output
 Only use the signed cache: fail, naming what is missing, instead of building it. Same as nix.local_builds = false or Nix's \-\-max\-jobs 0
 .TP
 \fB\-\-allow\-shallow\-git\fR \fI<PIN>\fR
-On Linux, allow local builds to use one independently verified shallow Git tree. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay.
+Allow local builds to use one independently verified shallow Git tree. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay.
 .TP
 \fB\-\-public\-go\-module\fR \fI<MODULE@VERSION>\fR
 For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing \-\-go\-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. No redirects or fallback to Go or Git.
@@ -7324,14 +7316,14 @@ a mise environment, and its locked [packages] are added only with
 never use the flake. mise.lock and flake.lock are separate, and updating
 one never rewrites the other.
 
-Like nix develop, mise installs the inputs the signed cache has and, on
-Linux, builds the rest in Bubblewrap with no network, credentials or home
-directory. The shell derivation itself is never built. mise lists what it
-will download and build first. Uncached fixed outputs, such as source
-tarballs, are downloaded over HTTPS and checked against their pinned
-hashes. Later runs, including offline, verify and reuse the result. Use
-\-\-no\-build or nix.local_builds = false to only substitute: a missing input
-then fails and is named.
+Like nix develop, mise installs the inputs the signed cache has and builds
+the rest in a sandbox with no network, credentials or home directory:
+Bubblewrap on Linux, Seatbelt on macOS. The shell derivation itself is
+never built. mise lists what it will download and build first. Uncached
+fixed outputs, such as source tarballs, are downloaded over HTTPS and
+checked against their pinned hashes. Later runs, including offline,
+verify and reuse the result. Use \-\-no\-build or nix.local_builds = false to
+only substitute: a missing input then fails and is named.
 
 On Linux, \-\-shell\-hook runs the flake's shellHook as Bash code after setup.
 Review it first. It can read project files and stdin, change the
@@ -7489,8 +7481,8 @@ mise flake resolve '.#ci' \-\-dev\-shell \-\-json
 .SH "MISE FLAKE RUN"
 [experimental] Run a trusted local flake app
 
-Like mise flake build, installs what the signed Nix cache has and on Linux
-builds a missing app in Bubblewrap, unless \-\-no\-build is given. Review the
+Like mise flake build, installs what the signed Nix cache has and builds a
+missing app in the sandbox, unless \-\-no\-build is given. Review the
 program first. By default the app runs with your permissions in the current
 directory. No shell hooks run. Repeat the approvals for offline use.
 
@@ -7523,7 +7515,7 @@ Allow one generated input during evaluation on Linux. Review the generator first
 Only use the signed cache: fail, naming what is missing, instead of building it. Same as nix.local_builds = false or Nix's \-\-max\-jobs 0
 .TP
 \fB\-\-allow\-shallow\-git\fR \fI<PIN>\fR
-On Linux, allow local builds to use one independently verified shallow Git tree. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay.
+Allow local builds to use one independently verified shallow Git tree. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay.
 .TP
 \fB\-\-public\-go\-module\fR \fI<MODULE@VERSION>\fR
 For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing \-\-go\-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. No redirects or fallback to Go or Git.
@@ -9190,50 +9182,6 @@ Serve a project from another directory, as an MCP client config does
 .RS 4
 mise \-\-cd /path/to/project mcp
 .RE
-.SH "MISE NIX"
-[experimental] Manage the Nix store mise keeps for Nix tools
-.PP
-\fBUsage:\fR mise nix [OPTIONS] <COMMAND>
-.PP
-\fBOptions:\fR
-.PP
-.TP
-\fB\-h, \-\-help\fR
-Print help
-.SH "MISE NIX STORE"
-[experimental] Check and repair objects in mise's Nix store
-.PP
-\fBUsage:\fR mise nix store [OPTIONS] <COMMAND>
-.PP
-\fBOptions:\fR
-.PP
-.TP
-\fB\-h, \-\-help\fR
-Print help
-.SH "MISE NIX STORE REPAIR"
-[experimental] Set aside a store object that no longer matches its signed hash
-
-Tool installs hard\-link files that relocation left unchanged from mise's
-Nix store, so editing an installed file can change the store object too.
-mise then refuses the object and names this command. It moves the
-damaged object out of the store and lists the installs that still share
-its files. Reinstall those with `mise install \-\-force`.
-
-Stop other mise commands first: repair waits for no install or flake
-workload and fails while one holds the store.
-.PP
-\fBUsage:\fR mise nix store repair [OPTIONS] <PATH>
-.PP
-\fBOptions:\fR
-.PP
-.TP
-\fB\-h, \-\-help\fR
-Print help
-\fBArguments:\fR
-.PP
-.TP
-\fB<PATH>\fR
-The store path from the error, as /nix/store/... or in mise's store
 .SH "MISE OCI"
 [experimental] Build, push, and run OCI images of a project's tools
 

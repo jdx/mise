@@ -10,8 +10,8 @@ description: "[experimental] Run a trusted local flake app"
 
 [experimental] Run a trusted local flake app
 
-Like mise flake build, installs what the signed Nix cache has and on Linux
-builds a missing app in Bubblewrap, unless --no-build is given. Review the
+Like mise flake build, installs what the signed Nix cache has and builds a
+missing app in the sandbox, unless --no-build is given. Review the
 program first. By default the app runs with your permissions in the current
 directory. No shell hooks run. Repeat the approvals for offline use.
 
@@ -37,7 +37,7 @@ A sandbox error stops the command without retrying it on the host.
 - **`--large-eval`** — Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply.
 - **`--build-import <DRV^OUTPUT>`** — Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
 - **`--no-build`** — Only use the signed cache: fail, naming what is missing, instead of building it. Same as nix.local_builds = false or Nix's --max-jobs 0
-- **`--allow-shallow-git <PIN>`** — On Linux, allow local builds to use one independently verified shallow Git tree. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay.
+- **`--allow-shallow-git <PIN>`** — Allow local builds to use one independently verified shallow Git tree. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay.
 - **`--public-go-module <MODULE@VERSION>`** — For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing --go-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. No redirects or fallback to Go or Git.
 - **`--public-go-sum <SHA256>`** — With --go-vendor, approve sending ALL module names and versions in the snapshot's root go.sum to proxy.golang.org, including go.mod-only entries. Never use this for private modules. First review every line of go.sum in the selected flake root. From that directory, run sha256sum go.sum and supply its 64 hex digits. Repeat that reviewed digest offline. Do not compute it inline or combine it with --public-go-module.
 - **`--go-vendor <DRV>`** — On Linux, allow vendoring only this exact /nix/store/...-go-modules.drv after a signed cache 404. Requires local builds, --go-toolchain and either --public-go-module for every version or --public-go-sum. Repeat all approvals for offline reuse.

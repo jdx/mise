@@ -10,8 +10,9 @@ description: "[experimental] Build a local flake package using the signed Nix ca
 
 [experimental] Build a local flake package using the signed Nix cache
 
-Like Nix, mise installs what the signed cache has and, on Linux, builds the
-rest in Bubblewrap with no network, credentials or home directory. It lists
+Like Nix, mise installs what the signed cache has and builds the rest in a
+sandbox with no network, credentials or home directory: Bubblewrap on
+Linux, Seatbelt on macOS. It lists
 what it will download and build first. Uncached fixed outputs, such as
 source tarballs, are downloaded over HTTPS and checked against their pinned
 hashes. Use --no-build or nix.local_builds = false to only substitute.
@@ -30,7 +31,7 @@ a trusted flake on Linux or macOS. No hooks or result links are used.
 - **`--build-import <DRV^OUTPUT>`** — Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
 - **`--output <NAME>`** — Select one output instead of the package’s default output
 - **`--no-build`** — Only use the signed cache: fail, naming what is missing, instead of building it. Same as nix.local_builds = false or Nix's --max-jobs 0
-- **`--allow-shallow-git <PIN>`** — On Linux, allow local builds to use one independently verified shallow Git tree. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay.
+- **`--allow-shallow-git <PIN>`** — Allow local builds to use one independently verified shallow Git tree. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay.
 - **`--public-go-module <MODULE@VERSION>`** — For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing --go-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. No redirects or fallback to Go or Git.
 - **`--public-go-sum <SHA256>`** — With --go-vendor, approve sending ALL module names and versions in the snapshot's root go.sum to proxy.golang.org, including go.mod-only entries. Never use this for private modules. First review every line of go.sum in the selected flake root. From that directory, run sha256sum go.sum and supply its 64 hex digits. Repeat that reviewed digest offline. Do not compute it inline or combine it with --public-go-module.
 - **`--go-vendor <DRV>`** — On Linux, allow vendoring only this exact /nix/store/...-go-modules.drv after a signed cache 404. Requires local builds, --go-toolchain and either --public-go-module for every version or --public-go-sum. Repeat all approvals for offline reuse.

@@ -4685,8 +4685,9 @@ cmd flake subcommand_required=#true help="[experimental] Inspect, build or run a
         long_help #"""
 [experimental] Build a local flake package using the signed Nix cache
 
-Like Nix, mise installs what the signed cache has and, on Linux, builds the
-rest in Bubblewrap with no network, credentials or home directory. It lists
+Like Nix, mise installs what the signed cache has and builds the rest in a
+sandbox with no network, credentials or home directory: Bubblewrap on
+Linux, Seatbelt on macOS. It lists
 what it will download and build first. Uncached fixed outputs, such as
 source tarballs, are downloaded over HTTPS and checked against their pinned
 hashes. Use --no-build or nix.local_builds = false to only substitute.
@@ -4705,7 +4706,7 @@ a trusted flake on Linux or macOS. No hooks or result links are used.
             arg <NAME>
         }
         flag --no-build help="Only use the signed cache: fail, naming what is missing, instead of building it. Same as nix.local_builds = false or Nix's --max-jobs 0"
-        flag --allow-shallow-git help="On Linux, allow local builds to use one independently verified shallow Git tree. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay." var=#true {
+        flag --allow-shallow-git help="Allow local builds to use one independently verified shallow Git tree. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay." var=#true {
             conflicts "--no-build" "--public-go-module" "--go-vendor" "--go-toolchain"
             arg <PIN>
         }
@@ -4741,14 +4742,14 @@ a mise environment, and its locked [packages] are added only with
 never use the flake. mise.lock and flake.lock are separate, and updating
 one never rewrites the other.
 
-Like nix develop, mise installs the inputs the signed cache has and, on
-Linux, builds the rest in Bubblewrap with no network, credentials or home
-directory. The shell derivation itself is never built. mise lists what it
-will download and build first. Uncached fixed outputs, such as source
-tarballs, are downloaded over HTTPS and checked against their pinned
-hashes. Later runs, including offline, verify and reuse the result. Use
---no-build or nix.local_builds = false to only substitute: a missing input
-then fails and is named.
+Like nix develop, mise installs the inputs the signed cache has and builds
+the rest in a sandbox with no network, credentials or home directory:
+Bubblewrap on Linux, Seatbelt on macOS. The shell derivation itself is
+never built. mise lists what it will download and build first. Uncached
+fixed outputs, such as source tarballs, are downloaded over HTTPS and
+checked against their pinned hashes. Later runs, including offline,
+verify and reuse the result. Use --no-build or nix.local_builds = false to
+only substitute: a missing input then fails and is named.
 
 On Linux, --shell-hook runs the flake's shellHook as Bash code after setup.
 Review it first. It can read project files and stdin, change the
@@ -4830,8 +4831,8 @@ Neither flake.lock nor mise.lock is written.
         long_help #"""
 [experimental] Run a trusted local flake app
 
-Like mise flake build, installs what the signed Nix cache has and on Linux
-builds a missing app in Bubblewrap, unless --no-build is given. Review the
+Like mise flake build, installs what the signed Nix cache has and builds a
+missing app in the sandbox, unless --no-build is given. Review the
 program first. By default the app runs with your permissions in the current
 directory. No shell hooks run. Repeat the approvals for offline use.
 
@@ -4854,7 +4855,7 @@ A sandbox error stops the command without retrying it on the host.
             arg <DRV^OUTPUT>
         }
         flag --no-build help="Only use the signed cache: fail, naming what is missing, instead of building it. Same as nix.local_builds = false or Nix's --max-jobs 0"
-        flag --allow-shallow-git help="On Linux, allow local builds to use one independently verified shallow Git tree. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay." var=#true {
+        flag --allow-shallow-git help="Allow local builds to use one independently verified shallow Git tree. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay." var=#true {
             conflicts "--no-build" "--public-go-module" "--go-vendor" "--go-toolchain"
             arg <PIN>
         }
