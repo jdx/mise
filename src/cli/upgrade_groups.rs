@@ -352,8 +352,12 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                             .get(provider)
                             .and_then(|urls| urls.get(name))
                             // A name locked from more than one repository is
-                            // taken only when each of them matches.
-                            .is_some_and(|urls| urls.iter().all(|url| sources.is_match(url))),
+                            // taken only when each of them matches, and a copy
+                            // that names none ("") matches no glob, not even *.
+                            .is_some_and(|urls| {
+                                urls.iter()
+                                    .all(|url| !url.is_empty() && sources.is_match(url))
+                            }),
                     };
                     let matched = names
                         .iter()
@@ -1498,6 +1502,28 @@ mod tests {
             claims[0].providers["cargo"],
             only(&["aube", "aube-lock", "serde", "tokio"])
         );
+        // A copy that names no repository matches nothing, not even "*".
+        let mut unnamed = universe();
+        unnamed
+            .sources
+            .get_mut("cargo")
+            .unwrap()
+            .get_mut("serde")
+            .unwrap()
+            .insert(String::new());
+        unnamed
+            .sources
+            .get_mut("cargo")
+            .unwrap()
+            .insert("aube-lock".into(), BTreeSet::from([String::new()]));
+        let any = group(
+            r#"
+            cargo = ["*"]
+            source_urls = ["*"]
+            "#,
+        );
+        let claims = claim(&[("any", &any)], &unnamed);
+        assert_eq!(claims[0].providers["cargo"], only(&["aube", "tokio"]));
         // Only cargo packages have one.
         let docker = group(
             r#"
