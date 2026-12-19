@@ -2,7 +2,7 @@
 # Local-only: run the flake-only workflow on real projects from the
 # mise-pkg real-flakes harness through a release build of mise.
 #
-#   scripts/nix-real-workflows.sh MISE_BIN [HARNESS_DATA] [WORK]
+#   bash scripts/nix-real-workflows.sh MISE_BIN [HARNESS_DATA] [WORK]
 #
 # HARNESS_DATA is the data directory of mise-pkg's
 # crates/mise-pkg-nix-build/tests/real-flakes harness (prepare.sh fills
@@ -11,13 +11,15 @@
 #
 # Each selection gets its own empty home. It records the cold time (empty
 # home, online) and the warm time (same home, MISE_OFFLINE=1, inside a
-# Docker container with --network none). It checks that the checkout stays clean (including
-# ignored files), that no mise.toml or mise.lock appears, that entering
-# the directory with `mise activate` runs nothing from the flake, that the
-# caches live in the home, and that no Nix binary or daemon is used.
+# Docker container with --network none). It checks that the checkout stays
+# clean (including ignored files), that no mise.toml or mise.lock appears,
+# that entering the directory with `mise activate` runs nothing from the
+# flake, that the caches live in the home, and that no Nix binary or
+# daemon is used.
 #
-# Needs Linux x86-64, Bubblewrap, Docker, strace, Git and network for the
-# cold runs. Never run it in CI. PROJECTS limits the run, e.g. PROJECTS="16 18".
+# Needs Linux x86-64, Bubblewrap, Docker, strace, Git, bc, column and
+# network for the cold runs. Never run it in CI. PROJECTS limits the run,
+# e.g. PROJECTS="16 18".
 #
 # It approves every dependency builder mise names (--build-dependency)
 # without review, and `flake run` executes the project's app on the host.
@@ -25,6 +27,13 @@
 set -euo pipefail
 # A group-writable parent makes the private Nix root untrusted.
 umask 022
+
+for tool in bwrap docker strace git bc column; do
+	command -v "$tool" >/dev/null || {
+		echo "$0: $tool is required" >&2
+		exit 1
+	}
+done
 
 mise_bin=$(realpath "${1:?usage: $0 MISE_BIN [HARNESS_DATA] [WORK]}")
 harness=$(realpath "${2:-$HOME/.cache/mise-pkg-real-flakes}")
