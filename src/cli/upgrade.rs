@@ -966,9 +966,12 @@ impl Upgrade {
                 .iter()
                 .any(|tool| tool.ba.short == o.tool_version.ba().short)
         };
-        // A tool with several versions gets no requirement written, as below.
+        // A tool with several versions, or one only a daemon or no config file
+        // asks for, gets no requirement written, as below.
         let writes_requirement = |o: &OutdatedInfo| {
             o.bump.is_some()
+                && o.source.path().is_some()
+                && !o.source.is_mise_toml_daemon()
                 && !ts.versions.iter().any(|(ba, tvl)| {
                     ba.short == o.tool_version.ba().short && tvl.requests.len() > 1
                 })
