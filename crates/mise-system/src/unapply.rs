@@ -619,7 +619,7 @@ fn uncovered_sections(config: &Config, environments: &[String]) -> Vec<Uncovered
         (
             "bootstrap.apt.sources",
             apt_sources,
-            "declare state = \"absent\" and apply",
+            "declare state = \"absent\" and run mise -E <env> bootstrap packages apply",
         ),
         (
             "bootstrap.dnf.repos",
