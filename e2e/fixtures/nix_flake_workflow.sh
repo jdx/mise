@@ -31,6 +31,10 @@ cat >flake.nix <<'NIX'
     };
 }
 NIX
+# The same flake for the host system.
+if [[ ${MISE_PLATFORM:-} == macos-arm64 ]]; then
+  perl -pi -e 's/x86_64-linux/aarch64-darwin/g' flake.nix
+fi
 cat >flake.lock <<'JSON'
 {
   "nodes": {
