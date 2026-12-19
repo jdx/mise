@@ -88,12 +88,22 @@ impl NixRoot {
             // Kept before the move, so an interrupted repair can be resumed,
             // and added to what an earlier repair of this object recorded.
             let kept = match &prior {
+                // A retry after a failed repair finds the same links again.
+                Some(prior) if prior.contains(&text) => prior.clone(),
                 Some(prior) => format!("{prior}\n{text}"),
-                None => text.clone(),
+                None => text,
             };
             write_record(&record, &kept)?;
             let repaired = store.registry.repair(&object);
-            if !matches!(&repaired, Ok(true)) {
+            // Other errors can follow the move, so they keep the record.
+            let unmoved = match &repaired {
+                Ok(moved) => !moved,
+                Err(e) => matches!(
+                    e.kind(),
+                    io::ErrorKind::Unsupported | io::ErrorKind::WouldBlock
+                ),
+            };
+            if unmoved {
                 match &prior {
                     Some(prior) => write_record(&record, prior)?,
                     None => remove_record(&record),
@@ -112,7 +122,9 @@ impl NixRoot {
                 }
                 Ok(true) => {
                     info!("moved the damaged {} aside", tree.display());
-                    print(&text);
+                    // Includes what an earlier repair of it recorded: those
+                    // installs may still share the earlier damaged files.
+                    print(&kept);
                     info!(
                         "this list is kept in {} until you remove it",
                         record.display()
@@ -471,6 +483,14 @@ mod tests {
         write_record(&record, &text)?;
         assert!(runtime_store.is_dir());
         assert!(super::super::lock_runtime(tmp.path())?.is_some());
+        // Interrupted before runtime/store existed: no markers, no lock.
+        fs::remove_dir(&runtime_store)?;
+        assert!(super::super::lock_runtime(tmp.path())?.is_none());
+        fs::create_dir(&runtime_store)?;
+        fs::set_permissions(
+            &runtime_store,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )?;
         assert_eq!(read_record(&record)?.as_deref(), Some(text.as_str()));
         remove_record(&record);
         assert_eq!(read_record(&record)?, None);
