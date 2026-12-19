@@ -250,7 +250,14 @@ impl Exec {
             ts = build(&config).await?;
         }
 
-        // The flake layer goes between the outer and the project's tools.
+        // The hook would run before the command with everything the command
+        // gets, so it would receive the secrets granted to the command alone.
+        eyre::ensure!(
+            !(self.flake.hook && (self.secrets_all || !self.secrets.is_empty())),
+            "--hook cannot be combined with --secrets or --secrets-all: the flake shell's hook \
+             would receive the command's secrets"
+        );
+        // An explicit flake shell is the top layer of the environment.
         let layer = self.flake.prepare(&config).await?;
         if let Some(layer) = &layer {
             flake_args::apply(layer, &mut ts);
@@ -694,22 +701,24 @@ impl Exec {
                 && let Some(hook) = layer.hook.as_deref()
             {
                 // mise waits for the command instead of becoming it, and
-                // removes the hook's file after.
+                // removes the hook's file after. The hook is the top layer:
+                // Bash looks the command up after it, on the PATH it leaves.
                 let mut full: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
                 for key in &env_remove {
                     full.remove(std::ffi::OsStr::new(key));
                 }
                 full.extend(env.iter().map(|(k, v)| (k.into(), v.into())));
-                let base = ts.flake_base_env(&config).await?.unwrap_or_default();
-                let above = layer.env.above(&base, &full);
                 let argv = std::iter::once(program.into())
                     .chain(env::args_as_given(
                         args.into_iter().map(Into::into).collect(),
                     ))
                     .collect();
-                return flake_args::run_with_hook(layer, hook, argv, full, above).await;
+                return flake_args::run_with_hook(layer, hook, argv, full).await;
             }
-            layer.keep_across_exec()?;
+            // mise supervises the command, keeping the inputs for as long as
+            // it runs, and the command inherits their lock in case mise
+            // exits first.
+            layer.share_with_children()?;
         }
         time!("exec");
         // shell_body_mode: true only for the `-c`/`--command` path, where
@@ -726,6 +735,7 @@ impl Exec {
                 scrub_on_failure: &scrub_on_failure,
                 configured_paths: &configured_paths,
                 skip_wrapper_dirs,
+                supervise: layer.is_some(),
             },
         )
         .await
@@ -940,6 +950,10 @@ pub(crate) struct ExecExtras<'a> {
     /// Leave the command-wrapper directories out of the program lookup: the config has no
     /// wrapper for the program, so a shim there was left by another project.
     pub skip_wrapper_dirs: bool,
+    /// Wait for the program instead of becoming it, and exit with its status: mise holds
+    /// something the program needs for as long as it runs, such as a flake shell's inputs,
+    /// which a program that closes its inherited descriptors would otherwise let go.
+    pub supervise: bool,
 }
 
 #[cfg(all(not(test), unix))]
@@ -961,6 +975,7 @@ where
         scrub_on_failure,
         configured_paths,
         skip_wrapper_dirs,
+        supervise,
     } = *extras;
     // Capture the marker before deny-env removes variables from the process.
     // The lazy state must retain the dispatching shim for candidate filtering.
@@ -1120,7 +1135,17 @@ where
     if !resolution_failed {
         super::shim::replay::save(&program);
     }
-    let err = exec::Command::new(program.clone()).args(&args).exec();
+    let err = if supervise {
+        match supervised(&program, &args)? {
+            None => return Ok(()),
+            Some(err) => err,
+        }
+    } else {
+        exec::Command::new(program.clone())
+            .args(&args)
+            .exec()
+            .to_string()
+    };
     scrub_env(scrub_on_failure);
     let mut msg = format!("{:?} {err}", program.to_string_lossy());
     // The bin never resolved on PATH. If an installed-but-unconfigured tool
@@ -1144,6 +1169,26 @@ async fn err_cannot_find_binary_path(program_name: &str) -> eyre::Report {
     match crate::shims::exec_resolution_hint(program_name).await {
         Some(hint) => eyre!("{base}\n\n{hint}"),
         None => base,
+    }
+}
+
+/// Run `program` as a child and wait for it. A failure exits mise with the
+/// program's status. Returns the error if the program cannot be started. The
+/// terminal's interrupt reaches the program, and mise outlives it.
+#[cfg(all(not(test), unix))]
+fn supervised(program: &OsString, args: &[OsString]) -> Result<Option<String>> {
+    #[cfg(nix_store)]
+    {
+        crate::ui::ctrlc::exit_on_ctrl_c(false);
+        match std::process::Command::new(program).args(args).status() {
+            Ok(status) => super::nix::exit_status(status).map(|()| None),
+            Err(err) => Ok(Some(err.to_string())),
+        }
+    }
+    #[cfg(not(nix_store))]
+    {
+        let _ = (program, args);
+        unreachable!("only a flake shell's inputs are supervised")
     }
 }
 
@@ -1171,7 +1216,10 @@ where
         scrub_on_failure,
         configured_paths,
         skip_wrapper_dirs,
+        supervise,
     } = *extras;
+    // No flake shell runs on Windows, so nothing is supervised.
+    debug_assert!(!supervise);
     // Capture the marker before deny-env removes variables from the process.
     // The lazy state must retain the dispatching shim for candidate filtering.
     drop(env::MISE_SHIM_PATH.read().unwrap());
@@ -1438,9 +1486,10 @@ where
         scrub_on_failure,
         configured_paths,
         skip_wrapper_dirs,
+        supervise,
     } = *extras;
     trace!(
-        "exec extras: scrub {scrub_on_failure:?}, configured paths {configured_paths:?}, skip wrapper dirs {skip_wrapper_dirs}"
+        "exec extras: scrub {scrub_on_failure:?}, configured paths {configured_paths:?}, skip wrapper dirs {skip_wrapper_dirs}, supervise {supervise}"
     );
     let mut cmd = cmd::cmd(program, args);
     for (k, v) in env.iter() {

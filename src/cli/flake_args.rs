@@ -1,6 +1,5 @@
 //! `--flake`, `--no-flake` and `--hook`: select a flake development shell as
-//! one layer of a command's environment. See [crate::toolset::FlakeEnv] for
-//! where the layer goes.
+//! the top layer of a command's environment. See [crate::toolset::FlakeEnv].
 use crate::config::Config;
 use eyre::Result;
 use std::sync::Arc;
@@ -11,10 +10,10 @@ pub(crate) struct FlakeArgs {
     ///
     /// FLAKE is a local directory with an optional #name, as for `mise nix
     /// dev`. Without a value, the nearest flake's default shell. Its
-    /// stdenv setup runs once in a sandbox, and what it exports becomes a
-    /// layer above the inherited environment and tools from global or parent
-    /// configs, and below this project's tools and every [env]. The shell
-    /// hook does not run unless --hook is given.
+    /// stdenv setup runs once in a sandbox, and what it exports becomes the
+    /// top layer of the environment: its variables win over every tool,
+    /// [env] and task variable, and its PATH entries come first. The shell
+    /// hook does not run unless `mise x` is given --hook.
     #[usage(
         long,
         value_name = "FLAKE",
@@ -31,8 +30,10 @@ pub(crate) struct FlakeArgs {
 
     /// [experimental] Run the flake shell's hook on the host before the command
     ///
-    /// The hook is project code. It runs with your permissions, files and
-    /// network, in bash, and what it exports reaches the command.
+    /// Only `mise x` runs the hook. For tasks, use
+    /// `mise x --flake --hook -- mise run TASK`. The hook is project code. It
+    /// runs with your permissions, files and network, in bash, after you
+    /// approve its exact text, and what it exports reaches the command.
     #[usage(long, requires = ["flake"], verbatim_doc_comment)]
     pub hook: bool,
 }
@@ -73,7 +74,7 @@ impl FlakeArgs {
             if self.hook
                 && let Some(hook) = layer.hook.as_deref()
             {
-                nix_flake::approve_hook(layer.env.root(), &layer.attribute, hook)?;
+                nix_flake::approve_hook(&layer.dir, &layer.attribute, hook, &layer.functions)?;
             }
             Ok(Some(layer))
         }
@@ -97,22 +98,22 @@ pub(crate) fn env(layer: &FlakeLayer) -> Arc<crate::toolset::FlakeEnv> {
     match *layer {}
 }
 
-/// Put the layer's environment into `ts`, between its outer and project tools.
+/// Put the layer's environment into `ts`, above everything else in it.
 pub(crate) fn apply(layer: &FlakeLayer, ts: &mut crate::toolset::Toolset) {
     ts.flake = Some(env(layer));
 }
 
 /// Run the shell hook in bash on the host, with stdenv's functions defined,
-/// set `above` (what the layers above the shell set) again, then replace
-/// bash with `argv`, in the complete environment `env`. mise waits for the command, keeping
-/// the layer's inputs in place, and exits with its status.
+/// then replace bash with `argv`, in the complete environment `env`. The
+/// shell is the top layer, so nothing is set again after its hook. mise
+/// waits for the command and exits with its status. The command inherits
+/// the inputs' lock too, so they stay in place should mise exit first.
 #[cfg(nix_store)]
 pub(crate) async fn run_with_hook(
     layer: &FlakeLayer,
     hook: &str,
     argv: Vec<std::ffi::OsString>,
     env: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
-    above: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
 ) -> Result<()> {
     use mise_pkg_nix_build::{DevShellLaunch, DevShellProgram};
     use std::os::unix::fs::PermissionsExt;
@@ -129,7 +130,7 @@ pub(crate) async fn run_with_hook(
         bash: &bash,
         hook: Some(hook),
         functions: &layer.functions,
-        above: &above,
+        above: &Default::default(),
         record: false,
         runtime: runtime.path(),
     };
@@ -140,6 +141,7 @@ pub(crate) async fn run_with_hook(
         bash.display(),
         argv
     );
+    layer.share_with_children()?;
     // The terminal's interrupt goes to the command. mise outlives it, so
     // the inputs stay in place until it exits.
     crate::ui::ctrlc::exit_on_ctrl_c(false);

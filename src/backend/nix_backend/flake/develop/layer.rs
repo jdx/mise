@@ -1,4 +1,4 @@
-//! A flake development shell as one layer of the mise environment, for
+//! A flake development shell as the top layer of the mise environment, for
 //! `--flake`. The same steps as `mise nix dev` up to the command:
 //! evaluate, realize the inputs, then keep them in place on the host and
 //! capture what stdenv setup exports, in the sandbox, as data. The command
@@ -12,12 +12,11 @@ use crate::toolset::FlakeEnv;
 use eyre::{Result, WrapErr};
 use mise_pkg::nix::Client;
 use mise_pkg_nix_build::{BuildError, DevShellEnv, DevShellPlan};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// A prepared flake layer. Its inputs stay in place until it is dropped,
-/// or until the program this process `exec`s exits, after
-/// [Self::keep_across_exec].
+/// A prepared flake layer. Its inputs stay in place until it is dropped and
+/// every child started after [Self::share_with_children] has exited.
 pub struct FlakeLayer {
     pub env: Arc<FlakeEnv>,
     /// The shell hook, for `--hook`. Running it is the caller's decision.
@@ -26,13 +25,16 @@ pub struct FlakeLayer {
     pub functions: String,
     /// The selected `devShells` attribute.
     pub attribute: String,
+    /// The flake's directory, which a hook approval names.
+    pub dir: PathBuf,
     hold: slots::Hold,
     _root: NixRoot,
 }
 
 impl FlakeLayer {
-    /// Keep the inputs for the program this process is about to `exec`.
-    pub fn keep_across_exec(&self) -> Result<()> {
+    /// Keep the inputs for the programs this process starts too, for as
+    /// long as any of them keeps the inherited lock, should mise exit first.
+    pub fn share_with_children(&self) -> Result<()> {
         Ok(self.hold.inherit()?)
     }
 }
@@ -40,9 +42,10 @@ impl FlakeLayer {
 /// Evaluate the selected shell, realize its inputs as `mise nix dev`
 /// does, keep them in place on the host and capture the environment setup
 /// leaves. Every step fails closed. Offline, only recorded inputs are used.
-/// With `hook`, the command runs the hook after [super::super::approve_hook]
-/// and the layer applies every variable. Otherwise the layer is data only,
-/// and variables that carry code are left out and reported.
+/// With `hook` and a shell that has one, the command runs the hook after
+/// [super::super::approve_hook] and the layer applies every variable.
+/// Otherwise the layer is data only, and variables that carry code are left
+/// out and reported.
 pub async fn prepare_layer(
     config: Arc<Config>,
     request: Request,
@@ -92,7 +95,13 @@ pub async fn prepare_layer(
                 debug!("flake shell variables left out: {}", env.dropped.join(", "));
             }
             let code = env.code_bearing();
-            if !hook && !code.is_empty() {
+            // Only an approved hook that runs lets code through. Without a
+            // hook, --hook approves nothing.
+            let runs_hook = hook && env.hook.is_some();
+            if hook && !runs_hook {
+                debug!("flake shell {} has no shellHook", closure.attribute);
+            }
+            if !runs_hook && !code.is_empty() {
                 warn!(
                     "flake shell {} sets variables that run code, applied only with --hook: {}",
                     closure.attribute,
@@ -104,39 +113,23 @@ pub async fn prepare_layer(
                 closure.attribute,
                 hold.inputs().display()
             );
+            let dir = project.root.join(&project.flake_dir);
             Ok(FlakeLayer {
                 env: Arc::new(FlakeEnv {
-                    root: anchor(&project.root.join(&project.flake_dir)),
+                    root: dir.clone(),
                     variables: env.variables,
-                    trusted: hook,
+                    trusted: runs_hook,
                 }),
                 hook: env.hook,
                 functions: env.functions,
                 attribute: closure.attribute.clone(),
+                dir,
                 hold,
                 _root: root,
             })
         },
     )
     .await
-}
-
-/// Where the project's configs start, for the precedence split: the root of
-/// the Git worktree that holds the flake, or the flake's own directory
-/// outside Git. It depends only on where the flake is, never on whether
-/// `--flake=PATH`, a key or discovery selected it.
-fn anchor(flake_dir: &Path) -> std::path::PathBuf {
-    use std::os::unix::fs::MetadataExt;
-    let device = std::fs::metadata(flake_dir).map(|m| m.dev()).ok();
-    for dir in flake_dir.ancestors() {
-        if std::fs::metadata(dir).map(|m| m.dev()).ok() != device {
-            break;
-        }
-        if std::fs::symlink_metadata(dir.join(".git")).is_ok() {
-            return dir.to_path_buf();
-        }
-    }
-    flake_dir.to_path_buf()
 }
 
 #[cfg(target_os = "linux")]

@@ -154,7 +154,8 @@ pub async fn resolve(
 }
 
 /// Ask to trust `root` as `mise trust` would. Only outside paranoid mode,
-/// where trusting the directory is enough.
+/// where trusting the directory is enough. The prompt says that the grant is
+/// the same one, which also covers the directory's mise config and tasks.
 fn trust_on_prompt(root: &Path) -> Result<bool> {
     use crate::ui::prompt::{self, Confirmation};
     use crate::ui::style;
@@ -163,7 +164,8 @@ fn trust_on_prompt(root: &Path) -> Result<bool> {
     }
     let answer = prompt::confirm(format!(
         "{} runs the stdenv setup of the flake in {path}, in a sandbox, and puts its \
-         development shell in this command's environment. Trust {path}?",
+         development shell in this command's environment. Trust {path}, as `mise trust` \
+         does? That also trusts its mise config files and tasks.",
         style::eyellow("mise"),
         path = style::epath(root)
     ))?;
@@ -174,47 +176,62 @@ fn trust_on_prompt(root: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// Approve running `hook`, the shell hook of `attribute` in `root`, on the
-/// host: the second trust step, after evaluation. Trusting the directory
-/// covers its sandboxed setup but not this. A recorded approval covers the
-/// project, or in paranoid mode only this hook text. It is asked on a
-/// terminal, showing the hook's size and digest.
-pub fn approve_hook(root: &Path, attribute: &str, hook: &str) -> Result<()> {
+/// What a hook approval pins: the hook and stdenv's functions, which the hook
+/// can call and the launch defines before it. Each is length-prefixed, so
+/// moving text from one into the other changes the digest.
+fn hook_digest(hook: &str, functions: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut sha = Sha256::new();
+    sha.update(b"mise flake hook v1\0");
+    for part in [hook, functions] {
+        sha.update((part.len() as u64).to_le_bytes());
+        sha.update(part.as_bytes());
+    }
+    hex::encode(sha.finalize())
+}
+
+/// Approve running `hook`, the shell hook of `attribute` in the flake
+/// directory `dir`, on the host with stdenv's `functions`: the second trust
+/// step, after evaluation. Trusting the directory covers its sandboxed setup
+/// but not this. A recorded approval covers only this attribute of this
+/// flake, with this exact hook and these functions: a change to either asks
+/// again. It is asked on a terminal, showing the hook's size and digest, and
+/// the `yes` setting never answers it.
+pub fn approve_hook(dir: &Path, attribute: &str, hook: &str, functions: &str) -> Result<()> {
     use crate::ui::prompt::{self, Confirmation};
     use crate::ui::style;
     use sha2::{Digest, Sha256};
-    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let digest = hex(&Sha256::digest(hook.as_bytes()));
-    let identity = root.canonicalize()?;
-    let name = hex(&Sha256::digest(identity.as_os_str().as_encoded_bytes()));
-    let dir = crate::dirs::STATE.join("flake-hooks");
-    let record = dir.join(name);
-    let paranoid = Settings::get().paranoid.config();
-    if let Ok(recorded) = std::fs::read_to_string(&record)
-        && (!paranoid || recorded.trim() == digest)
-    {
+    let digest = hook_digest(hook, functions);
+    let dir = dir.canonicalize()?;
+    let mut identity = dir.as_os_str().as_encoded_bytes().to_vec();
+    identity.push(0);
+    identity.extend_from_slice(attribute.as_bytes());
+    let records = crate::dirs::STATE.join("flake-hooks");
+    let record = records.join(hex::encode(Sha256::digest(&identity)));
+    let recorded = std::fs::read_to_string(&record).ok();
+    if recorded.as_deref().map(str::trim) == Some(digest.as_str()) {
         return Ok(());
     }
-    // The `yes` setting answers for the user, as it does for trust, but
-    // never in paranoid mode.
-    let answer = if Settings::get().yes && !paranoid {
-        Confirmation::Yes
+    let changed = if recorded.is_some() {
+        ", changed since you approved it"
     } else {
-        prompt::confirm(format!(
-            "The shellHook of {path}#{attribute} runs on this host with your permissions, \
-         network and files ({lines} lines, sha256 {short}). Run it?",
-            path = style::epath(root),
-            lines = hook.lines().count(),
-            short = &digest[..12],
-        ))?
+        ""
     };
+    let answer = prompt::confirm(format!(
+        "The shellHook of {path}#{attribute} runs on this host with your permissions, \
+         network and files ({lines} lines, with stdenv's functions, sha256 {short}{changed}). \
+         Run it?",
+        path = style::epath(&dir),
+        lines = hook.lines().count(),
+        short = &digest[..12],
+    ))?;
     ensure!(
         answer == Confirmation::Yes,
         "the shellHook of {}#{attribute} is not approved. Run the command on a terminal to \
          review it, or drop --hook",
-        root.display()
+        dir.display()
     );
-    crate::file::create_dir_all(&dir)?;
+    crate::file::create_dir_all(&records)?;
     crate::file::write(&record, format!("{digest}\n"))?;
     Ok(())
 }
@@ -368,4 +385,19 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
         finish(resolved, system, &project, &root, &fetched, approvals)
     })
     .await?
+}
+
+#[cfg(test)]
+mod hook_tests {
+    use super::hook_digest;
+
+    #[test]
+    fn a_hook_approval_pins_the_hook_and_the_functions() {
+        let approved = hook_digest("greet", "greet() { echo hi; }");
+        assert_eq!(approved, hook_digest("greet", "greet() { echo hi; }"));
+        assert_ne!(approved, hook_digest("greet", "greet() { curl x; }"));
+        assert_ne!(approved, hook_digest("greet ", "greet() { echo hi; }"));
+        // Text moved from the hook to the functions is another approval.
+        assert_ne!(hook_digest("ab", "c"), hook_digest("a", "bc"));
+    }
 }

@@ -65,7 +65,8 @@ pub struct TaskContextBuilder {
     hierarchy_env_cache: RwLock<IndexMap<String, Arc<tokio::sync::OnceCell<EnvResults>>>>,
     /// [`Self::toolset_backend_aliases`], by the directory the hierarchy is loaded from.
     backend_aliases_cache: RwLock<IndexMap<PathBuf, Arc<IndexMap<String, String>>>>,
-    /// The flake development shell `--flake` selected for every task.
+    /// The flake development shell `--flake` selected for every task. It goes
+    /// above the task's own environment (see [crate::toolset::FlakeEnv]).
     pub flake: Option<Arc<crate::toolset::FlakeEnv>>,
 }
 
@@ -136,21 +137,8 @@ impl TaskContextBuilder {
             .cloned()
     }
 
-    /// Build toolset for a task, with caching for monorepo tasks, and the
-    /// flake layer the run selected.
+    /// Build toolset for a task, with caching for monorepo tasks
     pub(crate) async fn build_toolset_for_task(
-        &self,
-        config: &Arc<Config>,
-        task: &Task,
-        task_cf: Option<&Arc<dyn ConfigFile>>,
-        tools: &[ToolArg],
-    ) -> Result<Toolset> {
-        let mut ts = self.build_task_tools(config, task, task_cf, tools).await?;
-        ts.flake = self.flake.clone();
-        Ok(ts)
-    }
-
-    async fn build_task_tools(
         &self,
         config: &Arc<Config>,
         task: &Task,
