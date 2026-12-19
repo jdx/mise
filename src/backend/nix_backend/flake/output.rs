@@ -175,7 +175,7 @@ pub(super) fn stage<R: Read>(
         "missing signed flake {kind} receipt for {logical} in offline mode"
     );
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_store)]
     if let Purpose::Build(_) = purpose
         && let Some(SignedOutput {
             receipt,

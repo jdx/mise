@@ -1,3 +1,5 @@
+// Without `nix`, only the store safety checks in `removal` are used.
+#![cfg_attr(not(nix_store), allow(dead_code))]
 use crate::dirs;
 use eyre::{Result, WrapErr, ensure};
 use std::fs::{self, File};
@@ -77,7 +79,9 @@ pub(crate) fn hint_short_root(err: eyre::Report, root: &Path) -> eyre::Report {
     }
 }
 
+#[cfg(nix_store)]
 mod collection;
+#[cfg(nix_store)]
 pub(super) use collection::automatic;
 mod removal;
 pub use removal::NixStoreRemoval;
@@ -242,6 +246,7 @@ fn check_cleanup_paths(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(nix_store)]
 pub(super) fn installation_root(output: &super::Output, dry_run: bool) -> Result<PathBuf> {
     let limit = output
         .max_prefix_bytes()
@@ -373,6 +378,7 @@ pub(super) fn lock_publication(data: &Path) -> Result<File> {
     Ok(publication)
 }
 
+#[cfg(nix_store)]
 pub(super) fn prepare(output: &super::Output) -> Result<(PathBuf, File)> {
     let root = installation_root(output, false)?;
     let data = dirs::DATA.canonicalize()?;
@@ -398,6 +404,7 @@ fn open_root(root: &Path, data: &Path, create: bool) -> Result<File> {
     Ok(guard)
 }
 
+#[cfg(nix_store)]
 /// A private root for evaluated outputs. Keep this alive for the entire
 /// operation. Shared locks exclude removal, not other installs. Callers
 /// reserve their own prefixes and serialize updates to their own receipts.
@@ -422,6 +429,7 @@ pub(super) fn outside_project(project: &Path, path: &Path) -> Result<bool> {
     Ok(!NixStoreRemoval::contains(project, path)?)
 }
 
+#[cfg(nix_store)]
 impl NixRoot {
     // Duplicate both existing shared locks for a deferred Linux cleanup.
     // Reopening by name after exec would race with a waiting implode.
@@ -515,5 +523,5 @@ pub(super) fn is_configured(root: &Path) -> bool {
         || short_root().is_ok_and(|short| short == root)
 }
 
-#[cfg(test)]
+#[cfg(all(test, nix_store))]
 mod tests;

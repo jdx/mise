@@ -1,6 +1,6 @@
 use super::CACHE;
 use crate::lockfile::PlatformInfo;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 use eyre::WrapErr;
 use eyre::{Result, ensure, eyre};
 use mise_pkg::nix::catalog::{self, InstallRecord, Shard};
@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 enum Source {
     Automatic,
     Hosted,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_store)]
     Nixpkgs,
 }
 
@@ -23,8 +23,14 @@ impl Source {
         match index {
             None => Ok(Self::Automatic),
             Some(name) if name == "hosted" => Ok(Self::Hosted),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(nix_store)]
             Some(name) if name == "nixpkgs" => Ok(Self::Nixpkgs),
+            #[cfg(not(nix_store))]
+            Some(name) if name == "nixpkgs" => {
+                eyre::bail!(
+                    "MISE_NIX_INDEX=nixpkgs requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
+                )
+            }
             _ => eyre::bail!("MISE_NIX_INDEX must be hosted or nixpkgs"),
         }
     }
@@ -35,16 +41,16 @@ impl Source {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 mod native;
 
 enum Record {
     Indexed(Box<InstallRecord>),
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_store)]
     Native(std::sync::Arc<mise_pkg::nix::nixpkgs::Tool>),
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 pub(super) enum Pin<'a> {
     Indexed(catalog::Output<'a>),
     Native(&'a mise_pkg::nix::nixpkgs::Tool),
@@ -108,13 +114,13 @@ fn identity(record: &InstallRecord) -> Result<String> {
 /// selected record is checked again under the publication lock.
 pub(super) fn check_entry(name: &str, platform: &str, info: Option<&PlatformInfo>) -> Result<()> {
     let source = Source::configured()?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_store)]
     if info.is_some() && native::replay(source, info)? {
         target(name, platform)?;
         return Ok(());
     }
     match source {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(nix_store)]
         Source::Nixpkgs => eyre::bail!("missing nixpkgs lock"),
         Source::Automatic | Source::Hosted => {
             target(name, platform)?;
@@ -131,7 +137,7 @@ pub(super) fn receipt(info: &PlatformInfo) -> Result<String> {
         .nix_record
         .as_deref()
         .ok_or_else(|| eyre!("missing Nix record"))?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_store)]
     if identity.starts_with(native::PREFIX) {
         let checksum = info
             .checksum
@@ -187,21 +193,21 @@ impl Output {
         locked: Option<&PlatformInfo>,
     ) -> Result<Self> {
         let source = Source::configured()?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(nix_store)]
         if native::replay(source, locked)? {
             return native::evaluate(name, platform, Some(version), locked).await;
         }
         let automatic = source.allows_fallback(locked);
         let exact = version.to_owned();
         let result = Self::fetch_with(name, platform, automatic, move |name, platform, shard| {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(nix_store)]
             if automatic && Self::missing_version(name, platform, &exact, shard)? {
                 return Err(native::MissingVersion.into());
             }
             Self::select(name, platform, Some(&exact), shard)
         })
         .await;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(nix_store)]
         if automatic && native::fallback(&result) {
             return native::evaluate(name, platform, Some(version), None)
                 .await
@@ -214,13 +220,13 @@ impl Output {
 
     pub(super) async fn versions(name: &str, platform: &str) -> Result<CatalogVersions> {
         let source = Source::configured()?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(nix_store)]
         if source == Source::Nixpkgs {
             return native::versions(name, platform).await;
         }
         let automatic = source.allows_fallback(None);
         let result = Self::fetch_with(name, platform, automatic, Self::listing).await;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(nix_store)]
         if automatic && native::fallback(&result) {
             return native::versions(name, platform).await.wrap_err(
                 "no hosted Nix index entry available and pinned nixpkgs selection failed",
@@ -238,7 +244,7 @@ impl Output {
         read: impl FnOnce(&str, &'static str, &Shard) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let (platform, system) = target(name, platform)?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(nix_store)]
         {
             let name = name.to_owned();
             tokio::task::spawn_blocking(move || {
@@ -248,17 +254,19 @@ impl Output {
             })
             .await?
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(nix_store))]
         {
             let _ = (platform, system, read);
-            eyre::bail!("the hosted Nix index requires Linux or macOS")
+            eyre::bail!(
+                "the hosted Nix index requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
+            )
         }
     }
 
     // A verified shard can establish absence only for a tool it actually
     // serves. A version with unsupported outputs is not absent. Keep exact
     // hits independent of the preference and avoid scanning on that path.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_store)]
     fn missing_version(
         name: &str,
         platform: &'static str,
@@ -305,7 +313,7 @@ impl Output {
         })
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_store)]
     pub(super) async fn cached(
         name: &str,
         platform: &str,
@@ -362,7 +370,7 @@ impl Output {
         })
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_store)]
     pub(super) fn with_pin<T>(&self, consume: impl FnOnce(Pin<'_>) -> Result<T>) -> Result<T> {
         let record = match &self.record {
             Record::Indexed(record) => record,
@@ -379,7 +387,7 @@ impl Output {
     pub(super) fn version(&self) -> &str {
         match &self.record {
             Record::Indexed(record) => &record.resolution.version,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(nix_store)]
             Record::Native(tool) => &tool.output().record().version,
         }
     }
@@ -387,12 +395,12 @@ impl Output {
     pub(super) fn name(&self) -> &str {
         match &self.record {
             Record::Indexed(record) => &record.resolution.tool,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(nix_store)]
             Record::Native(tool) => &tool.output().record().attr,
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_store)]
     pub(super) fn max_prefix_bytes(&self) -> usize {
         match &self.record {
             Record::Indexed(record) => record.max_prefix_bytes,
@@ -402,7 +410,7 @@ impl Output {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_store)]
     pub(super) fn metadata_key(&self) -> &str {
         match &self.record {
             Record::Indexed(record) => &record.narinfo_sha256,
@@ -427,7 +435,7 @@ impl Output {
             url: self.url.clone(),
             checksum: Some(match &self.record {
                 Record::Indexed(record) => format!("sha256:{}", record.narinfo_sha256),
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(nix_store)]
                 Record::Native(tool) => {
                     native::checksum(&tool.output().record().source_nar_hash).expect("verified SRI")
                 }

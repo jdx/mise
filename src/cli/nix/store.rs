@@ -1,6 +1,6 @@
 use eyre::Result;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 mod system;
 
 /// [experimental] Clean up and repair mise's Nix store, or set up /nix/store
@@ -14,11 +14,11 @@ pub(super) struct Store {
 enum Command {
     Gc(Gc),
     Repair(Repair),
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_store)]
     Setup(system::Setup),
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_store)]
     Status(system::Status),
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_store)]
     Teardown(system::Teardown),
 }
 
@@ -41,11 +41,11 @@ impl Store {
         match self.command {
             Command::Gc(cmd) => cmd.run(),
             Command::Repair(cmd) => cmd.run(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(nix_store)]
             Command::Setup(cmd) => cmd.run(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(nix_store)]
             Command::Status(cmd) => cmd.run(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(nix_store)]
             Command::Teardown(cmd) => cmd.run(),
         }
     }
@@ -75,12 +75,14 @@ struct Gc {
 
 impl Gc {
     fn run(self) -> Result<()> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(nix_store)]
         return crate::file::run_blocking(move || {
             crate::backend::NixRoot::prune_store(self.dry_run)
         });
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        eyre::bail!("Nix store cleanup requires Linux or macOS");
+        #[cfg(not(nix_store))]
+        eyre::bail!(
+            "Nix store cleanup requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
+        );
     }
 }
 
@@ -106,13 +108,13 @@ struct Repair {
 
 impl Repair {
     fn run(self) -> Result<()> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(nix_store)]
         return crate::file::run_blocking(move || {
             crate::backend::NixRoot::repair_store_object(&self.path)
         });
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(nix_store))]
         eyre::bail!(
-            "cannot repair {}: the Nix store requires Linux or macOS",
+            "cannot repair {}: the Nix store requires mise's Nix backend (Linux or macOS, built with the `nix` feature)",
             self.path
         );
     }

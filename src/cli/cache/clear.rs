@@ -115,9 +115,9 @@ impl CacheClear {
 }
 
 fn clear_directory(path: &std::path::Path, remove: impl FnOnce() -> Result<()>) -> Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_platform)]
     let (_tree, mounted) = crate::backend::NixStoreRemoval::protect_cache(path)?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_platform)]
     if mounted {
         return handle_remove_result(path, crate::backend::NixStoreRemoval::clear_contents(path));
     }

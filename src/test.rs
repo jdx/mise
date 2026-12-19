@@ -7,7 +7,7 @@ use crate::env;
 mise_util::run_before_main!(init);
 
 fn init() {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(nix_store, target_os = "linux"))]
     if let Some(code) = crate::backend::nix_flake::maybe_reap_workers() {
         // This disposable child has no main of its own. All handoff
         // scopes have unwound. Do not start libtest or flush its output

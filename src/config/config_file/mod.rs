@@ -57,7 +57,7 @@ pub(crate) mod tool_versions;
 mod typed_consent;
 mod unknown_key;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 pub(crate) use typed_consent::metadata_owned_by_user;
 pub use typed_consent::{CommandOrigin, set_command_origin, shell_path_argument};
 

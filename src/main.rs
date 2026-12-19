@@ -57,7 +57,7 @@ fn raise_nofile_limit() {
 }
 
 fn main() -> ExitCode {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(nix_store, target_os = "linux"))]
     if let Some(code) = crate::backend::nix_flake::maybe_reap_workers() {
         return ExitCode::from(code);
     }

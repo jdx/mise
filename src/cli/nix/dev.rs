@@ -125,7 +125,7 @@ pub(super) struct Dev {
 }
 
 impl Dev {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_store)]
     pub(super) async fn run(self) -> Result<()> {
         let config = crate::config::Config::get().await?;
         super::exit_status(
@@ -148,9 +148,11 @@ impl Dev {
         )
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(nix_store))]
     pub(super) async fn run(self) -> Result<()> {
-        eyre::bail!("running Nix development commands requires Linux or macOS")
+        eyre::bail!(
+            "running Nix development commands requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
+        )
     }
 }
 
