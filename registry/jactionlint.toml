@@ -1,7 +1,9 @@
+# v3.0.0 is arbitre, released and signed from the jdx/arbitre repository, so the
+# signer check against jdx/jactionlint fails for it. Stop at the last 2.x.
 backends = [
-  { full = "packslip:github.com/jdx/jactionlint", min_version = "2.0.2", options = { workflow = "release.yaml" } },
-  "aqua:jdx/jactionlint",
-  "github:jdx/jactionlint",
+  { full = "packslip:github.com/jdx/jactionlint", min_version = "2.0.2", max_version = "3.0.0", options = { workflow = "release.yaml" } },
+  { full = "aqua:jdx/jactionlint", max_version = "3.0.0" },
+  { full = "github:jdx/jactionlint", max_version = "3.0.0" },
 ]
 bins = ["jactionlint"]
 deprecated = "jactionlint was renamed to arbitre. Run `mise use arbitre` instead."

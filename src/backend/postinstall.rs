@@ -194,6 +194,13 @@ pub(super) async fn run_postinstall_hook<B: Backend + ?Sized>(
     // binary location for backends like aqua.
     let mut bin_paths = backend.list_bin_paths(&ctx.config, &tv_exact).await?;
     retain_path_entries(&tv_exact, &mut bin_paths);
+    // A later install's hook finds a command it adds at the root: the links in
+    // mise's generated `.mise-bins` are made after it runs.
+    // Only for a directory mise made: the marker alone could come from the artifact.
+    let install_path = tv_exact.install_path();
+    if crate::install_tree::generated_bins_in(&install_path) {
+        bin_paths.insert(0, tv_exact.runtime_path());
+    }
     let mut path_env = PathEnv::new();
     for p in bin_paths {
         path_env.add(p);

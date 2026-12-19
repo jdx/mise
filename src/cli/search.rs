@@ -107,6 +107,9 @@ impl Search {
     }
 
     fn interactive(&self, tools: &[ToolCatalogEntry]) -> Result<()> {
+        if mise_util::env::prompts_disabled() {
+            eyre::bail!("--interactive needs a prompt, but `prompt` is disabled");
+        }
         let theme = crate::ui::theme::get_theme();
         let mut s = Select::new("Tool")
             .description("Search a tool")

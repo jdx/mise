@@ -1791,6 +1791,22 @@ pub async fn list_repo_dir(api_url: &str, repo: &str, commit: &str, path: &str) 
         // tell. Its files then come through the contents API too, with the
         // credentials the listing used, as for a repository mise-versions
         // doesn't know.
+        // mise-versions refuses to list `.github` (its own 403), though the
+        // directory is part of the tree a lock digests, so GitHub lists it.
+        let mirrored = match mirrored {
+            Err(err) if is_github_dir(path) && crate::versions_host::is_mirror_refusal(&err) => {
+                // Without credentials the repository can only be public (a
+                // private one would not have listed), so its files come from
+                // raw.githubusercontent.com as the rest of the tree's do. With
+                // credentials it may be private, which only the contents API
+                // can read.
+                let mut dir = repo_dir_from_api(&url, api_url, repo, path).await?;
+                dir.private = has_github_api_credentials();
+                retype_special_entries(api_url, repo, commit, path, &mut dir).await?;
+                return Ok(dir);
+            }
+            other => other,
+        };
         let listed = mirror_or_github(&what, mirrored, async || {
             repo_dir_from_api(&url, api_url, repo, path).await.map(Some)
         })
@@ -1801,6 +1817,11 @@ pub async fn list_repo_dir(api_url: &str, repo: &str, commit: &str, path: &str) 
         }
     }
     repo_dir_from_api(&url, api_url, repo, path).await
+}
+
+/// Whether `path` is the `.github` directory of a repository or inside it.
+fn is_github_dir(path: &str) -> bool {
+    path == ".github" || path.starts_with(".github/")
 }
 
 /// What was listed as a directory is a file.
@@ -1848,6 +1869,142 @@ async fn repo_dir_from_api(url: &str, api_url: &str, repo: &str, path: &str) -> 
             .wrap_err_with(|| format!("unexpected listing of {path} in {repo}"))?,
         private: true,
     })
+}
+
+/// One directory of the git trees API: each entry's name, mode and sha.
+type TreeEntries = std::sync::Arc<Vec<(String, String, String)>>;
+
+/// The trees read so far, by repository, commit and directory, so the
+/// directories of a `.github` that are listed one after another share their
+/// parents rather than each reading them again.
+static TREES: std::sync::LazyLock<TreeCache> = std::sync::LazyLock::new(Default::default);
+
+/// Repository, commit and directory of a tree.
+type TreeKey = (String, String, String);
+
+type TreeCache = std::sync::Mutex<std::collections::HashMap<TreeKey, TreeEntries>>;
+
+/// The tree of the directory `dir` (named `sha`) of `repo` at `commit`.
+async fn read_tree(
+    api_url: &str,
+    repo: &str,
+    commit: &str,
+    dir: &str,
+    sha: &str,
+) -> Result<TreeEntries> {
+    #[derive(Deserialize)]
+    struct Tree {
+        tree: Vec<TreeEntry>,
+        #[serde(default)]
+        truncated: bool,
+    }
+    #[derive(Deserialize)]
+    struct TreeEntry {
+        path: String,
+        mode: String,
+        sha: String,
+    }
+    // only a full commit SHA names one tree for good; a branch or tag moves
+    let cacheable =
+        matches!(commit.len(), 40 | 64) && commit.bytes().all(|b| b.is_ascii_hexdigit());
+    let key = (repo.to_string(), commit.to_string(), dir.to_string());
+    if cacheable && let Some(tree) = TREES.lock().unwrap().get(&key) {
+        return Ok(tree.clone());
+    }
+    let url = format!(
+        "{api_url}/repos/{repo}/git/trees/{}",
+        urlencoding::encode(sha)
+    );
+    let headers = get_headers(&url, api_url)?;
+    let tree: Tree = crate::http::HTTP_FETCH
+        .json_with_headers(url, &headers)
+        .await?;
+    eyre::ensure!(
+        !tree.truncated,
+        "/{dir} in {repo} has more entries than GitHub lists at once"
+    );
+    let tree: TreeEntries = std::sync::Arc::new(
+        tree.tree
+            .into_iter()
+            .map(|e| (e.path, e.mode, e.sha))
+            .collect(),
+    );
+    if cacheable {
+        TREES.lock().unwrap().insert(key, tree.clone());
+    }
+    Ok(tree)
+}
+
+/// The contents API lists a symlink or a submodule as a `file`, where
+/// mise-versions says what it is and the fetch leaves both out. So that a
+/// listing from GitHub yields the tree one from mise-versions does, the git
+/// trees API, which has each entry's mode, names the ones in `dir`. The
+/// trees are read one directory at a time down to `path`, so a repository too
+/// large to list whole still answers.
+async fn retype_special_entries(
+    api_url: &str,
+    repo: &str,
+    commit: &str,
+    path: &str,
+    dir: &mut RepoDir,
+) -> Result<()> {
+    let mut sha = commit.to_string();
+    let mut walked = String::new();
+    let segments = path.split('/').filter(|segment| !segment.is_empty());
+    for step in segments.map(Some).chain(std::iter::once(None)) {
+        let tree = read_tree(api_url, repo, commit, &walked, &sha).await?;
+        let Some(segment) = step else {
+            retype_by_mode(
+                path,
+                tree.iter().map(|(name, mode, _)| {
+                    (format!("{}{name}", walked_prefix(&walked)), mode.as_str())
+                }),
+                dir,
+            );
+            return Ok(());
+        };
+        let Some((_, _, next)) = tree.iter().find(|(name, ..)| name == segment) else {
+            bail!("{segment} not found in {repo} at {commit}");
+        };
+        sha = next.clone();
+        walked = format!("{}{segment}", walked_prefix(&walked));
+    }
+    Ok(())
+}
+
+/// `walked` followed by `/`, or nothing for the repository's root.
+fn walked_prefix(walked: &str) -> String {
+    if walked.is_empty() {
+        String::new()
+    } else {
+        format!("{walked}/")
+    }
+}
+
+/// Mark the entries of `dir` (the directory `path`) that `modes`, the mode of
+/// each path in the repository, says are symlinks (`120000`) or submodules
+/// (`160000`).
+fn retype_by_mode<'a>(
+    path: &str,
+    modes: impl Iterator<Item = (String, &'a str)>,
+    dir: &mut RepoDir,
+) {
+    let special: std::collections::HashMap<String, &str> = modes
+        .filter_map(|(p, mode)| match mode {
+            "120000" => Some((p, "symlink")),
+            "160000" => Some((p, "submodule")),
+            _ => None,
+        })
+        .collect();
+    for entry in &mut dir.entries {
+        let full = match path {
+            "" => entry.name.clone(),
+            _ => format!("{path}/{}", entry.name),
+        };
+        if let Some(kind) = special.get(full.as_str()) {
+            entry.kind = (*kind).to_string();
+        }
+    }
 }
 
 /// The path of every file in `repo` at `commit`, from one request to the git

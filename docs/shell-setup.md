@@ -13,9 +13,9 @@ shell's startup files can use shims instead, and scripts and CI can call
 compares the three.
 
 Add one activation line to the startup file of each shell you use, then open a
-new terminal. The Bash, Zsh, Fish and PowerShell snippets check for the line
-before appending it, so running one twice does not add a second hook. For
-Nushell, Xonsh and Elvish, add the lines to the file yourself.
+new terminal. The Bash, Zsh and Fish snippets check for the line before appending it, so
+running one twice does not add a second hook. The PowerShell snippet does not,
+so run it once. For Nushell, Xonsh and Elvish, add the lines to the file yourself.
 
 ## Before you start {#before-you-start}
 
@@ -67,21 +67,31 @@ set -Ux MISE_FISH_AUTO_ACTIVATE 0
 
 ## PowerShell {#powershell}
 
-`$PROFILE` is the profile of the current PowerShell host. This creates it if it
-does not exist and adds the activation line once:
+`$PROFILE.CurrentUserAllHosts` is the profile of the current user that every
+PowerShell host loads (the console, VS Code, the ISE). This creates it if it does
+not exist and adds the activation line:
 
 ```powershell
-if (-not (Test-Path $PROFILE)) {
-    New-Item -ItemType File -Path $PROFILE -Force | Out-Null
+if (-not (Test-Path $PROFILE.CurrentUserAllHosts)) {
+    New-Item -ItemType File -Path $PROFILE.CurrentUserAllHosts -Force | Out-Null
 }
-$activation = '(&mise activate pwsh) | Out-String | Invoke-Expression'
-if (-not (Select-String -Path $PROFILE -SimpleMatch $activation -Quiet)) {
-    Add-Content $PROFILE $activation
-}
+Add-Content $PROFILE.CurrentUserAllHosts "`n(&mise activate pwsh) | Out-String | Invoke-Expression"
 ```
 
-Terminals, editors and PowerShell versions can each use a different profile;
-see [PowerShell profiles](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_profiles).
+Run this once: it appends the line every time. If `$PROFILE.CurrentUserAllHosts`
+already has the activation line, skip it.
+
+If an earlier version of these instructions added the line to `$PROFILE`, run
+`$PROFILE` in each host where you did that (the console, VS Code) and remove the
+line from each file it prints, so mise is not activated twice.
+
+Windows PowerShell 5.1 and PowerShell 7 keep separate profile directories, so run
+this in each; see [PowerShell profiles](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_profiles).
+
+If you define your own `prompt` function, define it before the activation line so
+mise can wrap it. A `prompt` defined afterwards, for example in a host-specific
+`$PROFILE`, replaces mise's wrapper, and Windows PowerShell 5.1 then stops
+updating the environment after startup.
 
 mise updates the environment when you change directories only in PowerShell 7
 and newer. Windows PowerShell 5.1 updates it at the next prompt and prints a
@@ -251,7 +261,7 @@ mise completion nu --install
 mise completion powershell --install
 # writes ~/.config/powershell/completions/mise.ps1
 # (on Windows, %LOCALAPPDATA%\PowerShell\completions\mise.ps1)
-# and prints the line to add to $PROFILE
+# and prints the line to add to $PROFILE.CurrentUserAllHosts
 ```
 
 :::

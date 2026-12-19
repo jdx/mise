@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# A global lockfile is shared by every config in the directory. An unrelated
+# `conf.d/*.toml` must not keep the upgraded-away version alive through that lock.
+#
+# See: https://github.com/jdx/mise/issues/17180
+
+mkdir -p "$HOME/.config/mise/conf.d"
+cat <<'EOF2' >"$HOME/.config/mise/config.toml"
+[tools]
+dummy = "1"
+EOF2
+touch "$HOME/.config/mise/conf.d/empty.toml"
+
+mise uninstall dummy --all
+mise install dummy@1.0.0
+mise lock --global
+assert_contains "mise ls --installed dummy" "1.0.0"
+mise upgrade dummy
+assert_contains "mise ls --installed dummy" "1.0.0 (pruned in"
