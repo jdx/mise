@@ -958,15 +958,18 @@ impl Upgrade {
             }
         }
         let mut outdated = std::mem::take(&mut checked.outdated);
-        // A newer version within the requirement is another group's update.
-        outdated.retain(|o| {
-            o.bump.is_some()
-                || !self
-                    .requirement_only
-                    .iter()
-                    .any(|tool| backend_args_match(tool.ba.as_ref(), o.tool_version.ba()))
-        });
         let pin = self.pin || Settings::get().pin;
+        // A newer version within the requirement is another group's update,
+        // unless the requirement is pinned to it: then it changes too.
+        if !pin {
+            outdated.retain(|o| {
+                o.bump.is_some()
+                    || !self
+                        .requirement_only
+                        .iter()
+                        .any(|tool| backend_args_match(tool.ba.as_ref(), o.tool_version.ba()))
+            });
+        }
         // Naming a tool without a version (`mise upgrade node --bump --pin`) pins
         // just that tool; a named version is handled as an explicit bump.
         let pin_all = pin && self.bump && self.tool.iter().all(|tool| tool.tvr.is_none());

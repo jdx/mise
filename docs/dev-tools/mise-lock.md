@@ -576,7 +576,9 @@ mise upgrade --pr --dry-run --json
   requirement itself, each with its own pull request. The group with `bump`
   then proposes only a new requirement, and has nothing to update while the
   requirement already names the latest version; without a group that takes
-  the tool without `bump`, it does both.
+  the tool without `bump`, it does both. A group that pins writes the exact
+  newest version into the requirement, so it always takes the newer version
+  too.
 - **One branch each.** A group's pull request is on `mise/upgrade-<group>`
   (`branch_prefix` changes the `mise/upgrade-` part), and each group runs from
   the checkout as it was, so the rules above apply to each: later runs update
@@ -623,24 +625,41 @@ mise upgrade --pr --dry-run --json
   until it lands, even next to a smaller update of the same package. A branch
   whose commit mise made for another group is left alone, and a group takes
   over mise's commit from a run without groups.
+- **Packages by repository.** With `source_urls`, a group takes only the cargo
+  packages whose crate names a matching `repository`, in addition to its
+  `cargo` globs, so one group can follow every crate a project or organization
+  publishes without listing them:
+
+  ```toml
+  [upgrade_prs.groups.jdx]
+  cargo = ["*"]
+  source_urls = ["https://github.com/jdx/*"]
+  ```
+
+  mise reads the repositories with `cargo metadata --locked`, which downloads
+  the crates it has not seen. A `git+` prefix, a `.git` suffix and a trailing
+  `/` are ignored, and case does not matter. Other providers do not have this
+  key.
+
 - **Failures.** A group that fails is reported, the others still run, and the
   command exits non-zero at the end.
 
 Each group takes these keys:
 
-| Key                      | What it does                                                                                                                                      |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `tools`, `exclude_tools` | Globs of the tools the group upgrades, as named in `[tools]`                                                                                      |
-| `<provider>`             | Globs of that provider's packages, such as `cargo = ["serde*"]`                                                                                   |
-| `bump`                   | Upgrade past the configured ranges, as `--bump` does for tools and `mise deps upgrade --bump` for cargo, npm, docker and github-actions           |
-| `pin`                    | Write the exact version each tool resolves to; implies `bump` for tools                                                                           |
-| `breaking`               | `"together"` (the default) or `"separate"`                                                                                                        |
-| `dir`                    | Run the group in this directory, relative to the project of the config with `[upgrade_prs]`; its tools are those that directory's config declares |
-| `minimum_release_age`    | Overrides `upgrade_prs.minimum_release_age`                                                                                                       |
-| `age_exclude`            | Crates, actions or images exempt from the release age                                                                                             |
-| `exclude_paths`          | Files or directories the docker provider skips                                                                                                    |
-| `exclude_packages`       | Actions, reusable workflows or images (`name` or `name:tag`) the group leaves as they are, such as one pinned to a commit no release tag names    |
-| `verify`                 | A task to run before opening the pull request, as `--pr-verify`, without the GitHub token                                                         |
+| Key                      | What it does                                                                                                                                                                                         |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tools`, `exclude_tools` | Globs of the tools the group upgrades, as named in `[tools]`                                                                                                                                         |
+| `<provider>`             | Globs of that provider's packages, such as `cargo = ["serde*"]`                                                                                                                                      |
+| `bump`                   | Upgrade past the configured ranges, as `--bump` does for tools and `mise deps upgrade --bump` for cargo, npm, docker and github-actions                                                              |
+| `pin`                    | Write the exact version each tool resolves to; implies `bump` for tools                                                                                                                              |
+| `breaking`               | `"together"` (the default) or `"separate"`                                                                                                                                                           |
+| `dir`                    | Run the group in this directory, relative to the project of the config with `[upgrade_prs]`; its tools are those that directory's config declares                                                    |
+| `minimum_release_age`    | Overrides `upgrade_prs.minimum_release_age`                                                                                                                                                          |
+| `age_exclude`            | Crates, actions or images exempt from the release age                                                                                                                                                |
+| `exclude_paths`          | Files or directories the docker provider skips                                                                                                                                                       |
+| `exclude_packages`       | Actions, reusable workflows or images (`name` or `name:tag`) the group leaves as they are, such as one pinned to a commit no release tag names; no group in the directory updates an excluded action |
+| `source_urls`            | Globs of the repositories the group's cargo packages come from, such as `["https://github.com/jdx/*"]`, read with `cargo metadata`                                                                   |
+| `verify`                 | A task to run before opening the pull request, as `--pr-verify`, without the GitHub token                                                                                                            |
 
 A group's `verify` task is the project's choice, not the operator's, so it runs
 without the GitHub token variables. It still runs in the checkout, with the Git
