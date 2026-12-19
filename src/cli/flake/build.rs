@@ -58,7 +58,7 @@ pub(super) struct Approvals {
     /// or a missing --go-vendor input (.mod and .zip files).
     /// Repeat for each public module and repeat the approvals offline.
     /// Never supply private names. The only redirect followed is the
-    /// proxy's own hop to storage.googleapis.com over HTTPS. No fallback
+    /// proxy's own HTTPS hop to its storage.googleapis.com bucket. No fallback
     /// to Go or Git.
     #[usage(long, value_name = "MODULE@VERSION", conflicts = ["no_build"])]
     public_go_module: Vec<String>,

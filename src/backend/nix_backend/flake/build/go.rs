@@ -318,11 +318,13 @@ pub(in super::super) fn get(url: &str) -> io::Result<impl Read + use<>> {
     Ok(SyncIoBridge::new(StreamReader::new(stream)))
 }
 
-/// The host proxy.golang.org redirects large module ZIPs to.
+/// The host and bucket proxy.golang.org redirects large module ZIPs to.
 const GO_PROXY_STORAGE: &str = "storage.googleapis.com";
+const GO_PROXY_BUCKET: &str = "/proxy-golang-org-prod/";
 
-/// Where a redirect from the proxy may lead: only HTTPS on its storage
-/// host, on the default port and without credentials.
+/// Where a redirect from the proxy may lead: only HTTPS to an object in
+/// the proxy's own storage bucket, on the default port and without
+/// credentials.
 fn storage_redirect(proxy: &reqwest::Url, location: &str) -> io::Result<reqwest::Url> {
     let target = proxy.join(location).map_err(io::Error::other)?;
     let host_ok = target.host_str().is_some_and(|host| {
@@ -334,6 +336,8 @@ fn storage_redirect(proxy: &reqwest::Url, location: &str) -> io::Result<reqwest:
         || target.port().is_some()
         || !target.username().is_empty()
         || target.password().is_some()
+        || !target.path().starts_with(GO_PROXY_BUCKET)
+        || target.path().len() == GO_PROXY_BUCKET.len()
     {
         return Err(io::Error::other(
             "public Go proxy redirected outside its storage host",
@@ -574,9 +578,20 @@ mod tests {
         .unwrap();
         let storage = "https://storage.googleapis.com/proxy-golang-org-prod/365690031bd1abba-github.com:ethereum:go-ethereum-v1.13.0.zip?Expires=1&Signature=x";
         assert_eq!(storage_redirect(&proxy, storage).unwrap().as_str(), storage);
-        assert!(storage_redirect(&proxy, "https://STORAGE.googleapis.com./x.zip").is_ok());
+        assert!(
+            storage_redirect(
+                &proxy,
+                "https://STORAGE.googleapis.com./proxy-golang-org-prod/x.zip"
+            )
+            .is_ok()
+        );
         for refused in [
-            "http://storage.googleapis.com/x.zip",
+            "http://storage.googleapis.com/proxy-golang-org-prod/x.zip",
+            "https://storage.googleapis.com/x.zip",
+            "https://storage.googleapis.com/other-bucket/x.zip",
+            "https://storage.googleapis.com/proxy-golang-org-prod/",
+            "https://storage.googleapis.com/proxy-golang-org-prod-evil/x.zip",
+            "https://storage.googleapis.com/proxy-golang-org-prod/../other/x.zip",
             "https://storage.googleapis.com:8443/x.zip",
             "https://user:pass@storage.googleapis.com/x.zip",
             "https://storage.googleapis.com.evil.invalid/x.zip",
