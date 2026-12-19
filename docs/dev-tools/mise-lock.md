@@ -601,12 +601,16 @@ mise upgrade --pr --dry-run --json
   refreshes the lockfile as `mise deps upgrade` does. A group that takes only
   some of them updates just those with `cargo`, `bundler`, `go`,
   `github-actions`, `docker` and a provider with a `plan` command; `npm`
-  refreshes its lockfile as a whole, so it needs `bump` for that. A group
-  with `bump` takes only the `cargo` requirements a bump can raise, and the
-  packages a `plan` command updates with a bump, leaving the rest to a later
-  group; it takes every `npm` requirement, raising those it can, since npm
-  cannot refresh the others apart. It cannot take a provider that updates its
-  files as a whole.
+  refreshes its lockfile as a whole, so it needs `bump` for that. A `cargo`
+  or `npm` group with `bump` raises the requirements of the packages it takes
+  where a new release needs it, and also refreshes them within their
+  requirements, so a release the requirement already allows still arrives:
+  `cargo` refreshes each crate the group takes, and `npm` refreshes its
+  lockfile when the group takes every npm package. `cargo` packages are the
+  crates the manifests require and the ones only `Cargo.lock` holds. For a
+  provider with a `plan` command, a group with `bump` takes the packages that
+  command updates with a bump, leaving the rest to a later group. A group with
+  `bump` cannot take a provider that updates its files as a whole.
 - **Breaking updates.** With `breaking = "separate"`, each package update its
   provider calls breaking, such as a new major Cargo or npm requirement, gets a
   pull request of its own on `mise/upgrade-<group>--<provider>/<package>`.
