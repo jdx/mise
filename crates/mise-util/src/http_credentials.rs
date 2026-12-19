@@ -446,46 +446,49 @@ mod command_tests {
     /// and nothing goes to plain HTTP for a request that was for HTTPS.
     #[test]
     fn a_same_host_port_rewrite_takes_only_an_exact_entry_and_never_downgrades() {
-        let set = |rules: &[(&str, &str)], keys: &[&str]| {
-            let mut settings = mise_settings::SettingsPartial::empty();
-            settings.http.credentials = Some(
-                keys.iter()
-                    .map(|key| (key.to_string(), command("printf tok")))
-                    .collect(),
-            );
-            settings.url_replacements = Some(
-                rules
-                    .iter()
-                    .map(|(from, to)| (from.to_string(), to.to_string()))
-                    .collect(),
-            );
-            crate::testing::reset_settings(Some(settings));
-        };
-        let header = |request: &str, named: &str| {
-            crate::http::rewritten_request_netrc_headers(
-                &Url::parse(request).unwrap(),
-                &Url::parse(named).unwrap(),
-            )
-            .get(reqwest::header::AUTHORIZATION)
-            .map(|value| value.to_str().unwrap().to_string())
-        };
-        let rule = [(
-            "https://portmirror.example.com/",
-            "https://portmirror.example.com:8443/",
-        )];
-        let named = "https://portmirror.example.com/x";
-        let request = "https://portmirror.example.com:8443/x";
-        // a bare-host entry was written for the server the request was meant for
-        set(&rule, &["portmirror.example.com"]);
-        assert_eq!(header(request, named), None);
-        set(&rule, &["portmirror.example.com:8443"]);
-        assert_eq!(header(request, named).as_deref(), Some("Bearer tok"));
-        // HTTPS to HTTP on the same host sends nothing, even for an entry naming the port
-        let downgrade = [(
-            "https://portmirror.example.com/",
-            "http://portmirror.example.com:8080/",
-        )];
-        set(&downgrade, &["portmirror.example.com:8080"]);
-        assert_eq!(header("http://portmirror.example.com:8080/x", named), None);
+        // holds the settings lock and resets the settings afterwards
+        with_credentials(&[], || {
+            let set = |rules: &[(&str, &str)], keys: &[&str]| {
+                let mut settings = mise_settings::SettingsPartial::empty();
+                settings.http.credentials = Some(
+                    keys.iter()
+                        .map(|key| (key.to_string(), command("printf tok")))
+                        .collect(),
+                );
+                settings.url_replacements = Some(
+                    rules
+                        .iter()
+                        .map(|(from, to)| (from.to_string(), to.to_string()))
+                        .collect(),
+                );
+                crate::testing::reset_settings(Some(settings));
+            };
+            let header = |request: &str, named: &str| {
+                crate::http::rewritten_request_netrc_headers(
+                    &Url::parse(request).unwrap(),
+                    &Url::parse(named).unwrap(),
+                )
+                .get(reqwest::header::AUTHORIZATION)
+                .map(|value| value.to_str().unwrap().to_string())
+            };
+            let rule = [(
+                "https://portmirror.example.com/",
+                "https://portmirror.example.com:8443/",
+            )];
+            let named = "https://portmirror.example.com/x";
+            let request = "https://portmirror.example.com:8443/x";
+            // a bare-host entry was written for the server the request was meant for
+            set(&rule, &["portmirror.example.com"]);
+            assert_eq!(header(request, named), None);
+            set(&rule, &["portmirror.example.com:8443"]);
+            assert_eq!(header(request, named).as_deref(), Some("Bearer tok"));
+            // HTTPS to HTTP on the same host sends nothing, even for an entry naming the port
+            let downgrade = [(
+                "https://portmirror.example.com/",
+                "http://portmirror.example.com:8080/",
+            )];
+            set(&downgrade, &["portmirror.example.com:8080"]);
+            assert_eq!(header("http://portmirror.example.com:8080/x", named), None);
+        });
     }
 }
