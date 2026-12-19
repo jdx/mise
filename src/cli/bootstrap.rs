@@ -683,13 +683,18 @@ impl Bootstrap {
             Config::reset().await?;
         }
         let generation = OperationScope::begin("bootstrap", self.dry_run).await?;
-        let result = self.run_phases().await;
+        let mut result = self.run_phases().await;
         if !system::bootstrap_user::running_as_user() {
             // a sudo grant an interrupted `bootstrap remote --initial-user`
             // run could not remove goes at the end, however the run went: it
-            // may be the only sudo this run had to do its work with
+            // may be the only sudo this run had to do its work with. A run
+            // that leaves it in place has not succeeded
             if let Err(error) = system::first_run_grant::clean_up(self.dry_run) {
-                warn!("{error:#}");
+                if result.is_ok() {
+                    result = Err(error);
+                } else {
+                    warn!("{error:#}");
+                }
             }
         }
         generation.refresh_tracked().await;

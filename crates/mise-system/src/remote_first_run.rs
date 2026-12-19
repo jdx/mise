@@ -146,6 +146,10 @@ fn ssh_command() -> Result<std::path::PathBuf> {
 /// Exits 0 when the account can sudo without a password, or is root.
 const SUDO_CHECK_SCRIPT: &str = r#"[ "$(id -u)" = 0 ] && exit 0; command -v sudo >/dev/null 2>&1 || exit 1; sudo -k -n true </dev/null"#;
 
+/// [`SUDO_CHECK_SCRIPT`] that answers `sudo` or `no-sudo` and exits 0, so a
+/// failed connection is told apart from a refused sudo.
+const SUDO_ANSWER_SCRIPT: &str = r#"if ( [ "$(id -u)" = 0 ] && exit 0; command -v sudo >/dev/null 2>&1 || exit 1; sudo -k -n true </dev/null ); then echo sudo; else echo no-sudo; fi"#;
+
 /// [`SUDO_CHECK_SCRIPT`], which also prints the file `$1` when sudo works:
 /// the sudo may come from a grant an earlier run left there.
 const PROBE_SCRIPT: &str = r#"[ "$(id -u)" = 0 ] && exit 0; command -v sudo >/dev/null 2>&1 || exit 1; sudo -k -n true </dev/null || exit 1; sudo -n cat -- "$1" 2>/dev/null </dev/null; exit 0"#;
@@ -432,15 +436,20 @@ pub(crate) async fn revoke(
     );
     // the run's sudo came from the grant, so nothing so far shows the user
     // has any of its own
-    if session
-        .output_async(&["sh", "-c", SUDO_CHECK_SCRIPT])
+    match session
+        .output_async(&["sh", "-c", SUDO_ANSWER_SCRIPT])
         .await
-        .is_err()
     {
-        warn!(
+        Ok(answer) if answer.trim() == "sudo" => {}
+        Ok(_) => warn!(
             "{}: without the run's grant, {user} cannot sudo without a password, so later runs need --ask-sudo-password; to keep passwordless sudo, declare it, such as a NOPASSWD rule in [bootstrap.files.\"/etc/sudoers.d/90-{user}\"]",
             host.name
-        );
+        ),
+        Err(error) if mise_util::exit::requested_exit_code(&error).is_some() => return Err(error),
+        Err(error) => warn!(
+            "{}: removed the grant, but could not check whether {user} can still sudo without a password: {error:#}",
+            host.name
+        ),
     }
     Ok(())
 }
