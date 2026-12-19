@@ -183,6 +183,10 @@ heck = "0.5"
 fnox-client = "1.51"
 hex = "0.4"
 http = "1"
+hyper-util = { version = "0.1", features = [
+  "client-proxy",
+  "client-proxy-system",
+] }
 indenter = "0.3"
 indexmap = { version = "2", features = ["serde"] }
 clx = "3"
