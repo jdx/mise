@@ -159,7 +159,8 @@ exclude_packages = ["ghcr.io/jdx/mise:copr", "ghcr.io/jdx/perf-runner"]
 perf-runner = ["*"]
 minimum_release_age = "0s"
 
-# The mise release the docs jobs install with jdx/mise-action.
+# The mise release the docs and dependency-updates jobs install with
+# jdx/mise-action.
 [upgrade_prs.groups.mise-action-version]
 mise-action-version = ["*"]
 minimum_release_age = "0s"
@@ -169,7 +170,10 @@ files = [".github/workflows/perf.yml", ".github/workflows/perf-pr.yml"]
 run = 'bash "$MISE_DEPS_ROOT/scripts/deps/perf-runner.sh"'
 
 [deps.mise-action-version.upgrade]
-files = [".github/workflows/docs-impl.yml"]
+files = [
+  ".github/workflows/dependency-updates.yml",
+  ".github/workflows/docs-impl.yml",
+]
 run = 'bash "$MISE_DEPS_ROOT/scripts/deps/mise-action-version.sh"'
 
 [wrappers.cargo]
