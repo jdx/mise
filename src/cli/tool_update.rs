@@ -442,6 +442,28 @@ pub(super) fn rerun_in_global_scope() -> Result<()> {
 /// `args` without `-C`/`--cd`, which would put the command back in the
 /// directory it left.
 fn without_cd(args: impl Iterator<Item = String>) -> Vec<String> {
+    without_cd_with(args, &value_shorts())
+}
+
+/// The short flags of `upgrade`, `outdated` and the root that take a value.
+fn value_shorts() -> Vec<char> {
+    let spec = super::usage::spec();
+    let mut flags: Vec<&usage::SpecFlag> = spec.cmd.flags.iter().collect();
+    for name in ["upgrade", "outdated"] {
+        if let Some(cmd) = spec.cmd.find_subcommand(name) {
+            flags.extend(cmd.flags.iter());
+        }
+    }
+    flags
+        .into_iter()
+        .filter(|f| f.arg.is_some())
+        .flat_map(|f| f.short.iter().copied())
+        .collect()
+}
+
+/// `without_cd`, given which short flags take a value, so a bundle such as
+/// `-gCdir` or `-bC dir` is split where its `C` is a flag and not a value.
+fn without_cd_with(args: impl Iterator<Item = String>, value_shorts: &[char]) -> Vec<String> {
     let mut kept = vec![];
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
@@ -450,25 +472,33 @@ fn without_cd(args: impl Iterator<Item = String>) -> Vec<String> {
             kept.extend(args);
             break;
         }
-        if arg == "-C" || arg == "--cd" {
+        if arg == "--cd" {
             args.next();
             continue;
         }
-        if arg.starts_with("--cd=") || (arg.starts_with("-C") && arg.len() > 2) {
+        if arg.starts_with("--cd=") {
             continue;
         }
-        // A bundle of switches that take no value, then `C`: `-gC dir`, `-gCdir`.
-        // Any other letter may be an option that takes the rest as its value
-        // (`-EstagingCI`), so those stay untouched.
-        if arg.starts_with('-')
-            && let Some(i) = arg.find('C').filter(|i| *i > 1)
-            && arg[1..i].chars().all(|c| matches!(c, 'g' | 'n'))
-        {
-            if i + 1 == arg.len() {
-                args.next();
+        if arg.starts_with('-') && !arg.starts_with("--") {
+            let mut end = None;
+            for (i, c) in arg.char_indices().skip(1) {
+                if c == 'C' {
+                    end = Some(i);
+                    break;
+                }
+                if value_shorts.contains(&c) {
+                    break;
+                }
             }
-            kept.push(arg[..i].to_string());
-            continue;
+            if let Some(i) = end {
+                if i + 1 == arg.len() {
+                    args.next();
+                }
+                if i > 1 {
+                    kept.push(arg[..i].to_string());
+                }
+                continue;
+            }
         }
         kept.push(arg);
     }
@@ -513,18 +543,24 @@ pub(crate) async fn update_before_launch(config: &Arc<Config>, ts: &Toolset, bin
 
 #[cfg(test)]
 mod without_cd_tests {
-    use super::without_cd;
+    use super::{value_shorts, without_cd_with};
 
     fn run(args: &[&str]) -> Vec<String> {
-        without_cd(args.iter().map(|s| s.to_string()))
+        without_cd_with(args.iter().map(|s| s.to_string()), &value_shorts())
     }
 
     #[test]
     fn strips_cd_from_short_bundles() {
         assert_eq!(run(&["-gCproj", "tool"]), ["-g", "tool"]);
         assert_eq!(run(&["-gC", "proj", "tool"]), ["-g", "tool"]);
+        assert_eq!(run(&["-bC", "proj", "-g"]), ["-b", "-g"]);
         assert_eq!(run(&["-C", "proj", "-g"]), ["-g"]);
+        assert_eq!(run(&["-Cproj", "-g"]), ["-g"]);
         assert_eq!(run(&["-g", "--", "-gCx"]), ["-g", "--", "-gCx"]);
+    }
+
+    #[test]
+    fn keeps_values_and_positionals() {
         assert_eq!(
             run(&["-E", "stagingCI", "tool"]),
             ["-E", "stagingCI", "tool"]
