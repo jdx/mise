@@ -277,9 +277,24 @@ pub(in super::super) fn get(url: &str) -> io::Result<impl Read + use<>> {
             .timeout(Settings::get().http_download_timeout())
     })
     .map_err(io::Error::other)?;
-    let response = tokio::runtime::Handle::current()
-        .block_on(client.get(url).header("Accept-Encoding", "identity").send())
-        .map_err(|_| io::Error::other("public Go proxy request failed"))?;
+    let send = |url: reqwest::Url| {
+        tokio::runtime::Handle::current()
+            .block_on(client.get(url).header("Accept-Encoding", "identity").send())
+            .map_err(|_| io::Error::other("public Go proxy request failed"))
+    };
+    let proxy = reqwest::Url::parse(url).map_err(io::Error::other)?;
+    let mut response = send(proxy.clone())?;
+    // The proxy serves large modules from its storage bucket. Follow that
+    // one hop only. The bytes are still size-capped and checked against
+    // the pinned hash, so the redirect cannot change what is accepted.
+    if response.status().is_redirection() {
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .ok_or_else(|| io::Error::other("public Go proxy redirect without a location"))?;
+        response = send(storage_redirect(&proxy, location)?)?;
+    }
     if response.status() != reqwest::StatusCode::OK {
         return Err(io::Error::other(format!(
             "public Go proxy returned {}",
@@ -288,6 +303,30 @@ pub(in super::super) fn get(url: &str) -> io::Result<impl Read + use<>> {
     }
     let stream = response.bytes_stream().map_err(io::Error::other);
     Ok(SyncIoBridge::new(StreamReader::new(stream)))
+}
+
+/// The host proxy.golang.org redirects large module ZIPs to.
+const GO_PROXY_STORAGE: &str = "storage.googleapis.com";
+
+/// Where a redirect from the proxy may lead: only HTTPS on its storage
+/// host, on the default port and without credentials.
+fn storage_redirect(proxy: &reqwest::Url, location: &str) -> io::Result<reqwest::Url> {
+    let target = proxy.join(location).map_err(io::Error::other)?;
+    let host_ok = target.host_str().is_some_and(|host| {
+        host.trim_end_matches('.')
+            .eq_ignore_ascii_case(GO_PROXY_STORAGE)
+    });
+    if target.scheme() != "https"
+        || !host_ok
+        || target.port().is_some()
+        || !target.username().is_empty()
+        || target.password().is_some()
+    {
+        return Err(io::Error::other(
+            "public Go proxy redirected outside its storage host",
+        ));
+    }
+    Ok(target)
 }
 
 #[cfg(test)]
@@ -512,5 +551,27 @@ mod tests {
         );
         downloads.request(url, |_| Ok(&b"ZIP"[..]))?;
         Ok(())
+    }
+
+    #[test]
+    fn proxy_redirects_only_reach_its_storage_host() {
+        let proxy = reqwest::Url::parse(
+            "https://proxy.golang.org/github.com/ethereum/go-ethereum/@v/v1.13.0.zip",
+        )
+        .unwrap();
+        let storage = "https://storage.googleapis.com/proxy-golang-org-prod/365690031bd1abba-github.com:ethereum:go-ethereum-v1.13.0.zip?Expires=1&Signature=x";
+        assert_eq!(storage_redirect(&proxy, storage).unwrap().as_str(), storage);
+        assert!(storage_redirect(&proxy, "https://STORAGE.googleapis.com./x.zip").is_ok());
+        for refused in [
+            "http://storage.googleapis.com/x.zip",
+            "https://storage.googleapis.com:8443/x.zip",
+            "https://user:pass@storage.googleapis.com/x.zip",
+            "https://storage.googleapis.com.evil.invalid/x.zip",
+            "https://evil.invalid/storage.googleapis.com/x.zip",
+            "https://proxy.golang.org/other/@v/v1.0.0.zip",
+            "/other/@v/v1.0.0.zip",
+        ] {
+            assert!(storage_redirect(&proxy, refused).is_err(), "{refused}");
+        }
     }
 }
