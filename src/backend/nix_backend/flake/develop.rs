@@ -338,7 +338,14 @@ impl Session<'_> {
                     ),
                 }
                 drop(lease);
-                Runtime::open(self.root, &key)?
+                let cache = Runtime::open(self.root, &key)?;
+                // Another run may have published the signed shell while
+                // the writer lock was released.
+                if let Some(receipt) = cache.read::<DevShellReceipt>()? {
+                    let plan = receipt.replay(self.snapshot, closure, client, &cache.store)?;
+                    return Ok((plan, cache.lease, system));
+                }
+                cache
             } else {
                 cache
             };
@@ -414,7 +421,6 @@ impl Session<'_> {
     /// Restore the pinned local build of this shell, if there is one,
     /// without fetching or building anything.
     fn restore_local(&self, client: &Client) -> Result<Option<mise_pkg_nix_build::DevShellPlan>> {
-        let closure = &self.resolved.closure;
         let entry = super::generation::Entry::lock(
             self.data,
             &self.project.root,
@@ -425,10 +431,36 @@ impl Session<'_> {
         let Some((receipt, store, builds)) = entry.existing()? else {
             return Ok(None);
         };
-        receipt
-            .restore_dev_shell(self.snapshot, closure, client, (&store, &builds))
-            .wrap_err("verifying the locally built development shell inputs")
+        self.restore_receipt(&receipt, client, (&store, &builds))
             .map(Some)
+    }
+
+    /// Recheck a pinned local build offline under the current approvals and
+    /// evaluation fetches, as it was planned.
+    fn restore_receipt(
+        &self,
+        receipt: &mise_pkg_nix_build::LocalBuildReceipt,
+        client: &Client,
+        directories: (&Path, &Path),
+    ) -> Result<mise_pkg_nix_build::DevShellPlan> {
+        let closure = &self.resolved.closure;
+        match self.go {
+            Some(go) => receipt.restore_dev_shell_with_public_go_proxy_and_fetches(
+                self.snapshot,
+                closure,
+                client,
+                directories,
+                (&go.policy, self.fetched),
+            ),
+            None => receipt.restore_dev_shell_with_fetches(
+                self.snapshot,
+                closure,
+                client,
+                directories,
+                self.fetched,
+            ),
+        }
+        .wrap_err("verifying the locally built development shell inputs")
     }
 
     /// Substitute what the signed cache has, then fetch and build the rest of
@@ -454,24 +486,7 @@ impl Session<'_> {
             offline.then_some(OFFLINE_LOCAL_MISS),
         )?;
         if let Some((receipt, store, builds)) = entry.existing()? {
-            let directories = (store.as_path(), builds.as_path());
-            return match self.go {
-                Some(go) => receipt.restore_dev_shell_with_public_go_proxy_and_fetches(
-                    self.snapshot,
-                    closure,
-                    client,
-                    directories,
-                    (&go.policy, self.fetched),
-                ),
-                None => receipt.restore_dev_shell_with_fetches(
-                    self.snapshot,
-                    closure,
-                    client,
-                    directories,
-                    self.fetched,
-                ),
-            }
-            .wrap_err("verifying the locally built development shell inputs");
+            return self.restore_receipt(&receipt, client, (&store, &builds));
         }
         ensure!(!offline, OFFLINE_LOCAL_MISS);
         ensure!(
