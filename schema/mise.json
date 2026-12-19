@@ -2552,6 +2552,39 @@
             }
           }
         },
+        "http": {
+          "type": "object",
+          "unevaluatedProperties": false,
+          "properties": {
+            "credentials": {
+              "description": "Credentials mise sends to specific hosts, from a command or a Git credential helper run at request time.",
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "command": {
+                    "type": "string",
+                    "description": "Shell command that prints the secret on stdout."
+                  },
+                  "git_credentials": {
+                    "type": "boolean",
+                    "description": "Ask `git credential fill` for the host."
+                  },
+                  "scheme": {
+                    "type": "string",
+                    "enum": ["bearer", "basic"],
+                    "description": "How to send the secret: `Authorization: Bearer` or HTTP Basic."
+                  },
+                  "username": {
+                    "type": "string",
+                    "description": "With `scheme = \"basic\"`, the user name; `command` then prints only the password."
+                  }
+                }
+              }
+            }
+          }
+        },
         "http_download_timeout": {
           "default": "30m",
           "description": "Total time allowed to download one file, including retries.",
