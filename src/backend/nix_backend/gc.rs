@@ -20,22 +20,47 @@ pub(crate) type Infos = BTreeMap<String, String>;
 /// Narinfos saved after a verified install, so an offline reinstall can
 /// reuse store objects. They are only a cache: every install rechecks
 /// their signatures, and cleanup treats the file as a sidecar.
+const MAX_INFOS: u64 = 32 << 20;
+
 pub(crate) fn load_infos(path: &Path) -> Result<Infos> {
     match File::open(path) {
-        Ok(file) => Ok(serde_json::from_reader(file.take(32 << 20))?),
+        Ok(file) => Ok(serde_json::from_reader(file.take(MAX_INFOS))?),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Infos::new()),
         Err(e) => Err(e.into()),
     }
 }
 
+/// Each writer stages its own file, named like a sidecar (64 alphanumeric
+/// characters), so concurrent installs of one output never share it and
+/// one left by an interrupted save does not block cleanup. The rename is
+/// atomic, so the last complete save wins. Narinfos too large to load back
+/// are not saved.
 pub(crate) fn save_infos(path: &Path, infos: &Infos) -> Result<()> {
     let parent = path
         .parent()
-        .ok_or_else(|| eyre!("invalid Nix metadata path"))?;
-    let pending = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(&pending, infos)?;
+        .ok_or_else(|| eyre!("invalid Nix metadata path {}", path.display()))?;
+    let data = serde_json::to_vec(infos)?;
+    if data.len() as u64 > MAX_INFOS {
+        debug!(
+            "not saving {} bytes of narinfos to {}",
+            data.len(),
+            path.display()
+        );
+        return Ok(());
+    }
+    let mut pending = stage_infos(parent)?;
+    io::Write::write_all(&mut pending, &data)?;
+    pending.as_file().sync_all()?;
     pending.persist(path)?;
     Ok(())
+}
+
+pub(crate) fn stage_infos(parent: &Path) -> io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix("")
+        .suffix(".json")
+        .rand_bytes(64)
+        .tempfile_in(parent)
 }
 
 pub(crate) fn sync_dir(path: &Path) -> Result<()> {

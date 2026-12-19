@@ -284,6 +284,9 @@ pub(super) fn materialize<R: Read>(
             &mut fetch,
         )?);
     }
+    // Save before publishing: a retry of a ready group returns early and
+    // would never write them. Without a receipt the file is only ignored.
+    gc::save_infos(&metadata, &infos)?;
     let journal = journal_path(&receipt_path, root.path())?;
     let reservation = File::open(root.path())?;
     gc::reserve_group(root.path(), &journal)?;
@@ -365,8 +368,7 @@ pub(super) fn materialize<R: Read>(
     let _ = root.keep();
     // A sync failure after rename is ambiguous. Keep all receipts and data.
     gc::sync_dir(parent)?;
-    gc::clear_journal(&journal)?;
-    gc::save_infos(&metadata, &infos)
+    gc::clear_journal(&journal)
 }
 
 // Named like a tool's narinfo sidecar (64 hex digits) so cleanup keeps it

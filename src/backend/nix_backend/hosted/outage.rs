@@ -153,7 +153,7 @@ mod tests {
         let (_, bytes) = pointer(|key| {
             assert_eq!(
                 key,
-                "v1/c03203fe018f50acc8ad27ee840707732bebb7a48acd6b248e6832aa6d63d6e6/stable.json"
+                "v1/a55dc89a3f9014a8c32357f7850cee8485690f535fe73db71e2ca09ad20b8d48/stable.json"
             );
             Ok(Box::new(io::repeat(b'x')))
         })?;

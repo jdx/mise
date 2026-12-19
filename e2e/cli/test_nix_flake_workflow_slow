@@ -40,16 +40,19 @@ assert_fail_contains "mise flake develop --no-build '.#local' -- proj" "missing 
 assert_contains "mise flake develop '.#local' -- proj" "proj"
 
 # The checkout is untouched: no config, lock, result link, cache or hook.
-assert "git status --porcelain --ignored --untracked-files=all" ""
+assert_empty "git status --porcelain --ignored --untracked-files=all"
 assert_fail "test -e mise.toml"
 assert_fail "test -e mise.lock"
 assert_fail "test -e hook-ran"
 # Entering the directory changes nothing compared with an empty one.
-assert "mise hook-env -s bash --force | grep -v __MISE_" "$(cd ../empty && mise hook-env -s bash --force | grep -v __MISE_)"
+# Compare files: assert skips the check when the expected output is empty.
+mise hook-env -s bash --force | { grep -v __MISE_ || true; } >../here.env
+(cd ../empty && mise hook-env -s bash --force) | { grep -v __MISE_ || true; } >../empty.env
+assert_succeed "diff ../empty.env ../here.env"
 
 # Warm runs need no network. Any connection attempt fails at the proxy.
 export MISE_OFFLINE=1 HTTPS_PROXY=http://127.0.0.1:1 HTTP_PROXY=http://127.0.0.1:1 NO_PROXY=''
 use_flake
 # The local build is reused offline.
 assert_contains "mise flake develop '.#local' -- proj" "proj"
-assert "git status --porcelain --ignored --untracked-files=all" ""
+assert_empty "git status --porcelain --ignored --untracked-files=all"
