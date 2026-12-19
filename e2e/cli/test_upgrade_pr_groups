@@ -539,6 +539,25 @@ git add -A
 git commit -qm "two versions of twomajor"
 git push -q -f "$REMOTE" HEAD:main
 assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --group exact 2>&1" "changed no config or lockfile"
+# So is one an idiomatic version file asks for, which mise does not write.
+cat >mise.toml <<'TOML'
+[settings]
+idiomatic_version_file_enable_tools = ["dummy"]
+
+[upgrade_prs.groups.major]
+tools = ["dummy"]
+bump = true
+
+[upgrade_prs.groups.refresh]
+tools = ["*"]
+TOML
+echo 1 >.dummy-version
+mise lock
+git add -A
+git commit -qm "an idiomatic version file"
+git push -q -f "$REMOTE" HEAD:main
+assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --group major 2>&1" "changed no config or lockfile"
+assert "cat .dummy-version" "1"
 
 # A group's dir must be in this repository: its pull request goes to it.
 git init -q other
