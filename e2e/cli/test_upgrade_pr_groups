@@ -531,6 +531,14 @@ mv mise.toml.new mise.toml
 git commit -qam "keep twomajor's requirement"
 git push -q -f "$REMOTE" HEAD:main
 assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --group exact 2>&1" "changed no config or lockfile"
+# So is one with two versions, whose requirement mise does not rewrite.
+sed 's/^twomajor = .*$/twomajor = ["2", "1.0.0"]/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+mise lock
+git add -A
+git commit -qm "two versions of twomajor"
+git push -q -f "$REMOTE" HEAD:main
+assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --group exact 2>&1" "changed no config or lockfile"
 
 # A group's dir must be in this repository: its pull request goes to it.
 git init -q other
