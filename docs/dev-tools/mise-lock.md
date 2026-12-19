@@ -636,10 +636,13 @@ mise upgrade --pr --dry-run --json
   source_urls = ["https://github.com/jdx/*"]
   ```
 
-  mise reads the repositories with `cargo metadata --locked`, which downloads
-  the crates it has not seen. A `git+` prefix, a `.git` suffix and a trailing
-  `/` are ignored, and case does not matter. Other providers do not have this
-  key.
+  mise reads the repositories with `cargo metadata --locked --all-features`,
+  which downloads the crates it has not seen. A `git+` prefix, a `.git` suffix
+  and a trailing `/` are ignored, and case does not matter. A crate locked
+  from more than one repository goes to the group only when each of them
+  matches, and the group always names the crates it updates, so crates it did
+  not match, such as git dependencies, stay as they are. Other providers do
+  not have this key.
 
 - **Failures.** A group that fails is reported, the others still run, and the
   command exits non-zero at the end.

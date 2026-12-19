@@ -140,7 +140,7 @@ struct Universe {
     bump_failed: BTreeMap<String, String>,
     /// Each package's source repository URL, by provider, for the providers a
     /// group with `source_urls` takes.
-    sources: BTreeMap<String, BTreeMap<String, String>>,
+    sources: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
     /// Providers whose source repositories could not be read, with why.
     sources_failed: BTreeMap<String, String>,
 }
@@ -351,7 +351,9 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                             .sources
                             .get(provider)
                             .and_then(|urls| urls.get(name))
-                            .is_some_and(|url| sources.is_match(url)),
+                            // A name locked from more than one repository is
+                            // taken only when each of them matches.
+                            .is_some_and(|urls| urls.iter().all(|url| sources.is_match(url))),
                     };
                     let matched = names
                         .iter()
@@ -367,7 +369,13 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                     if matched.is_empty() {
                         continue;
                     }
-                    let selection = if untouched && matched.len() == names.len() {
+                    // A group that picks packages by repository names them:
+                    // updating the provider whole would also move crates the
+                    // listing leaves out, such as git dependencies.
+                    let selection = if untouched
+                        && matched.len() == names.len()
+                        && group.source_urls.is_empty()
+                    {
                         Selection::All
                     } else {
                         Selection::Only(matched)
@@ -1407,14 +1415,20 @@ mod tests {
             bump_failed: BTreeMap::new(),
             sources: BTreeMap::from([(
                 "cargo".into(),
-                BTreeMap::from(
-                    [
-                        ("aube", "https://github.com/endevco/aube"),
-                        ("aube-lock", "https://github.com/endevco/aube"),
-                        ("serde", "https://github.com/serde-rs/serde"),
-                    ]
-                    .map(|(name, url)| (name.to_string(), url.to_string())),
-                ),
+                [
+                    ("aube", "https://github.com/endevco/aube"),
+                    ("aube-lock", "https://github.com/endevco/aube"),
+                    ("serde", "https://github.com/serde-rs/serde"),
+                    ("tokio", "https://github.com/tokio-rs/tokio"),
+                    ("tokio", "https://github.com/endevco/tokio-fork"),
+                ]
+                .into_iter()
+                .fold(BTreeMap::new(), |mut urls, (name, url)| {
+                    urls.entry(name.to_string())
+                        .or_insert_with(BTreeSet::new)
+                        .insert(url.to_string());
+                    urls
+                }),
             )]),
             sources_failed: BTreeMap::new(),
         }
@@ -1469,8 +1483,21 @@ mod tests {
         let claims = claim(&[("endev", &endev), ("cargo", &cargo)], &universe());
         assert_eq!(claims[0].providers["cargo"], only(&["aube", "aube-lock"]));
         assert!(claims[0].error.is_none());
-        // tokio names no repository, so only a group without source_urls takes it.
+        // tokio is also locked from a repository elsewhere, so only a group
+        // without source_urls takes it.
         assert_eq!(claims[1].providers["cargo"], only(&["serde", "tokio"]));
+        // Matching every name still names them, rather than updating cargo whole.
+        let all = group(
+            r#"
+            cargo = ["*"]
+            source_urls = ["https://github.com/*"]
+            "#,
+        );
+        let claims = claim(&[("all", &all)], &universe());
+        assert_eq!(
+            claims[0].providers["cargo"],
+            only(&["aube", "aube-lock", "serde", "tokio"])
+        );
         // Only cargo packages have one.
         let docker = group(
             r#"
