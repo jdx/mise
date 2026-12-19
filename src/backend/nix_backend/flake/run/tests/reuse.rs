@@ -1,5 +1,5 @@
 use super::*;
-use std::os::unix::fs::{MetadataExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
 #[test]
 fn only_builds_reuse_a_signed_output() -> Result<()> {
@@ -144,6 +144,8 @@ fn reject_changed_build_without_fetching_repairing_or_removing_it() -> Result<()
     let file = built.join("bin/file");
     let mut bytes = fs::read(&file)?;
     bytes[1] ^= 1;
+    // Published outputs are read-only, so tamper as their owner could.
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755))?;
     fs::write(&file, &bytes)?;
     assert!(build().is_err());
     assert_eq!(fs::read(file)?, bytes);
