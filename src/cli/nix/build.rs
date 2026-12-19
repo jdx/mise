@@ -40,7 +40,10 @@ pub(super) struct Build {
     output: Option<String>,
 
     /// Also make a symlink at PATH to the built output. Only a symlink
-    /// already at PATH is replaced; anything else there is refused.
+    /// already at PATH is replaced; anything else there is refused. If
+    /// another process puts something else at PATH while mise replaces the
+    /// link, mise keeps that in a .mise-link-* directory beside PATH and
+    /// names it.
     #[usage(short = 'o', long, value_name = "PATH")]
     out_link: Option<std::path::PathBuf>,
 
@@ -163,6 +166,17 @@ impl Build {
 /// swapped back over a change that may be newer still.
 #[cfg(nix_store)]
 fn out_link(target: &std::path::Path, link: &std::path::Path) -> Result<()> {
+    out_link_with(target, link, || {})
+}
+
+/// `out_link`, running `between` after the check and before the swap, where
+/// tests stand in for another process.
+#[cfg(nix_store)]
+fn out_link_with(
+    target: &std::path::Path,
+    link: &std::path::Path,
+    mut between: impl FnMut(),
+) -> Result<()> {
     use eyre::WrapErr;
     use rustix::{
         fs::{CWD, RenameFlags, renameat_with},
@@ -195,6 +209,7 @@ fn out_link(target: &std::path::Path, link: &std::path::Path) -> Result<()> {
             .wrap_err_with(context)?;
         let temp = scratch.path().join("link");
         symlink(target, &temp).wrap_err_with(context)?;
+        between();
         match renameat_with(CWD, &temp, CWD, link, RenameFlags::EXCHANGE) {
             Ok(()) => {}
             Err(Errno::NOENT) => continue,
@@ -264,6 +279,41 @@ fn out_link_replaces_only_a_symlink() -> Result<()> {
     out_link(&second, &long)?;
     assert_eq!(std::fs::read_link(&long)?, second);
     assert_eq!(std::fs::read_dir(dir.path())?.count(), 4);
+    Ok(())
+}
+
+#[cfg(nix_store)]
+#[test]
+fn out_link_keeps_what_appears_during_the_swap() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (old, build) = (dir.path().join("old"), dir.path().join("build"));
+    let link = dir.path().join("result");
+    std::os::unix::fs::symlink(&old, &link)?;
+    // Another process saves a file over the link after mise checked it.
+    let err = out_link_with(&build, &link, || {
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, "saved").unwrap();
+    })
+    .unwrap_err();
+    assert_eq!(std::fs::read_link(&link)?, build);
+    let kept = std::fs::read_dir(dir.path())?
+        .map(|entry| entry.unwrap().path().join("link"))
+        .find(|path| path.is_file())
+        .expect("the saved file is kept");
+    assert_eq!(std::fs::read_to_string(&kept)?, "saved");
+    assert!(
+        err.to_string().contains(&kept.display().to_string()),
+        "{err:#}"
+    );
+    // Another process replaces the link with its own: that is a symlink,
+    // which -o replaces, and nothing is left behind.
+    let theirs = dir.path().join("theirs");
+    out_link_with(&build, &link, || {
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&theirs, &link).unwrap();
+    })?;
+    assert_eq!(std::fs::read_link(&link)?, build);
+    assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
     Ok(())
 }
 
