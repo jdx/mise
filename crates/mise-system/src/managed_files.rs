@@ -1304,9 +1304,11 @@ pub(crate) fn apply_labeled(
     // Written down before any file changes: once a file that notifies a
     // service matches, a later run has nothing to notify, so a run that stops
     // before its services stage would lose the reload. A failed write keeps
-    // the record too, since part of the plan may already be applied.
+    // the record too, since part of the plan may already be applied. The
+    // record stays locked until the files are written, so a services apply
+    // running meanwhile reloads with the new files, not the old ones.
     #[cfg(target_os = "linux")]
-    crate::pending_reloads::record(
+    let _recorded = crate::pending_reloads::record(
         &crate::pending_reloads::default_path(),
         &report.notified_services,
     );

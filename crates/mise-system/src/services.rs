@@ -515,9 +515,11 @@ pub fn apply_with_notifications(
     yes: bool,
 ) -> Result<GatedServices> {
     // a reload an earlier apply did not make is asked for again: the file
-    // that notified it already matches, so it notifies nothing now
+    // that notified it already matches, so it notifies nothing now. A files
+    // apply still writing what it recorded is waited for.
     let pending_path = crate::pending_reloads::default_path();
-    let notifications = &crate::pending_reloads::with_recorded(&pending_path, notifications);
+    let notifications =
+        &crate::pending_reloads::with_recorded_after_writes(&pending_path, notifications);
     let mut actions = vec![];
     let mut unknown = vec![];
     // the entries notified for each unit, by manager and unit
