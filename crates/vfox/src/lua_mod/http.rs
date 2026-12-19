@@ -237,11 +237,6 @@ fn add_resolved_headers(
     original_url: &str,
     mut headers: HeaderMap,
 ) -> HeaderMap {
-    // What the resolver adds is only ever absent headers, and looking it up can run a
-    // credential helper, so a request that carries its own login does not ask.
-    if headers.contains_key(AUTHORIZATION) {
-        return headers;
-    }
     let Ok(resolver) =
         lua.named_registry_value::<mlua::Function>(crate::http::HTTP_HEADERS_RESOLVER_REGISTRY_KEY)
     else {
