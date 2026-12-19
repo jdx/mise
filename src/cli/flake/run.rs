@@ -2,8 +2,8 @@ use eyre::Result;
 
 /// [experimental] Run a trusted local flake app
 ///
-/// Like mise flake build, installs what the signed Nix cache has and on Linux
-/// builds a missing app in Bubblewrap, unless --no-build is given. Review the
+/// Like mise flake build, installs what the signed Nix cache has and builds a
+/// missing app in the sandbox, unless --no-build is given. Review the
 /// program first. By default the app runs with your permissions in the current
 /// directory. No shell hooks run. Repeat the approvals for offline use.
 ///
