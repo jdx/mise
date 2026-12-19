@@ -1,3 +1,4 @@
+mod extra_bindings;
 pub mod generate;
 mod graph;
 mod native_packages;
@@ -5,6 +6,7 @@ pub mod skills;
 pub mod transaction;
 pub mod write;
 
+use extra_bindings::{ExtraBinding, preserve_extra_bindings, task_tool_bindings};
 pub use graph::sidecar_root;
 pub use graph::symlink_below;
 pub(crate) use graph::{GraphRef, NativeGraph};
@@ -6185,70 +6187,14 @@ pub(crate) async fn update_lockfiles(
         )
         .await;
 
-        // Tool stubs are not in the toolset but lock into this file too.
-        let stub_requests = existing_lockfile
-            .tool_stubs()
-            .iter()
-            .filter_map(|reference| {
-                let path = tool_stub_path(&lockfile_path, reference);
-                // A stub that moved to another lockfile selects nothing here.
-                if !path.is_file()
-                    || !lockfile_path_for_tool_stub(&path).is_some_and(|(stub_lockfile, _)| {
-                        same_file_path(&stub_lockfile, &lockfile_path)
-                    })
-                {
-                    return None;
-                }
-                crate::tool_stub::ToolStubFile::from_file(&path)
-                    .and_then(|stub| stub.to_tool_request(&path))
-                    .inspect_err(|err| {
-                        debug!("skipping tool stub {}: {err:#}", display_path(&path))
-                    })
-                    .ok()
-            })
-            .collect_vec();
-        let mut selected_python_specifiers: HashMap<String, HashSet<SelectedPython>> =
-            HashMap::new();
-        for request in tool_versions_by_short
-            .values()
-            .flatten()
-            .map(|tv| &tv.request)
-            .chain(&stub_requests)
-        {
-            // A bad `python` option must not fail an unrelated lockfile rewrite.
-            let dependency = match crate::backend::pipx::selected_python_dependency(request) {
-                Ok(dependency) => dependency,
-                Err(err) => {
-                    debug!("skipping selected python of {}: {err:#}", request.ba());
-                    continue;
-                }
-            };
-            if let Some(dependency) = dependency {
-                // Options can differ per platform (`compile` applies to the host
-                // only), so keep every variant the lockfile can hold.
-                let mut platforms = existing_lockfile
-                    .all_platform_keys()
-                    .iter()
-                    .filter_map(|key| Platform::parse(key).ok())
-                    .collect_vec();
-                platforms.push(Platform::current());
-                for platform in platforms {
-                    let options = dependency
-                        .backend()
-                        .and_then(|backend| {
-                            backend.lockfile_options(&dependency, &PlatformTarget::new(platform))
-                        })
-                        .unwrap_or_default();
-                    selected_python_specifiers
-                        .entry(
-                            crate::toolset::install_state::state_short(&dependency.ba().short)
-                                .into_owned(),
-                        )
-                        .or_default()
-                        .insert((dependency.version(), options));
-                }
-            }
-        }
+        let extra_bindings = extra_bindings::for_install(
+            config,
+            &configs,
+            &lockfile_path,
+            &existing_lockfile,
+            &tool_versions_by_short,
+        );
+        let file_tasks = std::cell::LazyCell::new(|| config.may_have_file_tasks_for_lock(&configs));
 
         let tools_by_short: HashMap<String, Vec<LockfileTool>> = tool_versions_by_short
             .iter()
@@ -6283,18 +6229,7 @@ pub(crate) async fn update_lockfiles(
                 continue;
             }
             let versions = &tool_versions_by_short[&short];
-            let bindings = entries
-                .iter()
-                .flat_map(|entry| {
-                    entry.specifiers.iter().map(|specifier| {
-                        (
-                            specifier.clone(),
-                            entry.version.clone(),
-                            entry.options.clone(),
-                        )
-                    })
-                })
-                .collect_vec();
+            let bindings = extra_bindings::ProjectBindings::capture(&entries);
             // Normal monorepo installs load only the current config hierarchy,
             // not every sibling project. Consensus among those visible requests
             // is therefore not authoritative for the shared root lockfile. Fail
@@ -6366,11 +6301,16 @@ pub(crate) async fn update_lockfiles(
                     existing_lockfile.tools_for(&short),
                     &consumed_keys,
                 );
+            } else if existing_lockfile.uses_request_bindings()
+                && !unrecorded.contains_key(&short)
+                && !*file_tasks
+            {
+                bindings.refresh(&mut merged_tools);
             }
             if let Some(specifiers) =
-                selected_python_specifiers.get(&*crate::toolset::install_state::state_short(&short))
+                extra_bindings.get(&*crate::toolset::install_state::state_short(&short))
             {
-                preserve_selected_python_entries(
+                preserve_extra_bindings(
                     &mut merged_tools,
                     existing_lockfile.tools_for(&short),
                     specifiers,
@@ -6400,11 +6340,7 @@ pub(crate) async fn update_lockfiles(
                 crate::toolset::install_state::state_short(&short).into_owned(),
                 merged_tools,
             );
-            if existing_lockfile.uses_request_bindings() {
-                for (specifier, version, options) in bindings {
-                    existing_lockfile.bind_request(&short, &specifier, &version, &options);
-                }
-            }
+            bindings.apply(&mut existing_lockfile, &short);
         }
 
         // Merge conda packages from new_versions into the lockfile
@@ -6793,6 +6729,7 @@ fn prune_verified_provenance_baselines(
     tools: &mut Vec<LockfileTool>,
     requested_versions: &BTreeSet<String>,
     platform_key: &str,
+    task_bindings: Option<&HashSet<ExtraBinding>>,
 ) -> Vec<String> {
     let mut pruned = Vec::new();
     loop {
@@ -6811,6 +6748,15 @@ fn prune_verified_provenance_baselines(
                 platform_key,
                 None,
             )
+            // A prior version may also be a live task pin. Keep that exact
+            // row without treating it as another verified upgrade.
+            .filter(|baseline| {
+                !task_bindings.is_some_and(|bindings| {
+                    bindings.iter().any(|(selector, options)| {
+                        baseline.options == *options && baseline.specifiers.contains(selector)
+                    })
+                })
+            })
             .map(|baseline| (baseline.version.clone(), baseline.options.clone()))
         };
         let requested = tools
@@ -7149,9 +7095,8 @@ pub(crate) async fn auto_lock_new_versions(
     let deferred_retry_only = new_versions.is_empty();
     let mut all_provenance_errors: Vec<String> = Vec::new();
 
-    // Versions each lockfile's requests resolve to, mirroring what `update_lockfiles`
-    // writes. Anything else left in a lockfile is either a monorepo sibling's entry or
-    // a deferred provenance baseline; the latter is pruned once its upgrade verifies.
+    // Project and installed versions. Task selectors are matched against the
+    // current lockfile under the writer guard before pruning baselines.
     let mut requested_versions_by_lockfile: HashMap<PathBuf, HashMap<String, BTreeSet<String>>> =
         HashMap::new();
     for (source, tools) in tools_by_source_for_update(ts, new_versions) {
@@ -7206,6 +7151,7 @@ pub(crate) async fn auto_lock_new_versions(
         }
     }
 
+    let writers = config_paths_by_lockfile(config);
     for (lockfile_path, versions) in candidate_versions_by_lockfile {
         // Only update existing lockfiles (consistent with update_lockfiles)
         if !lockfile_path.exists() || tool_config_locked.contains(&lockfile_path) {
@@ -7373,6 +7319,14 @@ pub(crate) async fn auto_lock_new_versions(
             let current_platform = Platform::current().to_key();
             let empty = BTreeSet::new();
             let requested = requested_versions_by_lockfile.get(&lockfile_path);
+            let tasks = task_tool_bindings(
+                config,
+                writers
+                    .get(&lockfile_path)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+                &lockfile,
+            );
             for (short, tools) in lockfile.tools.iter_mut() {
                 let requested_versions = requested
                     .and_then(|requested| requested.get(short))
@@ -7381,6 +7335,7 @@ pub(crate) async fn auto_lock_new_versions(
                     tools,
                     requested_versions,
                     &current_platform,
+                    tasks.get(short),
                 ) {
                     debug!(
                         "auto-lock: pruned {short}@{version} from {}: provenance baseline no longer needed",
@@ -8189,49 +8144,6 @@ fn preserve_absent_tool_entries(
             .cmp(&b.version)
             .then_with(|| a.options.cmp(&b.options))
     });
-}
-
-/// A selected Python request: its selector and the lockfile options an entry
-/// for it carries.
-type SelectedPython = (String, BTreeMap<String, String>);
-
-/// The Python a pipx tool selects is a private runtime: installs never return
-/// it, so an update would drop its entry. Keep entries bound to a selected
-/// request unless this update locked that request itself. An entry for the same
-/// selector with other options is another request and does not cover it.
-fn preserve_selected_python_entries(
-    merged_tools: &mut Vec<LockfileTool>,
-    existing_tools: Option<&Vec<LockfileTool>>,
-    selected: &HashSet<SelectedPython>,
-) {
-    let Some(existing_tools) = existing_tools else {
-        return;
-    };
-    let binds = |tool: &LockfileTool, (specifier, options): &SelectedPython| {
-        tool.options == *options && tool.specifiers.contains(specifier)
-    };
-    let unlocked: Vec<&SelectedPython> = selected
-        .iter()
-        .filter(|request| !merged_tools.iter().any(|tool| binds(tool, request)))
-        .collect();
-    for existing_tool in existing_tools {
-        let bound: Vec<&SelectedPython> = unlocked
-            .iter()
-            .copied()
-            .filter(|request| binds(existing_tool, request))
-            .collect();
-        if !bound.is_empty()
-            && !merged_tools.iter().any(|tool| {
-                tool.version == existing_tool.version && tool.options == existing_tool.options
-            })
-        {
-            // A shared entry may carry requests that moved to another version.
-            let mut tool = existing_tool.clone();
-            tool.specifiers
-                .retain(|specifier| bound.iter().any(|(selected, _)| selected == specifier));
-            merged_tools.push(tool);
-        }
-    }
 }
 
 fn derive_lockfile_discovery(config: &Config) -> LockfileDiscovery {

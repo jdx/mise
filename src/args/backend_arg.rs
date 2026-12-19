@@ -131,6 +131,10 @@ pub struct BackendArg {
     resolution: BackendResolution,
     registry_version: Option<String>,
     install_short: Option<&'static str>,
+    // Prune resolves other projects in one process. Their aliases need
+    // the registry name from the declaring project, even after routing
+    // has replaced the target with a concrete backend.
+    tracked_registry_short: Option<String>,
     // TODO: make this not a hash key anymore to use this
     // backend: OnceCell<ABackend>,
 }
@@ -438,6 +442,7 @@ impl BackendArg {
             resolution,
             registry_version: None,
             install_short: None,
+            tracked_registry_short: None,
             // backend: Default::default(),
         }
     }
@@ -797,9 +802,21 @@ impl BackendArg {
         REGISTRY.contains_key(name).then(|| name.to_string())
     }
 
+    pub(crate) fn set_tracked_alias(&mut self, target: &str) {
+        let short = if target.contains(':') || self.has_env_backend_override() {
+            &self.short
+        } else {
+            target
+        };
+        self.tracked_registry_short = Some(short.to_owned());
+    }
+
     /// The registry key this arg's metadata should be read from: the tool a
     /// bare alias points at, or the short itself.
     fn registry_short(&self) -> String {
+        if let Some(short) = &self.tracked_registry_short {
+            return short.clone();
+        }
         self.aliased_registry_short()
             .unwrap_or_else(|| self.short.to_string())
     }

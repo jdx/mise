@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+
+# The project and a task can require different versions of the same tool.
+# Installing either must leave the other selector locked.
+export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1 MISE_OFFLINE=1
+
+cat >mise.toml <<'TOML'
+[tools]
+dummy = "1.0.0"
+
+[tasks.check]
+tools = { dummy = { version = "2.0.0" } }
+run = "dummy"
+TOML
+cp mise.toml current.toml
+cat >>mise.toml <<'TOML'
+
+[tasks.retired]
+tools = { dummy = "1.1.0" }
+run = "dummy"
+TOML
+
+assert_succeed "mise lock"
+assert_contains "cat mise.lock" 'version = "1.1.0"'
+mv current.toml mise.toml
+assert_succeed "mise install"
+assert_not_contains "cat mise.lock" 'version = "1.1.0"'
+assert_contains "cat mise.lock" 'version = "2.0.0"'
+assert_succeed "mise lock --check"
+
+cp mise.lock before-task
+assert "mise run check" "This is Dummy 2.0.0!"
+assert "mise x -- dummy" "This is Dummy 1.0.0!"
+assert_succeed "mise lock --check"
+assert_succeed "cmp before-task mise.lock"
+
+# The project tool is already installed. A merge still needs to keep the
+# tool the task inherits, without executing the task to discover it.
+cat >mise.toml <<'TOML'
+[tools]
+dummy = "1.0.0"
+
+[task_templates.ci]
+tools = { dummy = "2.0.0" }
+
+[tasks.inherited]
+extends = "ci"
+run = "touch task-ran"
+TOML
+assert_succeed "mise lock"
+assert_contains "cat mise.lock" 'version = "2.0.0"'
+assert_succeed "mise install"
+assert_contains "cat mise.lock" 'version = "2.0.0"'
+assert_succeed "mise lock --check"
+assert_fail "test -e task-ran"
+
+# A direct override retires the template's pin even though the template remains.
+echo 'tools = { dummy = "1.0.0" }' >>mise.toml
+assert_succeed "mise install"
+assert_not_contains "cat mise.lock" 'version = "2.0.0"'
+assert_succeed "mise lock --check"

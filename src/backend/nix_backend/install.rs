@@ -88,7 +88,8 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
     // locked slot is still marked incomplete. A retry follows this exact
     // link even if the preferred store changed in the meantime.
     symlink(prefix.path(), slot.join(".mise-nix"))?;
-    owner.persist(prefix.path().join(".owner"))?;
+    owner.persist(prefix.path().join(".owner"))?.sync_all()?;
+    gc::sync_dir(slot)?;
     // Transfer cleanup to the slot before materializing read-only files.
     // TempDir cannot reliably remove those on failure.
     let prefix = prefix.keep();
@@ -132,7 +133,7 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
     ensure!(bin.is_dir(), "Nix output has no bin directory");
     File::create_new(slot.join(".mise-nix-record"))?
         .write_all(super::catalog::receipt(&output.lock())?.as_bytes())?;
-    gc::publish(&registry, &[install], &infos, &prefix, || {
+    gc::publish(&registry, &[install], &infos, &prefix, None, || {
         symlink(bin, slot.join("bin"))?;
         Ok(())
     })
@@ -230,6 +231,7 @@ fn check_prefix(root: &Path, prefix: &Path, slot: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::OpenOptionsExt;
 
     #[test]
     fn missing_store_parent_leaves_only_the_slot_to_remove() -> Result<()> {
@@ -335,7 +337,7 @@ mod tests {
                     nar.as_slice()
                 })
             })?;
-            gc::publish(&registry, &[install], &infos, &prefix, || {
+            gc::publish(&registry, &[install], &infos, &prefix, None, || {
                 assert!(!candidate()?);
                 ensure!(!fail, "slot already taken");
                 Ok(())
@@ -349,10 +351,44 @@ mod tests {
                 .contains("slot already taken")
         );
         assert!(candidate()?);
+        // Simulate losing the process after the recovery file became
+        // durable but before the registry activated this generation.
+        let interrupted = parent.join("xy");
+        fs::DirBuilder::new().mode(0o700).create(&interrupted)?;
+        fs::write(interrupted.join(".owner"), slot.as_os_str().as_bytes())?;
+        let error = registry
+            .record_installation_with(&object, |id| {
+                let mut file = File::options()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(interrupted.join(gc::RECORD))?;
+                let record = serde_json::json!({
+                    "prefix": interrupted,
+                    "owners": { (path): id },
+                    "infos": { (mise_pkg::narinfo_path(path).unwrap()): info }
+                });
+                serde_json::to_writer(&mut file, &record)?;
+                file.sync_all()?;
+                Err(io::Error::other("interrupted"))
+            })
+            .unwrap_err();
+        error.cancel()?;
+        assert!(candidate()?);
+        check_prefix(&parent, &interrupted, &slot)?;
+        remove_copy(&interrupted, &client)?;
+        assert!(!interrupted.exists());
         let first = create("ab", false)?;
         let second = create("cd", false)?;
         let record = first.join(gc::RECORD);
         let original = fs::read(&record)?;
+        for invalid in ["", "validbutnotfound"] {
+            let mut damaged: serde_json::Value = serde_json::from_slice(&original)?;
+            damaged["owners"][path] = invalid.into();
+            fs::write(&record, serde_json::to_vec(&damaged)?)?;
+            assert!(remove_copy(&first, &client).is_err());
+            assert!(first.join("r").exists());
+        }
         fs::copy(second.join(gc::RECORD), &record)?;
         assert!(remove_copy(&first, &client).is_err());
         fs::write(&record, &original)?;

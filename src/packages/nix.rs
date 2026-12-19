@@ -150,17 +150,17 @@ fn receipt_path(parent: &Path, group: &NixGroup) -> Result<PathBuf> {
 enum Installation {
     Absent,
     Ready(PackageEnvironment),
-    Damaged(fs::Metadata),
+    Damaged(fs::Metadata, PathBuf),
 }
 
-fn inspect(parent: &Path, group: &NixGroup) -> Result<Installation> {
+fn read_receipt(parent: &Path, group: &NixGroup) -> Result<Option<(Receipt, fs::Metadata)>> {
     let path = receipt_path(parent, group)?;
     let file = match File::options()
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(&path)
     {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Installation::Absent),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         result => result?,
     };
     let meta = file.metadata()?;
@@ -177,28 +177,45 @@ fn inspect(parent: &Path, group: &NixGroup) -> Result<Installation> {
         receipt.digest.len() == 64 && receipt.digest.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid Nix package digest"
     );
+    ensure!(group_id(&receipt.root, parent), "invalid Nix group root");
+    Ok(Some((receipt, meta)))
+}
+
+fn has_group_marker(root: &Path, receipt: &Path) -> Result<bool> {
+    private(root)?;
+    let marker = root.join(".mise-package");
+    let meta = match marker.symlink_metadata() {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        result => result?,
+    };
+    ensure!(
+        meta.is_file()
+            && meta.nlink() == 1
+            && meta.uid() == nix::unistd::geteuid().as_raw()
+            && meta.len() == receipt.as_os_str().len() as u64
+            && fs::read(marker)? == receipt.as_os_str().as_encoded_bytes(),
+        "Nix prefix belongs to another package group"
+    );
+    Ok(true)
+}
+
+fn inspect(parent: &Path, group: &NixGroup) -> Result<Installation> {
+    let Some((receipt, meta)) = read_receipt(parent, group)? else {
+        return Ok(Installation::Absent);
+    };
+    let path = receipt_path(parent, group)?;
     let root = receipt.root;
-    ensure!(group_id(&root, parent), "invalid Nix group root");
     if root
         .symlink_metadata()
         .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
     {
-        return Ok(Installation::Damaged(meta));
+        return Ok(Installation::Damaged(meta, root));
     }
-    private(&root)?;
-    let marker = root.join(".mise-package");
-    let marker_meta = match marker.symlink_metadata() {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Ok(Installation::Damaged(meta));
-        }
-        result => result?,
-    };
-    ensure!(
-        marker_meta.is_file() && fs::read(&marker)? == path.as_os_str().as_encoded_bytes(),
-        "Nix prefix belongs to another package group"
-    );
+    if !has_group_marker(&root, &path)? {
+        return Ok(Installation::Damaged(meta, root));
+    }
     if !digest(&root, Verification::Contents).is_ok_and(|actual| actual == receipt.digest) {
-        return Ok(Installation::Damaged(meta));
+        return Ok(Installation::Damaged(meta, root));
     }
     Ok(Installation::Ready(discover(&root, group.outputs.len())?))
 }
@@ -254,7 +271,7 @@ fn read(parent: &Path, group: &NixGroup) -> Result<Option<PackageEnvironment>> {
     match inspect(parent, group)? {
         Installation::Ready(env) => Ok(Some(env)),
         Installation::Absent => Ok(None),
-        Installation::Damaged(_) => {
+        Installation::Damaged(..) => {
             eyre::bail!("modified Nix package group. Run `mise install` to repair it")
         }
     }
@@ -354,6 +371,217 @@ pub(super) fn install(group: &NixGroup, outputs: &[Output]) -> Result<()> {
     })
 }
 
+// Only under the group writer lock. Publication may have won even when
+// the prefix has since been damaged. Preserve surviving owners and let
+// inspect decide whether a fresh installation is needed.
+fn recover_group(
+    parent: &Path,
+    group: &NixGroup,
+    client: &mise_pkg::nix::Client,
+    receipt: &Path,
+    journal: &Path,
+    rollback: Option<(&Path, &File)>,
+) -> Result<()> {
+    let Some(pending) = gc::GroupJournal::open(journal, client)? else {
+        if let Some((fresh, reservation)) = rollback {
+            // No registration ever became visible. Only this invocation
+            // still has authority to discard its original reservation.
+            reservation.try_lock()?;
+            let held = reservation.metadata()?;
+            let current = fresh.symlink_metadata()?;
+            ensure!(
+                group_id(fresh, parent)
+                    && current.is_dir()
+                    && (held.dev(), held.ino()) == (current.dev(), current.ino()),
+                "Nix rollback reservation changed"
+            );
+            file::remove_all(fresh)?;
+        }
+        return Ok(());
+    };
+    let root = pending.prefix();
+    ensure!(
+        group_id(root, parent) && journal_path(receipt, root)? == journal,
+        "invalid pending group prefix"
+    );
+    if let Some((fresh, reservation)) = rollback {
+        ensure!(fresh == root, "unexpected Nix rollback prefix");
+        pending.check_directory(&reservation.metadata()?)?;
+    }
+    if pending.absent() {
+        // Retirement and absence were recorded before the name was reused.
+        gc::sync_dir(parent)?;
+        return gc::clear_journal(journal);
+    }
+    match read_receipt(parent, group)? {
+        Some((current, _)) if current.root == root => {
+            pending
+                .recover_published(parent, group.outputs.iter().map(|o| o.store_path.as_str()))?;
+        }
+        // On case-insensitive filesystems two spellings can name the same directory.
+        Some((current, _)) if same_name(&current.root, root) => {
+            eyre::bail!("ambiguous Nix package root");
+        }
+        _ => remove_abandoned(pending, receipt)?,
+    }
+    gc::sync_dir(parent)?;
+    gc::clear_journal(journal)
+}
+
+fn same_name(left: &Path, right: &Path) -> bool {
+    left.as_os_str()
+        .as_encoded_bytes()
+        .eq_ignore_ascii_case(right.as_os_str().as_encoded_bytes())
+}
+
+// Publish both keys in the same atomic rename. An interrupted write cannot
+// leave a group journal without its short-name reservation (or vice versa).
+fn journal_path(receipt: &Path, root: &Path) -> Result<PathBuf> {
+    let name = root
+        .file_name()
+        .ok_or_else(|| eyre!("missing Nix group name"))?;
+    Ok(receipt
+        .with_extension(name)
+        .with_added_extension("registering"))
+}
+
+fn journal_keys(path: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
+    if !path
+        .file_name()
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"package-"))
+        || !path.extension().is_some_and(|ext| ext == "registering")
+    {
+        return Ok(None);
+    }
+    let keyed = path.with_extension("");
+    let name = keyed
+        .extension()
+        .ok_or_else(|| eyre!("missing Nix group reservation"))?;
+    let root = path.with_file_name(name);
+    ensure!(
+        path.parent().is_some_and(|parent| group_id(&root, parent)),
+        "invalid Nix group reservation"
+    );
+    Ok(Some((keyed.with_extension("json"), root)))
+}
+
+// Called under this group's writer lock. Never guess between two records.
+fn pending_journal(receipt: &Path) -> Result<Option<PathBuf>> {
+    let mut found = None;
+    let parent = receipt
+        .parent()
+        .ok_or_else(|| eyre!("missing Nix group parent"))?;
+    for entry in parent.read_dir()? {
+        let path = entry?.path();
+        if let Some((owner, _)) = journal_keys(&path)?
+            && same_name(receipt, &owner)
+        {
+            ensure!(found.is_none(), "multiple pending Nix group registrations");
+            found = Some(path);
+        }
+    }
+    Ok(found)
+}
+
+// Check after exclusive mkdir. External removal can leave a journal as
+// the only reservation. Only a matching name needs a read, and a damaged
+// record cannot prove that its reservation has been released.
+fn pending_name(candidate: &Path) -> Result<bool> {
+    let parent = candidate
+        .parent()
+        .ok_or_else(|| eyre!("missing Nix group parent"))?;
+    for entry in parent.read_dir()? {
+        let path = entry?.path();
+        if let Some((_, prefix)) = journal_keys(&path)?
+            && same_name(candidate, &prefix)
+            && !matches!(gc::GroupJournal::pending_prefix(&path), Ok(None))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+// An old receipt must never appear to publish a replacement just because
+// its missing directory's short name became available again.
+fn reserve_group(
+    previous: Option<&Path>,
+    mut allocate: impl FnMut() -> io::Result<tempfile::TempDir>,
+) -> Result<tempfile::TempDir> {
+    for _ in 0..8 {
+        let fresh = allocate()?;
+        if previous.is_none_or(|old| !same_name(old, fresh.path())) && !pending_name(fresh.path())?
+        {
+            return Ok(fresh);
+        }
+        fresh.close()?;
+    }
+    eyre::bail!("could not reserve a distinct Nix package prefix")
+}
+
+fn remove_abandoned(mut pending: gc::GroupJournal, receipt: &Path) -> Result<()> {
+    let parent = receipt
+        .parent()
+        .ok_or_else(|| eyre!("missing Nix group parent"))?;
+    let cleanup = receipt.with_extension("removing");
+    // A crash between rename and the next journal sync can expose the
+    // private cleanup name while the journal still says Retired.
+    let renamed = pending.detached()
+        || (pending.retired()
+            && match cleanup.symlink_metadata() {
+                Ok(_) => true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e.into()),
+            });
+    let root = if renamed {
+        cleanup.as_path()
+    } else {
+        pending.prefix()
+    };
+    let directory = match File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(root)
+    {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return pending.retire_missing(parent),
+        result => result?,
+    };
+    // A replacement may be in active use. Never lock, inspect its
+    // contents or remove it. The private cleanup name must still match.
+    if !renamed && !pending.reserved(&directory.metadata()?) {
+        return pending.retire_missing(parent);
+    }
+    directory.try_lock()?;
+    pending.check_directory(&directory.metadata()?)?;
+    pending.check_directory(&root.symlink_metadata()?)?;
+    let marked = has_group_marker(root, receipt)?;
+    ensure!(
+        marked || (pending.detached() && root.read_dir()?.next().is_none()),
+        "missing pending Nix package group marker"
+    );
+    pending.detach(&cleanup, renamed)?;
+    let root = cleanup;
+    if marked {
+        // Keep the marker until all payload (including sealed copies) is gone.
+        let entries = root.read_dir()?.collect::<io::Result<Vec<_>>>()?;
+        for entry in entries {
+            if entry.file_name() != ".mise-package" {
+                file::remove_all(entry.path())?;
+            }
+        }
+        for entry in root.read_dir()? {
+            ensure!(
+                entry?.file_name() == ".mise-package",
+                "incomplete Nix prefix cleanup"
+            );
+        }
+        gc::sync_dir(&root)?;
+        fs::remove_file(root.join(".mise-package"))?;
+    }
+    fs::remove_dir(root)?;
+    Ok(())
+}
+
 fn materialize<R: Read>(
     parent: &Path,
     store: &Path,
@@ -368,16 +596,22 @@ fn materialize<R: Read>(
     );
     let receipt_path = receipt_path(parent, group)?;
     let _guard = LockFile::at(&receipt_path.with_extension("lock")).lock()?;
+    if let Some(journal) = pending_journal(&receipt_path)? {
+        recover_group(parent, group, client, &receipt_path, &journal, None)?;
+    }
     let replace = match inspect(parent, group)? {
-        Installation::Ready(_) => return Ok(()),
+        // Retry a failed post-rename sync before allowing lock publication.
+        Installation::Ready(_) => return gc::sync_dir(parent),
         Installation::Absent => None,
-        Installation::Damaged(meta) => Some(meta),
+        Installation::Damaged(meta, root) => Some((meta, root)),
     };
-    let root = tempfile::Builder::new()
-        .prefix("p")
-        .rand_bytes(GROUP_ID_LEN)
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(parent)?;
+    let root = reserve_group(replace.as_ref().map(|(_, root)| root.as_path()), || {
+        tempfile::Builder::new()
+            .prefix("p")
+            .rand_bytes(GROUP_ID_LEN)
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(parent)
+    })?;
     let registry = gc::registry(store)?;
     let mut infos = gc::Infos::new();
     let mut guards = Vec::new();
@@ -391,6 +625,8 @@ fn materialize<R: Read>(
             &mut fetch,
         )?);
     }
+    let journal = journal_path(&receipt_path, root.path())?;
+    let reservation = File::open(root.path())?;
     let publish = || -> Result<()> {
         let installed = nixpkgs::install_group(outputs, client, store, root.path(), |key| {
             gc::replay(&infos, key)
@@ -416,42 +652,60 @@ fn materialize<R: Read>(
         discover(root.path(), group.outputs.len())?;
         // Bind discovery and GC records to the same digest. Repair preserves
         // the old prefix and its independent receipts for any remaining users.
-        gc::publish(&registry, &guards, &infos, root.path(), || {
-            let receipt = Receipt {
-                group: group.clone(),
-                root: root.path().to_owned(),
-                digest: digest(root.path(), Verification::Contents)?,
-            };
-            let pending = tempfile::NamedTempFile::new_in(parent)?;
-            serde_json::to_writer(&pending, &receipt)?;
-            pending.as_file().sync_all()?;
-            if let Some(before) = replace {
-                // The writer lock spans inspection and publication. Never replace
-                // a different receipt or remove a path named by the old one.
-                let after = receipt_path.symlink_metadata()?;
-                ensure!(
-                    before.dev() == after.dev()
-                        && before.ino() == after.ino()
-                        && before.ctime() == after.ctime()
-                        && before.ctime_nsec() == after.ctime_nsec(),
-                    "Nix package receipt changed during repair"
-                );
-                pending.persist(receipt_path)?;
-            } else {
-                pending.persist_noclobber(receipt_path)?;
-            }
-            Ok(())
-        })
+        File::open(root.path().join(".mise-package"))?.sync_all()?;
+        gc::publish(
+            &registry,
+            &guards,
+            &infos,
+            root.path(),
+            Some(&journal),
+            || {
+                let receipt = Receipt {
+                    group: group.clone(),
+                    root: root.path().to_owned(),
+                    digest: digest(root.path(), Verification::Contents)?,
+                };
+                let pending = tempfile::NamedTempFile::new_in(parent)?;
+                serde_json::to_writer(&pending, &receipt)?;
+                pending.as_file().sync_all()?;
+                if let Some((before, _)) = replace {
+                    // The writer lock spans inspection and publication. Never replace
+                    // a different receipt or remove a path named by the old one.
+                    let after = receipt_path.symlink_metadata()?;
+                    ensure!(
+                        before.dev() == after.dev()
+                            && before.ino() == after.ino()
+                            && before.ctime() == after.ctime()
+                            && before.ctime_nsec() == after.ctime_nsec(),
+                        "Nix package receipt changed during repair"
+                    );
+                    pending.persist(&receipt_path)?;
+                } else {
+                    gc::publish_new(pending, &receipt_path)?;
+                }
+                Ok(())
+            },
+        )
     };
     if let Err(error) = publish() {
         // A later output can fail after read-only objects were published.
         // Only clean the fresh reservation, never a path from a receipt.
-        file::remove_all(root.keep())?;
+        let prefix = root.keep();
+        recover_group(
+            parent,
+            group,
+            client,
+            &receipt_path,
+            &journal,
+            Some((&prefix, &reservation)),
+        )
+        .wrap_err_with(|| format!("failed to recover Nix group after {error}"))?;
         return Err(error);
     }
     let _ = root.keep();
     // A sync failure after rename is ambiguous. Keep all receipts and data.
-    gc::sync_dir(parent)
+    gc::sync_dir(parent)?;
+    gc::clear_journal(&journal)
 }
 
 #[cfg(test)]
