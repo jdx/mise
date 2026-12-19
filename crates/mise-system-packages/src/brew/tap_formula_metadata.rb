@@ -370,8 +370,9 @@ class Formula
       target << name.to_s
     end
 
-    def uses_from_macos(spec = nil, **)
-      depends_on(spec) if OS.linux?
+    # older formulae pass the bounds as a trailing positional hash
+    def uses_from_macos(spec = nil, _bounds = nil, **options)
+      depends_on(spec || options.select { |key, _| key.is_a?(String) }) if OS.linux?
     end
 
     def stable(&block)
