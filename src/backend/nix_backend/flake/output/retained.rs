@@ -1,8 +1,8 @@
-//! Only signed Linux builds publish a candidate. Never execute an app
+//! Only signed Linux and macOS builds publish a candidate. Never execute an app
 //! from a path already handed to a caller, or delete a failed candidate.
 use super::roots;
 use std::path::Path;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use {
     super::{Prefix, Runtime},
     eyre::{Result, ensure},
@@ -24,7 +24,8 @@ pub(super) fn read_id<'de, D: serde::Deserializer<'de>>(
 }
 
 // On hosts where verification cannot work, keep publishing fresh copies.
-// Once we have a candidate, any verification error is fatal.
+// Once we have a candidate, any verification error other than an
+// unsupported host is fatal.
 pub(in super::super) fn supported(prefix: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -35,14 +36,18 @@ pub(in super::super) fn supported(prefix: &Path) -> bool {
             .is_ok_and(|info| info.stx_mask & id.bits() != 0)
             && llistxattr(prefix, &mut [0; 1][..]) == Ok(0)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        rustix::fs::llistxattr(prefix, &mut [0; 1][..]) == Ok(0)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = prefix;
         false
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn candidate(root: &Path, id: &str, logical: &str, cache: &Runtime) -> Result<Prefix> {
     use std::fs::{self, File};
     use std::io::Read;

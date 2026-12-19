@@ -175,7 +175,7 @@ pub(super) fn stage<R: Read>(
         "missing signed flake {kind} receipt for {logical} in offline mode"
     );
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Purpose::Build(_) = purpose
         && let Some(SignedOutput {
             receipt,
@@ -183,9 +183,18 @@ pub(super) fn stage<R: Read>(
         }) = &saved
     {
         let dir = retained::candidate(root, id, logical, &cache)?;
-        let report =
-            receipt.verify_relocated(closure, name, client, &cache.store, &dir.path.join("r"))?;
-        return Ok((dir, Some(selected(&report, logical)?)));
+        match receipt.verify_relocated(closure, name, client, &cache.store, &dir.path.join("r")) {
+            Ok(report) => return Ok((dir, Some(selected(&report, logical)?))),
+            // The host can no longer authenticate the candidate, for example
+            // after macOS gave a file a provenance attribute. Leave it as it
+            // is and replay into a fresh prefix, as unsupported hosts do.
+            Err(mise_pkg_nix_build::BuildError::Io(err))
+                if err.kind() == io::ErrorKind::Unsupported =>
+            {
+                debug!("replaying flake build {logical}: {err}");
+            }
+            Err(err) => return Err(err.into()),
+        }
     }
 
     let mut dir = Prefix::new(root, &cache.lease)?;
