@@ -54,11 +54,14 @@ pub(super) fn announce(plan: &mise_pkg_nix_build::ClosurePlan) {
     if fetches.is_empty() && builds.is_empty() {
         return;
     }
-    info!(
-        "not in the signed Nix cache: downloading {} by pinned hash and building {} in the sandbox",
-        fetches.len(),
-        builds.len()
-    );
+    let mut work = Vec::new();
+    if !fetches.is_empty() {
+        work.push(format!("downloading {} by pinned hash", fetches.len()));
+    }
+    if !builds.is_empty() {
+        work.push(format!("building {} in the sandbox", builds.len()));
+    }
+    info!("not in the signed Nix cache: {}", work.join(" and "));
     for drv in fetches {
         info!("  download {drv}");
     }
