@@ -4,7 +4,13 @@
 # signed cache: install, compile against the library, lock, and reinstall
 # offline from the lock.
 detect_platform
-if [[ $MISE_PLATFORM != linux-x64 ]]; then
+case $MISE_PLATFORM in
+  linux-x64 | macos-arm64) ;;
+  *) exit 0 ;;
+esac
+# macOS runners have no pkg-config. Linux CI images do, so fail there.
+if [[ $MISE_PLATFORM_OS == macos ]] && ! type -p pkg-config >/dev/null; then
+  echo "skipping: the project workflow needs pkg-config"
   exit 0
 fi
 require_cmd cc
@@ -64,7 +70,7 @@ assert_not_contains "mise ls --current" "zlib"
 # The lock is reproducible and keeps both kinds apart.
 mise lock
 assert_contains "cat mise.lock" '[tools."nix:jq"]'
-assert_contains "cat mise.lock" '[native-packages.linux-x64."task:cc".group]'
+assert_contains "cat mise.lock" "[native-packages.$MISE_PLATFORM.\"task:cc\".group]"
 cp mise.lock saved.lock
 rm mise.lock
 mise lock

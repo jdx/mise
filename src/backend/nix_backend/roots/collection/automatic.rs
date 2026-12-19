@@ -207,13 +207,14 @@ pub(super) fn run(
     locked.reclaim_batch(client, now.duration_since(UNIX_EPOCH)?.as_secs(), BATCH)
 }
 
-// Reclaim rehashes the whole inventory under lock, even with a limit of
-// one. Leave larger stores to explicit prune. Never interrupt an admitted
-// detach. The time check is an admission budget, not an I/O timeout.
-fn within_budget(root: &Path, deadline: Instant) -> Result<bool> {
-    // Charge everything we may rehash, including group digests. A mixed
-    // toolchain with Go, Node.js and Python can share over 600 MiB of
-    // store objects, independent of the extra copies in its tool prefixes.
+// Reclaim hashes only the objects it may remove, but still verifies every
+// group digest and signed record under lock. Leave stores with many objects
+// or much metadata to explicit prune. Never interrupt an admitted detach.
+// The time check is an admission budget, not an I/O timeout.
+pub(super) fn within_budget(root: &Path, deadline: Instant) -> Result<bool> {
+    // Charge what every pass rehashes: group prefixes and records, not the
+    // store objects themselves. A store with a mixed toolchain of Go,
+    // Node.js and Python holds hundreds of MiB of objects.
     let mut bytes = 1u64 << 30;
     // Signed metadata can cost much more to verify per byte than payloads.
     let mut proofs = 512 * 1024u64;
@@ -264,6 +265,14 @@ fn within_budget(root: &Path, deadline: Instant) -> Result<bool> {
                 return Ok(false);
             }
             objects -= 1;
+            // GC hashes only the objects it may remove, and the count
+            // bounds how many there are. The root registry stays charged.
+            if entry.path() != registry {
+                if entry.file_type().is_dir() {
+                    entries.skip_current_dir();
+                }
+                continue;
+            }
         }
         if entry.file_type().is_file() {
             let size = entry.metadata()?.len();
