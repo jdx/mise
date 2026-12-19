@@ -13,9 +13,14 @@ use eyre::Result;
 /// never use the flake. mise.lock and flake.lock are separate, and updating
 /// one never rewrites the other.
 ///
-/// Every input of the shell must be in the signed cache. A shell that needs
-/// the project's own packages or scripts, which only a local build provides,
-/// fails and names the missing input.
+/// Like nix develop, mise installs the inputs the signed cache has and, on
+/// Linux, builds the rest in Bubblewrap with no network, credentials or home
+/// directory. The shell derivation itself is never built. mise lists what it
+/// will download and build first. Uncached fixed outputs, such as source
+/// tarballs, are downloaded over HTTPS and checked against their pinned
+/// hashes. Later runs, including offline, verify and reuse the result. Use
+/// --no-build or nix.local_builds = false to only substitute: a missing input
+/// then fails and is named.
 ///
 /// On Linux, --shell-hook runs the flake's shellHook as Bash code after setup.
 /// Review it first. It can read project files and stdin, change the
@@ -58,11 +63,20 @@ use eyre::Result;
     example(
         "mise flake develop --shell-hook '.#ci' -- cc --version",
         help = "Run the reviewed ci hook first on Linux"
+    ),
+    example(
+        "mise flake develop --no-build -- cargo test",
+        help = "Use only inputs from the signed cache"
     )
 )]
 pub(super) struct Develop {
     #[usage(flatten)]
     source: super::Source,
+
+    /// Only use the signed cache: fail, naming what is missing, instead of
+    /// building it. Same as nix.local_builds = false or Nix's --max-jobs 0
+    #[usage(long)]
+    no_build: bool,
 
     /// Run the trusted shellHook before this command (Linux only)
     #[usage(long)]
@@ -89,9 +103,10 @@ impl Develop {
         super::exit_status(
             crate::backend::nix_flake::develop(
                 config,
-                self.source.into(),
+                self.source.request(self.no_build)?,
                 self.command,
                 crate::backend::nix_flake::DevelopOptions {
+                    build_local: crate::backend::nix_flake::local_builds_enabled(self.no_build),
                     with_packages: self.with_packages,
                     shell_hook: self.shell_hook,
                     snapshot: self.snapshot,
@@ -147,6 +162,10 @@ fn develop_options_require_flags_before_the_command() {
             "--large-eval"
         ]
     );
+
+    let cached = parse(&["mise", "flake", "develop", "--no-build", "--", "tool"]);
+    assert!(cached.no_build);
+    assert!(!default.no_build);
 
     let copy = parse(&["mise", "flake", "develop", "--snapshot", "--", "tool"]);
     assert!(copy.source.build_import.is_empty());

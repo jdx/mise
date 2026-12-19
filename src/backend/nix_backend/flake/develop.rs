@@ -18,6 +18,10 @@ mod darwin;
 /// Per-invocation opt-ins. None are persisted in the shell receipt.
 #[derive(Clone, Copy, Default)]
 pub struct DevelopOptions {
+    /// Build inputs the signed cache lacks in the Linux sandbox and download
+    /// uncached fixed outputs, checked against their pinned hashes. The CLI
+    /// enables this unless --no-build or nix.local_builds = false.
+    pub build_local: bool,
     pub shell_hook: bool,
     pub snapshot: bool,
     pub with_packages: bool,
@@ -90,15 +94,20 @@ pub async fn develop(
             .run(&args, &client, Settings::get().offline(), {
                 let mut transport = runtime::transport();
                 let closure = &resolved.closure;
-                // A shell needs every input signed. Name the one that is not.
+                // Without local builds, a shell needs every input signed.
+                // Name the one that is not. A local plan keeps the miss.
                 move |key: &str| {
                     transport(key).map_err(|err| {
+                        if options.build_local {
+                            return super::output::cache_error(key, err);
+                        }
                         match super::output::is_miss(key, &err)
                             .then(|| super::output::describe_miss(closure, key))
                             .flatten()
                         {
                             Some(what) => io::Error::other(format!(
-                                "{what} is missing from the signed cache. mise flake develop cannot build shell inputs locally yet"
+                                "{what} is missing from the signed cache, and {}",
+                                super::build::no_local_builds_reason()
                             )),
                             None => err,
                         }
@@ -163,21 +172,50 @@ impl Session<'_> {
         };
         let (plan, lease) = {
             let cache = Runtime::open(self.root, &format!("shell:{}", closure.drv_path))?;
-            let plan = if let Some(receipt) = cache.read::<DevShellReceipt>()? {
-                receipt.replay(self.snapshot, closure, client, &cache.store)?
+            // Local plans keep the shared lease but release the runtime
+            // writer lock: their per-selection pin lock serializes them, and
+            // other flake commands need not wait for downloads and builds.
+            if let Some(receipt) = cache.read::<DevShellReceipt>()? {
+                let plan = receipt.replay(self.snapshot, closure, client, &cache.store)?;
+                (plan, cache.lease)
+            } else if offline && self.options.build_local {
+                // Offline, only an earlier local build can supply the shell.
+                let lease = cache.into_lease();
+                (self.local_plan(client, offline, &lease, fetch)?, lease)
             } else {
                 ensure!(
                     !offline,
                     "missing signed development shell receipt in offline mode"
                 );
                 check_sandbox().wrap_err("checking development shell sandbox")?;
-                let (plan, receipt) =
-                    self.snapshot
-                        .dev_shell_recorded(closure, client, &cache.store, fetch)?;
-                cache.publish(&receipt)?;
-                plan
-            };
-            (plan, cache.lease)
+                // Substitute first, as Nix does: a fully signed shell needs
+                // no local pin. Fall back to local builds only after the
+                // signed cache definitely lacks an input.
+                let mut fetch = fetch;
+                let mut missed = false;
+                let signed = self.snapshot.dev_shell_recorded(
+                    closure,
+                    client,
+                    &cache.store,
+                    |key: &str| {
+                        let result = fetch(key);
+                        missed |=
+                            matches!(&result, Err(err) if err.kind() == io::ErrorKind::NotFound);
+                        result
+                    },
+                );
+                match signed {
+                    Ok((plan, receipt)) => {
+                        cache.publish(&receipt)?;
+                        (plan, cache.lease)
+                    }
+                    Err(_) if missed && self.options.build_local => {
+                        let lease = cache.into_lease();
+                        (self.local_plan(client, offline, &lease, fetch)?, lease)
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
         };
         // Linux children mount the verbatim store and can outlive mise.
         // Darwin runs only from its own relocated scratch tree. Keep the
@@ -226,6 +264,84 @@ impl Session<'_> {
         #[cfg(target_os = "macos")]
         drop(lease);
         Ok(status)
+    }
+}
+
+// Local builds are only enabled on Linux.
+#[cfg(not(target_os = "linux"))]
+impl Session<'_> {
+    fn local_plan<R: Read>(
+        &self,
+        _: &Client,
+        _: bool,
+        _: &runtime::Lease,
+        _: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<mise_pkg_nix_build::DevShellPlan> {
+        eyre::bail!("local builds require Linux")
+    }
+}
+
+#[cfg(target_os = "linux")]
+const OFFLINE_LOCAL_MISS: &str =
+    "missing local development shell receipt and no independent local build pin in offline mode";
+
+#[cfg(target_os = "linux")]
+impl Session<'_> {
+    /// Substitute what the signed cache has, then fetch and build the rest of
+    /// the shell's inputs in the sandbox, once. Later runs restore the pinned
+    /// receipt and recheck every object offline without running a builder.
+    fn local_plan<R: Read>(
+        &self,
+        client: &Client,
+        offline: bool,
+        lease: &runtime::Lease,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<mise_pkg_nix_build::DevShellPlan> {
+        use super::generation::Entry;
+        use mise_pkg_nix_build::SandboxCheck;
+        use sha2::{Digest, Sha256};
+
+        let closure = &self.resolved.closure;
+        let key = Sha256::digest(serde_json::to_vec(&(
+            "local-dev-shell-v1",
+            self.root.as_os_str().as_encoded_bytes(),
+            self.project.root.as_os_str().as_encoded_bytes(),
+            self.snapshot.nar_hash(),
+            &closure.attribute,
+            &closure.drv_path,
+        ))?);
+        let entry = Entry::lock(
+            &crate::dirs::DATA,
+            &self.project.root,
+            self.root,
+            key.into(),
+            offline.then_some(OFFLINE_LOCAL_MISS),
+        )?;
+        if let Some((receipt, store, builds)) = entry.existing()? {
+            return receipt
+                .restore_dev_shell(self.snapshot, closure, client, (&store, &builds))
+                .wrap_err("verifying the locally built development shell inputs");
+        }
+        ensure!(!offline, OFFLINE_LOCAL_MISS);
+        ensure!(
+            check_sandbox()? == SandboxCheck::Verified,
+            "could not verify the Linux build sandbox"
+        );
+        let (work, store, builds) = entry.stage()?;
+        let recorded = self
+            .snapshot
+            .plan_dev_shell_recorded(closure, client, (&store, &builds), fetch)
+            .wrap_err("planning local builds for the development shell inputs")?;
+        runtime::announce(recorded.plan());
+        let running = lease.before_launch()?;
+        // Keep the inputs and blocker on an ambiguous execution failure.
+        let work = work.keep();
+        let (shell, receipt) = recorded
+            .realize_dev_shell_trusted_with_downloads(closure, runtime::download)
+            .wrap_err("building development shell inputs locally")?;
+        running.finish()?;
+        entry.publish(&work, &receipt)?;
+        Ok(shell)
     }
 }
 

@@ -2743,6 +2743,11 @@
           "type": "object",
           "unevaluatedProperties": false,
           "properties": {
+            "local_builds": {
+              "default": true,
+              "description": "Build Nix flake outputs and dev shell inputs that the signed cache lacks.",
+              "type": "boolean"
+            },
             "prefer": {
               "description": "Prefer the experimental Nix backend for registry tools that offer it on this platform.",
               "type": "boolean"

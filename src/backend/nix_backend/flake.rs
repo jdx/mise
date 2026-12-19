@@ -17,7 +17,7 @@ mod run;
 mod runtime;
 mod shallow;
 
-pub use build::{BuildOptions, build};
+pub use build::{BuildOptions, build, local_builds_enabled};
 pub use develop::{DevelopOptions, develop};
 #[cfg(target_os = "linux")]
 pub use run::cleanup::maybe_reap_workers;

@@ -2,9 +2,9 @@ use eyre::Result;
 
 /// [experimental] Run a trusted local flake app
 ///
-/// Uses the signed Nix cache by default. On Linux, --build-local can
-/// build a missing app in Bubblewrap. Review the builder and program
-/// first. By default the app runs with your permissions in the current
+/// Like mise flake build, installs what the signed Nix cache has and on Linux
+/// builds a missing app in Bubblewrap, unless --no-build is given. Review the
+/// program first. By default the app runs with your permissions in the current
 /// directory. No shell hooks run. Repeat the approvals for offline use.
 ///
 /// On macOS, use foreground apps that wait for their workers. A detached
@@ -17,8 +17,8 @@ use eyre::Result;
 /// On Linux, --sandbox uses Bubblewrap to present the original /nix/store
 /// paths inside a private filesystem. The app has no checkout, host
 /// environment or network access. It inherits standard input and output.
-/// Combine --sandbox with --build-local to run an approved local build
-/// under the same restrictions, including during offline replay.
+/// A locally built app runs under the same restrictions with --sandbox,
+/// including during offline replay.
 /// A sandbox error stops the command without retrying it on the host.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
@@ -48,7 +48,7 @@ impl Run {
         let config = crate::config::Config::get().await?;
         let status = crate::backend::nix_flake::run(
             config,
-            self.source.into(),
+            self.source.request(self.approvals.no_build)?,
             self.args,
             self.sandbox,
             self.approvals.into(),
@@ -72,11 +72,9 @@ fn local_app_permissions_end_at_double_dash() {
         "flake",
         "run",
         ".#demo",
-        "--build-local",
-        "--build-dependency",
-        "helper.drv",
+        "--no-build",
         "--",
-        "--build-dependency",
+        "--no-build",
         "app-arg",
         "--sandbox",
     ]
@@ -87,8 +85,8 @@ fn local_app_permissions_end_at_double_dash() {
     let super::Command::Run(run) = flake.command else {
         panic!()
     };
+    assert!(run.approvals.no_build && !run.sandbox);
     let options: crate::backend::nix_flake::BuildOptions = run.approvals.into();
-    assert!(options.build_local && !run.sandbox);
-    assert_eq!(options.build_dependency, ["helper.drv"]);
-    assert_eq!(run.args, ["--build-dependency", "app-arg", "--sandbox"]);
+    assert!(!options.build_local);
+    assert_eq!(run.args, ["--no-build", "app-arg", "--sandbox"]);
 }

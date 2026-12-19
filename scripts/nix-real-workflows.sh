@@ -115,7 +115,7 @@ check_trace() {
 	fi
 }
 
-printf 'project\tselection\tapprovals\tcold\tcold_s\twarm\twarm_s\tclean\tno_config\tno_hook\tcaches\tno_nix\n' >"$results"
+printf 'project\tselection\tbuilt\tcold\tcold_s\twarm\twarm_s\tclean\tno_config\tno_hook\tcaches\tno_nix\n' >"$results"
 for id in $projects; do
 	read -r _ repo rev < <(awk -v id="$id" '$1 == id' "$harness/cohort.tsv")
 	base=$work/$id
@@ -135,24 +135,15 @@ for id in $projects; do
 		IFS=: read -r verb installable command <<<"$selection"
 		case $verb in
 		develop) args=(flake develop "$installable" -- "${command:-true}") ;;
-		run) args=(flake run --build-local "$installable" -- --version) ;;
-		build) args=(flake build --build-local "$installable") ;;
+		run) args=(flake run "$installable" -- --version) ;;
+		build) args=(flake build "$installable") ;;
 		esac
 		log=$base/logs/$n-$verb
-		# build and run name each missing build input. Approve them one at a
-		# time, as a user who reviewed each builder would, and count them.
-		approvals=0
+		# Missing inputs are built in the sandbox by default. Count the
+		# builds mise announces before it starts them.
 		start=$(date +%s.%N)
-		while true; do
-			if run_mise "$home" "$src" "$log.cold" "${args[@]}"; then
-				cold=pass; break
-			fi
-			cold=fail
-			drv=$(grep -oE 'dependency /nix/store/[^ ]+\.drv is missing' "$log.cold.err" | head -1 | cut -d' ' -f2 || true)
-			[[ $verb != develop && -n $drv && $approvals -lt ${MAX_APPROVALS:-40} ]] || break
-			args=("${args[@]:0:2}" --build-dependency "$drv" "${args[@]:2}")
-			approvals=$((approvals + 1))
-		done
+		if run_mise "$home" "$src" "$log.cold" "${args[@]}"; then cold=pass; else cold=fail; fi
+		built=$(grep -c '  build /nix/store/' "$log.cold.err" || true)
 		cold_s=$(echo "$(date +%s.%N) - $start" | bc)
 		printf '%s\n' "${args[@]}" >"$log.args"
 		start=$(date +%s.%N)
@@ -175,7 +166,7 @@ for id in $projects; do
 		[[ -d $home/.mpkg || -d $home/.cache/mise ]] && caches=pass || caches=fail
 		no_nix=$(check_trace "$log.cold")
 		printf '%s\t%s\t%s\t%s\t%.1f\t%s\t%.1f\t%s\t%s\t%s\t%s\t%s\n' "$repo" "$verb $installable" \
-			"$approvals" "$cold" "$cold_s" "$warm" "$warm_s" "$clean" "$no_config" "$no_hook" "$caches" "$no_nix" | tee -a "$results"
+			"$built" "$cold" "$cold_s" "$warm" "$warm_s" "$clean" "$no_config" "$no_hook" "$caches" "$no_nix" | tee -a "$results"
 	done
 done
 column -t -s $'\t' "$results"

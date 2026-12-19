@@ -53,7 +53,6 @@ fn local_app_selects_the_executable_output_and_replays_privately() -> Result<()>
         project: project.path(),
         snapshot: &snapshot,
         data: data.path(),
-        dependencies: &Default::default(),
         go: None,
         trees: None,
     };
@@ -65,28 +64,6 @@ fn local_app_selects_the_executable_output_and_replays_privately() -> Result<()>
         Ok(files[key].as_slice())
     };
     let purpose = output::Purpose::Run(&app);
-    // Reject invalid approvals before a signed cache hit could launch the app.
-    let invalid = Local {
-        dependencies: &["*".into()].into(),
-        ..local
-    };
-    for offline in [false, true] {
-        let Err(error) = stage(
-            &resolved,
-            purpose,
-            root.path(),
-            &client,
-            offline,
-            Some(invalid),
-            no_fetch,
-        ) else {
-            panic!("invalid dependency approval accepted");
-        };
-        assert!(
-            format!("{error:#}").contains("--build-dependency"),
-            "{error:#}"
-        );
-    }
     let prepare = |offline, permission| {
         stage(
             &resolved,

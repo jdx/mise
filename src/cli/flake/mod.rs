@@ -41,6 +41,20 @@ struct Source {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Source {
+    /// A generated input is built locally on a cache miss, so it follows the
+    /// same policy as every other local build.
+    fn request(self, no_build: bool) -> Result<crate::backend::nix_flake::Request> {
+        use crate::config::Settings;
+        eyre::ensure!(
+            self.build_import.is_empty() || !no_build && Settings::get().nix.local_builds,
+            "--build-import can build its generator locally, which --no-build and nix.local_builds = false disallow"
+        );
+        Ok(self.into())
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl From<Source> for crate::backend::nix_flake::Request {
     fn from(source: Source) -> Self {
         Self {

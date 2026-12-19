@@ -117,7 +117,6 @@ struct Fixture {
     client: Client,
     files: BTreeMap<String, Vec<u8>>,
     selected: String,
-    dependencies: BTreeSet<String>,
     dependency_key: Option<String>,
     module_keys: BTreeSet<String>,
 }
@@ -151,7 +150,6 @@ impl Fixture {
             .iter()
             .find(|(_, d)| d.json["name"] == "local-helper");
         assert_eq!(helper.is_some(), with_dependency);
-        let dependencies = helper.iter().map(|(drv, _)| (*drv).clone()).collect();
         let dependency_key =
             helper.map(|(_, d)| mise_pkg::narinfo_path(&d.outputs["out"]).unwrap());
         let private = || {
@@ -170,7 +168,6 @@ impl Fixture {
             client,
             files,
             selected,
-            dependencies,
             dependency_key,
             module_keys,
         })
@@ -183,7 +180,6 @@ impl Fixture {
             project: self.project.path(),
             data: self.data.path(),
             go,
-            dependencies: &self.dependencies,
         }
     }
 
@@ -216,30 +212,18 @@ impl Fixture {
     }
 
     fn check_build_permissions(&self, local: Local<'_>) -> Result<()> {
-        let unapproved = Local {
-            dependencies: &Default::default(),
-            ..local
-        };
-        assert!(self.online(unapproved, miss).is_err());
+        // A miss of everything, sources included, cannot be built.
+        assert!(self.online(local, miss).is_err());
         let Some(dependency) = &self.dependency_key else {
             return Ok(());
         };
         let fetch = |key: &str| {
-            if key == self.selected || key == dependency {
+            if key == self.selected {
                 return Err(miss(key).unwrap_err());
             }
             Ok(self.files[key].as_slice())
         };
-        let error = self.online(unapproved, fetch).unwrap_err();
-        let drv = self.dependencies.first().unwrap();
-        let message = format!("{error:#}");
-        assert!(message.contains(drv), "{message}");
-        assert!(message.contains("--build-dependency"), "{message}");
-        assert!(
-            message.contains("Signed outputs require all references in the signed cache"),
-            "{message}"
-        );
-        // Only a confirmed HTTP 404 permits the approved dependency build.
+        // Only a confirmed HTTP 404 permits building the dependency.
         assert!(
             self.online(local, |key| {
                 if key == dependency {
@@ -271,12 +255,7 @@ impl Fixture {
     }
 
     fn check_replay_scope(&self, local: Local<'_>) -> Result<()> {
-        if !self.dependencies.is_empty() {
-            let unapproved = Local {
-                dependencies: &Default::default(),
-                ..local
-            };
-            assert!(self.offline(unapproved).is_err());
+        if self.dependency_key.is_some() {
             let mut bytes = local.project.as_os_str().as_bytes().to_vec();
             *bytes.iter_mut().find(|b| **b == 0xff).unwrap() = 0xfe;
             let other = Path::new(std::ffi::OsStr::from_bytes(&bytes));

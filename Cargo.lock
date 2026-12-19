@@ -5651,7 +5651,7 @@ dependencies = [
  "tokio",
  "tower-service",
  "tracing",
- "windows-registry 0.101.0",
+ "windows-registry",
 ]
 
 [[package]]
@@ -7494,8 +7494,8 @@ dependencies = [
 
 [[package]]
 name = "mise-pkg"
-version = "0.0.2"
-source = "git+https://github.com/jdx/mise-pkg?rev=cbd8b6b333d6b131ffdc017703d50db128e00165#cbd8b6b333d6b131ffdc017703d50db128e00165"
+version = "0.0.3"
+source = "git+https://github.com/jdx/mise-pkg?rev=7b97d3b59bd7378c9d5ffaebf87e3dab7d20c276#7b97d3b59bd7378c9d5ffaebf87e3dab7d20c276"
 dependencies = [
  "getrandom 0.4.4",
  "mise-pkg-brew",
@@ -7515,8 +7515,8 @@ dependencies = [
 
 [[package]]
 name = "mise-pkg-brew"
-version = "0.0.2"
-source = "git+https://github.com/jdx/mise-pkg?rev=cbd8b6b333d6b131ffdc017703d50db128e00165#cbd8b6b333d6b131ffdc017703d50db128e00165"
+version = "0.0.3"
+source = "git+https://github.com/jdx/mise-pkg?rev=7b97d3b59bd7378c9d5ffaebf87e3dab7d20c276#7b97d3b59bd7378c9d5ffaebf87e3dab7d20c276"
 dependencies = [
  "flate2",
  "hex",
@@ -7532,8 +7532,8 @@ dependencies = [
 
 [[package]]
 name = "mise-pkg-conda"
-version = "0.0.2"
-source = "git+https://github.com/jdx/mise-pkg?rev=cbd8b6b333d6b131ffdc017703d50db128e00165#cbd8b6b333d6b131ffdc017703d50db128e00165"
+version = "0.0.3"
+source = "git+https://github.com/jdx/mise-pkg?rev=7b97d3b59bd7378c9d5ffaebf87e3dab7d20c276#7b97d3b59bd7378c9d5ffaebf87e3dab7d20c276"
 dependencies = [
  "bzip2",
  "hex",
@@ -7552,24 +7552,24 @@ dependencies = [
 
 [[package]]
 name = "mise-pkg-core"
-version = "0.0.2"
-source = "git+https://github.com/jdx/mise-pkg?rev=cbd8b6b333d6b131ffdc017703d50db128e00165#cbd8b6b333d6b131ffdc017703d50db128e00165"
+version = "0.0.3"
+source = "git+https://github.com/jdx/mise-pkg?rev=7b97d3b59bd7378c9d5ffaebf87e3dab7d20c276#7b97d3b59bd7378c9d5ffaebf87e3dab7d20c276"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "mise-pkg-env"
-version = "0.0.2"
-source = "git+https://github.com/jdx/mise-pkg?rev=cbd8b6b333d6b131ffdc017703d50db128e00165#cbd8b6b333d6b131ffdc017703d50db128e00165"
+version = "0.0.3"
+source = "git+https://github.com/jdx/mise-pkg?rev=7b97d3b59bd7378c9d5ffaebf87e3dab7d20c276#7b97d3b59bd7378c9d5ffaebf87e3dab7d20c276"
 dependencies = [
  "mise-pkg-core",
 ]
 
 [[package]]
 name = "mise-pkg-index"
-version = "0.0.2"
-source = "git+https://github.com/jdx/mise-pkg?rev=cbd8b6b333d6b131ffdc017703d50db128e00165#cbd8b6b333d6b131ffdc017703d50db128e00165"
+version = "0.0.3"
+source = "git+https://github.com/jdx/mise-pkg?rev=7b97d3b59bd7378c9d5ffaebf87e3dab7d20c276#7b97d3b59bd7378c9d5ffaebf87e3dab7d20c276"
 dependencies = [
  "ed25519-dalek 3.0.0",
  "hex",
@@ -7581,8 +7581,8 @@ dependencies = [
 
 [[package]]
 name = "mise-pkg-nix-build"
-version = "0.0.2"
-source = "git+https://github.com/jdx/mise-pkg?rev=cbd8b6b333d6b131ffdc017703d50db128e00165#cbd8b6b333d6b131ffdc017703d50db128e00165"
+version = "0.0.3"
+source = "git+https://github.com/jdx/mise-pkg?rev=7b97d3b59bd7378c9d5ffaebf87e3dab7d20c276#7b97d3b59bd7378c9d5ffaebf87e3dab7d20c276"
 dependencies = [
  "agent-bridle-fdguard",
  "base64 0.23.1",
@@ -7606,8 +7606,8 @@ dependencies = [
 
 [[package]]
 name = "mise-pkg-nix-eval"
-version = "0.0.2"
-source = "git+https://github.com/jdx/mise-pkg?rev=cbd8b6b333d6b131ffdc017703d50db128e00165#cbd8b6b333d6b131ffdc017703d50db128e00165"
+version = "0.0.3"
+source = "git+https://github.com/jdx/mise-pkg?rev=7b97d3b59bd7378c9d5ffaebf87e3dab7d20c276#7b97d3b59bd7378c9d5ffaebf87e3dab7d20c276"
 dependencies = [
  "hex",
  "md-5 0.11.0",
@@ -7622,8 +7622,8 @@ dependencies = [
 
 [[package]]
 name = "mise-pkg-nix-runtime"
-version = "0.0.2"
-source = "git+https://github.com/jdx/mise-pkg?rev=cbd8b6b333d6b131ffdc017703d50db128e00165#cbd8b6b333d6b131ffdc017703d50db128e00165"
+version = "0.0.3"
+source = "git+https://github.com/jdx/mise-pkg?rev=7b97d3b59bd7378c9d5ffaebf87e3dab7d20c276#7b97d3b59bd7378c9d5ffaebf87e3dab7d20c276"
 dependencies = [
  "lzma-rust2 0.26.1",
  "rustix 1.1.6",
@@ -7635,27 +7635,27 @@ dependencies = [
 
 [[package]]
 name = "mise-pkg-relocate"
-version = "0.0.2"
-source = "git+https://github.com/jdx/mise-pkg?rev=cbd8b6b333d6b131ffdc017703d50db128e00165#cbd8b6b333d6b131ffdc017703d50db128e00165"
+version = "0.0.3"
+source = "git+https://github.com/jdx/mise-pkg?rev=7b97d3b59bd7378c9d5ffaebf87e3dab7d20c276#7b97d3b59bd7378c9d5ffaebf87e3dab7d20c276"
 dependencies = [
  "data-encoding",
  "memchr",
  "object 0.41.1",
  "rustix 1.1.6",
- "sha2 0.10.9",
+ "sha2 0.11.3",
 ]
 
 [[package]]
 name = "mise-pkg-store"
-version = "0.0.2"
-source = "git+https://github.com/jdx/mise-pkg?rev=cbd8b6b333d6b131ffdc017703d50db128e00165#cbd8b6b333d6b131ffdc017703d50db128e00165"
+version = "0.0.3"
+source = "git+https://github.com/jdx/mise-pkg?rev=7b97d3b59bd7378c9d5ffaebf87e3dab7d20c276#7b97d3b59bd7378c9d5ffaebf87e3dab7d20c276"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek 3.0.0",
  "flate2",
  "lzma-rust2 0.26.1",
  "rustix 1.1.6",
- "sha2 0.10.9",
+ "sha2 0.11.3",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
@@ -9525,7 +9525,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.15.0",
+ "itertools 0.10.5",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -9994,7 +9994,7 @@ dependencies = [
  "unicode-normalization",
  "which",
  "windows 0.62.2",
- "windows-registry 0.100.0",
+ "windows-registry",
 ]
 
 [[package]]
@@ -11160,7 +11160,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5587fbafefea75483aab6909a20bb990d235b20b98e9d021e41c761cc9b38d02"
 dependencies = [
  "annotate-snippets",
- "base64 0.23.1",
+ "base64 0.21.7",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
@@ -13846,17 +13846,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "windows-registry"
-version = "0.101.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12fbe4d85e19fcacc2735a3585205c4fb144b6a434db14d4c17919f2caca2ae7"
-dependencies = [
- "windows-link 0.101.0",
- "windows-result 0.101.0",
- "windows-strings 0.101.0",
-]
-
-[[package]]
 name = "windows-result"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13884,15 +13873,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "windows-result"
-version = "0.101.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a02baed928b12dbc90e3a37d1504af179d275e13427510f6bcded0607c9251a7"
-dependencies = [
- "windows-link 0.101.0",
-]
-
-[[package]]
 name = "windows-strings"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13917,15 +13897,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a70b590c684f1d2854f74999896f7c0558f1bdde62f599088599e20ea1d2f60"
 dependencies = [
  "windows-link 0.100.0",
-]
-
-[[package]]
-name = "windows-strings"
-version = "0.101.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3301e29c2a308301e0e84fe4242684b1310864f3e15aba65b4ae41f1a44f7f95"
-dependencies = [
- "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -14599,7 +14570,7 @@ dependencies = [
  "libc",
  "lzma-rust2 0.25.0",
  "memchr",
- "nix 0.32.0",
+ "nix 0.31.4",
  "pbkdf2 0.13.0",
  "ppmd-rust",
  "sha1 0.11.0",

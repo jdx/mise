@@ -26,7 +26,6 @@ fn sandbox_validates_before_cache_and_never_builds_on_transport_or_integrity_err
         snapshot: &snapshot,
         project: project.path(),
         data: data.path(),
-        dependencies: &Default::default(),
         go: None,
         trees: None,
     };
@@ -50,11 +49,6 @@ fn sandbox_validates_before_cache_and_never_builds_on_transport_or_integrity_err
     let mut invalid = resolved.clone();
     invalid.program = Some(format!("{}/../escape", app.store_path()));
     assert!(check(&invalid, local, false).is_err());
-    let bad = Local {
-        dependencies: &["*".into()].into(),
-        ..local
-    };
-    assert!(check(&resolved, bad, false).is_err());
     assert!(!root.path().join("runtime").exists());
     let attempt = |fetch: fn(&str) -> io::Result<io::Empty>| {
         sandbox_program(&resolved, root.path(), &client, false, Some(local), fetch)
@@ -77,13 +71,12 @@ fn sandbox_validates_before_cache_and_never_builds_on_transport_or_integrity_err
     );
     assert!(!data.path().join("nix-local-pins").exists());
 
-    // Cache hits still require valid grants. Never fall through to a local
+    // Never fall through to a local
     // pin on signature failure, even with explicit builder permission.
     sandbox_program(&resolved, root.path(), &client, false, Some(local), |key| {
         Ok(files[key].as_slice())
     })?;
     check(&resolved, local, true)?;
-    assert!(check(&resolved, bad, true).is_err());
     assert!(
         sandbox_program(
             &resolved,
@@ -154,7 +147,6 @@ fn sandbox_local_app_replays_without_relocation_or_writer_locks() -> Result<()> 
         snapshot: &snapshot,
         project: project.path(),
         data: data.path(),
-        dependencies: &Default::default(),
         go: None,
         trees: None,
     };

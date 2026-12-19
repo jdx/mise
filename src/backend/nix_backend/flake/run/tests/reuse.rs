@@ -144,7 +144,12 @@ fn reject_changed_build_without_fetching_repairing_or_removing_it() -> Result<()
     let file = built.join("bin/file");
     let mut bytes = fs::read(&file)?;
     bytes[1] ^= 1;
+    // Outputs are read-only. Change the contents but keep the mode, so only
+    // the contents differ.
+    let mode = fs::metadata(&file)?.permissions().mode();
+    fs::set_permissions(&file, fs::Permissions::from_mode(mode | 0o200))?;
     fs::write(&file, &bytes)?;
+    fs::set_permissions(&file, fs::Permissions::from_mode(mode))?;
     assert!(build().is_err());
     assert_eq!(fs::read(file)?, bytes);
     assert_eq!(root.read_dir()?.count(), 2);

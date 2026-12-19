@@ -162,7 +162,6 @@ fn reject_mismatched_vendor_tool_or_modules_before_cache_access() -> Result<()> 
             project: project.path(),
             data: project.path(),
             go: approvals.as_ref(),
-            dependencies: &Default::default(),
         };
         assert!(
             realize(
@@ -248,7 +247,6 @@ echo 'module example.org/demo' > "$4/modules.txt"
         project: project.path(),
         data: data.path(),
         go: Some(&approvals),
-        dependencies: &Default::default(),
     };
     let key = mise_pkg::narinfo_path(&closure.derivations[&drv].outputs["out"]).unwrap();
     let (dir, hit) = output::stage(

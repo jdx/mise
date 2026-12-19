@@ -37,10 +37,6 @@ pub async fn run(
         !sandbox || cfg!(target_os = "linux"),
         "sandboxed Nix apps require Linux"
     );
-    eyre::ensure!(
-        !options.build_local || cfg!(target_os = "linux"),
-        "--build-local for apps requires Linux"
-    );
     build::with_selection(
         config,
         request,
