@@ -14,7 +14,7 @@ name: perf-pr
 # a series that mixes them cannot be read.
 
 # validates live PR metadata before any self-hosted job
-# jactionlint ignore=dangerous-triggers
+# arbitre ignore=dangerous-triggers
 on:
   workflow_run:
     workflows: [perf-pr-preflight]

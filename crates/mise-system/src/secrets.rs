@@ -742,7 +742,7 @@ fn env_state_without_fnox(declaration: &SecretDeclaration) -> SecretState {
 }
 
 fn prompt_value(declaration: &SecretDeclaration) -> Result<String> {
-    if !console::user_attended_stderr() {
+    if mise_util::env::prompts_disabled() || !console::user_attended_stderr() {
         bail!(
             "cannot prompt for bootstrap secret '{}' without an interactive terminal",
             declaration.name

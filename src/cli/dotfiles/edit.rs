@@ -92,7 +92,10 @@ impl DotfilesEdit {
         }
 
         if !self.yes && console::user_attended_stderr() {
-            let ok = prompt::confirm(format!("dotfiles: add {}?", self.target))?.is_yes();
+            let ok = prompt::confirm_or_fail(
+                format!("dotfiles: add {}?", self.target),
+                "mise dot edit",
+            )?;
             if !ok {
                 info!("dotfiles: skipped");
                 return Ok(());

@@ -216,7 +216,7 @@ impl SystemPrune {
                 );
             }
             let msg = format!("{}: prune {}?", self.manager, remove.join(", "));
-            if !prompt::confirm(msg)?.is_yes() {
+            if !prompt::confirm_or_fail(msg, "mise system prune")? {
                 info!("{}: skipped", self.manager);
                 return Ok(());
             }
@@ -323,7 +323,7 @@ impl SystemPrune {
         }
         if !self.yes && !Settings::get().yes && console::user_attended_stderr() {
             let msg = format!("{}: prune {}?", self.manager, remove.join(", "));
-            if !prompt::confirm(msg)?.is_yes() {
+            if !prompt::confirm_or_fail(msg, "mise system prune")? {
                 info!("{}: skipped", self.manager);
                 return Ok(());
             }
@@ -368,7 +368,7 @@ impl SystemPrune {
             .collect::<Vec<_>>();
         if !self.yes && !Settings::get().yes && console::user_attended_stderr() {
             let msg = format!("brew: prune {}?", remove.join(", "));
-            if !prompt::confirm(msg)?.is_yes() {
+            if !prompt::confirm_or_fail(msg, "mise system prune")? {
                 info!("brew: skipped");
                 return Ok(());
             }
@@ -440,7 +440,7 @@ impl SystemPrune {
                 brew::apply_cask_prune_plan(&plan, true)?;
             }
             let msg = format!("brew-cask: prune {}?", remove.join(", "));
-            if !prompt::confirm(msg)?.is_yes() {
+            if !prompt::confirm_or_fail(msg, "mise system prune")? {
                 info!("brew-cask: skipped");
                 return Ok(());
             }
