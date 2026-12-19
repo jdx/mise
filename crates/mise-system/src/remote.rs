@@ -79,6 +79,9 @@ pub struct RemoteRunOptions {
     pub connect_timeout: u16,
     /// Secrets resolved on this machine and handed to each host's bootstrap.
     pub forwarded_secrets: crate::secrets::ForwardedSecrets,
+    /// The account a host starts with (`--initial-user`), which creates the
+    /// inventory user before the run; see [`super::remote_first_run`].
+    pub initial_user: Option<String>,
 }
 
 #[derive(Default)]
@@ -425,7 +428,39 @@ pub async fn run(
     repository: Option<&super::remote_repository::Source>,
     fleet: HostRun,
 ) -> Result<Option<u64>> {
-    run_inner(host, options, artifacts, repository, fleet).await
+    use super::remote_first_run::{FirstRun, hand_over, revoke};
+    let grant = match &options.initial_user {
+        Some(initial_user) => match hand_over(
+            host,
+            initial_user,
+            options,
+            artifacts,
+            fleet.prefix.as_deref(),
+            fleet.batch_mode,
+        )
+        .await?
+        {
+            FirstRun::NotNeeded => None,
+            // the inventory user does not exist yet, so there is nothing more
+            // a dry run can inspect
+            FirstRun::Previewed => return Ok(None),
+            FirstRun::HandedOver { grant } => grant,
+        },
+        None => None,
+    };
+    let result = run_inner(host, options, artifacts, repository, fleet).await;
+    let Some(grant) = grant else {
+        return result;
+    };
+    // also after a failed run: the grant is for this run only
+    match revoke(host, options.connect_timeout, &grant).await {
+        Ok(()) => result,
+        Err(error) if result.is_ok() => Err(error),
+        Err(error) => {
+            warn!("{error:#}");
+            result
+        }
+    }
 }
 
 /// Check one host for `mise bootstrap remote status`: open an SSH session,
@@ -518,7 +553,7 @@ pub async fn status(
                     None
                 }
             };
-            let mut argv = bootstrap_env(&session, &path, &project, true, &[])?;
+            let mut argv = bootstrap_env(&session, host, &path, &project, true, &[])?;
             argv.extend(provisioned.durable_env());
             argv.extend([
                 mise,
@@ -672,7 +707,7 @@ async fn run_inner(
 
 // Cleanup deliberately lives outside the interruptible future. Two bounded
 // attempts handle transient failures without blocking a Tokio worker in Drop.
-async fn finish_session<T>(
+pub(crate) async fn finish_session<T>(
     session: &SshSession<'_>,
     staging: Option<&str>,
     retain: bool,
@@ -879,6 +914,7 @@ async fn run_staged(
     let sudo_env: &[String] = &[];
     let mut argv = bootstrap_env(
         session,
+        session.host,
         staging,
         &project,
         repository.is_none() || preview_setup,
@@ -1042,8 +1078,9 @@ async fn last_applied(session: &SshSession<'_>, mise: &str) -> Option<String> {
 /// The `env` words that start a bootstrap command in `project` on the host:
 /// trust the project, select the host's config environments, and, with
 /// `ceiling`, stop config search at the staging directory.
-fn bootstrap_env(
+pub(crate) fn bootstrap_env(
     session: &SshSession<'_>,
+    context: &RemoteHost,
     staging: &str,
     project: &str,
     ceiling: bool,
@@ -1063,7 +1100,7 @@ fn bootstrap_env(
     argv.push(format!(
         "{}={}",
         crate::host_context::ENV_VAR,
-        session.host.host_context()?
+        context.host_context()?
     ));
     argv.extend(sudo_env.iter().cloned());
     if ceiling {
@@ -1591,7 +1628,11 @@ impl RemoteHost {
     }
 }
 
-async fn upload_source(session: &SshSession<'_>, tar: &Path, project: &str) -> Result<()> {
+pub(crate) async fn upload_source(
+    session: &SshSession<'_>,
+    tar: &Path,
+    project: &str,
+) -> Result<()> {
     if session.quiet {
         debug!(
             "{}: uploading {}",
@@ -3112,7 +3153,7 @@ pub(crate) struct SshSession<'a> {
 }
 
 impl SshSession<'_> {
-    async fn status_async(&self, remote_argv: &[&str], tty: bool) -> Result<()> {
+    pub(crate) async fn status_async(&self, remote_argv: &[&str], tty: bool) -> Result<()> {
         if let Some(prefix) = &self.prefix {
             return self
                 .prefixed_status_async(remote_argv, prefix, Stdio::null())

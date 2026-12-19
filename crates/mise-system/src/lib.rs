@@ -110,6 +110,7 @@ pub(crate) mod pending_reloads;
 pub mod pull;
 pub mod remote;
 pub mod remote_exec;
+pub mod remote_first_run;
 pub mod remote_fleet;
 pub mod remote_hooks;
 pub mod remote_repository;

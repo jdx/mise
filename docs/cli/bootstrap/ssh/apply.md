@@ -15,6 +15,7 @@ Write the configured authorized keys and ~/.ssh/config Host entries
 - **`-n --dry-run`** — Show what would change without changing anything
 - **`-y --yes`** — Skip the confirmation prompt
 - **`--force`** — Apply an exact authorized_keys entry even when it could lock you out
+- **`--authorized-keys`** — Apply only `[bootstrap.ssh.authorized_keys]`, not the ~/.ssh/config Host entries
 - **`-h --help`** — Print help
 
 <!-- generated reference navigation -->

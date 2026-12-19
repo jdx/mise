@@ -170,6 +170,10 @@ pub(super) struct BootstrapSshApply {
     /// Apply an exact authorized_keys entry even when it could lock you out
     #[usage(long)]
     force: bool,
+
+    /// Apply only `[bootstrap.ssh.authorized_keys]`, not the ~/.ssh/config Host entries
+    #[usage(long)]
+    authorized_keys: bool,
 }
 
 /// Show the state of the configured authorized keys and ~/.ssh/config Host entries
@@ -442,7 +446,10 @@ impl BootstrapSshApply {
 
     async fn run_inner(self) -> Result<()> {
         let config = Config::get().await?;
-        let requests = system::ssh::requests_from_config(&config)?;
+        let mut requests = system::ssh::requests_from_config(&config)?;
+        if self.authorized_keys {
+            requests.config = None;
+        }
         if requests.is_empty() {
             info!("no [bootstrap.ssh] entries configured");
             return Ok(());

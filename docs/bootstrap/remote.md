@@ -58,6 +58,77 @@ activation, runs user services, or should run again on the host. See
 Check what the project sends before you send a repository that holds local
 secrets or generated data; see [What gets sent](#what-gets-sent).
 
+### Hosts that start with only root {#hosts-that-start-with-only-root}
+
+Rented servers and cloud images often come with only `root`, or one account
+such as `ubuntu`, while your configuration creates the account you maintain
+the host as and closes sshd to everyone else:
+
+```toml
+[bootstrap.remote.hosts.web1]
+host = "203.0.113.10"
+user = "ops"
+
+[bootstrap.groups.ops]
+
+[bootstrap.users.ops]
+group = "ops"
+shell = "/bin/bash"
+
+[bootstrap.ssh.authorized_keys.ops]
+key_files = ["keys/ops.pub"]
+
+[bootstrap.files."/etc/sudoers.d/90-ops"]
+content = "ops ALL=(ALL) NOPASSWD:ALL\n"
+mode = "0440"
+
+[bootstrap.files."/etc/ssh/sshd_config.d/010-mine.conf"]
+content = "PermitRootLogin no\nAllowUsers ops\n"
+notify = ["ssh"]
+
+[bootstrap.services.ssh]
+state = "running"
+on_change = "reload"
+```
+
+`ops` cannot log in before the first run, and a first run as `root` would put
+every per-user part (tools, user services, files under `~`) in root's home,
+then lock root out partway through. Pass the account the host starts with as
+`--initial-user` instead:
+
+```sh
+mise bootstrap remote web1 --initial-user root --dry-run
+mise bootstrap remote web1 --initial-user root
+```
+
+mise then hands the host over in steps, and stops at the first one that fails:
+
+1. It connects as `ops`. If that works, there is nothing to hand over, and the
+   run goes on as usual, so the flag is safe to leave in a script.
+2. It connects as `root` and applies only
+   [`[bootstrap.users]` and `[bootstrap.groups]`](/bootstrap/accounts.html) and
+   [`[bootstrap.ssh.authorized_keys]`](/bootstrap/ssh.html#authorized-keys).
+   Nothing else is applied as `root`: no files, services, or firewall.
+3. Over a new connection, it checks that `ops` can log in, and that it can use
+   sudo without a password. If `ops` has no such sudo yet, mise lets it sudo
+   for this run in `/etc/sudoers.d/mise-first-run`, checked with `visudo`
+   first, and checks again.
+4. It runs the whole `mise bootstrap` as `ops`, then removes
+   `/etc/sudoers.d/mise-first-run`, also after a failed run. A sudo rule the
+   configuration declares, such as `/etc/sudoers.d/90-ops` above, is in place
+   by then. If mise cannot remove the grant, the run fails and says so.
+
+If step 2 or 3 fails, nothing that could lock `root` out has run, and
+`root` can still log in: fix the configuration and run the command again.
+
+The initial account must be root or have passwordless sudo, and the host's
+inventory entry (or `--host user@host`) must name the user to hand over to.
+A dry run shows step 2's plan and what would follow; the rest cannot be
+previewed until the account exists. `--initial-user` cannot be combined with
+`--adopt`, `--ask-sudo-password`, or `--sudo-askpass`. Step 2 always uploads
+mise for itself, whatever `remote_mise`, `bootstrap_command`, or
+`install_mise` say, since those would install it for `root`.
+
 ## Inventory {#inventory-configuration}
 
 Declare hosts under `[bootstrap.remote.hosts]` so you can select them by name or
