@@ -76,11 +76,14 @@ pub fn unavailable_reason() -> String {
 /// `hostname = "{{ bootstrap.host.name }}"` names a remote host after its inventory entry.
 pub fn from_config(config: &Config) -> Result<HostSettings> {
     let mut merged = HostSettings::default();
+    // a root whose hostname template names this machine, so a local run leaves it alone
+    let mut left_alone = false;
     for config_files in config.bootstrap_config_maps() {
         let mut root = HostSettings::default();
         // a local hostname template that leaves the hostname alone still overrides a lower
         // config's hostname
         let mut hostname_decided = false;
+        let mut root_leaves_hostname = false;
         // config_files is ordered local -> global
         for cf in config_files.values() {
             let Some(bootstrap) = cf.bootstrap_config() else {
@@ -94,11 +97,25 @@ pub fn from_config(config: &Config) -> Result<HostSettings> {
                     } = declared(config, cf.get_path(), table)?;
                     if hostname_decided {
                         settings.hostname = None;
+                    } else {
+                        root_leaves_hostname = leaves_hostname;
                     }
                     hostname_decided |= settings.hostname.is_some() || leaves_hostname;
                     root.fill(settings);
                 }
             }
+        }
+        if root_leaves_hostname {
+            left_alone = true;
+        }
+        if let (true, Some(hostname)) = (
+            left_alone,
+            merged.hostname.as_ref().or(root.hostname.as_ref()),
+        ) {
+            bail!(
+                "[bootstrap.settings.host]: hostname is {hostname:?} in one bootstrap config root, \
+                 and a template that names this machine in another; set it in one root only"
+            );
         }
         for (key, value) in root.entries() {
             let slot = match key {
@@ -116,6 +133,21 @@ pub fn from_config(config: &Config) -> Result<HostSettings> {
         }
     }
     Ok(merged)
+}
+
+/// Whether any config file has a `[bootstrap.settings.host]` section, even one that leaves every
+/// key alone. Reads no template.
+pub fn is_declared(config: &Config) -> bool {
+    config.bootstrap_config_maps().iter().any(|config_files| {
+        config_files.values().any(|cf| {
+            cf.bootstrap_config().is_some_and(|bootstrap| {
+                bootstrap
+                    .settings
+                    .keys()
+                    .any(|name| plugin_identity(name) == NAME)
+            })
+        })
+    })
 }
 
 /// One config file's `[bootstrap.settings.host]`, rendered and checked.
@@ -150,6 +182,7 @@ fn declared(config: &Config, path: &Path, table: toml::Table) -> Result<Declared
             .map(|zone| normalize_timezone(zone.trim()).to_string()),
     };
     if hostname_is_template
+        && is_available()
         && !crate::host_context::is_remote()
         && settings.hostname.as_deref() == Some(crate::host_context::hostname().as_str())
     {
@@ -448,7 +481,29 @@ fn hostname_status(desired: &str) -> Result<(String, KeyState)> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(err) => return Err(eyre!("cannot read /etc/hosts: {err}")),
     };
-    Ok(linux_hostname_parts(configured, &running, &hosts, desired).status(desired))
+    let status = linux_hostname_parts(configured, &running, &hosts, desired).status(desired);
+    if status.1 != KeyState::Set
+        && hosts_edit(&hosts, desired).is_some()
+        && let Some(reason) = linked_hosts(Path::new("/etc/hosts"))
+    {
+        return Ok((status.0, KeyState::Unknown(reason)));
+    }
+    Ok(status)
+}
+
+/// Why `path` cannot be edited: root does not write through a link, whose target anyone who
+/// controls a directory on its way could choose.
+#[cfg(target_os = "linux")]
+fn linked_hosts(path: &Path) -> Option<String> {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_symlink())
+        .then(|| {
+            format!(
+                "{} is a link, which mise does not write through; add the name to the file it \
+                 links to",
+                path.display()
+            )
+        })
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -642,12 +697,21 @@ fn current_timezone(desired_file: &Path) -> Result<Option<String>> {
             if std::fs::read(desired_file).is_ok_and(|zone| zone == copy) {
                 return Ok(Some(zone_name(desired_file)));
             }
+            // /etc/timezone only labels the copy: it may name the desired zone while the copy
+            // holds another one's rules
+            let desired = zone_name(desired_file);
             Ok(Some(
-                std::fs::read_to_string("/etc/timezone")
+                match std::fs::read_to_string("/etc/timezone")
                     .ok()
                     .and_then(|content| parse_etc_hostname(&content))
                     .map(|zone| normalize_timezone(&zone).to_string())
-                    .unwrap_or_else(|| "(a copy of another zone)".to_string()),
+                {
+                    Some(label) if label == desired => {
+                        format!("{label} (/etc/localtime holds other rules)")
+                    }
+                    Some(label) => label,
+                    None => "(a copy of another zone)".to_string(),
+                },
             ))
         }
         Err(err) => Err(eyre!("cannot read /etc/localtime: {err}")),
@@ -680,14 +744,21 @@ fn zone_from_link(target: &Path) -> Option<String> {
 #[cfg(target_os = "linux")]
 pub(crate) fn set_hostname(hostname: &str) -> Result<()> {
     validate_hostname(hostname)?;
-    run_tool("hostnamectl", &["set-hostname", hostname])?;
     let hosts_path = Path::new("/etc/hosts");
     let hosts = match std::fs::read_to_string(hosts_path) {
         Ok(content) => content,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(err) => return Err(eyre!("cannot read /etc/hosts: {err}")),
     };
-    if let Some(content) = hosts_edit(&hosts, hostname) {
+    let edit = hosts_edit(&hosts, hostname);
+    // refused before the hostname changes, so a run never leaves them disagreeing
+    if edit.is_some()
+        && let Some(reason) = linked_hosts(hosts_path)
+    {
+        bail!("{reason}");
+    }
+    run_tool("hostnamectl", &["set-hostname", hostname])?;
+    if let Some(content) = edit {
         replace_hosts(hosts_path, &content)?;
     }
     Ok(())
@@ -759,10 +830,10 @@ fn run_tool(program: &str, args: &[&str]) -> Result<()> {
 /// Replaces `/etc/hosts` with `content`, so a failed write never leaves it half written.
 ///
 /// A regular file is replaced by a new one with the same owner and mode. `/etc/hosts` is often a
-/// bind mount, as in a container, which a rename cannot replace, `/etc` may be read-only while
-/// the mount is not, and a link may point anywhere: those are written in place, after keeping a
-/// copy of the old content in `/etc/hosts.mise-bak`, or in a temporary file when `/etc` cannot
-/// hold one.
+/// bind mount, as in a container, which a rename cannot replace, and `/etc` may be read-only
+/// while the mount is not: those are written in place, after keeping a copy of the old content
+/// in `/etc/hosts.mise-bak`, or in a temporary file when `/etc` cannot hold one. A link is
+/// refused.
 #[cfg(target_os = "linux")]
 fn replace_hosts(path: &Path, content: &str) -> Result<()> {
     use std::io::Write;
@@ -772,13 +843,8 @@ fn replace_hosts(path: &Path, content: &str) -> Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => return Err(eyre!("cannot read {}: {err}", path.display())),
     };
-    // a link to nothing: writing through it would create its target with only our lines
-    if metadata
-        .as_ref()
-        .is_some_and(|metadata| metadata.is_symlink())
-        && let Err(err) = std::fs::metadata(path)
-    {
-        bail!("{} is a link mise cannot follow: {err}", path.display());
+    if let Some(reason) = linked_hosts(path) {
+        bail!("{reason}");
     }
     if metadata.as_ref().is_none_or(|metadata| metadata.is_file())
         && replace_by_rename(path, metadata.as_ref(), content)?
@@ -800,12 +866,12 @@ fn replace_hosts(path: &Path, content: &str) -> Result<()> {
         });
     match (written, backup) {
         (Ok(()), backup) => {
-            if let Some(backup) = backup {
+            if let Some((backup, true)) = backup {
                 let _ = std::fs::remove_file(backup);
             }
             Ok(())
         }
-        (Err(err), Some(backup)) => Err(eyre!(
+        (Err(err), Some((backup, _))) => Err(eyre!(
             "cannot write {}: {err}; its previous content is in {}",
             path.display(),
             backup.display()
@@ -876,12 +942,25 @@ fn replace_by_rename(
 }
 
 /// Keeps `old`, the content of `path`, in `hosts.mise-bak` next to it, or in a new temporary file
-/// when that directory cannot hold it.
+/// when that directory cannot hold it, and whether this call made the copy. A copy an earlier
+/// failed write left is kept as it is: it holds the content from before that write.
 #[cfg(target_os = "linux")]
-fn keep_backup(path: &Path, old: &[u8]) -> Result<std::path::PathBuf> {
+fn keep_backup(path: &Path, old: &[u8]) -> Result<(std::path::PathBuf, bool)> {
+    use std::io::Write;
     let backup = path.with_file_name("hosts.mise-bak");
-    if std::fs::write(&backup, old).is_ok() {
-        return Ok(backup);
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&backup)
+    {
+        Ok(mut file) => {
+            if file.write_all(old).and_then(|()| file.sync_all()).is_ok() {
+                return Ok((backup, true));
+            }
+            let _ = std::fs::remove_file(&backup);
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Ok((backup, false)),
+        Err(_) => {}
     }
     let mut temp = tempfile::Builder::new()
         .prefix("hosts.mise-bak-")
@@ -893,7 +972,7 @@ fn keep_backup(path: &Path, old: &[u8]) -> Result<std::path::PathBuf> {
     let (_, backup) = temp
         .keep()
         .map_err(|err| eyre!("cannot keep a copy of {}: {}", path.display(), err.error))?;
-    Ok(backup)
+    Ok((backup, true))
 }
 
 #[cfg(test)]
@@ -1126,19 +1205,33 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_linked_hosts_is_written_through_the_link() {
+    fn a_linked_hosts_is_not_written_through() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("real-hosts");
         std::fs::write(&target, "127.0.0.1\tlocalhost\n").unwrap();
         let hosts = dir.path().join("hosts");
         std::os::unix::fs::symlink(&target, &hosts).unwrap();
-        replace_hosts(&hosts, "127.0.1.1\telm\n").unwrap();
-        assert!(std::fs::symlink_metadata(&hosts).unwrap().is_symlink());
+        let err = replace_hosts(&hosts, "127.0.1.1\telm\n").unwrap_err();
+        assert!(format!("{err}").contains("is a link"), "{err}");
         assert_eq!(
             std::fs::read_to_string(&target).unwrap(),
-            "127.0.1.1\telm\n"
+            "127.0.0.1\tlocalhost\n"
         );
-        assert!(!dir.path().join("hosts.mise-bak").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_earlier_backup_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let hosts = dir.path().join("hosts");
+        std::fs::write(dir.path().join("hosts.mise-bak"), "original\n").unwrap();
+        let (backup, made) = keep_backup(&hosts, b"partial\n").unwrap();
+        assert!(!made);
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), "original\n");
+        std::fs::remove_file(dir.path().join("hosts.mise-bak")).unwrap();
+        let (backup, made) = keep_backup(&hosts, b"current\n").unwrap();
+        assert!(made);
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), "current\n");
     }
 
     #[cfg(target_os = "linux")]

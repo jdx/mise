@@ -769,7 +769,7 @@ impl Bootstrap {
         // a dry run changes nothing, so a template whose secret is unavailable
         // is reported as not inspected, as `mise bootstrap plan` does
         let mut not_inspected_files = vec![];
-        let managed_system_files = if !files_enabled {
+        let mut managed_system_files = if !files_enabled {
             None
         } else if self.dry_run {
             let (files, directories, unavailable) =
@@ -905,7 +905,23 @@ impl Bootstrap {
             let host = system::host_settings::from_config(&config)?;
             if !host.is_empty() {
                 info!("bootstrap: host");
-                system::host_settings::apply(&host, self.dry_run)?;
+                let changed = system::host_settings::apply(&host, self.dry_run)?;
+                // system files were rendered before the rename: render them again, so a
+                // template that names the host writes the new name
+                if !self.dry_run
+                    && managed_system_files.is_some()
+                    && changed.iter().any(|status| status.key == "hostname")
+                {
+                    let (files, directories) =
+                        system::managed_files::prepare_requests_from_config(&config, &secrets)?;
+                    system::managed_files::validate_account_principals(
+                        &files,
+                        &directories,
+                        configured_accounts.as_ref(),
+                        accounts_enabled,
+                    )?;
+                    managed_system_files = Some((files, directories));
+                }
             }
         }
 

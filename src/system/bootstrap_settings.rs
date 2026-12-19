@@ -133,7 +133,8 @@ pub fn sections_from_config(config: &Config, include_host: bool) -> Result<Vec<S
         return Ok(sections);
     }
     let host = host_settings::from_config(config)?;
-    if !host.is_empty() {
+    // a section whose template leaves the hostname alone is still configured, with no keys
+    if !host.is_empty() || host_settings::is_declared(config) {
         sections.push(SettingsSection {
             plugin: host_settings::NAME.to_string(),
             values: host

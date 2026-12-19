@@ -56,8 +56,10 @@ timezone = "UTC"
 running hostname, and a hostname template that renders that name leaves the
 hostname alone: it does not copy a temporary running name into
 `/etc/hostname`, or on macOS over the computer's other names. The timezone is
-still set. Templates that run after the hostname changes, such as hooks, see the
-new name in `bootstrap.host.hostname`. A host's
+still set. Templates that run after the hostname changes, such as
+[system files](/bootstrap/files.html) and hooks, see the new name in
+`bootstrap.host.hostname`. A config root whose template leaves the hostname alone
+and another root that sets one are an error. A host's
 [`vars`](/bootstrap/remote.html#per-host-values) work too, such as
 <code v-pre>{{ bootstrap.host.vars.hostname | default(value=bootstrap.host.name) }}</code>.
 
@@ -86,9 +88,12 @@ the name the machine already uses if you want no change on an existing machine.
 declared zone's file.
 
 mise replaces `/etc/hosts` with a new file, so a failed write leaves the old one
-in place. When `/etc/hosts` is a mount point, as in a container, a link, or in a
+in place. When `/etc/hosts` is a mount point, as in a container, or in a
 read-only `/etc`, mise writes it in place, and keeps the old content in
-`/etc/hosts.mise-bak`, or a temporary file, until the write succeeds.
+`/etc/hosts.mise-bak`, or a temporary file, until the write succeeds. A backup
+left by an earlier failed write is kept as it is. mise does not write through a
+link: when `/etc/hosts` is one and needs the new name, status reports the
+hostname as unknown and apply refuses before changing anything.
 
 ::: tip Cloud images
 cloud-init sets the hostname from the provider's metadata on every boot unless

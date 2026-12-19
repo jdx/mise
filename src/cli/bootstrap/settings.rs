@@ -66,12 +66,15 @@ fn selected_settings_sections(
     plugins: &[String],
     include_host: bool,
 ) -> Result<Vec<system::bootstrap_settings::SettingsSection>> {
-    let sections = system::bootstrap_settings::sections_from_config(config, include_host)?;
     // sections are keyed by the plugin's kebab-case name, so any spelling selects one
     let ids: Vec<String> = plugins
         .iter()
         .map(|name| mise_system::plugin_identity(name))
         .collect();
+    // the host section renders templates and checks its values, so only read it when selected
+    let include_host =
+        include_host && (ids.is_empty() || ids.iter().any(|id| id == system::host_settings::NAME));
+    let sections = system::bootstrap_settings::sections_from_config(config, include_host)?;
     for (name, id) in plugins.iter().zip(&ids) {
         if !sections.iter().any(|section| &section.plugin == id) {
             bail!("no [bootstrap.settings.{name}] section is configured");

@@ -46,6 +46,9 @@ cat >mise.toml <<'EOF'
 hostname = "{{ bootstrap.host.name }}"
 EOF
 assert 'mise bootstrap plan --json | jq -r "[.resources[] | select(.id.kind == \"host\")] | length"' 0
+# the section is still configured, with nothing to change
+assert 'mise bootstrap settings status host --json' '[]'
+assert_succeed 'mise bootstrap settings apply host --dry-run'
 # and it still overrides a hostname from a global config
 mkdir -p "$MISE_CONFIG_DIR"
 cat >"$MISE_CONFIG_DIR/config.toml" <<'EOF'
@@ -57,16 +60,17 @@ rm "$MISE_CONFIG_DIR/config.toml"
 # a template that renders another name is managed
 cat >mise.toml <<'EOF'
 [bootstrap.settings.host]
-hostname = "{{ bootstrap.host.name }}-x"
+hostname = "mise-{{ bootstrap.host.name | length }}"
 EOF
-assert 'mise bootstrap plan --json | jq -r ".resources[] | select(.id.name == \"hostname\") | .desired"' "$(hostname)-x"
+running=$(hostname)
+assert 'mise bootstrap plan --json | jq -r ".resources[] | select(.id.name == \"hostname\") | .desired"' "mise-${#running}"
 
 # a hostname and timezone the machine does not have: every read-only command
 # reports the drift, and none changes anything
 original_hostname=$(hostname)
 # a zone other than the machine's own
 tz=Pacific/Chatham
-if [[ $(readlink /etc/localtime 2>/dev/null) == */$tz ]]; then
+if [[ $(readlink /etc/localtime 2>/dev/null) == */$tz ]] || cmp -s /etc/localtime "/usr/share/zoneinfo/$tz"; then
   tz=Pacific/Kiritimati
 fi
 # schema: invalid
