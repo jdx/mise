@@ -777,7 +777,23 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
 }
 
 fn inspect_privileged(request: &FirewallRequest) -> FirewallInspection {
-    let state = read_state().ok().flatten();
+    // a record that cannot be read leaves both the firewall and the rules it
+    // keeps unknown, so an apply refuses before it changes anything
+    let state = match read_state() {
+        Ok(state) => state,
+        Err(error) => {
+            return FirewallInspection {
+                backend: None,
+                managed: true,
+                exact: false,
+                active: false,
+                reason: Some(format!("{error:#}")),
+                current_rules: None,
+                preview: None,
+                undeclared_rules: vec![],
+            };
+        }
+    };
     let backend = match resolve_backend(request.backend, state.as_ref()) {
         Ok(backend) => backend,
         Err(error) => {
@@ -2012,13 +2028,19 @@ fn ensure_firewalld_running() -> Result<PathBuf> {
 }
 
 fn read_state() -> Result<Option<FirewallStateFile>> {
-    let path = Path::new(STATE_PATH);
-    if !path.exists() {
+    read_state_at(Path::new(STATE_PATH))
+}
+
+fn read_state_at(path: &Path) -> Result<Option<FirewallStateFile>> {
+    let context = || format!("cannot read mise's firewall record {}", path.display());
+    if !path.try_exists().wrap_err_with(context)? {
         return Ok(None);
     }
     let mut body = vec![];
-    fs::File::open(path)?.read_to_end(&mut body)?;
-    Ok(Some(serde_json::from_slice(&body)?))
+    fs::File::open(path)
+        .and_then(|mut file| file.read_to_end(&mut body))
+        .wrap_err_with(context)?;
+    Ok(Some(serde_json::from_slice(&body).wrap_err_with(context)?))
 }
 
 fn write_state(state: &FirewallStateFile) -> Result<()> {
@@ -3044,6 +3066,37 @@ mod tests {
                 plans[0].current
             );
         }
+    }
+
+    #[test]
+    fn an_unreadable_record_is_an_error_not_no_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("firewall.json");
+        assert!(read_state_at(&path).unwrap().is_none());
+        fs::write(&path, "{ not json").unwrap();
+        let error = read_state_at(&path).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("cannot read mise's firewall record"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn a_failed_inspection_makes_the_firewall_unknown() {
+        let mut request = request_with_ssh(None);
+        request.inspection = Some(FirewallInspection {
+            backend: None,
+            managed: true,
+            exact: false,
+            active: false,
+            reason: Some("cannot read mise's firewall record".to_string()),
+            current_rules: None,
+            preview: None,
+            undeclared_rules: vec![],
+        });
+        let plans = request.plans();
+        assert_eq!(plans[0].action, ResourceAction::Unknown);
+        assert!(firewall_change_is_unsafe(&plans));
     }
 
     #[test]
