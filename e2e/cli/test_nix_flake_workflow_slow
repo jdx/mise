@@ -64,7 +64,7 @@ for v in HTTPS_PROXY HTTP_PROXY ALL_PROXY https_proxy http_proxy all_proxy; do
 done
 export NO_PROXY='' no_proxy=''
 # Online too: the local build is restored without asking the signed cache.
-assert_contains "mise flake develop '.#local' -- proj" "proj"
+assert_contains "mise nix dev '.#local' -- proj" "proj"
 export MISE_OFFLINE=1
 use_flake
 # The local build is reused offline.
