@@ -874,7 +874,7 @@ fn apply_privileged(request: &FirewallRequest) -> Result<()> {
         FirewallState::Absent => unreachable!(),
     }
     let live_fingerprint = if effective.state == FirewallState::Enabled {
-        backend_live_fingerprint(backend)?
+        backend_live_fingerprint(backend, &digest)?
     } else {
         None
     };
@@ -1170,13 +1170,21 @@ fn live_matches(
     }
 }
 
-fn backend_live_fingerprint(backend: FirewallBackend) -> Result<Option<String>> {
+/// The live table's fingerprint, once it is known to hold the rules this
+/// apply loaded, so that a load from elsewhere in between is never recorded
+/// as success.
+fn backend_live_fingerprint(backend: FirewallBackend, digest: &str) -> Result<Option<String>> {
     if backend != FirewallBackend::Nftables {
         return Ok(None);
     }
     let output = command_output("nft", &NFT_STATELESS_LIST_ARGS)?;
     if !output.status.success() {
         return Err(command_error("nft", &NFT_STATELESS_LIST_ARGS, &output));
+    }
+    if !String::from_utf8_lossy(&output.stdout).contains(&format!("mise-bootstrap:{digest}")) {
+        bail!(
+            "nftables table {NFT_TABLE} does not hold the rules this apply loaded, so something else loaded rules meanwhile; apply again"
+        );
     }
     Ok(Some(fingerprint(&output.stdout)))
 }
@@ -1241,37 +1249,30 @@ fn apply_nftables(request: &FirewallRequest, digest: &str) -> Result<()> {
 }
 
 fn remove_nftables(purge: bool) -> Result<()> {
-    // stopping the unit deletes the table, and leaves it inactive to match
+    // Delete the table first. If that fails, the old rules are still in
+    // force, so leave the unit and its files to load them at boot too, and
+    // stop before anything replaces them.
+    if let Some(nft) = mise_util::file::which("nft")
+        && managed_backend_present(FirewallBackend::Nftables)
+    {
+        run(&nft, &["delete", "table", "inet", NFT_TABLE])
+            .wrap_err_with(|| format!("could not delete nftables table {NFT_TABLE}"))?;
+    }
+    // stopping the unit leaves it inactive to match
     let stopped = match mise_util::file::which("systemctl") {
         Some(systemctl) if Path::new(NFT_UNIT_PATH).exists() => {
             run(&systemctl, &["disable", "--now", NFT_UNIT])
         }
         _ => Ok(()),
     };
-    // delete the table even when the unit could not be stopped
-    let deleted = match mise_util::file::which("nft") {
-        Some(nft) if managed_backend_present(FirewallBackend::Nftables) => {
-            run(&nft, &["delete", "table", "inet", NFT_TABLE])
-        }
-        _ => Ok(()),
-    };
-    // purge whatever else failed, so no file is left to load the rules at
-    // the next boot; an enable link left behind dangles
+    // purge even when the unit could not be stopped, so no file is left to
+    // load the rules at the next boot; an enable link left behind dangles
     if purge {
         let _ = fs::remove_file(NFT_UNIT_PATH);
         let _ = fs::remove_file(NFT_RULES_PATH);
         if let Some(systemctl) = mise_util::file::which("systemctl") {
             let _ = run(&systemctl, &["daemon-reload"]);
         }
-    }
-    if let Err(error) = deleted {
-        // the rules are still in force, so stop before anything replaces them
-        return Err(match stopped {
-            Ok(()) => error.wrap_err(format!("could not delete nftables table {NFT_TABLE}")),
-            Err(stop) => error.wrap_err(format!(
-                "could not delete nftables table {NFT_TABLE}, nor stop and disable {NFT_UNIT}: {stop:#}"
-            )),
-        });
     }
     match stopped {
         // with the table and both files gone the unit loads nothing, so a

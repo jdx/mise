@@ -127,7 +127,9 @@ rather than skipping it; unmask it with `systemctl unmask`. With
 that an earlier apply left behind is disabled and deleted, whichever backend is
 in use now, so it cannot load the rules again at boot. When the old backend's
 rules are gone but its unit cannot be stopped, a switch to another backend
-still goes ahead once the unit and rules files are deleted, and warns.
+still goes ahead once the unit and rules files are deleted, and warns. If the
+table cannot be deleted, the apply stops before it touches the unit or its
+files, so the old rules stay in force now and at boot.
 
 The nftables backend neither needs nor starts the distribution's
 `nftables.service`, which is disabled by default on Ubuntu and Debian. If you
