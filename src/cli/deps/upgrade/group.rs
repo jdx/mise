@@ -111,6 +111,89 @@ pub(in crate::cli) async fn package_names(
     })
 }
 
+/// Where each of `provider`'s packages is developed, by name: the
+/// `repository` each locked package of that name names in its published
+/// manifest, as `cargo metadata` reads it. None for a provider mise cannot
+/// ask. A package that names none has "" for its repository.
+pub(in crate::cli) async fn source_urls(
+    provider: &str,
+) -> Result<Option<BTreeMap<String, BTreeSet<String>>>> {
+    #[derive(Deserialize)]
+    struct Metadata {
+        packages: Vec<MetadataPackage>,
+    }
+    #[derive(Deserialize)]
+    struct MetadataPackage {
+        name: String,
+        source: Option<String>,
+        repository: Option<String>,
+    }
+    if provider != "cargo" {
+        return Ok(None);
+    }
+    let upgrades = discover(Some(provider), None).await?;
+    let lock = &upgrades.locks[0];
+    let (env, remove) = planning_env().await?;
+    // The update itself refuses a manifest that is not its workspace's root,
+    // whose metadata would describe another workspace.
+    let update = lock.workspace_command(&env, &remove)?;
+    let mut cmd = std::process::Command::new(&update.program);
+    for key in &remove {
+        cmd.env_remove(key);
+    }
+    // --locked: reading where packages come from must not change Cargo.lock.
+    let output = cmd
+        .envs(&env)
+        .envs(&update.env)
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--locked",
+            // An optional dependency is a package to update too.
+            "--all-features",
+            "--manifest-path",
+        ])
+        .arg(&lock.manifest)
+        .output()
+        .wrap_err("running cargo metadata")?;
+    if !output.status.success() {
+        bail!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let metadata: Metadata =
+        serde_json::from_slice(&output.stdout).wrap_err("reading cargo metadata")?;
+    let mut urls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // Workspace members and path dependencies are not published.
+    // A copy that names no repository is recorded as "", which no glob
+    // matches, so a group does not take it along with a same-named copy.
+    for package in metadata.packages.into_iter().filter(|p| p.source.is_some()) {
+        let url = package.repository.as_deref().map(normalize_source_url);
+        urls.entry(package.name)
+            .or_default()
+            .insert(url.unwrap_or_default());
+    }
+    Ok(Some(urls))
+}
+
+/// `url` as source_urls globs match it: without a `git+` scheme prefix, a
+/// `.git` suffix or a trailing slash.
+pub(in crate::cli) fn normalize_source_url(url: &str) -> String {
+    // The globs ignore case, and so do these affixes.
+    let url = url.trim();
+    let url = match url.get(..4) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("git+") => &url[4..],
+        _ => url,
+    };
+    let url = url.trim_end_matches('/');
+    match url.len().checked_sub(4).and_then(|start| url.get(start..)) {
+        Some(suffix) if suffix.eq_ignore_ascii_case(".git") => url[..url.len() - 4].to_string(),
+        _ => url.to_string(),
+    }
+}
+
 /// The names a group with `bump` takes `provider`'s packages by, where they
 /// differ from `package_names`: the cargo requirements a bump knows how to
 /// raise, and the packages a `plan` command updates with a bump. A group with
@@ -586,6 +669,23 @@ fn merge_files(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn source_urls_drop_git_affixes_in_any_case() {
+        for url in [
+            "https://github.com/jdx/xx",
+            "git+https://github.com/jdx/xx.git",
+            "GIT+https://github.com/jdx/xx.GIT/",
+            " https://github.com/jdx/xx/ ",
+        ] {
+            assert_eq!(
+                super::normalize_source_url(url),
+                "https://github.com/jdx/xx"
+            );
+        }
+        assert_eq!(super::normalize_source_url("é.git"), "é");
+        assert_eq!(super::normalize_source_url("git"), "git");
+    }
+
     use super::*;
 
     #[test]

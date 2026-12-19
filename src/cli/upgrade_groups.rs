@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use eyre::{Result, WrapErr, bail, eyre};
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
 use mise_config::upgrade_prs::{Breaking, GROUP_NAME_PATTERN, UpgradePrGroup, UpgradePrsConfig};
@@ -138,6 +138,11 @@ struct Universe {
     /// Providers whose names for a group with `bump` could not be listed,
     /// which fails only the groups with `bump`.
     bump_failed: BTreeMap<String, String>,
+    /// Each package's source repository URL, by provider, for the providers a
+    /// group with `source_urls` takes.
+    sources: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
+    /// Providers whose source repositories could not be read, with why.
+    sources_failed: BTreeMap<String, String>,
 }
 
 impl Universe {
@@ -183,6 +188,23 @@ impl Universe {
     }
 }
 
+/// `source_urls` globs, which ignore case as hosts do.
+fn source_globs(group: &str, patterns: &[String]) -> Result<GlobSet> {
+    let mut set = GlobSetBuilder::new();
+    for pattern in patterns {
+        let pattern = deps_upgrade::group::normalize_source_url(pattern);
+        set.add(
+            GlobBuilder::new(&pattern)
+                .case_insensitive(true)
+                .build()
+                .wrap_err_with(|| {
+                    format!("[upgrade_prs.groups.{group}] source_urls: {pattern:?}")
+                })?,
+        );
+    }
+    Ok(set.build()?)
+}
+
 fn globs(group: &str, key: &str, patterns: &[String]) -> Result<GlobSet> {
     let mut set = GlobSetBuilder::new();
     for pattern in patterns {
@@ -225,6 +247,23 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                 "[upgrade_prs.groups.{name}] exclude_packages applies only to github-actions and docker, and this group takes neither"
             ));
         }
+        // Packages must also come from one of these repositories.
+        let mut sources = None;
+        if !group.source_urls.is_empty() {
+            if let Some(provider) = group.providers.keys().find(|p| p.as_str() != "cargo") {
+                errors.push(format!(
+                    "[upgrade_prs.groups.{name}] source_urls applies only to cargo, and this group also takes {provider}"
+                ));
+            } else if group.providers.is_empty() {
+                errors.push(format!(
+                    "[upgrade_prs.groups.{name}] source_urls applies only to cargo, and this group takes no cargo packages"
+                ));
+            }
+            match source_globs(name, &group.source_urls) {
+                Ok(set) => sources = Some(set),
+                Err(err) => errors.push(format!("{err:#}")),
+            }
+        }
         if !group.tools.is_empty() {
             let include = globs(name, "tools", &group.tools);
             let exclude = globs(name, "exclude_tools", &group.exclude_tools);
@@ -258,7 +297,14 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                     .any(|(_, set)| set.as_ref().is_some_and(|set| set.is_match(name)))
             };
             let set = globs(name, provider, patterns);
-            if let Some(err) = universe.failure(provider, &group.exclude_paths, group.bump) {
+            let failure = universe
+                .failure(provider, &group.exclude_paths, group.bump)
+                .or_else(|| {
+                    (!group.source_urls.is_empty())
+                        .then(|| universe.sources_failed.get(provider))
+                        .flatten()
+                });
+            if let Some(err) = failure {
                 errors.push(format!("listing the {provider} packages failed: {err}"));
                 // What it matches without a bump is a later group's no more;
                 // without that listing, nothing its selector could match is.
@@ -297,10 +343,27 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                 Some(names) => {
                     let earlier = taken.entry(provider.as_str()).or_default();
                     let untouched = earlier.is_empty() && blockers.is_empty();
+                    // A group whose source_urls do not parse fails, and
+                    // still takes what its other globs match.
+                    let from_source = |name: &str| match &sources {
+                        None => true,
+                        Some(sources) => universe
+                            .sources
+                            .get(provider)
+                            .and_then(|urls| urls.get(name))
+                            // A name locked from more than one repository is
+                            // taken only when each of them matches, and a copy
+                            // that names none ("") matches no glob, not even *.
+                            .is_some_and(|urls| {
+                                urls.iter()
+                                    .all(|url| !url.is_empty() && sources.is_match(url))
+                            }),
+                    };
                     let matched = names
                         .iter()
                         .filter(|name| {
                             set.is_match(name.as_str())
+                                && from_source(name)
                                 && !earlier.contains(*name)
                                 && !reserved(name)
                         })
@@ -310,7 +373,13 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                     if matched.is_empty() {
                         continue;
                     }
-                    let selection = if untouched && matched.len() == names.len() {
+                    // A group that picks packages by repository names them:
+                    // updating the provider whole would also move crates the
+                    // listing leaves out, such as git dependencies.
+                    let selection = if untouched
+                        && matched.len() == names.len()
+                        && group.source_urls.is_empty()
+                    {
                         Selection::All
                     } else {
                         Selection::Only(matched)
@@ -800,7 +869,10 @@ async fn universe(groups: &[(&str, &UpgradePrGroup)]) -> Result<(Universe, Vec<S
     for (provider, uses) in referenced {
         // One group that takes everything needs no names, which for
         // github-actions would take a full preview.
-        if uses.len() == 1 && uses[0].providers[provider].iter().all(|p| p == "*") {
+        if uses.len() == 1
+            && uses[0].source_urls.is_empty()
+            && uses[0].providers[provider].iter().all(|p| p == "*")
+        {
             universe.providers.insert(provider.to_string(), None);
             continue;
         }
@@ -830,6 +902,19 @@ async fn universe(groups: &[(&str, &UpgradePrGroup)]) -> Result<(Universe, Vec<S
                 universe
                     .failed
                     .insert(Universe::key(provider, &[]), format!("{err:#}"));
+            }
+        }
+        if uses.iter().any(|group| !group.source_urls.is_empty()) {
+            match deps_upgrade::group::source_urls(provider).await {
+                Ok(Some(urls)) => {
+                    universe.sources.insert(provider.to_string(), urls);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    universe
+                        .sources_failed
+                        .insert(provider.to_string(), format!("{err:#}"));
+                }
             }
         }
         if uses.iter().any(|group| group.bump) {
@@ -1359,6 +1444,24 @@ mod tests {
             )]),
             failed: BTreeMap::new(),
             bump_failed: BTreeMap::new(),
+            sources: BTreeMap::from([(
+                "cargo".into(),
+                [
+                    ("aube", "https://github.com/endevco/aube"),
+                    ("aube-lock", "https://github.com/endevco/aube"),
+                    ("serde", "https://github.com/serde-rs/serde"),
+                    ("tokio", "https://github.com/tokio-rs/tokio"),
+                    ("tokio", "https://github.com/endevco/tokio-fork"),
+                ]
+                .into_iter()
+                .fold(BTreeMap::new(), |mut urls, (name, url)| {
+                    urls.entry(name.to_string())
+                        .or_insert_with(BTreeSet::new)
+                        .insert(url.to_string());
+                    urls
+                }),
+            )]),
+            sources_failed: BTreeMap::new(),
         }
     }
 
@@ -1396,6 +1499,88 @@ mod tests {
         let later = group(r#"cargo = ["serde"]"#);
         let claims = claim(&[("cargo", &cargo), ("later", &later)], &universe());
         assert_eq!(claims[0].providers["cargo"], Selection::All);
+        assert!(claims[1].providers.is_empty());
+    }
+
+    #[test]
+    fn source_urls_take_the_packages_of_those_repositories() {
+        let endev = group(
+            r#"
+            cargo = ["*"]
+            source_urls = ["HTTPS://github.com/endevco/*.git"]
+            "#,
+        );
+        let cargo = group(r#"cargo = ["*"]"#);
+        let claims = claim(&[("endev", &endev), ("cargo", &cargo)], &universe());
+        assert_eq!(claims[0].providers["cargo"], only(&["aube", "aube-lock"]));
+        assert!(claims[0].error.is_none());
+        // tokio is also locked from a repository elsewhere, so only a group
+        // without source_urls takes it.
+        assert_eq!(claims[1].providers["cargo"], only(&["serde", "tokio"]));
+        // Matching every name still names them, rather than updating cargo whole.
+        let all = group(
+            r#"
+            cargo = ["*"]
+            source_urls = ["https://github.com/*"]
+            "#,
+        );
+        let claims = claim(&[("all", &all)], &universe());
+        assert_eq!(
+            claims[0].providers["cargo"],
+            only(&["aube", "aube-lock", "serde", "tokio"])
+        );
+        // A copy that names no repository matches nothing, not even "*".
+        let mut unnamed = universe();
+        unnamed
+            .sources
+            .get_mut("cargo")
+            .unwrap()
+            .get_mut("serde")
+            .unwrap()
+            .insert(String::new());
+        unnamed
+            .sources
+            .get_mut("cargo")
+            .unwrap()
+            .insert("aube-lock".into(), BTreeSet::from([String::new()]));
+        let any = group(
+            r#"
+            cargo = ["*"]
+            source_urls = ["*"]
+            "#,
+        );
+        let claims = claim(&[("any", &any)], &unnamed);
+        assert_eq!(claims[0].providers["cargo"], only(&["aube", "tokio"]));
+        // Only cargo packages have one.
+        let docker = group(
+            r#"
+            cargo = ["*"]
+            docker = ["*"]
+            source_urls = ["https://github.com/*"]
+            "#,
+        );
+        let claims = claim(&[("docker", &docker)], &universe());
+        assert!(
+            claims[0]
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("also takes docker")
+        );
+        // When they cannot be read, the group fails and keeps what its other
+        // globs match from later groups.
+        let mut universe = universe();
+        universe
+            .sources_failed
+            .insert("cargo".into(), "cargo metadata failed".into());
+        let claims = claim(&[("endev", &endev), ("cargo", &cargo)], &universe);
+        assert!(
+            claims[0]
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("cargo metadata failed")
+        );
         assert!(claims[1].providers.is_empty());
     }
 
