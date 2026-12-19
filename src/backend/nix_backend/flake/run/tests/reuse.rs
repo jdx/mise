@@ -156,3 +156,59 @@ fn reject_changed_build_without_fetching_repairing_or_removing_it() -> Result<()
     crate::file::remove_all(root)?;
     Ok(())
 }
+
+#[test]
+fn only_attributes_the_host_assigns_replay_a_retained_build() -> Result<()> {
+    let temp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let package = resolve(Installable::Package("tool"))?;
+    let signed = Cache::signed(&package.closure.outputs()["bin"])?;
+    let build = |offline| {
+        build::realize(
+            &package,
+            "bin",
+            &root,
+            &signed.client,
+            offline,
+            None,
+            |key| signed.fetch(key),
+        )
+    };
+    let built = build(false)?;
+    let file = built.join("bin/file");
+    let label = |name: &str| -> Result<bool> {
+        let mode = fs::metadata(&file)?.permissions().mode();
+        fs::set_permissions(&file, fs::Permissions::from_mode(mode | 0o200))?;
+        let set = rustix::fs::setxattr(&file, name, b"1", rustix::fs::XattrFlags::empty());
+        fs::set_permissions(&file, fs::Permissions::from_mode(mode))?;
+        Ok(set.is_ok())
+    };
+    if !output::retained::supported(built.parent().unwrap()) {
+        crate::file::remove_all(root)?;
+        return Ok(());
+    }
+    // macOS can give a file a provenance attribute that no NAR can
+    // authenticate. Replay into a fresh prefix and leave the old one.
+    #[cfg(target_os = "macos")]
+    if label("com.apple.provenance")? {
+        let replayed = build(true)?;
+        assert_ne!(replayed, built);
+        assert!(file.is_file());
+        assert_eq!(build(true)?, replayed);
+        crate::file::remove_all(root)?;
+        return Ok(());
+    }
+    // Any other attribute is a change to the copy. Never replace it.
+    if label("user.mise-test")? {
+        let err = build(true).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("extended attributes"),
+            "{err:#}"
+        );
+        assert!(file.is_file());
+    }
+    crate::file::remove_all(root)?;
+    Ok(())
+}

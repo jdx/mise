@@ -14,6 +14,8 @@ use std::sync::Arc;
 
 #[cfg(target_os = "macos")]
 mod darwin;
+#[cfg(any(target_os = "macos", test))]
+mod reuse;
 
 /// Per-invocation opt-ins. None are persisted in the shell receipt.
 #[derive(Clone, Copy, Default)]

@@ -14,12 +14,16 @@ pub(super) fn run(
     snapshot: Option<(&LargeSource<'_>, &Path)>,
 ) -> Result<ExitStatus> {
     let output = with_scratch(root, |scratch| {
-        let result = match snapshot {
-            Some((source, cwd)) => {
+        let result = super::reuse::reusing(root, |inputs| match (inputs, snapshot) {
+            (Some(inputs), Some((source, cwd))) => {
+                plan.run_reused_trusted_in_snapshot(inputs, scratch, args, source, cwd)
+            }
+            (Some(inputs), None) => plan.run_reused_trusted(inputs, scratch, args),
+            (None, Some((source, cwd))) => {
                 plan.run_relocated_trusted_in_snapshot(scratch, args, source, cwd)
             }
-            None => plan.run_relocated_trusted(scratch, args),
-        };
+            (None, None) => plan.run_relocated_trusted(scratch, args),
+        });
         match result {
             Ok(output) => Ok(output),
             Err(BuildError::DevShellCleanup(cleanup)) => {
