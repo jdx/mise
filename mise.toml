@@ -33,7 +33,7 @@ tombi = "latest"
 usage = { version = "latest", minimum_release_age = "0s" }
 wait-for-gh-rate-limit = { version = "latest", minimum_release_age = "0s" }
 sops = "latest"
-node = "24"
+node = "26"
 
 # Dependency update pull requests, opened by `mise upgrade --pr` from the
 # dependency-updates workflow. A tool or package goes to the first group that
