@@ -148,6 +148,7 @@ impl Source {
         let _guard = EVALUATION.lock().unwrap_or_else(|e| e.into_inner());
         let local;
         let fetched;
+        let nar;
         let bytes = match &self.origin {
             Origin::Local(path) => {
                 local = read_local(path)?;
@@ -156,9 +157,11 @@ impl Source {
             Origin::GitHub(rev) => {
                 let lock = input_lock(rev, &self.hash);
                 fetched = flake::fetch_pinned(&lock).wrap_err("fetching pinned nixpkgs")?;
-                fetched
+                nar = fetched
                     .nar("nixpkgs")
-                    .ok_or_else(|| eyre!("missing pinned nixpkgs input"))?
+                    .wrap_err("reading pinned nixpkgs")?
+                    .ok_or_else(|| eyre!("missing pinned nixpkgs input"))?;
+                &nar[..]
             }
         };
         let source =
