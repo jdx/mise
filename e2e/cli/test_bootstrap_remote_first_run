@@ -105,6 +105,11 @@ content = "applied by the inventory user\n"
 EOF
 cd source || exit 1
 
+# --except-user leaves an account's keys alone, so the first run cannot
+# rekey the account it runs as.
+assert_contains "mise bootstrap ssh apply --authorized-keys --dry-run --yes 2>&1" "would write file $HOME/.ssh/authorized_keys"
+assert_not_contains "mise bootstrap ssh apply --authorized-keys --except-user $me --dry-run --yes 2>&1" "authorized_keys"
+
 # Checked before any connection.
 assert_fail_contains "mise bootstrap remote nouser --initial-user starter --dry-run" 'set `user` in [bootstrap.remote.hosts.nouser]'
 assert_fail_contains "mise bootstrap remote box --initial-user $me --dry-run" "is the host's own user"
@@ -120,7 +125,9 @@ assert_contains_text "$output" "would write file $HOME/.ssh/authorized_keys"
 assert_contains_text "$output" "Would then check that $me@box.test can log in and sudo without a password"
 assert_not_contains_text "$output" "Host box"
 assert_contains "cat $ssh_log" "starter@box.test"
-assert_contains "cat $ssh_log" "ssh apply --authorized-keys --dry-run"
+# the first run never touches the account it runs as
+assert_contains "cat $ssh_log" "accounts apply --except-user starter --dry-run"
+assert_contains "cat $ssh_log" "ssh apply --authorized-keys --except-user starter --dry-run"
 assert_not_contains "cat $ssh_log" "bootstrap --dry-run"
 test -e "$HOME/.ssh/authorized_keys" && fail "the dry run wrote authorized_keys"
 test -e "$HOME/after-handover" && fail "the dry run applied files"
@@ -148,8 +155,8 @@ assert "cat $HOME/after-handover" "applied by the inventory user"
 assert_contains "cat $ssh_log" "ControlMaster=no -o ControlPath=none"
 assert_not_contains "cat $sudo_log" "sh -c"
 # accounts and keys as the initial account, then the whole bootstrap as the user
-assert_contains "grep starter@box.test $ssh_log" "bootstrap accounts apply --yes"
-assert_contains "grep starter@box.test $ssh_log" "bootstrap ssh apply --authorized-keys --yes"
+assert_contains "grep starter@box.test $ssh_log" "bootstrap accounts apply --except-user starter --yes"
+assert_contains "grep starter@box.test $ssh_log" "bootstrap ssh apply --authorized-keys --except-user starter --yes"
 assert_contains "grep $me@box.test $ssh_log" "--cd $remote_stage/project bootstrap --yes"
 assert_not_contains "grep starter@box.test $ssh_log" "bootstrap --yes"
 

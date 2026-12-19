@@ -12,14 +12,17 @@
 //!
 //! 1. Connect as the inventory user. When it can log in and sudo without a
 //!    password, there is nothing to hand over and the run goes on as usual.
+//!    When that sudo is a grant an earlier run left, this run keeps it and
+//!    removes it at the end, as in step 4.
 //! 2. Connect as the initial user and apply only `[bootstrap.users]`,
-//!    `[bootstrap.groups]` and `[bootstrap.ssh.authorized_keys]`. None of
-//!    these touches sshd, the firewall, or root's own keys in a way that could
-//!    refuse root (an `exact` entry for the login user keeps its own guard).
+//!    `[bootstrap.groups]` and `[bootstrap.ssh.authorized_keys]`, leaving out
+//!    what they declare for the initial user itself. None of these touches
+//!    sshd or the firewall, so nothing here can refuse the initial user.
 //! 3. Check, over a new connection, that the inventory user can log in, and
 //!    that it can use sudo without a password. If it has no sudo yet, grant it
 //!    for this run in a sudoers drop-in, checked with `visudo`, and check
-//!    again. If anything here fails, stop: the initial user still works.
+//!    again; a file already at that path is left alone and stops the run. If
+//!    anything here fails, stop: the initial user still works.
 //! 4. Run the whole bootstrap as the inventory user, then remove the
 //!    temporary grant. A sudo rule the configuration declares itself, such as
 //!    `/etc/sudoers.d/90-jdx`, is in place by then.
@@ -77,20 +80,34 @@ pub fn check(host: &RemoteHost, initial_user: &str) -> Result<()> {
 
 /// A connection to `host` as `user` that shares nothing with another one:
 /// no control connection of mise's, none from the SSH config, and no prompt.
+/// `host` as `user`, over a connection of its own that proves a key logs in.
+/// OpenSSH keeps the first value it reads for an option, so these go before
+/// the host's own `ssh_options`, which could otherwise reuse a connection
+/// that is already open, or ask for a password for an account that has none.
 fn fresh_host(host: &RemoteHost, user: &str) -> RemoteHost {
     let mut fresh = host.clone();
     fresh.user = Some(user.to_string());
-    fresh.ssh_options.extend([
-        "ControlMaster=no".to_string(),
-        "ControlPath=none".to_string(),
-    ]);
+    let forced = [
+        "ControlMaster=no",
+        "ControlPath=none",
+        "PasswordAuthentication=no",
+        "KbdInteractiveAuthentication=no",
+    ];
+    fresh.ssh_options = forced
+        .iter()
+        .map(|option| option.to_string())
+        .chain(std::mem::take(&mut fresh.ssh_options))
+        .collect();
     fresh
 }
 
+/// A session over [`fresh_host`]'s connection. Unless `batch_mode`, someone at
+/// the terminal can still type a key's passphrase.
 fn fresh_session<'a>(
     ssh: std::path::PathBuf,
     host: &'a RemoteHost,
     connect_timeout: u16,
+    batch_mode: bool,
 ) -> SshSession<'a> {
     SshSession {
         ssh,
@@ -98,9 +115,9 @@ fn fresh_session<'a>(
         relay: false,
         connect_timeout,
         control_path: None,
-        quiet: true,
+        quiet: false,
         prefix: None,
-        batch_mode: true,
+        batch_mode,
     }
 }
 
@@ -110,6 +127,10 @@ fn ssh_command() -> Result<std::path::PathBuf> {
 
 /// Exits 0 when the account can sudo without a password, or is root.
 const SUDO_CHECK_SCRIPT: &str = r#"[ "$(id -u)" = 0 ] && exit 0; command -v sudo >/dev/null 2>&1 || exit 1; sudo -k -n true </dev/null"#;
+
+/// [`SUDO_CHECK_SCRIPT`], which also prints the file `$1` when sudo works:
+/// the sudo may come from a grant an earlier run left there.
+const PROBE_SCRIPT: &str = r#"[ "$(id -u)" = 0 ] && exit 0; command -v sudo >/dev/null 2>&1 || exit 1; sudo -k -n true </dev/null || exit 1; sudo -n cat -- "$1" 2>/dev/null </dev/null; exit 0"#;
 
 /// Writes `$1`, the grant's content, to [`GRANT_PATH`], checked by `visudo`
 /// before sudo can read it. Run as root.
@@ -123,8 +144,8 @@ trap 'rm -f "$tmp"' EXIT
 printf '%s' "$content" >"$tmp"
 chmod 0440 "$tmp"
 visudo -c -q -f "$tmp" >&2
-mv -f "$tmp" "$dir/mise-first-run"
-trap - EXIT"#;
+# a link, unlike mv, never replaces a file someone else put there
+ln -- "$tmp" "$dir/mise-first-run" 2>/dev/null || { echo "$dir/mise-first-run already exists and is not mise's; mise leaves it alone, so move it aside and run again" >&2; exit 1; }"#;
 
 /// Removes the file `$1` when it holds exactly `$2`, the grant mise wrote,
 /// and refuses (exit 3) to remove anything else. Run as root.
@@ -153,17 +174,29 @@ pub(crate) async fn hand_over(
     let as_user = fresh_host(host, user);
     // logging in is not enough: after a run that failed once the grant was
     // gone, the user exists but has no sudo, and the run needs one again
-    let probe = fresh_session(ssh.clone(), &as_user, options.connect_timeout);
-    if interruptible(probe.output_async(&["sh", "-c", SUDO_CHECK_SCRIPT]))
-        .await
-        .is_ok()
-    {
-        info!(
-            "{}: {} can log in and sudo already; no first run as {initial_user} needed",
-            host.name,
-            host.destination()
-        );
-        return Ok(FirstRun::NotNeeded);
+    let probe = fresh_session(ssh.clone(), &as_user, options.connect_timeout, batch_mode);
+    match interruptible(probe.output_async(&["sh", "-c", PROBE_SCRIPT, "sh", GRANT_PATH])).await {
+        // the grant an earlier run could not remove may be all the sudo the
+        // user has: the run keeps it, so the full bootstrap does not remove
+        // it before the configuration's own sudo rule is in place, and
+        // removes it afterwards like a grant of its own
+        Ok(found) if first_run_grant::grantee(&found) == Some(user) => {
+            warn!(
+                "{}: {GRANT_PATH}, which an earlier --initial-user run left, lets {user} sudo without a password; this run keeps it until it ends, then removes it",
+                host.name
+            );
+            return Ok(FirstRun::HandedOver { grant: Some(found) });
+        }
+        Ok(_) => {
+            info!(
+                "{}: {} can log in and sudo already; no first run as {initial_user} needed",
+                host.name,
+                host.destination()
+            );
+            return Ok(FirstRun::NotNeeded);
+        }
+        Err(error) if mise_util::exit::requested_exit_code(&error).is_some() => return Err(error),
+        Err(_) => {}
     }
     let mut initial = host.clone();
     initial.user = Some(initial_user.to_string());
@@ -230,7 +263,18 @@ pub(crate) async fn hand_over(
         upload_source(&session, &tar, &project).await?;
         let provisioned = provision_mise(&session, &path, &project, options.dry_run, artifacts).await?;
         let env = bootstrap_env(&session, host, &path, &project, true, &[])?;
-        for part in [&["accounts", "apply"][..], &["ssh", "apply", "--authorized-keys"]] {
+        // the initial account is left to the full run: a step that locked or
+        // rekeyed it now would cut off the connection this part runs over
+        for part in [
+            &["accounts", "apply", "--except-user", initial_user][..],
+            &[
+                "ssh",
+                "apply",
+                "--authorized-keys",
+                "--except-user",
+                initial_user,
+            ],
+        ] {
             let mut argv = env.clone();
             argv.extend([
                 provisioned.path.clone(),
@@ -256,7 +300,7 @@ pub(crate) async fn hand_over(
             );
             return Ok(FirstRun::Previewed);
         }
-        let verify = fresh_session(ssh.clone(), &as_user, options.connect_timeout);
+        let verify = fresh_session(ssh.clone(), &as_user, options.connect_timeout, batch_mode);
         if let Err(error) = verify.output_async(&["true"]).await {
             bail!(
                 "{} still cannot log in, so the rest of the run did not start and {} can still log in: check that [bootstrap.users.{user}] and [bootstrap.ssh.authorized_keys.{user}] declare the account and a key this machine logs in with\n{error:#}",
@@ -328,10 +372,15 @@ fn elevated<'a>(is_root: bool, argv: &[&'a str]) -> Vec<&'a str> {
 
 /// Remove the temporary sudo grant [`hand_over`] wrote, whose content is
 /// `grant`, as the inventory user.
-pub(crate) async fn revoke(host: &RemoteHost, connect_timeout: u16, grant: &str) -> Result<()> {
+pub(crate) async fn revoke(
+    host: &RemoteHost,
+    connect_timeout: u16,
+    batch_mode: bool,
+    grant: &str,
+) -> Result<()> {
     let user = host.user.as_deref().unwrap_or_default();
     let as_user = fresh_host(host, user);
-    let session = fresh_session(ssh_command()?, &as_user, connect_timeout);
+    let session = fresh_session(ssh_command()?, &as_user, connect_timeout, batch_mode);
     session
         .output_async(&elevated(
             false,
@@ -385,8 +434,12 @@ mod tests {
         assert!(GRANT_SCRIPT.contains("mktemp \"$dir/.mise-first-run.XXXXXX\""));
         assert!(GRANT_SCRIPT.contains("visudo -c -q -f \"$tmp\""));
         let checked = GRANT_SCRIPT.find("visudo -c").unwrap();
-        let moved = GRANT_SCRIPT.find("mv -f").unwrap();
-        assert!(checked < moved);
+        let linked = GRANT_SCRIPT
+            .find("ln -- \"$tmp\" \"$dir/mise-first-run\"")
+            .unwrap();
+        assert!(checked < linked);
+        // nothing replaces a file already there
+        assert!(!GRANT_SCRIPT.contains("mv "), "{GRANT_SCRIPT}");
         assert_eq!(GRANT_PATH, "/etc/sudoers.d/mise-first-run");
         // the content goes in whole, as written by first_run_grant::content
         assert!(GRANT_SCRIPT.contains("printf '%s' \"$content\" >\"$tmp\""));
@@ -431,11 +484,26 @@ mod tests {
 
     #[test]
     fn fresh_connections_share_no_control_socket() {
-        let fresh = fresh_host(&host(Some("root")), "jdx");
+        let mut configured = host(Some("root"));
+        configured.ssh_options = vec![
+            "ControlMaster=auto".to_string(),
+            "ControlPath=~/.ssh/cm-%C".to_string(),
+        ];
+        let fresh = fresh_host(&configured, "jdx");
         assert_eq!(fresh.destination(), "jdx@box.test");
-        let session = fresh_session("ssh".into(), &fresh, 5);
-        let args = session.args(false, &["true"]);
-        assert!(args.contains(&"ControlPath=none".to_string()), "{args:?}");
+        let args = fresh_session("ssh".into(), &fresh, 5, true).args(false, &["true"]);
+        // OpenSSH keeps the first value of an option, so ours come first
+        let first = |key: &str| {
+            args.iter()
+                .find(|arg| arg.starts_with(&format!("{key}=")))
+                .cloned()
+        };
+        assert_eq!(first("ControlPath").as_deref(), Some("ControlPath=none"));
+        assert_eq!(first("ControlMaster").as_deref(), Some("ControlMaster=no"));
+        assert_eq!(
+            first("PasswordAuthentication").as_deref(),
+            Some("PasswordAuthentication=no")
+        );
         assert!(args.contains(&"BatchMode=yes".to_string()), "{args:?}");
     }
 }

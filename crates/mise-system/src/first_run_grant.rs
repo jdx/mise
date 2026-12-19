@@ -34,8 +34,17 @@ pub fn grantee(content: &str) -> Option<&str> {
 }
 
 /// The account names `[bootstrap.users]` accepts, plus `.`, which sudoers
-/// reads unquoted.
+/// reads unquoted, as long as sudoers reads them as one account: not `ALL`,
+/// which matches every user, nor any other name in an alias's form
+/// (uppercase letters, digits and `_`), which a `User_Alias` could expand.
 pub fn is_account_name(name: &str) -> bool {
+    let is_alias = name.starts_with(|c: char| c.is_ascii_uppercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+    if is_alias {
+        return false;
+    }
     let name = name.strip_suffix('$').unwrap_or(name);
     let mut chars = name.chars();
     !name.is_empty()
@@ -63,26 +72,51 @@ pub fn find(prompt: bool) -> Option<Found> {
     if !cfg!(unix) || std::env::var(IN_USE_ENV).is_ok_and(|value| value == "1") {
         return None;
     }
-    let metadata = match std::fs::symlink_metadata(PATH) {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                debug!("could not check for {PATH}: {error}");
-            }
+    let content = match std::fs::symlink_metadata(PATH) {
+        Ok(metadata) if !metadata.is_file() => return Some(Found::NotOurs),
+        Ok(_) => match read(prompt) {
+            Ok(content) => content,
+            Err(error) => return Some(Found::Unreadable(format!("{error:#}"))),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        // /etc/sudoers.d is often closed to other users. A grant for this
+        // account lets it sudo without a password, so when sudo would ask
+        // for one, no grant names it; otherwise look as root
+        Err(error) if !mise_ui::sudo::elevates_without_prompt() => {
+            debug!("could not check for {PATH}: {error}");
             return None;
         }
-    };
-    if !metadata.is_file() {
-        return Some(Found::NotOurs);
-    }
-    let content = match read(prompt) {
-        Ok(content) => content,
-        Err(error) => return Some(Found::Unreadable(format!("{error:#}"))),
+        Err(_) => match inspect_as_root() {
+            Ok(Some(Some(content))) => content,
+            Ok(Some(None)) => return Some(Found::NotOurs),
+            Ok(None) => return None,
+            Err(error) => return Some(Found::Unreadable(format!("{error:#}"))),
+        },
     };
     Some(match grantee(&content) {
         Some(user) => Found::Leftover(user.to_string()),
         None => Found::NotOurs,
     })
+}
+
+/// Exits 3 when nothing is at `$1`, 4 when something other than a regular
+/// file is, and otherwise prints the file.
+const INSPECT_SCRIPT: &str = r#"[ -e "$1" ] || [ -L "$1" ] || exit 3; { [ -f "$1" ] && [ ! -L "$1" ]; } || exit 4; cat -- "$1""#;
+
+/// What is at [`PATH`], looked at through sudo, which needs no password:
+/// nothing, something other than a file (`Some(None)`), or a file's content.
+fn inspect_as_root() -> Result<Option<Option<String>>> {
+    let args = ["-c", INSPECT_SCRIPT, "sh", PATH].map(String::from);
+    let output = mise_ui::sudo::output("sh", &args, &[])?;
+    match output.status.code() {
+        Some(0) => Ok(Some(Some(String::from_utf8(output.stdout)?))),
+        Some(3) => Ok(None),
+        Some(4) => Ok(Some(None)),
+        _ => eyre::bail!(
+            "sudo could not look at {PATH}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+    }
 }
 
 fn read(prompt: bool) -> Result<String> {
@@ -172,14 +206,25 @@ mod tests {
             grantee(&format!("{MARKER}\nops,root ALL=(ALL) NOPASSWD:ALL\n")),
             None
         );
+        assert_eq!(grantee(&content("ALL")), None, "ALL is every user");
     }
 
     #[test]
     fn account_names_sudoers_reads_as_written() {
-        for name in ["jdx", "_svc", "ci-runner", "first.last", "machine$"] {
+        for name in [
+            "jdx",
+            "_svc",
+            "ci-runner",
+            "first.last",
+            "machine$",
+            "Ops",
+            "_ALL",
+        ] {
             assert!(is_account_name(name), "{name}");
         }
-        for name in ["", "1jdx", "ALL,root", "a:b", "a b", "%admin", "#0"] {
+        for name in [
+            "", "1jdx", "ALL,root", "a:b", "a b", "%admin", "#0", "ALL", "ADMINS", "OPS_2",
+        ] {
             assert!(!is_account_name(name), "{name}");
         }
         assert!(!is_account_name(&"a".repeat(33)));

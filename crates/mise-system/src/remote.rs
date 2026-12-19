@@ -448,12 +448,18 @@ pub async fn run(
         },
         None => None,
     };
+    let batch_mode = fleet.batch_mode;
     let result = run_inner(host, options, artifacts, repository, fleet, grant.is_some()).await;
     let Some(grant) = grant else {
         return result;
     };
+    if options.dry_run {
+        // only a grant an earlier run left gets here in a dry run
+        miseprintln!("Would then remove {}", super::first_run_grant::PATH);
+        return result;
+    }
     // also after a failed run: the grant is for this run only
-    match revoke(host, options.connect_timeout, &grant).await {
+    match revoke(host, options.connect_timeout, batch_mode, &grant).await {
         Ok(()) => result,
         Err(error) if result.is_ok() => Err(error),
         Err(error) => {

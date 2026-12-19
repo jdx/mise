@@ -16,6 +16,7 @@ Write the configured authorized keys and ~/.ssh/config Host entries
 - **`-y --yes`** — Skip the confirmation prompt
 - **`--force`** — Apply an exact authorized_keys entry even when it could lock you out
 - **`--authorized-keys`** — Apply only `[bootstrap.ssh.authorized_keys]`, not the ~/.ssh/config Host entries
+- **`--except-user <USER>`** — Leave this user's authorized keys as they are; repeat for more
 - **`-h --help`** — Print help
 
 <!-- generated reference navigation -->

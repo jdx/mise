@@ -148,6 +148,14 @@ assert_fail "docker exec $name test -e /etc/sudoers.d/mise-first-run"
 assert_fail "$ssh_to ops sudo -n true"
 assert_succeed "$ssh_to root true"
 
+# A sudoers file someone else put at the grant's path is never replaced: the
+# run stops before it, and root can still log in.
+plant "root ALL=(ALL) ALL"
+assert_fail_contains "mise bootstrap remote box --initial-user root --yes" "/etc/sudoers.d/mise-first-run already exists and is not mise's"
+assert "docker exec $name cat /etc/sudoers.d/mise-first-run" "root ALL=(ALL) ALL"
+assert_succeed "$ssh_to root true"
+docker exec "$name" rm /etc/sudoers.d/mise-first-run
+
 # The real thing: one apply hands the host over to ops. ops can log in now but
 # has no sudo, so the handover runs again rather than being skipped.
 write_config e2e.pub
@@ -169,11 +177,22 @@ assert_contains_text "$output" "ops@127.0.0.1 can log in and sudo already; no fi
 assert_succeed "mise bootstrap remote box --yes --install-mise"
 
 # A grant a run could not remove (its connection dropped, say): `bootstrap
-# status` reports it, and the next `mise bootstrap` removes it.
+# status` reports it, also where /etc/sudoers.d is closed to ops, and the next
+# `mise bootstrap` removes it.
 plant "$grant"
+docker exec "$name" chmod 0750 /etc/sudoers.d
 assert_contains "$ssh_to ops '~/.local/bin/mise bootstrap status 2>&1'" 'lets ops sudo without a password: a `mise bootstrap remote --initial-user` run left it behind'
 output=$(mise bootstrap remote box --yes 2>&1) || fail "cleanup run failed: $output"
 assert_contains_text "$output" 'removing /etc/sudoers.d/mise-first-run, which a `mise bootstrap remote --initial-user` run left behind'
+assert_fail "docker exec $name test -e /etc/sudoers.d/mise-first-run"
+
+# An --initial-user run that finds such a grant keeps it for itself, since it
+# may be all the sudo ops has, and removes it when it ends.
+plant "$grant"
+output=$(mise bootstrap remote box --initial-user root --yes 2>&1) || fail "run over a leftover grant failed: $output"
+assert_contains_text "$output" "/etc/sudoers.d/mise-first-run, which an earlier --initial-user run left, lets ops sudo without a password"
+assert_not_contains_text "$output" "left behind"
+assert_contains_text "$output" "removed the first run's sudo grant (/etc/sudoers.d/mise-first-run)"
 assert_fail "docker exec $name test -e /etc/sudoers.d/mise-first-run"
 
 # A file at that path that mise did not write is reported and kept.

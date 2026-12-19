@@ -941,6 +941,9 @@ state.
         cmd apply help="Create, update, or remove the configured Linux and macOS users and groups" effect=destructive {
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
+            flag --except-user help="Leave this user as it is, whatever `[bootstrap.users]` declares for it; repeat for more" var=#true {
+                arg <USER>
+            }
             flag "-h --help" help="Print help" action=help builtin=#true
         }
         cmd status help="Show the state of the configured Linux and macOS users and groups" effect=read {
@@ -3043,6 +3046,9 @@ lock you out. `--force` applies it anyway.
             flag "-y --yes" help="Skip the confirmation prompt"
             flag --force help="Apply an exact authorized_keys entry even when it could lock you out"
             flag --authorized-keys help="Apply only `[bootstrap.ssh.authorized_keys]`, not the ~/.ssh/config Host entries"
+            flag --except-user help="Leave this user's authorized keys as they are; repeat for more" var=#true {
+                arg <USER>
+            }
             flag "-h --help" help="Print help" action=help builtin=#true
         }
         cmd status help="Show the state of the configured authorized keys and ~/.ssh/config Host entries" effect=read {

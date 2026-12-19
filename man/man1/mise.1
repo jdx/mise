@@ -1896,6 +1896,9 @@ Show what would change without changing anything
 \fB\-y, \-\-yes\fR
 Skip the confirmation prompt
 .TP
+\fB\-\-except\-user\fR \fI<USER>\fR
+Leave this user as it is, whatever `[bootstrap.users]` declares for it; repeat for more
+.TP
 \fB\-h, \-\-help\fR
 Print help
 .SH "MISE BOOTSTRAP ACCOUNTS STATUS"
@@ -4196,6 +4199,9 @@ Apply an exact authorized_keys entry even when it could lock you out
 .TP
 \fB\-\-authorized\-keys\fR
 Apply only `[bootstrap.ssh.authorized_keys]`, not the ~/.ssh/config Host entries
+.TP
+\fB\-\-except\-user\fR \fI<USER>\fR
+Leave this user's authorized keys as they are; repeat for more
 .TP
 \fB\-h, \-\-help\fR
 Print help
