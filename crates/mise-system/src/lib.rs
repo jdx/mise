@@ -3195,7 +3195,35 @@ fn resolve_managers(
             }
         }
     }
+    // A source declared absent is often what is left once its packages are
+    // gone from the config, so a whole-config run removes it even when no apt
+    // package is declared. A run for named packages leaves it alone.
+    if !strict
+        && let Some(options) = manager_options.shift_remove("apt")
+        && removes_apt_sources(&options)
+        && let Some(manager) = managers.get("apt")
+    {
+        out.push(ManagerPackages {
+            manager: manager.clone(),
+            requests: vec![],
+            options,
+            disabled: enabled
+                .as_ref()
+                .is_some_and(|e| !e.iter().any(|m| m == "apt")),
+        });
+    }
     Ok(out)
+}
+
+/// Whether `options` declare an apt source absent.
+fn removes_apt_sources(options: &ManagerPackageOptions) -> bool {
+    matches!(
+        options,
+        ManagerPackageOptions::Apt { sources }
+            if sources
+                .iter()
+                .any(|source| source.kind == packages::apt_sources::AptSourceKind::Absent)
+    )
 }
 
 #[cfg(test)]
@@ -4415,6 +4443,39 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
         let msg = err.to_string();
         assert!(msg.contains("'winget:Git.Git'"), "{msg}");
         assert!(msg.contains("'winget:git.git'"), "{msg}");
+        Ok(())
+    }
+
+    /// A source declared absent is removed even once no apt package is left in
+    /// the config.
+    #[cfg(unix)]
+    #[test]
+    fn absent_apt_source_runs_apt_without_packages() -> Result<()> {
+        let apt = |toml: &str| -> Result<Option<ManagerPackages>> {
+            let (_dir, config_files) = config_map_from_toml(&[("mise.toml", toml)])?;
+            Ok(packages_from_config_files(&config_files)?
+                .into_iter()
+                .find(|mp| mp.manager.name() == "apt"))
+        };
+        let apt_only_sources = apt(r#"
+            [bootstrap.apt.sources]
+            gone = { state = "absent" }
+            git-core = { ppa = "git-core/ppa" }
+        "#)?
+        .expect("an absent source runs apt");
+        assert!(apt_only_sources.requests.is_empty());
+        let ManagerPackageOptions::Apt { sources } = &apt_only_sources.options else {
+            panic!("expected apt sources");
+        };
+        assert_eq!(sources.len(), 2);
+        // sources alone add nothing until a package needs them, as before
+        assert!(
+            apt(r#"
+                [bootstrap.apt.sources]
+                git-core = { ppa = "git-core/ppa" }
+            "#)?
+            .is_none()
+        );
         Ok(())
     }
 

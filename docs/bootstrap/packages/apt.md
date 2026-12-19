@@ -149,7 +149,8 @@ so apt no longer offers packages from that source. The entry's other fields may
 stay; mise ignores them. A file at that path that mise did not write, one whose
 first line is not the comment mise puts there, is left in place with a warning.
 `--dry-run` lists the files it would delete, and without `--yes` mise asks
-first, as it does for added sources.
+first, as it does for added sources. An absent source is removed even when the
+config declares no `apt:` packages.
 
 Removing a source does not remove the packages installed from it. Declare them
 absent too, as above.
