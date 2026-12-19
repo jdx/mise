@@ -4190,12 +4190,12 @@ pub fn with_netrc_fallback(headers: HeaderMap, original_url: &Url, url: &Url) ->
             }
             configured
         };
-        return Ok(apply_netrc_credentials(
-            headers,
-            original_url,
-            url,
-            configured,
-        ));
+        let headers = apply_netrc_credentials(headers, original_url, url, configured);
+        // It is still the host the request was for, so a rewrite from HTTPS to HTTP sends
+        // nothing in the clear, as for the same server. Another host is the way to reach a
+        // plain HTTP mirror (#7164).
+        ensure_secure_replacement_credentials(original_url, url, &headers)?;
+        return Ok(headers);
     }
     // In safe mode a project tool gets netrc credentials only on a host that
     // an operator's replacement rule sent the request to.

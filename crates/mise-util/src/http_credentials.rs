@@ -403,4 +403,25 @@ mod command_tests {
             assert!(headers[reqwest::header::AUTHORIZATION].is_sensitive());
         });
     }
+
+    #[test]
+    fn a_same_host_port_rewrite_does_not_downgrade_to_http_with_a_credential() {
+        with_credentials(
+            &[("downgrade.example.com:8080", command("printf tok"))],
+            || {
+                let original = Url::parse("https://downgrade.example.com/f").unwrap();
+                let rewrite = |url: &str| {
+                    crate::http::with_netrc_fallback(
+                        reqwest::header::HeaderMap::new(),
+                        &original,
+                        &Url::parse(url).unwrap(),
+                    )
+                };
+                let err = rewrite("http://downgrade.example.com:8080/f").unwrap_err();
+                assert!(err.to_string().contains("HTTPS-to-HTTP"), "{err}");
+                // the same scheme on the other port is fine
+                assert!(rewrite("https://downgrade.example.com:8080/f").is_ok());
+            },
+        );
+    }
 }
