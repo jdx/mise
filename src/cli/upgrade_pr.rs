@@ -186,6 +186,8 @@ pub(super) struct PrOptions {
     /// Set once the pull request is published, even if the run fails
     /// afterwards, as when the checkout cannot be put back.
     pub published: std::rc::Rc<std::cell::Cell<bool>>,
+    /// Turn on GitHub auto-merge for the pull request once it is published.
+    pub automerge: bool,
 }
 
 /// One tool whose resolved versions the upgrade changed.
@@ -1427,9 +1429,14 @@ where
         }
     }
     git.push(repo, &commit, &target.branch, tip.as_deref())?;
-    repo.open_or_update(&target.branch, &target.base, &title, &body, opts.rebase)
-        .await
-        .map(Some)
+    let pull = repo
+        .open_or_update(&target.branch, &target.base, &title, &body, opts.rebase)
+        .await?;
+    // Someone else's pull request on the branch is theirs to merge.
+    if opts.automerge && pull.is_mise() {
+        repo.enable_auto_merge(&pull).await;
+    }
+    Ok(Some(pull))
 }
 
 /// The branch the upgrade is pushed to and the one the pull request targets.
@@ -2010,6 +2017,12 @@ struct PullRequest {
     html_url: String,
     #[serde(default)]
     body: Option<String>,
+    /// The id GitHub's GraphQL API names the pull request by.
+    #[serde(default)]
+    node_id: Option<String>,
+    /// Set while auto-merge is on.
+    #[serde(default)]
+    auto_merge: Option<serde_json::Value>,
 }
 
 impl PullRequest {
@@ -2238,6 +2251,94 @@ impl GithubRepo {
             bail!("GitHub answered {status} to {method} {url}: {text}");
         }
         Ok(response.json::<T>().await?)
+    }
+
+    /// The GraphQL endpoint: `https://api.github.com/graphql`, and
+    /// `/api/graphql` next to a GitHub Enterprise Server's `/api/v3`.
+    fn graphql_url(&self) -> Result<url::Url> {
+        let base = self.api_url.trim_end_matches('/');
+        let url = match base.strip_suffix("/v3") {
+            Some(api) => format!("{api}/graphql"),
+            None => format!("{base}/graphql"),
+        };
+        Ok(url::Url::parse(&url)?)
+    }
+
+    /// Runs a GraphQL `query` and returns its `data`. GitHub reports a
+    /// failed query in `errors` with a successful status.
+    async fn graphql(
+        &self,
+        query: &str,
+        variables: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let mut response: serde_json::Value = self
+            .request(
+                Method::POST,
+                self.graphql_url()?,
+                Some(json!({ "query": query, "variables": variables })),
+            )
+            .await?;
+        if let Some(errors) = response["errors"].as_array().filter(|e| !e.is_empty()) {
+            let messages = errors
+                .iter()
+                .map(|e| e["message"].as_str().unwrap_or("unknown error"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            bail!("GitHub answered: {messages}");
+        }
+        Ok(response["data"].take())
+    }
+
+    /// Turns on auto-merge for `pull`, merging it with the first method of
+    /// squash, merge and rebase that the repository allows. Only warns when
+    /// it cannot: the pull request is published either way.
+    async fn enable_auto_merge(&self, pull: &PullRequest) {
+        if pull.auto_merge.as_ref().is_some_and(|a| !a.is_null()) {
+            debug!("pull request #{} already merges automatically", pull.number);
+            return;
+        }
+        match self.try_enable_auto_merge(pull).await {
+            Ok(method) => info!(
+                "pull request #{} merges ({method}) once its required checks pass",
+                pull.number
+            ),
+            Err(err) => warn!(
+                "could not turn on auto-merge for pull request #{}: {err:#}",
+                pull.number
+            ),
+        }
+    }
+
+    async fn try_enable_auto_merge(&self, pull: &PullRequest) -> Result<&'static str> {
+        let id = pull
+            .node_id
+            .as_deref()
+            .ok_or_else(|| eyre!("GitHub named no node id for it"))?;
+        let data = self
+            .graphql(
+                "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { autoMergeAllowed squashMergeAllowed mergeCommitAllowed rebaseMergeAllowed } }",
+                json!({ "owner": self.owner, "name": self.name }),
+            )
+            .await?;
+        let settings = &data["repository"];
+        if settings["autoMergeAllowed"] != true {
+            bail!("the repository does not allow auto-merge (Settings, General, Allow auto-merge)");
+        }
+        let (method, name) = [
+            ("squashMergeAllowed", "SQUASH", "squash"),
+            ("mergeCommitAllowed", "MERGE", "merge commit"),
+            ("rebaseMergeAllowed", "REBASE", "rebase"),
+        ]
+        .into_iter()
+        .find(|(setting, _, _)| settings[*setting] == true)
+        .map(|(_, method, name)| (method, name))
+        .ok_or_else(|| eyre!("the repository allows no merge method"))?;
+        self.graphql(
+            "mutation($id: ID!, $method: PullRequestMergeMethod!) { enablePullRequestAutoMerge(input: { pullRequestId: $id, mergeMethod: $method }) { clientMutationId } }",
+            json!({ "id": id, "method": method }),
+        )
+        .await?;
+        Ok(name)
     }
 
     /// The open pull request from `branch` to `base`, if there is one.

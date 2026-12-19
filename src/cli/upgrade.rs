@@ -699,6 +699,7 @@ impl Upgrade {
                 group: None,
                 rebase: request.map(|request| request.number),
                 published: published.clone(),
+                automerge: false,
             };
             return super::upgrade_pr::run(opts, Box::pin(self.run_tools()))
                 .await

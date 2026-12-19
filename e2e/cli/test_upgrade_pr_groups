@@ -31,6 +31,7 @@ GIT_ROOT = sys.argv[2]
 PULLS = []
 API = "/api/v3/repos/acme/app/pulls"
 ISSUES = "/api/v3/repos/acme/app/issues/"
+GRAPHQL = "/api/graphql"
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -127,10 +128,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = self.record()
         if self.path.startswith(ISSUES) and self.path.endswith("/comments"):
             return self.send(201, {"body": body["body"]})
+        if self.path == GRAPHQL:
+            if "enablePullRequestAutoMerge" in body["query"]:
+                pull = PULLS[int(body["variables"]["id"].removeprefix("PR_")) - 1]
+                pull["auto_merge"] = {"merge_method": body["variables"]["method"].lower()}
+                return self.send(200, {"data": {"enablePullRequestAutoMerge": {"clientMutationId": None}}})
+            # Squash is off, so the first method mise may use is a merge commit.
+            return self.send(200, {"data": {"repository": {
+                "autoMergeAllowed": True,
+                "squashMergeAllowed": False,
+                "mergeCommitAllowed": True,
+                "rebaseMergeAllowed": True,
+            }}})
         if self.path != API:
             return self.send(404, {"message": "Not Found"})
         number = len(PULLS) + 1
-        pull = dict(body, number=number, state="open", base={"ref": body["base"]})
+        pull = dict(body, number=number, state="open", base={"ref": body["base"]}, node_id=f"PR_{number}")
         pull["html_url"] = f"https://github.example/acme/app/pull/{number}"
         PULLS.append(pull)
         self.send(201, pull)
@@ -584,6 +597,27 @@ out=$(mise upgrade --pr --group tools 2>&1)
 assert_contains "echo '$out'" "asdf:sameage@1.1.0 has no release date"
 assert_not_contains "echo '$out'" "asdf:dummy@1.1.0 has no release date"
 assert_contains "git -C \"$REMOTE\" show mise/upgrade-tools:mise.lock" 'version = "1.1.0"'
+assert_empty "git status --porcelain"
+
+# A group with automerge turns on auto-merge for its pull request, with the
+# first merge method the repository allows, and leaves it on in later runs.
+cat >mise.toml <<'TOML'
+[deps.hex.upgrade]
+files = ["mix.lock"]
+run = 'echo "$AUTOMERGE_RUN" >mix.lock'
+
+[upgrade_prs.groups.hex]
+hex = ["*"]
+automerge = true
+TOML
+git add -A
+git commit -qm automerge
+git push -q -f "$REMOTE" HEAD:main
+AUTOMERGE_RUN=1 mise upgrade --pr --group hex >/dev/null
+assert "grep -c '/api/graphql' \"$API_LOG\"" "2"
+assert_contains "grep enablePullRequestAutoMerge \"$API_LOG\"" '"method": "MERGE"'
+AUTOMERGE_RUN=2 mise upgrade --pr --group hex >/dev/null
+assert "grep -c '/api/graphql' \"$API_LOG\"" "2"
 assert_empty "git status --porcelain"
 
 # A group's dir must be in this repository: its pull request goes to it.
