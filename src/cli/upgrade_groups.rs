@@ -1077,12 +1077,44 @@ async fn publish_job(
         exclude,
         bump: group.bump || group.pin,
         pin: group.pin,
-        minimum_release_age,
         skills: ctx.skills_group.as_deref() == Some(name),
         jobs: ctx.args.jobs,
         raw: ctx.args.raw,
     });
+    // The group's age stands in for the minimum_release_age setting, not for
+    // --minimum-release-age, so a tool's own minimum_release_age still wins.
+    let _age = match minimum_release_age {
+        Some(age) => Some(ReleaseAgeSetting::set(age)?),
+        None => None,
+    };
     super::upgrade_pr::run(opts, Box::pin(upgrade.run_tools())).await
+}
+
+/// The minimum_release_age setting a group applies while its tools upgrade,
+/// put back as it was when dropped.
+struct ReleaseAgeSetting {
+    previous: Option<String>,
+}
+
+impl ReleaseAgeSetting {
+    fn set(age: String) -> Result<Self> {
+        let mut previous = None;
+        Settings::override_with(|settings| {
+            previous = settings.minimum_release_age.replace(age);
+        })?;
+        Ok(Self { previous })
+    }
+}
+
+impl Drop for ReleaseAgeSetting {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        if let Err(err) = Settings::override_with(|settings| {
+            settings.minimum_release_age = previous;
+        }) {
+            warn!("could not restore the minimum_release_age setting: {err:#}");
+        }
+    }
 }
 
 /// Runs the group `name` in `dir` through a child mise, which reads that

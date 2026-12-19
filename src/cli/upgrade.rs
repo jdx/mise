@@ -345,7 +345,6 @@ pub(super) struct GroupUpgrade {
     pub exclude: Vec<ToolArg>,
     pub bump: bool,
     pub pin: bool,
-    pub minimum_release_age: Option<String>,
     /// Whether the group also moves `[skills]`.
     pub skills: bool,
     /// `--jobs` and `--raw` from the command line.
@@ -553,7 +552,6 @@ impl Upgrade {
             exclude: group.exclude,
             bump: group.bump,
             pin: group.pin,
-            minimum_release_age: group.minimum_release_age,
             skip_skills: !group.skills,
             jobs: group.jobs,
             raw: group.raw,
