@@ -1677,6 +1677,15 @@ pub(super) fn apply_cask_prune_plan_in(
             );
             continue;
         }
+        // The plan may predate another transaction's journal; recheck under
+        // the locks so the journal written below is exclusively this attempt's.
+        if cask_journal_pending_in(state_dir, CaskManager::BrewCask, &candidate.token) {
+            warn!(
+                "brew-cask:{}: skipped because an incomplete cask transaction is pending",
+                candidate.token
+            );
+            continue;
+        }
         let mut journal = CaskTransactionJournal {
             schema_version: 1,
             token: &candidate.token,
