@@ -529,6 +529,7 @@ mod tests {
         let _settings = crate::test::SettingsGuard::lock();
         let mut partial = SettingsPartial::empty();
         partial.minimum_release_age = Some("1d".to_string());
+        partial.minimum_release_age_excludes = Some(vec!["npm:prettier".to_string()]);
         Settings::reset(Some(partial));
         let ts = |age| Some(crate::duration::parse_into_timestamp(age).unwrap());
         let previous = super::set_group_minimum_release_age(Some("7d".to_string()));
@@ -543,6 +544,12 @@ mod tests {
             None
         );
         assert_eq!(super::resolve_cli_minimum_release_age(None).unwrap(), None);
+        // An exclusion lifts the setting's wait, not the group's, as it does
+        // not lift --minimum-release-age.
+        assert_eq!(
+            resolved_tool_timestamp("npm:prettier", None, None),
+            ts("7d")
+        );
 
         // Safe mode measures a tool's option against the operator's 1d, not
         // against the group's 7d.
