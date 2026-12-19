@@ -4320,6 +4320,12 @@ pub fn rewritten_request_netrc_headers(request: &Url, named: &Url) -> HeaderMap 
 
 fn netrc_credential_headers(url: &Url) -> HeaderMap {
     let mut headers = HeaderMap::new();
+    // A host's `http.credentials` entry is the user's explicit choice for it,
+    // so it comes before whatever the netrc file holds for the same host.
+    if let Some(value) = crate::http_credentials::authorization(url) {
+        headers.insert(reqwest::header::AUTHORIZATION, value);
+        return headers;
+    }
     if let Some(host) = url.host_str()
         && let Some((login, password)) = netrc::get_credentials(host, url.port_or_known_default())
         && let Some(value) = netrc_authorization(url, &login, &password)
@@ -4332,7 +4338,7 @@ fn netrc_credential_headers(url: &Url) -> HeaderMap {
 /// The Basic Authorization header for a netrc entry. A URL that names a user
 /// takes the entry only when its login is that user, as curl does; otherwise
 /// the URL's user would be sent with another user's password.
-fn netrc_authorization(url: &Url, login: &str, password: &str) -> Option<HeaderValue> {
+pub(crate) fn netrc_authorization(url: &Url, login: &str, password: &str) -> Option<HeaderValue> {
     // A URL with a user and a password carries the login written for this
     // request, as on the default download path: netrc does not replace it.
     if url.password().is_some() {

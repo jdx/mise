@@ -22,8 +22,15 @@ static CREDENTIAL_COMMAND_CACHE: Lazy<std::sync::Mutex<HashMap<String, Option<St
 /// Cache for tokens obtained from `git credential fill`.
 /// Key format is `{provider}:{protocol}://{host}`, so providers do not collide
 /// and the origins Git tells apart stay apart.
-static GIT_CREDENTIAL_CACHE: Lazy<std::sync::Mutex<HashMap<String, Option<String>>>> =
+static GIT_CREDENTIAL_CACHE: Lazy<std::sync::Mutex<HashMap<String, Option<GitCredential>>>> =
     Lazy::new(Default::default);
+
+/// What `git credential fill` returned for a host.
+#[derive(Clone)]
+pub struct GitCredential {
+    pub username: Option<String>,
+    pub password: String,
+}
 
 #[derive(Deserialize)]
 struct HostTokensFile {
@@ -284,6 +291,16 @@ pub fn get_git_credential_token(
     host: &str,
     url: Option<&url::Url>,
 ) -> Option<String> {
+    get_git_credential(provider, host, url).map(|credential| credential.password)
+}
+
+/// [`get_git_credential_token`] with the user name Git returned too, for
+/// callers that send HTTP Basic authentication.
+pub fn get_git_credential(
+    provider: &str,
+    host: &str,
+    url: Option<&url::Url>,
+) -> Option<GitCredential> {
     let protocol = url.map_or("https", |url| url.scheme());
     let host = credential_host(host, url.and_then(|url| url.port()));
     let cache_key = format!("{provider}:{protocol}://{host}");
@@ -316,12 +333,18 @@ pub fn get_git_credential_token(
         if !output.status.success() {
             return None;
         }
-        String::from_utf8(output.stdout)
-            .ok()?
-            .lines()
-            .find_map(|line| line.strip_prefix("password="))
-            .map(|p| p.to_string())
-            .filter(|s| !s.is_empty())
+        let stdout = String::from_utf8(output.stdout).ok()?;
+        let field = |name: &str| {
+            stdout
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .map(str::to_string)
+                .filter(|s| !s.is_empty())
+        };
+        Some(GitCredential {
+            username: field("username="),
+            password: field("password=")?,
+        })
     });
 
     trace!(

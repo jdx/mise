@@ -1,0 +1,282 @@
+//! Credentials for specific hosts from the `http.credentials` setting.
+//!
+//! The setting names a host and how to get its secret: a command mise runs, or
+//! `git credential fill`, so a mirror that wants a login on every read can use
+//! a token that lives in the OS keychain or a helper and never in a file. The
+//! lookup is by the host a request goes to, after URL replacements, and the
+//! secret goes to that host and no other.
+
+use crate::http::netrc_authorization;
+use crate::tokens;
+use indexmap::IndexMap;
+use mise_settings::{HttpCredential, HttpCredentialScheme, Settings};
+use reqwest::header::HeaderValue;
+use url::Url;
+
+/// The `Authorization` header `http.credentials` configures for `url`, if it
+/// has an entry for the URL's host and the entry yields a secret.
+pub(crate) fn authorization(url: &Url) -> Option<HeaderValue> {
+    // A login written into the URL is the credential for this request; it
+    // stays, as it does for netrc.
+    if url.password().is_some() {
+        return None;
+    }
+    let host = url.host_str()?;
+    let settings = Settings::get();
+    let credentials = settings.http.credentials.as_ref()?;
+    let (key, credential) = find_entry(credentials, host, url.port_or_known_default())?;
+    resolve(key, credential, host, url)
+}
+
+/// The entry for `host`. A `host:port` key for the request's port comes first,
+/// so one port of a host can have its own credential, then the bare host.
+fn find_entry<'a>(
+    credentials: &'a IndexMap<String, HttpCredential>,
+    host: &str,
+    port: Option<u16>,
+) -> Option<(&'a str, &'a HttpCredential)> {
+    let by_name = |name: &str| {
+        credentials
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(key, credential)| (key.as_str(), credential))
+    };
+    port.and_then(|port| by_name(&format!("{host}:{port}")))
+        .or_else(|| by_name(host))
+}
+
+fn resolve(key: &str, credential: &HttpCredential, host: &str, url: &Url) -> Option<HeaderValue> {
+    if credential.command.is_none() && !credential.git_credentials {
+        warn_once!(
+            "http.credentials for {key} sets neither `command` nor `git_credentials`, so mise sends it no credential"
+        );
+        return None;
+    }
+    // `key` stands in for the host: it is what the user wrote, and what the
+    // command and its cache are keyed by, so a `host:port` entry with its own
+    // command does not share a result with the bare host's.
+    if let Some(command) = &credential.command
+        && let Some(output) = tokens::get_credential_command_token("http", command, key)
+    {
+        return from_command(key, credential, &output, url);
+    }
+    if credential.git_credentials
+        && let Some(git) = tokens::get_git_credential("http", host, Some(url))
+    {
+        return match credential.scheme.unwrap_or(HttpCredentialScheme::Basic) {
+            HttpCredentialScheme::Bearer => bearer(key, &git.password),
+            HttpCredentialScheme::Basic => match git.username {
+                Some(username) => netrc_authorization(url, &username, &git.password),
+                None => {
+                    debug!("git credential fill for {key} returned no user name for HTTP Basic");
+                    None
+                }
+            },
+        };
+    }
+    None
+}
+
+fn from_command(
+    key: &str,
+    credential: &HttpCredential,
+    output: &str,
+    url: &Url,
+) -> Option<HeaderValue> {
+    match credential.scheme.unwrap_or(HttpCredentialScheme::Bearer) {
+        HttpCredentialScheme::Bearer => bearer(key, output),
+        HttpCredentialScheme::Basic => {
+            let (login, password) = match &credential.username {
+                Some(username) => (username.as_str(), output),
+                None => match output.split_once(':') {
+                    Some(pair) => pair,
+                    None => {
+                        warn_once!(
+                            "http.credentials command for {key} uses scheme = \"basic\", so it must print `user:password`, or set `username` and print only the password"
+                        );
+                        return None;
+                    }
+                },
+            };
+            netrc_authorization(url, login, password)
+        }
+    }
+}
+
+fn bearer(key: &str, token: &str) -> Option<HeaderValue> {
+    match tokens::bearer_header("http", token) {
+        Ok(value) => Some(value),
+        Err(err) => {
+            warn_once!("http.credentials for {key}: {err}");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use confique::Layer as _;
+
+    fn entries() -> IndexMap<String, HttpCredential> {
+        let command = |c: &str| HttpCredential {
+            command: Some(c.to_string()),
+            ..Default::default()
+        };
+        IndexMap::from([
+            ("Mirror.Example.com".to_string(), command("host")),
+            ("mirror.example.com:8443".to_string(), command("port")),
+        ])
+    }
+
+    fn command_of(found: Option<(&str, &HttpCredential)>) -> Option<String> {
+        found.and_then(|(_, credential)| credential.command.clone())
+    }
+
+    #[test]
+    fn a_port_entry_wins_for_its_port_and_the_host_entry_serves_the_rest() {
+        let entries = entries();
+        let find = |host, port| command_of(find_entry(&entries, host, port));
+        assert_eq!(
+            find("mirror.example.com", Some(8443)).as_deref(),
+            Some("port")
+        );
+        assert_eq!(
+            find("MIRROR.example.com", Some(443)).as_deref(),
+            Some("host")
+        );
+        assert_eq!(find("mirror.example.com", None).as_deref(), Some("host"));
+    }
+
+    #[test]
+    fn another_host_gets_nothing() {
+        let entries = entries();
+        assert!(find_entry(&entries, "evil.example.com", Some(443)).is_none());
+        // a name that merely ends with a configured host is another host
+        assert!(find_entry(&entries, "notmirror.example.com", Some(443)).is_none());
+        assert!(find_entry(&entries, "mirror.example.com.evil.test", Some(443)).is_none());
+    }
+
+    fn header(url: &str) -> Option<String> {
+        crate::http::netrc_headers(&Url::parse(url).unwrap())
+            .get(reqwest::header::AUTHORIZATION)
+            .map(|value| value.to_str().unwrap().to_string())
+    }
+
+    fn basic(login: &str, password: &str) -> String {
+        use base64::Engine;
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("{login}:{password}"))
+        )
+    }
+
+    /// Run `test` with `credentials` as the `http.credentials` setting.
+    fn with_credentials(credentials: &[(&str, HttpCredential)], test: impl FnOnce()) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::untrusted_hosts::reset();
+                crate::testing::reset_settings(None);
+            }
+        }
+        let _lock = crate::testing::lock_ignoring_poison(&crate::testing::SETTINGS_LOCK);
+        let _reset = Reset;
+        let mut settings = mise_settings::SettingsPartial::empty();
+        settings.http.credentials = Some(
+            credentials
+                .iter()
+                .map(|(host, credential)| (host.to_string(), credential.clone()))
+                .collect(),
+        );
+        crate::testing::reset_settings(Some(settings));
+        test();
+    }
+
+    fn command(command: &str) -> HttpCredential {
+        HttpCredential {
+            command: Some(command.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_token_goes_to_its_host_only() {
+        with_credentials(
+            &[("cmd-bearer.example.com", command("printf s3cret"))],
+            || {
+                assert_eq!(
+                    header("https://cmd-bearer.example.com/pkg.tgz").as_deref(),
+                    Some("Bearer s3cret")
+                );
+                assert_eq!(header("https://other.example.com/pkg.tgz"), None);
+                assert_eq!(header("https://cmd-bearer.example.com.evil.test/x"), None);
+                // A login in the URL is the credential for that request.
+                assert_eq!(header("https://u:p@cmd-bearer.example.com/x"), None);
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn basic_takes_user_and_password_from_the_command_or_a_username() {
+        let combined = HttpCredential {
+            scheme: Some(HttpCredentialScheme::Basic),
+            ..command("printf 'alice:pw1'")
+        };
+        let split = HttpCredential {
+            scheme: Some(HttpCredentialScheme::Basic),
+            username: Some("bob".to_string()),
+            ..command("printf pw2")
+        };
+        let malformed = HttpCredential {
+            scheme: Some(HttpCredentialScheme::Basic),
+            ..command("printf nocolon")
+        };
+        with_credentials(
+            &[
+                ("cmd-basic-a.example.com", combined),
+                ("cmd-basic-b.example.com", split),
+                ("cmd-basic-c.example.com", malformed),
+            ],
+            || {
+                assert_eq!(
+                    header("https://cmd-basic-a.example.com/x").as_deref(),
+                    Some(basic("alice", "pw1").as_str())
+                );
+                assert_eq!(
+                    header("https://cmd-basic-b.example.com/x").as_deref(),
+                    Some(basic("bob", "pw2").as_str())
+                );
+                assert_eq!(header("https://cmd-basic-c.example.com/x"), None);
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_or_empty_command_sends_nothing() {
+        with_credentials(
+            &[
+                ("cmd-fail.example.com", command("exit 1")),
+                ("cmd-empty.example.com", command("printf ''")),
+                ("cmd-none.example.com", HttpCredential::default()),
+            ],
+            || {
+                assert_eq!(header("https://cmd-fail.example.com/x"), None);
+                assert_eq!(header("https://cmd-empty.example.com/x"), None);
+                assert_eq!(header("https://cmd-none.example.com/x"), None);
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_host_a_project_named_gets_no_credential_in_safe_mode() {
+        with_credentials(&[("cmd-denied.example.com", command("printf tok"))], || {
+            crate::untrusted_hosts::deny_netrc_for_url("https://cmd-denied.example.com/x");
+            assert_eq!(header("https://cmd-denied.example.com/x"), None);
+        });
+    }
+}
