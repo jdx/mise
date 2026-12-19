@@ -433,6 +433,19 @@ pub static MISE_LOG_HTTP: Lazy<bool> = Lazy::new(|| var_is_true("MISE_LOG_HTTP")
 
 pub static MISE_LOG_VERBOSE_DEPS: Lazy<bool> = Lazy::new(|| var_is_true("MISE_LOG_VERBOSE_DEPS"));
 
+static PROMPTS_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records the `prompt = false` setting: mise must not ask anything, whatever the terminal is.
+pub fn set_prompts_disabled(disabled: bool) {
+    PROMPTS_DISABLED.store(disabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the `prompt = false` setting is on. Every place that would read an answer
+/// from a terminal checks this first.
+pub fn prompts_disabled() -> bool {
+    PROMPTS_DISABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub static __USAGE: Lazy<Option<String>> = Lazy::new(|| var("__USAGE").ok());
 
 pub static __MISE_SHIM: Lazy<bool> = Lazy::new(|| var_is_true("__MISE_SHIM"));

@@ -474,7 +474,9 @@ async fn picker_tasks(config: &Arc<Config>, picker: Picker) -> Result<Arc<BTreeM
 /// Prompt the user to check several tasks to run, for `mise run --multi`
 async fn prompt_for_tasks(config: &Arc<Config>, picker: Picker) -> Result<Vec<Task>> {
     ensure!(
-        console::user_attended_stderr() && std::io::IsTerminal::is_terminal(&std::io::stdin()),
+        !mise_util::env::prompts_disabled()
+            && console::user_attended_stderr()
+            && std::io::IsTerminal::is_terminal(&std::io::stdin()),
         "--multi requires an interactive terminal"
     );
     let tasks = picker_tasks(config, picker).await?;
@@ -517,6 +519,10 @@ async fn prompt_for_tasks(config: &Arc<Config>, picker: Picker) -> Result<Vec<Ta
 
 /// Prompt the user to select a task interactively
 async fn prompt_for_task(config: &Arc<Config>, picker: Picker) -> Result<Task> {
+    ensure!(
+        !mise_util::env::prompts_disabled(),
+        "no task specified, and `prompt` is disabled so mise cannot ask for one"
+    );
     let tasks = picker_tasks(config, picker).await?;
     let theme = crate::ui::theme::get_theme();
     let mut s = Select::new("Tasks")

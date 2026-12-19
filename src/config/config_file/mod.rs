@@ -521,6 +521,11 @@ pub trait ConfigFile: Debug + Send + Sync {
     fn history_config(&self) -> Option<mise_config::history::HistoryTomlConfig> {
         None
     }
+
+    /// `[upgrade_prs]`, the groups `mise upgrade --pr` opens a pull request for each of.
+    fn upgrade_prs_config(&self) -> Option<mise_config::upgrade_prs::UpgradePrsConfig> {
+        None
+    }
 }
 
 impl dyn ConfigFile {

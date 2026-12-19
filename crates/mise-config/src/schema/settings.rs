@@ -72,7 +72,9 @@ fn element(name: &str, props: &toml::Table) -> Value {
         "Bool" => "boolean",
         "Integer" => "integer",
         "ListString" | "ListPath" | "SetString" => "array",
-        "IndexMap<String, String>" | "IndexMap<String, Vec<String>>" => "object",
+        "IndexMap<String, String>"
+        | "IndexMap<String, Vec<String>>"
+        | "IndexMap<String, HttpCredential>" => "object",
         // Written as `oneOf` below, which AJV's strictTypes accepts where a list of types fails.
         "BoolOrString" | "BoolOrList" => "",
         other => panic!("settings.toml: unknown type {other:?} for {name}"),
@@ -119,10 +121,34 @@ fn element(name: &str, props: &toml::Table) -> Value {
         element.insert("enum".into(), choices.clone());
     }
     if json_type == "object" {
-        let values = if setting_type == "IndexMap<String, Vec<String>>" {
-            json!({"type": "array", "items": {"type": "string"}})
-        } else {
-            json!({"type": "string"})
+        let values = match setting_type {
+            "IndexMap<String, Vec<String>>" => {
+                json!({"type": "array", "items": {"type": "string"}})
+            }
+            "IndexMap<String, HttpCredential>" => json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "Shell command that prints the secret on stdout."
+                    },
+                    "git_credentials": {
+                        "type": "boolean",
+                        "description": "Ask `git credential fill` for the host."
+                    },
+                    "scheme": {
+                        "type": "string",
+                        "enum": ["bearer", "basic"],
+                        "description": "How to send the secret: `Authorization: Bearer` or HTTP Basic."
+                    },
+                    "username": {
+                        "type": "string",
+                        "description": "With `scheme = \"basic\"`, the user name; `command` then prints only the password."
+                    }
+                }
+            }),
+            _ => json!({"type": "string"}),
         };
         element.insert("additionalProperties".into(), values);
     }

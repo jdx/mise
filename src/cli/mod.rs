@@ -135,6 +135,7 @@ mod unset;
 mod untrust;
 mod unuse;
 mod upgrade;
+mod upgrade_groups;
 mod upgrade_pr;
 mod usage;
 mod r#use;
@@ -1313,6 +1314,9 @@ impl Cli {
         }
         if let Some(Commands::Install(install)) = &mut cli.command {
             install.inherit_root_yes(cli.yes);
+        }
+        if let Some(Commands::Upgrade(upgrade)) = &mut cli.command {
+            upgrade.inherit_root_dry_run(cli.dry_run);
         }
         if let Some(Commands::ToolStub(tool_stub)) = &mut cli.command {
             tool_stub.inherit_root_cd(cli.cd.is_some());

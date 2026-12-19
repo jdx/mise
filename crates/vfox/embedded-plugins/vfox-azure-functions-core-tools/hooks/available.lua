@@ -6,6 +6,17 @@ local json = require("json")
 --- @return table Version list
 function PLUGIN:Available(ctx)
     local result = {}
+
+    -- Unauthenticated GitHub API requests are limited to 60 per hour per IP, which
+    -- shared CI runners exhaust (the API then answers 403). Authenticate when a
+    -- token is available.
+    local headers = {
+        ["Accept"] = "application/vnd.github.v3+json",
+    }
+    local token = os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")
+    if token and token ~= "" then
+        headers["Authorization"] = "Bearer " .. token
+    end
     local page = 1
     local per_page = 100
 
@@ -16,14 +27,16 @@ function PLUGIN:Available(ctx)
             .. page
         local resp = http.get({
             url = url,
-            headers = {
-                ["Accept"] = "application/vnd.github.v3+json",
-            },
+            headers = headers,
         })
 
         if resp.status_code ~= 200 then
             if page == 1 then
-                error("Failed to fetch releases from GitHub: " .. resp.status_code)
+                error(
+                    "Failed to fetch releases from GitHub: "
+                        .. resp.status_code
+                        .. " (set GITHUB_TOKEN to avoid API rate limits)"
+                )
             end
             break
         end

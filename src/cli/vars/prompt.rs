@@ -44,6 +44,9 @@ impl VarsPrompt {
         if names.is_empty() && !self.args.is_empty() {
             return Ok(());
         }
+        if mise_util::env::prompts_disabled() {
+            bail!("`mise vars prompt` cannot ask because `prompt` is disabled");
+        }
         if !console::user_attended_stderr() {
             bail!("`mise vars prompt` needs an interactive terminal");
         }
