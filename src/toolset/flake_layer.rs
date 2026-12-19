@@ -60,6 +60,7 @@ impl FlakeEnv {
             hook_variables: None,
             hook_path_prepend: None,
             hook_path_remove: None,
+            hook_removed: &[],
             policy: (!self.trusted).then_some(mise_pkg_core::EnvPolicy::Denylist),
         };
         let mut overrides = EnvMap::new();

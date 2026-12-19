@@ -69,8 +69,7 @@ pub(super) fn download(url: &str) -> io::Result<Box<dyn Read>> {
             "downloading {url} for a local Nix build is disabled in offline mode"
         )));
     }
-    super::fetches::check_destination(&parsed).map_err(io::Error::other)?;
-    super::super::install::send(super::fetches::guarded_client()?.get(parsed))
+    super::fetches::guarded_get(parsed)
 }
 
 /// Say what a local plan downloads and builds before anything runs, so a

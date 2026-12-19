@@ -29,6 +29,18 @@ else
   # The environment does not stand in for the global config.
   assert_contains "MISE_NIX_SYSTEM_STORE=1 mise nix store setup --dry-run" "then: set nix.system_store = true"
   assert_contains "mise nix store teardown --dry-run" "Nothing to remove"
+  # Setup names a source above the global config that keeps the store
+  # off, and an empty environment variable is no such source.
+  override="$MISE_CONFIG_DIR/config.override.toml"
+  printf '[settings]\nnix.system_store = false\n' >"$override"
+  assert_contains "mise nix store setup --dry-run 2>&1" "config.override.toml turns nix.system_store off"
+  rm "$override"
+  assert_contains "MISE_NIX_SYSTEM_STORE=0 mise nix store setup --dry-run 2>&1" "MISE_NIX_SYSTEM_STORE environment variable turns nix.system_store off"
+  assert_not_contains "MISE_NIX_SYSTEM_STORE= mise nix store setup --dry-run 2>&1" "turns nix.system_store off"
+  # A quoted dotted key is no setting, so setup still writes it.
+  printf '[settings]\n"nix.system_store" = true\n' >"$config"
+  assert_contains "mise nix store setup --dry-run" "then: set nix.system_store = true in $config"
+  rm "$config"
   # Setup never ran, so the setting is unchanged and nothing exists.
   assert_fail "test -e /nix"
   # With no store, a confirmed teardown runs no root step, so this checks

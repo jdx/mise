@@ -310,8 +310,12 @@ impl Session<'_> {
         Ok(if let Some(receipt) = cache.read::<DevShellReceipt>()? {
             let plan = receipt.replay(self.snapshot, closure, client, &cache.store)?;
             (plan, cache.lease, system)
-        } else if offline && self.options.build_local {
+        } else if self.options.build_local
+            && (offline || super::generation::Entry::pinned(self.data, self.local_key()?)?)
+        {
             // Offline, only an earlier local build can supply the shell.
+            // Online, an earlier local build is restored without asking
+            // the signed cache again: that cache lacked an input before.
             let lease = cache.into_lease();
             (
                 self.local_plan(client, offline, &lease, fetch)?,
@@ -360,6 +364,23 @@ const OFFLINE_LOCAL_MISS: &str =
     "missing local development shell receipt and no independent local build pin in offline mode";
 
 impl Session<'_> {
+    /// Names this shell's local build pin.
+    fn local_key(&self) -> Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let closure = &self.resolved.closure;
+        Ok(Sha256::digest(serde_json::to_vec(&(
+            "local-dev-shell-v2",
+            self.root.as_os_str().as_encoded_bytes(),
+            self.project.root.as_os_str().as_encoded_bytes(),
+            self.snapshot.nar_hash(),
+            &closure.attribute,
+            &closure.drv_path,
+            // Bind replay to the independent host approvals, as packages do.
+            self.go.map(go::Approvals::key),
+        ))?)
+        .into())
+    }
+
     /// Substitute what the signed cache has, then fetch and build the rest of
     /// the shell's inputs in the sandbox (Bubblewrap on Linux, Seatbelt on
     /// macOS), once. Later runs restore the pinned
@@ -373,24 +394,13 @@ impl Session<'_> {
     ) -> Result<mise_pkg_nix_build::DevShellPlan> {
         use super::generation::Entry;
         use mise_pkg_nix_build::SandboxCheck;
-        use sha2::{Digest, Sha256};
 
         let closure = &self.resolved.closure;
-        let key = Sha256::digest(serde_json::to_vec(&(
-            "local-dev-shell-v2",
-            self.root.as_os_str().as_encoded_bytes(),
-            self.project.root.as_os_str().as_encoded_bytes(),
-            self.snapshot.nar_hash(),
-            &closure.attribute,
-            &closure.drv_path,
-            // Bind replay to the independent host approvals, as packages do.
-            self.go.map(go::Approvals::key),
-        ))?);
         let entry = Entry::lock(
             self.data,
             &self.project.root,
             self.root,
-            key.into(),
+            self.local_key()?,
             offline.then_some(OFFLINE_LOCAL_MISS),
         )?;
         if let Some((receipt, store, builds)) = entry.existing()? {

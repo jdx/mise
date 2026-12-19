@@ -1,12 +1,16 @@
 //! Downloads for sources that evaluated flake code locks itself
 //! (`fetchTarball`, `fetchTree`), as pure Nix allows. The code chooses the
-//! URL, so the transport is the boundary: HTTPS only, no credentials, no
-//! ambient proxy, and no private network destination, also after a
-//! redirect. mise-pkg checks every archive against its pinned hash.
+//! URL, so the transport is the boundary: HTTPS only, no credentials, and
+//! no private network destination, also after a redirect. A proxy mise's
+//! other downloads would use carries the request too, and then the proxy
+//! resolves the name and decides where it goes. mise-pkg checks every
+//! archive against its pinned hash.
 use super::super::install;
 use super::cache::Cache;
 use super::inputs;
+use hyper_util::client::proxy::matcher::{Intercept, Matcher};
 use mise_pkg_nix_build::{LockedFetchPolicy, LockedFetches, Request};
+use std::collections::HashMap;
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -76,7 +80,10 @@ struct Transport {
 impl Transport {
     fn new(mode: Mode) -> Self {
         Self {
-            clients: Clients::default(),
+            clients: Clients {
+                routes: Some(Matcher::from_system()),
+                ..Clients::default()
+            },
             mode,
             runtime: tokio::runtime::Handle::try_current().ok(),
         }
@@ -93,12 +100,25 @@ impl Transport {
     }
 }
 
-/// Built on first use. Git requests get a client of their own, because a
-/// redirect policy sees only URLs, not which request it is redirecting.
+/// Built on first use, one per route: direct, or through one proxy.
 #[derive(Default)]
 struct Clients {
-    plain: Option<reqwest::Client>,
-    git: Option<reqwest::Client>,
+    /// Which proxy carries a URL. `None` sends every request direct.
+    routes: Option<Matcher>,
+    built: HashMap<Option<String>, reqwest::Client>,
+}
+
+impl Clients {
+    fn route(&self, url: &reqwest::Url) -> Option<Intercept> {
+        route(self.routes.as_ref()?, url)
+    }
+
+    fn client(&mut self, route: Option<&Intercept>) -> io::Result<&reqwest::Client> {
+        Ok(match self.built.entry(route_key(route)) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(guarded(route)?),
+        })
+    }
 }
 
 fn send(
@@ -125,13 +145,8 @@ fn send(
             "{url} needs a reviewed public Go module approval"
         )));
     }
-    check_destination(&parsed).map_err(io::Error::other)?;
     if headers.is_empty() && body.is_none() {
-        let client = match clients.plain.as_ref() {
-            Some(client) => client,
-            None => clients.plain.insert(guarded(false)?),
-        };
-        return install::send(client.get(parsed));
+        return fetch(clients, parsed, Kind::Get);
     }
     // Git smart HTTP: only the two read-only upload-pack endpoints, with
     // the protocol headers mise-pkg sets.
@@ -142,11 +157,88 @@ fn send(
     if git_endpoint(&parsed) != Some(expected) {
         return Err(io::Error::other(format!("unexpected Git request to {url}")));
     }
-    let client = match clients.git.as_ref() {
-        Some(client) => client,
-        None => clients.git.insert(guarded(true)?),
-    };
-    install::send(inputs::upload_pack(client, url, headers, body)?)
+    fetch(clients, parsed, Kind::Git(headers, body))
+}
+
+/// What a request sends at every hop.
+#[derive(Clone, Copy)]
+enum Kind<'a> {
+    Get,
+    /// A Git smart-HTTP request: its protocol headers, and for upload-pack
+    /// its body.
+    Git(&'a [(&'a str, &'a str)], Option<&'a [u8]>),
+}
+
+/// Send `url`, following redirects here rather than in the client, so each
+/// hop takes the route the proxy settings give its own URL: a redirect to a
+/// `no_proxy` host goes direct, and one from it to a proxied host goes
+/// through the proxy. The whole chain, body included, shares one
+/// `http_download_timeout`, as when the client followed redirects.
+fn fetch(
+    clients: &mut Clients,
+    mut url: reqwest::Url,
+    kind: Kind<'_>,
+) -> io::Result<Box<dyn Read>> {
+    use crate::config::{Settings, SettingsExt};
+    let deadline = std::time::Instant::now() + Settings::get().http_download_timeout();
+    for followed in 0.. {
+        let left = time_left(deadline, &url)?;
+        let route = clients.route(&url);
+        check_target(&url, route.as_ref()).map_err(io::Error::other)?;
+        let client = clients.client(route.as_ref())?;
+        let request = match kind {
+            Kind::Get => client.get(url.clone()),
+            Kind::Git(headers, body) => inputs::upload_pack(client, url.as_str(), headers, body)?,
+        };
+        let response = install::respond(request.timeout(left))?;
+        let location = response.headers().get(reqwest::header::LOCATION);
+        match next_hop(&url, response.status(), location, kind, followed) {
+            Ok(Some(next)) => url = next,
+            Ok(None) => return install::read(response),
+            Err(reason) => return Err(io::Error::other(reason)),
+        }
+    }
+    unreachable!("next_hop stops after five redirects")
+}
+
+/// What remains of a redirect chain's shared timeout.
+fn time_left(deadline: std::time::Instant, url: &reqwest::Url) -> io::Result<std::time::Duration> {
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    if left.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{url}: the download timed out across redirects"),
+        ));
+    }
+    Ok(left)
+}
+
+/// Where a redirect sends the request next, or `None` for a response that
+/// is not one. At most five hops, never to the Go module proxy. A Git
+/// request keeps its method and body, so only a 307 or 308 may move an
+/// upload-pack request, and every hop must be the same read-only endpoint.
+fn next_hop(
+    url: &reqwest::Url,
+    status: reqwest::StatusCode,
+    location: Option<&reqwest::header::HeaderValue>,
+    kind: Kind<'_>,
+    followed: usize,
+) -> Result<Option<reqwest::Url>, String> {
+    if !matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return Ok(None);
+    }
+    if matches!(kind, Kind::Git(_, Some(_))) && !matches!(status.as_u16(), 307 | 308) {
+        return Err(format!("{url} redirected a Git request with {status}"));
+    }
+    let next = location
+        .and_then(|location| location.to_str().ok())
+        .and_then(|location| url.join(location).ok())
+        .ok_or_else(|| format!("{url} redirected without a valid Location"))?;
+    super::runtime::redirect(&next, followed)?;
+    if matches!(kind, Kind::Git(..)) && git_endpoint(url) != git_endpoint(&next) {
+        return Err("a Git request was redirected away from upload-pack".to_string());
+    }
+    Ok(Some(next))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,42 +279,88 @@ fn fixture(url: &reqwest::Url) -> Option<io::Result<Box<dyn Read>>> {
     )
 }
 
-/// A client for URLs chosen by evaluated code. Every name resolves only to
-/// public addresses, and proxies are not used, so the check cannot be
-/// bypassed by a proxy that resolves the name itself.
-pub(super) fn guarded_client() -> io::Result<reqwest::Client> {
-    guarded(false)
+/// Download a URL chosen by evaluated code. A direct connection reaches
+/// only public addresses. A request through a proxy, chosen as for mise's
+/// other downloads, leaves the destination to the proxy.
+pub(super) fn guarded_get(url: reqwest::Url) -> io::Result<Box<dyn Read>> {
+    let mut clients = Clients {
+        routes: Some(Matcher::from_system()),
+        ..Clients::default()
+    };
+    fetch(&mut clients, url, Kind::Get)
 }
 
-/// `git` is true for the client that sends Git smart-HTTP requests.
-fn guarded(git: bool) -> io::Result<reqwest::Client> {
+/// The proxy that carries `url`: `https_proxy`, else `all_proxy`, in either
+/// case and minus the `no_proxy` hosts, then the system settings on macOS
+/// and Windows. The same rules reqwest applies to mise's other downloads.
+fn route(routes: &Matcher, url: &reqwest::Url) -> Option<Intercept> {
+    routes.intercept(&url.as_str().parse().ok()?)
+}
+
+/// The proxy's own host, which only the client sending through that proxy
+/// may resolve to a private address.
+fn proxy_host(route: &Intercept) -> Option<String> {
+    route.uri().host().map(host_name)
+}
+
+/// A host as names compare: no IPv6 brackets, no trailing dot, lowercase.
+fn host_name(host: &str) -> String {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
+}
+
+/// Which proxy a route goes through, as clients are keyed.
+fn route_key(route: Option<&Intercept>) -> Option<String> {
+    route.map(|route| route.uri().to_string())
+}
+
+fn reqwest_proxy(route: &Intercept) -> io::Result<reqwest::Proxy> {
+    let mut url = reqwest::Url::parse(&route.uri().to_string()).map_err(io::Error::other)?;
+    // A SOCKS proxy takes its credentials from the URL. They arrive
+    // decoded, and the setters encode everything but `%`.
+    if let Some((user, password)) = route.raw_auth() {
+        url.set_username(&user.replace('%', "%25"))
+            .and_then(|()| url.set_password(Some(&password.replace('%', "%25"))))
+            .map_err(|()| io::Error::other("invalid proxy credentials"))?;
+    }
+    let proxy = reqwest::Proxy::all(url.as_str()).map_err(io::Error::other)?;
+    Ok(match route.basic_auth() {
+        Some(auth) => proxy.custom_http_auth(auth.clone()),
+        None => proxy,
+    })
+}
+
+/// A client for one route. With a route, every request goes through that
+/// proxy. Redirects are left to [fetch].
+fn guarded(route: Option<&Intercept>) -> io::Result<reqwest::Client> {
+    let configured = route.map(reqwest_proxy).transpose()?;
+    let resolver = PublicOnly {
+        proxy: route.and_then(proxy_host),
+    };
     mise_tls::build_client(|| {
-        install::client_builder()
+        let builder = install::client_builder()
             .https_only(true)
-            .no_proxy()
-            .dns_resolver(PublicOnly)
-            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                // At most five hops, never to the Go module proxy. previous()
-                // holds the original URL and every hop followed before this one.
-                let followed = attempt.previous().len().saturating_sub(1);
-                if let Err(reason) = super::runtime::redirect(attempt.url(), followed) {
-                    return attempt.error(reason);
-                }
-                // A 307 or 308 resends a Git request's method and body, so
-                // every hop must be the same read-only endpoint.
-                if git
-                    && attempt.previous().first().and_then(git_endpoint)
-                        != git_endpoint(attempt.url())
-                {
-                    return attempt.error("a Git request was redirected away from upload-pack");
-                }
-                match check_destination(attempt.url()) {
-                    Ok(()) => attempt.follow(),
-                    Err(reason) => attempt.error(reason),
-                }
-            }))
+            .dns_resolver(resolver.clone());
+        match &configured {
+            Some(configured) => builder.proxy(configured.clone()),
+            None => builder.no_proxy(),
+        }
     })
     .map_err(io::Error::other)
+}
+
+/// [check_destination], and through a proxy never the proxy's own host:
+/// only the connection to the proxy may resolve its name privately.
+fn check_target(url: &reqwest::Url, route: Option<&Intercept>) -> Result<(), String> {
+    check_proxied(url, route.and_then(proxy_host).as_deref())
+}
+
+fn check_proxied(url: &reqwest::Url, proxy: Option<&str>) -> Result<(), String> {
+    check_destination(url)?;
+    match (proxy, url.host_str().map(host_name)) {
+        (Some(proxy), Some(host)) if host == proxy => Err(format!("{url} is the configured proxy")),
+        _ => Ok(()),
+    }
 }
 
 /// Refuse non-HTTPS URLs, credentials and private address literals. Names
@@ -246,15 +384,23 @@ pub(super) fn check_destination(url: &reqwest::Url) -> Result<(), String> {
     }
 }
 
-struct PublicOnly;
+/// Resolves names to public addresses only. In a client that sends through
+/// a proxy, the proxy's own name is the exception: a proxy is often on the
+/// local network, and through it no other name is resolved here. A direct
+/// client has no exception.
+#[derive(Clone, Default)]
+struct PublicOnly {
+    proxy: Option<String>,
+}
 
 impl reqwest::dns::Resolve for PublicOnly {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let proxy = self.proxy.as_deref() == Some(host_name(name.as_str()).as_str());
         Box::pin(async move {
             let host = name.as_str().to_owned();
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
                 .await?
-                .filter(|addr| is_public(addr.ip()))
+                .filter(|addr| proxy || is_public(addr.ip()))
                 .collect();
             if addrs.is_empty() {
                 return Err(
@@ -328,6 +474,8 @@ mod tests {
             .build()
             .unwrap();
         let mut transport = runtime.block_on(async { Transport::new(Mode::new(false, true)) });
+        // A proxy in the test environment would carry the request instead.
+        transport.clients.routes = None;
         let result = std::thread::spawn(move || {
             // localhost passes the URL checks, so the request reaches the
             // resolver, which refuses it without using the network.
@@ -437,11 +585,151 @@ mod tests {
     async fn a_name_with_only_private_addresses_is_refused() {
         use reqwest::dns::Resolve;
         let name: reqwest::dns::Name = "localhost".parse().unwrap();
-        let err = match PublicOnly.resolve(name).await {
+        let err = match PublicOnly::default().resolve(name).await {
             Ok(_) => panic!("localhost resolved to a public address"),
             Err(err) => err.to_string(),
         };
         assert!(err.contains("no public network address"), "{err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_configured_proxy_carries_the_request() {
+        use std::io::{BufRead, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let proxy = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            io::BufReader::new(&stream).read_line(&mut line).unwrap();
+            (&stream)
+                .write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                .unwrap();
+            line
+        });
+        // Named, so the proxy's own private address must resolve.
+        let routes = Matcher::builder()
+            .all(format!("http://localhost:{port}"))
+            .build();
+        let target = reqwest::Url::parse("https://example.invalid/source.tar.gz").unwrap();
+        let route = route(&routes, &target).expect("the proxy carries it");
+        check_target(&target, Some(&route)).unwrap();
+        let sent = guarded(Some(&route)).unwrap().get(target).send().await;
+        assert!(sent.is_err(), "the proxy refused the tunnel");
+        assert_eq!(
+            proxy.join().unwrap().trim_end(),
+            "CONNECT example.invalid:443 HTTP/1.1"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_direct_connection_needs_a_public_address_even_to_the_proxy_host() {
+        // The proxy is localhost, and no_proxy sends localhost itself direct.
+        let routes = Matcher::builder()
+            .all("http://localhost:9")
+            .no("localhost")
+            .build();
+        let target = reqwest::Url::parse("https://localhost:8443/").unwrap();
+        let route = route(&routes, &target);
+        assert!(route.is_none(), "no_proxy sends it direct");
+        check_target(&target, None).unwrap();
+        let err = guarded(None).unwrap().get(target).send().await.unwrap_err();
+        let chain = std::iter::successors(Some(&err as &dyn std::error::Error), |e| e.source())
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(": ");
+        assert!(chain.contains("no public network address"), "{chain}");
+    }
+
+    #[test]
+    fn each_redirect_takes_the_route_of_its_own_url() {
+        let routes = Matcher::builder()
+            .all("http://proxy.example:3128")
+            .no("mirror.example")
+            .build();
+        let url = |url: &str| reqwest::Url::parse(url).unwrap();
+        let found = reqwest::StatusCode::FOUND;
+        let location = |to: &str| reqwest::header::HeaderValue::from_str(to).unwrap();
+        // From a no_proxy host to a proxied one, and back.
+        let start = url("https://mirror.example/a.tar.gz");
+        assert!(route(&routes, &start).is_none());
+        let next = next_hop(
+            &start,
+            found,
+            Some(&location("https://github.com/a")),
+            Kind::Get,
+            0,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(route(&routes, &next).is_some());
+        let back = next_hop(
+            &next,
+            found,
+            Some(&location("//mirror.example/b")),
+            Kind::Get,
+            1,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(back.as_str(), "https://mirror.example/b");
+        assert!(route(&routes, &back).is_none());
+        // Not a redirect, too many, or to the Go module proxy.
+        assert_eq!(
+            next_hop(&start, reqwest::StatusCode::OK, None, Kind::Get, 0),
+            Ok(None)
+        );
+        let far = next_hop(&start, found, Some(&location("/b")), Kind::Get, 5).unwrap_err();
+        assert!(far.contains("too many"), "{far}");
+        assert!(next_hop(&start, found, None, Kind::Get, 0).is_err());
+        let go = location("https://proxy.golang.org/x/@v/list");
+        assert!(next_hop(&start, found, Some(&go), Kind::Get, 0).is_err());
+    }
+
+    #[test]
+    fn a_redirect_chain_shares_one_timeout() {
+        let url = reqwest::Url::parse("https://example.com/a").unwrap();
+        let now = std::time::Instant::now();
+        let left = time_left(now + std::time::Duration::from_secs(60), &url).unwrap();
+        assert!(left <= std::time::Duration::from_secs(60) && !left.is_zero());
+        let err = time_left(now, &url).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn a_git_redirect_keeps_its_endpoint_method_and_body() {
+        let url = reqwest::Url::parse("https://example.com/r.git/git-upload-pack").unwrap();
+        let moved = reqwest::header::HeaderValue::from_static(
+            "https://mirror.example/r.git/git-upload-pack",
+        );
+        let away = reqwest::header::HeaderValue::from_static("https://mirror.example/r.git/other");
+        let post = Kind::Git(&[], Some(b"0000"));
+        let temporary = reqwest::StatusCode::TEMPORARY_REDIRECT;
+        assert!(
+            next_hop(&url, temporary, Some(&moved), post, 0)
+                .unwrap()
+                .is_some()
+        );
+        // A 302 would turn the POST into a GET without its body.
+        assert!(next_hop(&url, reqwest::StatusCode::FOUND, Some(&moved), post, 0).is_err());
+        let err = next_hop(&url, temporary, Some(&away), post, 0).unwrap_err();
+        assert!(err.contains("away from upload-pack"), "{err}");
+    }
+
+    #[test]
+    fn a_proxied_request_never_targets_the_proxy_itself() {
+        let routes = Matcher::builder().all("http://Proxy.Example:3128").build();
+        let target = reqwest::Url::parse("https://proxy.example:8443/x").unwrap();
+        let route = route(&routes, &target).expect("the proxy carries it");
+        assert_eq!(proxy_host(&route).as_deref(), Some("proxy.example"));
+        for target in [
+            target,
+            reqwest::Url::parse("https://PROXY.example.:443/x").unwrap(),
+        ] {
+            let err = check_target(&target, Some(&route)).unwrap_err();
+            assert!(err.contains("configured proxy"), "{err}");
+        }
+        let other = reqwest::Url::parse("https://example.com/x").unwrap();
+        check_target(&other, Some(&route)).unwrap();
     }
 
     #[test]
@@ -490,6 +778,6 @@ mod tests {
         );
         assert!(err.contains("unexpected Git request"), "{err}");
         // Every refusal came before a client was built.
-        assert!(clients.plain.is_none() && clients.git.is_none());
+        assert!(clients.built.is_empty());
     }
 }

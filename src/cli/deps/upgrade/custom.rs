@@ -5,7 +5,7 @@ mod protocol;
 pub(in crate::cli) use plugin::try_upgrade_hook;
 
 use mise_config::deps::DepsUpgradeDecl;
-pub(super) use protocol::Selection;
+pub(super) use protocol::{Planned, Selection};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
@@ -22,7 +22,13 @@ pub(in crate::cli) struct Provider {
     cutoff: Option<Timestamp>,
     action: Action,
     pub(super) selection: Selection,
+    /// The changes a structured provider's apply made, once it has run;
+    /// shared with the copy `refreshed` makes.
+    applied: Applied,
 }
+
+/// See `Provider::applied`.
+pub(super) type Applied = std::sync::Arc<std::sync::Mutex<Option<Vec<Planned>>>>;
 
 #[derive(Debug)]
 enum Action {
@@ -135,6 +141,7 @@ pub(super) async fn discover(
             cutoff,
             action,
             selection: Selection::default(),
+            applied: Applied::default(),
         });
     }
     Ok(providers)
@@ -175,6 +182,7 @@ impl Provider {
         }
         Ok(Self {
             selection: self.selection.clone(),
+            applied: self.applied.clone(),
             ..next
         })
     }
@@ -188,11 +196,58 @@ impl Provider {
                 .all(|path| dunce::canonicalize(path).is_ok_and(|path| self.files.contains(&path)))
     }
 
+    pub(in crate::cli) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The changes this structured provider's apply made, or None before
+    /// it ran.
+    pub(in crate::cli) fn applied(&self) -> Option<Vec<Planned>> {
+        self.applied.lock().ok()?.clone()
+    }
+
+    pub(super) fn record_applied(&self, changes: Vec<Planned>) {
+        if let Ok(mut applied) = self.applied.lock() {
+            *applied = Some(changes);
+        }
+    }
+
     pub(super) fn refresh(&self) -> Option<&DepsCommand> {
         match &self.action {
             Action::Refresh(cmd) => Some(cmd),
             Action::Structured { .. } => None,
         }
+    }
+
+    /// What a structured provider would change for its selection, planned
+    /// from the project's files without writing them. None for a provider
+    /// with a `run` command, which only refreshes.
+    pub(super) fn planned(
+        &self,
+        env: &BTreeMap<String, String>,
+        remove: &BTreeSet<String>,
+    ) -> Result<Option<Vec<Planned>>> {
+        let Action::Structured { plan, .. } = &self.action else {
+            return Ok(None);
+        };
+        for path in &self.files {
+            check_file(&self.root, path)?;
+        }
+        let mut env = env.clone();
+        env.insert(
+            "MISE_DEPS_ROOT".into(),
+            self.root
+                .to_str()
+                .ok_or_else(|| eyre::eyre!("project path is not UTF-8"))?
+                .into(),
+        );
+        // The planner gets its own copy of the files, as it does for a run.
+        let runner = protocol::Runner {
+            work: &self.root,
+            env: &env,
+            remove,
+        };
+        runner.changes(self, plan).map(Some)
     }
 
     pub(super) fn run(
