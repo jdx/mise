@@ -60,6 +60,7 @@ impl FlakeEnv {
             hook_variables: None,
             hook_path_prepend: None,
             hook_path_remove: None,
+            hook_removed: &[],
             policy: (!self.trusted).then_some(mise_pkg_core::EnvPolicy::Denylist),
         };
         let mut overrides = EnvMap::new();
@@ -102,7 +103,10 @@ impl FlakeEnv {
             .iter()
             .filter(|(key, value)| {
                 *key != "PATH"
-                    && base.get(&*key.to_string_lossy()).map(OsString::from).as_ref()
+                    && base
+                        .get(&*key.to_string_lossy())
+                        .map(OsString::from)
+                        .as_ref()
                         != Some(*value)
             })
             .map(|(key, value)| (key.clone(), value.clone()))
@@ -201,7 +205,9 @@ mod tests {
     fn variables_that_run_code_apply_only_with_the_hook() -> Result<()> {
         let mut layer = layer();
         layer.variables.insert("BASH_ENV".into(), "/s/rc".into());
-        layer.variables.insert("LD_PRELOAD".into(), "/s/x.so".into());
+        layer
+            .variables
+            .insert("LD_PRELOAD".into(), "/s/x.so".into());
         let below = EnvMap::new();
         let data = layer.overrides(&below)?;
         assert!(!data.contains_key("BASH_ENV") && !data.contains_key("LD_PRELOAD"));
@@ -225,7 +231,10 @@ mod tests {
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
         let full: BTreeMap<OsString, OsString> = [
-            ("PATH", "/m/go/bin:/proj/bin:/s/go/bin:/s/coreutils/bin:/g/node/bin:/usr/bin"),
+            (
+                "PATH",
+                "/m/go/bin:/proj/bin:/s/go/bin:/s/coreutils/bin:/g/node/bin:/usr/bin",
+            ),
             ("GOROOT", "/m/go"),
             ("HOME", "/h"),
             ("RUST_LOG", "debug"),
