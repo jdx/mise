@@ -6226,7 +6226,7 @@ See https://mise.jdx.dev/mcp.html for client configuration and access controls.
 }
 cmd nix subcommand_required=#true help="[experimental] Manage the Nix store mise keeps for Nix tools" effect=read {
     flag "-h --help" help="Print help" action=help builtin=#true
-    cmd store subcommand_required=#true help="[experimental] Check and repair objects in mise's Nix store" effect=read {
+    cmd store subcommand_required=#true help="[experimental] Check and repair objects in mise's Nix store, or set up /nix/store" effect=read {
         flag "-h --help" help="Print help" action=help builtin=#true
         cmd repair help="[experimental] Set aside a damaged Nix store object" effect=destructive {
             long_help #"""
@@ -6243,6 +6243,41 @@ workload and fails while one holds the store.
 """#
             flag "-h --help" help="Print help" action=help builtin=#true
             arg <PATH> help="The store path from the error, as /nix/store/... or in mise's store"
+        }
+        cmd setup help="[experimental] Set up a /nix/store of your own, with no relocation" {
+            long_help #"""
+[experimental] Set up a /nix/store of your own, with no relocation
+
+mise keeps Nix packages in its own private store by default and needs no
+root. With a /nix/store that you own, packages stay at their original
+paths, so macOS development shells run without copying or re-signing
+their inputs. Setup prints each root command, asks, then runs it through
+sudo. Steps that are already done are skipped, so after an interruption,
+a reboot or a macOS update, run it again to finish. It refuses a /nix that
+belongs to a Nix installation or to someone else.
+
+On Linux it creates /nix and /nix/store. On macOS it adds a hidden,
+case-sensitive APFS volume mounted at /nix through /etc/synthetic.conf and
+/etc/fstab. Last, it sets nix.system_store = true in your global config.
+"""#
+            flag --dry-run help="Print the plan without changing anything"
+            flag "-h --help" help="Print help" action=help builtin=#true
+        }
+        cmd status help="[experimental] Report whether /nix/store is set up and whether mise uses it" {
+            flag "-h --help" help="Print help" action=help builtin=#true
+        }
+        cmd teardown help="[experimental] Remove the /nix/store that `mise nix store setup` created" {
+            long_help #"""
+[experimental] Remove the /nix/store that `mise nix store setup` created
+
+First unsets nix.system_store in your global config, so mise stops using
+the store, then deletes the store and every package in it and reverses
+each setup step it can attribute to mise. Other entries in
+/etc/synthetic.conf and /etc/fstab are left alone. On macOS the empty
+/nix goes away at the next reboot.
+"""#
+            flag --dry-run help="Print the plan without changing anything"
+            flag "-h --help" help="Print help" action=help builtin=#true
         }
     }
 }

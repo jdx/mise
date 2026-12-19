@@ -875,6 +875,15 @@ export const commands: { [key: string]: Command } = {
           repair: {
             hide: false,
           },
+          setup: {
+            hide: false,
+          },
+          status: {
+            hide: false,
+          },
+          teardown: {
+            hide: false,
+          },
         },
       },
     },

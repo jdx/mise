@@ -6,6 +6,9 @@ mod ls;
 mod set;
 mod unset;
 
+pub(crate) use set::set;
+pub(crate) use unset::unset;
+
 /// Writes `contents` to config file `path` for `mise settings set` and `unset`, refusing a link
 /// that leads where the user did not choose: see
 /// [`crate::config::config_file::symlink_check_before_write`].

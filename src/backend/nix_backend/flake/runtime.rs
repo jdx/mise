@@ -107,6 +107,29 @@ pub(super) fn private_dir(path: &Path) -> Result<()> {
 
 const MAX_RECEIPT_BYTES: u64 = 32 << 20;
 
+/// Whether to use the user's own /nix/store: `nix.system_store` is on and
+/// the store is set up for this user. On but unusable is an error, never a
+/// silent fallback to the private store.
+pub(crate) fn system_store() -> Result<bool> {
+    use mise_pkg_store::system::{self, Status};
+    if !crate::config::Settings::get().nix.system_store {
+        return Ok(false);
+    }
+    match system::status() {
+        Status::Healthy => Ok(true),
+        status => eyre::bail!(
+            "nix.system_store is on, but {status}. Run `mise nix store setup`, or `mise settings unset nix.system_store`"
+        ),
+    }
+}
+
+impl Runtime {
+    /// Whether this runtime's store is the user's own /nix/store.
+    pub(super) fn in_system_store(&self) -> bool {
+        mise_pkg_store::system::is_system_store(&self.store)
+    }
+}
+
 pub(super) struct Runtime {
     _guard: File,
     pub(super) lease: Arc<Lease>,
@@ -123,8 +146,15 @@ impl Runtime {
             .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
             .open(&cache)?;
         guard.lock()?;
-        let store = cache.join("store");
-        private_dir(&store)?;
+        // With nix.system_store, shared objects live verbatim at their
+        // original paths in the user's own /nix/store instead.
+        let store = if system_store()? {
+            PathBuf::from(mise_pkg_store::system::STORE)
+        } else {
+            let store = cache.join("store");
+            private_dir(&store)?;
+            store
+        };
         let key = hex::encode(Sha256::digest(identity));
         Ok(Self {
             _guard: guard,

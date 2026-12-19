@@ -792,10 +792,19 @@ Run the Model Context Protocol server over stdin/stdout
 [experimental] Manage the Nix store mise keeps for Nix tools
 .TP
 \fBnix store\fR
-[experimental] Check and repair objects in mise's Nix store
+[experimental] Check and repair objects in mise's Nix store, or set up /nix/store
 .TP
 \fBnix store repair\fR
 [experimental] Set aside a damaged Nix store object
+.TP
+\fBnix store setup\fR
+[experimental] Set up a /nix/store of your own, with no relocation
+.TP
+\fBnix store status\fR
+[experimental] Report whether /nix/store is set up and whether mise uses it
+.TP
+\fBnix store teardown\fR
+[experimental] Remove the /nix/store that `mise nix store setup` created
 .TP
 \fBoci\fR
 [experimental] Build, push, and run OCI images of a project's tools
@@ -7283,10 +7292,10 @@ Only use the signed cache: fail, naming what is missing, instead of building it.
 Allow local builds to use one independently verified shallow Git tree. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay.
 .TP
 \fB\-\-public\-go\-module\fR \fI<MODULE@VERSION>\fR
-For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing \-\-go\-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. No redirects or fallback to Go or Git.
+For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing \-\-go\-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. The only redirect followed is the proxy's own HTTPS hop to its storage.googleapis.com bucket. No fallback to Go or Git.
 .TP
 \fB\-\-public\-go\-sum\fR \fI<SHA256>\fR
-With \-\-go\-vendor, approve sending ALL module names and versions in the snapshot's root go.sum to proxy.golang.org, including go.mod\-only entries. Never use this for private modules. First review every line of go.sum in the selected flake root. From that directory, run sha256sum go.sum and supply its 64 hex digits. Repeat that reviewed digest offline. Do not compute it inline or combine it with \-\-public\-go\-module.
+With \-\-go\-vendor, approve sending ALL module names and versions in the snapshot's root go.sum to proxy.golang.org, including go.mod\-only entries. Never use this for private modules. First review every line of go.sum in the selected flake root. From that directory, run sha256sum go.sum (on macOS, shasum \-a 256 go.sum) and supply its 64 hex digits. Repeat that reviewed digest offline. Do not compute it inline or combine it with \-\-public\-go\-module.
 .TP
 \fB\-\-go\-vendor\fR \fI<DRV>\fR
 On Linux, allow vendoring only this exact /nix/store/...\-go\-modules.drv after a signed cache 404. Requires local builds, \-\-go\-toolchain and either \-\-public\-go\-module for every version or \-\-public\-go\-sum. Repeat all approvals for offline reuse.
@@ -7337,6 +7346,11 @@ checked against their pinned hashes. Later runs, including offline,
 verify and reuse the result. Use \-\-no\-build or nix.local_builds = false to
 only substitute: a missing input then fails and is named.
 
+A missing input that Nix fetches from proxy.golang.org, such as a
+gomod2nix module, needs the same reviewed approval as mise flake build:
+\-\-public\-go\-module for each exact module version, or \-\-public\-go\-sum for
+every module in the reviewed root go.sum. Repeat the approval offline.
+
 On Linux, \-\-shell\-hook runs the flake's shellHook as Bash code after setup.
 Review it first. It can read project files and stdin, change the
 command's environment or exit before the command runs, even with status 0.
@@ -7380,6 +7394,12 @@ Allow one generated input during evaluation on Linux. Review the generator first
 .TP
 \fB\-\-no\-build\fR
 Only use the signed cache: fail, naming what is missing, instead of building it. Same as nix.local_builds = false or Nix's \-\-max\-jobs 0
+.TP
+\fB\-\-public\-go\-module\fR \fI<MODULE@VERSION>\fR
+For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing shell input, such as a gomod2nix module (.zip file). Repeat for each public module and repeat the approvals offline. Never supply private names. The only redirect followed is the proxy's own HTTPS hop to its storage.googleapis.com bucket. No fallback to Go or Git
+.TP
+\fB\-\-public\-go\-sum\fR \fI<SHA256>\fR
+Approve sending ALL module names and versions in the snapshot's root go.sum to proxy.golang.org, including go.mod\-only entries. Only versions a missing shell input needs are downloaded. Never use this for private modules. First review every line of go.sum in the selected flake root. From that directory, run sha256sum go.sum (on macOS, shasum \-a 256 go.sum) and supply its 64 hex digits. Repeat that reviewed digest offline. Do not compute it inline or combine it with \-\-public\-go\-module
 .TP
 \fB\-\-shell\-hook\fR
 Run the trusted shellHook before this command (Linux only)
@@ -7430,6 +7450,12 @@ Use only inputs from the signed cache
 .PP
 .RS 4
 mise flake develop \-\-no\-build \-\- cargo test
+.RE
+.PP
+Allow one reviewed public Go module download
+.PP
+.RS 4
+mise flake develop \-\-public\-go\-module github.com/pkg/errors@v0.9.1 \-\- go build
 .RE
 .SH "MISE FLAKE RESOLVE"
 [experimental] Resolve a package, app or development shell to its Nix store paths
@@ -7530,10 +7556,10 @@ Only use the signed cache: fail, naming what is missing, instead of building it.
 Allow local builds to use one independently verified shallow Git tree. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay.
 .TP
 \fB\-\-public\-go\-module\fR \fI<MODULE@VERSION>\fR
-For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing \-\-go\-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. No redirects or fallback to Go or Git.
+For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing \-\-go\-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. The only redirect followed is the proxy's own HTTPS hop to its storage.googleapis.com bucket. No fallback to Go or Git.
 .TP
 \fB\-\-public\-go\-sum\fR \fI<SHA256>\fR
-With \-\-go\-vendor, approve sending ALL module names and versions in the snapshot's root go.sum to proxy.golang.org, including go.mod\-only entries. Never use this for private modules. First review every line of go.sum in the selected flake root. From that directory, run sha256sum go.sum and supply its 64 hex digits. Repeat that reviewed digest offline. Do not compute it inline or combine it with \-\-public\-go\-module.
+With \-\-go\-vendor, approve sending ALL module names and versions in the snapshot's root go.sum to proxy.golang.org, including go.mod\-only entries. Never use this for private modules. First review every line of go.sum in the selected flake root. From that directory, run sha256sum go.sum (on macOS, shasum \-a 256 go.sum) and supply its 64 hex digits. Repeat that reviewed digest offline. Do not compute it inline or combine it with \-\-public\-go\-module.
 .TP
 \fB\-\-go\-vendor\fR \fI<DRV>\fR
 On Linux, allow vendoring only this exact /nix/store/...\-go\-modules.drv after a signed cache 404. Requires local builds, \-\-go\-toolchain and either \-\-public\-go\-module for every version or \-\-public\-go\-sum. Repeat all approvals for offline reuse.
@@ -9205,7 +9231,7 @@ mise \-\-cd /path/to/project mcp
 \fB\-h, \-\-help\fR
 Print help
 .SH "MISE NIX STORE"
-[experimental] Check and repair objects in mise's Nix store
+[experimental] Check and repair objects in mise's Nix store, or set up /nix/store
 .PP
 \fBUsage:\fR mise nix store [OPTIONS] <COMMAND>
 .PP
@@ -9238,6 +9264,60 @@ Print help
 .TP
 \fB<PATH>\fR
 The store path from the error, as /nix/store/... or in mise's store
+.SH "MISE NIX STORE SETUP"
+[experimental] Set up a /nix/store of your own, with no relocation
+
+mise keeps Nix packages in its own private store by default and needs no
+root. With a /nix/store that you own, packages stay at their original
+paths, so macOS development shells run without copying or re\-signing
+their inputs. Setup prints each root command, asks, then runs it through
+sudo. Steps that are already done are skipped, so after an interruption,
+a reboot or a macOS update, run it again to finish. It refuses a /nix that
+belongs to a Nix installation or to someone else.
+
+On Linux it creates /nix and /nix/store. On macOS it adds a hidden,
+case\-sensitive APFS volume mounted at /nix through /etc/synthetic.conf and
+/etc/fstab. Last, it sets nix.system_store = true in your global config.
+.PP
+\fBUsage:\fR mise nix store setup [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-dry\-run\fR
+Print the plan without changing anything
+.TP
+\fB\-h, \-\-help\fR
+Print help
+.SH "MISE NIX STORE STATUS"
+[experimental] Report whether /nix/store is set up and whether mise uses it
+.PP
+\fBUsage:\fR mise nix store status [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-h, \-\-help\fR
+Print help
+.SH "MISE NIX STORE TEARDOWN"
+[experimental] Remove the /nix/store that `mise nix store setup` created
+
+First unsets nix.system_store in your global config, so mise stops using
+the store, then deletes the store and every package in it and reverses
+each setup step it can attribute to mise. Other entries in
+/etc/synthetic.conf and /etc/fstab are left alone. On macOS the empty
+/nix goes away at the next reboot.
+.PP
+\fBUsage:\fR mise nix store teardown [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-dry\-run\fR
+Print the plan without changing anything
+.TP
+\fB\-h, \-\-help\fR
+Print help
 .SH "MISE OCI"
 [experimental] Build, push, and run OCI images of a project's tools
 

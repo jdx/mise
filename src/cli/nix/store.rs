@@ -1,6 +1,9 @@
 use eyre::Result;
 
-/// [experimental] Check and repair objects in mise's Nix store
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod system;
+
+/// [experimental] Check and repair objects in mise's Nix store, or set up /nix/store
 #[derive(Debug, usage_rs::Args)]
 pub(super) struct Store {
     #[usage(subcommand)]
@@ -10,12 +13,24 @@ pub(super) struct Store {
 #[derive(Debug, usage_rs::Subcommands)]
 enum Command {
     Repair(Repair),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Setup(system::Setup),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Status(system::Status),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Teardown(system::Teardown),
 }
 
 impl Store {
     pub(super) fn run(self) -> Result<()> {
         match self.command {
             Command::Repair(cmd) => cmd.run(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Command::Setup(cmd) => cmd.run(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Command::Status(cmd) => cmd.run(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Command::Teardown(cmd) => cmd.run(),
         }
     }
 }

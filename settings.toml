@@ -2563,6 +2563,25 @@ planning needs the signed cache's metadata.
 env = "MISE_NIX_LOCAL_BUILDS"
 type = "Bool"
 
+[nix.system_store]
+default = false
+description = "Use a /nix/store set up for you with `mise nix store setup`, with no relocation."
+docs = """
+Requires `experimental = true`. By default mise relocates Nix packages into
+its own private store and needs no root. With this on, once
+`mise nix store status` reports the store as set up for you, mise keeps Nix
+objects at their original paths in a `/nix/store` that you own and runs
+macOS development shells there without copying or re-signing their inputs.
+Flake builds and runs still relocate their published outputs.
+
+`mise nix store setup` sets this after the store is set up, and
+`mise nix store teardown` unsets it before removing the store. If it is on but
+the store is not set up, mise refuses rather than falling back.
+"""
+env = "MISE_NIX_SYSTEM_STORE"
+global_only = true
+type = "Bool"
+
 [nix.prefer]
 description = "Prefer the experimental Nix backend for registry tools that offer it on this platform."
 docs = """

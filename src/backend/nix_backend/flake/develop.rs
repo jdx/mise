@@ -223,18 +223,26 @@ impl Session<'_> {
         } else {
             None
         };
-        let (plan, lease) = {
+        // Only plans over the runtime store can run in place in the user's
+        // /nix/store. Local builds keep their own generation stores.
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+        let (plan, lease, in_system_store) = {
             let cache = Runtime::open(self.root, &format!("shell:{}", closure.drv_path))?;
+            let system = cache.in_system_store();
             // Local plans keep the shared lease but release the runtime
             // writer lock: their per-selection pin lock serializes them, and
             // other flake commands need not wait for downloads and builds.
             if let Some(receipt) = cache.read::<DevShellReceipt>()? {
                 let plan = receipt.replay(self.snapshot, closure, client, &cache.store)?;
-                (plan, cache.lease)
+                (plan, cache.lease, system)
             } else if offline && self.options.build_local {
                 // Offline, only an earlier local build can supply the shell.
                 let lease = cache.into_lease();
-                (self.local_plan(client, offline, &lease, fetch)?, lease)
+                (
+                    self.local_plan(client, offline, &lease, fetch)?,
+                    lease,
+                    false,
+                )
             } else {
                 ensure!(
                     !offline,
@@ -260,11 +268,15 @@ impl Session<'_> {
                 match signed {
                     Ok((plan, receipt)) => {
                         cache.publish(&receipt)?;
-                        (plan, cache.lease)
+                        (plan, cache.lease, system)
                     }
                     Err(_) if missed && self.options.build_local => {
                         let lease = cache.into_lease();
-                        (self.local_plan(client, offline, &lease, fetch)?, lease)
+                        (
+                            self.local_plan(client, offline, &lease, fetch)?,
+                            lease,
+                            false,
+                        )
                     }
                     Err(err) => return Err(err.into()),
                 }
@@ -295,6 +307,7 @@ impl Session<'_> {
             self.root,
             args,
             workspace.as_ref().map(|source| (source, relative)),
+            in_system_store,
         );
         #[cfg(target_os = "linux")]
         let result = result.or_else(|err| {

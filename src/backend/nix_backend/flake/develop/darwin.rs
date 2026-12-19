@@ -12,18 +12,30 @@ pub(super) fn run(
     root: &Path,
     args: &[String],
     snapshot: Option<(&LargeSource<'_>, &Path)>,
+    in_system_store: bool,
 ) -> Result<ExitStatus> {
     let output = with_scratch(root, |scratch| {
-        let result = super::reuse::reusing(root, |inputs| match (inputs, snapshot) {
-            (Some(inputs), Some((source, cwd))) => {
-                plan.run_reused_trusted_in_snapshot(inputs, scratch, args, source, cwd)
+        // In the user's /nix/store the inputs are already at their original
+        // paths: nothing to relocate, re-sign or reuse.
+        let result = if in_system_store {
+            match snapshot {
+                Some((source, cwd)) => {
+                    plan.run_in_system_store_trusted_in_snapshot(scratch, args, source, cwd)
+                }
+                None => plan.run_in_system_store_trusted(scratch, args),
             }
-            (Some(inputs), None) => plan.run_reused_trusted(inputs, scratch, args),
-            (None, Some((source, cwd))) => {
-                plan.run_relocated_trusted_in_snapshot(scratch, args, source, cwd)
-            }
-            (None, None) => plan.run_relocated_trusted(scratch, args),
-        });
+        } else {
+            super::reuse::reusing(root, |inputs| match (inputs, snapshot) {
+                (Some(inputs), Some((source, cwd))) => {
+                    plan.run_reused_trusted_in_snapshot(inputs, scratch, args, source, cwd)
+                }
+                (Some(inputs), None) => plan.run_reused_trusted(inputs, scratch, args),
+                (None, Some((source, cwd))) => {
+                    plan.run_relocated_trusted_in_snapshot(scratch, args, source, cwd)
+                }
+                (None, None) => plan.run_relocated_trusted(scratch, args),
+            })
+        };
         match result {
             Ok(output) => Ok(output),
             Err(BuildError::DevShellCleanup(cleanup)) => {

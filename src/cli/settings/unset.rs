@@ -40,7 +40,7 @@ impl SettingsUnset {
     }
 }
 
-pub(super) fn unset(key: &str, local: bool, override_file: bool) -> Result<()> {
+pub(crate) fn unset(key: &str, local: bool, override_file: bool) -> Result<()> {
     let paths = if override_file {
         vec![config::override_config_path(None)?]
     } else if local {

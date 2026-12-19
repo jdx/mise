@@ -65,7 +65,7 @@ impl SettingsSet {
     }
 }
 
-pub(super) fn set(
+pub(crate) fn set(
     mut key: &str,
     value: &str,
     add: bool,

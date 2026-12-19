@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# `mise nix store status` and the setup and teardown dry runs. Nothing here
+# runs sudo or changes the host, and the config is the test's own.
+
+detect_platform
+case "$MISE_PLATFORM" in
+  linux-* | macos-*) ;;
+  *) exit 0 ;;
+esac
+
+export MISE_EXPERIMENTAL=1
+config="$MISE_CONFIG_DIR/config.toml"
+
+assert_contains "mise nix store status" "nix.system_store = false"
+assert_contains "MISE_NIX_SYSTEM_STORE=1 mise nix store status" "nix.system_store = true"
+
+if [[ -e /nix ]]; then
+  # A runner with Nix installed: mise must refuse to take over its store.
+  if [[ -e /nix/var/nix/db ]]; then
+    assert_fail_contains "mise nix store setup --dry-run" "Nix installation"
+  fi
+else
+  assert_contains "mise nix store setup --dry-run" "Dry run: nothing was changed."
+  assert_contains "mise nix store setup --dry-run" "then: set nix.system_store = true in $config"
+  assert_contains "mise nix store teardown --dry-run" "Nothing to remove"
+  # Setup never ran, so the setting is unchanged and nothing exists.
+  assert_fail "test -e /nix"
+fi
+assert_fail "grep -q system_store '$config'"
