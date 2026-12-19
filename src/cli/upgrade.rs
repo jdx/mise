@@ -959,15 +959,24 @@ impl Upgrade {
         }
         let mut outdated = std::mem::take(&mut checked.outdated);
         let pin = self.pin || Settings::get().pin;
+        // Groups claim tools by the name the config gives them, so two aliases
+        // of one backend are two tools here too.
         let requirement_only = |o: &OutdatedInfo| {
             self.requirement_only
                 .iter()
-                .any(|tool| backend_args_match(tool.ba.as_ref(), o.tool_version.ba()))
+                .any(|tool| tool.ba.short == o.tool_version.ba().short)
+        };
+        // A tool with several versions gets no requirement written, as below.
+        let writes_requirement = |o: &OutdatedInfo| {
+            o.bump.is_some()
+                && !ts.versions.iter().any(|(ba, tvl)| {
+                    ba.short == o.tool_version.ba().short && tvl.requests.len() > 1
+                })
         };
         // A newer version within the requirement is another group's update,
         // unless the requirement is pinned to it: then it changes too.
         if !pin {
-            outdated.retain(|o| o.bump.is_some() || !requirement_only(o));
+            outdated.retain(|o| writes_requirement(o) || !requirement_only(o));
         }
         // Naming a tool without a version (`mise upgrade node --bump --pin`) pins
         // just that tool; a named version is handled as an explicit bump.
@@ -1065,7 +1074,7 @@ impl Upgrade {
         // the pin changes: one it cannot pin is the other group's.
         if pin {
             outdated.retain(|o| {
-                o.bump.is_some()
+                writes_requirement(o)
                     || !requirement_only(o)
                     || explicit_config_bumps.iter().any(|bump| {
                         backend_args_match(o.tool_version.ba(), bump.request.ba())
