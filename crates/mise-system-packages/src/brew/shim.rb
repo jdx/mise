@@ -1111,7 +1111,9 @@ class Formula
 
     def declared_dependency_names = (@declared_dependency_names ||= [])
     def runtime_dependency_names = (@runtime_dependency_names ||= [])
-    def uses_from_macos(*, **); end
+    def uses_from_macos(spec = nil, **options)
+      depends_on(spec || options) if OS.linux?
+    end
     def keg_only(*); end
     def skip_clean(*paths) = skip_clean_paths.concat(paths.flatten)
     def skip_clean_paths = (@skip_clean_paths ||= [])

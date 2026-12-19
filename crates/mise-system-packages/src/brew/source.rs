@@ -1517,7 +1517,7 @@ end
         mise_util::file::write(&shim, SHIM_RB)?;
         mise_util::file::write(
             &formula_rb,
-            "class Example < Formula\n  option \"with-fancy\"\n  FANCY = build.with?(\"fancy\")\n  def install\n    (prefix/\"fancy\").write(FANCY.to_s)\n  end\nend\n",
+            "class Example < Formula\n  option \"with-fancy\"\n  uses_from_macos \"zlib\" => :recommended\n  FANCY = build.with?(\"fancy\")\n  ZLIB = build.with?(\"zlib\")\n  def install\n    (prefix/\"fancy\").write(FANCY.to_s)\n    (prefix/\"zlib\").write(ZLIB.to_s)\n  end\nend\n",
         )?;
         for (options, expected) in [("", "false"), ("with-fancy", "true")] {
             let output = std::process::Command::new(&ruby)
@@ -1541,6 +1541,10 @@ end
             let got =
                 mise_util::file::read_to_string(tmp.path().join("Cellar/example/1.0.0/fancy"))?;
             assert_eq!(got, expected, "options: {options:?}");
+            // a recommended `uses_from_macos` is default-on on Linux only
+            let zlib =
+                mise_util::file::read_to_string(tmp.path().join("Cellar/example/1.0.0/zlib"))?;
+            assert_eq!(zlib, cfg!(target_os = "linux").to_string());
         }
         Ok(())
     }
