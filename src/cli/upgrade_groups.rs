@@ -528,6 +528,22 @@ struct Context<'a> {
     rebase: Option<&'a super::upgrade_pr::RebaseRequest>,
     /// Set once the pull request to redo is published.
     rebased: std::rc::Rc<std::cell::Cell<bool>>,
+    /// The actions any group here excludes, which no group here updates.
+    excluded_actions: Vec<String>,
+}
+
+/// The actions and reusable workflows that a group taking github-actions
+/// excludes. arbitre stops at a reference it cannot verify, such as one
+/// pinned to a commit no release tag names, so they are left out wherever
+/// actions are listed or planned: an exclusion is how a project gets past one.
+fn excluded_actions(groups: &[(&str, &UpgradePrGroup)]) -> Vec<String> {
+    groups
+        .iter()
+        .filter(|(_, group)| group.providers.contains_key("github-actions"))
+        .flat_map(|(_, group)| &group.exclude_packages)
+        .unique()
+        .cloned()
+        .collect()
 }
 
 /// Runs `mise upgrade --pr` once per group of `declared`.
@@ -620,6 +636,7 @@ async fn run_groups(
         skills_group: None,
         rebase: request,
         rebased: rebased.clone(),
+        excluded_actions: excluded_actions(&here),
     };
     let claims = if here
         .iter()
@@ -773,6 +790,7 @@ async fn universe(groups: &[(&str, &UpgradePrGroup)]) -> Result<(Universe, Vec<S
         universe.tools = tools.into_iter().collect();
         all_tools = every.into_iter().collect();
     }
+    let excluded = excluded_actions(groups);
     let mut referenced: IndexMap<&str, Vec<&UpgradePrGroup>> = IndexMap::new();
     for (_, group) in groups {
         for provider in group.providers.keys() {
@@ -792,7 +810,7 @@ async fn universe(groups: &[(&str, &UpgradePrGroup)]) -> Result<(Universe, Vec<S
             for paths in uses.iter().map(|group| &group.exclude_paths).unique() {
                 let skipped = paths.iter().map(PathBuf::from).collect_vec();
                 let key = Universe::key(provider, paths);
-                match deps_upgrade::group::package_names(provider, &skipped).await {
+                match deps_upgrade::group::package_names(provider, &skipped, &[]).await {
                     Ok(Some(names)) => {
                         universe.excluding.insert(key, names);
                     }
@@ -804,7 +822,7 @@ async fn universe(groups: &[(&str, &UpgradePrGroup)]) -> Result<(Universe, Vec<S
             }
             continue;
         }
-        match deps_upgrade::group::package_names(provider, &[]).await {
+        match deps_upgrade::group::package_names(provider, &[], &excluded).await {
             Ok(names) => {
                 universe.providers.insert(provider.to_string(), names);
             }
@@ -951,7 +969,11 @@ async fn plan_group(
             .or_else(|| ctx.config.minimum_release_age.clone()),
         age_exclude: group.age_exclude.clone(),
         exclude_paths: group.exclude_paths.iter().map(PathBuf::from).collect(),
-        exclude_packages: group.exclude_packages.clone(),
+        exclude_packages: if provider == "github-actions" {
+            ctx.excluded_actions.clone()
+        } else {
+            group.exclude_packages.clone()
+        },
         dry_run: ctx.args.dry_run,
         breaking: separate.then_some(breaking),
     };

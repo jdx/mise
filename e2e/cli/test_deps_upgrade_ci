@@ -30,12 +30,18 @@ if [ -n "${WANT_CONFIG:-}" ]; then
 fi
 if [ -n "${EDIT_POLICY:-}" ]; then echo '# edited' >>"$config"; fi
 case "$*" in
-  *--min-age=7*) ;;
+  *--min-age=7* | *--min-age=0*) ;;
   *) exit 2 ;;
 esac
+# UNVERIFIED names an action arbitre cannot verify, unless it is excluded.
 if [ -n "${UNVERIFIED:-}" ];then
-    echo '[{"kind":"update-unverified","message":"no matching release"}]'
-    exit
+  case "$*" in
+    *"--exclude-action=^${UNVERIFIED}\$"*) ;;
+    *)
+      echo '[{"kind":"update-unverified","message":"no matching release"}]'
+      exit
+      ;;
+  esac
 fi
 sed 's/@v5$/@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v6/; s/@v1.2$/@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb # v1.3/' .github/workflows/ci.yaml >tmp
 mv tmp .github/workflows/ci.yaml
@@ -77,7 +83,18 @@ TOML
 plan="mise upgrade --pr --dry-run --json | jq -r '.[].packages[].name'"
 assert "$plan" "owner/test"
 echo 'exclude_packages = ["owner/test"]' >>mise.toml
-assert "$plan" ""
+assert_empty "$plan"
+# A group's exclusion keeps an action arbitre cannot verify out of the listing
+# that splits actions between groups, and out of every group's update.
+sed 's|^exclude_packages = \["owner/test"\]$|exclude_packages = ["actions/checkout"]|' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+cat >>mise.toml <<'TOML'
+
+[upgrade_prs.groups.owner]
+github-actions = ["owner/*"]
+TOML
+assert_fail_contains "UNVERIFIED=owner/test mise upgrade --pr --dry-run" "no matching release"
+assert "UNVERIFIED=actions/checkout $plan" "owner/test"
 cat >>mise.toml <<'TOML'
 
 [upgrade_prs.groups.tools]
