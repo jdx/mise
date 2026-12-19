@@ -27,7 +27,8 @@ pub(super) fn locked(cache: &Cache, offline: bool) -> Fetches<'_> {
 
 /// Offline fetches with nothing cached, for tests that evaluate nothing
 /// that fetches. Leaked so it can outlive any fixture.
-#[cfg(test)]
+// Only the build and import tests use it, which run on x86_64 Linux.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 pub(super) fn none() -> &'static Fetches<'static> {
     let cache = Box::leak(Box::new(Cache::missing()));
     Box::leak(Box::new(locked(cache, true)))
