@@ -108,47 +108,10 @@ bump = true
 cargo = ["phf", "phf_codegen"]
 bump = true
 
+# Every crate jdx publishes, by the repository its Cargo.toml names.
 [upgrade_prs.groups.cargo-jdx]
-cargo = [
-  "aqua-registry",
-  "asset-picker",
-  "cible",
-  "cible-core",
-  "clap-sort",
-  "clap_usage",
-  "clonedir",
-  "clonedir_lib",
-  "clx",
-  "communique",
-  "deepmerge",
-  "deepmerge-derive",
-  "demand",
-  "ensembler",
-  "entrepot",
-  "expr-lang",
-  "fnox",
-  "fnox-client",
-  "fnox-core",
-  "gabarit",
-  "garni",
-  "hk",
-  "jdx-csv-lint",
-  "jdx-tar",
-  "mise-cache",
-  "nd",
-  "nd_lib",
-  "osv-bloom",
-  "osv-bloom-build",
-  "pitchfork-cli",
-  "pklr",
-  "quick-bool",
-  "rpkl-jdx",
-  "spinners-jdxcode",
-  "tak-cli",
-  "vfox",
-  "wait-for-gh-rate-limit",
-  "xx",
-]
+cargo = ["*"]
+source_urls = ["https://github.com/jdx/*"]
 bump = true
 minimum_release_age = "0s"
 
