@@ -38,7 +38,7 @@ tombi = "latest"
 usage = { version = "latest", minimum_release_age = "0s" }
 wait-for-gh-rate-limit = { version = "latest", minimum_release_age = "0s" }
 sops = "latest"
-node = "24"
+node = "26"
 
 
 [tasks."build:step1"]
