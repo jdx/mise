@@ -1566,7 +1566,8 @@ mod tests {
     #[test]
     fn a_unit_its_exec_condition_skipped_is_not_drift() {
         let request = running_example(
-            "Result=exec-condition\nNeedDaemonReload=no\nConditionResult=yes\n\
+            // systemd 255 also sets `ConditionResult=no` for this
+            "Result=exec-condition\nNeedDaemonReload=no\nConditionResult=no\n\
              ConditionTimestampMonotonic=4826512\nLoadState=loaded\n\
              ActiveState=inactive\nUnitFileState=enabled\n",
         );
