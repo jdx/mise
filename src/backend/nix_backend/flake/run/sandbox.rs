@@ -34,13 +34,15 @@ fn wait(lease: &Lease, spawn: impl FnOnce() -> Result<Child>) -> Result<ExitStat
     // Keep the collection blocker on an uncertain wait, as for host apps.
     let mut delivery = Delivery::new();
     let mut shutdown = None;
-    let status =
-        RunningPidGuard::wait_supervised(&mut child, Duration::from_millis(500), |monitor| {
-            // Include interrupt delivery, escalation and reaping in the CLI's
-            // one second budget. Retries must not extend it.
-            let start = shutdown.get_or_insert_with(Instant::now);
-            interrupt(monitor, &mut delivery, *start + Duration::from_millis(450))
-        })?;
+    // Even at the end of the 500 ms startup window allow 200 ms to clean
+    // up, then 150 ms to reap within the CLI's one second.
+    let windows = (Duration::from_millis(500), Duration::from_millis(200));
+    let status = RunningPidGuard::wait_supervised(&mut child, windows, |monitor| {
+        // Include interrupt delivery, escalation and reaping in the CLI's
+        // one second budget. Retries must not extend it.
+        let start = shutdown.get_or_insert_with(Instant::now);
+        interrupt(monitor, &mut delivery, *start + Duration::from_millis(450))
+    })?;
     // Killing the monitor initiates namespace teardown but does not wait
     // for it. Keep the blocker on uncertainty without changing exit status.
     let pinned = delivery.pinned.take();

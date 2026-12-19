@@ -6,7 +6,7 @@ use eyre::{Result, eyre};
 use mise_pkg_core::PackageEnvironment;
 use std::collections::BTreeSet;
 
-const DISCOVERY_PATHS: [&str; 2] = ["PKG_CONFIG_PATH", "CMAKE_PREFIX_PATH"];
+const DISCOVERY_PATHS: [&str; 3] = mise_pkg_env::VARIABLES;
 
 /// A shim inherits the selected package paths. Record just those managed
 /// values so a nested explicit exec can restore the pristine environment.
@@ -51,7 +51,7 @@ fn discovery_paths(
     };
     // Both launchers inherit the live process env. Reversing __MISE_DIFF
     // only changes the pristine map, so explicitly undo outer discovery paths
-    // even if this child has no packages or contributes only one of the two.
+    // even if this child has no packages or contributes only some of them.
     for key in DISCOVERY_PATHS {
         if !paths.contains_key(key)
             && parent.new.contains_key(key)
@@ -132,6 +132,8 @@ mod tests {
                     "PKG_CONFIG_PATH".into(),
                     format!("{}:/caller/pc", pc.display())
                 ),
+                // Hides the host's .pc files. The caller set no LIBDIR.
+                ("PKG_CONFIG_LIBDIR".into(), pc.display().to_string()),
                 (
                     "CMAKE_PREFIX_PATH".into(),
                     format!("{}:/task/cmake", root.display())
@@ -173,7 +175,10 @@ mod tests {
             )?;
             assert_eq!(
                 paths,
-                EnvMap::from([("PKG_CONFIG_PATH".into(), pc.display().to_string())])
+                EnvMap::from([
+                    ("PKG_CONFIG_PATH".into(), pc.display().to_string()),
+                    ("PKG_CONFIG_LIBDIR".into(), pc.display().to_string()),
+                ])
             );
             assert!(shared.is_empty());
             assert!(remove.contains("CMAKE_PREFIX_PATH"));
