@@ -297,7 +297,7 @@ mod tests {
             fetch(&project, &cache, true)?,
         ] {
             assert_eq!(sources.downloads(), 0);
-            assert_eq!(sources.archives()["tool"], nar);
+            assert_eq!(sources.archives().unwrap()["tool"], nar);
             assert_eq!(sources.git_source_info("tool").unwrap().rev, rev);
         }
         cache.store(
