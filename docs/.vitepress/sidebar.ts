@@ -89,6 +89,10 @@ export const sidebar: SidebarItem[] = [
           },
         ],
       },
+      {
+        text: "Update pull requests (experimental)",
+        link: "/dev-tools/upgrade-prs",
+      },
       { text: "Git provider tokens", link: "/dev-tools/github-tokens" },
       { text: "System installs", link: "/dev-tools/system-installs" },
       { text: "OCI images (experimental)", link: "/dev-tools/mise-oci" },
