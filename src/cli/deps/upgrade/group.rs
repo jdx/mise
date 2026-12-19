@@ -132,15 +132,19 @@ pub(in crate::cli) async fn source_urls(
         return Ok(None);
     }
     let upgrades = discover(Some(provider), None).await?;
-    let manifest = &upgrades.locks[0].manifest;
+    let lock = &upgrades.locks[0];
     let (env, remove) = planning_env().await?;
-    let mut cmd = std::process::Command::new("cargo");
+    // The update itself refuses a manifest that is not its workspace's root,
+    // whose metadata would describe another workspace.
+    let update = lock.workspace_command(&env, &remove)?;
+    let mut cmd = std::process::Command::new(&update.program);
     for key in &remove {
         cmd.env_remove(key);
     }
     // --locked: reading where packages come from must not change Cargo.lock.
     let output = cmd
         .envs(&env)
+        .envs(&update.env)
         .args([
             "metadata",
             "--format-version",
@@ -150,7 +154,7 @@ pub(in crate::cli) async fn source_urls(
             "--all-features",
             "--manifest-path",
         ])
-        .arg(manifest)
+        .arg(&lock.manifest)
         .output()
         .wrap_err("running cargo metadata")?;
     if !output.status.success() {
