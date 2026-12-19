@@ -204,15 +204,23 @@ pub fn status_request_from_config(config: &Config) -> Result<Option<FirewallRequ
     request_from_config(config)
 }
 
-/// Whether an earlier apply left a firewall on record. When no config has a
-/// `[bootstrap.linux.firewall]` section, mise keeps that firewall and its
-/// rules but has no declaration to compare them with.
-pub fn recorded_without_config() -> bool {
-    Path::new(STATE_PATH).exists()
+/// The status row for a firewall an earlier apply left on record, for when
+/// no config has a `[bootstrap.linux.firewall]` section: mise keeps that
+/// firewall and its rules but has no declaration to compare them with.
+pub fn recorded_without_config_plans() -> Vec<ResourcePlan> {
+    if !Path::new(STATE_PATH).exists() {
+        return vec![];
+    }
+    vec![ResourcePlan::new(
+        ResourceId::new("firewall", "linux"),
+        RECORDED_WITHOUT_CONFIG,
+        "not declared",
+        ResourceAction::Noop,
+    )]
 }
 
 /// What status says about a firewall on record that no config declares.
-pub const RECORDED_WITHOUT_CONFIG: &str = "applied by an earlier run and kept on record, but no [bootstrap.linux.firewall] declares it; declare it again to see its rules, or set state = \"absent\" to remove it";
+const RECORDED_WITHOUT_CONFIG: &str = "applied by an earlier run and kept on record, but no [bootstrap.linux.firewall] declares it; declare it again to see its rules, or set state = \"absent\" to remove it";
 
 /// Refuse a declaration that could lock out the SSH session running mise.
 pub fn validate_request(request: &FirewallRequest) -> Result<()> {
@@ -567,6 +575,12 @@ impl FirewallRequest {
         // listed even though no config names it.
         let removes_undeclared = self.exclusive || self.state == FirewallState::Absent;
         let desired = |rule: &FirewallRule| match self.state {
+            // Disabling only drops rules from the record or keeps them there;
+            // removing one takes an enabled apply.
+            FirewallState::Disabled if !removes_undeclared => format!(
+                "kept on record, not enforced while the firewall is disabled; once it is enabled again, remove it with name = \"{}\" and state = \"absent\", or set exclusive = true",
+                rule.name
+            ),
             _ if !removes_undeclared => format!(
                 "kept because the firewall is not exclusive; remove it with name = \"{}\" and state = \"absent\", or set exclusive = true",
                 rule.name
@@ -588,10 +602,11 @@ impl FirewallRequest {
         {
             // The rule comes from the record, so an apply acts on it even
             // when the live firewall cannot be checked against the record:
-            // it applies it again, or removes it.
+            // an enabled apply applies it again, and any apply that removes
+            // undeclared rules removes it. A disabled apply leaves it alone.
             let action = if removes_undeclared {
                 ResourceAction::Remove
-            } else if unknown_rule_state.is_some() {
+            } else if unknown_rule_state.is_some() && self.state == FirewallState::Enabled {
                 ResourceAction::Update
             } else {
                 ResourceAction::Noop
@@ -2998,6 +3013,16 @@ mod tests {
             "{plans:?}"
         );
         assert_eq!(plans[1].action, ResourceAction::Update);
+        // a disabled apply leaves a kept rule alone
+        request.state = FirewallState::Disabled;
+        let row = request.plans().remove(1);
+        assert_eq!(row.action, ResourceAction::Noop);
+        assert!(
+            row.desired.starts_with("kept on record, not enforced"),
+            "{}",
+            row.desired
+        );
+        request.state = FirewallState::Enabled;
         request.exclusive = true;
         assert_eq!(request.plans()[1].action, ResourceAction::Remove);
     }

@@ -74,11 +74,9 @@ pub fn status_request_from_config(config: &Config) -> Result<Option<FirewallRequ
 }
 
 /// Only a Linux firewall is kept on record without a declaration.
-pub fn recorded_without_config() -> bool {
-    false
+pub fn recorded_without_config_plans() -> Vec<ResourcePlan> {
+    vec![]
 }
-
-pub const RECORDED_WITHOUT_CONFIG: &str = "";
 
 pub fn validate_request(request: &FirewallRequest) -> Result<()> {
     match &request.macos {

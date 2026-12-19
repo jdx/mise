@@ -379,16 +379,11 @@ impl BootstrapStatus {
         request: Option<&system::firewall::FirewallRequest>,
         report: &mut BootstrapStatusReport,
     ) {
-        if request.is_none() && system::firewall::recorded_without_config() {
-            report.row(
-                "firewall",
-                "linux",
-                system::firewall::RECORDED_WITHOUT_CONFIG,
-                system::resources::ResourceAction::Noop.to_string(),
-                false,
-            );
-        }
-        let resources = request.map(|request| request.plans()).unwrap_or_default();
+        // without a firewall section, a firewall still on record gets a row
+        let resources = match request {
+            Some(request) => request.plans(),
+            None => system::firewall::recorded_without_config_plans(),
+        };
         for resource in &resources {
             report.row(
                 resource.id.kind.clone(),
