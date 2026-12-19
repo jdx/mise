@@ -16,6 +16,7 @@ other="misesub$$_o"
 
 cleanup_accounts() {
   sudo userdel --remove "$user" >/dev/null 2>&1 || true
+  sudo userdel --remove "$other" >/dev/null 2>&1 || true
   sudo groupdel "$group" >/dev/null 2>&1 || true
   for file in /etc/subuid /etc/subgid; do
     [[ -f $file ]] && sudo sed -i "/^$user:/d; /^$other:/d" "$file"
@@ -65,6 +66,59 @@ assert "$user_action" "unknown"
 assert_contains "mise bootstrap plan" "overlaps $other's range 3910100000-3910100009 in /etc/subgid"
 assert_fail "mise bootstrap accounts apply --yes" "refusing unsafe change"
 assert "grep '^$user:' /etc/subuid" "$user:3910000000:131072"
+
+# A range freed in this run goes to its new owner only on the next run, and
+# the run still applies the removal that frees it.
+sudo sed -i "/^$other:/d" /etc/subgid
+cat <<EOF >mise.toml
+[bootstrap.groups.$group]
+
+[bootstrap.users.$other]
+group = "$group"
+create_home = false
+subuids = { start = 3930000000, count = 10 }
+EOF
+assert_succeed "mise bootstrap accounts apply --yes"
+cat <<EOF >mise.toml
+[bootstrap.groups.$group]
+
+[bootstrap.users.$other]
+state = "absent"
+
+[bootstrap.users.$user]
+group = "$group"
+subuids = { start = 3930000000, count = 10 }
+EOF
+assert_contains "mise bootstrap accounts apply --yes 2>&1" "which this run releases"
+assert_fail "getent passwd $other"
+assert "grep '^$user:' /etc/subuid" "$user:3910000000:131072"
+assert_succeed "mise bootstrap accounts apply --yes"
+assert "grep '^$user:' /etc/subuid" "$user:3930000000:10"
+
+# A user declared after one that useradd gives a default range still gets its
+# own, even when that default would have been the same range: users with
+# sub-IDs are created first.
+sudo userdel "$user"
+lowest_free() {
+  sort -t: -k2,2n "$1" | awk -F: -v cur=100000 '$2 + $3 > cur { if ($2 - cur >= 65536) exit; cur = $2 + $3 } END { print cur }'
+}
+cat <<EOF >mise.toml
+[bootstrap.groups.$group]
+
+[bootstrap.users.$other]
+group = "$group"
+create_home = false
+
+[bootstrap.users.$user]
+group = "$group"
+create_home = false
+subuids = { start = $(lowest_free /etc/subuid), count = 65536 }
+subgids = { start = $(lowest_free /etc/subgid), count = 65536 }
+EOF
+assert_succeed "mise bootstrap accounts apply --yes"
+assert "grep -c '^$user:' /etc/subuid" "1"
+assert_succeed "grep -q '^$other:' /etc/subuid"
+sudo userdel "$other"
 
 # Two declared users cannot share a range.
 cat <<EOF >mise.toml

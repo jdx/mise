@@ -41,8 +41,9 @@ impl Platform {
 /// Home directory of a macOS user that declares none, as for Apple's own
 /// service accounts.
 const MACOS_NO_HOME: &str = "/var/empty";
-/// Held by the privileged helper while it checks and writes macOS accounts.
-const MACOS_ACCOUNTS_LOCK: &str = "/var/run/mise-bootstrap-accounts.lock";
+/// Held by the privileged helper while it checks and writes macOS accounts,
+/// or Linux sub-ID ranges.
+const ACCOUNTS_LOCK: &str = "/var/run/mise-bootstrap-accounts.lock";
 
 #[derive(Clone, Debug)]
 pub struct GroupRequest {
@@ -304,7 +305,41 @@ pub fn requests_from_config(config: &Config) -> Result<AccountRequests> {
         .collect::<Result<Vec<_>>>()?;
     validate_requests(&groups, &users)?;
     resolve_primary_gids(&groups, &mut users)?;
+    mark_released_subordinate_ids(&mut users);
     Ok(AccountRequests { groups, users })
+}
+
+/// Note sub-ID conflicts with another declared user that this run removes,
+/// or moves to a range of the same kind that no longer overlaps.
+fn mark_released_subordinate_ids(users: &mut [UserRequest]) {
+    let releases =
+        |owner: &str, kind: subordinate_ids::Kind, range: IdRange, users: &[UserRequest]| {
+            users.iter().any(|user| {
+                user.name == owner
+                    && (user.state == AccountState::Absent
+                        || user.subordinate_ids.iter().any(|declared| {
+                            declared.kind == kind && !declared.desired.overlaps(range)
+                        }))
+            })
+        };
+    let released = users
+        .iter()
+        .map(|user| {
+            user.subordinate_ids
+                .iter()
+                .map(|declared| {
+                    declared.inspection.conflict.as_ref().is_some_and(|entry| {
+                        releases(&entry.owner, declared.kind, entry.range, users)
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    for (user, released) in users.iter_mut().zip(released) {
+        for (declared, released) in user.subordinate_ids.iter_mut().zip(released) {
+            declared.inspection.conflict_released = released;
+        }
+    }
 }
 
 fn resolve_primary_gids(groups: &[GroupRequest], users: &mut [UserRequest]) -> Result<()> {
@@ -625,10 +660,13 @@ impl UserRequest {
             Platform::Linux => !config.system,
             Platform::Macos => config.home.is_some(),
         });
-        let uid = match &inspection {
-            UserInspection::Present { uid, .. } => Some(*uid),
-            _ => None,
-        };
+        // Lines that name the current or the declared UID count as the
+        // user's; they differ before a renumbering.
+        let mut uids = vec![];
+        if let UserInspection::Present { uid, .. } = &inspection {
+            uids.push(*uid);
+        }
+        uids.extend(config.uid.filter(|uid| !uids.contains(uid)));
         let mut declared_ids = vec![];
         for (kind, range) in [
             (subordinate_ids::Kind::Uid, config.subuids),
@@ -644,7 +682,7 @@ impl UserRequest {
                 inspection: subordinate_ids::Inspection::new(
                     &subordinate_ids::read(kind)?,
                     &name,
-                    uid,
+                    &uids,
                     desired,
                 ),
             });
@@ -833,21 +871,52 @@ impl UserRequest {
         }
     }
 
-    /// Declared sub-ID ranges that overlap another owner's, joined for a
-    /// plan.
+    /// Why declared sub-ID ranges cannot be applied, joined for a plan.
     fn subordinate_id_conflicts(&self) -> Option<String> {
+        let renumbering = self.renumbering();
         let conflicts = self
             .subordinate_ids
             .iter()
-            .filter_map(subordinate_ids::Declared::conflict)
+            .filter_map(|declared| declared.blocker(renumbering))
             .collect::<Vec<_>>();
         (!conflicts.is_empty()).then(|| conflicts.join("; "))
+    }
+
+    /// Whether the only thing that stops this user is a sub-ID range that
+    /// this run frees. Apply skips such a user rather than failing, so the
+    /// removal or move that frees the range still happens.
+    fn waits_for_released_subordinate_ids(&self) -> bool {
+        let renumbering = self.renumbering();
+        let blocked = self
+            .subordinate_ids
+            .iter()
+            .filter(|declared| declared.blocker(renumbering).is_some())
+            .collect::<Vec<_>>();
+        if blocked.is_empty()
+            || !blocked.iter().all(|declared| {
+                declared.inspection.conflict.is_some() && declared.inspection.conflict_released
+            })
+        {
+            return false;
+        }
+        // Nothing but the sub-IDs may make the user unknown.
+        let mut without = self.clone();
+        without.subordinate_ids.clear();
+        without.plan().action != ResourceAction::Unknown
+    }
+
+    /// Whether an update changes the UID of an existing user.
+    fn renumbering(&self) -> bool {
+        match &self.inspection {
+            UserInspection::Present { uid, .. } => self.uid.is_some_and(|desired| desired != *uid),
+            _ => false,
+        }
     }
 
     /// Whether applying replaces sub-ID ranges an existing user already has.
     /// Rootless container storage made under the old ranges keeps them until
     /// `podman system migrate`, which mise leaves to the user.
-    pub fn replaces_subordinate_ids(&self) -> bool {
+    fn replaces_subordinate_ids(&self) -> bool {
         matches!(self.inspection, UserInspection::Present { .. })
             && self
                 .subordinate_ids
@@ -1313,11 +1382,24 @@ pub fn apply(requests: &AccountRequests, dry_run: bool, yes: bool) -> Result<boo
             &mut unknown,
         )?;
     }
-    for user in requests
+    // Users that declare sub-IDs go first: `useradd` gives every other new
+    // user a default range from the free space, which could otherwise take a
+    // range declared for a user created later in this run.
+    let mut present = requests
         .users
         .iter()
         .filter(|user| user.state == AccountState::Present)
-    {
+        .collect::<Vec<_>>();
+    present.sort_by_key(|user| user.subordinate_ids.is_empty());
+    for user in present {
+        if user.waits_for_released_subordinate_ids() {
+            let plan = user.plan();
+            warn!(
+                "accounts: not changing {} this run: {}",
+                plan.id, plan.current
+            );
+            continue;
+        }
         collect_action(
             user.plan(),
             || user.action(),
@@ -1397,16 +1479,6 @@ pub fn apply(requests: &AccountRequests, dry_run: bool, yes: bool) -> Result<boo
         &input,
     )?;
     info!("accounts: applied changes");
-    for user in requests
-        .users
-        .iter()
-        .filter(|user| user.replaces_subordinate_ids())
-    {
-        warn!(
-            "user {name}'s sub-UIDs or sub-GIDs changed; rootless container storage made under the old ranges needs `podman system migrate` as {name}, and images or containers may need `podman system reset`",
-            name = user.name
-        );
-    }
     Ok(true)
 }
 
@@ -1436,12 +1508,17 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
         bail!("account plan is for {:?}, not this host", plan.platform);
     }
     // Hold a lock while checking and writing, so two runs of mise cannot both
-    // see an ID as free and then both write it.
-    let _lock = match plan.platform {
-        Platform::Macos => {
-            Some(mise_util::lock_file::LockFile::at(Path::new(MACOS_ACCOUNTS_LOCK)).lock()?)
-        }
-        Platform::Linux => None,
+    // see an ID as free and then both write it. On Linux, shadow-utils guards
+    // UIDs and GIDs itself, but not a sub-ID range between mise's overlap
+    // check and its usermod call.
+    let locks = match plan.platform {
+        Platform::Macos => true,
+        Platform::Linux => plan.actions.iter().any(AccountAction::sets_subordinate_ids),
+    };
+    let _lock = if locks {
+        Some(mise_util::lock_file::LockFile::at(Path::new(ACCOUNTS_LOCK)).lock()?)
+    } else {
+        None
     };
     let result = plan
         .actions
@@ -1494,6 +1571,18 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
 }
 
 impl AccountAction {
+    fn sets_subordinate_ids(&self) -> bool {
+        match self {
+            Self::CreateUser {
+                subordinate_ids, ..
+            }
+            | Self::UpdateUser {
+                subordinate_ids, ..
+            } => !subordinate_ids.is_empty(),
+            _ => false,
+        }
+    }
+
     fn description(&self) -> String {
         match self {
             Self::CreateGroup { name, .. } => format!("create group {name}"),
@@ -1560,9 +1649,14 @@ impl AccountAction {
                 create_home,
                 primary_gid: _,
                 hidden: _,
-                subordinate_ids: _,
+                subordinate_ids,
             } => {
                 let mut args = vec![];
+                // Skip useradd's default range of each declared kind; the
+                // step after this one adds the declared range instead.
+                for (kind, _) in subordinate_ids {
+                    args.extend(["-K".to_string(), format!("{}=0", kind.useradd_count_key())]);
+                }
                 if system {
                     args.push("--system".to_string());
                 }
@@ -2248,7 +2342,7 @@ mod tests {
             inspection: subordinate_ids::Inspection::new(
                 &subordinate_ids::parse(subuid),
                 "example",
-                Some(1500),
+                &[1500],
                 RANGE,
             ),
         }];
@@ -2817,7 +2911,7 @@ mod tests {
         // A second range is drift too, and a missing one needs no migrate.
         let extra = user_with_subuids(
             present_user(1500, &[]),
-            "example:1000000:2097152\n1500:5000000:10\n",
+            "example:1000000:2097152\nexample:5000000:10\n",
         );
         assert_eq!(extra.plan().action, ResourceAction::Update);
         let none = user_with_subuids(present_user(1500, &[]), "");
@@ -2856,7 +2950,14 @@ mod tests {
             vec![
                 run(
                     "useradd",
-                    &["--gid", "example", "--no-create-home", "example"]
+                    &[
+                        "-K",
+                        "SUB_UID_COUNT=0",
+                        "--gid",
+                        "example",
+                        "--no-create-home",
+                        "example"
+                    ]
                 ),
                 AccountStep::SubordinateIds {
                     user: "example".to_string(),
@@ -2879,6 +2980,45 @@ mod tests {
         // A user without sub-IDs gets only its command.
         let plain = user(Platform::Linux, UserInspection::Missing);
         assert_eq!(plain.action().unwrap().unwrap().linux_steps().len(), 1);
+    }
+
+    #[test]
+    fn a_range_this_run_releases_waits_for_the_next_run() {
+        let mut claimant = user_with_subuids(present_user(1500, &[]), "old:1000000:65536\n");
+        let mut old = UserRequest::absent("old");
+        let mut users = vec![claimant.clone(), old.clone()];
+        mark_released_subordinate_ids(&mut users);
+        claimant = users[0].clone();
+        let plan = claimant.plan();
+        assert_eq!(plan.action, ResourceAction::Unknown, "{plan:?}");
+        assert!(
+            plan.current.ends_with(
+                "overlaps old's range 1000000-1065535 in /etc/subuid, which this run releases; apply again once old's containers no longer use it"
+            ),
+            "{plan:?}"
+        );
+        assert!(claimant.waits_for_released_subordinate_ids());
+
+        // A present owner that keeps an overlapping range releases nothing.
+        old.state = AccountState::Present;
+        let mut users = vec![
+            user_with_subuids(present_user(1500, &[]), "old:1000000:65536\n"),
+            old,
+        ];
+        mark_released_subordinate_ids(&mut users);
+        assert!(!users[0].waits_for_released_subordinate_ids());
+        assert_eq!(users[0].plan().action, ResourceAction::Unknown);
+    }
+
+    #[test]
+    fn renumbering_is_blocked_by_a_numeric_line() {
+        let mut request = user_with_subuids(present_user(1500, &[]), "1500:1000000:2097152\n");
+        assert_eq!(request.plan().action, ResourceAction::Noop);
+        request.uid = Some(1600);
+        let plan = request.plan();
+        assert_eq!(plan.action, ResourceAction::Unknown, "{plan:?}");
+        assert!(plan.current.contains("for UID 1500 by number"), "{plan:?}");
+        assert!(!request.waits_for_released_subordinate_ids());
     }
 
     #[test]

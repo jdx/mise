@@ -39,6 +39,15 @@ impl Kind {
         }
     }
 
+    /// The login.defs key for the size of the range `useradd` gives a new
+    /// user, which `useradd -K KEY=0` turns off.
+    pub fn useradd_count_key(self) -> &'static str {
+        match self {
+            Self::Uid => "SUB_UID_COUNT",
+            Self::Gid => "SUB_GID_COUNT",
+        }
+    }
+
     fn del_flag(self) -> &'static str {
         match self {
             Self::Uid => "--del-subuids",
@@ -149,26 +158,43 @@ pub fn read(kind: Kind) -> Result<Vec<Entry>> {
 /// What a file holds for one user, measured against the range declared for it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Inspection {
-    /// The user's ranges, in file order: lines that name the user or its UID.
+    /// The user's ranges, in file order: lines that name the user or one of
+    /// its UIDs.
     pub own: Vec<IdRange>,
+    /// The lines among those that name a UID rather than the user. newuidmap
+    /// honors them, but `usermod` edits only lines that name the user.
+    pub numeric: Vec<Entry>,
     /// The first line of another owner whose range overlaps the declared one.
     pub conflict: Option<Entry>,
+    /// Whether this run frees `conflict`, by removing its owner or moving
+    /// it to another range. Planning sets it; the file cannot tell.
+    pub conflict_released: bool,
 }
 
 impl Inspection {
-    pub fn new(entries: &[Entry], user: &str, uid: Option<u32>, desired: IdRange) -> Self {
-        let uid = uid.map(|uid| uid.to_string());
-        let is_own = |entry: &Entry| entry.owner == user || Some(&entry.owner) == uid.as_ref();
+    /// `uids` are the numbers whose lines count as the user's: its current
+    /// UID and the one it declares, which can differ before a renumbering or
+    /// for a user still to be created.
+    pub fn new(entries: &[Entry], user: &str, uids: &[u32], desired: IdRange) -> Self {
+        let uids = uids.iter().map(u32::to_string).collect::<Vec<_>>();
+        let is_numeric = |entry: &Entry| uids.contains(&entry.owner);
+        let is_own = |entry: &Entry| entry.owner == user || is_numeric(entry);
         Self {
             own: entries
                 .iter()
                 .filter(|entry| is_own(entry))
                 .map(|entry| entry.range)
                 .collect(),
+            numeric: entries
+                .iter()
+                .filter(|entry| is_numeric(entry))
+                .cloned()
+                .collect(),
             conflict: entries
                 .iter()
                 .find(|entry| !is_own(entry) && entry.range.overlaps(desired))
                 .cloned(),
+            conflict_released: false,
         }
     }
 
@@ -205,16 +231,43 @@ impl Declared {
         self.inspection.converged(self.desired)
     }
 
-    /// Why mise must not apply this range, for a plan's `current`.
-    pub fn conflict(&self) -> Option<String> {
-        let entry = self.inspection.conflict.as_ref()?;
+    /// Why mise must not apply this range, for a plan's `current`: another
+    /// owner's line overlaps it, or a line that names one of the user's UIDs
+    /// by number would have to go, which `usermod` cannot do. `renumbering`
+    /// says the user's UID is about to change, which would orphan such a
+    /// line even when the range is right.
+    pub fn blocker(&self, renumbering: bool) -> Option<String> {
+        let path = self.kind.path().display();
+        if let Some(entry) = &self.inspection.conflict {
+            let owner = if entry.owner.parse::<u32>().is_ok() {
+                format!("UID {}", entry.owner)
+            } else {
+                entry.owner.clone()
+            };
+            // mise does not hand a range to a new owner in the run that
+            // frees it: the old owner's containers keep using it until
+            // `podman system migrate`.
+            let released = if self.inspection.conflict_released {
+                format!(
+                    ", which this run releases; apply again once {owner}'s containers no longer use it"
+                )
+            } else {
+                String::new()
+            };
+            return Some(format!(
+                "{} {} overlaps {owner}'s range {} in {path}{released}",
+                self.kind.key(),
+                self.desired,
+                entry.range,
+            ));
+        }
+        let entry = self.inspection.numeric.first()?;
+        if self.converged() && !renumbering {
+            return None;
+        }
         Some(format!(
-            "{} {} overlaps {}'s range {} in {}",
-            self.kind.key(),
-            self.desired,
-            entry.owner,
-            entry.range,
-            self.kind.path().display()
+            "{path} lists range {} for UID {} by number, which usermod cannot remove; delete that line by hand",
+            entry.range, entry.owner
         ))
     }
 }
@@ -282,14 +335,14 @@ pub fn apply(
     for (kind, range) in desired {
         // usermod refuses -v and -V when the file is missing.
         create_if_missing(kind.path())?;
-        let inspection = Inspection::new(&read(*kind)?, user, Some(uid), *range);
+        let inspection = Inspection::new(&read(*kind)?, user, &[uid], *range);
         let declared = Declared {
             kind: *kind,
             desired: *range,
             inspection,
         };
-        if let Some(conflict) = declared.conflict() {
-            bail!("refusing to give user {user} {conflict}");
+        if let Some(blocker) = declared.blocker(false) {
+            bail!("refusing to change user {user}'s sub-IDs: {blocker}");
         }
         inspections.push(declared);
     }
@@ -300,14 +353,32 @@ pub fn apply(
     for args in usermod_calls(user, &changes) {
         run_usermod(&args)?;
     }
+    // Warn here rather than after the whole plan, so a later action that
+    // fails cannot swallow it: the next run sees the range in place and has
+    // nothing left to say.
+    if inspections
+        .iter()
+        .any(|declared| !declared.converged() && !declared.inspection.own.is_empty())
+    {
+        warn!(
+            "user {user}'s sub-UIDs or sub-GIDs changed; rootless container storage made under the old ranges needs `podman system migrate` as {user}, and images or containers may need `podman system reset`"
+        );
+    }
     for (kind, range) in desired {
-        let inspection = Inspection::new(&read(*kind)?, user, Some(uid), *range);
-        if !inspection.converged(*range) {
+        let declared = Declared {
+            kind: *kind,
+            desired: *range,
+            inspection: Inspection::new(&read(*kind)?, user, &[uid], *range),
+        };
+        if !declared.converged() {
             bail!(
-                "{} lists {} for user {user} after usermod, not only {range}; entries that name UID {uid} rather than {user} must be removed by hand",
+                "{} lists {} for user {user} after usermod, not only {range}",
                 kind.path().display(),
-                inspection.describe()
+                declared.inspection.describe()
             );
+        }
+        if let Some(blocker) = declared.blocker(false) {
+            bail!("after usermod, user {user}'s {blocker}");
         }
     }
     Ok(())
@@ -374,7 +445,7 @@ mod tests {
     fn inspection_finds_own_ranges_by_name_or_uid() {
         let entries = parse("e2e:100000:65536\nalice:200000:65536\n1001:300000:10\n");
         let desired = range(1000000, 2097152);
-        let inspection = Inspection::new(&entries, "e2e", Some(1001), desired);
+        let inspection = Inspection::new(&entries, "e2e", &[1001], desired);
         assert_eq!(
             inspection.own,
             vec![range(100000, 65536), range(300000, 10)]
@@ -387,16 +458,16 @@ mod tests {
     #[test]
     fn only_the_declared_range_alone_is_converged() {
         let desired = range(1000000, 2097152);
-        let alone = Inspection::new(&parse("e2e:1000000:2097152\n"), "e2e", None, desired);
+        let alone = Inspection::new(&parse("e2e:1000000:2097152\n"), "e2e", &[], desired);
         assert!(alone.converged(desired));
         let with_another = Inspection::new(
             &parse("e2e:100000:65536\ne2e:1000000:2097152\n"),
             "e2e",
-            None,
+            &[],
             desired,
         );
         assert!(!with_another.converged(desired));
-        let none = Inspection::new(&[], "e2e", None, desired);
+        let none = Inspection::new(&[], "e2e", &[], desired);
         assert!(!none.converged(desired));
         assert_eq!(none.describe(), "none");
     }
@@ -404,7 +475,7 @@ mod tests {
     #[test]
     fn another_owners_overlapping_range_is_a_conflict() {
         let entries = parse("alice:100000:65536\nbob:3097151:1\n");
-        let inspection = Inspection::new(&entries, "e2e", None, range(1000000, 2097152));
+        let inspection = Inspection::new(&entries, "e2e", &[], range(1000000, 2097152));
         assert_eq!(
             inspection.conflict,
             Some(Entry {
@@ -418,17 +489,46 @@ mod tests {
             inspection,
         };
         assert_eq!(
-            declared.conflict().unwrap(),
+            declared.blocker(false).unwrap(),
             "subgids 1000000-3097151 overlaps bob's range 3097151-3097151 in /etc/subgid"
         );
         // Ranges that only touch do not overlap.
         let touching = Inspection::new(
             &parse("alice:999999:1\nbob:3097152:10\n"),
             "e2e",
-            None,
+            &[],
             range(1000000, 2097152),
         );
         assert_eq!(touching.conflict, None);
+    }
+
+    #[test]
+    fn numeric_lines_block_changes_usermod_cannot_make() {
+        let desired = range(1000000, 2097152);
+        let declared = |file: &str| Declared {
+            kind: Kind::Uid,
+            desired,
+            inspection: Inspection::new(&parse(file), "e2e", &[1500, 1600], desired),
+        };
+        // A numeric line for the declared UID is the user's, not another
+        // owner's; it blocks a change but not a range that is already right.
+        let stale = declared("1600:1000000:65536\n");
+        assert_eq!(stale.inspection.conflict, None);
+        assert_eq!(
+            stale.blocker(false).unwrap(),
+            "/etc/subuid lists range 1000000-1065535 for UID 1600 by number, which usermod cannot remove; delete that line by hand"
+        );
+        let right = declared("1500:1000000:2097152\n");
+        assert!(right.converged());
+        assert_eq!(right.blocker(false), None);
+        // Renumbering would leave the line behind for the old UID.
+        assert!(right.blocker(true).is_some());
+        // Another UID's line is another owner, named as a UID.
+        let other = declared("1700:1000000:10\n");
+        assert_eq!(
+            other.blocker(false).unwrap(),
+            "subuids 1000000-3097151 overlaps UID 1700's range 1000000-1000009 in /etc/subuid"
+        );
     }
 
     #[test]
@@ -438,7 +538,7 @@ mod tests {
         let extra = Inspection::new(
             &parse("e2e:100000:65536\ne2e:1000000:2097152\n"),
             "e2e",
-            None,
+            &[],
             desired,
         );
         assert_eq!(
@@ -450,10 +550,10 @@ mod tests {
         let uids = Inspection::new(
             &parse("e2e:1000000:65536\ne2e:1000000:2097152\n"),
             "e2e",
-            None,
+            &[],
             desired,
         );
-        let gids = Inspection::new(&parse("e2e:1000000:2097152\n"), "e2e", None, desired);
+        let gids = Inspection::new(&parse("e2e:1000000:2097152\n"), "e2e", &[], desired);
         let fresh = Inspection::default();
         assert_eq!(
             usermod_calls(

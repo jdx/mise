@@ -99,23 +99,34 @@ subgids = { start = 1000000, count = 2097152 }
 ```
 
 - The declared range becomes the user's only range in that file. mise removes
-  the user's other lines, including the range `useradd` just gave a new user,
-  because the kernel refuses a container ID map that spans two ranges.
+  the user's other lines, because the kernel refuses a container ID map that
+  spans two ranges. A new user gets no default range from `useradd` for a kind
+  it declares, and users that declare ranges are created before the others, so
+  another new user's default range cannot take a declared one.
 - A range that overlaps another user's line in the file is reported as
   `unknown`, and apply fails. Two declared users cannot have overlapping ranges
   of the same kind.
+- A range that the same run frees, by removing its owner or moving it to
+  another range, is not handed to its new owner in that run: the old owner's
+  containers keep using it until they are migrated. Apply skips the new owner
+  with a warning and still applies the removal or move; the next run gives it
+  the range.
 - mise changes the files only through `usermod --del-subuids`, `--add-subuids`,
   `--del-subgids`, and `--add-subgids`, which lock them and rewrite them
-  atomically. It checks again right before writing that no other user holds the
-  range. Lines that name the user's numeric UID rather than its name are counted
-  as the user's, but `usermod` cannot delete them; apply then fails, naming
-  them.
+  atomically. Two runs of mise never change ranges at the same time, and right
+  before writing mise checks again that no other user holds the range.
+- A line that names the user's UID by number rather than its name counts as the
+  user's, but `usermod` cannot delete it. When such a line would have to go, or
+  the user's `uid` is about to change, the user is reported as `unknown` until
+  you delete the line by hand.
 - `mise bootstrap status` and `mise bootstrap plan` show the user's current
   ranges next to the declared ones.
 - Podman keeps the ID mapping it started with. After mise changes the range of
-  a user that already had one, the plan and apply say so: run
-  `podman system migrate` as that user, and `podman system reset` if its
-  existing images or containers no longer start. mise runs neither.
+  a user that already had one, the plan and apply say so, even when a later
+  account change fails: run `podman system migrate` as that user, and
+  `podman system reset` if its existing images or containers no longer start.
+  mise runs neither. Before giving a user's old range to another user, make
+  sure the old owner's containers have been migrated.
 
 `subuids` and `subgids` work only on Linux; on macOS they fail.
 
