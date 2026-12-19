@@ -190,6 +190,14 @@ fn run_credential_command(provider: &str, cmd: &str, host: &str) -> (Option<Stri
 /// the same entry, from ever being sent.
 const HELPER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How long to wait, once a helper has exited, for the end of its output, which a process it
+/// started can hold open. Short in tests, which hold a pipe on purpose.
+const PIPE_GRACE: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(200)
+} else {
+    std::time::Duration::from_secs(2)
+};
+
 /// Why a helper gave no output.
 #[derive(Debug, PartialEq)]
 enum HelperStop {
@@ -241,11 +249,14 @@ fn run_with_deadline(
         let writer = shared.clone();
         std::thread::spawn(move || {
             let mut chunk = [0u8; 4096];
-            while let Ok(n) = pipe.read(&mut chunk) {
-                if n == 0 {
-                    break;
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => writer.0.lock().unwrap().extend_from_slice(&chunk[..n]),
+                    // A signal is not the end of the output.
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
                 }
-                writer.0.lock().unwrap().extend_from_slice(&chunk[..n]);
             }
             writer.1.store(true, std::sync::atomic::Ordering::SeqCst);
         });
@@ -278,11 +289,11 @@ fn run_with_deadline(
     };
     // A helper's own child can hold the pipe open after the helper exits: wait a moment for
     // the end of the output, then take what has arrived.
+    let until = std::time::Instant::now() + PIPE_GRACE;
     let collect = |drained: Option<Drained>| {
         let Some(drained) = drained else {
             return vec![];
         };
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while !drained.1.load(std::sync::atomic::Ordering::SeqCst)
             && std::time::Instant::now() < until
         {
@@ -678,22 +689,27 @@ mod tests {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         assert!(
-            output_with_deadline(command, None, std::time::Duration::from_millis(500)).is_none()
+            output_with_deadline(command, None, std::time::Duration::from_millis(300)).is_none()
         );
-        let pid: i32 = std::fs::read_to_string(&pidfile)
+        let pid = std::fs::read_to_string(&pidfile)
             .unwrap()
             .trim()
-            .parse()
-            .unwrap();
-        let pid = nix::unistd::Pid::from_raw(pid);
+            .to_string();
+        // A killed process that nothing has reaped yet is a zombie: gone, as far as this goes.
+        let running = || {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid])
+                .output()
+                .unwrap();
+            let state = String::from_utf8_lossy(&out.stdout);
+            let state = state.trim();
+            !state.is_empty() && !state.starts_with('Z')
+        };
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while nix::sys::signal::kill(pid, None).is_ok() && std::time::Instant::now() < until {
+        while running() && std::time::Instant::now() < until {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        assert!(
-            nix::sys::signal::kill(pid, None).is_err(),
-            "the helper's own child outlived it"
-        );
+        assert!(!running(), "the helper's own child outlived it");
 
         let mut command = std::process::Command::new("sh");
         command
