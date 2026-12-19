@@ -100,8 +100,8 @@ pub(super) struct Develop {
     /// root go.sum to proxy.golang.org, including go.mod-only entries.
     /// Only versions a missing shell input needs are downloaded. Never use
     /// this for private modules. First review every line of go.sum in the
-    /// selected flake root. From that directory, run sha256sum go.sum and
-    /// supply its 64 hex digits. Repeat that reviewed digest offline. Do not
+    /// selected flake root. From that directory, run sha256sum go.sum (on
+    /// macOS, shasum -a 256 go.sum) and supply its 64 hex digits. Repeat that reviewed digest offline. Do not
     /// compute it inline or combine it with --public-go-module
     #[usage(long, value_name = "SHA256", conflicts = ["no_build", "public_go_module"], var_max = 1)]
     public_go_sum: Vec<String>,

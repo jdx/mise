@@ -67,7 +67,8 @@ pub(super) struct Approvals {
     /// the snapshot's root go.sum to proxy.golang.org, including go.mod-only
     /// entries. Never use this for private modules. First review every line
     /// of go.sum in the selected flake root. From that directory, run
-    /// sha256sum go.sum and supply its 64 hex digits.
+    /// sha256sum go.sum (on macOS, shasum -a 256 go.sum) and supply its
+    /// 64 hex digits.
     /// Repeat that reviewed digest offline. Do not compute it inline or
     /// combine it with --public-go-module.
     #[usage(long, value_name = "SHA256", requires = "go_vendor", var_max = 1)]
