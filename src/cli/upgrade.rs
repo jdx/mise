@@ -354,7 +354,6 @@ pub(super) struct GroupUpgrade {
     /// The tools an earlier group without bump also takes, which this one
     /// upgrades only when it changes their requirement.
     pub requirement_only: Vec<ToolArg>,
-    pub minimum_release_age: Option<String>,
     /// Whether the group also moves `[skills]`.
     pub skills: bool,
     /// `--jobs` and `--raw` from the command line.
@@ -563,7 +562,6 @@ impl Upgrade {
             bump: group.bump,
             pin: group.pin,
             requirement_only: group.requirement_only,
-            minimum_release_age: group.minimum_release_age,
             skip_skills: !group.skills,
             jobs: group.jobs,
             raw: group.raw,
