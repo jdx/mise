@@ -1,6 +1,8 @@
 use super::super::generation::{Entry, OFFLINE_MISS};
 use super::super::runtime::Lease;
-use super::{Local, go, output};
+#[cfg(target_os = "linux")]
+use super::go;
+use super::{Local, output};
 use eyre::{Result, WrapErr, ensure, eyre};
 use mise_pkg::nix::{Client, Report};
 #[cfg(target_os = "linux")]
