@@ -310,6 +310,8 @@ assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "someone's commit"
 cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
 [tasks.close]
 run = "python3 \"$PWD/../close.py\""
+[tasks.edit]
+run = "python3 \"$PWD/../edit.py\""
 EOF
 cat >../close.py <<EOF
 import json, sys, urllib.request
@@ -318,12 +320,19 @@ state = sys.argv[1] if len(sys.argv) > 1 else "closed"
 req = urllib.request.Request(url, json.dumps({"state": state}).encode(), method="PATCH")
 urllib.request.urlopen(req)
 EOF
+cat >../edit.py <<EOF
+import json, sys, urllib.request
+url = "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/pulls/1"
+body = json.load(urllib.request.urlopen(url))["body"] + "\\nedited during the run"
+req = urllib.request.Request(url, json.dumps({"body": body}).encode(), method="PATCH")
+urllib.request.urlopen(req)
+sys.exit(1)
+EOF
 tick 1
 assert_fail_contains "mise upgrade --bump --pr --pr-verify close --pr-rebase 1" "pull request #1 is no longer the open pull request of mise/upgrade"
 assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "someone's commit"
 assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '- [ ] <!-- mise rebase -->'
 python3 ../close.py open
-rm "$MISE_CONFIG_DIR/config.toml"
 # ...and a ticked box replaces those commits with mise's, from the latest main.
 # The new description has the box unticked.
 tick 1
@@ -333,6 +342,20 @@ assert "git -C $REMOTE rev-parse mise/upgrade^" "$(git rev-parse HEAD)"
 assert_contains "git -C $REMOTE show mise/upgrade:mise.toml" 'dummy = "2.0.0"'
 assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '"title": '
 assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '- [ ] <!-- mise rebase -->'
+# With mise's commit on the branch, a pull request that closes during the run
+# is not rebased either, and none is opened in its place.
+posts_before=$(grep -c '"POST"' "$API_LOG")
+tick 1
+assert_fail_contains "mise upgrade --bump --pr --pr-verify close --pr-rebase 1" "pull request #1 is no longer the open pull request of mise/upgrade"
+assert "grep -c '\"POST\"' $API_LOG" "$posts_before"
+python3 ../close.py open
+# A failed run leaves the box alone when the description changed meanwhile:
+# the box there may answer a later request.
+tick 1
+assert_fail "mise upgrade --bump --pr --pr-verify edit --pr-rebase 1"
+assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" 'edited during the run'
+assert_contains "grep '\"PATCH\"' $API_LOG | tail -1" '- [x] <!-- mise rebase -->'
+rm "$MISE_CONFIG_DIR/config.toml"
 # A rebase that fails unticks the box too, so ticking it again retries.
 tick 1
 assert_fail_contains "mise upgrade --bump --pr --pr-verify fail --pr-rebase 1" "no pull request was opened"
