@@ -414,6 +414,26 @@ fn takes_value(flags: &[&usage::SpecFlag], word: &str) -> bool {
     false
 }
 
+/// Whether the short cluster `word` (`-g`, `-qg`) holds `--global`. Scanning stops at the
+/// first flag that takes a value, since the rest of the word is that value.
+fn short_bundle_has_global(flags: &[&usage::SpecFlag], word: &str) -> bool {
+    let Some(cluster) = word.strip_prefix('-').filter(|c| !c.starts_with('-')) else {
+        return false;
+    };
+    // `-g` counts only when the whole cluster parses, as it does for the command.
+    let mut global = false;
+    for c in cluster.chars() {
+        let Some(flag) = flags.iter().find(|f| f.short.contains(&c)) else {
+            return false;
+        };
+        global |= flag.long.iter().any(|l| l == "global");
+        if flag.arg.is_some() {
+            break;
+        }
+    }
+    global
+}
+
 /// The next command word, past `flags` and the values they take, and whether a `--` ended
 /// the flags first.
 fn next_word<'a>(
@@ -457,6 +477,7 @@ fn task_scope_flag(spec: &usage::Spec, words: &[String]) -> Option<&'static str>
             "--global" => return Some("--global"),
             "--no-global" => return Some("--no-global"),
             "--" => break,
+            w if short_bundle_has_global(&flags, w) => return Some("--global"),
             w if !w.starts_with('-') => break,
             w if takes_value(&flags, w) => {
                 rest.next();
@@ -1320,5 +1341,25 @@ mod shell_name_tests {
         let script = Cli::completion_script(usage_rs::complete::Shell::Bash);
         assert!(script.contains("mise' __complete_word__"), "{script}");
         assert!(!script.contains("command usage"), "{script}");
+    }
+}
+
+#[cfg(test)]
+mod task_scope_tests {
+    use super::*;
+
+    fn scope(line: &[&str]) -> Option<&'static str> {
+        let spec = crate::cli::usage::spec();
+        let words: Vec<String> = line.iter().map(|s| s.to_string()).collect();
+        task_scope_flag(&spec, &words)
+    }
+
+    #[test]
+    fn short_global_is_found_alone_and_bundled() {
+        assert_eq!(scope(&["run", "-g", ""]), Some("--global"));
+        assert_eq!(scope(&["tasks", "run", "-g", ""]), Some("--global"));
+        assert_eq!(scope(&["run", "-qg", ""]), Some("--global"));
+        assert_eq!(scope(&["run", "-q", ""]), None);
+        assert_eq!(scope(&["run", "-gZ", ""]), None);
     }
 }

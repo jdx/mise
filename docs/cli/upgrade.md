@@ -53,7 +53,7 @@ because later commands never prompt for a password; pass `--prune` or run
 
   Use it in scripts that check whether tools need upgrading.
 - **`--inactive`** — Also upgrade installed tools that the current config does not request
-- **`--global`** — Only upgrade tools defined in the global config
+- **`-g --global`** — Only upgrade tools defined in the global config
 
   Upgrades the requests in the global and system config (~/.config/mise/config.toml, /etc/mise/config.toml), even where a project config or a `MISE_<TOOL>_VERSION` environment variable sets its own version of the tool. It runs as if from outside any project, so project config, lockfiles, and `[env]` are neither read nor changed. Tools that update themselves, such as coding agents, run this instead of their own updater; see <https://mise.jdx.dev/dev-tools/self-updating-tools.html>
 - **`--local`** — Deprecated alias for --no-global
