@@ -370,3 +370,25 @@ git fetch -q "$REMOTE" main
 git reset -q --hard FETCH_HEAD
 assert_contains "mise deps upgrade hex --pr --pr-branch mise/deps-ahead 2>&1" "commits besides mise's"
 assert_not_contains "grep '\"PATCH\"' $API_LOG" '/pulls/4'
+
+# A group with bump that takes npm whole refreshes the lockfile and raises the
+# requirement in one pull request, which may change the manifest the refresh
+# reads.
+echo '{"name":"bump","version":"1.0.0","dependencies":{"mise-upgrade-fixture":"^1.0.0"}}' >bump/package.json
+echo "lockfileVersion: '9.0'" >bump/aube-lock.yaml
+cat >>bump/mise.toml <<'TOML'
+
+[upgrade_prs]
+minimum_release_age = "2021-06-01"
+
+[upgrade_prs.groups.npm]
+npm = ["*"]
+bump = true
+TOML
+git commit -qam "npm group"
+git push -q "$REMOTE" HEAD:main
+mise trust -q bump
+assert_contains "mise --cd bump upgrade --pr" "https://github.example/acme/app/pull/"
+assert "git -C $REMOTE diff --name-only main mise/upgrade-npm" "bump/aube-lock.yaml
+bump/package.json"
+assert_contains "git -C $REMOTE show mise/upgrade-npm:bump/package.json" '"mise-upgrade-fixture":"^2.0.0"'
