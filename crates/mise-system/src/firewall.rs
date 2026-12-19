@@ -208,14 +208,28 @@ pub fn status_request_from_config(config: &Config) -> Result<Option<FirewallRequ
 /// no config has a `[bootstrap.linux.firewall]` section: mise keeps that
 /// firewall and its rules but has no declaration to compare them with.
 pub fn recorded_without_config_plans() -> Vec<ResourcePlan> {
-    if !Path::new(STATE_PATH).exists() {
-        return vec![];
-    }
+    recorded_without_config_plans_at(Path::new(STATE_PATH))
+}
+
+/// A record mise cannot look for, such as one behind a directory only root
+/// can enter, is reported as unknown rather than as no record.
+fn recorded_without_config_plans_at(path: &Path) -> Vec<ResourcePlan> {
+    let (current, action) = match path.try_exists() {
+        Ok(false) => return vec![],
+        Ok(true) => (RECORDED_WITHOUT_CONFIG.to_string(), ResourceAction::Noop),
+        Err(error) => (
+            format!(
+                "unknown: cannot check {} for a firewall kept on record ({error}); run status as root",
+                path.display()
+            ),
+            ResourceAction::Unknown,
+        ),
+    };
     vec![ResourcePlan::new(
         ResourceId::new("firewall", "linux"),
-        RECORDED_WITHOUT_CONFIG,
+        current,
         "not declared",
-        ResourceAction::Noop,
+        action,
     )]
 }
 
@@ -3006,6 +3020,32 @@ mod tests {
 
     /// A kept rule the live firewall cannot be checked against is applied
     /// again, so it must not turn a fixable plan into an unknown one.
+    #[test]
+    fn a_record_that_cannot_be_checked_is_unknown_not_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("bootstrap").join("firewall.json");
+        assert!(recorded_without_config_plans_at(&state).is_empty());
+        fs::create_dir(state.parent().unwrap()).unwrap();
+        fs::write(&state, "{}").unwrap();
+        let plans = recorded_without_config_plans_at(&state);
+        assert_eq!(plans[0].action, ResourceAction::Noop);
+        // a directory the caller cannot enter, as a non-root status sees a
+        // record root wrote with umask 077; root can enter it anyway
+        let parent = state.parent().unwrap();
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o000)).unwrap();
+        let blocked = state.try_exists().is_err();
+        let plans = recorded_without_config_plans_at(&state);
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o755)).unwrap();
+        if blocked {
+            assert_eq!(plans[0].action, ResourceAction::Unknown);
+            assert!(
+                plans[0].current.contains("run status as root"),
+                "{}",
+                plans[0].current
+            );
+        }
+    }
+
     #[test]
     fn unverified_kept_rules_stay_actionable() {
         let mut request = request_with_ssh(None);

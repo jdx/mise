@@ -186,7 +186,9 @@ Removing the whole `[bootstrap.linux.firewall]` section also keeps the
 firewall, but leaves mise nothing to compare it with, so status cannot list
 its rules. It says that an earlier run applied a firewall that no config
 declares; declare the section again to see the rules, or set
-`state = "absent"` in it to remove them.
+`state = "absent"` in it to remove them. If status cannot look for that record,
+for example because root wrote it into a directory other users cannot enter,
+it reports the firewall as unknown; run status as root to check.
 
 Status shows `coexisting` or `exclusive` for the last choice. Disabling or
 deleting the firewall, removing a rule, and exclusive mode are flagged as
