@@ -631,6 +631,12 @@ fn local_shell_downloads_an_approved_go_module_and_replays_offline() -> Result<(
     assert_eq!(GO_DOWNLOADS.load(std::sync::atomic::Ordering::SeqCst), 1);
     // Offline replay with the same approval needs no transport at all.
     assert!(session.run(&argv, &client, true, no_fetch)?.success());
+    // Online, the pinned build is restored under the same approval
+    // without asking the signed cache again.
+    let unasked = |k: &str| -> io::Result<&[u8]> {
+        Err(io::Error::other(format!("asked the signed cache for {k}")))
+    };
+    assert!(session.run(&argv, &client, false, unasked)?.success());
     // Offline without it, or with another one, fails closed.
     for other in [&unapproved, &wrong] {
         let error = other.run(&argv, &client, true, no_fetch).unwrap_err();
