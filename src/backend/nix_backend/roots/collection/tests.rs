@@ -218,10 +218,9 @@ fn interrupted_narinfo_save_does_not_block_cleanup() -> Result<()> {
     let sidecar = f.short.join(format!("{}.json", "c".repeat(64)));
     gc::save_infos(&sidecar, &gc::Infos::new())?;
     // A later save stopped after writing its staging file.
-    fs::write(gc::pending_infos(&sidecar)?, b"{")?;
+    let (_, staged) = gc::stage_infos(&f.short)?.keep()?;
+    fs::write(&staged, b"{")?;
     assert_eq!(f.lock()?.managed[0].preview(&f.client, 1)?, 1);
-    gc::save_infos(&sidecar, &gc::Infos::new())?;
-    assert!(!gc::pending_infos(&sidecar)?.exists());
     Ok(())
 }
 

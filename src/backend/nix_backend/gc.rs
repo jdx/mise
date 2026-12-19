@@ -20,39 +20,47 @@ pub(crate) type Infos = BTreeMap<String, String>;
 /// Narinfos saved after a verified install, so an offline reinstall can
 /// reuse store objects. They are only a cache: every install rechecks
 /// their signatures, and cleanup treats the file as a sidecar.
+const MAX_INFOS: u64 = 32 << 20;
+
 pub(crate) fn load_infos(path: &Path) -> Result<Infos> {
     match File::open(path) {
-        Ok(file) => Ok(serde_json::from_reader(file.take(32 << 20))?),
+        Ok(file) => Ok(serde_json::from_reader(file.take(MAX_INFOS))?),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Infos::new()),
         Err(e) => Err(e.into()),
     }
 }
 
-/// Callers hold the lock for `path`. The staging file has a fixed sidecar
-/// name (64 hex digits), so one left by an interrupted write neither blocks
-/// cleanup nor piles up: the next save overwrites it.
+/// Each writer stages its own file, named like a sidecar (64 alphanumeric
+/// characters), so concurrent installs of one output never share it and
+/// one left by an interrupted save does not block cleanup. The rename is
+/// atomic, so the last complete save wins. Narinfos too large to load back
+/// are not saved.
 pub(crate) fn save_infos(path: &Path, infos: &Infos) -> Result<()> {
-    let pending = pending_infos(path)?;
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&pending)?;
-    serde_json::to_writer(&file, infos)?;
-    file.sync_all()?;
-    fs::rename(&pending, path)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| eyre!("invalid Nix metadata path {}", path.display()))?;
+    let data = serde_json::to_vec(infos)?;
+    if data.len() as u64 > MAX_INFOS {
+        debug!(
+            "not saving {} bytes of narinfos to {}",
+            data.len(),
+            path.display()
+        );
+        return Ok(());
+    }
+    let mut pending = stage_infos(parent)?;
+    io::Write::write_all(&mut pending, &data)?;
+    pending.as_file().sync_all()?;
+    pending.persist(path)?;
     Ok(())
 }
 
-pub(crate) fn pending_infos(path: &Path) -> Result<PathBuf> {
-    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-        eyre::bail!("invalid Nix metadata path {}", path.display());
-    };
-    Ok(parent.join(format!(
-        "{}.json",
-        crate::hash::hash_sha256_to_str(&format!("pending:{}", name.to_string_lossy()))
-    )))
+pub(crate) fn stage_infos(parent: &Path) -> io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix("")
+        .suffix(".json")
+        .rand_bytes(64)
+        .tempfile_in(parent)
 }
 
 pub(crate) fn sync_dir(path: &Path) -> Result<()> {
