@@ -28,8 +28,11 @@ pub(super) struct Setup {
 
 impl Setup {
     pub(super) fn run(self) -> Result<()> {
+        Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
         let plan = system::plan(Action::Setup)?;
-        let enable = !Settings::get().nix.system_store;
+        // The global config must hold the setting, whatever the environment
+        // or other files say right now.
+        let enable = stored()? != Some(true);
         if plan.is_done() && !enable {
             println!("{}", system::status());
             return Ok(());
@@ -54,7 +57,13 @@ impl Setup {
         if enable {
             crate::cli::settings::set(SETTING, "true", false, false, false)?;
         }
-        println!("{status}. mise uses it for Nix packages ({SETTING} = true)");
+        if overridden_off() {
+            warn!(
+                "{ENV}=false overrides {SETTING} = true in {}, so mise does not use the store yet",
+                crate::config::global_config_path().display()
+            );
+        }
+        println!("{status}. {SETTING} = true is in your global config");
         Ok(())
     }
 }
@@ -76,8 +85,25 @@ pub(super) struct Teardown {
 
 impl Teardown {
     pub(super) fn run(self) -> Result<()> {
+        Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
         let plan = system::plan(Action::Teardown)?;
-        let disable = Settings::get().nix.system_store;
+        let disable = stored()? == Some(true);
+        // Deleting a store that another source still turns on would leave
+        // every Nix command pointing at a missing store.
+        if !plan.is_done() && Settings::get().nix.system_store && !disable {
+            bail!(
+                "{SETTING} is on, but not in {}: it comes from {}. Turn it off there first",
+                crate::config::global_config_path().display(),
+                if overridden_on() {
+                    format!("the {ENV} environment variable")
+                } else {
+                    "another config file".to_string()
+                }
+            );
+        }
+        if !plan.is_done() && overridden_on() {
+            bail!("{ENV} turns {SETTING} on. Unset it first");
+        }
         if plan.is_done() && !disable {
             println!("Nothing to remove");
             return Ok(());
@@ -134,6 +160,45 @@ impl Status {
         }
         Ok(())
     }
+}
+
+const ENV: &str = "MISE_NIX_SYSTEM_STORE";
+
+/// The value of the setting in the global config file, which setup and
+/// teardown edit. An absent file holds no value.
+fn stored() -> Result<Option<bool>> {
+    let path = crate::config::global_config_path();
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let config: toml_edit::DocumentMut = raw.parse()?;
+    let settings = config.get("settings").and_then(|item| item.as_table_like());
+    let nested = settings
+        .and_then(|table| table.get("nix"))
+        .and_then(|item| item.as_table_like())
+        .and_then(|table| table.get("system_store"));
+    let dotted = settings.and_then(|table| table.get(SETTING));
+    Ok(nested.or(dotted).and_then(|item| item.as_bool()))
+}
+
+/// The environment variable's value, if it is set to a boolean.
+fn env_value() -> Option<bool> {
+    let value = std::env::var(ENV).ok()?;
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" | "" => Some(false),
+        _ => None,
+    }
+}
+
+fn overridden_on() -> bool {
+    env_value() == Some(true)
+}
+
+fn overridden_off() -> bool {
+    env_value() == Some(false)
 }
 
 fn print_plan(plan: &Plan, what: &str) {

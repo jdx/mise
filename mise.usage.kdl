@@ -6244,7 +6244,7 @@ workload and fails while one holds the store.
             flag "-h --help" help="Print help" action=help builtin=#true
             arg <PATH> help="The store path from the error, as /nix/store/... or in mise's store"
         }
-        cmd setup help="[experimental] Set up a /nix/store of your own, with no relocation" {
+        cmd setup help="[experimental] Set up a /nix/store of your own, with no relocation" effect=write {
             long_help #"""
 [experimental] Set up a /nix/store of your own, with no relocation
 
@@ -6263,10 +6263,10 @@ case-sensitive APFS volume mounted at /nix through /etc/synthetic.conf and
             flag --dry-run help="Print the plan without changing anything"
             flag "-h --help" help="Print help" action=help builtin=#true
         }
-        cmd status help="[experimental] Report whether /nix/store is set up and whether mise uses it" {
+        cmd status help="[experimental] Report whether /nix/store is set up and whether mise uses it" effect=read {
             flag "-h --help" help="Print help" action=help builtin=#true
         }
-        cmd teardown help="[experimental] Remove the /nix/store that `mise nix store setup` created" {
+        cmd teardown help="[experimental] Remove the /nix/store that `mise nix store setup` created" effect=destructive {
             long_help #"""
 [experimental] Remove the /nix/store that `mise nix store setup` created
 
