@@ -567,30 +567,33 @@ fn is_up_to_date(unordered: bool, current: &str, latest: &str) -> bool {
 
 /// Whether `candidate` is an earlier release than the version the lockfile
 /// pins for `tv`. The lockfile's version is opaque, so the backend says which
-/// release is earlier: its list of releases is in release order. False when
-/// `tv` did not resolve to the lockfile's version, when the backend's
-/// versions have no order, or when it does not list both.
+/// release is earlier: its list of releases, selected with the request's own
+/// options as the candidate was, is in release order. False when `tv` did
+/// not resolve from the lockfile, when the backend's versions have no order,
+/// or when it does not list both.
 async fn precedes_locked(
     config: &Arc<Config>,
     backend: &ABackend,
     tv: &ToolVersion,
     candidate: &str,
 ) -> bool {
-    let Ok(Some(locked)) = tv.request.lockfile_resolve(config) else {
-        return false;
-    };
-    if locked.version != tv.version
-        || locked.version == candidate
+    // Set wherever resolution took the lockfile's version, after expanding an
+    // alias too, so no second lookup can miss what the first one found.
+    if !tv.resolved_from_lockfile()
+        || tv.version == candidate
         || backend.versions_are_unordered(&tv.request.version())
     {
         return false;
     }
-    let Ok(versions) = backend.list_remote_versions(config).await else {
+    let Ok(versions) = backend
+        .list_remote_versions_with_selection_options(config, &tv.request.options(), false)
+        .await
+    else {
         return false;
     };
     let position = |version: &str| versions.iter().position(|v| v == version);
     matches!(
-        (position(candidate), position(&locked.version)),
+        (position(candidate), position(&tv.version)),
         (Some(candidate), Some(locked)) if candidate < locked
     )
 }
