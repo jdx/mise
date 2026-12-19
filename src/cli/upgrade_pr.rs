@@ -93,6 +93,10 @@ impl PrOptions {
             }
             files.locks.extend(edited);
         }
+        // A manifest a refresh reads and a bump in the same update raises is
+        // the bump's to change.
+        let locks = &files.locks;
+        files.manifests.retain(|path| !locks.contains(path));
         Ok(files)
     }
 

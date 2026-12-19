@@ -1061,6 +1061,7 @@ async fn plan_group(
         },
         dry_run: ctx.args.dry_run,
         breaking: separate.then_some(breaking),
+        held: vec![],
     };
     let mut main = Job {
         branch: branch.to_string(),
@@ -1083,8 +1084,14 @@ async fn plan_group(
         }
         // Plan again without the breaking updates, then each on its own.
         let rest = together.get(provider.as_str()).cloned().unwrap_or_default();
-        let plan =
-            deps_upgrade::group::plan(&request(provider, Selection::Only(rest), false)).await?;
+        let mut req = request(provider, Selection::Only(rest), false);
+        req.held = separate
+            .values()
+            .flatten()
+            .filter(|(p, _)| p == provider)
+            .map(|(_, name)| name.clone())
+            .collect();
+        let plan = deps_upgrade::group::plan(&req).await?;
         main.packages.extend(plan.packages);
         main.upgrades.extend(plan.upgrades)?;
         for (split, packages) in separate {
@@ -1410,7 +1417,8 @@ mod tests {
                 ("docker".into(), vec!["benchmarks".into()]),
                 BTreeSet::from(["node".to_string()]),
             )]),
-            // aube-lock's requirement is a range a bump cannot raise.
+            // As a provider's `plan` command can list fewer packages with a
+            // bump: here aube-lock is not one of them.
             bumpable: BTreeMap::from([(
                 "cargo".into(),
                 BTreeSet::from(["aube", "serde", "tokio"].map(String::from)),
