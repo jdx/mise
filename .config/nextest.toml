@@ -204,6 +204,7 @@ retries = { backoff = "fixed", count = 2, delay = "3s" }
 # three 2s attempts on a shared Mac mini in run 50201243333.
 [[profile.ci-self-hosted-mac.overrides]]
 filter = 'test(=packages::nix::tests::signed_group_replay_and_private_discovery)'
+slow-timeout = { period = "2s", terminate-after = 5 }
 
 # Each Nix package recovery case installs the signed fixture group, then
 # interrupts, repairs or reinstalls it, with every write made durable (a full
