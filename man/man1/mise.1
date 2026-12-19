@@ -677,6 +677,12 @@ Run a command with mise's tools and environment
 \fIAliases: \fRx
 .RE
 .TP
+\fBflake\fR
+[experimental] Inspect a local Nix flake without installing Nix
+.TP
+\fBflake resolve\fR
+[experimental] Resolve a package, app or development shell to its Nix store paths
+.TP
 \fBfmt\fR
 Format mise TOML configuration
 .TP
@@ -7208,6 +7214,65 @@ mise x \-\-deny\-net \-\- npm run build
 .PP
 .RS 4
 mise x \-\-secrets GH_TOKEN \-\- gh release list
+.RE
+.SH "MISE FLAKE"
+[experimental] Inspect a local Nix flake without installing Nix
+.PP
+\fBUsage:\fR mise flake [OPTIONS] <COMMAND>
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-h, \-\-help\fR
+Print help
+.SH "MISE FLAKE RESOLVE"
+[experimental] Resolve a package, app or development shell to its Nix store paths
+
+Evaluates the local flake and its locked inputs for this host. Prints
+logical output paths without building them or running shell hooks.
+Requires a trusted project on Linux or macOS. Locked public GitHub
+inputs are cached outside the project for subsequent offline use.
+Neither flake.lock nor mise.lock is written.
+.PP
+\fBUsage:\fR mise flake resolve [OPTIONS] [<FLAKE>]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-dev\-shell\fR
+Select a development shell using the nix develop search order
+.TP
+\fB\-\-app\fR
+Show the logical program path for a flake app without running it
+.TP
+\fB\-\-json\fR
+Include the selected attribute, system, derivation and all outputs in JSON
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBArguments:\fR
+.PP
+.TP
+\fB<FLAKE>\fR
+Local directory with an optional #name (defaults to the nearest flake)
+\fBExamples:\fR
+.PP
+Inspect an app
+.PP
+.RS 4
+mise flake resolve .#demo \-\-app
+.RE
+.PP
+Resolve the default package
+.PP
+.RS 4
+mise flake resolve
+.RE
+.PP
+Inspect a named development shell
+.PP
+.RS 4
+mise flake resolve .#ci \-\-dev\-shell \-\-json
 .RE
 .SH "MISE FMT"
 Format mise TOML configuration

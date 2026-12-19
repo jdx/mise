@@ -2,7 +2,7 @@
 //! a repodata URL can choose the server or filesystem path to download from.
 mod receipt;
 
-use super::Group;
+use super::provider::CondaGroup as Group;
 use crate::backend::conda::CondaBackend;
 use crate::config::{Settings, SettingsExt};
 use crate::{dirs, file, hash};

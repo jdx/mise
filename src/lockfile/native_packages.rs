@@ -199,10 +199,15 @@ mod tests {
     use std::{collections::BTreeSet, fs};
 
     fn group() -> NativeLock {
+        group_for_channel("test")
+    }
+
+    fn group_for_channel(channel: &str) -> NativeLock {
         serde_json::from_value(serde_json::json!({
             "roots": {"zlib": "*"},
             "group": {
-                "channel": "test",
+                "provider": "conda",
+                "channel": channel,
                 "lock": {"platform":"linux-64", "virtual_packages":[], "packages":[]}
             }
         }))
@@ -238,6 +243,7 @@ mod tests {
         loaded.write(&path).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("lockfile_version = 7"));
+        assert_eq!(text.matches(r#"provider = "conda""#).count(), 3);
         assert!(text.contains("native-packages.linux-x64.\"task:test.db\""));
         let mut only_native = Lockfile::read(&path).unwrap();
         assert!(only_native.tools().is_empty());
@@ -287,10 +293,7 @@ mod tests {
         assert_eq!(root["linux-x64"].len(), 2);
         root.get_mut("linux-x64")
             .unwrap()
-            .get_mut("lib/project")
-            .unwrap()
-            .group
-            .channel = "different".into();
+            .insert("lib/project".into(), group_for_channel("different"));
         assert!(merge_legacy(&mut root, other, source, base).is_err());
     }
 
@@ -322,8 +325,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mise.lock");
         let mut lockfile = Lockfile::default();
-        let mut pin = group();
-        pin.group.channel = "https://example.invalid/?token=synthetic".into();
+        let pin = group_for_channel("https://example.invalid/?token=synthetic");
         lockfile
             .native_packages_mut()
             .entry("linux-x64".into())

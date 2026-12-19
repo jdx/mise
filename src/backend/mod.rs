@@ -71,7 +71,7 @@ mod lookup;
 pub mod mise_bins;
 pub(crate) mod nix_backend;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use nix_backend::NixStoreRemoval;
+pub use nix_backend::{NixStoreRemoval, flake as nix_flake};
 pub(crate) mod npm;
 pub(crate) mod npm_provenance;
 pub(crate) mod npm_registry;
