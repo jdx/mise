@@ -1125,6 +1125,12 @@ fn batch_newline_message<'a>(
     ))
 }
 
+/// Stop the process `pid` and everything it started.
+#[cfg(windows)]
+pub fn kill_child_tree(pid: u32) {
+    kill_process_tree(pid);
+}
+
 #[cfg(windows)]
 fn kill_process_tree(pid: u32) {
     if kill_job(pid) {
