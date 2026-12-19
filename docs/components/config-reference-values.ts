@@ -268,6 +268,8 @@ export const values: Record<string, string> = {
   "upgrade_prs.groups.<key>.age_exclude": '["serde"]',
   "upgrade_prs.groups.<key>.exclude_paths": '["benchmarks/Dockerfile"]',
   "upgrade_prs.groups.<key>.verify": '"test"',
+  "upgrade_prs.groups.<key>.exclude_packages": '["actions/checkout"]',
+  "upgrade_prs.groups.<key>.source_urls": '["https://github.com/jdx/*"]',
   "upgrade_prs.groups.<key>.<key>": '["serde", "serde_*"]',
 
   // ---------------------------------------------------------------- monorepo
