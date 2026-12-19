@@ -153,11 +153,22 @@ pub fn linked_formulae(include_all: bool) -> Result<Vec<InstalledFormula>> {
     Ok(formulae.into_values().collect())
 }
 
+/// The brew packages one config declares, with the formula options that same
+/// config selects for them.
+pub type PruneGroup = (Vec<PackageRequest>, BTreeMap<String, Vec<String>>);
+
+/// `groups` are resolved each with its own options, and `others` (packages no
+/// config's options apply to, such as a cask's formula dependencies) with none;
+/// what is kept is the union of the closures.
 pub async fn prune_plan(
-    configured: &[PackageRequest],
+    others: &[PackageRequest],
+    groups: &[PruneGroup],
     tap_urls: &BTreeMap<String, String>,
 ) -> Result<PrunePlan> {
-    let keep = configured_package_closure(configured, tap_urls).await?;
+    let mut keep = configured_package_closure(others, tap_urls, &BTreeMap::new()).await?;
+    for (requests, formula_options) in groups {
+        keep.extend(configured_package_closure(requests, tap_urls, formula_options).await?);
+    }
     prune_plan_from_linked_formulae(&keep)
 }
 
@@ -380,6 +391,7 @@ fn repoint_opt_aliases(candidates: &[PruneCandidate]) -> Result<()> {
 async fn configured_package_closure(
     configured: &[PackageRequest],
     tap_urls: &BTreeMap<String, String>,
+    formula_options: &BTreeMap<String, Vec<String>>,
 ) -> Result<HashSet<String>> {
     if configured.is_empty() {
         return Ok(HashSet::new());
@@ -388,8 +400,8 @@ async fn configured_package_closure(
     for rf in resolve::resolve_closure_with_taps(
         configured,
         tap_urls,
-        // options add no runtime dependencies
-        &BTreeMap::new(),
+        // the options decide a tap formula's option-gated dependencies
+        formula_options,
         false,
         resolve::ClosurePurpose::Keep,
     )

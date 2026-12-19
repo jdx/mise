@@ -224,6 +224,7 @@ pub(super) async fn formula_with_tap_name(
     tap_name: Option<&str>,
     tap_url: Option<&str>,
     provision_ruby: bool,
+    options: &[String],
 ) -> Result<Formula> {
     let Some((owner, tap, formula_name)) = split_tap_name(name).or_else(|| {
         let (owner, tap) = split_tap(tap_name?)?;
@@ -253,16 +254,21 @@ pub(super) async fn formula_with_tap_name(
     };
     match fetched {
         Ok(formula) => Ok(formula),
-        Err(api_err) => {
-            super::tap::formula_from_ruby(owner, tap, formula_name, tap_url, provision_ruby)
-                .await
-                .wrap_err_with(|| {
-                    format!(
-                        "failed to resolve Homebrew tap formula '{name}'; published API metadata \
+        Err(api_err) => super::tap::formula_from_ruby(
+            owner,
+            tap,
+            formula_name,
+            tap_url,
+            provision_ruby,
+            options,
+        )
+        .await
+        .wrap_err_with(|| {
+            format!(
+                "failed to resolve Homebrew tap formula '{name}'; published API metadata \
                      was unavailable ({api_err}) and mise could not evaluate its tap definition"
-                    )
-                })
-        }
+            )
+        }),
     }
 }
 
