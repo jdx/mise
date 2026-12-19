@@ -8,9 +8,10 @@ use eyre::Result;
 
 /// [experimental] Develop, build, run and inspect local flakes, and manage mise's Nix store
 ///
-/// The same verbs and flags as jdix, without installing Nix. To use a flake's
-/// development shell in mise's own commands, pass --flake to mise exec, mise
-/// run or mise env.
+/// Named like jdix's commands, without installing Nix. So far mise has dev,
+/// build, run, eval and store; build selects an output with --output NAME,
+/// not jdix's ref^out syntax. To use a flake's development shell in mise's
+/// own commands, pass --flake to mise exec, mise run or mise env.
 #[derive(Debug, usage_rs::Args)]
 #[usage(verbatim_doc_comment)]
 pub(crate) struct Nix {
