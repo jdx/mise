@@ -8,7 +8,7 @@ name: notify-docs-failure
 # send step of this workflow succeeded, so a Resend outage does not mute the
 # rest of the streak.
 # read-only token, no checkout, and it only fires for default-branch runs
-# jactionlint ignore=dangerous-triggers
+# arbitre ignore=dangerous-triggers
 on:
   workflow_run:
     workflows: [docs]

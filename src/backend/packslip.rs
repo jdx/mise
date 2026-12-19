@@ -3145,6 +3145,11 @@ impl Backend for PackslipBackend {
             versions,
             withdrawn,
         } = self.vendor_releases(&literal_opts, refresh).await?;
+        // What the registry does not let this backend serve (above its
+        // `max_version`) is not a candidate, nor a recommendation worth
+        // warning about.
+        let versions = self.retain_registry_served_versions(versions);
+        let recommendation = recommendation.filter(|v| self.registry_serves_version(v));
         let stamps = crate::packslip_stamps::fetch(&project, &literal_opts).await?;
         let skip_reason = recommendation
             .as_deref()
