@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 
 # `--flake` adds a flake's development shell to one command's environment,
-# as one layer: above the inherited environment and tools from global or
-# parent configs, below the project's tools and every [env]. Setup runs in
-# a sandbox and only its exports reach the command. The hook runs only with
-# --hook, after its own approval, and then the layers above still win.
-# Variables that run code apply only with --hook. An untrusted flake named
-# on the command line asks on a terminal and fails without one.
+# as its top layer: above the inherited environment, every tool, [env] and a
+# task's own variables. Setup runs in a sandbox and only its exports reach
+# the command. The hook runs only with --hook, after its exact text is
+# approved on a terminal, and then it is the top layer. Variables that run
+# code apply only with --hook. An untrusted flake named on the command line
+# asks on a terminal and fails without one.
 detect_platform
 case $MISE_PLATFORM in
   linux-x64 | macos-arm64) ;;
@@ -42,12 +42,17 @@ assert_fail_contains "mise x --flake -- printenv MIXED </dev/null" "untrusted fl
 assert_fail_contains "mise x --flake -- printenv MIXED </dev/null" "mise trust"
 # On a terminal mise asks, and yes trusts the project as `mise trust` does.
 # The assertions run in a new shell, so the command is spelled out.
-if [[ $MISE_PLATFORM_OS == linux ]]; then
-  on_tty="script -qec 'mise x --flake -- printenv MIXED' /dev/null"
-else
-  on_tty="script -q /dev/null mise x --flake -- printenv MIXED"
-fi
-assert_contains "printf 'y\n' | $on_tty" "flake"
+yes_on_tty() {
+  if [[ $MISE_PLATFORM_OS == linux ]]; then
+    echo "printf 'y\n' | script -qec '$1' /dev/null"
+  else
+    echo "printf 'y\n' | script -q /dev/null $1"
+  fi
+}
+# Paranoid mode never asks, and records nothing.
+assert_fail_contains "$(yes_on_tty "env MISE_PARANOID=config mise x --flake -- printenv MIXED")" "untrusted flake project"
+assert_fail_contains "mise x --flake -- printenv MIXED </dev/null" "untrusted flake project"
+assert_contains "$(yes_on_tty "mise x --flake -- printenv MIXED")" "flake"
 assert "mise x --flake -- printenv MIXED </dev/null" "flake"
 export MISE_YES=1
 
@@ -69,12 +74,17 @@ assert_contains "mise x --flake -- true 2>&1" "applied only with --hook:"
 assert_contains "mise x --flake -- true 2>&1" "PAGER"
 
 # The hook never runs without --hook. Trusting the project does not approve
-# it: that is asked on a terminal, and fails without one.
+# it, and neither does the yes setting: that is asked on a terminal, and
+# fails without one.
 assert_fail "test -e hook-ran"
-assert_fail_contains "MISE_YES=0 mise x --flake --hook -- true </dev/null" "shellHook"
+assert_fail_contains "mise x --flake --hook -- true </dev/null" "shellHook"
 assert_fail "test -e hook-ran"
+# --hook never gets the command's secrets.
+assert_fail_contains "mise x --flake --hook --secrets=TOKEN -- true" "--hook cannot be combined with --secrets"
 # Approved, it runs on the host after stdenv's functions are defined, and
 # what it exports and the shell's PAGER reach the command.
+assert_succeed "$(yes_on_tty "mise x --flake --hook -- true")"
+assert_succeed "test -e hook-ran"
 assert "mise x --flake --hook -- printenv MIXED" "hook"
 assert_succeed "test -e hook-ran"
 assert "mise x --flake --hook -- printenv HOOK_SEARCH" "$PWD/from-hook"
@@ -83,6 +93,8 @@ assert "mise x --flake --hook -- printenv PAGER" "flake-pager"
 assert "MISE_YES=0 mise x --flake --hook -- printenv MIXED </dev/null" "hook"
 rm hook-ran
 assert_fail_contains "mise env --flake --hook" "--hook needs a command"
+# Nothing keeps the inputs a printed environment names once mise exits.
+assert_contains "mise env --flake 2>&1 >/dev/null" "until other flake shells need their slot"
 
 # A global tool is below the flake: the flake's jq wins.
 cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
@@ -94,7 +106,8 @@ assert_contains "mise x -- sh -c 'command -v jq'" "$MISE_DATA_DIR/"
 assert_contains "mise x --flake -- sh -c 'command -v jq'" "$MISE_NIX_ROOT/"
 rm "$MISE_CONFIG_DIR/config.toml"
 
-# The project's tools and [env] are above the flake, in commands and tasks.
+# The explicit shell is above the project's tools, [env] and a task's own
+# variables too, in commands and tasks. Without --flake they are as before.
 cat >mise.toml <<'TOML'
 [tools]
 "nix:jq" = "1.8.2"
@@ -103,21 +116,29 @@ cat >mise.toml <<'TOML'
 MIXED = "mise"
 
 [tasks.show]
-run = 'echo "MIXED=$MIXED jq=$(command -v jq) cc=${NIX_CC:+set}"'
+env = { MIXED = "task", TASK_ONLY = "task" }
+run = 'echo "MIXED=$MIXED jq=$(command -v jq) cc=${NIX_CC:+set} task=$TASK_ONLY"'
 TOML
 export MISE_TRUSTED_CONFIG_PATHS="$PWD"
 mise install
-assert_contains "mise x --flake -- sh -c 'command -v jq'" "$MISE_DATA_DIR/"
-assert "mise x --flake -- printenv MIXED" "mise"
-# The live hook stays at the flake's layer: [env] and project tools win.
-assert "mise x --flake --hook -- printenv MIXED" "mise"
-assert_contains "mise x --flake --hook -- sh -c 'command -v jq'" "$MISE_DATA_DIR/"
+assert_contains "mise x -- sh -c 'command -v jq'" "$MISE_DATA_DIR/"
+assert "mise x -- printenv MIXED" "mise"
+assert_contains "mise x --flake -- sh -c 'command -v jq'" "$MISE_NIX_ROOT/"
+assert "mise x --flake -- printenv MIXED" "flake"
+assert "mise env --flake --json | jq -r .MIXED" "flake"
+assert "mise env --flake --json-extended | jq -r .MIXED.value" "flake"
+# The live hook is the top layer.
+assert "mise x --flake --hook -- printenv MIXED" "hook"
 rm hook-ran
 assert_contains "mise x --flake -- printenv NIX_CC" "$MISE_NIX_ROOT/"
-assert_contains "mise run --flake show" "MIXED=mise jq=$MISE_DATA_DIR/"
-assert_contains "mise run --flake show" "cc=set"
+assert_contains "mise run show" "MIXED=task jq=$MISE_DATA_DIR/"
 assert_not_contains "mise run show" "cc=set"
+assert_contains "mise run --flake show" "MIXED=flake jq=$MISE_NIX_ROOT/"
+assert_contains "mise run --flake show" "cc=set task=task"
 assert_fail_contains "mise run --flake --hook show" "--hook is not supported by mise run yet"
+# A dry run prepares no shell, so even one that does not exist is fine.
+assert_succeed "mise run --dry-run --flake=.#nonexistent show"
+assert_fail_contains "mise run --on=somewhere --flake show" "--flake"
 
 # Nothing was written to the checkout but the config.
 assert_empty "git status --porcelain --ignored --untracked-files=all -- . ':!mise.toml'"

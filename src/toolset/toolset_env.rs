@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -13,13 +13,10 @@ use crate::env::{PATH_KEY, WARN_ON_MISSING_REQUIRED_ENV};
 use crate::env_diff::EnvMap;
 use crate::install_context::InstallDependencyContext;
 use crate::path_env::PathEnv;
+use crate::toolset::Toolset;
 use crate::toolset::env_cache::{CachedEnv, caller_values, compute_settings_hash, get_file_mtime};
 use crate::toolset::tool_request::ToolRequest;
-use crate::toolset::{FlakeEnv, Toolset};
 use crate::{dirs, env, file, github, parallel, uv};
-
-/// A tool's environment variable: name, value and the tool's backend id.
-type ToolEnvEntry = (String, String, String);
 
 /// PATH without the mise-managed install dirs that would sit ahead of the ones mise adds.
 /// mise re-adds the current toolset's bin dirs below, so a stale `installs/<tool>/<ver>/bin`
@@ -738,37 +735,26 @@ impl Toolset {
     /// tools-aware environment pass.
     pub(crate) async fn env(&self, config: &Arc<Config>) -> Result<(EnvMap, Vec<PathBuf>)> {
         time!("env start");
-        let entries = self.env_from_tools(config).await;
+        let entries = self
+            .env_from_tools(config)
+            .await
+            .into_iter()
+            .map(|(k, v, _)| (k, v))
+            .collect::<Vec<(String, String)>>();
 
         // Collect and process MISE_ADD_PATH values into paths
         let paths_to_add: Vec<PathBuf> = entries
             .iter()
-            .filter(|(k, _, _)| k == "MISE_ADD_PATH")
-            .flat_map(|(_, v, _)| env::split_paths(v))
+            .filter(|(k, _)| k == "MISE_ADD_PATH")
+            .flat_map(|(_, v)| env::split_paths(v))
             .collect();
 
-        let tool_env = |entries: Vec<(String, String, String)>| -> EnvMap {
-            entries
-                .into_iter()
-                .filter(|(k, _, _)| k != "MISE_ADD_PATH")
-                .filter(|(k, _, _)| !k.starts_with("MISE_TOOL_OPTS__"))
-                .map(|(k, v, _)| (k, v))
-                .rev()
-                .collect()
-        };
-        let mut env = match &self.flake {
-            None => tool_env(entries),
-            // Outer tools, then the flake shell, then the project's tools.
-            Some(layer) => {
-                let (outer, project) = self.split_at_flake(config, layer, entries);
-                let mut env = tool_env(outer);
-                let mut below = env::PRISTINE_ENV.clone();
-                below.extend(env.clone());
-                env.extend(layer.overrides(&below)?);
-                env.extend(tool_env(project));
-                env
-            }
-        };
+        let mut env: EnvMap = entries
+            .into_iter()
+            .filter(|(k, _)| k != "MISE_ADD_PATH")
+            .filter(|(k, _)| !k.starts_with("MISE_TOOL_OPTS__"))
+            .rev()
+            .collect();
 
         env.extend(config.env().await?.clone());
         if let Some(venv) = uv::uv_venv(config, self).await? {
@@ -782,46 +768,6 @@ impl Toolset {
         }
         time!("env end");
         Ok((env, paths_to_add))
-    }
-
-    /// Split tool env entries into the outer tools' and the project's.
-    fn split_at_flake(
-        &self,
-        config: &Arc<Config>,
-        layer: &FlakeEnv,
-        entries: Vec<ToolEnvEntry>,
-    ) -> (Vec<ToolEnvEntry>, Vec<ToolEnvEntry>) {
-        let outer_tools: HashSet<String> = self
-            .list_current_installed_versions(config)
-            .into_iter()
-            .filter(|(_, tv)| layer.is_outer(tv.request.source()))
-            .map(|(b, _)| b.id().to_string())
-            .collect();
-        entries
-            .into_iter()
-            .partition(|(_, _, id)| outer_tools.contains(id))
-    }
-
-    /// The environment up to and including the flake layer: the inherited
-    /// environment, the outer tools, then the flake shell. What a live hook
-    /// may override. `None` without a flake layer.
-    pub async fn flake_base_env(&self, config: &Arc<Config>) -> Result<Option<EnvMap>> {
-        let Some(layer) = &self.flake else {
-            return Ok(None);
-        };
-        let entries = self.env_from_tools(config).await;
-        let (outer, _) = self.split_at_flake(config, layer, entries);
-        let mut env = env::PRISTINE_ENV.clone();
-        env.extend(
-            outer
-                .into_iter()
-                .filter(|(k, _, _)| k != "MISE_ADD_PATH" && !k.starts_with("MISE_TOOL_OPTS__"))
-                .map(|(k, v, _)| (k, v))
-                .rev(),
-        );
-        let overrides = layer.overrides(&env)?;
-        env.extend(overrides);
-        Ok(Some(env))
     }
 
     /// Prepend normalized man roots from the active Packslip installs.
@@ -873,7 +819,7 @@ impl Toolset {
         for p in &add_paths {
             path_env.add(p.clone());
         }
-        for p in self.list_layered_paths(config).await {
+        for p in self.list_paths(config).await {
             path_env.add(p);
         }
         for p in config.path_dirs_append().await?.clone() {
@@ -926,6 +872,12 @@ impl Toolset {
         // continuing to honor an explicit unset from either environment pass.
         if !env_results.env_remove.contains("MANPATH") {
             self.prepend_packslip_manpaths(config, &mut env)?;
+        }
+
+        // An explicit flake shell is the top layer: its variables win over
+        // every layer above, and list_final_paths puts its PATH entries first.
+        if let Some(layer) = &self.flake {
+            layer.apply_variables(&mut env, &mut env_results.env_remove)?;
         }
 
         // Apply redactions from tools-only env vars (e.g. redact=true + tools=true)

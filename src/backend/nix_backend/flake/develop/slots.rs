@@ -3,9 +3,11 @@
 //! in place, unchanged, for as long as any command may use it.
 //!
 //! Each slot is a relocated input tree with a lock and an identity file.
-//! Users hold the lock shared for as long as their command runs, even
-//! across `exec`. A slot is only emptied and filled again under the
-//! exclusive lock, so never while a command may use it.
+//! Users hold the lock shared for as long as their command runs, and their
+//! commands inherit it. A slot is only emptied and filled again under the
+//! exclusive lock, so never while a command may use it. Beyond [KEEP]
+//! filled slots, idle ones are emptied, least recently filled first, so that
+//! a burst of concurrent shells does not keep its trees.
 use mise_pkg_nix_build::BuildError;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -23,8 +25,8 @@ const KEEP: usize = 4;
 /// Slots in use at once, by concurrent commands of different shells.
 const MAX: usize = 100;
 
-/// Keeps a slot's inputs in place until dropped, or until the program this
-/// process `exec`s exits, after [Self::inherit].
+/// Keeps a slot's inputs in place until dropped and, after [Self::inherit],
+/// until every child that inherited the lock has exited or closed it.
 #[derive(Debug)]
 pub(crate) struct Hold {
     lock: File,
@@ -36,8 +38,8 @@ impl Hold {
         &self.inputs
     }
 
-    /// Let a program that replaces this process, and its children, keep
-    /// the inputs: the shared lock stays open across `exec`.
+    /// Let the programs this process starts, and their children, keep the
+    /// inputs too: the shared lock stays open across `exec`.
     pub(crate) fn inherit(&self) -> io::Result<()> {
         use nix::fcntl::{FcntlArg, FdFlag, fcntl};
         fcntl(&self.lock, FcntlArg::F_SETFD(FdFlag::empty()))
@@ -83,7 +85,10 @@ pub(super) fn acquire<T>(
                 continue;
             }
             match fill(&slot.inputs) {
-                Ok(value) => return Ok((slot.hold(lock), value)),
+                Ok(value) => {
+                    trim(&dir, n);
+                    return Ok((slot.hold(lock), value));
+                }
                 // An interrupted fill, or inputs that changed on disk.
                 Err(BuildError::Io(err)) if err.kind() != io::ErrorKind::Unsupported => {
                     debug!("filling flake shell inputs again: {err}");
@@ -108,6 +113,7 @@ pub(super) fn acquire<T>(
             // Its identity then differs, and this run starts over.
             lock.lock_shared()?;
             if slot.id().as_deref() == Some(id.as_str()) {
+                trim(&dir, n);
                 return Ok((slot.hold(lock), value));
             }
             break;
@@ -195,6 +201,48 @@ fn candidates(dir: &Path, existing: &[usize], stale: Option<usize>) -> Vec<usize
     order.extend(filled.iter().map(|(_, n)| n));
     order.extend(fresh);
     order
+}
+
+/// Empty idle filled slots other than `ours` beyond [KEEP], least recently
+/// filled first, each under its exclusive lock. A slot in use is skipped.
+/// The lock file stays, so a process that opened it keeps a valid lock; the
+/// emptied slot is the first one filled again.
+fn trim(dir: &Path, ours: usize) {
+    let Ok(existing) = slots(dir) else {
+        return;
+    };
+    let mut filled: Vec<(std::time::SystemTime, usize)> = existing
+        .iter()
+        .filter(|&&n| n != ours)
+        .filter_map(|&n| {
+            let modified = Slot::new(dir, n).id.metadata().and_then(|m| m.modified());
+            modified.ok().map(|time| (time, n))
+        })
+        .collect();
+    // Our own slot is one of the kept ones.
+    let Some(mut excess) = (filled.len() + 1).checked_sub(KEEP).filter(|&n| n > 0) else {
+        return;
+    };
+    filled.sort();
+    for (_, n) in filled {
+        if excess == 0 {
+            break;
+        }
+        let slot = Slot::new(dir, n);
+        let Ok(lock) = open_lock(&slot.lock) else {
+            continue;
+        };
+        if lock.try_lock().is_err() {
+            continue;
+        }
+        let emptied = remove_if_present(&slot.id)
+            .and_then(|()| reset(&slot.inputs))
+            .and_then(|()| fs::remove_dir(&slot.inputs));
+        match emptied {
+            Ok(()) => excess -= 1,
+            Err(err) => debug!("could not empty flake shell inputs {n:02}: {err}"),
+        }
+    }
 }
 
 fn write_id(path: &Path, id: &str) -> io::Result<()> {
@@ -309,6 +357,52 @@ mod tests {
         let (_, e) = acquire(root.path(), "e", shell("e"))?;
         assert_eq!(e, used[0]);
         assert_eq!(slots(&root.path().join(SLOTS))?.len(), KEEP);
+        Ok(())
+    }
+
+    #[test]
+    fn idle_slots_beyond_the_kept_number_are_emptied() -> eyre::Result<()> {
+        let root = root();
+        let dir = root.path().join(SLOTS);
+        // Six shells at once need six slots.
+        let holds = ["a", "b", "c", "d", "e", "f"]
+            .into_iter()
+            .map(|name| acquire(root.path(), name, shell(name)))
+            .collect::<eyre::Result<Vec<_>>>()?;
+        let filled = |dir: &Path| -> eyre::Result<usize> {
+            Ok(slots(dir)?
+                .into_iter()
+                .filter(|&n| Slot::new(dir, n).id.exists())
+                .count())
+        };
+        assert_eq!(filled(&dir)?, 6);
+        let kept_inputs = holds[0].1.clone();
+        drop(holds);
+        // The next shell keeps what fits: its own slot and three others.
+        let (_a, again) = acquire(root.path(), "a", shell("a"))?;
+        assert_eq!(again, kept_inputs);
+        assert_eq!(filled(&dir)?, KEEP);
+        let trees = slots(&dir)?
+            .into_iter()
+            .filter(|&n| Slot::new(&dir, n).inputs.exists())
+            .count();
+        assert_eq!(trees, KEEP);
+        Ok(())
+    }
+
+    #[test]
+    fn a_slot_in_use_is_never_emptied() -> eyre::Result<()> {
+        let root = root();
+        let dir = root.path().join(SLOTS);
+        let holds = ["a", "b", "c", "d", "e"]
+            .into_iter()
+            .map(|name| acquire(root.path(), name, shell(name)))
+            .collect::<eyre::Result<Vec<_>>>()?;
+        let (_f, _) = acquire(root.path(), "f", shell("f"))?;
+        for (_, inputs) in &holds {
+            assert!(inputs.join("closure").exists());
+        }
+        assert_eq!(slots(&dir)?.len(), 6);
         Ok(())
     }
 
