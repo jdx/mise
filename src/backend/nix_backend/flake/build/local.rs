@@ -10,9 +10,6 @@ use sha2::{Digest, Sha256};
 use std::io::{self, Read};
 use std::path::Path;
 
-/// The only host the reviewed public Go module approvals may reach.
-const GO_PROXY: &str = "https://proxy.golang.org/";
-
 pub(super) struct Prepared<'a> {
     resolved: &'a ResolvedInstallable,
     name: &'a str,
@@ -231,7 +228,11 @@ impl Local<'_> {
             .map(|go| go.downloads());
         let (package, receipt) =
             recorded.realize_trusted_with_downloads(|url| -> io::Result<Box<dyn Read>> {
-                if !url.starts_with(GO_PROXY) {
+                // Match the proxy by parsed host, so no spelling of it
+                // skips the approvals. The generic downloader refuses the
+                // proxy itself, including by redirect.
+                let parsed = reqwest::Url::parse(url).map_err(io::Error::other)?;
+                if !super::super::runtime::is_go_proxy(&parsed) {
                     return super::super::runtime::download(url);
                 }
                 match downloads.as_mut() {
