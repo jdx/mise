@@ -140,16 +140,25 @@ rule by its `name`, so keep names stable.
 | `interface`   | Interface name, such as `"eth0"`           | Any          | nftables and UFW only                                          |
 
 With nftables and UFW, rules apply in the order you declare them, and the
-first rule that matches wins; an apply moves existing rules when you reorder
-them. Each backend switches to the new order in one step. nftables replaces
-its whole table in one transaction. With UFW, mise moves its rules within
-UFW's rule files (`/etc/ufw/user.rules` and `user6.rules`), each into a place
-one of its rules held, so rules it does not manage keep their places. It
-loads each file with `iptables-restore -n`, which replaces UFW's chains in one
-transaction, and UFW keeps the order after that. An order that would move one
-of mise's rules past a rule mise does not manage could change what either rule
-lets in, so the apply refuses it before changing anything; `--dry-run` says
-so. With `IPV6=no` in `/etc/default/ufw`, mise checks only the IPv4 rules.
+first rule that matches wins; after a successful apply, mise's rules are in
+that order. An apply moves existing rules when you reorder them. nftables
+replaces its whole table in one transaction.
+
+UFW checks incoming and outgoing rules separately, so mise orders each
+direction on its own. It moves its rules within UFW's rule files
+(`/etc/ufw/user.rules` for IPv4 and `user6.rules` for IPv6), each into a place
+one of its rules held, so rules it does not manage keep their places. A rule
+you edit goes back between the same rules as before. While it does this, mise
+holds UFW's own lock, so a `ufw` command run meanwhile waits rather than
+having its change overwritten; a hand edit of those files is not covered. mise
+loads each file with `iptables-restore -n`, which replaces that address
+family's UFW chains in one transaction. If the IPv6 load fails, mise loads the
+IPv4 rules back in their previous order, so the two families never disagree,
+and writes neither file. An order that would move one of mise's rules past a
+rule mise does not manage could change what either rule lets in, so the apply
+refuses it before changing anything, and `--dry-run` shows only that refusal.
+With `IPV6=no` in `/etc/default/ufw`, mise checks only the IPv4 rules.
+
 firewalld checks every deny and reject rule in a policy before
 any allow rule, whatever the order. When a rule needs a feature the chosen
 backend lacks, mise asks you to pick another backend instead of applying a
@@ -172,14 +181,18 @@ one file is an error.
 
 ## Remove rules or the firewall {#ownership-and-deletion}
 
-Deleting a rule, or the whole section, from your configuration changes nothing
-on the host. mise keeps the rules it applied until you remove them explicitly,
-so several config files can each add rules without removing each other's.
+Deleting a rule, or the whole section, from your configuration does not delete
+anything on the host. mise keeps the rules it applied until you remove them
+explicitly, so several config files can each add rules without removing each
+other's. The rule's place can still change: see the next list.
 
 - To remove one rule, keep its `name` and set `state = "absent"`.
-- A rule kept on record moves after every declared rule, and kept rules keep
-  their order among themselves. With nftables and UFW a rule that no config
-  declares never overrides one that a config does.
+- A rule kept on record moves after every declared rule on the next
+  successful apply, and kept rules keep their order among themselves. With
+  nftables and UFW a rule that no config declares then never overrides one
+  that a config does. So if you remove the declaration of an allow rule that
+  came before an overlapping deny, the allow stays but moves behind the deny,
+  and stops letting that traffic in.
 - `state = "disabled"` removes mise's policy from the running firewall but
   keeps its rules on record. With UFW it disables UFW for the whole host.
 - `state = "absent"` deletes mise's rules and its record of them, and leaves

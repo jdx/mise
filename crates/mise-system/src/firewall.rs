@@ -780,8 +780,7 @@ fn inspect_privileged(request: &FirewallRequest) -> FirewallInspection {
             &effective,
             backend,
             (backend == FirewallBackend::Ufw && !effective.exclusive)
-                .then(|| ufw_projected_layout(&effective.rules))
-                .flatten()
+                .then(|| ufw_preview_layout(&effective.rules))
                 .as_ref(),
         )),
     }
@@ -1559,15 +1558,11 @@ fn apply_ufw(ufw: &Path, files: &UfwFiles, request: &FirewallRequest) -> Result<
             .filter_map(|line| line.strip_prefix("ufw "))
             .filter_map(|line| shell_words::split(line).ok())
             .collect::<Vec<_>>();
-        let projected = files.layout()?.projected(&request.rules, |rule| {
+        let before = files.layout()?;
+        let projected = before.projected(&request.rules, |rule| {
             parsed.iter().any(|tokens| ufw_rule_matches(tokens, rule))
         });
-        for (family, entries) in projected.families.iter().enumerate() {
-            let names = ufw_family_rules(&request.rules, family)
-                .map(|rule| rule.name.as_str())
-                .collect::<Vec<_>>();
-            ufw_check_reorder(entries, &names, &files.path(family))?;
-        }
+        before.check_arrangement(&projected, &request.rules, &files.dir)?;
         let nonce = mise_util::rand::random_string(8);
         let transition = request
             .rules
@@ -1594,7 +1589,7 @@ fn apply_ufw(ufw: &Path, files: &UfwFiles, request: &FirewallRequest) -> Result<
             .collect::<Vec<_>>();
         add_ufw_rules(ufw, &stable)?;
         remove_ufw_commands(ufw, &transition)?;
-        reorder_ufw_rules(ufw, files, request)?;
+        reorder_ufw_rules(ufw, files, &before, request)?;
         return finish_ufw_apply(ufw, request);
     }
     let stable = request
@@ -1729,6 +1724,8 @@ struct UfwFiles {
     ipv6: bool,
     /// `iptables-restore` and `ip6tables-restore`
     restore: [PathBuf; 2],
+    /// The lock every `ufw` command holds while it changes rules
+    lock: PathBuf,
 }
 
 impl UfwFiles {
@@ -1747,6 +1744,7 @@ impl UfwFiles {
             dir: PathBuf::from(UFW_RULES_DIR),
             ipv6,
             restore: [restore("iptables-restore"), restore("ip6tables-restore")],
+            lock: PathBuf::from("/run/ufw.lock"),
         }
     }
 
@@ -1770,16 +1768,32 @@ impl UfwFiles {
         Ok(UfwLayout {
             families: self
                 .families()
-                .map(|family| {
-                    self.read(family).map(|file| {
-                        file.rules
-                            .into_iter()
-                            .map(|rule| rule.comment)
-                            .collect::<Vec<_>>()
-                    })
-                })
+                .map(|family| self.read(family).map(|file| file.entries()))
                 .collect::<Result<_>>()?,
         })
+    }
+
+    /// Takes UFW's own lock, which `ufw` holds with `lockf` while it changes
+    /// rules, so that no `ufw` command writes the rule files meanwhile. It is
+    /// released when the returned file closes; a `ufw` this process runs
+    /// meanwhile would wait for it.
+    fn lock(&self) -> Result<fs::File> {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&self.lock)
+            .wrap_err_with(|| format!("could not open UFW's lock {}", self.lock.display()))?;
+        let whole_file = nix::libc::flock {
+            l_type: nix::libc::F_WRLCK as _,
+            l_whence: nix::libc::SEEK_SET as _,
+            l_start: 0,
+            l_len: 0,
+            l_pid: 0,
+        };
+        nix::fcntl::fcntl(&file, nix::fcntl::FcntlArg::F_SETLKW(&whole_file))
+            .wrap_err_with(|| format!("could not take UFW's lock {}", self.lock.display()))?;
+        Ok(file)
     }
 }
 
@@ -1843,35 +1857,18 @@ impl UfwRulesFile {
         text
     }
 
-    /// The file with mise's rules in the order of `names`, each in a place
-    /// that one of mise's rules held, so that every other rule keeps its
-    /// place; `None` when they are in that order already.
-    fn reordered(&self, names: &[&str], path: &Path) -> Result<Option<Self>> {
-        let comments = self
-            .rules
-            .iter()
-            .map(|rule| rule.comment.clone())
-            .collect::<Vec<_>>();
-        ufw_check_reorder(&comments, names, path)?;
-        let rank = |rule: &UfwRuleBlock| {
-            let name = rule.comment.as_deref()?.strip_prefix("mise:")?;
-            names.iter().position(|wanted| *wanted == name)
-        };
-        let mut ours = self
-            .rules
-            .iter()
-            .filter(|rule| rank(rule).is_some())
-            .cloned()
-            .collect::<Vec<_>>();
-        ours.sort_by_key(|rule| rank(rule));
-        let mut ours = ours.into_iter();
-        let rules = self
-            .rules
-            .iter()
-            .map(|rule| match rank(rule) {
-                Some(_) => ours.next().unwrap_or_else(|| rule.clone()),
-                None => rule.clone(),
-            })
+    fn entries(&self) -> Vec<UfwEntry> {
+        self.rules.iter().map(UfwRuleBlock::entry).collect()
+    }
+
+    /// The file with mise's rules in the order of `names` within each chain,
+    /// each between the same rules mise does not manage as in `before` (see
+    /// [`ufw_arrangement`]); `None` when they are in that order already.
+    fn arranged(&self, before: &[UfwEntry], names: &[&str], path: &Path) -> Result<Option<Self>> {
+        let order = ufw_arrangement(before, &self.entries(), names, path)?;
+        let rules = order
+            .into_iter()
+            .map(|index| self.rules[index].clone())
             .collect::<Vec<_>>();
         Ok((rules != self.rules).then(|| Self {
             rules,
@@ -1880,63 +1877,206 @@ impl UfwRulesFile {
     }
 }
 
-/// Refuses an order of mise's rules that would move one of them past a rule
-/// mise does not manage: that could change what the other rule lets in or
-/// blocks, in either direction.
-fn ufw_check_reorder(entries: &[Option<String>], names: &[&str], path: &Path) -> Result<()> {
-    let name = |index: usize| {
-        let name = entries[index].as_deref()?.strip_prefix("mise:")?;
-        names.contains(&name).then_some(name)
-    };
-    let ours = (0..entries.len())
-        .filter_map(|index| Some((index, name(index)?)))
-        .collect::<Vec<_>>();
-    let mut sorted = ours.clone();
-    sorted.sort_by_key(|(_, name)| names.iter().position(|wanted| wanted == name));
-    for ((slot, _), (from, moving)) in ours.iter().zip(&sorted) {
-        let (low, high) = (*slot.min(from), *slot.max(from));
-        if let Some(other) = (low..high).find(|index| name(*index).is_none()) {
-            bail!(
-                "UFW rule '{moving}' would have to move past rule {} in {}, which mise does not manage, and that could change what either rule lets in or blocks; move or delete that rule, declare mise's rules in their current order, or set exclusive = true",
-                other + 1,
-                path.display()
-            );
+impl UfwRuleBlock {
+    fn entry(&self) -> UfwEntry {
+        UfwEntry {
+            comment: self.comment.clone(),
+            chain: self
+                .lines
+                .iter()
+                .find_map(|line| line.strip_prefix("-A "))
+                .and_then(|rest| rest.split_whitespace().next())
+                .unwrap_or_default()
+                .to_string(),
+            tuple: self.lines[0].clone(),
         }
     }
-    Ok(())
 }
 
-/// The comments of UFW's user rules in the order UFW checks them, one list
-/// per address family UFW filters, with `None` for a rule without one.
-/// `ufw show added` cannot stand in for this: it lists IPv6-only rules after
-/// all the others.
+/// What putting rules in order needs to know about one of UFW's user rules.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct UfwEntry {
+    comment: Option<String>,
+    /// The iptables chain that checks the rule, such as `ufw-user-input`.
+    /// Rules in different chains never see the same packet, so their order
+    /// relative to each other does not matter.
+    chain: String,
+    /// The `### tuple ###` line, which tells the rule apart from the others
+    tuple: String,
+}
+
+impl UfwEntry {
+    fn ours(&self, names: &[&str]) -> Option<usize> {
+        let name = self.comment.as_deref()?.strip_prefix("mise:")?;
+        names.iter().position(|wanted| *wanted == name)
+    }
+
+    /// A rule that mise does not manage, which mise's rules must not cross.
+    fn unmanaged(&self) -> bool {
+        !self.comment.as_deref().is_some_and(ufw_owned_comment)
+    }
+}
+
+/// The order to put the rules of `after` in, as indexes into it, so that
+/// within each chain mise's rules follow `names` and every rule mise does not
+/// manage keeps its place among them.
+///
+/// Each of mise's rules goes between the same rules mise does not manage as
+/// before the apply (`before`), even when the apply's first steps added it
+/// again at the end because its match changed; a new rule stays where those
+/// steps added it. An order that would need one of mise's rules to move past
+/// a rule mise does not manage could change what either rule lets in or
+/// blocks, so it is refused.
+fn ufw_arrangement(
+    before: &[UfwEntry],
+    after: &[UfwEntry],
+    names: &[&str],
+    path: &Path,
+) -> Result<Vec<usize>> {
+    let mut chains: Vec<&str> = vec![];
+    for entry in after {
+        if !chains.contains(&entry.chain.as_str()) {
+            chains.push(&entry.chain);
+        }
+    }
+    let mut placed: Vec<(&str, std::collections::VecDeque<usize>)> = vec![];
+    for chain in chains {
+        let slots = (0..after.len())
+            .filter(|index| after[*index].chain == chain)
+            .collect::<Vec<_>>();
+        let anchors = slots
+            .iter()
+            .copied()
+            .filter(|index| after[*index].unmanaged())
+            .collect::<Vec<_>>();
+        let anchor_at = |tuple: &str| {
+            anchors
+                .iter()
+                .position(|index| after[*index].tuple == tuple)
+        };
+        let before_chain = before
+            .iter()
+            .filter(|entry| entry.chain == chain)
+            .collect::<Vec<_>>();
+        // the gap between rules mise does not manage that a rule was in
+        // before the apply: the one before the first of them still there
+        let gap_before = |comment: &str| {
+            let at = before_chain
+                .iter()
+                .position(|entry| entry.comment.as_deref() == Some(comment))?;
+            Some(
+                before_chain[at + 1..]
+                    .iter()
+                    .filter(|entry| entry.unmanaged())
+                    .find_map(|entry| anchor_at(&entry.tuple))
+                    .unwrap_or(anchors.len()),
+            )
+        };
+        let mut ours = slots
+            .iter()
+            .filter_map(|index| {
+                let entry = &after[*index];
+                let rank = entry.ours(names)?;
+                let gap = entry
+                    .comment
+                    .as_deref()
+                    .and_then(gap_before)
+                    .unwrap_or_else(|| anchors.iter().filter(|anchor| **anchor < *index).count());
+                Some((rank, gap, *index))
+            })
+            .collect::<Vec<_>>();
+        ours.sort_by_key(|(rank, ..)| *rank);
+        for pair in ours.windows(2) {
+            let ((earlier, earlier_gap, _), (_, gap, _)) = (pair[0], pair[1]);
+            if earlier_gap > gap {
+                bail!(
+                    "UFW rule '{}' would have to move past rule {} in {}, which mise does not manage, and that could change what either rule lets in or blocks; move or delete that rule, declare mise's rules in their current order, or set exclusive = true",
+                    names[earlier],
+                    anchors[gap] + 1,
+                    path.display()
+                );
+            }
+        }
+        let mut order = std::collections::VecDeque::new();
+        let mut ours = ours.into_iter().peekable();
+        for gap in 0..=anchors.len() {
+            while let Some((_, _, index)) = ours.next_if(|(_, at, _)| *at == gap) {
+                order.push_back(index);
+            }
+            if let Some(anchor) = anchors.get(gap) {
+                order.push_back(*anchor);
+            }
+        }
+        // a rule of mise's that `names` does not list keeps its place
+        let listed = order.iter().copied().collect::<HashSet<_>>();
+        let mut order = order.into_iter();
+        let mut chain_order = std::collections::VecDeque::new();
+        for slot in &slots {
+            if listed.contains(slot) {
+                chain_order.extend(order.next());
+            } else {
+                chain_order.push_back(*slot);
+            }
+        }
+        placed.push((chain, chain_order));
+    }
+    Ok(after
+        .iter()
+        .map(|entry| {
+            let (_, order) = placed
+                .iter_mut()
+                .find(|(chain, _)| *chain == entry.chain)
+                .expect("every chain is placed");
+            order.pop_front().expect("one rule per slot")
+        })
+        .collect())
+}
+
+/// UFW's user rules in the order UFW checks them, one list per address
+/// family UFW filters. `ufw show added` cannot stand in for this: it lists
+/// IPv6-only rules after all the others.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct UfwLayout {
-    families: Vec<Vec<Option<String>>>,
+    families: Vec<Vec<UfwEntry>>,
 }
 
 impl UfwLayout {
-    /// The names of mise's rules in one family, in order.
-    fn names(&self, family: usize) -> Vec<&str> {
-        self.families[family]
-            .iter()
-            .flatten()
-            .filter_map(|comment| comment.strip_prefix("mise:"))
-            .collect()
-    }
-
-    /// Whether mise's rules in one family are the request's, in its order.
+    /// Whether mise's rules in one family are the request's, and in its
+    /// order within each chain. Rules in different chains never see the same
+    /// packet, so their order relative to each other does not matter.
     fn family_matches(&self, family: usize, rules: &[FirewallRule]) -> bool {
-        let owned = self.families[family]
+        let entries = &self.families[family];
+        let wanted = ufw_family_rules(rules, family)
+            .map(|rule| rule.name.as_str())
+            .collect::<Vec<_>>();
+        let owned = entries
             .iter()
-            .flatten()
-            .filter(|comment| ufw_owned_comment(comment))
-            .count();
-        let names = self.names(family);
-        owned == names.len()
-            && names
-                .into_iter()
-                .eq(ufw_family_rules(rules, family).map(|rule| rule.name.as_str()))
+            .filter(|entry| !entry.unmanaged())
+            .collect::<Vec<_>>();
+        let ranks = owned
+            .iter()
+            .map(|entry| entry.ours(&wanted))
+            .collect::<Option<Vec<_>>>();
+        let Some(ranks) = ranks else {
+            return false;
+        };
+        let mut seen = ranks.clone();
+        seen.sort_unstable();
+        seen.dedup();
+        seen.len() == wanted.len()
+            && ranks.len() == wanted.len()
+            && owned
+                .iter()
+                .zip(&ranks)
+                .enumerate()
+                .all(|(at, (entry, rank))| {
+                    owned[..at]
+                        .iter()
+                        .zip(&ranks)
+                        .all(|(earlier, earlier_rank)| {
+                            earlier.chain != entry.chain || earlier_rank < rank
+                        })
+                })
     }
 
     fn matches(&self, rules: &[FirewallRule]) -> bool {
@@ -1954,21 +2094,59 @@ impl UfwLayout {
                 .map(|rule| format!("mise:{}", rule.name))
                 .collect::<Vec<_>>();
             entries.retain(|entry| {
-                entry.as_deref().is_none_or(|comment| {
-                    !ufw_owned_comment(comment) || kept.iter().any(|kept| kept == comment)
-                })
+                entry.unmanaged()
+                    || entry
+                        .comment
+                        .as_deref()
+                        .is_some_and(|comment| kept.iter().any(|kept| kept == comment))
             });
             for rule in ufw_family_rules(rules, family) {
                 let comment = format!("mise:{}", rule.name);
                 if !entries
                     .iter()
-                    .any(|entry| entry.as_deref() == Some(comment.as_str()))
+                    .any(|entry| entry.comment.as_deref() == Some(comment.as_str()))
                 {
-                    entries.push(Some(comment));
+                    entries.push(UfwEntry {
+                        comment: Some(comment),
+                        chain: ufw_chain(rule).to_string(),
+                        tuple: String::new(),
+                    });
                 }
             }
         }
         projected
+    }
+
+    /// Refuses, before anything changes, an apply whose rules could not be
+    /// put in order (see [`ufw_arrangement`]): `self` is the layout before
+    /// the apply.
+    fn check_arrangement(
+        &self,
+        projected: &Self,
+        rules: &[FirewallRule],
+        dir: &Path,
+    ) -> Result<()> {
+        for (family, entries) in projected.families.iter().enumerate() {
+            let names = ufw_family_rules(rules, family)
+                .map(|rule| rule.name.as_str())
+                .collect::<Vec<_>>();
+            ufw_arrangement(
+                &self.families[family],
+                entries,
+                &names,
+                &dir.join(UFW_FAMILY_FILES[family]),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// The iptables chain UFW checks a rule in.
+fn ufw_chain(rule: &FirewallRule) -> &'static str {
+    if rule.direction == FirewallDirection::Outgoing {
+        "ufw-user-output"
+    } else {
+        "ufw-user-input"
     }
 }
 
@@ -1993,33 +2171,63 @@ fn ufw_family_rules(rules: &[FirewallRule], family: usize) -> impl Iterator<Item
 /// UFW knows a rule by everything but its comment: adding a rule it has only
 /// updates the comment where the rule is, so its commands can move a rule
 /// only by deleting it and adding it again, and the rule is gone in between.
-/// Instead mise moves its rules within UFW's rule file, each into a place one
-/// of its rules held, so the rules it does not manage keep their places. It
-/// loads the file with `iptables-restore -n`, which replaces UFW's chains in
-/// one transaction, and then writes it, so that UFW reads the new order back.
-/// If the apply stops in between, status reads the old order from the file
-/// and reports drift.
-fn reorder_ufw_rules(ufw: &Path, files: &UfwFiles, request: &FirewallRequest) -> Result<()> {
+/// Instead mise moves its rules within UFW's rule files, each into a place
+/// one of its rules held (see [`ufw_arrangement`]), so the rules it does not
+/// manage keep their places. It loads each file with `iptables-restore -n`,
+/// which replaces that family's UFW chains in one transaction, loading back
+/// the families already loaded if one fails, and then writes the files, so
+/// that UFW reads the new order back. If the apply stops in between, status
+/// reads the old order from the files and reports drift. It holds UFW's lock
+/// throughout, from reading the files to writing them.
+fn reorder_ufw_rules(
+    ufw: &Path,
+    files: &UfwFiles,
+    before: &UfwLayout,
+    request: &FirewallRequest,
+) -> Result<()> {
     let active = ufw_active_at(ufw);
+    // no `ufw` command changes the rule files while this holds UFW's lock,
+    // so none of their changes is lost when the files are replaced
+    let _lock = files.lock()?;
+    let mut changes = vec![];
     for family in files.families() {
         let path = files.path(family);
         let names = ufw_family_rules(&request.rules, family)
             .map(|rule| rule.name.as_str())
             .collect::<Vec<_>>();
-        let Some(reordered) = files.read(family)?.reordered(&names, &path)? else {
-            continue;
-        };
-        let text = reordered.render();
-        if active {
-            run_with_stdin(&files.restore[family], &["-n"], text.as_bytes()).wrap_err_with(|| {
-                format!(
-                    "could not load {} with mise's UFW rules in the declared order; the rules are unchanged",
-                    path.display()
-                )
-            })?;
+        let current = files.read(family)?;
+        if let Some(arranged) = current.arranged(&before.families[family], &names, &path)? {
+            changes.push((family, path, current.render(), arranged.render()));
         }
-        let mode = fs::metadata(&path)?.permissions().mode() & 0o7777;
-        write_atomic(&path, text.as_bytes(), mode).wrap_err_with(|| {
+    }
+    if active {
+        // load every family, and if one fails put back the ones loaded
+        // before it, so that the families never check rules in different
+        // orders
+        for (loaded, (family, path, _, text)) in changes.iter().enumerate() {
+            let Err(error) = run_with_stdin(&files.restore[*family], &["-n"], text.as_bytes())
+            else {
+                continue;
+            };
+            let failed = path.display();
+            for (family, path, previous, _) in &changes[..loaded] {
+                if let Err(undo) =
+                    run_with_stdin(&files.restore[*family], &["-n"], previous.as_bytes())
+                {
+                    return Err(error.wrap_err(format!(
+                        "could not load {failed} with mise's UFW rules in the declared order, nor load {} back in its previous order ({undo:#}); that family checks mise's rules in the declared order until `ufw reload`",
+                        path.display()
+                    )));
+                }
+            }
+            return Err(error.wrap_err(format!(
+                "could not load {failed} with mise's UFW rules in the declared order; the rules are unchanged"
+            )));
+        }
+    }
+    for (_, path, _, text) in &changes {
+        let mode = fs::metadata(path)?.permissions().mode() & 0o7777;
+        write_atomic(path, text.as_bytes(), mode).wrap_err_with(|| {
             format!(
                 "UFW loaded mise's rules in the declared order, but {} could not be written; the next `mise bootstrap firewall apply` writes it",
                 path.display()
@@ -2040,41 +2248,24 @@ fn ufw_active_at(ufw: &Path) -> bool {
 /// Marks a dry-run line that explains a failure instead of naming a command.
 const PREVIEW_NOTE: &str = "# ";
 
-/// The dry-run lines for putting mise's UFW rules in order, from the layout
-/// the apply's first steps leave.
-fn ufw_reorder_preview(layout: &UfwLayout, rules: &[FirewallRule]) -> Vec<Vec<String>> {
-    let mut commands = vec![];
-    for (family, entries) in layout.families.iter().enumerate() {
-        let path = Path::new(UFW_RULES_DIR).join(UFW_FAMILY_FILES[family]);
-        let names = ufw_family_rules(rules, family)
-            .map(|rule| rule.name.as_str())
-            .collect::<Vec<_>>();
-        if let Err(error) = ufw_check_reorder(entries, &names, &path) {
-            commands.push(vec![format!("{PREVIEW_NOTE}{error}")]);
-        } else if !layout.family_matches(family, rules) {
-            commands.push(vec![
-                ["iptables-restore", "ip6tables-restore"][family].to_string(),
-                "-n".to_string(),
-                format!("< {} with mise's rules in declared order", path.display()),
-            ]);
-        }
-    }
-    commands
+/// The live UFW layout before the apply, and as the apply's first steps
+/// leave it, for the dry-run preview.
+struct UfwPreviewLayout {
+    before: UfwLayout,
+    projected: UfwLayout,
 }
 
-/// The live UFW layout as the apply's first steps leave it, for the dry-run
-/// preview.
-fn ufw_projected_layout(rules: &[FirewallRule]) -> Option<UfwLayout> {
-    let layout = UfwFiles::system().layout().ok()?;
-    let added = ufw_added_rules()
-        .ok()?
+fn ufw_preview_layout(rules: &[FirewallRule]) -> Result<UfwPreviewLayout> {
+    let before = UfwFiles::system().layout()?;
+    let added = ufw_added_rules()?
         .iter()
         .filter_map(|line| line.strip_prefix("ufw "))
         .filter_map(|line| shell_words::split(line).ok())
         .collect::<Vec<_>>();
-    Some(layout.projected(rules, |rule| {
+    let projected = before.projected(rules, |rule| {
         added.iter().any(|tokens| ufw_rule_matches(tokens, rule))
-    }))
+    });
+    Ok(UfwPreviewLayout { before, projected })
 }
 
 fn ufw_added_rules() -> Result<Vec<String>> {
@@ -2221,7 +2412,7 @@ fn preview_commands(request: &FirewallRequest) -> Result<&[Vec<String>]> {
 fn effective_preview_commands(
     effective: &FirewallRequest,
     backend: FirewallBackend,
-    ufw_layout: Option<&UfwLayout>,
+    ufw_layout: Option<&Result<UfwPreviewLayout>>,
 ) -> Vec<Vec<String>> {
     let mut commands = vec![];
     match effective.state {
@@ -2255,6 +2446,25 @@ fn effective_preview_commands(
                             .map(str::to_string)
                             .collect::<Vec<_>>()
                     };
+                    let layout = ufw_layout.filter(|_| !effective.exclusive);
+                    // apply checks the live layout before it changes
+                    // anything, so a refusal is all it would do
+                    let refusal = match layout {
+                        Some(Err(error)) => Some(format!("{error:#}")),
+                        Some(Ok(layout)) => layout
+                            .before
+                            .check_arrangement(
+                                &layout.projected,
+                                &effective.rules,
+                                Path::new(UFW_RULES_DIR),
+                            )
+                            .err()
+                            .map(|error| format!("{error:#}")),
+                        None => None,
+                    };
+                    if let Some(refusal) = refusal {
+                        return vec![vec![format!("{PREVIEW_NOTE}{refusal}")]];
+                    }
                     if effective.exclusive {
                         commands.push(ufw(&UFW_RESET_ARGS));
                     }
@@ -2264,8 +2474,20 @@ fn effective_preview_commands(
                         commands.push(command);
                     }
                     // the moves that put the rules in order, from the live layout
-                    if let Some(layout) = ufw_layout.filter(|_| !effective.exclusive) {
-                        commands.extend(ufw_reorder_preview(layout, &effective.rules));
+                    if let Some(Ok(layout)) = layout {
+                        for family in 0..layout.projected.families.len() {
+                            if !layout.projected.family_matches(family, &effective.rules) {
+                                let path = Path::new(UFW_RULES_DIR).join(UFW_FAMILY_FILES[family]);
+                                commands.push(vec![
+                                    ["iptables-restore", "ip6tables-restore"][family].to_string(),
+                                    "-n".to_string(),
+                                    format!(
+                                        "< {} with mise's rules in declared order",
+                                        path.display()
+                                    ),
+                                ]);
+                            }
+                        }
                     }
                     commands.extend(ufw_finish_args(effective).iter().map(|args| ufw(args)));
                 }
@@ -2765,6 +2987,9 @@ mod tests {
 ### tuple ### deny any 53 0.0.0.0/0 any 0.0.0.0/0 out_eth0 comment=6d6973653a646e73
 -A ufw-user-output -o eth0 -p tcp --dport 53 -j DROP
 
+### tuple ### allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 in comment=6d6973653a776562
+-A ufw-user-input -p tcp --dport 80 -j ACCEPT
+
 ### END RULES ###
 
 ### RATE LIMITING ###
@@ -2784,15 +3009,33 @@ COMMIT
                 .map(|rule| rule.comment.clone().unwrap_or_default())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(comments(&file), ["mise:ssh", "", "mise:lim", "mise:dns"]);
-        let path = Path::new("user.rules");
-        assert!(
-            file.reordered(&["ssh", "lim", "dns"], path)
-                .unwrap()
-                .is_none()
+        assert_eq!(
+            comments(&file),
+            ["mise:ssh", "", "mise:lim", "mise:dns", "mise:web"]
         );
+        let chains = file
+            .entries()
+            .into_iter()
+            .map(|entry| entry.chain)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            chains,
+            [
+                "ufw-user-input",
+                "ufw-user-input",
+                "ufw-user-input",
+                "ufw-user-output",
+                "ufw-user-input"
+            ]
+        );
+        let path = Path::new("user.rules");
+        let arranged = |names: &[&str]| file.arranged(&file.entries(), names, path);
+        assert!(arranged(&["ssh", "lim", "dns", "web"]).unwrap().is_none());
+        // dns is an outgoing rule, so its place among the incoming ones does
+        // not matter
+        assert!(arranged(&["dns", "ssh", "lim", "web"]).unwrap().is_none());
         // lim would have to cross the rule mise does not manage
-        let error = file.reordered(&["lim", "ssh", "dns"], path).unwrap_err();
+        let error = arranged(&["lim", "ssh", "dns", "web"]).unwrap_err();
         assert!(
             error
                 .to_string()
@@ -2800,18 +3043,63 @@ COMMIT
             "{error}"
         );
 
-        let moved = file
-            .reordered(&["ssh", "dns", "lim"], path)
-            .unwrap()
-            .unwrap();
-        // the rule mise does not manage keeps its place
-        assert_eq!(comments(&moved), ["mise:ssh", "", "mise:dns", "mise:lim"]);
-        assert_eq!(moved.rules[3], file.rules[2]);
+        let moved = arranged(&["ssh", "web", "lim", "dns"]).unwrap().unwrap();
+        // the rule mise does not manage, and the outgoing rule, keep their
+        // places
+        assert_eq!(
+            comments(&moved),
+            ["mise:ssh", "", "mise:web", "mise:dns", "mise:lim"]
+        );
+        assert_eq!(moved.rules[1], file.rules[1]);
+        assert_eq!(moved.rules[3], file.rules[3]);
+        assert_eq!(moved.rules[4], file.rules[2]);
         assert_eq!(moved.head, file.head);
         assert_eq!(moved.tail, file.tail);
         let text = moved.render();
         assert!(text.starts_with("*filter\n") && text.ends_with("COMMIT\n"));
         assert_eq!(UfwRulesFile::parse(&text), moved);
+    }
+
+    /// A rule whose match changed is added again at the end; it goes back
+    /// between the rules mise does not manage that it was between.
+    #[test]
+    fn ufw_rule_edited_ahead_of_another_rule_goes_back_to_its_place() {
+        let file = UfwRulesFile::parse(UFW_USER_RULES);
+        let mut after = file.clone();
+        let ssh = after.rules.remove(0);
+        after.rules.push(ssh);
+        let moved = after
+            .arranged(
+                &file.entries(),
+                &["ssh", "lim", "dns", "web"],
+                Path::new("user.rules"),
+            )
+            .unwrap()
+            .unwrap();
+        let comments = moved
+            .rules
+            .iter()
+            .map(|rule| rule.comment.clone().unwrap_or_default())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            comments,
+            ["mise:ssh", "", "mise:dns", "mise:lim", "mise:web"]
+        );
+    }
+
+    fn ufw_entry(comment: Option<&str>) -> UfwEntry {
+        UfwEntry {
+            comment: comment.map(str::to_string),
+            chain: "ufw-user-input".to_string(),
+            tuple: format!("### tuple ### {comment:?}"),
+        }
+    }
+
+    fn ufw_mise_entries(names: &[&str]) -> Vec<UfwEntry> {
+        names
+            .iter()
+            .map(|name| ufw_entry(Some(&format!("mise:{name}"))))
+            .collect()
     }
 
     /// `ufw show added` lists IPv6-only rules last, so each family's order
@@ -2822,12 +3110,7 @@ COMMIT
         let web = port_rule("web", FirewallAction::Allow, 8000, 8000);
         let mut deny_v6 = port_rule("deny-v6", FirewallAction::Deny, 8000, 8000);
         deny_v6.source = Some("2001:db8::/32".parse().unwrap());
-        let mise = |names: &[&str]| {
-            names
-                .iter()
-                .map(|name| Some(format!("mise:{name}")))
-                .collect::<Vec<_>>()
-        };
+        let mise = ufw_mise_entries;
         let rules = [ssh, web, deny_v6];
         let layout = UfwLayout {
             families: vec![mise(&["ssh", "web"]), mise(&["ssh", "deny-v6", "web"])],
@@ -2842,7 +3125,7 @@ COMMIT
         assert!(ipv4_only.matches(&rules));
         // a leftover rule of mise's is drift
         let mut leftover = ipv4_only.clone();
-        leftover.families[0].push(Some("mise-transition:a1B2c3D4:web".to_string()));
+        leftover.families[0].push(ufw_entry(Some("mise-transition:a1B2c3D4:web")));
         assert!(!leftover.matches(&rules));
     }
 
@@ -2854,37 +3137,72 @@ COMMIT
         request.backend = FirewallBackend::Ufw;
         let deny = port_rule("deny-8000", FirewallAction::Deny, 8000, 8000);
         request.rules.insert(0, deny);
-        let layout = UfwLayout {
-            families: vec![
-                vec![
-                    Some("mise:ssh".to_string()),
-                    Some("mise:deny-8000".to_string()),
-                    None,
-                ],
-                vec![
-                    Some("mise:ssh".to_string()),
-                    Some("mise:deny-8000".to_string()),
-                ],
-            ],
+        let mut ipv4 = ufw_mise_entries(&["ssh", "deny-8000"]);
+        ipv4.push(ufw_entry(None));
+        let before = UfwLayout {
+            families: vec![ipv4, ufw_mise_entries(&["ssh", "deny-8000"])],
         };
-        let preview = |layout: &UfwLayout| {
-            effective_preview_commands(&request, FirewallBackend::Ufw, Some(layout))
+        let preview = |unchanged: &dyn Fn(&FirewallRule) -> bool| {
+            let layout = Ok(UfwPreviewLayout {
+                projected: before.projected(&request.rules, unchanged),
+                before: before.clone(),
+            });
+            effective_preview_commands(&request, FirewallBackend::Ufw, Some(&layout))
                 .into_iter()
                 .map(|command| command.join(" "))
                 .filter(|command| command.contains("restore"))
                 .collect::<Vec<_>>()
         };
-        let unchanged = layout.projected(&request.rules, |_| true);
         assert_eq!(
-            preview(&unchanged),
+            preview(&|_| true),
             [
                 "iptables-restore -n < /etc/ufw/user.rules with mise's rules in declared order",
                 "ip6tables-restore -n < /etc/ufw/user6.rules with mise's rules in declared order",
             ]
         );
         // ssh changed, so the apply adds it again after deny-8000
-        let changed = layout.projected(&request.rules, |rule| rule.name != "ssh");
-        assert!(preview(&changed).is_empty());
+        assert!(preview(&|rule| rule.name != "ssh").is_empty());
+    }
+
+    /// When apply would refuse before changing anything, the dry run shows
+    /// only that refusal.
+    #[test]
+    fn ufw_preview_shows_only_a_refusal() {
+        let mut request = request_with_ssh(None);
+        request.backend = FirewallBackend::Ufw;
+        request
+            .rules
+            .push(port_rule("web", FirewallAction::Allow, 80, 80));
+        let preview = |layout: Result<UfwPreviewLayout>| {
+            effective_preview_commands(&request, FirewallBackend::Ufw, Some(&layout))
+                .into_iter()
+                .map(|command| command.join(" "))
+                .collect::<Vec<_>>()
+        };
+        let unreadable = preview(Err(eyre!(
+            "could not read UFW's rules from /etc/ufw/user.rules"
+        )));
+        assert_eq!(
+            unreadable,
+            ["# could not read UFW's rules from /etc/ufw/user.rules"]
+        );
+
+        // web is ahead of a rule mise does not manage, and ssh behind it
+        let mut ipv4 = ufw_mise_entries(&["web"]);
+        ipv4.push(ufw_entry(None));
+        ipv4.extend(ufw_mise_entries(&["ssh"]));
+        let before = UfwLayout {
+            families: vec![ipv4, ufw_mise_entries(&["web", "ssh"])],
+        };
+        let crossing = preview(Ok(UfwPreviewLayout {
+            projected: before.projected(&request.rules, |_| true),
+            before,
+        }));
+        assert_eq!(crossing.len(), 1, "{crossing:?}");
+        assert!(
+            crossing[0].starts_with("# UFW rule 'ssh' would have to move past rule 2"),
+            "{crossing:?}"
+        );
     }
 
     /// A stand-in for `ufw` that, like UFW 0.36, keeps one rule file per
@@ -2965,6 +3283,7 @@ render
                 fake_restore(dir, "iptables-restore"),
                 fake_restore(dir, "ip6tables-restore"),
             ],
+            lock: dir.join("ufw.lock"),
         };
         (ufw, files)
     }
@@ -3010,12 +3329,10 @@ render
         let dir = tempfile::tempdir().unwrap();
         let (ufw, files) = fake_ufw_files(dir.path());
         let names = |family: usize| {
-            files
-                .layout()
-                .unwrap()
-                .names(family)
+            files.layout().unwrap().families[family]
                 .iter()
-                .map(|name| name.to_string())
+                .filter_map(|entry| entry.comment.as_deref()?.strip_prefix("mise:"))
+                .map(str::to_string)
                 .collect::<Vec<_>>()
         };
         let mut request = request_with_ssh(None);
@@ -3025,19 +3342,23 @@ render
         apply_ufw(&ufw, &files, &request).unwrap();
         assert_eq!(names(0), ["ssh", "deny-8000"]);
 
-        // the IPv6 load fails: IPv4 is reordered, IPv6 is not, and status
-        // sees the drift
+        // the IPv6 load fails: the IPv4 order is loaded back as it was, both
+        // files keep it, and status sees the drift
         request.rules.reverse();
         fs::write(dir.path().join("log"), "").unwrap();
         fs::write(dir.path().join("fail-ip6tables-restore"), "").unwrap();
-        let error = apply_ufw(&ufw, &files, &request).unwrap_err();
-        assert!(format!("{error:#}").contains("user6.rules"), "{error:#}");
-        assert_eq!(names(0), ["deny-8000", "ssh"]);
+        let error = format!("{:#}", apply_ufw(&ufw, &files, &request).unwrap_err());
+        assert!(
+            error.contains("could not load") && error.contains("user6.rules"),
+            "{error}"
+        );
+        assert!(error.contains("the rules are unchanged"), "{error}");
+        assert_eq!(names(0), ["ssh", "deny-8000"]);
         assert_eq!(names(1), ["ssh", "deny-8000"]);
         assert!(!files.layout().unwrap().matches(&request.rules));
         let loaded = fs::read_to_string(dir.path().join("loaded-iptables-restore")).unwrap();
         assert!(
-            loaded.find("mise:deny-8000").unwrap() < loaded.find("mise:ssh").unwrap(),
+            loaded.find("mise:ssh").unwrap() < loaded.find("mise:deny-8000").unwrap(),
             "{loaded}"
         );
         // no rule was removed to move it
