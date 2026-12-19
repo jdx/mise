@@ -88,9 +88,7 @@ impl NixRoot {
             // Kept before the move, so an interrupted repair can be resumed,
             // and added to what an earlier repair of this object recorded.
             let kept = match &prior {
-                // A retry after a failed repair finds the same links again.
-                Some(prior) if prior.contains(&text) => prior.clone(),
-                Some(prior) => format!("{prior}\n{text}"),
+                Some(prior) => keep(prior, text),
                 None => text,
             };
             write_record(&record, &kept)?;
@@ -154,6 +152,16 @@ impl NixRoot {
 /// Under `runtime`, which root scans and cleanup leave alone.
 fn record_path(root: &Path, name: &str) -> PathBuf {
     root.join("runtime/repairs").join(name)
+}
+
+/// Adds a report to a record. Reports never hold a blank line, so one
+/// separates them, and a retry that finds the same links adds nothing.
+fn keep(prior: &str, report: String) -> String {
+    if prior.split("\n\n").any(|kept| kept == report) {
+        prior.to_string()
+    } else {
+        format!("{prior}\n\n{report}")
+    }
 }
 
 fn read_record(record: &Path) -> Result<Option<String>> {
@@ -461,6 +469,23 @@ mod tests {
             Some(std::env::current_dir()?.canonicalize()?)
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_record_keeps_every_distinct_report_once() {
+        let older = report(
+            &BTreeSet::from([Affected::Install(PathBuf::from("/installs/jq/1.7.1"))]),
+            &[],
+        );
+        let newer = report(
+            &BTreeSet::from([Affected::Install(PathBuf::from("/installs/jq/1.7"))]),
+            &[],
+        );
+        let both = keep(&older, newer.clone());
+        assert!(both.contains("/installs/jq/1.7\n") || both.ends_with("/installs/jq/1.7"));
+        assert_eq!(both, format!("{older}\n\n{newer}"));
+        assert_eq!(keep(&both, newer), both);
+        assert_eq!(keep(&both, older), both);
     }
 
     #[test]
