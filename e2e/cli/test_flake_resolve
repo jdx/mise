@@ -102,12 +102,14 @@ if [[ $MISE_PLATFORM == linux-* ]]; then
   assert_fail_contains "MISE_SAFE=1 mise flake run --sandbox --no-build" "safe mode"
   assert_fail_contains "mise flake run --sandbox .#demo -- --help" "no independent local build pin"
   assert_fail_contains "mise flake run --sandbox .#demo -- --no-build" "no independent local build pin"
-  assert_fail_contains "mise flake run .#demo -- --help" "missing signed flake build receipt"
-  assert_fail_contains "mise flake run .#demo -- --no-build" "missing signed flake build receipt"
 else
   assert_fail_contains "mise flake run --sandbox" "sandboxed Nix apps require Linux"
-  assert_fail_contains "mise flake run" "missing signed flake app receipt"
 fi
+# Local builds are the default on both platforms: offline, with nothing
+# built before, an app fails for want of a local pin. Arguments after --
+# belong to the app.
+assert_fail_contains "mise flake run .#demo -- --help" "missing signed flake build receipt"
+assert_fail_contains "mise flake run .#demo -- --no-build" "missing signed flake build receipt"
 assert_fail_contains "MISE_SAFE=1 mise flake develop . -- true" "safe mode"
 assert_fail_contains "MISE_SAFE=1 mise flake develop --snapshot -- true" "safe mode"
 assert_fail_contains "mise flake develop --snapshot --no-build -- true" "missing signed development shell receipt"
