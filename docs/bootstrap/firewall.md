@@ -139,8 +139,10 @@ rule by its `name`, so keep names stable.
 | `destination` | IPv4 or IPv6 CIDR                          | Any          | Same address family as `source`                                |
 | `interface`   | Interface name, such as `"eth0"`           | Any          | nftables and UFW only                                          |
 
-With nftables and UFW, rules apply in the order you declare them; firewalld
-orders the rules in a policy itself. When a rule needs a feature the chosen
+With nftables and UFW, rules apply in the order you declare them, and the
+first rule that matches wins; an apply moves existing rules when you reorder
+them. firewalld checks every deny and reject rule in a policy before any allow
+rule, whatever the order. When a rule needs a feature the chosen
 backend lacks, mise asks you to pick another backend instead of applying a
 weaker rule.
 
@@ -166,6 +168,9 @@ on the host. mise keeps the rules it applied until you remove them explicitly,
 so several config files can each add rules without removing each other's.
 
 - To remove one rule, keep its `name` and set `state = "absent"`.
+- A rule kept on record moves after every declared rule, and kept rules keep
+  their order among themselves. With nftables and UFW a rule that no config
+  declares never overrides one that a config does.
 - `state = "disabled"` removes mise's policy from the running firewall but
   keeps its rules on record. With UFW it disables UFW for the whole host.
 - `state = "absent"` deletes mise's rules and its record of them, and leaves

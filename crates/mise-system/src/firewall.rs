@@ -811,23 +811,25 @@ fn effective_request(
         .iter()
         .map(|rule| rule.name.as_str())
         .collect::<HashSet<_>>();
-    let mut rules = IndexMap::<String, FirewallRule>::new();
+    // Declared rules come first, in declared order, and the rules kept on
+    // record follow in their recorded order. Rules match first to last on
+    // nftables and UFW, so a rule the config no longer names never overrides
+    // one it does, and dropping a rule from the config moves no other rule
+    // ahead of a declared one.
+    let mut rules = request
+        .rules
+        .iter()
+        .filter(|rule| rule.state == FirewallRuleState::Present)
+        .map(|rule| (rule.name.clone(), rule.clone()))
+        .collect::<IndexMap<_, _>>();
     if !request.exclusive
         && let Some(state) = state
     {
         for rule in &state.request.rules {
             if rule.state == FirewallRuleState::Present && !declared.contains(rule.name.as_str()) {
-                rules.insert(rule.name.clone(), rule.clone());
-            }
-        }
-    }
-    for rule in &request.rules {
-        match rule.state {
-            FirewallRuleState::Present => {
-                rules.insert(rule.name.clone(), rule.clone());
-            }
-            FirewallRuleState::Absent => {
-                rules.shift_remove(&rule.name);
+                rules
+                    .entry(rule.name.clone())
+                    .or_insert_with(|| rule.clone());
             }
         }
     }
@@ -1554,6 +1556,7 @@ fn apply_ufw(request: &FirewallRequest) -> Result<()> {
             .collect::<Vec<_>>();
         add_ufw_rules(&ufw, &stable)?;
         remove_ufw_commands(&ufw, &transition)?;
+        reorder_ufw_rules(&ufw, request)?;
         return finish_ufw_apply(&ufw, request);
     }
     let stable = request
@@ -1673,6 +1676,56 @@ fn ufw_owned_comment(comment: &str) -> bool {
             .chars()
             .all(|character| character.is_ascii_alphanumeric())
         && validate_name(name).is_ok()
+}
+
+/// Puts mise's UFW rules in the request's order. UFW knows a rule by
+/// everything but its comment: adding one that exists only updates the comment
+/// and leaves it where it was, so the steps above never move a rule. Each rule
+/// after the longest leading run of the request that is already in order is
+/// deleted and appended again, in order. While a rule is moved it is briefly
+/// absent; established connections, such as the SSH session running mise,
+/// stay open through UFW's own rules.
+fn reorder_ufw_rules(ufw: &Path, request: &FirewallRequest) -> Result<()> {
+    let current = ufw_added_rules()?
+        .iter()
+        .filter_map(|line| line.strip_prefix("ufw "))
+        .filter_map(|line| shell_words::split(line).ok())
+        .filter_map(|tokens| {
+            value_after(&tokens, "comment")
+                .and_then(|comment| comment.strip_prefix("mise:"))
+                .map(str::to_string)
+        })
+        .collect::<Vec<_>>();
+    let desired = request
+        .rules
+        .iter()
+        .map(|rule| rule.name.as_str())
+        .collect::<Vec<_>>();
+    let in_order = ufw_rules_in_order(&current, &desired);
+    for rule in &request.rules[in_order..] {
+        let command = render_ufw_rule(rule);
+        let mut delete = vec!["--force".to_string(), "delete".to_string()];
+        delete.extend(command.iter().cloned());
+        run_owned(ufw, &delete)?;
+        run_owned(ufw, &command)?;
+    }
+    Ok(())
+}
+
+/// How many of the desired rules, from the first, already appear in that
+/// order among the current ones.
+fn ufw_rules_in_order(current: &[String], desired: &[&str]) -> usize {
+    let mut position = 0;
+    for (index, name) in desired.iter().enumerate() {
+        match current[position..]
+            .iter()
+            .position(|current| current == name)
+        {
+            Some(offset) => position += offset + 1,
+            None => return index,
+        }
+    }
+    desired.len()
 }
 
 fn ufw_added_rules() -> Result<Vec<String>> {
@@ -2248,6 +2301,94 @@ mod tests {
         let effective = effective_request(&desired, Some(&state));
         assert_eq!(effective.rules.len(), 1);
         assert_eq!(effective.rules[0].name, "ssh");
+    }
+
+    fn port_rule(name: &str, action: FirewallAction, start: u16, end: u16) -> FirewallRule {
+        FirewallRule {
+            name: name.to_string(),
+            state: FirewallRuleState::Present,
+            direction: FirewallDirection::Incoming,
+            action,
+            port: Some(FirewallPort { start, end }),
+            protocol: Some(FirewallProtocol::Tcp),
+            source: None,
+            destination: None,
+            interface: None,
+        }
+    }
+
+    /// A kept allow that overlaps a declared deny must not move ahead of it
+    /// when an unrelated rule leaves the config.
+    #[test]
+    fn kept_rules_never_move_ahead_of_declared_rules() {
+        let ssh = request_with_ssh(None).rules.remove(0);
+        let deny = port_rule("deny-8000", FirewallAction::Deny, 8000, 8000);
+        let allow = port_rule("allow-8000-8010", FirewallAction::Allow, 8000, 8010);
+        let extra = port_rule("extra", FirewallAction::Allow, 9000, 9000);
+        // the allow was applied first and has since left the config
+        let mut recorded = request_with_ssh(None);
+        recorded.rules = vec![allow.clone(), ssh.clone(), deny.clone(), extra.clone()];
+        let state = FirewallStateFile {
+            backend: FirewallBackend::Nftables,
+            digest: "old".to_string(),
+            live_fingerprint: None,
+            request: recorded,
+        };
+        let mut desired = request_with_ssh(None);
+        desired.ssh_connection = None;
+        desired.rules = vec![ssh.clone(), deny.clone(), extra.clone()];
+        let names = |request: &FirewallRequest| {
+            request
+                .rules
+                .iter()
+                .map(|rule| rule.name.clone())
+                .collect::<Vec<_>>()
+        };
+        let effective = effective_request(&desired, Some(&state));
+        assert_eq!(
+            names(&effective),
+            ["ssh", "deny-8000", "extra", "allow-8000-8010"]
+        );
+
+        // dropping the unrelated rule leaves the deny ahead of the kept allow
+        desired.rules = vec![ssh, deny];
+        let state = FirewallStateFile {
+            request: effective,
+            ..state
+        };
+        let effective = effective_request(&desired, Some(&state));
+        assert_eq!(
+            names(&effective),
+            ["ssh", "deny-8000", "extra", "allow-8000-8010"]
+        );
+        let rendered = render_nftables(&effective, "abc", false);
+        let position = |comment: &str| rendered.find(comment).unwrap();
+        assert!(position("mise:deny-8000") < position("mise:allow-8000-8010"));
+        let ufw = effective
+            .rules
+            .iter()
+            .map(render_ufw_rule)
+            .map(|args| args.join(" "))
+            .collect::<Vec<_>>();
+        let index = |comment: &str| ufw.iter().position(|rule| rule.ends_with(comment)).unwrap();
+        assert!(index("mise:deny-8000") < index("mise:allow-8000-8010"));
+    }
+
+    #[test]
+    fn ufw_moves_only_the_rules_after_the_leading_run_in_order() {
+        let current = ["allow-range", "ssh", "deny-8000", "extra"].map(str::to_string);
+        assert_eq!(
+            ufw_rules_in_order(&current, &["ssh", "deny-8000", "extra", "allow-range"]),
+            3
+        );
+        assert_eq!(
+            ufw_rules_in_order(&current, &["allow-range", "ssh", "deny-8000", "extra"]),
+            4
+        );
+        // a rule that is not there yet ends the run
+        assert_eq!(ufw_rules_in_order(&current, &["ssh", "new", "extra"]), 1);
+        assert_eq!(ufw_rules_in_order(&current, &["extra", "ssh"]), 1);
+        assert_eq!(ufw_rules_in_order(&[], &["ssh"]), 0);
     }
 
     #[test]
