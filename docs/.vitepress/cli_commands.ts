@@ -866,6 +866,19 @@ export const commands: { [key: string]: Command } = {
   mcp: {
     hide: false,
   },
+  nix: {
+    hide: false,
+    subcommands: {
+      store: {
+        hide: false,
+        subcommands: {
+          repair: {
+            hide: false,
+          },
+        },
+      },
+    },
+  },
   oci: {
     hide: false,
     subcommands: {

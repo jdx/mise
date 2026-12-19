@@ -788,6 +788,15 @@ Run the language server for mise config files over stdin/stdout
 \fBmcp\fR
 Run the Model Context Protocol server over stdin/stdout
 .TP
+\fBnix\fR
+[experimental] Manage the Nix store mise keeps for Nix tools
+.TP
+\fBnix store\fR
+[experimental] Check and repair objects in mise's Nix store
+.TP
+\fBnix store repair\fR
+[experimental] Set aside a store object that no longer matches its signed hash
+.TP
 \fBoci\fR
 [experimental] Build, push, and run OCI images of a project's tools
 .TP
@@ -7237,6 +7246,13 @@ Print help
 .SH "MISE FLAKE BUILD"
 [experimental] Build a local flake package using the signed Nix cache
 
+Like Nix, mise installs what the signed cache has and, on Linux, builds the
+rest in Bubblewrap with no network, credentials or home directory. It lists
+what it will download and build first. Uncached fixed outputs, such as
+source tarballs, are downloaded over HTTPS and checked against their pinned
+hashes. Use \-\-no\-build or nix.local_builds = false to only substitute.
+Offline, an earlier local build is verified and reused without building.
+
 Prints the absolute path of a private copy that remains available after
 mise exits. On supported Linux filesystems, repeated builds verify and
 reuse a signed copy. Changes to a retained copy stop the build. Requires
@@ -7256,26 +7272,23 @@ Allow one generated input during evaluation on Linux. Review the generator first
 \fB\-\-output\fR \fI<NAME>\fR
 Select one output instead of the package’s default output
 .TP
-\fB\-\-build\-local\fR
-On Linux, allow the trusted builder to run in Bubblewrap if the signed cache lacks this output. Approve missing build inputs separately. An initial build requires an online lookup. Repeat with MISE_OFFLINE=1 and \-\-build\-local to verify and reuse the pinned output without a network.
+\fB\-\-no\-build\fR
+Only use the signed cache: fail, naming what is missing, instead of building it. Same as nix.local_builds = false or Nix's \-\-max\-jobs 0
 .TP
 \fB\-\-allow\-shallow\-git\fR \fI<PIN>\fR
-On Linux, allow one independently verified shallow Git tree with \-\-build\-local. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay.
+On Linux, allow local builds to use one independently verified shallow Git tree. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay.
 .TP
 \fB\-\-public\-go\-module\fR \fI<MODULE@VERSION>\fR
-With \-\-build\-local, allow this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing \-\-go\-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. No redirects or fallback to Go or Git.
+For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing \-\-go\-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. No redirects or fallback to Go or Git.
 .TP
 \fB\-\-public\-go\-sum\fR \fI<SHA256>\fR
 With \-\-go\-vendor, approve sending ALL module names and versions in the snapshot's root go.sum to proxy.golang.org, including go.mod\-only entries. Never use this for private modules. First review every line of go.sum in the selected flake root. From that directory, run sha256sum go.sum and supply its 64 hex digits. Repeat that reviewed digest offline. Do not compute it inline or combine it with \-\-public\-go\-module.
 .TP
 \fB\-\-go\-vendor\fR \fI<DRV>\fR
-On Linux, allow vendoring only this exact /nix/store/...\-go\-modules.drv after a signed cache 404. Requires \-\-build\-local, \-\-go\-toolchain and either \-\-public\-go\-module for every version or \-\-public\-go\-sum. Repeat all approvals for offline reuse.
+On Linux, allow vendoring only this exact /nix/store/...\-go\-modules.drv after a signed cache 404. Requires local builds, \-\-go\-toolchain and either \-\-public\-go\-module for every version or \-\-public\-go\-sum. Repeat all approvals for offline reuse.
 .TP
 \fB\-\-go\-toolchain\fR \fI<STORE_PATH>\fR
 Authorize the signed Go store path declared by \-\-go\-vendor. Its bin/go runs offline in Bubblewrap against verified module files.
-.TP
-\fB\-\-build\-dependency\fR \fI<DRV>\fR
-With \-\-build\-local, authorize one trusted dependency builder by its full /nix/store/...drv path on a cache 404 for its own output. Repeat for each missing build input and repeat offline. Signed outputs still require every referenced store path in the signed cache.
 .TP
 \fB\-h, \-\-help\fR
 Print help
@@ -7311,9 +7324,14 @@ a mise environment, and its locked [packages] are added only with
 never use the flake. mise.lock and flake.lock are separate, and updating
 one never rewrites the other.
 
-Every input of the shell must be in the signed cache. A shell that needs
-the project's own packages or scripts, which only a local build provides,
-fails and names the missing input.
+Like nix develop, mise installs the inputs the signed cache has and, on
+Linux, builds the rest in Bubblewrap with no network, credentials or home
+directory. The shell derivation itself is never built. mise lists what it
+will download and build first. Uncached fixed outputs, such as source
+tarballs, are downloaded over HTTPS and checked against their pinned
+hashes. Later runs, including offline, verify and reuse the result. Use
+\-\-no\-build or nix.local_builds = false to only substitute: a missing input
+then fails and is named.
 
 On Linux, \-\-shell\-hook runs the flake's shellHook as Bash code after setup.
 Review it first. It can read project files and stdin, change the
@@ -7355,6 +7373,9 @@ Raise evaluation limits for large nixpkgs expressions. Each attempt can use over
 .TP
 \fB\-\-build\-import\fR \fI<DRV^OUTPUT>\fR
 Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
+.TP
+\fB\-\-no\-build\fR
+Only use the signed cache: fail, naming what is missing, instead of building it. Same as nix.local_builds = false or Nix's \-\-max\-jobs 0
 .TP
 \fB\-\-shell\-hook\fR
 Run the trusted shellHook before this command (Linux only)
@@ -7399,6 +7420,12 @@ Run the reviewed ci hook first on Linux
 .PP
 .RS 4
 mise flake develop \-\-shell\-hook '.#ci' \-\- cc \-\-version
+.RE
+.PP
+Use only inputs from the signed cache
+.PP
+.RS 4
+mise flake develop \-\-no\-build \-\- cargo test
 .RE
 .SH "MISE FLAKE RESOLVE"
 [experimental] Resolve a package, app or development shell to its Nix store paths
@@ -7462,9 +7489,9 @@ mise flake resolve '.#ci' \-\-dev\-shell \-\-json
 .SH "MISE FLAKE RUN"
 [experimental] Run a trusted local flake app
 
-Uses the signed Nix cache by default. On Linux, \-\-build\-local can
-build a missing app in Bubblewrap. Review the builder and program
-first. By default the app runs with your permissions in the current
+Like mise flake build, installs what the signed Nix cache has and on Linux
+builds a missing app in Bubblewrap, unless \-\-no\-build is given. Review the
+program first. By default the app runs with your permissions in the current
 directory. No shell hooks run. Repeat the approvals for offline use.
 
 On macOS, use foreground apps that wait for their workers. A detached
@@ -7477,8 +7504,8 @@ outlive the launcher. The command returns the launcher's exit status.
 On Linux, \-\-sandbox uses Bubblewrap to present the original /nix/store
 paths inside a private filesystem. The app has no checkout, host
 environment or network access. It inherits standard input and output.
-Combine \-\-sandbox with \-\-build\-local to run an approved local build
-under the same restrictions, including during offline replay.
+A locally built app runs under the same restrictions with \-\-sandbox,
+including during offline replay.
 A sandbox error stops the command without retrying it on the host.
 .PP
 \fBUsage:\fR mise flake run [OPTIONS] [<FLAKE>] [<ARGS>] ...
@@ -7492,26 +7519,23 @@ Raise evaluation limits for large nixpkgs expressions. Each attempt can use over
 \fB\-\-build\-import\fR \fI<DRV^OUTPUT>\fR
 Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse.
 .TP
-\fB\-\-build\-local\fR
-On Linux, allow the trusted builder to run in Bubblewrap if the signed cache lacks this output. Approve missing build inputs separately. An initial build requires an online lookup. Repeat with MISE_OFFLINE=1 and \-\-build\-local to verify and reuse the pinned output without a network.
+\fB\-\-no\-build\fR
+Only use the signed cache: fail, naming what is missing, instead of building it. Same as nix.local_builds = false or Nix's \-\-max\-jobs 0
 .TP
 \fB\-\-allow\-shallow\-git\fR \fI<PIN>\fR
-On Linux, allow one independently verified shallow Git tree with \-\-build\-local. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay.
+On Linux, allow local builds to use one independently verified shallow Git tree. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay.
 .TP
 \fB\-\-public\-go\-module\fR \fI<MODULE@VERSION>\fR
-With \-\-build\-local, allow this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing \-\-go\-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. No redirects or fallback to Go or Git.
+For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing \-\-go\-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. No redirects or fallback to Go or Git.
 .TP
 \fB\-\-public\-go\-sum\fR \fI<SHA256>\fR
 With \-\-go\-vendor, approve sending ALL module names and versions in the snapshot's root go.sum to proxy.golang.org, including go.mod\-only entries. Never use this for private modules. First review every line of go.sum in the selected flake root. From that directory, run sha256sum go.sum and supply its 64 hex digits. Repeat that reviewed digest offline. Do not compute it inline or combine it with \-\-public\-go\-module.
 .TP
 \fB\-\-go\-vendor\fR \fI<DRV>\fR
-On Linux, allow vendoring only this exact /nix/store/...\-go\-modules.drv after a signed cache 404. Requires \-\-build\-local, \-\-go\-toolchain and either \-\-public\-go\-module for every version or \-\-public\-go\-sum. Repeat all approvals for offline reuse.
+On Linux, allow vendoring only this exact /nix/store/...\-go\-modules.drv after a signed cache 404. Requires local builds, \-\-go\-toolchain and either \-\-public\-go\-module for every version or \-\-public\-go\-sum. Repeat all approvals for offline reuse.
 .TP
 \fB\-\-go\-toolchain\fR \fI<STORE_PATH>\fR
 Authorize the signed Go store path declared by \-\-go\-vendor. Its bin/go runs offline in Bubblewrap against verified module files.
-.TP
-\fB\-\-build\-dependency\fR \fI<DRV>\fR
-With \-\-build\-local, authorize one trusted dependency builder by its full /nix/store/...drv path on a cache 404 for its own output. Repeat for each missing build input and repeat offline. Signed outputs still require every referenced store path in the signed cache.
 .TP
 \fB\-\-sandbox\fR
 Run in a temporary directory with the original store paths (Linux only)
@@ -9166,6 +9190,50 @@ Serve a project from another directory, as an MCP client config does
 .RS 4
 mise \-\-cd /path/to/project mcp
 .RE
+.SH "MISE NIX"
+[experimental] Manage the Nix store mise keeps for Nix tools
+.PP
+\fBUsage:\fR mise nix [OPTIONS] <COMMAND>
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-h, \-\-help\fR
+Print help
+.SH "MISE NIX STORE"
+[experimental] Check and repair objects in mise's Nix store
+.PP
+\fBUsage:\fR mise nix store [OPTIONS] <COMMAND>
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-h, \-\-help\fR
+Print help
+.SH "MISE NIX STORE REPAIR"
+[experimental] Set aside a store object that no longer matches its signed hash
+
+Tool installs hard\-link files that relocation left unchanged from mise's
+Nix store, so editing an installed file can change the store object too.
+mise then refuses the object and names this command. It moves the
+damaged object out of the store and lists the installs that still share
+its files. Reinstall those with `mise install \-\-force`.
+
+Stop other mise commands first: repair waits for no install or flake
+workload and fails while one holds the store.
+.PP
+\fBUsage:\fR mise nix store repair [OPTIONS] <PATH>
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBArguments:\fR
+.PP
+.TP
+\fB<PATH>\fR
+The store path from the error, as /nix/store/... or in mise's store
 .SH "MISE OCI"
 [experimental] Build, push, and run OCI images of a project's tools
 
