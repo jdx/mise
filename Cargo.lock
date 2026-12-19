@@ -7508,7 +7508,7 @@ dependencies = [
 [[package]]
 name = "mise-pkg"
 version = "0.0.3"
-source = "git+https://github.com/jdx/mise-pkg?rev=045a0853857fdd201244bfc29fc5585c459c6ecb#045a0853857fdd201244bfc29fc5585c459c6ecb"
+source = "git+https://github.com/jdx/mise-pkg?rev=98b7e2b8d0e0985dc3385cb3cb5456605ce70224#98b7e2b8d0e0985dc3385cb3cb5456605ce70224"
 dependencies = [
  "getrandom 0.4.4",
  "mise-pkg-brew",
@@ -7529,7 +7529,7 @@ dependencies = [
 [[package]]
 name = "mise-pkg-brew"
 version = "0.0.3"
-source = "git+https://github.com/jdx/mise-pkg?rev=045a0853857fdd201244bfc29fc5585c459c6ecb#045a0853857fdd201244bfc29fc5585c459c6ecb"
+source = "git+https://github.com/jdx/mise-pkg?rev=98b7e2b8d0e0985dc3385cb3cb5456605ce70224#98b7e2b8d0e0985dc3385cb3cb5456605ce70224"
 dependencies = [
  "flate2",
  "hex",
@@ -7546,7 +7546,7 @@ dependencies = [
 [[package]]
 name = "mise-pkg-conda"
 version = "0.0.3"
-source = "git+https://github.com/jdx/mise-pkg?rev=045a0853857fdd201244bfc29fc5585c459c6ecb#045a0853857fdd201244bfc29fc5585c459c6ecb"
+source = "git+https://github.com/jdx/mise-pkg?rev=98b7e2b8d0e0985dc3385cb3cb5456605ce70224#98b7e2b8d0e0985dc3385cb3cb5456605ce70224"
 dependencies = [
  "bzip2",
  "hex",
@@ -7566,7 +7566,7 @@ dependencies = [
 [[package]]
 name = "mise-pkg-core"
 version = "0.0.3"
-source = "git+https://github.com/jdx/mise-pkg?rev=045a0853857fdd201244bfc29fc5585c459c6ecb#045a0853857fdd201244bfc29fc5585c459c6ecb"
+source = "git+https://github.com/jdx/mise-pkg?rev=98b7e2b8d0e0985dc3385cb3cb5456605ce70224#98b7e2b8d0e0985dc3385cb3cb5456605ce70224"
 dependencies = [
  "serde",
 ]
@@ -7574,7 +7574,7 @@ dependencies = [
 [[package]]
 name = "mise-pkg-env"
 version = "0.0.3"
-source = "git+https://github.com/jdx/mise-pkg?rev=045a0853857fdd201244bfc29fc5585c459c6ecb#045a0853857fdd201244bfc29fc5585c459c6ecb"
+source = "git+https://github.com/jdx/mise-pkg?rev=98b7e2b8d0e0985dc3385cb3cb5456605ce70224#98b7e2b8d0e0985dc3385cb3cb5456605ce70224"
 dependencies = [
  "mise-pkg-core",
 ]
@@ -7582,7 +7582,7 @@ dependencies = [
 [[package]]
 name = "mise-pkg-index"
 version = "0.0.3"
-source = "git+https://github.com/jdx/mise-pkg?rev=045a0853857fdd201244bfc29fc5585c459c6ecb#045a0853857fdd201244bfc29fc5585c459c6ecb"
+source = "git+https://github.com/jdx/mise-pkg?rev=98b7e2b8d0e0985dc3385cb3cb5456605ce70224#98b7e2b8d0e0985dc3385cb3cb5456605ce70224"
 dependencies = [
  "ed25519-dalek 3.0.0",
  "hex",
@@ -7595,7 +7595,7 @@ dependencies = [
 [[package]]
 name = "mise-pkg-nix-build"
 version = "0.0.3"
-source = "git+https://github.com/jdx/mise-pkg?rev=045a0853857fdd201244bfc29fc5585c459c6ecb#045a0853857fdd201244bfc29fc5585c459c6ecb"
+source = "git+https://github.com/jdx/mise-pkg?rev=98b7e2b8d0e0985dc3385cb3cb5456605ce70224#98b7e2b8d0e0985dc3385cb3cb5456605ce70224"
 dependencies = [
  "agent-bridle-fdguard",
  "base64 0.23.1",
@@ -7603,6 +7603,7 @@ dependencies = [
  "flate2",
  "hex",
  "memchr",
+ "mise-pkg-core",
  "mise-pkg-nix-eval",
  "mise-pkg-nix-runtime",
  "mise-pkg-relocate",
@@ -7620,7 +7621,7 @@ dependencies = [
 [[package]]
 name = "mise-pkg-nix-eval"
 version = "0.0.3"
-source = "git+https://github.com/jdx/mise-pkg?rev=045a0853857fdd201244bfc29fc5585c459c6ecb#045a0853857fdd201244bfc29fc5585c459c6ecb"
+source = "git+https://github.com/jdx/mise-pkg?rev=98b7e2b8d0e0985dc3385cb3cb5456605ce70224#98b7e2b8d0e0985dc3385cb3cb5456605ce70224"
 dependencies = [
  "hex",
  "md-5 0.11.0",
@@ -7636,7 +7637,7 @@ dependencies = [
 [[package]]
 name = "mise-pkg-nix-runtime"
 version = "0.0.3"
-source = "git+https://github.com/jdx/mise-pkg?rev=045a0853857fdd201244bfc29fc5585c459c6ecb#045a0853857fdd201244bfc29fc5585c459c6ecb"
+source = "git+https://github.com/jdx/mise-pkg?rev=98b7e2b8d0e0985dc3385cb3cb5456605ce70224#98b7e2b8d0e0985dc3385cb3cb5456605ce70224"
 dependencies = [
  "lzma-rust2 0.26.1",
  "rustix 1.1.6",
@@ -7649,7 +7650,7 @@ dependencies = [
 [[package]]
 name = "mise-pkg-relocate"
 version = "0.0.3"
-source = "git+https://github.com/jdx/mise-pkg?rev=045a0853857fdd201244bfc29fc5585c459c6ecb#045a0853857fdd201244bfc29fc5585c459c6ecb"
+source = "git+https://github.com/jdx/mise-pkg?rev=98b7e2b8d0e0985dc3385cb3cb5456605ce70224#98b7e2b8d0e0985dc3385cb3cb5456605ce70224"
 dependencies = [
  "data-encoding",
  "exacl",
@@ -7663,7 +7664,7 @@ dependencies = [
 [[package]]
 name = "mise-pkg-store"
 version = "0.0.3"
-source = "git+https://github.com/jdx/mise-pkg?rev=045a0853857fdd201244bfc29fc5585c459c6ecb#045a0853857fdd201244bfc29fc5585c459c6ecb"
+source = "git+https://github.com/jdx/mise-pkg?rev=98b7e2b8d0e0985dc3385cb3cb5456605ce70224#98b7e2b8d0e0985dc3385cb3cb5456605ce70224"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek 3.0.0",
