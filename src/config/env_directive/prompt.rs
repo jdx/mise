@@ -218,7 +218,11 @@ pub(crate) fn answer(key: &str, prompt: &str, default: Option<&str>) -> Result<O
     if let Some(value) = saved(key) {
         return Ok(Some(value));
     }
-    if !ENABLED.load(Ordering::Relaxed) || !may_ask(key) || !console::user_attended_stderr() {
+    if !ENABLED.load(Ordering::Relaxed)
+        || !may_ask(key)
+        || mise_util::env::prompts_disabled()
+        || !console::user_attended_stderr()
+    {
         return Ok(None);
     }
     // One prompt at a time; whoever waited may find the answer already saved.

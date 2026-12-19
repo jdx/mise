@@ -1,5 +1,113 @@
 # Changelog
 
+## [2026.12.14](https://github.com/jdx/mise/releases/tag/v2026.12.14) - 2026-12-19
+
+### 🚀 Features
+
+- **(cli)** add -g shorthand for --global on upgrade, outdated and run by @jdx in [#17187](https://github.com/jdx/mise/pull/17187)
+- **(pypi)** give uv the http.credentials login for its package index by @jdx in [#17171](https://github.com/jdx/mise/pull/17171)
+- **(upgrade)** let an upgrade group raise a tool's requirement while another updates it by @jdx in [#17160](https://github.com/jdx/mise/pull/17160)
+- **(upgrade)** leave named actions and images out of an upgrade group by @jdx in [#17162](https://github.com/jdx/mise/pull/17162)
+- **(upgrade)** let an upgrade group take cargo packages by source repository by @jdx in [#17166](https://github.com/jdx/mise/pull/17166)
+
+### 🐛 Bug Fixes
+
+- **(bootstrap)** drop the prune journal when removal fails before touching anything by @jdx in [#17185](https://github.com/jdx/mise/pull/17185)
+- **(github)** stop a mise credential-helper shim from deadlocking on its own install by @jdx in [#17184](https://github.com/jdx/mise/pull/17184)
+- **(macos-app)** keep compressed files when extracting an HFS+ DMG by @jdx in [#17189](https://github.com/jdx/mise/pull/17189)
+- **(upgrade)** prune replaced versions when a lockfile is shared with other configs by @jdx in [#17186](https://github.com/jdx/mise/pull/17186)
+- **(upgrade)** let a tool's own minimum_release_age win over its upgrade group's by @jdx in [#17173](https://github.com/jdx/mise/pull/17173)
+- **(upgrade)** refresh the crates a cargo bump group takes within their requirements by @jdx in [#17168](https://github.com/jdx/mise/pull/17168)
+
+### 📚 Documentation
+
+- add an update pull requests page that replaces Renovate and Dependabot by @jdx in [#17167](https://github.com/jdx/mise/pull/17167)
+
+### Ci
+
+- replace the dependency-updates pipeline with mise upgrade pull requests by @jdx in [#17164](https://github.com/jdx/mise/pull/17164)
+
+## [2026.12.13](https://github.com/jdx/mise/releases/tag/v2026.12.13) - 2026-12-19
+
+### 🚀 Features
+
+- **(bootstrap)** run the terminate_process post-install step for brew formulae by @jdx in [#17130](https://github.com/jdx/mise/pull/17130)
+- **(config)** add prompt setting to fail instead of asking by @jdx in [#17104](https://github.com/jdx/mise/pull/17104)
+- **(deps)** open a pull request for any dependency upgrade provider by @jdx in [#17062](https://github.com/jdx/mise/pull/17062)
+- **(upgrade)** close stale upgrade pull requests and keep human commits by @jdx in [#17076](https://github.com/jdx/mise/pull/17076)
+- **(upgrade)** group upgrade pull requests in mise.toml by @jdx in [#17133](https://github.com/jdx/mise/pull/17133)
+- **(upgrade)** add a rebase box to upgrade pull requests and a group-aware workflow by @jdx in [#17154](https://github.com/jdx/mise/pull/17154)
+
+### 🐛 Bug Fixes
+
+- **(dotfiles)** publish a templated path under a *_key name by @jdx in [#17129](https://github.com/jdx/mise/pull/17129)
+- **(install)** keep the receipt off PATH for single-binary installs in the identity layout by @jdx in [#17153](https://github.com/jdx/mise/pull/17153)
+- **(registry)** stop latest at a backend's max_version, cap jactionlint at 2.x by @jdx in [#17151](https://github.com/jdx/mise/pull/17151)
+- **(registry)** keep gh's credential helper path stable across upgrades by @jdx in [#17156](https://github.com/jdx/mise/pull/17156)
+- **(registry)** match betterleaks --version output without the "betterleaks version" prefix by @jdx in [#17157](https://github.com/jdx/mise/pull/17157)
+- **(self-update)** retry connection resets while downloading the release archive by @jdx in [#17131](https://github.com/jdx/mise/pull/17131)
+- **(skills)** list .github on api.github.com when mise-versions refuses it by @jdx in [#17102](https://github.com/jdx/mise/pull/17102)
+
+### 📚 Documentation
+
+- **(shell-setup)** use CurrentUserAllHosts for the PowerShell profile by @jdx in [#17128](https://github.com/jdx/mise/pull/17128)
+
+### ⚡ Performance
+
+- **(task)** walk the tree once for all of a task's source globs by @jdx in [#17134](https://github.com/jdx/mise/pull/17134)
+
+### 📦 Registry
+
+- add a Windows backend for perl by @jdx in [#17103](https://github.com/jdx/mise/pull/17103)
+- put only 7zip and upx binaries on PATH by @jdx in [#17139](https://github.com/jdx/mise/pull/17139)
+
+### Chore
+
+- replace jactionlint with arbitre by @jdx in [#17140](https://github.com/jdx/mise/pull/17140)
+- use the hk arbitre builtin by @jdx in [#17163](https://github.com/jdx/mise/pull/17163)
+
+### 📦 Aqua Registry Updates
+
+#### New Packages (2)
+
+- [`MustacheCase/zanadir`](https://github.com/MustacheCase/zanadir)
+- [`dspv/caprock`](https://github.com/dspv/caprock)
+
+## [2026.12.12](https://github.com/jdx/mise/releases/tag/v2026.12.12) - 2026-12-18
+
+### 🚀 Features
+
+- **(deps)** update GitHub Actions with arbitre by @jdx in [#17059](https://github.com/jdx/mise/pull/17059)
+- **(doctor)** report installed tools that differ from mise.lock by @jdx in [#17010](https://github.com/jdx/mise/pull/17010)
+- **(lock)** record windows install trees for every backend by @jdx in [#17029](https://github.com/jdx/mise/pull/17029)
+- **(skills)** bump [skills] versions with --bump by @jdx in [#17052](https://github.com/jdx/mise/pull/17052)
+
+### 🐛 Bug Fixes
+
+- **(dotfiles)** keep the recorded executable bit when saving on Windows by @jdx in [#17028](https://github.com/jdx/mise/pull/17028)
+- **(dotfiles)** ignore stale permissions in ancestor manifests when adopting by @jdx in [#17027](https://github.com/jdx/mise/pull/17027)
+- **(github)** ask api.github.com when a firewall blocks mise-versions with an HTML 403 by @jdx in [#17037](https://github.com/jdx/mise/pull/17037)
+- **(lock)** confirm tree digests on tool@version installs by @jdx in [#17031](https://github.com/jdx/mise/pull/17031)
+- **(lock)** refresh an http tool's lockfile entry when its url changes by @jdx in [#17045](https://github.com/jdx/mise/pull/17045)
+- **(vfox)** use a UTF-8 code page on Windows so plugins can open non-ASCII paths by @jdx in [#17058](https://github.com/jdx/mise/pull/17058)
+
+### 🎨 Styling
+
+- format the arbitre deprecation test by @jdx in [#17036](https://github.com/jdx/mise/pull/17036)
+
+### 🧪 Testing
+
+- **(upgrade)** use hk in the registry-options bump e2e test by @jdx in [#17033](https://github.com/jdx/mise/pull/17033)
+
+### 📦 Aqua Registry Updates
+
+#### New Packages (4)
+
+- [`grafana-cold-storage/grafanactl`](https://github.com/grafana-cold-storage/grafanactl)
+- [`robosled/robosled`](https://github.com/robosled/robosled)
+- [`shuntman/shuntman`](https://github.com/shuntman/shuntman)
+- [`valkey-io/valkey`](https://github.com/valkey-io/valkey)
+
 ## [2026.12.11](https://github.com/jdx/mise/releases/tag/v2026.12.11) - 2026-12-17
 
 ### 🚀 Features

@@ -20,7 +20,11 @@ committing the workflow.
 With --upgrade-pr, the workflow instead runs `mise upgrade --bump --pr` every
 Monday and on manual dispatch, which keeps one pull request open with the
 newest versions of the project's tools; --task then names a task that must
-pass before the pull request is opened or updated. See
+pass before the pull request is opened or updated. When mise.toml has
+`[upgrade_prs]` groups, it runs `mise upgrade --pr`, which opens one pull
+request per group, and --daily-group runs some groups on the other days too.
+It also runs when someone ticks the rebase box in one of the pull requests,
+and redoes that pull request from the latest base branch. See
 <https://mise.jdx.dev/dev-tools/mise-lock.html#upgrade-pull-requests>
 
 ## Flags
@@ -33,6 +37,10 @@ pass before the pull request is opened or updated. See
 - **`--deps`** — Include project dependency updates in the upgrade pull request
 
   The npm provider updates the first existing lockfile. It checks aube-lock.yaml, pnpm-lock.yaml, bun.lock, yarn.lock, npm-shrinkwrap.json and package-lock.json, in that order.
+- **`--token-secret <SECRET>`** — The repository secret holding the token mise opens pull requests with [default: GITHUB_TOKEN]
+
+  GitHub starts no workflows for pull requests opened with the workflow's own GITHUB_TOKEN, so CI does not run on them. A GitHub App token or a fine-grained personal access token with contents and pull request write access does start it.
+- **`--daily-group <GLOB>`** — Also run the `[upgrade_prs]` groups whose names match this glob on the other days of the week (repeatable)
 - **`-h --help`** — Print help
 
 ## Examples
