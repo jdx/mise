@@ -1729,14 +1729,32 @@ pub(super) fn apply_cask_prune_plan_in(
                 );
                 // A removal that failed before touching anything has nothing to
                 // resume; a leftover journal would make the cask look missing.
+                // An empty `completed` list alone does not prove that: a
+                // recursive removal can fail halfway through its first target,
+                // so every target must still match its recorded fingerprint.
+                // Only this attempt's own journal is deleted.
                 if journal.completed.is_empty()
-                    && let Err(err) =
-                        remove_cask_journals_in(state_dir, CaskManager::BrewCask, &candidate.token)
+                    && candidate
+                        .receipt
+                        .targets
+                        .iter()
+                        .all(|target| cask_target_record_matches(target).unwrap_or(false))
                 {
-                    debug!(
-                        "brew-cask:{}: could not remove unused journal: {err:#}",
-                        candidate.token
+                    let path = cask_journal_path_in(
+                        state_dir,
+                        CaskManager::BrewCask,
+                        &candidate.token,
+                        &candidate.version,
                     );
+                    if let Err(err) = file::remove_file(&path) {
+                        debug!(
+                            "brew-cask:{}: could not remove unused journal: {err:#}",
+                            candidate.token
+                        );
+                    } else {
+                        // Drops the token directory only when no other journal is left.
+                        let _ = path.parent().map(file::remove_dir);
+                    }
                 }
             }
         }
