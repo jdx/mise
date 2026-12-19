@@ -208,7 +208,7 @@ enum HelperStop {
 }
 
 /// [`run_with_deadline`] for a caller that does not care why there is no output.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn output_with_deadline(
     command: std::process::Command,
     input: Option<&[u8]>,
@@ -231,7 +231,7 @@ fn run_with_deadline(
     }
     prepare_noninteractive_child(&mut command);
     let mut child = command.spawn().map_err(|_| Failed)?;
-    let _running_pid = RunningPidGuard::new(Some(child.id()));
+    let running_pid = RunningPidGuard::new(Some(child.id()));
     if let Some(input) = input {
         child
             .stdin
@@ -269,6 +269,8 @@ fn run_with_deadline(
     let stop = |child: &mut std::process::Child| {
         #[cfg(unix)]
         crate::cmd::signal_child_tree(child.id(), nix::sys::signal::Signal::SIGKILL);
+        #[cfg(windows)]
+        crate::cmd::kill_child_tree(child.id());
         let _ = child.kill();
         let _ = child.wait();
     };
@@ -287,6 +289,9 @@ fn run_with_deadline(
             Err(_) => return Err(Failed),
         }
     };
+    // The helper has exited and been reaped: its PID is no longer ours to signal, so the
+    // global interruption cleanup must not keep it while the output is collected.
+    drop(running_pid);
     // A helper's own child can hold the pipe open after the helper exits: wait a moment for
     // the end of the output, then take what has arrived.
     let until = std::time::Instant::now() + PIPE_GRACE;
