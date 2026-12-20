@@ -64,7 +64,7 @@ cat >fakebin/sudo <<'EOF'
 printf 'sudo %s\n' "$*" >>"$SUDO_LOG"
 test -e "$HOME/sudo-ok" || exit 1
 case "$*" in
-*"exit 3"*mise-first-run*) exit 3 ;;
+"-n sh -c "*"exit 3"*mise-first-run*) exit 3 ;;
 esac
 EOF
 

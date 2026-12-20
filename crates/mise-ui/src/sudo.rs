@@ -361,8 +361,17 @@ fn build_argv(
     envs: &[(String, String)],
     noninteractive: bool,
 ) -> Vec<String> {
-    let elevator = elevator();
-    let flag = noninteractive_flag(&elevator);
+    build_argv_with_elevator(&elevator(), program, args, envs, noninteractive)
+}
+
+fn build_argv_with_elevator(
+    elevator: &str,
+    program: &str,
+    args: &[String],
+    envs: &[(String, String)],
+    noninteractive: bool,
+) -> Vec<String> {
+    let flag = noninteractive_flag(elevator);
     let is_run0 = flag == Some("--no-ask-password");
     // sudo has been probed with `sudo -n true` when unattended; without
     // prompts the real command must not ask either, not even through askpass
@@ -370,12 +379,12 @@ fn build_argv(
     // gets `-n` unless askpass answers, so a command-specific password rule fails at once
     let no_prompt = prompts_disabled() || mise_util::env::prompts_disabled();
     let flag = flag.or_else(|| {
-        (is_sudo(&elevator) && no_prompt && !(askpass_configured() && !prompts_disabled()))
+        (is_sudo(elevator) && no_prompt && !(askpass_configured() && !prompts_disabled()))
             .then_some("-n")
     });
     let askpass =
-        noninteractive && is_sudo(&elevator) && !prompts_disabled() && askpass_configured();
-    let mut argv = vec![elevator];
+        noninteractive && is_sudo(elevator) && !prompts_disabled() && askpass_configured();
+    let mut argv = vec![elevator.to_string()];
     argv.extend(flag.filter(|_| noninteractive).map(str::to_string));
     if askpass {
         argv.push("-A".to_string());
@@ -892,9 +901,12 @@ fn check_elevation(
         let ok = if is_sudo(elevator) {
             // `-A` is added to the command itself; the helper answers there
             askpass_configured()
-                // with `prompt = false` the command itself runs under `-n` and says whether
-                // it needs a password; a rule may allow it without allowing `true`
-                || (command_runs_no_prompt && mise_util::env::prompts_disabled())
+                // with `prompt = false` or inside `without_prompt` the command itself runs
+                // under `-n` and says whether it needs a password; a rule may allow it
+                // without allowing `true`
+                || (command_runs_no_prompt
+                    && (mise_util::env::prompts_disabled()
+                        || NO_PROMPT_SCOPES.load(std::sync::atomic::Ordering::Relaxed) > 0))
                 || Command::new(elevator)
                     .args(["-n", "true"])
                     .stdin(Stdio::null())
@@ -1122,5 +1134,15 @@ mod tests {
         assert!(ok.status.success());
         assert_eq!(String::from_utf8_lossy(&ok.stdout), "hello\n");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn without_prompt_forces_noninteractive_flag_without_askpass() {
+        let args = ["-c", "true"].map(str::to_string);
+        let argv = without_prompt(|| {
+            assert!(prompts_disabled());
+            build_argv_with_elevator("sudo", "sh", &args, &[], !attended() || prompts_disabled())
+        });
+        assert_eq!(argv, ["sudo", "-n", "sh", "-c", "true"]);
     }
 }
