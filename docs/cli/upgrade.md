@@ -92,7 +92,7 @@ because later commands never prompt for a password; pass `--prune` or run
   With `[upgrade_prs]` in mise.toml, each group there gets a pull request of its own on its own branch, and the tools and packages to upgrade, `--bump` and the release age come from the groups; see <https://mise.jdx.dev/dev-tools/mise-lock.html#upgrade-pull-request-groups>. A group that fails is reported and the others still run.
 
   Needs a clean working tree and a GitHub token (see <https://mise.jdx.dev/dev-tools/github-tokens.html>). Experimental.
-- **`--group <GLOB>`** — With --pr, run only the `[upgrade_prs]` groups whose names match this glob (repeatable)
+- **`--group <GLOB>`** — With --pr, run only the `[upgrade_prs]` groups whose names match this glob, or a comma-separated list of them (repeatable)
 - **`--json`** — With --pr --dry-run, print the `[upgrade_prs]` groups' pull requests as JSON
 
   Lists each pull request's group, branch, directory, tools and packages.

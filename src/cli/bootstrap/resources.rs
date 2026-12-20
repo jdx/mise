@@ -43,6 +43,10 @@ pub(super) struct BootstrapAccountsApply {
     /// Skip the confirmation prompt
     #[usage(long, short)]
     yes: bool,
+
+    /// Leave this user as it is: its `[bootstrap.users]` entry, and any group declared absent that it is in; repeat for more
+    #[usage(long, value_name = "USER")]
+    except_user: Vec<String>,
 }
 
 /// Show the state of the configured Linux and macOS users and groups
@@ -170,6 +174,14 @@ pub(super) struct BootstrapSshApply {
     /// Apply an exact authorized_keys entry even when it could lock you out
     #[usage(long)]
     force: bool,
+
+    /// Apply only `[bootstrap.ssh.authorized_keys]`, not the ~/.ssh/config Host entries
+    #[usage(long)]
+    authorized_keys: bool,
+
+    /// Leave this user's authorized keys as they are; repeat for more
+    #[usage(long, value_name = "USER")]
+    except_user: Vec<String>,
 }
 
 /// Show the state of the configured authorized keys and ~/.ssh/config Host entries
@@ -442,7 +454,13 @@ impl BootstrapSshApply {
 
     async fn run_inner(self) -> Result<()> {
         let config = Config::get().await?;
-        let requests = system::ssh::requests_from_config(&config)?;
+        let requests = system::ssh::selected_requests_from_config(
+            &config,
+            &system::ssh::SshSelection {
+                authorized_keys_only: self.authorized_keys,
+                except_users: self.except_user.clone(),
+            },
+        )?;
         if requests.is_empty() {
             info!("no [bootstrap.ssh] entries configured");
             return Ok(());
@@ -506,7 +524,8 @@ impl BootstrapAccountsApply {
 
     async fn run_inner(self) -> Result<()> {
         let config = Config::get().await?;
-        let requests = system::accounts::requests_from_config(&config)?;
+        let mut requests = system::accounts::requests_from_config(&config)?;
+        requests.leave_users(&self.except_user);
         system::accounts::apply(&requests, self.dry_run, self.yes)?;
         Ok(())
     }
