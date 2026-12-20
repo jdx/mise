@@ -286,3 +286,34 @@ fn preview_does_not_mutate_directory_permissions() -> Result<()> {
     assert_eq!(fs::metadata(&locked)?.permissions().mode() & 0o700, 0o700);
     Ok(())
 }
+
+#[test]
+fn system_store_running_marker_blocks_root_removal() -> Result<()> {
+    let tmp = private_home()?;
+    let root = tmp.path().join("nix");
+    fs::create_dir_all(root.join("runtime"))?;
+    let system_store = tmp.path().join("system-store");
+    fs::create_dir(&system_store)?;
+    let marker = system_store.join(".mise-running-test");
+    fs::write(&marker, b"")?;
+
+    // Blocks even when root/runtime/store does not exist.
+    let err = NixStoreRemoval::check_no_running_workloads_in(&root, Some(&system_store))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unfinished Nix workload"), "{err}");
+    assert!(err.contains(&marker.display().to_string()), "{err}");
+
+    // Also blocks when root/runtime/store exists and is empty.
+    fs::create_dir(root.join("runtime/store"))?;
+    assert!(NixStoreRemoval::check_no_running_workloads_in(&root, Some(&system_store)).is_err());
+
+    // Succeeds once the marker is removed, or when the system store is absent.
+    fs::remove_file(&marker)?;
+    assert!(NixStoreRemoval::check_no_running_workloads_in(&root, Some(&system_store))?.is_some());
+    assert!(
+        NixStoreRemoval::check_no_running_workloads_in(&root, Some(&tmp.path().join("missing")))?
+            .is_some()
+    );
+    Ok(())
+}

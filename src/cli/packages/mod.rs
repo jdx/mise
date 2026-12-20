@@ -192,7 +192,7 @@ async fn resolve_task(config: &Config, name: Option<&str>) -> Result<Option<Box<
 }
 
 fn selected(config: &Config, task: Option<&Task>) -> Result<Option<Scope>> {
-    let project = Scope::project(config)?;
+    let project = Scope::project_for_task(config, task)?;
     if let Some(task) = task.filter(|t| !t.packages.is_empty()) {
         return Scope::from_task(config, project.as_ref(), task).map(Some);
     }

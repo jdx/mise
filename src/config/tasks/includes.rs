@@ -30,7 +30,7 @@ use super::trust::{
 };
 use super::{RenderedTaskCache, TaskFileLoad, load_task_file, rendered_task_cache_key};
 use crate::config::filenames::TOML_CONFIG_MATCHERS;
-use crate::config::global_config::{global_config_files, is_global_config};
+use crate::config::global_config::{global_config_files, is_global_config, is_system_config};
 use crate::config::trust::{skip_untrusted_path_because, untrusted_reason};
 use crate::config::{Config, ConfigMap, configs_at_root};
 
@@ -430,14 +430,49 @@ pub(crate) fn local_task_packages_for_dir(dir: &Path, files: &ConfigMap) -> Resu
         roots.push(global_tasks);
     }
     let excludes = task_excludes_for_dir(dir, files)?;
+    local_task_packages_in_roots(&roots, &excludes, bounds.as_deref())
+}
+
+/// Inspect `$MISE_CONFIG_DIR/tasks` for global task package declarations, even
+/// when no global config file exists so `MISE_GLOBAL_CONFIG_ROOT` is not among
+/// the loaded project config roots. Respects explicit user-global
+/// `[task_config]` includes and excludes.
+pub(crate) fn local_global_task_packages(files: &ConfigMap) -> Result<bool> {
+    local_global_task_packages_in(files, &dirs::CONFIG.join("tasks"))
+}
+
+fn local_global_task_packages_in(files: &ConfigMap, global_tasks: &Path) -> Result<bool> {
+    let dir = env::MISE_GLOBAL_CONFIG_ROOT.as_path();
+    let user_global_configs: Vec<_> = files
+        .iter()
+        .filter(|(path, _)| is_global_config(path) && !is_system_config(path))
+        .map(|(_, cf)| cf)
+        .collect();
+    let has_explicit_includes = user_global_configs
+        .iter()
+        .find_map(|cf| cf.task_config_includes().transpose())
+        .transpose()?
+        .is_some();
+    if has_explicit_includes {
+        return Ok(false);
+    }
+    let excludes = user_global_configs
+        .iter()
+        .find_map(|cf| cf.task_config_excludes().transpose())
+        .transpose()?
+        .map(|patterns| resolve_task_excludes(dir, &patterns))
+        .unwrap_or_default();
+    local_task_packages_in_roots(&[global_tasks.to_path_buf()], &excludes, None)
+}
+
+fn local_task_packages_in_roots(
+    roots: &[PathBuf],
+    excludes: &[PathBuf],
+    bounds: Option<&[PathBuf]>,
+) -> Result<bool> {
     for root in roots {
-        for path in list_task_include_files(
-            &root,
-            &excludes,
-            bounds.as_deref(),
-            TASK_DIR_ENTRY_LIMIT,
-            |_| true,
-        )? {
+        for path in list_task_include_files(root, excludes, bounds, TASK_DIR_ENTRY_LIMIT, |_| true)?
+        {
             if crate::task::file_may_declare_packages(&path, &file::read_config_to_string(&path)?) {
                 return Ok(true);
             }
@@ -848,6 +883,40 @@ mod remote_task_include_tests {
 
         assert!(REMOTE_TASK_INCLUDE_ARTIFACTS.is_empty());
         assert_eq!(artifacts.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_global_task_packages_scans_global_tasks_without_global_config_and_respects_explicit_includes()
+    -> Result<()> {
+        use crate::config::config_file::mise_toml::MiseToml;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir()?;
+        let global_tasks = tmp.path().join("tasks");
+        std::fs::create_dir(&global_tasks)?;
+        let script = global_tasks.join("check");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n#MISE packages = { zlib = '*' }\necho ok\n",
+        )?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+
+        // No global config file: global task script is still scanned.
+        let empty = ConfigMap::new();
+        assert!(local_global_task_packages_in(&empty, &global_tasks)?);
+
+        // Explicit global `[task_config] includes = []` skips the default global task directory.
+        let global_cfg_path = dirs::CONFIG.join("config.toml");
+        let global_cf: Arc<dyn ConfigFile> = Arc::new(
+            MiseToml::from_str("[task_config]\nincludes = []\n", &global_cfg_path).unwrap(),
+        );
+        let with_explicit_empty = ConfigMap::from([(global_cfg_path, global_cf)]);
+        assert!(!local_global_task_packages_in(
+            &with_explicit_empty,
+            &global_tasks
+        )?);
+        Ok(())
     }
 }
 

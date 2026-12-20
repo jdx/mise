@@ -123,7 +123,7 @@ pub(super) fn supervise(
     ttou.add(Signal::SIGTTOU);
     let mut mask = SigSet::empty();
     pthread_sigmask(SigmaskHow::SIG_BLOCK, Some(&ttou), Some(&mut mask))?;
-    let result = supervise_with_ttou_blocked(command);
+    let result = supervise_with_ttou_blocked(command, mask);
     pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&mask), None)?;
     result
 }
@@ -131,6 +131,7 @@ pub(super) fn supervise(
 #[cfg(nix_store)]
 fn supervise_with_ttou_blocked(
     command: &mut std::process::Command,
+    original_mask: nix::sys::signal::SigSet,
 ) -> Result<std::io::Result<std::process::ExitStatus>> {
     use nix::sys::signal::{SigSet, SigmaskHow, Signal, pthread_sigmask};
     use signal_hook::consts::{
@@ -147,29 +148,29 @@ fn supervise_with_ttou_blocked(
         SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGTSTP, SIGUSR1, SIGUSR2, SIGCONT,
     ])?;
     let handle = signals.handle();
-    let foreground = terminal.as_ref().is_some_and(|tty| tty.is_foreground());
+    let foreground_fd = terminal
+        .as_ref()
+        .filter(|tty| tty.is_foreground())
+        .map(|tty| tty.fd.as_raw_fd());
+    let foreground = foreground_fd.is_some();
     if foreground {
         command.process_group(0);
     }
-    if let Some(tty) = terminal.as_ref().filter(|tty| tty.is_foreground()) {
-        let fd = tty.fd.as_raw_fd();
-        // SAFETY: only async-signal-safe calls, on a descriptor that stays
-        // open until the command has started.
-        unsafe {
-            command.pre_exec(move || {
-                // The child's signal mask is empty here; SIGTTOU is held
-                // while its new group takes the terminal, then released.
-                let mut ttou = SigSet::empty();
-                ttou.add(Signal::SIGTTOU);
-                pthread_sigmask(SigmaskHow::SIG_BLOCK, Some(&ttou), None)?;
-                let taken = rustix::termios::tcsetpgrp(
-                    BorrowedFd::borrow_raw(fd),
-                    rustix::process::getpid(),
-                );
-                pthread_sigmask(SigmaskHow::SIG_UNBLOCK, Some(&ttou), None)?;
-                Ok(taken?)
+    // SAFETY: only async-signal-safe calls; any foreground terminal fd stays
+    // open until the command has started.
+    unsafe {
+        command.pre_exec(move || {
+            let taken = foreground_fd.map(|fd| {
+                // SIGTTOU is already blocked from the parent while the child's
+                // new group takes the terminal.
+                rustix::termios::tcsetpgrp(BorrowedFd::borrow_raw(fd), rustix::process::getpid())
             });
-        }
+            pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&original_mask), None)?;
+            if let Some(taken) = taken {
+                taken?;
+            }
+            Ok(())
+        });
     }
     let child = match command.spawn() {
         Ok(child) => child,
@@ -377,5 +378,34 @@ mod tests {
             info.si_pid = 0;
             assert!(is_kernel_signal(&info));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervise_restores_child_sigttou_mask_without_tty() -> Result<()> {
+        use std::process::{Command, Stdio};
+        let tmp = tempfile::NamedTempFile::new()?;
+        let out = tmp.reopen()?;
+        let mut cmd = Command::new("cat");
+        cmd.arg("/proc/self/status")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::null());
+        let status = supervise(&mut cmd)??;
+        assert!(status.success());
+        let status_text = std::fs::read_to_string(tmp.path())?;
+        let sig_blk = status_text
+            .lines()
+            .find_map(|line| line.strip_prefix("SigBlk:"))
+            .expect("SigBlk line in /proc/self/status")
+            .trim();
+        let blocked = u64::from_str_radix(sig_blk, 16)?;
+        let ttou_bit = 1u64 << (nix::libc::SIGTTOU as u32 - 1);
+        assert_eq!(
+            blocked & ttou_bit,
+            0,
+            "child inherited blocked SIGTTOU (SigBlk={sig_blk})"
+        );
+        Ok(())
     }
 }

@@ -2106,7 +2106,11 @@ fn write_trust_record(
     let trust_hash_path = with_appended_extension(&hashed_path, "hash");
     let env_file_path = with_appended_extension(&hashed_path, ENV_FILE_APPROVAL);
     let file_path = with_appended_extension(&hashed_path, FILE_APPROVAL);
-    let prior_hash = std::fs::read(&trust_hash_path).ok();
+    let prior_hash = match std::fs::read(&trust_hash_path) {
+        Ok(bytes) => Some(bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
     let had_env_file = env_file_path.exists();
     let had_file = file_path.exists();
     let mut changed_hash = false;
@@ -4775,6 +4779,39 @@ mod env_file_trust_tests {
 
         untrust(&path).unwrap();
         Settings::reset(None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_trust_record_propagates_unreadable_prior_hash_without_deleting_it() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::Uid::effective().is_root() {
+            return; // root reads mode-000 files anyway
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("mise.toml");
+        std::fs::write(&path, "").unwrap();
+        let canonical = path.canonicalize().unwrap();
+        let record = TrustRecord::find(&canonical);
+        let hash_path = record.sidecar("hash");
+        let env_file_path = record.sidecar(ENV_FILE_APPROVAL);
+        std::fs::create_dir_all(hash_path.parent().unwrap()).unwrap();
+        std::fs::write(&hash_path, "existing-hash").unwrap();
+        std::fs::set_permissions(&hash_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Force a later sidecar write to fail if write_trust_record didn't stop at snapshot.
+        std::fs::create_dir(&env_file_path).unwrap();
+
+        let result = write_trust_record(&canonical, Some("new-hash".into()), true, true);
+        std::fs::set_permissions(&hash_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let _ = std::fs::remove_dir(&env_file_path);
+
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&hash_path).unwrap(),
+            "existing-hash"
+        );
+        let _ = std::fs::remove_file(&hash_path);
+        let _ = untrust(&path);
     }
 
     /// A stub with no content-bound approval has nothing to renew, so the renewal does not

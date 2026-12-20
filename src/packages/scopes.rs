@@ -137,23 +137,25 @@ async fn collect_scopes(
     // Preflight when disabled, or after failed discovery when enabled.
     // A failed scan cannot rule out requirements, so keep the load error.
     let may_declare_packages = || {
-        std::iter::once((None, config))
-            .chain(
-                projects
-                    .iter()
-                    .map(|(dir, (view, _))| (Some(dir), view.as_ref())),
-            )
-            .any(|(dir, view)| {
-                dir.into_iter()
-                    .chain(view.project_root.iter())
-                    .cloned()
-                    .chain(view.config_files.values().map(|cf| cf.config_root()))
-                    .unique()
-                    .any(|root| {
-                        crate::config::local_task_packages_for_dir(&root, &view.config_files)
-                            .unwrap_or(true)
-                    })
-            })
+        (context.globals != GlobalTasks::Exclude
+            && crate::config::local_global_task_packages(&config.config_files).unwrap_or(true))
+            || std::iter::once((None, config))
+                .chain(
+                    projects
+                        .iter()
+                        .map(|(dir, (view, _))| (Some(dir), view.as_ref())),
+                )
+                .any(|(dir, view)| {
+                    dir.into_iter()
+                        .chain(view.project_root.iter())
+                        .cloned()
+                        .chain(view.config_files.values().map(|cf| cf.config_root()))
+                        .unique()
+                        .any(|root| {
+                            crate::config::local_task_packages_for_dir(&root, &view.config_files)
+                                .unwrap_or(true)
+                        })
+                })
     };
     if enabled()
         || declared
@@ -522,6 +524,45 @@ mod tests {
                 .config_files
                 .contains_key(&path)
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn global_task_without_packages_uses_global_project_scope() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let config = Config::get().await?;
+        let project_path = tmp.path().join("mise.toml");
+        let project_cf: Arc<dyn ConfigFile> =
+            Arc::new(MiseToml::from_str("[packages]\nproj-lib = '1'", &project_path).unwrap());
+        let global_path = crate::dirs::CONFIG.join("config.toml");
+        let global_cf: Arc<dyn ConfigFile> =
+            Arc::new(MiseToml::from_str("[packages]\nglobal-lib = '2'", &global_path).unwrap());
+
+        let with_both = config.with_config_files(
+            [
+                (project_path.clone(), project_cf.clone()),
+                (global_path, global_cf),
+            ]
+            .into(),
+        );
+        let project_only = config.with_config_files([(project_path, project_cf)].into());
+
+        let global_task = Task {
+            global: true,
+            ..Default::default()
+        };
+        let local_task = Task::default();
+
+        let global_scope = Scope::project_for_task(&with_both, Some(&global_task))?.unwrap();
+        assert_eq!(global_scope.roots.len(), 1);
+        assert_eq!(global_scope.roots["global-lib"], "2");
+
+        let local_scope = Scope::project_for_task(&with_both, Some(&local_task))?.unwrap();
+        assert_eq!(local_scope.roots.len(), 1);
+        assert_eq!(local_scope.roots["proj-lib"], "1");
+
+        // When global config has no [packages], a global task must not inherit project packages.
+        assert!(Scope::project_for_task(&project_only, Some(&global_task))?.is_none());
         Ok(())
     }
 }

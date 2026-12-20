@@ -335,6 +335,18 @@ impl NixStoreRemoval {
     }
 
     fn check_no_running_workloads(root: &Path) -> Result<Option<File>> {
+        let system = matches!(
+            jdix_store::system::status(),
+            jdix_store::system::Status::Healthy
+        )
+        .then(|| Path::new(jdix_store::system::STORE));
+        Self::check_no_running_workloads_in(root, system)
+    }
+
+    fn check_no_running_workloads_in(
+        root: &Path,
+        system_store: Option<&Path>,
+    ) -> Result<Option<File>> {
         let runtime = root.join("runtime");
         match runtime.symlink_metadata() {
             Ok(_) => {}
@@ -342,14 +354,37 @@ impl NixStoreRemoval {
             Err(err) => return Err(err.into()),
         }
         let store = runtime.join("store");
-        match store.symlink_metadata() {
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        let guard = match store.symlink_metadata() {
+            Ok(_) => {
+                let guard = open_directory(&store)?;
+                try_lock_exclusive(&guard, &store)?;
+                Self::check_no_running_markers(root, &store)?;
+                Some(guard)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
             Err(err) => return Err(err.into()),
+        };
+        // With `nix.system_store`, a flake launcher writes its marker in
+        // `/nix/store` while the app's prefix still lives under `root/runtime`.
+        // Scan it without locking `/nix/store`.
+        if let Some(system) = system_store {
+            match system.symlink_metadata() {
+                Ok(meta) if meta.is_dir() => Self::check_no_running_markers(root, system)?,
+                Ok(_) => {}
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::NotFound
+                        || matches!(
+                            err.raw_os_error(),
+                            Some(nix::libc::ENOTDIR | nix::libc::ELOOP)
+                        ) => {}
+                Err(err) => return Err(err.into()),
+            }
         }
-        let guard = open_directory(&store)?;
-        try_lock_exclusive(&guard, &store)?;
-        for entry in fs::read_dir(&store)? {
+        Ok(guard)
+    }
+
+    fn check_no_running_markers(root: &Path, store: &Path) -> Result<()> {
+        for entry in fs::read_dir(store)? {
             let marker = entry?.path();
             ensure!(
                 !marker
@@ -362,7 +397,7 @@ impl NixStoreRemoval {
                 marker.display()
             );
         }
-        Ok(Some(guard))
+        Ok(())
     }
 }
 

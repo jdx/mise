@@ -161,6 +161,16 @@ impl Scope {
         Self::project_for(config, false, true)
     }
 
+    /// Select the project scope a task inherits when it has no packages of its own.
+    /// Global tasks inherit only global `[packages]`, never the calling project's.
+    pub fn project_for_task(config: &Config, task: Option<&Task>) -> Result<Option<Self>> {
+        if task.is_some_and(|t| t.global) {
+            Self::project_for(config, true, true)
+        } else {
+            Self::project(config)
+        }
+    }
+
     /// Shared locks must be reproducible without the user's local overlays.
     pub fn project_for_lock(config: &Config, global: bool, local: bool) -> Result<Option<Self>> {
         Ok(Self::project_for(config, global, local)?
@@ -421,7 +431,7 @@ pub(crate) fn environment(
     config: &Config,
     task: Option<(&Task, &Config)>,
 ) -> Result<Option<jdix_core::PackageEnvironment>> {
-    let project = Scope::project(config)?;
+    let project = Scope::project_for_task(config, task.map(|(t, _)| t))?;
     let (scope, project_only) = match task {
         Some((t, _)) if !t.packages.is_empty() => {
             (Scope::from_task(config, project.as_ref(), t)?, false)
