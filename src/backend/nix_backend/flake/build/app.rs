@@ -24,8 +24,11 @@ pub(in super::super) fn sandbox_program<R: Read>(
         .transpose()?;
     let path = app.store_path();
     let cache = output::signed_output(root, path)?;
-    if let Some(saved) = cache.read::<output::SignedOutput>()? {
-        let selection = format!("output:{path}");
+    let selection = format!("output:{path}");
+    if let Some(saved) = cache
+        .read::<output::SignedOutput>()
+        .map_err(|err| runtime::replay_error(err, &selection))?
+    {
         let program = app
             .replay(
                 &CachedProgramReceipt::from(saved.receipt),

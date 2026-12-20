@@ -408,10 +408,19 @@ impl TaskArtifactCacheBuilder {
             command_inputs,
             vars,
             tools,
-            flake: toolset
-                .flake
-                .as_ref()
-                .map(|flake| format!("{} hook:{}", flake.shell, flake.trusted)),
+            flake: toolset.flake.as_ref().map(|flake| {
+                let mut vars: Vec<_> = flake.variables.iter().collect();
+                vars.sort_by_key(|(a, _)| *a);
+                let mut env_material = String::new();
+                for (k, v) in vars {
+                    env_material.push_str(k);
+                    env_material.push('=');
+                    env_material.push_str(v);
+                    env_material.push('\0');
+                }
+                let env_digest = hash::hash_blake3_to_str(&env_material);
+                format!("{} hook:{} env:{}", flake.shell, flake.trusted, env_digest)
+            }),
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
             sandbox,

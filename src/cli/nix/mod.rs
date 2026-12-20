@@ -145,7 +145,10 @@ fn supervise_with_ttou_blocked(
         SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGTSTP, SIGUSR1, SIGUSR2, SIGCONT,
     ])?;
     let handle = signals.handle();
-    command.process_group(0);
+    let foreground = terminal.as_ref().is_some_and(|tty| tty.is_foreground());
+    if foreground {
+        command.process_group(0);
+    }
     if let Some(tty) = terminal.as_ref().filter(|tty| tty.is_foreground()) {
         let fd = tty.fd.as_raw_fd();
         // SAFETY: only async-signal-safe calls, on a descriptor that stays
@@ -193,7 +196,11 @@ fn supervise_with_ttou_blocked(
                 {
                     let _ = rustix::termios::tcsetpgrp(tty, pid);
                 }
-                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::CONT);
+                if foreground {
+                    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::CONT);
+                } else {
+                    let _ = rustix::process::kill_process(pid, rustix::process::Signal::CONT);
+                }
             } else if let Some(signal) = rustix::process::Signal::from_named_raw(signal) {
                 let _ = rustix::process::kill_process(pid, signal);
             }

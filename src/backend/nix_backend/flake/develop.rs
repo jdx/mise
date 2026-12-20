@@ -340,81 +340,95 @@ impl Session<'_> {
         // Local plans keep the shared lease but release the runtime
         // writer lock: their per-selection pin lock serializes them, and
         // other flake commands need not wait for downloads and builds.
-        Ok(if let Some(receipt) = cache.read::<DevShellReceipt>()? {
-            let plan = receipt
-                .replay(self.snapshot, closure, client, &cache.store)
-                .map_err(|err| runtime::replay_error(err, &key))?;
-            (plan, cache.lease, system)
-        } else if self.options.build_local && offline {
-            // Offline, only an earlier local build can supply the shell.
-            let lease = cache.into_lease();
-            (
-                self.local_plan(client, offline, &lease, fetch)?,
-                lease,
-                false,
-            )
-        } else {
-            ensure!(
-                !offline,
-                "missing signed development shell receipt in offline mode"
-            );
-            // Online, an earlier local build is restored without asking
-            // the signed cache again: that cache lacked an input before.
-            // A damaged pin or generation only loses that shortcut.
-            let cache = if self.options.build_local && self.local_pinned() {
+        Ok(
+            if let Some(receipt) = cache
+                .read::<DevShellReceipt>()
+                .map_err(|err| runtime::replay_error(err, &key))?
+            {
+                let plan = receipt
+                    .replay(self.snapshot, closure, client, &cache.store)
+                    .map_err(|err| runtime::replay_error(err, &key))?;
+                (plan, cache.lease, system)
+            } else if self.options.build_local && offline {
+                // Offline, only an earlier local build can supply the shell.
                 let lease = cache.into_lease();
-                match self.restore_local(client) {
-                    Ok(Some(plan)) => return Ok((plan, lease, false)),
-                    Ok(None) => {}
-                    Err(err) => warn!(
-                        "could not restore the local build of this development shell, \
-                         trying the signed cache: {err:#}"
-                    ),
-                }
-                drop(lease);
-                let cache = Runtime::open(self.root, &key)?;
-                // Another run may have published the signed shell while
-                // the writer lock was released.
-                if let Some(receipt) = cache.read::<DevShellReceipt>()? {
-                    let plan = receipt
-                        .replay(self.snapshot, closure, client, &cache.store)
-                        .map_err(|err| runtime::replay_error(err, &key))?;
-                    return Ok((plan, cache.lease, system));
-                }
-                cache
+                (
+                    self.local_plan(client, offline, &lease, fetch)?,
+                    lease,
+                    false,
+                )
             } else {
-                cache
-            };
-            check_sandbox().wrap_err("checking development shell sandbox")?;
-            // Substitute first, as Nix does: a fully signed shell needs
-            // no local pin. Fall back to local builds only after the
-            // signed cache definitely lacks an input.
-            let mut fetch = fetch;
-            let mut missed = false;
-            let signed =
-                self.snapshot
-                    .dev_shell_recorded(closure, client, &cache.store, |key: &str| {
-                        let result = fetch(key);
-                        missed |=
-                            matches!(&result, Err(err) if err.kind() == io::ErrorKind::NotFound);
-                        result
-                    });
-            match signed {
-                Ok((plan, receipt)) => {
-                    cache.publish(&receipt)?;
-                    (plan, cache.lease, system)
-                }
-                Err(_) if missed && self.options.build_local => {
+                ensure!(
+                    !offline,
+                    "missing signed development shell receipt in offline mode"
+                );
+                // Online, an earlier local build is restored without asking
+                // the signed cache again: that cache lacked an input before.
+                // A damaged pin or generation only loses that shortcut.
+                let cache = if self.options.build_local && self.local_pinned() {
                     let lease = cache.into_lease();
-                    (
-                        self.local_plan(client, offline, &lease, fetch)?,
-                        lease,
-                        false,
-                    )
+                    match self.restore_local(client) {
+                        Ok(Some(plan)) => return Ok((plan, lease, false)),
+                        Ok(None) => {}
+                        Err(err) => warn!(
+                            "could not restore the local build of this development shell, \
+                         trying the signed cache: {err:#}"
+                        ),
+                    }
+                    drop(lease);
+                    let cache = Runtime::open(self.root, &key)?;
+                    // Another run may have published the signed shell while
+                    // the writer lock was released.
+                    if let Some(receipt) = cache
+                        .read::<DevShellReceipt>()
+                        .map_err(|err| runtime::replay_error(err, &key))?
+                    {
+                        let plan = receipt
+                            .replay(self.snapshot, closure, client, &cache.store)
+                            .map_err(|err| runtime::replay_error(err, &key))?;
+                        return Ok((plan, cache.lease, system));
+                    }
+                    cache
+                } else {
+                    cache
+                };
+                check_sandbox().wrap_err("checking development shell sandbox")?;
+                // Substitute first, as Nix does: a fully signed shell needs
+                // no local pin. Fall back to local builds only after the
+                // signed cache definitely lacks an input.
+                let mut fetch = fetch;
+                let signed =
+                    self.snapshot
+                        .dev_shell_recorded(closure, client, &cache.store, &mut fetch);
+                match signed {
+                    Ok((plan, receipt)) => {
+                        cache.publish(&receipt)?;
+                        (plan, cache.lease, system)
+                    }
+                    Err(err) if is_signed_cache_miss(&err) && self.options.build_local => {
+                        let lease = cache.into_lease();
+                        (
+                            self.local_plan(client, offline, &lease, fetch)?,
+                            lease,
+                            false,
+                        )
+                    }
+                    Err(err) => return Err(err.into()),
                 }
-                Err(err) => return Err(err.into()),
-            }
-        })
+            },
+        )
+    }
+}
+
+fn is_signed_cache_miss(err: &jdix_nix_build::BuildError) -> bool {
+    match err {
+        jdix_nix_build::BuildError::Cache(jdix_store::Error::Fetch { key, source }) => {
+            key.ends_with(".narinfo") && source.kind() == io::ErrorKind::NotFound
+        }
+        jdix_nix_build::BuildError::Unsupported(msg) => {
+            msg.ends_with(" is not in the binary cache")
+        }
+        _ => false,
     }
 }
 

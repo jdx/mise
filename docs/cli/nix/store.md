@@ -16,6 +16,7 @@ description: "[experimental] Clean up and repair mise's Nix store, or set up /ni
 
 ## Subcommands
 
+- [`mise nix store forget-receipt <SELECTION>`](/cli/nix/store/forget-receipt.html)
 - [`mise nix store gc [-n --dry-run]`](/cli/nix/store/gc.html)
 - [`mise nix store repair <PATH>`](/cli/nix/store/repair.html)
 - [`mise nix store setup [--dry-run]`](/cli/nix/store/setup.html)

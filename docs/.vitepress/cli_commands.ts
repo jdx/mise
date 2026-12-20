@@ -867,6 +867,9 @@ export const commands: { [key: string]: Command } = {
       store: {
         hide: false,
         subcommands: {
+          "forget-receipt": {
+            hide: false,
+          },
           gc: {
             hide: false,
           },

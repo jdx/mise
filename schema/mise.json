@@ -2787,7 +2787,7 @@
             },
             "system_store": {
               "default": false,
-              "description": "Use a /nix/store set up for you with `mise nix store setup`, with no relocation.",
+              "description": "Use a /nix/store set up for you with `mise nix store setup` for flake commands, with no relocation.",
               "type": "boolean"
             }
           }

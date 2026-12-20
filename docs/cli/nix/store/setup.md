@@ -11,13 +11,14 @@ description: "[experimental] Set up a /nix/store of your own, with no relocation
 
 [experimental] Set up a /nix/store of your own, with no relocation
 
-mise keeps Nix packages in its own private store by default and needs no
-root. With a /nix/store that you own, packages stay at their original
-paths, so macOS development shells run without copying or re-signing
-their inputs. Setup prints each root command, asks, then runs it through
-sudo. Steps that are already done are skipped, so after an interruption,
-a reboot or a macOS update, run it again to finish. It refuses a /nix that
-belongs to a Nix installation or to someone else.
+mise keeps Nix objects in its own private store by default and needs no
+root. With a /nix/store that you own, flake commands keep inputs at their
+original paths, so macOS development shells run without copying or
+re-signing their inputs. Installed `nix:` tools (`mise install nix:<tool>`)
+still use mise's private store. Setup prints each root command, asks, then
+runs it through sudo. Steps that are already done are skipped, so after an
+interruption, a reboot or a macOS update, run it again to finish. It refuses
+a /nix that belongs to a Nix installation or to someone else.
 
 On Linux it creates /nix and /nix/store. On macOS it adds a hidden,
 case-sensitive APFS volume mounted at /nix through /etc/synthetic.conf and

@@ -331,19 +331,57 @@ fn storage_redirect(proxy: &reqwest::Url, location: &str) -> io::Result<reqwest:
         host.trim_end_matches('.')
             .eq_ignore_ascii_case(GO_PROXY_STORAGE)
     });
+    let Some(object_path) = target.path().strip_prefix(GO_PROXY_BUCKET) else {
+        return Err(io::Error::other(
+            "public Go proxy redirected outside its storage host",
+        ));
+    };
+    let path_ok = !object_path.is_empty()
+        && !object_path.contains('\\')
+        && object_path.split('/').all(safe_storage_segment);
     if target.scheme() != "https"
         || !host_ok
         || target.port().is_some()
         || !target.username().is_empty()
         || target.password().is_some()
-        || !target.path().starts_with(GO_PROXY_BUCKET)
-        || target.path().len() == GO_PROXY_BUCKET.len()
+        || !path_ok
     {
         return Err(io::Error::other(
             "public Go proxy redirected outside its storage host",
         ));
     }
     Ok(target)
+}
+
+fn safe_storage_segment(segment: &str) -> bool {
+    let mut decoded = Vec::with_capacity(segment.len());
+    let bytes = segment.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return false;
+            }
+            let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) else {
+                return false;
+            };
+            decoded.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    !matches!(decoded.as_slice(), b"." | b"..") && !decoded.iter().any(|&b| b == b'/' || b == b'\\')
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -592,6 +630,12 @@ mod tests {
             "https://storage.googleapis.com/proxy-golang-org-prod/",
             "https://storage.googleapis.com/proxy-golang-org-prod-evil/x.zip",
             "https://storage.googleapis.com/proxy-golang-org-prod/../other/x.zip",
+            "https://storage.googleapis.com/proxy-golang-org-prod/%2e%2e/other/x.zip",
+            "https://storage.googleapis.com/proxy-golang-org-prod/%2E%2E/other/x.zip",
+            "https://storage.googleapis.com/proxy-golang-org-prod/%2e%2e%2fother/x.zip",
+            "https://storage.googleapis.com/proxy-golang-org-prod/..%2fother/x.zip",
+            "https://storage.googleapis.com/proxy-golang-org-prod/a%2fb/x.zip",
+            "https://storage.googleapis.com/proxy-golang-org-prod/a%5cb/x.zip",
             "https://storage.googleapis.com:8443/x.zip",
             "https://user:pass@storage.googleapis.com/x.zip",
             "https://storage.googleapis.com.evil.invalid/x.zip",

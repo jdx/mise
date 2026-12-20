@@ -253,11 +253,65 @@ pub fn approve_hook(
         let names: Vec<&str> = code.keys().map(String::as_str).collect();
         format!(", and setting {}", names.join(", "))
     };
+    let mut review_note = String::new();
+    if std::io::IsTerminal::is_terminal(&std::io::stdin())
+        && std::io::IsTerminal::is_terminal(&std::io::stderr())
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        crate::file::create_dir_all(&records)?;
+        let review_path = records.join(format!("{}-review.sh", &digest[..12]));
+        let mut review_body = String::new();
+        review_body.push_str("# shellHook\n");
+        review_body.push_str(hook);
+        if !hook.ends_with('\n') {
+            review_body.push('\n');
+        }
+        if !code.is_empty() {
+            review_body.push_str("\n# code-bearing variables\n");
+            for (name, value) in code {
+                review_body.push_str(&format!("{name}={value}\n"));
+            }
+        }
+        if !functions.is_empty() {
+            review_body.push_str("\n# stdenv functions\n");
+            review_body.push_str(functions);
+            if !functions.ends_with('\n') {
+                review_body.push('\n');
+            }
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&review_path)
+            && f.write_all(review_body.as_bytes()).is_ok()
+        {
+            review_note = format!(" Full review text: {}.", style::epath(&review_path));
+        }
+        eprintln!(
+            "\n--- shellHook of {path}#{attribute} ---\n{hook}",
+            path = style::epath(&dir)
+        );
+        if !code.is_empty() {
+            eprintln!("--- code-bearing variables ---");
+            for (name, value) in code {
+                eprintln!("{name}={value}");
+            }
+        }
+        if !functions.is_empty() {
+            eprintln!(
+                "--- stdenv functions: {} lines (see review file) ---",
+                functions.lines().count()
+            );
+        }
+    }
     let answer = prompt::confirm_on_terminal(
         format!(
             "The shellHook of {path}#{attribute} runs on this host with your permissions, \
              network and files ({lines} lines, with stdenv's functions{variables}, sha256 \
-             {short}{changed}). Run it?",
+             {short}{changed}).{review_note} Run it?",
             path = style::epath(&dir),
             lines = hook.lines().count(),
             short = &digest[..12],

@@ -703,6 +703,11 @@ impl Exec {
                 cmd.push(format!(
                     "fish_add_path -gm (string split : -- \"${FISH_HOOK_PATH}\"); set -e {FISH_HOOK_PATH}"
                 ));
+                // Also restore variables newly exported by the hook so
+                // config.fish cannot overwrite them.
+                cmd.push(format!(
+                    "if set -q {FISH_HOOK_NEW_KEYS}; for __mise_k in (string split ' ' -- \"${FISH_HOOK_NEW_KEYS}\"); set -l __mise_tmp \"{FISH_HOOK_NEW_PREFIX}$__mise_k\"; if set -q $__mise_tmp; set -gx $__mise_k \"$$__mise_tmp\"; set -e $__mise_tmp; end; end; set -e {FISH_HOOK_NEW_KEYS}; end"
+                ));
             }
             // TODO: env is being calculated twice with final_env and env_with_path
             let (_, env_results) = ts.final_env(&config).await?;
@@ -756,6 +761,10 @@ impl Exec {
                     full.remove(std::ffi::OsStr::new(key));
                 }
                 full.extend(env.iter().map(|(k, v)| (k.into(), v.into())));
+                // `__MISE_DIFF` was computed before the hook ran; drop it so a
+                // nested mise treats the post-hook environment as pristine
+                // instead of undoing variables or PATH changes the hook made.
+                full.remove(std::ffi::OsStr::new("__MISE_DIFF"));
                 let argv = fish_after_hook(&fish_copies)
                     .into_iter()
                     .chain(std::iter::once(program.into()))
@@ -817,6 +826,10 @@ pub(crate) fn child_env_diff(
 /// gets the name a nested mise treats as a secret; plain values get the ordinary name.
 /// Where the PATH a flake shell's hook leaves travels to fish.
 const FISH_HOOK_PATH: &str = "__MISE_FISH_HOOK_PATH";
+/// Space-separated names of variables newly exported by a flake shell's hook.
+const FISH_HOOK_NEW_KEYS: &str = "__MISE_FISH_HOOK_NEW_KEYS";
+/// Prefix for temporary variables carrying newly exported hook values to fish.
+const FISH_HOOK_NEW_PREFIX: &str = "__MISE_FISH_HOOK_NEW_";
 
 /// Whether `name` can be a POSIX shell variable, as every variable a hook
 /// can export is.
@@ -838,12 +851,36 @@ fn fish_after_hook(copies: &[(String, String)]) -> Vec<OsString> {
         return vec![];
     }
     let mut script = String::new();
+    let mut known_keys = String::new();
     for (name, tmp) in copies {
         script.push_str(&format!(
             "if [ -n \"${{{name}+x}}\" ]; then {tmp}=${name}; export {tmp}; else unset {tmp}; fi\n"
         ));
+        if !known_keys.is_empty() {
+            known_keys.push(' ');
+        }
+        known_keys.push_str(name);
     }
-    script.push_str("exec \"$@\"");
+    script.push_str(&format!(
+        "__mise_new=\"\"\n\
+         for __mise_k in $(awk 'BEGIN {{ for (k in ENVIRON) print k }}' 2>/dev/null); do\n\
+           case \"$__mise_k\" in\n\
+             ''|*[!A-Za-z0-9_]*|[0-9]*|PATH|PWD|OLDPWD|SHLVL|_|__MISE_FISH_*|__MISE_SECRET_*) continue ;;\n\
+           esac\n\
+           case \" {known_keys} \" in\n\
+             *\" $__mise_k \"*) continue ;;\n\
+           esac\n\
+           eval \"{FISH_HOOK_NEW_PREFIX}${{__mise_k}}=\\$${{__mise_k}}\"\n\
+           eval \"export {FISH_HOOK_NEW_PREFIX}${{__mise_k}}\"\n\
+           __mise_new=\"${{__mise_new:+$__mise_new }}$__mise_k\"\n\
+         done\n\
+         if [ -n \"$__mise_new\" ]; then\n\
+           {FISH_HOOK_NEW_KEYS}=\"$__mise_new\"\n\
+           export {FISH_HOOK_NEW_KEYS}\n\
+         fi\n\
+         unset __mise_k __mise_new\n\
+         exec \"$@\""
+    ));
     ["/bin/sh", "-c", &script, "mise-fish"]
         .into_iter()
         .map(OsString::from)
@@ -1046,6 +1083,7 @@ pub(crate) struct ExecExtras<'a> {
     pub supervise: bool,
     /// An explicit flake shell's `PATH` entries, the top layer: the program is looked up in
     /// them first, ahead of command wrappers, as the child's `PATH` has them.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub flake_paths: &'a [std::path::PathBuf],
 }
 

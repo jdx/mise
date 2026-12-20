@@ -720,6 +720,8 @@ pub async fn get_task_lists(
                     task.config_root.clone_from(&owner.config_root);
                     task.global = owner.global;
                     task.packages.clone_from(&owner.packages);
+                    task.package_environment
+                        .clone_from(&owner.package_environment);
                     task.package_overlay_path
                         .clone_from(&owner.package_overlay_path);
                 }

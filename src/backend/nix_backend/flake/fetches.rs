@@ -428,6 +428,28 @@ pub(super) fn is_public(ip: IpAddr) -> bool {
                 let [c, d] = s[7].to_be_bytes();
                 return public_v4(Ipv4Addr::new(a, b, c, d));
             }
+            // IPv4-translated (::ffff:0:0:0/96) embeds an IPv4 address.
+            if s[..6] == [0, 0, 0, 0, 0xffff, 0] {
+                let [a, b] = s[6].to_be_bytes();
+                let [c, d] = s[7].to_be_bytes();
+                return public_v4(Ipv4Addr::new(a, b, c, d));
+            }
+            // 6to4 (2002::/16) embeds an IPv4 address in segments 1..3.
+            if s[0] == 0x2002 {
+                let [a, b] = s[1].to_be_bytes();
+                let [c, d] = s[2].to_be_bytes();
+                return public_v4(Ipv4Addr::new(a, b, c, d));
+            }
+            // Teredo (2001:0000::/32) embeds server IPv4 in segments 2..4 and
+            // bitwise-inverted client IPv4 in segments 6..8.
+            if s[0] == 0x2001 && s[1] == 0x0000 {
+                let [sa, sb] = s[2].to_be_bytes();
+                let [sc, sd] = s[3].to_be_bytes();
+                let [ca, cb] = (!s[6]).to_be_bytes();
+                let [cc, cd] = (!s[7]).to_be_bytes();
+                return public_v4(Ipv4Addr::new(sa, sb, sc, sd))
+                    && public_v4(Ipv4Addr::new(ca, cb, cc, cd));
+            }
             !(ip.is_unspecified()
                 || ip.is_loopback()
                 || ip.is_multicast()
@@ -504,6 +526,9 @@ mod tests {
             "2606:4700::1111",
             "::ffff:8.8.8.8",
             "64:ff9b::808:808",
+            "::ffff:0:8.8.8.8",
+            "2002:0808:0808::1",
+            "2001:0000:0808:0808:0000:0000:f7f7:f7f7",
             // Just outside each special-use range below.
             "64:ff9b:2::1",
             "2001:3::1",
@@ -541,6 +566,12 @@ mod tests {
             "3fff:fff::1",
             "100::1",
             "::10.0.0.1",
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:10.0.0.1",
+            "2002:7f00:0001::1",
+            "2002:0a00:0001::1",
+            "2001:0000:0a00:0001:0000:0000:f7f7:f7f7",
+            "2001:0000:0808:0808:0000:0000:f5ff:fffe",
         ] {
             assert!(!is_public(ip.parse().unwrap()), "{ip}");
         }

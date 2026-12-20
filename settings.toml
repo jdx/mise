@@ -2635,14 +2635,15 @@ type = "Bool"
 
 [nix.system_store]
 default = false
-description = "Use a /nix/store set up for you with `mise nix store setup`, with no relocation."
+description = "Use a /nix/store set up for you with `mise nix store setup` for flake commands, with no relocation."
 docs = """
-Requires `experimental = true`. By default mise relocates Nix packages into
+Requires `experimental = true`. By default mise relocates Nix objects into
 its own private store and needs no root. With this on, once
-`mise nix store status` reports the store as set up for you, mise keeps Nix
-objects at their original paths in a `/nix/store` that you own and runs
+`mise nix store status` reports the store as set up for you, flake commands
+keep Nix inputs at their original paths in a `/nix/store` that you own and run
 macOS development shells there without copying or re-signing their inputs.
-Flake builds and runs still relocate their published outputs.
+Installed `nix:` tools (`mise install nix:<tool>`) still use mise's private
+store, and flake builds and runs still relocate their published outputs.
 
 `mise nix store setup` sets this after the store is set up, and
 `mise nix store teardown` unsets it before removing the store. If it is on but

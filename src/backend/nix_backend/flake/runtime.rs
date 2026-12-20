@@ -436,4 +436,22 @@ mod tests {
         );
         assert!(msg.contains("hash mismatch"), "{msg}");
     }
+
+    #[test]
+    fn damaged_receipt_read_reports_forget_receipt_hint() {
+        let root = tempfile::tempdir().unwrap();
+        let selection = format!("output:{OUTPUT_A}");
+        let cache = super::Runtime::open(root.path(), &selection).unwrap();
+        std::fs::write(&cache.metadata, b"{truncated json").unwrap();
+        let err = cache
+            .read::<serde_json::Value>()
+            .map_err(|err| replay_error(err, &selection))
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains(&selection), "{msg}");
+        assert!(
+            msg.contains(&format!("mise nix store forget-receipt {selection}")),
+            "{msg}"
+        );
+    }
 }

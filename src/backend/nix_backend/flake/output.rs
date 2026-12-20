@@ -170,7 +170,9 @@ pub(super) fn stage<R: Read>(
     let logical = &closure.outputs()[name];
     let selection = format!("output:{logical}");
     let cache = signed_output(root, logical)?;
-    let saved = cache.read::<SignedOutput>()?;
+    let saved = cache
+        .read::<SignedOutput>()
+        .map_err(|err| runtime::replay_error(err, &selection))?;
     ensure!(
         saved.is_some() || lookup != Lookup::SignedOffline,
         "missing signed flake {kind} receipt for {logical} in offline mode"
@@ -183,7 +185,8 @@ pub(super) fn stage<R: Read>(
             build_id: Some(id),
         }) = &saved
     {
-        let dir = retained::candidate(root, id, logical, &cache)?;
+        let dir = retained::candidate(root, id, logical, &cache)
+            .map_err(|err| runtime::replay_error(err, &selection))?;
         match receipt.verify_relocated(closure, name, client, &cache.store, &dir.path.join("r")) {
             Ok(report) => return Ok((dir, Some(selected(&report, logical)?))),
             // The host can no longer authenticate the candidate, for example
