@@ -571,16 +571,8 @@ impl BootstrapFilesApply {
             || directories
                 .iter()
                 .any(|directory| !directory.notify.is_empty());
-        // A reload an earlier run recorded and did not make is made here too,
-        // even once no file still notifies its service. The record is shared
-        // by every config, so without a `notify` here only the declared
-        // services it names are applied.
-        let pending = system::services::pending_reload_services();
-        let mut services = if notifies || !pending.is_empty() {
-            let mut services = system::services::prepare_requests_from_config(&config)?;
-            if !notifies {
-                services.retain(|service| pending.contains(&service.name));
-            }
+        let mut services = if notifies {
+            let services = system::services::prepare_requests_from_config(&config)?;
             let user_services = system::services_common::user_service_names(&config)?;
             system::services::validate_notifications(
                 &files,
@@ -588,9 +580,24 @@ impl BootstrapFilesApply {
                 &services,
                 &user_services,
             )?;
-            (notifies || !services.is_empty()).then_some(services)
+            Some(services)
         } else {
-            None
+            // A reload an earlier run recorded and did not make is made here
+            // too, even once no file notifies its service. The record is
+            // shared by every config, so only the declared services it names
+            // are applied, and a problem with them does not stop the files apply.
+            let pending = system::services::pending_reload_services();
+            if pending.is_empty() {
+                None
+            } else {
+                match pending_requests(&config, &pending) {
+                    Ok(services) => (!services.is_empty()).then_some(services),
+                    Err(err) => {
+                        warn!("services: not making the pending reloads: {err:#}");
+                        None
+                    }
+                }
+            }
         };
         let accounts = if system::accounts::SUPPORTED {
             Some(system::accounts::requests_from_config(&config)?)
@@ -770,6 +777,26 @@ impl BootstrapServicesApply {
         user_requests.retain(|request| self.names.contains(&request.name));
         Ok((requests, user_requests))
     }
+}
+
+/// The declared system services with a reload recorded in `pending`,
+/// selected as `mise bootstrap services apply <names>` selects them, so a unit
+/// another declaration also names is refused rather than half applied.
+fn pending_requests(
+    config: &Config,
+    pending: &BTreeSet<String>,
+) -> Result<Vec<system::services::ServiceRequest>> {
+    let declared = system::services::declared_requests_from_config(config)?;
+    let names = declared
+        .iter()
+        .filter(|request| pending.contains(&request.name))
+        .map(|request| request.name.clone())
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        return Ok(vec![]);
+    }
+    let user_requests = system::user_services::requests_from_config(config)?;
+    system::services::select_requests(declared, &names, &user_requests)
 }
 
 /// Fails when `names` holds one that `[bootstrap.services]` does not declare:
