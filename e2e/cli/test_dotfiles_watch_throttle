@@ -116,9 +116,19 @@ wait_until "[[ \$($captured) -gt $n ]]"
 # while these assertions run, so compare snapshot contents, not display
 # lines. A save the churning file is due for may share that capture, which
 # then carries its live content by design and proves nothing here — edit
-# again until a capture is the edit's alone. The churn is saved once per
-# interval at most, and the interval doubles with every save, so the gap
-# soon exceeds however long the host takes to deliver the edit.
+# again until a capture is the edit's alone.
+#
+# A busy macOS host delivers FSEvents in late batches, and every path in a
+# batch is stamped with the time the batch arrived: the edit and the churn
+# change "at the same moment". An ordinary file is due after the quiet
+# period, a throttled one after an eighth of its interval but never sooner
+# than the quiet period, so while the churn's interval is 16s or less both
+# fall due together and every capture is shared. Late batches also keep the
+# interval from growing (the churn looks paused between them). A quiet
+# period below an eighth of the interval puts the edit's save first.
+replans="$(grep -c 'configuration changed; watching' watch.log || true)"
+sed -i.bak 's/debounce = "2s"/debounce = "200ms"/' "$MISE_CONFIG_DIR/config.toml"
+wait_until "[[ \$(grep -c 'configuration changed; watching' watch.log) -gt $replans ]]"
 edit_captures='[.[] | select(.event == "captured" and (.description | contains("monitors.lua")))]'
 edits="jq -rs '$edit_captures | length' watch.log"
 monitor_checkpoint=""
@@ -134,6 +144,9 @@ for attempt in 1 2 3 4 5 6 7 8; do
 done
 [[ -n $monitor_checkpoint ]] ||
   fail "every capture of the edit was shared with a due save of the churning file"
+replans="$(grep -c 'configuration changed; watching' watch.log || true)"
+sed -i.bak 's/debounce = "200ms"/debounce = "2s"/' "$MISE_CONFIG_DIR/config.toml"
+wait_until "[[ \$(grep -c 'configuration changed; watching' watch.log) -gt $replans ]]"
 # the save before it, whichever capture that was: under load the churn can be
 # saved again between the wait above and the edit
 previous_checkpoint="$(jq -rs --arg uuid "$monitor_checkpoint" '[.[] | select(.event == "captured") | .uuid] | .[index($uuid) - 1]' watch.log)"
