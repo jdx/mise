@@ -985,7 +985,7 @@ where
         None => None,
     };
     let foreign = tip.is_some() && own.is_none();
-    let fixups = own.as_ref().map_or(0, |own| own.fixups);
+    let fixups = own.as_ref().map_or(0, |own| own.fixups.len());
     if foreign && opts.rebase.is_none() {
         let undo = match opts.rebasable() {
             true => "delete the branch or tick the rebase box in its pull request",
@@ -1029,20 +1029,20 @@ where
         }
         _ => false,
     };
-    // What mise's commit changed, and with its fixups, what the branch
-    // changed, read now: fetching the base into a shallow checkout can cut
-    // off the commit's parent.
-    let (own_files, tip_files) = match (&own, &tip) {
-        (Some(own), Some(tip)) => {
-            let parent = format!("{}^", own.commit);
-            let own_files = git.changed_between(&parent, &own.commit)?;
-            let tip_files = match own.fixups {
-                0 => own_files.clone(),
-                _ => git.changed_between(&parent, tip)?,
-            };
-            (own_files, tip_files)
+    // What mise's commit changed, and with its fixups, every file a commit
+    // on the branch changed, even one a later fixup put back. Read now:
+    // fetching the base into a shallow checkout can cut off the commit's
+    // parent.
+    let (own_files, tip_files) = match &own {
+        Some(own) => {
+            let own_files = git.changed_between(&format!("{}^", own.commit), &own.commit)?;
+            let mut tip_files = own_files.clone();
+            for fixup in &own.fixups {
+                tip_files.extend(git.changed_between(&format!("{fixup}^"), fixup)?);
+            }
+            (own_files, tip_files.into_iter().unique().collect_vec())
         }
-        _ => (vec![], vec![]),
+        None => (vec![], vec![]),
     };
     run.await?;
     // A project manifest can itself be a mise config (for example, a
@@ -1193,9 +1193,21 @@ where
             };
             // More than mise's commit and its fixups means the pull request
             // also carries commits from the checkout it was made in that the
-            // base lacks.
+            // base lacks. Those the base already has are not counted.
+            let ours = match (&own, &pull) {
+                (Some(own), Some(_)) => {
+                    let mut ours = 0;
+                    for commit in std::iter::once(&own.commit).chain(&own.fixups) {
+                        if !git.is_ancestor(commit, &base)? {
+                            ours += 1;
+                        }
+                    }
+                    ours
+                }
+                _ => 1,
+            };
             let pull = match pull {
-                Some(pull) if repo.commit_count(pull.number).await? != 1 + fixups as u64 => {
+                Some(pull) if repo.commit_count(pull.number).await? != ours => {
                     info!(
                         "pull request #{} has commits besides mise's and its fixups that are not on {}, so it stays open",
                         pull.number, target.base
@@ -1333,14 +1345,16 @@ where
     }
 
     // Fixups stay while the update is the one mise's commit already makes:
-    // the same files, with the same contents. A new update, or a base that
-    // changed one of its files, rebuilds the branch without them, and so does
-    // a ticked rebase box.
-    if let Some(own) = own.as_ref().filter(|own| own.fixups > 0)
+    // the same files, with the same contents, from a base that has not
+    // changed any file a commit on the branch changed. A new update, or a
+    // base that changed one of those files, rebuilds the branch without them,
+    // and so does a ticked rebase box.
+    if let Some(own) = own.as_ref().filter(|own| !own.fixups.is_empty())
         && opts.rebase.is_none()
         && files.iter().map(PathBuf::as_path).collect::<BTreeSet<_>>()
             == own_files.iter().map(Path::new).collect::<BTreeSet<_>>()
         && git.same_files(&own_files, &commit, &own.commit)?
+        && git.same_files(&tip_files, &format!("{}^", own.commit), &start.head.commit)?
         && let Some(pull) = repo
             .open_pull(&target.branch, &target.base)
             .await?
@@ -1349,8 +1363,8 @@ where
         info!(
             "{} already has this update, with {} fixup commit{} on top, so it was left as it is",
             target.branch,
-            own.fixups,
-            if own.fixups == 1 { "" } else { "s" }
+            own.fixups.len(),
+            if own.fixups.len() == 1 { "" } else { "s" }
         );
         return Ok(Some(pull));
     }
@@ -2074,10 +2088,11 @@ impl PullRequest {
     }
 }
 
-/// mise's own commit on a branch, and how many fixup commits are on top of it.
+/// mise's own commit on a branch, and the fixup commits on top of it, the
+/// branch tip first.
 struct OwnCommit {
     commit: String,
-    fixups: usize,
+    fixups: Vec<String>,
 }
 
 /// Whether a commit with `message` by `author` (an email) is a fixup for
@@ -2826,7 +2841,8 @@ impl GitRepo {
     ) -> Result<Option<OwnCommit>> {
         let shallow = self.git(&["rev-parse", "--is-shallow-repository"])? == "true";
         let mut commit = tip.to_string();
-        for fixups in 0..=MAX_FIXUPS {
+        let mut fixups = vec![];
+        while fixups.len() <= MAX_FIXUPS {
             let shown = self.git(&["show", "-s", "--format=%T %P%n%ae%n%B", &commit])?;
             let (ids, rest) = shown.split_once('\n').unwrap_or((&shown, ""));
             let (author, message) = rest.split_once('\n').unwrap_or((rest, ""));
@@ -2844,11 +2860,24 @@ impl GitRepo {
             }
             // A shallow checkout needs the next commit's parent too.
             if shallow {
-                self.fetch_tip_with(repo, branch, tip, fixups + 3)?;
+                self.fetch_tip_with(repo, branch, tip, fixups.len() + 3)?;
             }
-            commit = parent.to_string();
+            let parent = parent.to_string();
+            fixups.push(std::mem::replace(&mut commit, parent));
         }
         Ok(None)
+    }
+
+    /// Whether commit `ancestor` is in the history of commit `of`.
+    fn is_ancestor(&self, ancestor: &str, of: &str) -> Result<bool> {
+        let mut cmd = self.cmd();
+        cmd.args(["merge-base", "--is-ancestor", ancestor, of]);
+        let shown = format!("{cmd:?}");
+        match cmd.output()?.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => bail!("{shown} failed"),
+        }
     }
 
     /// Whether `files` are the same in commits `a` and `b`.

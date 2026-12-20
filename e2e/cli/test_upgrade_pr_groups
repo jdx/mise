@@ -634,9 +634,10 @@ fixed_tip=$(git -C "$REMOTE" rev-parse mise/upgrade-fix)
 assert_contains "FIX_TO=v3 mise upgrade --pr --group fix" "$fix_pull"
 assert "git -C \"$REMOTE\" rev-parse mise/upgrade-fix" "$fixed_tip"
 # Once the base has the update but not the fixup's file, the pull request
-# stays open; once it has both, it closes.
-echo v3 >fix.lock
-git commit -qam "take the fix update"
+# stays open; once it has both, it closes. Here the base takes mise's own
+# commit, and then the fixup's file in a commit of its own.
+git fetch -q origin mise/upgrade-fix
+git reset -q --hard FETCH_HEAD^
 git push -q "$REMOTE" HEAD:main
 assert_not_contains "FIX_TO=v3 mise upgrade --pr --group fix 2>&1" "closing pull request"
 assert "git -C \"$REMOTE\" rev-parse mise/upgrade-fix" "$fixed_tip"
@@ -647,8 +648,22 @@ git push -q "$REMOTE" HEAD:main
 assert_contains "FIX_TO=v3 mise upgrade --pr --group fix 2>&1" "closing pull request #${fix_pull##*/}"
 assert_empty "git status --porcelain"
 
+# A base that changed a file a fixup changed rebuilds the branch, though the
+# update is the same.
+FIX_TO=v4 mise upgrade --pr --group fix >/dev/null
+git -C ../fixer fetch -q origin mise/upgrade-fix
+git -C ../fixer reset -q --hard FETCH_HEAD
+push_fixup fixer@example.com fixed2.txt "Relock"
+echo other >fixed2.txt
+git add fixed2.txt
+git commit -qm "a fixed2.txt of its own"
+git push -q "$REMOTE" HEAD:main
+assert_contains "MISE_LOG_LEVEL=info FIX_TO=v4 mise upgrade --pr --group fix 2>&1" "replacing the fixup commits on mise/upgrade-fix"
+assert "git -C \"$REMOTE\" rev-parse mise/upgrade-fix^" "$(git rev-parse HEAD)"
+assert "git -C \"$REMOTE\" show mise/upgrade-fix:fixed2.txt" "other"
+assert_empty "git status --porcelain"
+
 # Anyone else's commit leaves the branch alone, even with a new update.
-fix_pull=$(FIX_TO=v4 mise upgrade --pr --group fix | grep pull/)
 git -C ../fixer fetch -q origin mise/upgrade-fix
 git -C ../fixer reset -q --hard FETCH_HEAD
 push_fixup test@test.com human.txt "A fix of my own"

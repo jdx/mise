@@ -181,8 +181,8 @@ With fixups on the branch:
 
 - A run whose update is the same as the one mise's commit makes (the same
   files with the same contents) leaves the branch, fixups included, as it is.
-- A run with a new update, or whose base changed one of the update's files,
-  rebuilds the branch from the base without the fixups. The job then has to
+- A run with a new update, or whose base changed a file that mise's commit or
+  a fixup changed, rebuilds the branch from the base without the fixups. The job then has to
   push its fix again, as it would after Renovate rebases.
 - The pull request closes as stale only once every file mise's commit and the
   fixups changed is the same on the base.
