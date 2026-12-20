@@ -3,6 +3,61 @@ use eyre::Result;
 #[cfg(nix_store)]
 mod system;
 
+/// A build without the `nix` feature keeps these commands, so the docs and
+/// `--help` stay the same and a user who switched binaries learns how to
+/// finish a setup or teardown instead of seeing an unknown command.
+#[cfg(all(nix_platform, not(nix_store)))]
+mod system {
+    use eyre::{Result, bail};
+
+    fn unavailable(command: &str) -> Result<()> {
+        bail!(
+            "`mise nix store {command}` requires mise's Nix backend (Linux or macOS, built with the `nix` feature). \
+             Use a mise built with it to set up, check or tear down /nix/store."
+        )
+    }
+
+    /// [experimental] Set up a /nix/store of your own, with no relocation
+    #[derive(Debug, usage_rs::Args)]
+    pub(super) struct Setup {
+        /// Print the plan without changing anything
+        #[usage(long)]
+        dry_run: bool,
+    }
+
+    impl Setup {
+        pub(super) fn run(self) -> Result<()> {
+            let _ = self.dry_run;
+            unavailable("setup")
+        }
+    }
+
+    /// [experimental] Remove the /nix/store that `mise nix store setup` created
+    #[derive(Debug, usage_rs::Args)]
+    pub(super) struct Teardown {
+        /// Print the plan without changing anything
+        #[usage(long)]
+        dry_run: bool,
+    }
+
+    impl Teardown {
+        pub(super) fn run(self) -> Result<()> {
+            let _ = self.dry_run;
+            unavailable("teardown")
+        }
+    }
+
+    /// [experimental] Report whether /nix/store is set up and whether mise uses it
+    #[derive(Debug, usage_rs::Args)]
+    pub(super) struct Status {}
+
+    impl Status {
+        pub(super) fn run(self) -> Result<()> {
+            unavailable("status")
+        }
+    }
+}
+
 /// [experimental] Clean up and repair mise's Nix store, or set up /nix/store
 #[derive(Debug, usage_rs::Args)]
 pub(super) struct Store {
@@ -14,11 +69,11 @@ pub(super) struct Store {
 enum Command {
     Gc(Gc),
     Repair(Repair),
-    #[cfg(nix_store)]
+    #[cfg(nix_platform)]
     Setup(system::Setup),
-    #[cfg(nix_store)]
+    #[cfg(nix_platform)]
     Status(system::Status),
-    #[cfg(nix_store)]
+    #[cfg(nix_platform)]
     Teardown(system::Teardown),
 }
 
@@ -41,11 +96,11 @@ impl Store {
         match self.command {
             Command::Gc(cmd) => cmd.run(),
             Command::Repair(cmd) => cmd.run(),
-            #[cfg(nix_store)]
+            #[cfg(nix_platform)]
             Command::Setup(cmd) => cmd.run(),
-            #[cfg(nix_store)]
+            #[cfg(nix_platform)]
             Command::Status(cmd) => cmd.run(),
-            #[cfg(nix_store)]
+            #[cfg(nix_platform)]
             Command::Teardown(cmd) => cmd.run(),
         }
     }

@@ -55,7 +55,15 @@ fn explicit(key: &str) -> Result<Option<Provider>, &str> {
 }
 
 pub(super) fn unavailable_provider(key: &str) -> Option<&str> {
-    explicit(key).err()
+    match explicit(key) {
+        // Without the evaluator, a `nix:` group can't be resolved here, so a
+        // removal leaves the rest of it unlocked, like any other provider
+        // this build lacks.
+        #[cfg(not(nix_store))]
+        Ok(Some(Provider::Nix)) => Some("nix"),
+        Ok(_) => None,
+        Err(name) => Some(name),
+    }
 }
 
 /// An unqualified query addresses the default provider. Never discard an
@@ -151,7 +159,7 @@ impl Group {
             Self::Nix(group) => nix::same_source(group),
             #[cfg(not(nix_store))]
             Self::Nix(_) => bail!(
-                "Nix packages requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
+                "Nix packages require mise's Nix backend (Linux or macOS, built with the `nix` feature)"
             ),
         }
     }
@@ -176,7 +184,7 @@ impl NativeLock {
             Group::Nix(group) => nix::resolve(&requests, Some(group), None).map(|_| ()),
             #[cfg(not(nix_store))]
             Group::Nix(_) => bail!(
-                "Nix packages requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
+                "Nix packages require mise's Nix backend (Linux or macOS, built with the `nix` feature)"
             ),
             #[cfg(unix)]
             Group::Conda(group) => super::conda::check_lock(group, &requests),
@@ -209,7 +217,7 @@ impl NativeLock {
             Group::Nix(group) => nix::environment(group, &self.requests()?),
             #[cfg(not(nix_store))]
             Group::Nix(_) => bail!(
-                "Nix packages requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
+                "Nix packages require mise's Nix backend (Linux or macOS, built with the `nix` feature)"
             ),
         }
         #[cfg(not(unix))]
@@ -288,7 +296,7 @@ pub(super) async fn resolve(
         }
         #[cfg(not(nix_store))]
         Provider::Nix => bail!(
-            "Nix packages requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
+            "Nix packages require mise's Nix backend (Linux or macOS, built with the `nix` feature)"
         ),
         Provider::Brew => bail!("native package provider is not available"),
     };

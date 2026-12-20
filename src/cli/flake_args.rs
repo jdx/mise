@@ -43,7 +43,7 @@ pub(crate) struct FlakeArgs {
 #[cfg(nix_store)]
 pub(crate) use crate::backend::nix_flake::FlakeLayer;
 
-/// No flake layer is available off Unix.
+/// No flake layer is available without the Nix backend.
 #[cfg(not(nix_store))]
 pub(crate) enum FlakeLayer {}
 
