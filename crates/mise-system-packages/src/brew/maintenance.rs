@@ -408,14 +408,32 @@ async fn configured_package_closure(
     .await?
     .formulae
     {
-        keep.extend(kept_identities(&rf));
+        keep.extend(kept_identities(&rf, |name, version| {
+            pour::keg_installed(name, version).then(|| pour::linked_tap(name).unwrap_or_default())
+        }));
     }
     Ok(keep)
 }
 
-/// The installed identities that a configured formula keeps.
-fn kept_identities(rf: &resolve::ResolvedFormula) -> Vec<String> {
+/// The installed identities that a configured formula keeps. `linked_tap`
+/// gives the tap of the keg linked under a name when that keg is the given
+/// version (empty when its receipt names none).
+fn kept_identities(
+    rf: &resolve::ResolvedFormula,
+    linked_tap: impl Fn(&str, &str) -> Option<String>,
+) -> Vec<String> {
     let mut kept = vec![formula_package_name(&rf.formula)];
+    // An install takes a keg of the resolved version as installed, whatever
+    // tap poured it (such as the tap that moved this formula), so prune keeps
+    // that keg too.
+    if let Ok(version) = rf.formula.pkg_version()
+        && let Some(tap) = linked_tap(&rf.formula.name, &version)
+    {
+        kept.push(match tap.as_str() {
+            "" | "homebrew/core" => rf.formula.name.clone(),
+            tap => format!("{tap}/{}", rf.formula.name),
+        });
+    }
     // Older mise wrote a core receipt when tap metadata omitted the tap.
     // Keep that short identity as well as the new qualified identity.
     if rf.tap_inferred {
@@ -682,12 +700,28 @@ mod tests {
             dependencies: Default::default(),
         };
         assert_eq!(
-            kept_identities(&rf),
+            kept_identities(&rf, |_, _| None),
             [
                 "openai/tools/tart",
                 "CirrusLabs/homebrew-cli/tart",
                 "cirruslabs/cli/tart"
             ]
+        );
+        // the config names the new tap, and the old tap's keg of the same
+        // version is what an install keeps
+        let rf = resolve::ResolvedFormula {
+            moved_from: vec![],
+            ..rf
+        };
+        assert_eq!(
+            kept_identities(&rf, |name, version| {
+                (name == "tart" && version == "1.0").then(|| "cirruslabs/cli".to_string())
+            }),
+            ["openai/tools/tart", "cirruslabs/cli/tart"]
+        );
+        assert_eq!(
+            kept_identities(&rf, |_, _| Some(String::new())),
+            ["openai/tools/tart", "tart"]
         );
     }
 

@@ -1090,8 +1090,15 @@ pub(super) fn write_receipt(
         .filter_map(|dep| {
             let pkg_version = dep.formula.pkg_version().ok()?;
             // Homebrew names a core formula by its short name and a tap
-            // formula by `user/repo/name`.
-            let full_name = match dep.formula.tap.as_deref() {
+            // formula by `user/repo/name`. The keg this one links against is
+            // the one linked now: an install keeps a keg of the resolved
+            // version that another tap installed (one a tap has since moved),
+            // and prune follows this name to the keg.
+            let linked_tap = keg_installed(&dep.formula.name, &pkg_version)
+                .then(|| linked_tap(&dep.formula.name))
+                .flatten();
+            let tap = linked_tap.as_deref().or(dep.formula.tap.as_deref());
+            let full_name = match tap {
                 Some(tap) if tap != "homebrew/core" => format!("{tap}/{}", dep.formula.name),
                 _ => dep.formula.name.clone(),
             };
@@ -1501,6 +1508,56 @@ mod tests {
         )?;
         assert_eq!(linked_tap("tart").as_deref(), Some("openai/tools"));
         assert_eq!(linked_tap("softnet"), None);
+        Ok(())
+    }
+
+    /// a dependency kept from another tap is recorded as the keg linked
+    #[test]
+    fn a_receipt_names_the_dependency_keg_that_is_linked() -> Result<()> {
+        let _lock = ENV_LOCK.blocking_lock();
+        let (_tmp, prefix) = canonical_tempdir()?;
+        let _guard = BrewPrefixGuard::set(&prefix);
+        let helper_keg = prefix.join("Cellar/helper/1.0");
+        mise_util::file::create_dir_all(&helper_keg)?;
+        mise_util::file::create_dir_all(prefix.join("opt"))?;
+        symlink(&helper_keg, prefix.join("opt/helper"))?;
+        mise_util::file::write(
+            helper_keg.join("INSTALL_RECEIPT.json"),
+            json!({"source": {"tap": "old/tools"}}).to_string(),
+        )?;
+        let resolved = |value: serde_json::Value| ResolvedFormula {
+            formula: serde_json::from_value(value).unwrap(),
+            tap_raw_base: None,
+            tap_inferred: false,
+            on_request: false,
+            moved_from: vec![],
+            dependencies: Default::default(),
+        };
+        let helper = resolved(json!({
+            "name": "helper", "tap": "new/tools", "versions": {"stable": "1.0"},
+        }));
+        let app = resolved(json!({
+            "name": "app", "tap": "new/tools", "versions": {"stable": "2.0"},
+            "dependencies": ["helper"],
+        }));
+        let app_keg = prefix.join("Cellar/app/2.0");
+        mise_util::file::create_dir_all(&app_keg)?;
+        let closure = [helper, app.clone()];
+        write_receipt(
+            &app,
+            "arm64_sequoia",
+            &app_keg,
+            &relocate::RelocationReport::default(),
+            &closure,
+            true,
+        )?;
+        let receipt: serde_json::Value = serde_json::from_str(&mise_util::file::read_to_string(
+            app_keg.join("INSTALL_RECEIPT.json"),
+        )?)?;
+        assert_eq!(
+            receipt["runtime_dependencies"][0]["full_name"],
+            "old/tools/helper"
+        );
         Ok(())
     }
 
