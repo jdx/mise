@@ -1,28 +1,11 @@
 use super::*;
-use mise_pkg::nix::catalog::Manifest;
+use mise_pkg::nix::catalog::Index;
+use mise_pkg_index::Bundle;
 
-// Synthetic v2 rows signed offline with the test seed [42; 32]. The verifier
-// gets its own fixed key and digests, independent of the bytes under test.
-const KEY: &str = "197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61";
-const SIGNATURE: &str = concat!(
-    "99980daf54be1a204c9400646a8389ac81ed056deb75d5d719a5a4e54795236f",
-    "8678bf5ef8707b491ede6ade5e7066ec2c5ad2e9699b49d40499104cd76ea603",
-);
-const MANIFEST: &[u8] = concat!(
-    r#"{"format":"mise-pkg-index-v2","shards":["#,
-    r#"{"tool":"jq","system":"aarch64-darwin","sha256":"fcc3fad9753b6a206eb3bb35391b086e8525b16eece984edc977a369195b28dd"},"#,
-    r#"{"tool":"jq","system":"x86_64-linux","sha256":"54683411142fa60b79bd83725f4f3d7ca33a28c29816794797b07e38b2a5b70d"}]}"#,
-).as_bytes();
-
-fn decode<const N: usize>(s: &str) -> [u8; N] {
-    let mut bytes = [0; N];
-    hex::decode_to_slice(s, &mut bytes).unwrap();
-    bytes
-}
-
-fn fixture_shard(system: &str) -> Vec<u8> {
+// Synthetic v2 rows for both supported systems.
+fn fixture_row(system: &str) -> InstallRecord {
     let digit = if system == "x86_64-linux" { "1" } else { "2" };
-    let row: InstallRecord = serde_json::from_value(serde_json::json!({
+    serde_json::from_value(serde_json::json!({
         "resolution": {
             "tool": "jq", "version": "test", "system": system,
             "flake": { "type": "github", "owner": "fixture", "repo": "tools", "rev": "a".repeat(40) },
@@ -31,15 +14,22 @@ fn fixture_shard(system: &str) -> Vec<u8> {
         },
         "narinfo_sha256": digit.repeat(64),
         "max_prefix_bytes": 45,
-    })).unwrap();
-    serde_json::to_vec(&[row]).unwrap()
+    }))
+    .unwrap()
+}
+
+fn fixture_bundle() -> Bundle {
+    mise_pkg_index::generate_install(vec![
+        fixture_row("x86_64-linux"),
+        fixture_row("aarch64-darwin"),
+    ])
+    .unwrap()
 }
 
 impl Output {
     pub(in crate::backend::nix_backend) fn lookup(name: &str, platform: &str) -> Result<Self> {
         let (platform, system) = target(name, platform)?;
-        let manifest = Manifest::verify(MANIFEST, &decode(SIGNATURE), &decode(KEY))?;
-        let shard = manifest.open(name, system, &fixture_shard(system))?;
+        let shard = fixture_bundle().shard(name, system)?;
         Self::select(name, platform, None, &shard)
     }
 
@@ -93,18 +83,12 @@ fn signed_shard(mark: Option<&str>) -> Result<Shard> {
 
 #[cfg(nix_store)]
 fn signed_rows(rows: Vec<InstallRecord>, mark: Option<&str>) -> Result<Shard> {
-    use ed25519_dalek::{Signer, SigningKey};
     let bundle = mise_pkg_index::generate_install_with_preference(rows, |r| {
         mark == Some(r.resolution.version.as_str())
     })?;
-    let key = SigningKey::from_bytes(&[42; 32]);
-    let manifest = Manifest::verify(
-        &bundle.manifest,
-        &key.sign(&bundle.manifest).to_bytes(),
-        &decode(KEY),
-    )?;
-    let hash = manifest.digest("jq", "x86_64-linux").unwrap();
-    Ok(manifest.open("jq", "x86_64-linux", &bundle.shards[hash])?)
+    // The test bundle is consistent by construction; the shard comes out
+    // through its own root, bucket and shard digests.
+    Ok(bundle.shard("jq", "x86_64-linux")?)
 }
 
 #[cfg(nix_store)]
@@ -285,16 +269,20 @@ fn record_digest_binds_the_source_and_prefix_budget() -> Result<()> {
 }
 
 #[test]
-fn rejects_changed_manifest_or_substituted_shard() -> Result<()> {
-    let signature = decode(SIGNATURE);
-    let key = decode(KEY);
-    let mut changed = MANIFEST.to_vec();
+fn rejects_changed_root_or_substituted_shard() -> Result<()> {
+    let bundle = fixture_bundle();
+    let sha256 = bundle.root_sha256();
+    let mut changed = bundle.root.clone();
     changed.push(b' ');
-    assert!(Manifest::verify(&changed, &signature, &key).is_err());
-    assert!(Manifest::verify(MANIFEST, &[0; 64], &key).is_err());
-    assert!(Manifest::verify(MANIFEST, &signature, &[0; 32]).is_err());
-    let manifest = Manifest::verify(MANIFEST, &signature, &key)?;
-    let bytes = fixture_shard("aarch64-darwin");
-    assert!(manifest.open("jq", "x86_64-linux", &bytes).is_err());
+    assert!(Index::open(&changed, &sha256).is_err());
+    assert!(Index::open(&bundle.root, &"0".repeat(64)).is_err());
+    let index = Index::open(&bundle.root, &sha256)?;
+    let bucket = index.open_bucket("jq", &bundle.buckets[index.bucket_sha256("jq")])?;
+    let darwin = bucket.digest("jq", "aarch64-darwin")?.unwrap();
+    assert!(
+        bucket
+            .open("jq", "x86_64-linux", &bundle.shards[darwin])
+            .is_err()
+    );
     Ok(())
 }
