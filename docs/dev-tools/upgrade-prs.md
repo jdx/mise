@@ -62,7 +62,8 @@ opens one pull request, on the `mise/upgrade` branch, that moves every tool in
 include the project's dependencies, and `--task test` to run a task before the
 pull request is opened. Later runs update the same pull request, close it once
 there is nothing left to update, and leave it alone if someone pushes their own
-commits to it.
+commits to it. A CI job can still [fix a pull request](#let-a-ci-job-fix-a-pull-request)
+without stopping those updates.
 
 Pull requests made with the workflow's own token do not start CI. To have CI
 run on them, store a fine-grained personal access token as a repository secret
@@ -150,6 +151,50 @@ mise upgrade --pr --dry-run
 [Pull request groups](/dev-tools/mise-lock.html#upgrade-pull-request-groups)
 lists every key and how groups share tools and packages.
 
+## Let a CI job fix a pull request
+
+Some updates need a follow-up commit that the update itself cannot make:
+regenerated code, a relocked file in another tool, or a fix an automated job
+writes after CI fails. mise leaves a branch alone once it holds a commit mise
+did not make, so a job that pushes to it would freeze the pull request.
+Mark the job's commits as fixups instead, in either of two ways:
+
+- End the commit message with a trailer naming the pull request's branch:
+
+  ```text
+  Relock generated files
+
+  Mise-Upgrade-Fixup: mise/upgrade-cargo
+  ```
+
+- Or list the job's commit author under `[upgrade_prs]`, as Renovate's
+  `gitIgnoredAuthors` does:
+
+  ```toml
+  [upgrade_prs]
+  fixup_authors = ["123456+relock-bot[bot]@users.noreply.github.com"]
+  ```
+
+Fixups have to sit on top of mise's commit, each with a single parent. A
+merge commit, or any commit that is not a fixup, still freezes the branch.
+With fixups on the branch:
+
+- A run whose update is the same as the one mise's commit makes (the same
+  files with the same contents) leaves the branch, fixups included, as it is.
+- A run with a new update, or whose base changed one of the update's files,
+  rebuilds the branch from the base without the fixups. The job then has to
+  push its fix again, as it would after Renovate rebases.
+- The pull request closes as stale only once every file mise's commit and the
+  fixups changed is the same on the base.
+- The [rebase box](#rebase-a-pull-request) replaces the fixups, as it does
+  any other commit.
+
+Marking a commit as a fixup only lets mise replace it. The trailer and the
+author email are not checked against who pushed the commit, so anyone who can
+push to the branch can mark one, but they could already push anything there.
+`fixup_authors` applies to the groups of `[upgrade_prs]`; the trailer works for
+every `mise upgrade --pr` and `mise deps upgrade --pr` branch.
+
 ## Rebase a pull request
 
 Each pull request mise opens has a box in its description. Ticking it has the
@@ -175,6 +220,7 @@ commits pushed to its branch. See
 | `schedule`                               | The workflow's `cron`, and `--daily-group` for groups that run more often                                          |
 | `postUpgradeTasks`                       | `verify`, a task that must pass before the pull request is opened; it checks the update and cannot add files       |
 | The rebase checkbox                      | The rebase box in each pull request's description                                                                  |
+| `gitIgnoredAuthors`                      | `fixup_authors`, or a `Mise-Upgrade-Fixup: <branch>` trailer; see [fixups](#let-a-ci-job-fix-a-pull-request)       |
 | Custom managers (`regexManagers`)        | A [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider, named in a group like any other                |
 
 ## Coming from Dependabot
@@ -188,6 +234,7 @@ commits pushed to its branch. See
 | `ignore`                        | `exclude_tools`, or `exclude_packages` for actions and images |
 | `cooldown`                      | `minimum_release_age`                                         |
 | `versioning-strategy: increase` | `bump = true`                                                 |
+| `[dependabot skip]` in a commit | A `Mise-Upgrade-Fixup: <branch>` trailer                      |
 
 ## What it does not do
 

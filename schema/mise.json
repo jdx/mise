@@ -13022,6 +13022,13 @@
           "description": "what each group's branch name starts with; the group's name follows it",
           "default": "mise/upgrade-"
         },
+        "fixup_authors": {
+          "type": "array",
+          "description": "author emails, such as a CI bot's, whose commits on top of mise's commit are fixups: mise keeps them while it has nothing new for the pull request and replaces them with its next update, instead of leaving the branch alone as it does for other commits. Matched without regard to case. A commit whose message ends with a `Mise-Upgrade-Fixup: <branch>` trailer is a fixup whoever made it",
+          "items": {
+            "type": "string"
+          }
+        },
         "groups": {
           "type": "object",
           "description": "the groups, each opening its own pull request on the branch named after it",

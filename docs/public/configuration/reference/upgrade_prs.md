@@ -9,6 +9,7 @@ groups that split `mise upgrade --pr` into one pull request each.
 
 - `upgrade_prs.minimum_release_age` (`string`): only upgrade to releases older than this duration (7d) or published before this date, in every group that does not set its own.
 - `upgrade_prs.branch_prefix` (`string`): what each group's branch name starts with; the group's name follows it. Default: `"mise/upgrade-"`.
+- `upgrade_prs.fixup_authors` (`string[]`): author emails, such as a CI bot's, whose commits on top of mise's commit are fixups: mise keeps them while it has nothing new for the pull request and replaces them with its next update, instead of leaving the branch alone as it does for other commits. Matched without regard to case. A commit whose message ends with a `Mise-Upgrade-Fixup: <branch>` trailer is a fixup whoever made it.
 - `upgrade_prs.groups` (`table`): the groups, each opening its own pull request on the branch named after it.
 - `upgrade_prs.groups.<key>` (`table`): one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, github-actions, docker, or a `[deps.<name>.upgrade]` provider) and lists globs of the package names it takes.
 - `upgrade_prs.groups.<key>.tools` (`string[]`): globs of the tools this group upgrades, as named in [tools]; a tool goes to the first group with bump or pin that matches it and to the first without, and the one with bump then only changes its requirement.

@@ -144,6 +144,11 @@ const TREE_TRAILER: &str = "Mise-Upgrade-Tree";
 const GROUP_TRAILER: &str = "Mise-Upgrade-Group";
 /// Names a package update a group's commit makes, as `package -> version`.
 const UPDATE_TRAILER: &str = "Mise-Upgrade-Update";
+/// Marks a commit on top of mise's as a fixup for the branch it names: mise
+/// keeps it while it has nothing new and replaces it with its next update.
+const FIXUP_TRAILER: &str = "Mise-Upgrade-Fixup";
+/// The most fixup commits mise looks through for its own commit.
+const MAX_FIXUPS: usize = 20;
 /// Ends an update trailer whose update is breaking.
 const BREAKING_MARK: &str = " (breaking)";
 
@@ -183,6 +188,9 @@ pub(super) struct PrOptions {
     /// the run replaces commits mise did not make, as long as that pull
     /// request is still the branch's open one.
     pub rebase: Option<u64>,
+    /// `[upgrade_prs] fixup_authors`: the author emails whose commits on top
+    /// of mise's are fixups, which a run with a new update replaces.
+    pub fixup_authors: Vec<String>,
     /// Set once the pull request is published, even if the run fails
     /// afterwards, as when the checkout cannot be put back.
     pub published: std::rc::Rc<std::cell::Cell<bool>>,
@@ -969,11 +977,15 @@ where
         Some(sha) => Some(git.fetch_tip(repo, &target.branch, &sha)?),
         None => None,
     };
-    // A ticked rebase box asks for them to be replaced.
-    let foreign = match &tip {
-        Some(tip) => !git.made_by_mise(tip, &target.branch)?,
-        None => false,
+    // Fixup commits on top of mise's commit, which a trailer or their author
+    // marks, are replaceable. Anything else is someone else's work, unless a
+    // ticked rebase box asks for it to be replaced.
+    let own = match &tip {
+        Some(tip) => git.own_commit(repo, &target.branch, tip, &opts.fixup_authors)?,
+        None => None,
     };
+    let foreign = tip.is_some() && own.is_none();
+    let fixups = own.as_ref().map_or(0, |own| own.fixups);
     if foreign && opts.rebase.is_none() {
         let undo = match opts.rebasable() {
             true => "delete the branch or tick the rebase box in its pull request",
@@ -990,9 +1002,10 @@ where
     // run's: leave it, and its pull request, alone. So is a group's branch to
     // a plain `--pr` run. A group takes over mise's commit from a plain run,
     // as when it replaces a script of `--pr-branch` runs.
-    let owner = match &tip {
-        Some(tip) => git.group_of(tip)?,
-        None => None,
+    let owner = match (&own, &tip) {
+        (Some(own), _) => git.group_of(&own.commit)?,
+        (None, Some(tip)) => git.group_of(tip)?,
+        (None, None) => None,
     };
     if let Some(owner) = &owner
         && Some(owner) != opts.group.as_ref()
@@ -1010,17 +1023,26 @@ where
     }
     // Only the group's own commit is retired before it lands, and only when
     // another pull request of the group published the update it makes.
-    let retire = match &tip {
-        Some(tip) if opts.retire && owner.is_some() => {
-            carries_its_update(&git.message(tip)?, &opts.carries)
+    let retire = match &own {
+        Some(own) if opts.retire && owner.is_some() => {
+            carries_its_update(&git.message(&own.commit)?, &opts.carries)
         }
         _ => false,
     };
-    // What mise's commit changed, read now: fetching the base into a shallow
-    // checkout can cut off the commit's parent.
-    let tip_files = match &tip {
-        Some(tip) if !foreign => git.changed_by(tip)?,
-        _ => vec![],
+    // What mise's commit changed, and with its fixups, what the branch
+    // changed, read now: fetching the base into a shallow checkout can cut
+    // off the commit's parent.
+    let (own_files, tip_files) = match (&own, &tip) {
+        (Some(own), Some(tip)) => {
+            let parent = format!("{}^", own.commit);
+            let own_files = git.changed_between(&parent, &own.commit)?;
+            let tip_files = match own.fixups {
+                0 => own_files.clone(),
+                _ => git.changed_between(&parent, tip)?,
+            };
+            (own_files, tip_files)
+        }
+        _ => (vec![], vec![]),
     };
     run.await?;
     // A project manifest can itself be a mise config (for example, a
@@ -1153,7 +1175,8 @@ where
                 Some(sha) => git.fetch_tip(repo, &target.base, &sha)?,
                 None => String::new(),
             };
-            let landed = !base.is_empty() && git.landed(&tip_files, tip, &base)?;
+            // With fixups, their files have to be on the base too.
+            let landed = !base.is_empty() && git.same_files(&tip_files, tip, &base)?;
             let close = landed || retire;
             if !close {
                 info!(
@@ -1168,12 +1191,13 @@ where
                     .filter(PullRequest::is_mise),
                 false => None,
             };
-            // More than mise's commit means the pull request also carries
-            // commits from the checkout it was made in that the base lacks.
+            // More than mise's commit and its fixups means the pull request
+            // also carries commits from the checkout it was made in that the
+            // base lacks.
             let pull = match pull {
-                Some(pull) if repo.commit_count(pull.number).await? != 1 => {
+                Some(pull) if repo.commit_count(pull.number).await? != 1 + fixups as u64 => {
                     info!(
-                        "pull request #{} has commits besides mise's that are not on {}, so it stays open",
+                        "pull request #{} has commits besides mise's and its fixups that are not on {}, so it stays open",
                         pull.number, target.base
                     );
                     None
@@ -1306,6 +1330,35 @@ where
         if !blob.status.success() || !matches_verified_lockfile(&blob.stdout, &contents) {
             bail!("committed Cargo.lock differs from the release age check");
         }
+    }
+
+    // Fixups stay while the update is the one mise's commit already makes:
+    // the same files, with the same contents. A new update, or a base that
+    // changed one of its files, rebuilds the branch without them, and so does
+    // a ticked rebase box.
+    if let Some(own) = own.as_ref().filter(|own| own.fixups > 0)
+        && opts.rebase.is_none()
+        && files.iter().map(PathBuf::as_path).collect::<BTreeSet<_>>()
+            == own_files.iter().map(Path::new).collect::<BTreeSet<_>>()
+        && git.same_files(&own_files, &commit, &own.commit)?
+        && let Some(pull) = repo
+            .open_pull(&target.branch, &target.base)
+            .await?
+            .filter(PullRequest::is_mise)
+    {
+        info!(
+            "{} already has this update, with {} fixup commit{} on top, so it was left as it is",
+            target.branch,
+            own.fixups,
+            if own.fixups == 1 { "" } else { "s" }
+        );
+        return Ok(Some(pull));
+    }
+    if fixups > 0 {
+        info!(
+            "replacing the fixup commits on {} with the new update",
+            target.branch
+        );
     }
 
     if let Some(task) = &opts.verify {
@@ -2021,6 +2074,23 @@ impl PullRequest {
     }
 }
 
+/// mise's own commit on a branch, and how many fixup commits are on top of it.
+struct OwnCommit {
+    commit: String,
+    fixups: usize,
+}
+
+/// Whether a commit with `message` by `author` (an email) is a fixup for
+/// `branch`: its trailers name the branch, or `authors` lists its author.
+fn is_fixup(message: &str, author: &str, branch: &str, authors: &[String]) -> bool {
+    let trailer = format!("{FIXUP_TRAILER}: {branch}");
+    trailer_block(message).any(|line| line == trailer)
+        || authors
+            .iter()
+            .map(|listed| listed.trim())
+            .any(|listed| !listed.is_empty() && listed.eq_ignore_ascii_case(author.trim()))
+}
+
 /// Whether `message` carries the trailers mise writes for `branch` and `tree`.
 fn has_trailers(message: &str, branch: &str, tree: &str) -> bool {
     let branch = format!("{TRAILER}: {branch}");
@@ -2696,11 +2766,23 @@ impl GitRepo {
     /// commit. A shallow checkout gets the commit's parent too, to see what
     /// it changed.
     fn fetch_tip(&self, repo: &GithubRepo, branch: &str, expected: &str) -> Result<String> {
+        self.fetch_tip_with(repo, branch, expected, 2)
+    }
+
+    /// Fetches `branch` as [`Self::fetch_tip`] does, with `depth` commits of
+    /// its history in a shallow checkout.
+    fn fetch_tip_with(
+        &self,
+        repo: &GithubRepo,
+        branch: &str,
+        expected: &str,
+        depth: usize,
+    ) -> Result<String> {
         let shallow = self.git(&["rev-parse", "--is-shallow-repository"])? == "true";
         let mut cmd = self.remote_cmd(repo)?;
         cmd.args(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules"]);
         if shallow {
-            cmd.arg("--depth=2");
+            cmd.arg(format!("--depth={depth}"));
         }
         cmd.args([REMOTE, &format!("refs/heads/{branch}")]);
         self.read(cmd, None)?;
@@ -2713,22 +2795,12 @@ impl GitRepo {
         Ok(fetched)
     }
 
-    /// The files mise's commit `tip` changed.
-    fn changed_by(&self, tip: &str) -> Result<Vec<String>> {
-        let changed = self.git(&[
-            "diff",
-            "--name-only",
-            "--no-renames",
-            "-z",
-            &format!("{tip}^"),
-            tip,
-        ])?;
+    /// The files that differ between commits `from` and `to`.
+    fn changed_between(&self, from: &str, to: &str) -> Result<Vec<String>> {
+        let changed = self.git(&["diff", "--name-only", "--no-renames", "-z", from, to])?;
         Ok(changed.split_terminator('\0').map(str::to_string).collect())
     }
 
-    /// Whether `tip` is a commit mise made for `branch`: one parent, and the
-    /// trailers naming the branch and the commit's own tree, which an
-    /// amended commit no longer matches.
     /// The message of the commit `tip`.
     fn message(&self, tip: &str) -> Result<String> {
         self.git(&["show", "-s", "--format=%B", tip])
@@ -2739,18 +2811,48 @@ impl GitRepo {
         Ok(group_trailer(&self.message(tip)?).map(str::to_string))
     }
 
-    fn made_by_mise(&self, tip: &str, branch: &str) -> Result<bool> {
-        let shown = self.git(&["show", "-s", "--format=%T %P%n%B", tip])?;
-        let (first, message) = shown.split_once('\n').unwrap_or((&shown, ""));
-        // A root commit has no parent to count.
-        let mut ids = first.split_whitespace();
-        let tree = ids.next().unwrap_or_default();
-        Ok(ids.count() == 1 && has_trailers(message, branch, tree))
+    /// The commit mise made for `branch` at `tip`, which the remote has at
+    /// `tip`, or under fixup commits on top of it. mise's commit has one
+    /// parent and the trailers naming the branch and the commit's own tree,
+    /// which an amended commit no longer matches. A fixup has one parent, and
+    /// a trailer naming the branch or an author `authors` lists. None when
+    /// anything else is on the branch.
+    fn own_commit(
+        &self,
+        repo: &GithubRepo,
+        branch: &str,
+        tip: &str,
+        authors: &[String],
+    ) -> Result<Option<OwnCommit>> {
+        let shallow = self.git(&["rev-parse", "--is-shallow-repository"])? == "true";
+        let mut commit = tip.to_string();
+        for fixups in 0..=MAX_FIXUPS {
+            let shown = self.git(&["show", "-s", "--format=%T %P%n%ae%n%B", &commit])?;
+            let (ids, rest) = shown.split_once('\n').unwrap_or((&shown, ""));
+            let (author, message) = rest.split_once('\n').unwrap_or((rest, ""));
+            let mut ids = ids.split_whitespace();
+            let tree = ids.next().unwrap_or_default();
+            // A root commit has no parent to count, and a merge is not mise's.
+            let (Some(parent), None) = (ids.next(), ids.next()) else {
+                return Ok(None);
+            };
+            if has_trailers(message, branch, tree) {
+                return Ok(Some(OwnCommit { commit, fixups }));
+            }
+            if !is_fixup(message, author, branch, authors) {
+                return Ok(None);
+            }
+            // A shallow checkout needs the next commit's parent too.
+            if shallow {
+                self.fetch_tip_with(repo, branch, tip, fixups + 3)?;
+            }
+            commit = parent.to_string();
+        }
+        Ok(None)
     }
 
-    /// Whether `files`, which mise's commit `tip` changed, are already the
-    /// same in `base`.
-    fn landed(&self, files: &[String], tip: &str, base: &str) -> Result<bool> {
+    /// Whether `files` are the same in commits `a` and `b`.
+    fn same_files(&self, files: &[String], a: &str, b: &str) -> Result<bool> {
         if files.is_empty() {
             return Ok(true);
         }
@@ -2764,8 +2866,8 @@ impl GitRepo {
             "--no-ext-diff",
             "--no-textconv",
             "--no-renames",
-            base,
-            tip,
+            a,
+            b,
             "--",
         ])
         .args(files);
@@ -3321,6 +3423,27 @@ mod tests {
             &split,
             &[plug("a.lock"), plug("c.lock")]
         ));
+    }
+
+    #[test]
+    fn a_fixup_names_the_branch_in_a_trailer_or_has_a_listed_author() {
+        let branch = "mise/upgrade-cargo";
+        let authors = vec!["Fixer[bot]@Users.noreply.github.com".to_string()];
+        let marked = "Relock\n\nMise-Upgrade-Fixup: mise/upgrade-cargo\n";
+        assert!(is_fixup(marked, "dev@example.com", branch, &[]));
+        // Only in the trailer block, and only for this branch.
+        let in_body = "Relock\n\nMise-Upgrade-Fixup: mise/upgrade-cargo\n\nSigned-off-by: x\n";
+        assert!(!is_fixup(in_body, "dev@example.com", branch, &[]));
+        let other = "Relock\n\nMise-Upgrade-Fixup: mise/upgrade-npm\n";
+        assert!(!is_fixup(other, "dev@example.com", branch, &[]));
+        assert!(is_fixup(
+            "Relock",
+            "fixer[bot]@users.noreply.github.com",
+            branch,
+            &authors
+        ));
+        assert!(!is_fixup("Relock", "dev@example.com", branch, &authors));
+        assert!(!is_fixup("Relock", "", branch, &[" ".to_string()]));
     }
 
     #[test]

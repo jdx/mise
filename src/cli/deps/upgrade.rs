@@ -218,6 +218,7 @@ impl DepsUpgrade {
             unplanned: false,
             group: None,
             rebase: None,
+            fixup_authors: vec![],
             published: Default::default(),
         };
         crate::cli::upgrade_pr::run(opts, async { Ok(()) })
