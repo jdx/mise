@@ -157,6 +157,10 @@ impl BootUnitState {
         self.active != "unknown" && self.enabled != "unknown"
     }
 
+    fn masked(&self) -> bool {
+        matches!(self.enabled.as_str(), "masked" | "masked-runtime")
+    }
+
     fn describe(&self) -> String {
         format!("{} {}, {}", self.name, self.active, self.enabled)
     }
@@ -804,6 +808,7 @@ fn inspect_privileged(request: &FirewallRequest) -> FirewallInspection {
             .and_then(|state| state.live_fingerprint.as_deref()),
     );
     let unit = boot_unit_state(backend);
+    let no_nftables_leftover = backend == FirewallBackend::Nftables || !nftables_leftover();
     let exact = unit_matches(backend, request.state, unit.as_ref())
         && match request.state {
             // a leftover nftables unit or table from an apply that never
@@ -816,7 +821,8 @@ fn inspect_privileged(request: &FirewallRequest) -> FirewallInspection {
                     && enabled_units(Path::new(ENABLED_UNIT_PATH)).is_empty()
             }
             FirewallState::Disabled => {
-                !other_units_listed(backend)
+                no_nftables_leftover
+                    && !other_units_listed(backend)
                     && state.as_ref().is_some_and(|state| {
                         state.backend == backend
                             && state.digest == expected_digest
@@ -825,7 +831,8 @@ fn inspect_privileged(request: &FirewallRequest) -> FirewallInspection {
                     })
             }
             FirewallState::Enabled => {
-                !other_units_listed(backend)
+                no_nftables_leftover
+                    && !other_units_listed(backend)
                     && state.as_ref().is_some_and(|state| {
                         state.backend == backend
                             && state.digest == expected_digest
@@ -871,26 +878,20 @@ fn apply_privileged(request: &FirewallRequest) -> Result<()> {
     validate_backend_request(request, backend)?;
     let effective = effective_request(request, state.as_ref());
     validate_effective_backend_request(request, &effective, backend)?;
-    // refuse an nftables apply that would fail before a switch removes the
-    // old backend's rules, so a refused switch leaves them in force
+    // refuse an apply that would fail before a switch removes the old
+    // backend's rules, so a refused switch leaves them in force
     let nftables = (backend == FirewallBackend::Nftables
         && request.state != FirewallState::Absent
         && effective.state == FirewallState::Enabled)
         .then(|| nftables_preflight(&effective, &request_digest(&effective, backend)?))
         .transpose()?;
+    let switching = state.as_ref().is_some_and(|state| state.backend != backend);
+    if request.state != FirewallState::Absent && backend != FirewallBackend::Nftables {
+        package_backend_preflight(backend, &effective, switching)?;
+    }
     if let Some(state) = &state
         && state.backend != backend
     {
-        // a switch to UFW that its apply would refuse must refuse before
-        // the old backend's rules are removed
-        if backend == FirewallBackend::Ufw
-            && request.state != FirewallState::Absent
-            && effective.state == FirewallState::Enabled
-            && !effective.exclusive
-            && let Some(ufw) = mise_util::file::which("ufw")
-        {
-            ufw_preflight(&UfwFiles::system(), &ufw_added_rules_at(&ufw)?, &effective)?;
-        }
         // with `state = "absent"`, a unit that will not stop is an error
         // rather than a warning, as for the backend named in the config
         let removal = if request.state == FirewallState::Absent {
@@ -933,8 +934,11 @@ fn apply_privileged(request: &FirewallRequest) -> Result<()> {
     } else {
         None
     };
-    // a unit mise enabled for another backend, in an apply that stopped
-    // before it saved its record, goes back once this backend is in place
+    // an unrecorded nftables apply, or a unit mise enabled for another
+    // backend before stopping early, goes once this backend is in place
+    if backend != FirewallBackend::Nftables && nftables_leftover() {
+        remove_nftables(Removal::Switch)?;
+    }
     for other in PACKAGE_UNIT_BACKENDS {
         if other != backend {
             restore_boot_units(Path::new(ENABLED_UNIT_PATH), boot_unit(other));
@@ -1330,7 +1334,11 @@ fn apply_backend(
         FirewallBackend::Firewalld => apply_firewalld(request, digest),
         FirewallBackend::Ufw => {
             let ufw = mise_util::file::which("ufw").ok_or_else(|| eyre!("ufw not found"))?;
-            apply_ufw(&ufw, &UfwFiles::system(), request)
+            apply_ufw(&ufw, &UfwFiles::system(), request)?;
+            // `ufw enable` loads the rules and says they load at boot, but
+            // leaves `ufw.service` as it was: when the unit is disabled they
+            // do not, and when it is inactive it says nothing is loaded.
+            ensure_boot_unit(FirewallBackend::Ufw)
         }
         FirewallBackend::Auto => unreachable!(),
     }
@@ -1400,7 +1408,7 @@ fn nftables_preflight(request: &FirewallRequest, digest: &str) -> Result<Nftable
     let systemctl = mise_util::file::which("systemctl")
         .ok_or_else(|| eyre!("nftables persistence requires systemctl"))?;
     // writing the unit file would replace a mask's link to /dev/null
-    if boot_unit_state(FirewallBackend::Nftables).is_some_and(|unit| unit.enabled == "masked") {
+    if boot_unit_state(FirewallBackend::Nftables).is_some_and(|unit| unit.masked()) {
         bail!("{NFT_UNIT} is masked; run `systemctl unmask {NFT_UNIT}` before applying");
     }
     let rules = render_nftables(request, digest);
@@ -1783,6 +1791,92 @@ fn unit_matches(
     }
 }
 
+/// Checks, before a switch removes the old backend's rules, that a package
+/// backend's command and boot unit can reach the target state.
+fn package_backend_preflight(
+    backend: FirewallBackend,
+    effective: &FirewallRequest,
+    switching: bool,
+) -> Result<()> {
+    let has_systemctl = mise_util::file::which("systemctl").is_some();
+    match backend {
+        FirewallBackend::Ufw => {
+            let ufw = mise_util::file::which("ufw").ok_or_else(|| eyre!("ufw not found"))?;
+            if effective.state == FirewallState::Enabled {
+                check_package_boot_unit(
+                    boot_unit_state(FirewallBackend::Ufw).as_ref(),
+                    has_systemctl,
+                    true,
+                )?;
+                if switching && !effective.exclusive {
+                    ufw_preflight(&UfwFiles::system(), &ufw_added_rules_at(&ufw)?, effective)?;
+                }
+            }
+            Ok(())
+        }
+        FirewallBackend::Firewalld => {
+            let needs_daemon = effective.state == FirewallState::Enabled
+                || managed_backend_present(FirewallBackend::Firewalld);
+            if needs_daemon {
+                mise_util::file::which("firewall-cmd")
+                    .ok_or_else(|| eyre!("firewall-cmd not found"))?;
+                let unit = boot_unit_state(FirewallBackend::Firewalld);
+                let running = backend_active(FirewallBackend::Firewalld);
+                if !running && !has_systemctl {
+                    bail!("starting firewalld requires systemctl");
+                }
+                if effective.state == FirewallState::Enabled || !running {
+                    check_package_boot_unit(
+                        unit.as_ref(),
+                        has_systemctl,
+                        effective.state == FirewallState::Enabled,
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        FirewallBackend::Nftables | FirewallBackend::Auto => Ok(()),
+    }
+}
+
+fn check_package_boot_unit(
+    unit: Option<&BootUnitState>,
+    has_systemctl: bool,
+    needs_enable: bool,
+) -> Result<()> {
+    let Some(unit) = unit else {
+        return Ok(());
+    };
+    if unit.running() && (!needs_enable || unit.starts_at_boot()) {
+        return Ok(());
+    }
+    if !has_systemctl {
+        let action = if needs_enable { "enabling" } else { "starting" };
+        bail!("{action} {} requires systemctl", unit.name);
+    }
+    if unit.masked() {
+        bail!(
+            "{} is masked; run `systemctl unmask {}` before applying",
+            unit.name,
+            unit.name
+        );
+    }
+    if unit.enabled == "not-found" {
+        bail!(
+            "{} was not found; install its service unit before applying",
+            unit.name
+        );
+    }
+    if matches!(unit.enabled.as_str(), "bad-setting" | "error") {
+        bail!(
+            "{} cannot be loaded ({}); fix the unit before applying",
+            unit.name,
+            unit.enabled
+        );
+    }
+    Ok(())
+}
+
 /// Starts a backend's own boot unit and enables it, so that the rules an apply
 /// loaded are also loaded at boot and the unit reports them as loaded.
 fn ensure_boot_unit(backend: FirewallBackend) -> Result<()> {
@@ -1792,8 +1886,9 @@ fn ensure_boot_unit(backend: FirewallBackend) -> Result<()> {
     if unit.running() && unit.starts_at_boot() {
         return Ok(());
     }
-    let systemctl = mise_util::file::which("systemctl")
-        .ok_or_else(|| eyre!("enabling {} requires systemctl", unit.name))?;
+    let systemctl = mise_util::file::which("systemctl");
+    check_package_boot_unit(Some(&unit), systemctl.is_some(), true)?;
+    let systemctl = systemctl.ok_or_else(|| eyre!("enabling {} requires systemctl", unit.name))?;
     run(&systemctl, &["enable", "--now", &unit.name])
 }
 
@@ -2100,15 +2195,11 @@ struct UfwBefore {
     seen: UfwLayout,
 }
 
-/// `ufw enable` loads the rules and says they load at boot, but leaves
-/// `ufw.service` as it was: when the unit is disabled they do not, and when it
-/// is inactive it says nothing is loaded. Starting it is a no-op while the
-/// rules are loaded.
 fn finish_ufw_apply(ufw: &Path, request: &FirewallRequest) -> Result<()> {
     for args in ufw_finish_args(request) {
         run(ufw, &args)?;
     }
-    ensure_boot_unit(FirewallBackend::Ufw)
+    Ok(())
 }
 
 /// The policy and enable commands every UFW apply ends with, shared with the
@@ -4747,6 +4838,44 @@ render
         assert!(matches(unit("inactive", "disabled")));
         assert!(!matches(unit("unknown", "unknown")));
         assert!(!matches(unit("active", "disabled")));
+    }
+
+    #[test]
+    fn package_boot_unit_preflight_refuses_masked_and_missing_units() {
+        let unit = |active: &str, enabled: &str| BootUnitState {
+            name: FIREWALLD_UNIT.to_string(),
+            active: active.to_string(),
+            enabled: enabled.to_string(),
+        };
+        assert!(check_package_boot_unit(None, false, true).is_ok());
+        assert!(check_package_boot_unit(Some(&unit("active", "enabled")), false, true).is_ok());
+        assert!(check_package_boot_unit(Some(&unit("inactive", "disabled")), true, true).is_ok());
+        assert!(check_package_boot_unit(Some(&unit("inactive", "disabled")), false, true).is_err());
+        assert!(
+            check_package_boot_unit(Some(&unit("active", "enabled-runtime")), false, true).is_err()
+        );
+        for masked in ["masked", "masked-runtime"] {
+            let err = check_package_boot_unit(Some(&unit("inactive", masked)), true, true)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("is masked"), "{err}");
+        }
+        let err = check_package_boot_unit(Some(&unit("inactive", "not-found")), true, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("was not found"), "{err}");
+        let err = check_package_boot_unit(Some(&unit("inactive", "bad-setting")), true, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot be loaded"), "{err}");
+
+        // removing policies from a stopped firewalld only starts it
+        assert!(check_package_boot_unit(Some(&unit("inactive", "disabled")), true, false).is_ok());
+        assert!(check_package_boot_unit(Some(&unit("active", "masked")), false, false).is_ok());
+        assert!(check_package_boot_unit(Some(&unit("inactive", "masked")), true, false).is_err());
+        assert!(
+            check_package_boot_unit(Some(&unit("inactive", "not-found")), true, false).is_err()
+        );
     }
 
     #[test]
