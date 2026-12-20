@@ -395,18 +395,33 @@ fn parse_dpkg_query(
     // every installed version — a version pin must match if *any* arch
     // satisfies it, regardless of dpkg-query's output order
     let mut installed: HashMap<String, Vec<&str>> = HashMap::new();
-    // `apt-get remove gcc` removes only the native gcc, so a bare name
-    // declared absent is installed only when the native (or `all`) package is
-    let mut installed_native: HashMap<&str, Vec<&str>> = HashMap::new();
+    // For a package declared absent: every package with files on disk, an
+    // interrupted install or removal included, since only `rc` (config files
+    // left) and `not-installed` mean it is gone. `apt-get remove gcc` removes
+    // only the native gcc, so a bare name counts the native (or `all`)
+    // package and no other architecture.
+    let mut on_disk: HashMap<String, Vec<&str>> = HashMap::new();
     for line in output.lines() {
         let mut parts = line.split('\t');
         if let (Some(name), Some(status), Some(version)) =
             (parts.next(), parts.next(), parts.next())
         {
-            if status != "installed" {
+            if matches!(status, "not-installed" | "config-files") {
                 continue;
             }
             let arch = parts.next();
+            if let Some(arch) = arch {
+                on_disk
+                    .entry(format!("{name}:{arch}"))
+                    .or_default()
+                    .push(version);
+            }
+            if native.is_none() || arch.is_none_or(|arch| arch == "all" || Some(arch) == native) {
+                on_disk.entry(name.to_string()).or_default().push(version);
+            }
+            if status != "installed" {
+                continue;
+            }
             if let Some(arch) = arch {
                 installed
                     .entry(format!("{name}:{arch}"))
@@ -414,20 +429,18 @@ fn parse_dpkg_query(
                     .push(version);
             }
             installed.entry(name.to_string()).or_default().push(version);
-            if native.is_none() || arch.is_none_or(|arch| arch == "all" || Some(arch) == native) {
-                installed_native.entry(name).or_default().push(version);
-            }
         }
     }
     requests
         .iter()
         .map(|req| {
-            let versions =
-                if req.desired == crate::PackageDesiredState::Absent && !req.name.contains(':') {
-                    installed_native.get(req.name.as_str())
-                } else {
-                    installed.get(&req.name)
-                };
+            let versions = if req.desired == crate::PackageDesiredState::Absent {
+                // apt:tzdata:amd64 is the native tzdata, even when tzdata is
+                // Architecture: all
+                on_disk.get(&apt_identity(&req.name, native))
+            } else {
+                installed.get(&req.name)
+            };
             let state = match versions {
                 Some(versions) => match &req.version {
                     Some(requested) if !versions.contains(&requested.as_str()) => {
@@ -704,7 +717,10 @@ impl SystemPackageManager for AptManager {
     /// `apt-get remove` the `state = "absent"` packages, keeping their
     /// configuration files. apt would also remove every package that depends
     /// on one of them, without asking under `-y`, so a removal that takes
-    /// anything else removes nothing; the dry run reports it too.
+    /// anything else removes nothing; the dry run reports it too. The check
+    /// is a simulation run just before the removal: a dependent installed
+    /// between the two would still be removed, the same window `prune` has.
+    /// `dpkg --remove` would refuse instead, but skips apt's resolver.
     async fn remove(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
         if pkgs.is_empty() {
             return Ok(());
@@ -1068,5 +1084,31 @@ curl:
         // without a native architecture, every architecture counts
         let statuses = parse_dpkg_query(output, &requests, None);
         assert!(matches!(statuses[0].state, PackageState::Installed { .. }));
+    }
+
+    #[test]
+    fn absent_counts_every_package_with_files() {
+        let absent = |name: &str| PackageRequest {
+            desired: crate::PackageDesiredState::Absent,
+            ..req(name, None)
+        };
+        let requests = vec![
+            absent("tzdata:amd64"),
+            absent("half"),
+            absent("rc"),
+            req("half", None),
+        ];
+        let output = "tzdata\tinstalled\t2024a\tall\n\
+                      half\thalf-installed\t1.0\tamd64\n\
+                      rc\tconfig-files\t1.0\tamd64\n";
+        let statuses = parse_dpkg_query(output, &requests, Some("amd64"));
+        // the native-qualified spelling finds an Architecture: all package
+        assert!(matches!(statuses[0].state, PackageState::Installed { .. }));
+        // an interrupted install still has files to remove
+        assert!(matches!(statuses[1].state, PackageState::Installed { .. }));
+        // config files alone count as removed, as `apt-get remove` leaves them
+        assert_eq!(statuses[2].state, PackageState::Missing);
+        // a present declaration still wants a complete install
+        assert_eq!(statuses[3].state, PackageState::Missing);
     }
 }

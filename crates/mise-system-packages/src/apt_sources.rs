@@ -872,14 +872,11 @@ exec rm -f -- "$f" "$@""#;
 impl Removal<'_> {
     /// The program and arguments that delete what this removal takes away.
     fn command(&self) -> (&'static str, Vec<String>) {
+        // the script runs even when only the keyring is left: someone may
+        // have written a source that uses it while sudo asked for a password
         let keyring = self
             .legacy_keyring
             .then(|| self.source.legacy_keyring_path().display().to_string());
-        if !self.file {
-            let mut args = vec!["-f".to_string(), "--".to_string()];
-            args.extend(keyring);
-            return ("rm", args);
-        }
         let mut args = vec![
             "-c".to_string(),
             REMOVE_IF_WRITTEN_BY_MISE.to_string(),
