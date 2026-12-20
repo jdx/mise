@@ -1,0 +1,1 @@
+[{"tool":"jq","system":"aarch64-darwin","sha256":"be88ed8dcc9ce18eb9a4a56cbdea36cb0fb0e4c5ddc43966330ec6fd2999b819"},{"tool":"jq","system":"x86_64-linux","sha256":"0b6ce09ca08a7361711a3321744c0acc0096af15d0a81a05f9ab522846fe301a"}]

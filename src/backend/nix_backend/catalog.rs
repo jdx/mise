@@ -1,43 +1,47 @@
-//! The preview is immutable for the lifetime of this mise binary. Its one-use
-//! public key authenticates only the embedded manifest. No network metadata,
-//! project configuration or local cache file can extend this catalog.
+//! The preview is immutable for the lifetime of this mise binary. The digest
+//! of its index root is compiled in, and the root names every bucket and shard
+//! by digest. No network metadata, project configuration or local cache file
+//! can extend this catalog.
 use super::CACHE;
 use crate::lockfile::PlatformInfo;
 use eyre::{Result, WrapErr, ensure, eyre};
-use mise_pkg::nix::catalog::{self, Manifest, Shard};
+use mise_pkg::nix::catalog::{self, Index, Shard};
 use once_cell::sync::OnceCell;
 use rust_embed::Embed;
 use std::collections::BTreeMap;
 
-const MANIFEST: &[u8] = include_bytes!("../../assets/nix/manifest");
-const SIGNATURE: &[u8; 64] = include_bytes!("../../assets/nix/manifest.sig");
-const PUBLIC_KEY: &[u8; 32] = include_bytes!("../../assets/nix/manifest.pub");
+const ROOT: &[u8] = include_bytes!("../../assets/nix/root");
+const ROOT_SHA256: &str = "301e96240185f4d903dfa58511d8a58b4947c7ddc2cbeb6e8a7442e8a0817c2c";
 
+/// The buckets and shards below [`ROOT`], each named by its SHA-256.
 #[derive(Embed)]
-#[folder = "src/assets/nix/shards/"]
-struct Shards;
+#[folder = "src/assets/nix/objects/"]
+struct Objects;
+
+fn object(sha256: &str) -> Option<Vec<u8>> {
+    Objects::get(sha256).map(|file| file.data.into_owned())
+}
 
 struct Catalog {
-    manifest: Manifest,
-    shards: BTreeMap<String, Shard>,
+    shards: BTreeMap<(String, String), Shard>,
 }
 
 impl Catalog {
     fn load() -> Result<Self> {
-        let manifest = Manifest::verify(MANIFEST, SIGNATURE, PUBLIC_KEY)
-            .wrap_err("invalid embedded Nix catalog")?;
+        let index = Index::open(ROOT, ROOT_SHA256).wrap_err("invalid embedded Nix catalog")?;
         let mut shards = BTreeMap::new();
-        for path in Shards::iter() {
-            let (system, tool) = path
-                .strip_suffix(".shard")
-                .and_then(|name| name.split_once('/'))
-                .ok_or_else(|| eyre!("invalid embedded Nix shard name {path}"))?;
-            let file = Shards::get(&path).ok_or_else(|| eyre!("missing Nix shard {path}"))?;
-            let shard = manifest.open(tool, system, &file.data)?;
-            let digest = manifest.digest(tool, system).expect("verified shard");
-            shards.insert(digest.to_owned(), shard);
+        for (slot, sha256) in index.buckets().iter().enumerate() {
+            let bytes =
+                object(sha256).ok_or_else(|| eyre!("missing embedded Nix bucket {slot}"))?;
+            let bucket = index.open_bucket_at(slot, &bytes)?;
+            for (tool, system, digest) in bucket.entries() {
+                let bytes = object(digest)
+                    .ok_or_else(|| eyre!("missing Nix shard for {tool} on {system}"))?;
+                let shard = bucket.open(tool, system, &bytes)?;
+                shards.insert((tool.to_owned(), system.to_owned()), shard);
+            }
         }
-        Ok(Self { manifest, shards })
+        Ok(Self { shards })
     }
 }
 
@@ -61,14 +65,10 @@ impl Output {
             "macos-arm64" => ("macos-arm64", "aarch64-darwin"),
             _ => return Err(unsupported().into()),
         };
-        let digest = catalog
-            .manifest
-            .digest(name, system)
-            .ok_or_else(unsupported)?;
         let shard = catalog
             .shards
-            .get(digest)
-            .ok_or_else(|| eyre!("missing signed Nix shard for {name} on {system}"))?;
+            .get(&(name.to_owned(), system.to_owned()))
+            .ok_or_else(unsupported)?;
         // This snapshot has one release per attribute. Storage order is not
         // version preference. A multi-release index will need explicit order.
         let mut versions = shard.versions(name);
@@ -171,13 +171,15 @@ mod tests {
     }
 
     #[test]
-    fn rejects_changed_manifest_or_substituted_shard() -> Result<()> {
-        let mut changed = MANIFEST.to_vec();
+    fn rejects_changed_root_or_substituted_shard() -> Result<()> {
+        let mut changed = ROOT.to_vec();
         changed.push(b' ');
-        assert!(Manifest::verify(&changed, SIGNATURE, PUBLIC_KEY).is_err());
-        let manifest = Manifest::verify(MANIFEST, SIGNATURE, PUBLIC_KEY)?;
-        let bytes = Shards::get("aarch64-darwin/jq.shard").unwrap().data;
-        assert!(manifest.open("jq", "x86_64-linux", &bytes).is_err());
+        assert!(Index::open(&changed, ROOT_SHA256).is_err());
+        let index = Index::open(ROOT, ROOT_SHA256)?;
+        let bucket = index.open_bucket("jq", &object(index.bucket_sha256("jq")).unwrap())?;
+        let darwin = bucket.digest("jq", "aarch64-darwin")?.unwrap();
+        let bytes = object(darwin).unwrap();
+        assert!(bucket.open("jq", "x86_64-linux", &bytes).is_err());
         Ok(())
     }
 }
