@@ -4,6 +4,7 @@ use eyre::{Result, bail};
 use mise_pkg_store::system::{self, Action, Plan, Sudo};
 
 const SETTING: &str = "nix.system_store";
+const REOPEN: &str = "  then: reopen /nix/store, which an unfinished teardown closed";
 
 /// [experimental] Set up a /nix/store of your own, with no relocation
 ///
@@ -36,13 +37,25 @@ impl Setup {
         let enable = stored()? != Some(true);
         if plan.is_done() && !enable {
             if system::status().is_healthy() {
-                crate::backend::nix_flake::reopen_system_store()?;
+                if !self.dry_run {
+                    crate::backend::nix_flake::reopen_system_store()?;
+                } else if crate::backend::nix_flake::system_store_closed()? {
+                    // A dry run never lifts the fence an unfinished
+                    // teardown left.
+                    println!("{REOPEN}");
+                    warn_if_turned_off()?;
+                    println!("Dry run: nothing was changed.");
+                    return Ok(());
+                }
             }
             warn_if_turned_off()?;
             println!("{}", system::status());
             return Ok(());
         }
         print_plan(&plan, "set up /nix/store");
+        if crate::backend::nix_flake::system_store_closed().unwrap_or(false) {
+            println!("{REOPEN}");
+        }
         if enable {
             println!(
                 "  then: set {SETTING} = true in {}",
