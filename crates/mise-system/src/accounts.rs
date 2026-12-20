@@ -216,6 +216,9 @@ enum AccountStep {
     DefaultSubordinateIds {
         user: String,
         kinds: Vec<subordinate_ids::Kind>,
+        /// Every range the plan declares, which a default must not take
+        /// even when a failure left it unwritten.
+        reserved: Vec<(subordinate_ids::Kind, IdRange)>,
     },
 }
 
@@ -1619,14 +1622,24 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
 /// it have none, and a later run would not add them, since mise does not
 /// manage ranges a user does not declare.
 fn apply_linux_plan(actions: Vec<AccountAction>) -> Result<()> {
-    let [commands, ranges, defaults] = linux_passes(actions);
-    let result = commands
+    let passes = linux_passes(actions);
+    let mut ran = 0;
+    let result = passes
+        .commands
         .into_iter()
-        .try_for_each(AccountStep::run)
-        .and_then(|()| ranges.into_iter().try_for_each(AccountStep::run));
-    let defaults = defaults
+        .try_for_each(|step| {
+            step.run()?;
+            ran += 1;
+            Ok(())
+        })
+        .and_then(|()| passes.ranges.into_iter().try_for_each(AccountStep::run));
+    // Only users whose own `useradd` ran and succeeded: one that failed
+    // may have met an account someone else made after the plan.
+    let defaults = passes
+        .defaults
         .into_iter()
-        .map(AccountStep::run)
+        .filter(|(command, _)| *command < ran)
+        .map(|(_, step)| step.run())
         .fold(Ok(()), Result::and);
     match (result, defaults) {
         (Err(error), Err(defaults)) => Err(error.wrap_err(format!(
@@ -1636,17 +1649,43 @@ fn apply_linux_plan(actions: Vec<AccountAction>) -> Result<()> {
     }
 }
 
-/// A Linux plan's steps as `[account commands, sub-ID changes, default
-/// sub-IDs]`, each in plan order.
-fn linux_passes(actions: Vec<AccountAction>) -> [Vec<AccountStep>; 3] {
-    let mut passes: [Vec<AccountStep>; 3] = Default::default();
-    for step in actions.into_iter().flat_map(AccountAction::linux_steps) {
-        let pass = match step {
-            AccountStep::SubordinateIds { .. } => 1,
-            AccountStep::DefaultSubordinateIds { .. } => 2,
-            _ => 0,
-        };
-        passes[pass].push(step);
+/// A Linux plan's steps, each pass in plan order.
+#[derive(Debug, Default)]
+struct LinuxPasses {
+    /// The account commands.
+    commands: Vec<AccountStep>,
+    /// The declared sub-ID changes.
+    ranges: Vec<AccountStep>,
+    /// New users' default sub-IDs, each with the index in `commands` of the
+    /// `useradd` that created the user, and with every declared range
+    /// reserved.
+    defaults: Vec<(usize, AccountStep)>,
+}
+
+fn linux_passes(actions: Vec<AccountAction>) -> LinuxPasses {
+    let mut passes = LinuxPasses::default();
+    for action in actions {
+        let command = passes.commands.len();
+        for step in action.linux_steps() {
+            match step {
+                AccountStep::SubordinateIds { .. } => passes.ranges.push(step),
+                AccountStep::DefaultSubordinateIds { .. } => passes.defaults.push((command, step)),
+                _ => passes.commands.push(step),
+            }
+        }
+    }
+    let declared = passes
+        .ranges
+        .iter()
+        .flat_map(|step| match step {
+            AccountStep::SubordinateIds { ranges, .. } => ranges.clone(),
+            _ => vec![],
+        })
+        .collect::<Vec<_>>();
+    for (_, step) in &mut passes.defaults {
+        if let AccountStep::DefaultSubordinateIds { reserved, .. } = step {
+            reserved.clone_from(&declared);
+        }
     }
     passes
 }
@@ -1716,6 +1755,7 @@ impl AccountAction {
                 (!kinds.is_empty()).then(|| AccountStep::DefaultSubordinateIds {
                     user: name.clone(),
                     kinds,
+                    reserved: vec![],
                 })
             }
             _ => None,
@@ -2161,7 +2201,7 @@ impl AccountStep {
         match self {
             Self::Run { program, args } => format!("{program} {}", args.join(" ")),
             Self::CreateHome { path, .. } => format!("creating home {}", path.display()),
-            Self::DefaultSubordinateIds { user, kinds } => format!(
+            Self::DefaultSubordinateIds { user, kinds, .. } => format!(
                 "giving {user} default {}",
                 kinds
                     .iter()
@@ -2196,12 +2236,14 @@ impl AccountStep {
                 })
                 .map(|()| None)
             }
-            Self::DefaultSubordinateIds { user, kinds } => {
-                subordinate_ids::apply_defaults(&user, &kinds, &|args| {
-                    run_account_command("usermod", args)
-                })
-                .map(|()| None)
-            }
+            Self::DefaultSubordinateIds {
+                user,
+                kinds,
+                reserved,
+            } => subordinate_ids::apply_defaults(&user, &kinds, &reserved, &|args| {
+                run_account_command("usermod", args)
+            })
+            .map(|()| None),
         }
     }
 }
@@ -3170,7 +3212,9 @@ mod tests {
             .into_iter()
             .map(|user| user.action().unwrap().unwrap())
             .collect();
-        let [commands, ranges, _] = linux_passes(actions);
+        let LinuxPasses {
+            commands, ranges, ..
+        } = linux_passes(actions);
         assert_eq!(
             commands.last(),
             Some(&run("userdel", &["old"])),
@@ -3320,6 +3364,7 @@ mod tests {
                 AccountStep::DefaultSubordinateIds {
                     user: "example".to_string(),
                     kinds: vec![subordinate_ids::Kind::Gid],
+                    reserved: vec![],
                 },
             ]
         );
@@ -3331,6 +3376,7 @@ mod tests {
                 AccountStep::DefaultSubordinateIds {
                     user: "example".to_string(),
                     kinds: vec![subordinate_ids::Kind::Uid, subordinate_ids::Kind::Gid],
+                    reserved: vec![],
                 },
             ]
         );
@@ -3338,6 +3384,47 @@ mod tests {
         let mut system = user(Platform::Linux, UserInspection::Missing);
         system.system = true;
         assert_eq!(deferred(&system).len(), 1);
+    }
+
+    #[test]
+    fn defaults_follow_their_own_useradd_and_avoid_declared_ranges() {
+        let deferred_action = |request: &UserRequest| {
+            let mut action = request.action().unwrap().unwrap();
+            if let AccountAction::CreateUser {
+                defer_default_subordinate_ids,
+                ..
+            } = &mut action
+            {
+                *defer_default_subordinate_ids = true;
+            }
+            action
+        };
+        let plain = user(Platform::Linux, UserInspection::Missing);
+        let declared = user_with_subuids(UserInspection::Missing, "");
+        let passes = linux_passes(vec![deferred_action(&plain), deferred_action(&declared)]);
+        assert_eq!(passes.commands.len(), 2);
+        let reserved = vec![(subordinate_ids::Kind::Uid, RANGE)];
+        assert_eq!(
+            passes.defaults,
+            [
+                (
+                    0,
+                    AccountStep::DefaultSubordinateIds {
+                        user: "example".to_string(),
+                        kinds: vec![subordinate_ids::Kind::Uid, subordinate_ids::Kind::Gid],
+                        reserved: reserved.clone(),
+                    }
+                ),
+                (
+                    1,
+                    AccountStep::DefaultSubordinateIds {
+                        user: "example".to_string(),
+                        kinds: vec![subordinate_ids::Kind::Gid],
+                        reserved,
+                    }
+                ),
+            ]
+        );
     }
 
     #[test]

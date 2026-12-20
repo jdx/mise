@@ -522,11 +522,17 @@ impl Defaults {
 
     /// The first range of `count` IDs between `min` and `max` that no line
     /// holds, found as `useradd` finds a new user's range.
-    pub fn free_range(self, entries: &[Entry]) -> Option<IdRange> {
+    /// The first range that fits after the file's `entries` and the
+    /// `reserved` ranges, which a plan declares but may not have written yet.
+    pub fn free_range(self, entries: &[Entry], reserved: &[IdRange]) -> Option<IdRange> {
         if self.count == 0 {
             return None;
         }
-        let mut ranges = entries.iter().map(|entry| entry.range).collect::<Vec<_>>();
+        let mut ranges = entries
+            .iter()
+            .map(|entry| entry.range)
+            .chain(reserved.iter().copied())
+            .collect::<Vec<_>>();
         ranges.sort_by_key(|range| range.start);
         let mut start = self.min;
         for range in ranges {
@@ -547,20 +553,19 @@ impl Defaults {
 }
 
 /// Run as root after every other account change in a plan that declares
-/// sub-IDs, even when one of them failed: give a user created in it the default range `useradd` would
-/// have given it for each kind in `kinds`. mise turned those defaults off
-/// for the `useradd` itself, so they could not take a range that another
-/// user in the plan declares. Like `useradd`, it skips a kind whose file is
-/// missing or whose login.defs count is 0.
+/// sub-IDs, even when one of them failed: give a user this plan's `useradd`
+/// created the default range `useradd` would have given it for each kind in
+/// `kinds`. mise turned those defaults off for the `useradd` itself, so they
+/// could not take a range that another user in the plan declares, and it
+/// keeps them off every range in `reserved` too, which a failed run may not
+/// have written yet. Like `useradd`, it skips a kind whose file is missing or
+/// whose login.defs count is 0.
 pub fn apply_defaults(
     user: &str,
     kinds: &[Kind],
+    reserved: &[(Kind, IdRange)],
     run_usermod: &dyn Fn(&[String]) -> Result<()>,
 ) -> Result<()> {
-    // A user whose `useradd` failed has nothing to give ranges to.
-    if mise_util::unix_accounts::user_by_name(user)?.is_none() {
-        return Ok(());
-    }
     let login_defs = std::fs::read_to_string("/etc/login.defs").unwrap_or_default();
     let mut args = vec![];
     for kind in kinds {
@@ -575,7 +580,12 @@ pub fn apply_defaults(
         if entries.iter().any(|entry| entry.owner == user) {
             continue;
         }
-        let range = defaults.free_range(&entries).ok_or_else(|| {
+        let reserved = reserved
+            .iter()
+            .filter(|(reserved, _)| reserved == kind)
+            .map(|(_, range)| *range)
+            .collect::<Vec<_>>();
+        let range = defaults.free_range(&entries, &reserved).ok_or_else(|| {
             eyre::eyre!(
                 "no free range of {} IDs left in {} for user {user}",
                 defaults.count,
@@ -737,25 +747,36 @@ mod tests {
             max: 600100000,
             count: 65536,
         };
-        assert_eq!(defaults.free_range(&[]), Some(range(100000, 65536)));
+        assert_eq!(defaults.free_range(&[], &[]), Some(range(100000, 65536)));
         // A gap too small is skipped, ranges below min do not matter, and
         // file order does not either.
         let entries = parse("b:200000:65536\na:100000:65536\nlow:1:10\n");
-        assert_eq!(defaults.free_range(&entries), Some(range(265536, 65536)));
+        assert_eq!(
+            defaults.free_range(&entries, &[]),
+            Some(range(265536, 65536))
+        );
         let entries = parse("a:100000:65536\nb:231072:65536\n");
-        assert_eq!(defaults.free_range(&entries), Some(range(165536, 65536)));
+        assert_eq!(
+            defaults.free_range(&entries, &[]),
+            Some(range(165536, 65536))
+        );
+        // A range the plan declares but has not written is taken too.
+        assert_eq!(
+            defaults.free_range(&entries, &[range(165536, 10)]),
+            Some(range(296608, 65536))
+        );
         // Nothing fits below max.
         let full = Defaults {
             max: 165535,
             ..defaults
         };
-        assert_eq!(full.free_range(&parse("a:100000:10\n")), None);
+        assert_eq!(full.free_range(&parse("a:100000:10\n"), &[]), None);
         assert_eq!(
             Defaults {
                 count: 0,
                 ..defaults
             }
-            .free_range(&[]),
+            .free_range(&[], &[]),
             None
         );
     }
