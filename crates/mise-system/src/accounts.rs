@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 #[cfg(target_os = "linux")]
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
@@ -1623,35 +1623,16 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
 /// manage ranges a user does not declare.
 fn apply_linux_plan(actions: Vec<AccountAction>) -> Result<()> {
     let passes = linux_passes(actions);
-    let pending = passes
-        .defaults
-        .iter()
-        .filter_map(|(command, step)| match step {
-            AccountStep::DefaultSubordinateIds { user, .. } => Some((*command, user.clone())),
-            _ => None,
-        })
-        .collect::<BTreeMap<_, _>>();
-    let exists = |user: &str| {
-        mise_util::unix_accounts::user_by_name(user)
-            .map(|user| user.is_some())
-            .unwrap_or(false)
-    };
-    // The `useradd` commands that created their user. One can write the
-    // account and still fail, as when it cannot create the home, so what
-    // counts is that the account is there now and was not before; an account
-    // that was there before is someone else's.
+    // The `useradd` commands that created their user, judged by exit status
+    // alone: looking the name up races with other tools that add accounts.
     let mut created = BTreeSet::new();
     let result = passes
         .commands
         .into_iter()
         .enumerate()
         .try_for_each(|(index, step)| {
-            let Some(user) = pending.get(&index) else {
-                return step.run();
-            };
-            let existed = exists(user);
             let result = step.run();
-            if !existed && exists(user) {
+            if useradd_wrote_account(&result, account_command_exit_code) {
                 created.insert(index);
             }
             result
@@ -2491,9 +2472,48 @@ fn run_account_command(program: &str, args: &[String]) -> Result<()> {
     info!("$ {} {}", path.display(), args.join(" "));
     let status = Command::new(&path).args(args).status()?;
     if !status.success() {
-        bail!("{program} failed with {status}");
+        return Err(AccountCommandFailed {
+            program: program.to_string(),
+            status,
+        }
+        .into());
     }
     Ok(())
+}
+
+/// An account command that exited unsuccessfully.
+#[derive(Debug)]
+struct AccountCommandFailed {
+    program: String,
+    status: std::process::ExitStatus,
+}
+
+impl std::fmt::Display for AccountCommandFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} failed with {}", self.program, self.status)
+    }
+}
+
+impl std::error::Error for AccountCommandFailed {}
+
+/// Whether a `useradd` with this outcome wrote the account. It can write it
+/// and still fail: 12 is a home it could not create and 14 an SELinux
+/// mapping it could not set. Any other failure, such as 9 for a name that
+/// is already taken, wrote nothing of this run's.
+fn useradd_wrote_account(
+    result: &Result<()>,
+    exit_code: impl Fn(&eyre::Report) -> Option<i32>,
+) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(error) => matches!(exit_code(error), Some(12 | 14)),
+    }
+}
+
+fn account_command_exit_code(error: &eyre::Report) -> Option<i32> {
+    error
+        .downcast_ref::<AccountCommandFailed>()
+        .and_then(|failed| failed.status.code())
 }
 
 #[cfg(test)]
@@ -3447,6 +3467,26 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn useradd_wrote_the_account_unless_it_failed_early() {
+        let failed: Result<()> = Err(eyre!("useradd failed"));
+        assert!(useradd_wrote_account(&Ok(()), |_| None));
+        assert!(useradd_wrote_account(&failed, |_| Some(12)));
+        assert!(useradd_wrote_account(&failed, |_| Some(14)));
+        // The name was taken: the account is someone else's.
+        assert!(!useradd_wrote_account(&failed, |_| Some(9)));
+        // Killed by a signal, or not an account command at all.
+        assert!(!useradd_wrote_account(&failed, |_| None));
+        assert_eq!(account_command_exit_code(&eyre!("other")), None);
+        use std::os::unix::process::ExitStatusExt;
+        let home = eyre::Report::new(AccountCommandFailed {
+            program: "useradd".to_string(),
+            status: std::process::ExitStatus::from_raw(12 << 8),
+        });
+        assert_eq!(home.to_string(), "useradd failed with exit status: 12");
+        assert_eq!(account_command_exit_code(&home), Some(12));
     }
 
     #[test]
