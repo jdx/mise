@@ -9,7 +9,7 @@ use crate::platform::Platform;
 use crate::task::Task;
 use eyre::{Result, bail, ensure, eyre};
 use indexmap::IndexMap;
-use mise_pkg_core::PackageRequest;
+use jdix_core::PackageRequest;
 use serde::{Deserialize, Serialize};
 
 pub mod activation;
@@ -37,7 +37,7 @@ pub struct NativeLock {
 #[serde(deny_unknown_fields)]
 pub struct Group {
     pub channel: String,
-    pub lock: mise_pkg_conda::GroupLock,
+    pub lock: jdix_conda::GroupLock,
 }
 
 pub fn ensure_enabled() -> Result<()> {
