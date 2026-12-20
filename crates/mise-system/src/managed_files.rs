@@ -900,8 +900,12 @@ impl ManagedFileRequest {
         let entry = match own_directory_entry(&self.path) {
             Ok(Some(entry)) => entry,
             Ok(None) => return Ok(false),
-            // Only root can inspect it now.
-            Err(error) if is_permission_denied(&error) => return Ok(true),
+            // A parent the user may read but not search now still lists its
+            // entries: a missing one is created as above; root inspects any
+            // other.
+            Err(error) if is_permission_denied(&error) => {
+                return Ok(listed_in_parent(&self.path) != Some(false));
+            }
             Err(error) => return Err(error),
         };
         let uid = nix::unistd::geteuid().as_raw();
@@ -1187,8 +1191,12 @@ impl ManagedDirectoryRequest {
         let entry = match own_directory_entry(&self.path) {
             Ok(Some(entry)) => entry,
             Ok(None) => return Ok(false),
-            // Only root can inspect it now.
-            Err(error) if is_permission_denied(&error) => return Ok(true),
+            // A parent the user may read but not search now still lists its
+            // entries: a missing one is created as above; root inspects any
+            // other.
+            Err(error) if is_permission_denied(&error) => {
+                return Ok(listed_in_parent(&self.path) != Some(false));
+            }
             Err(error) => return Err(error),
         };
         // Apply opens the directory for reading before changing it.
@@ -1448,7 +1456,13 @@ fn planned_parent<P: AsRef<Path>>(
                 created: directory.created,
                 is_parent: path.parent() == Some(directory_path),
                 missing_below: directory.created
-                    || below.is_some_and(|below| fs::symlink_metadata(below).is_err()),
+                    || below.is_some_and(|below| match fs::symlink_metadata(&below) {
+                        Ok(_) => false,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                        // Hidden by a parent the user cannot search now:
+                        // missing unless it lists it.
+                        Err(_) => listed_in_parent(&below) != Some(true),
+                    }),
             }
         })
 }
@@ -2498,6 +2512,14 @@ fn declared_identity_needs_privilege(
     _directory: bool,
 ) -> Result<bool> {
     Ok(owner.is_some() || group.is_some())
+}
+
+/// Whether `path`'s parent lists it, which a parent the user may read but
+/// not search still answers; `None` when the user cannot tell.
+fn listed_in_parent(path: &Path) -> Option<bool> {
+    let name = path.file_name()?;
+    let entries = fs::read_dir(path.parent()?).ok()?;
+    Some(entries.flatten().any(|entry| entry.file_name() == name))
 }
 
 /// The entry at `path` as the user sees it now, `None` when it is missing.
@@ -5644,6 +5666,31 @@ mod tests {
             assert_eq!(pending.actions.len(), usize::from(sudo), "{mode:o}");
             assert_eq!(top.join("a/b").is_dir(), !sudo, "{mode:o}");
         }
+    }
+
+    /// A directory the user may read but not search still tells whether an
+    /// entry exists, which apply needs once an earlier change reopens it.
+    #[cfg(unix)]
+    #[test]
+    fn unsearchable_directory_still_lists_its_entries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("closed");
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("present"), "").unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o600)).unwrap();
+        let hidden = own_directory_entry(&directory.join("present"));
+        let present = listed_in_parent(&directory.join("present"));
+        let missing = listed_in_parent(&directory.join("missing"));
+        // Let TempDir clean up even if an assertion below fails.
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(hidden.is_err_and(|error| is_permission_denied(&error)));
+        assert_eq!(present, Some(true));
+        assert_eq!(missing, Some(false));
     }
 
     /// The helper is checked first when a change predicted to need sudo,
