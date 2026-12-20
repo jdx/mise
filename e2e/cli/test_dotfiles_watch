@@ -11,12 +11,14 @@ export MISE_HISTORY_WATCH_MAX_INTERVAL=5s
 count="mise bootstrap dotfiles history --json -n 0 | jq length"
 
 # Waits until the shell condition $1 holds, for at most $2 seconds (default
-# 30). The budget is wall clock rather than a fixed number of iterations: a
+# 120). The budget is wall clock rather than a fixed number of iterations: a
 # loaded CI runner can take seconds to start the watcher or to answer one
 # `mise` invocation, which a count of sleeps silently turns into a much
-# shorter timeout.
+# shorter timeout. The default is long because a busy macOS host can hold
+# back FSEvents deliveries for tens of seconds; a condition that holds
+# returns at once, so only a failing run waits the whole budget.
 wait_until() {
-  local deadline=$((SECONDS + ${2:-30}))
+  local deadline=$((SECONDS + ${2:-120}))
   while ((SECONDS < deadline)); do
     if eval "$1" >/dev/null 2>&1; then
       return 0

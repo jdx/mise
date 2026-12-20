@@ -26,11 +26,14 @@ EOF2
 chmod +x "$snapshot_of"
 
 # Waits until the shell condition $1 holds, for at most $2 seconds (default
-# 30). The budget is wall clock rather than a fixed number of iterations: a
+# 120). The budget is wall clock rather than a fixed number of iterations: a
 # loaded CI runner can take seconds to answer one `mise` invocation, which a
-# count of sleeps silently turns into a much shorter timeout.
+# count of sleeps silently turns into a much shorter timeout. The default is
+# long because a busy macOS host can hold back FSEvents deliveries for tens of
+# seconds; a condition that holds returns at once, so only a failing run
+# waits the whole budget.
 wait_until() {
-  local deadline=$((SECONDS + ${2:-30}))
+  local deadline=$((SECONDS + ${2:-120}))
   while ((SECONDS < deadline)); do
     if eval "$1" >/dev/null 2>&1; then
       return 0
@@ -50,12 +53,14 @@ echo '{"n":0}' >~/.config/hypr/state.json
 assert_succeed "mise bootstrap dotfiles track ~/.config/hypr"
 # the timing settings live in the configuration so a change to them can be
 # observed while the watcher runs; reconciliation is off, so only events and
-# retries save anything
+# retries save anything. The maximum interval is long so that the churning
+# file's saves can fall further apart than a busy host delays an event: an
+# edit then gets a capture of its own however late it is delivered.
 cat <<'EOF' >>"$MISE_CONFIG_DIR/config.toml"
 
 [settings]
 history.watch.debounce = "2s"
-history.watch.max_interval = "8s"
+history.watch.max_interval = "60s"
 history.watch.reconcile = "0"
 
 [bootstrap.services.mise-history]
@@ -112,11 +117,12 @@ wait_until "[[ \$($captured) -gt $n ]]"
 # lines. A save the churning file is due for may share that capture, which
 # then carries its live content by design and proves nothing here — edit
 # again until a capture is the edit's alone. The churn is saved once per
-# interval at most, so this normally settles on the first attempt.
+# interval at most, and the interval doubles with every save, so the gap
+# soon exceeds however long the host takes to deliver the edit.
 edit_captures='[.[] | select(.event == "captured" and (.description | contains("monitors.lua")))]'
 edits="jq -rs '$edit_captures | length' watch.log"
 monitor_checkpoint=""
-for attempt in 1 2 3 4 5; do
+for attempt in 1 2 3 4 5 6 7 8; do
   n="$(eval "$edits")"
   echo "monitor=DP-2.$attempt" >~/.config/hypr/monitors.lua
   wait_until "[[ \$($edits) -gt $n ]]"
@@ -168,7 +174,7 @@ wait_until "[[ \$($throttled) -ge 2 ]]"
 
 # a timing setting changed while running takes effect: the interval is
 # clamped to the new maximum
-sed -i.bak 's/max_interval = "8s"/max_interval = "2s"/' "$MISE_CONFIG_DIR/config.toml"
+sed -i.bak 's/max_interval = "60s"/max_interval = "2s"/' "$MISE_CONFIG_DIR/config.toml"
 wait_until "[[ \$($throttled) -le 2 ]]"
 
 # the churn stops: the final state is captured promptly
@@ -188,20 +194,26 @@ ln -s ~/outside.conf ~/.config/hypr/link.conf
 wait_until "grep -q 'a tracked path appeared' watch.log"
 wait_until "mise bootstrap dotfiles history --json | jq -e '.[0].description | test(\"link.conf\")'"
 assert_not_contains "mise bootstrap dotfiles history show latest --files" "outside.conf"
+# Tracking it is a configuration change: wait for its replan, so that a
+# later count of replans cannot be satisfied by this one.
+replans="$(grep -c 'configuration changed; watching' watch.log || true)"
 assert_succeed "mise bootstrap dotfiles track ~/outside.conf"
+wait_until "[[ \$(grep -c 'configuration changed; watching' watch.log) -gt $replans ]]"
 echo 'outside2' >~/outside.conf
-wait_until "mise bootstrap dotfiles history --json | jq -e '.[0].description | test(\"outside.conf\")'"
+wait_until "mise bootstrap dotfiles history diff --path ~/outside.conf --exit-code"
+assert "$snapshot_of latest outside.conf" "outside2"
 
 # A capture deferred by a running history operation is retried once the
 # operation finishes. Its after boundary may already save the edit, in which
 # case the watcher correctly finds nothing more to commit.
 # The operation is an apply whose pre-dotfiles hook holds the operation lock
-# for a while
+# until the test releases it (or two minutes pass), so the edit reaches the
+# watcher while the lock is held however late the host delivers it.
 replans="$(grep -c 'configuration changed; watching' watch.log || true)"
 cat <<'EOF' >>"$MISE_CONFIG_DIR/config.toml"
 
 [bootstrap.hooks.pre-dotfiles]
-run = "date +%s%N >>$HOME/applying && sleep 4"
+run = "date +%s%N >>$HOME/applying; i=0; while [ ! -e $HOME/release ] && [ $i -lt 600 ]; do sleep 0.2; i=$((i + 1)); done"
 EOF
 wait_until "[[ \$(grep -c 'configuration changed; watching' watch.log) -gt $replans ]]"
 mise bootstrap dotfiles apply --yes >apply.log 2>&1 &
@@ -209,6 +221,7 @@ applying=$!
 wait_until 'test -s ~/applying'
 echo 'monitor=DP-3' >~/.config/hypr/monitors.lua
 wait_until "grep -q '\"event\":\"deferred\"' watch.log"
+touch ~/release
 wait "$applying" || true
 
 wait_until "mise bootstrap dotfiles history diff --path ~/.config/hypr/monitors.lua --exit-code"
@@ -231,10 +244,12 @@ assert "cat ~/.config/hypr/state.json" "$final"
 # `--once` reports that nothing was saved while an operation holds the lock
 # (the hook's marker says the lock is held; a slow start would let `--once`
 # run first)
+rm ~/release
 mise bootstrap dotfiles apply --yes >apply.log 2>&1 &
 applying=$!
 wait_until 'test "$(wc -l <~/applying)" -ge 2'
 assert_fail "mise bootstrap dotfiles watch --once --json 2>&1" '"reason":"deferred"'
+touch ~/release
 wait "$applying" || true
 
 # Stopped watcher diagnostics are historical, and a successful one-shot
