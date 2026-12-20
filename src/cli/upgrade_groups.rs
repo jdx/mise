@@ -779,7 +779,8 @@ async fn run_groups(
 }
 
 /// The groups whose names match any of `patterns`, in the order they are
-/// written; every group without patterns.
+/// written; every group without patterns. A pattern can be a comma-separated
+/// list of globs, as `--group a,b` and a workflow input are written.
 fn select<'a>(
     names: impl Iterator<Item = &'a String> + Clone,
     patterns: &[String],
@@ -787,8 +788,17 @@ fn select<'a>(
     if patterns.is_empty() {
         return Ok(names.cloned().collect());
     }
-    let mut set = GlobSetBuilder::new();
+    let mut globs = vec![];
     for pattern in patterns {
+        let split = split_globs(pattern);
+        if split.is_empty() {
+            bail!("--group {pattern:?} names no group");
+        }
+        globs.extend(split);
+    }
+    let patterns = globs;
+    let mut set = GlobSetBuilder::new();
+    for pattern in &patterns {
         let glob = Glob::new(pattern).wrap_err_with(|| format!("--group {pattern:?}"))?;
         let one = glob.compile_matcher();
         if !names.clone().any(|name| one.is_match(name)) {
@@ -801,6 +811,33 @@ fn select<'a>(
     }
     let set = set.build()?;
     Ok(names.filter(|name| set.is_match(name)).cloned().collect())
+}
+
+/// The globs of a comma-separated list, trimmed. A comma belongs to a glob
+/// when the text before it is no glob on its own, as inside braces or a
+/// character class (`cargo-{aube,usage}`, `cargo-[a,b]`), so globset's own
+/// syntax, escapes included, decides where each glob ends.
+pub(crate) fn split_globs(list: &str) -> Vec<String> {
+    let mut globs = vec![];
+    let mut pending: Option<String> = None;
+    for piece in list.split(',') {
+        let glob = match pending.take() {
+            Some(before) => format!("{before},{piece}"),
+            None => piece.to_string(),
+        };
+        if Glob::new(glob.trim()).is_ok() {
+            globs.push(glob);
+        } else {
+            pending = Some(glob);
+        }
+    }
+    // An unfinished glob stays, for `Glob::new` to report.
+    globs.extend(pending);
+    globs
+        .into_iter()
+        .map(|glob| glob.trim().to_string())
+        .filter(|glob| !glob.is_empty())
+        .collect()
 }
 
 /// The group `branch` belongs to: its own branch, or one of its breaking
@@ -2024,5 +2061,34 @@ mod tests {
         assert_eq!(picked, ["cargo-aube", "cargo-usage"]);
         assert_eq!(select(names.iter(), &[]).unwrap().len(), 4);
         assert!(select(names.iter(), &["nope".into()]).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_escaped_brace_does_not_end_an_alternation() {
+        assert_eq!(split_globs(r"{cargo,\},tools}"), [r"{cargo,\},tools}"]);
+    }
+
+    #[test]
+    fn a_group_pattern_can_be_a_comma_separated_list() {
+        let names = ["tools", "cargo-aube", "cargo-usage", "cargo"].map(String::from);
+        let picked = select(names.iter(), &["cargo, tools".into()]).unwrap();
+        assert_eq!(picked, ["tools", "cargo"]);
+        let picked = select(names.iter(), &["cargo-{aube,usage},tools".into()]).unwrap();
+        assert_eq!(picked, ["tools", "cargo-aube", "cargo-usage"]);
+        assert!(select(names.iter(), &["tools,nope".into()]).is_err());
+        assert_eq!(split_globs(" a ,, {b,c} ,"), ["a", "{b,c}"]);
+        // A value with no globs in it fails rather than select every group.
+        assert!(select(names.iter(), &[",".into()]).is_err());
+        assert!(select(names.iter(), &["tools".into(), " ".into()]).is_err());
+        // A comma inside a character class belongs to the glob.
+        assert_eq!(split_globs("cargo-[a,u]*,tools"), ["cargo-[a,u]*", "tools"]);
+        let picked = select(names.iter(), &["cargo-[a,u]*".into()]).unwrap();
+        assert_eq!(picked, ["cargo-aube", "cargo-usage"]);
+        // So does one after a class's literal `]`, and an unfinished glob
+        // is kept whole for globset to reject.
+        assert_eq!(split_globs("cargo-[]a,]*,tools"), ["cargo-[]a,]*", "tools"]);
+        assert_eq!(split_globs("tools,cargo-{a,b"), ["tools", "cargo-{a,b"]);
+        assert!(select(names.iter(), &["tools,cargo-{a,b".into()]).is_err());
     }
 }

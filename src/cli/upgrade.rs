@@ -272,7 +272,7 @@ pub(crate) struct Upgrade {
     #[usage(long, conflicts = ["dry_run_code", "global", "local", "inactive", "prune"])]
     pr: bool,
 
-    /// With --pr, run only the `[upgrade_prs]` groups whose names match this glob (repeatable)
+    /// With --pr, run only the `[upgrade_prs]` groups whose names match this glob, or a comma-separated list of them (repeatable)
     #[usage(long, requires = "pr", value_name = "GLOB")]
     group: Vec<String>,
 
