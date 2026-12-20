@@ -685,6 +685,18 @@ async fn run_groups(
         Some(request) => vec![owning_group(&config, &request.branch)?],
         None => select(config.groups.keys(), &args.groups)?,
     };
+    // A selected group's commit_message template that can't render, with or
+    // without `breaking`, fails before any group runs, in any directory.
+    for name in &selected {
+        for breaking in [false, true] {
+            Subject {
+                template: config.commit_message(&config.groups[name]).to_string(),
+                group: name.to_string(),
+                breaking,
+            }
+            .render("Update dependencies")?;
+        }
+    }
     // Planning runs programs the project picks, such as arbitre, in a dry
     // run too, and those must not read the token from this process.
     #[cfg(target_os = "linux")]
@@ -699,15 +711,6 @@ async fn run_groups(
         .filter(|(_, group)| dir_of(group) == cwd)
         .map(|(name, group)| (name.as_str(), group))
         .collect_vec();
-    // A commit_message template that can't render fails before any group runs.
-    for (name, group) in &here {
-        Subject {
-            template: config.commit_message(group).to_string(),
-            group: name.to_string(),
-            breaking: false,
-        }
-        .render("Update dependencies")?;
-    }
     let mut ctx = Context {
         args: &args,
         config: &config,
@@ -1520,6 +1523,10 @@ mod tests {
                 .is_err()
         );
         assert!(subject("a\nb", false).render("x").is_err());
+        // Each value of `breaking` is checked on its own.
+        let breaking_only = "{% if breaking %}{% else %}chore: {{ summary }}{% endif %}";
+        assert!(subject(breaking_only, false).render("x").is_ok());
+        assert!(subject(breaking_only, true).render("x").is_err());
     }
 
     use super::*;
