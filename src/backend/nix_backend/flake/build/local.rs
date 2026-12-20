@@ -4,10 +4,10 @@ use super::super::runtime::Lease;
 use super::go;
 use super::{Local, output};
 use eyre::{Result, WrapErr, ensure, eyre};
-use mise_pkg::nix::{Client, Report};
+use jdix_lib::nix::{Client, Report};
 #[cfg(target_os = "linux")]
-use mise_pkg_nix_build::BuildError;
-use mise_pkg_nix_build::{
+use jdix_nix_build::BuildError;
+use jdix_nix_build::{
     BuildDirs, LocalPackage, PlanOptions, ResolvedInstallable, SandboxCheck, check_sandbox,
 };
 use sha2::{Digest, Sha256};
@@ -165,7 +165,7 @@ impl Local<'_> {
 
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let (mut work, store, builds) = entry.stage()?;
-        let missing = mise_pkg::narinfo_path(&closure.outputs()[name])
+        let missing = jdix_lib::narinfo_path(&closure.outputs()[name])
             .ok_or_else(|| eyre!("invalid output path"))?;
         // As in Nix, every definite narinfo miss is built or fetched. Any
         // other cache failure stops planning.
@@ -175,8 +175,20 @@ impl Local<'_> {
             }
             fetch(key).map_err(|e| output::cache_error(key, e))
         };
+        // The plan without vendored modules. It takes the cache, which the
+        // vendored plan uses too.
+        let local = |cache: &mut _| {
+            self.snapshot.plan_recorded(
+                closure,
+                name,
+                client,
+                BuildDirs::new(&store, &builds),
+                self.plan_options(),
+                cache,
+            )
+        };
         #[cfg(target_os = "linux")]
-        let trusted = match vendor.as_mut() {
+        let recorded = match vendor.as_mut() {
             Some(v) => {
                 // mise-pkg plans vendored Go modules without the sources
                 // evaluation fetched, so the build could not find them.
@@ -211,24 +223,13 @@ impl Local<'_> {
                     running.finish()?;
                     work.disable_cleanup(false);
                 }
-                Some(plan)
+                plan
             }
-            None => None,
+            None => local(&mut cache),
         };
         #[cfg(not(target_os = "linux"))]
-        let trusted = None;
-        let recorded = trusted
-            .unwrap_or_else(|| {
-                self.snapshot.plan_recorded(
-                    closure,
-                    name,
-                    client,
-                    BuildDirs::new(&store, &builds),
-                    self.plan_options(),
-                    &mut cache,
-                )
-            })
-            .wrap_err("planning a local build")?;
+        let recorded = local(&mut cache);
+        let recorded = recorded.wrap_err("planning a local build")?;
         // An uncached fixed output is downloaded rather than built.
         ensure!(
             recorded.plan().builds().contains(&closure.drv_path)

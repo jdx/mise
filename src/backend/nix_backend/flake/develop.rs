@@ -5,8 +5,8 @@ use super::project::Project;
 use super::runtime::{self, Runtime};
 use super::{Config, Settings, SettingsExt, Target, evaluate};
 use eyre::{Result, WrapErr, ensure};
-use mise_pkg::nix::Client;
-use mise_pkg_nix_build::{
+use jdix_lib::nix::Client;
+use jdix_nix_build::{
     BuildDirs, DevShellReceipt, LocalFlake, PlanOptions, ResolvedInstallable, check_sandbox,
 };
 use std::io::{self, Read};
@@ -124,7 +124,7 @@ pub async fn develop(
 
 struct Session<'a> {
     #[cfg(target_os = "linux")]
-    libraries: Option<&'a mise_pkg_nix_build::DevShellLibraries>,
+    libraries: Option<&'a jdix_nix_build::DevShellLibraries>,
     resolved: &'a ResolvedInstallable,
     /// Trees the evaluated code fetched. Their store paths are planned
     /// from these NARs, not from the binary cache.
@@ -136,8 +136,8 @@ struct Session<'a> {
     options: DevelopOptions,
 }
 
-fn check_snapshot_size(source: &mise_pkg_store::source::LargeSource<'_>) -> Result<()> {
-    let limit = mise_pkg_nix_build::DevShellPlan::MAX_SNAPSHOT_ENTRIES;
+fn check_snapshot_size(source: &jdix_store::source::LargeSource<'_>) -> Result<()> {
+    let limit = jdix_nix_build::DevShellPlan::MAX_SNAPSHOT_ENTRIES;
     // The archive starts with the root directory. Only its contents are copied.
     let mut copied = source.entries().skip(1);
     ensure!(
@@ -168,7 +168,7 @@ impl Session<'_> {
             ensure!(
                 source.entries().any(|(path, entry)| {
                     path == relative.as_os_str().as_encoded_bytes()
-                        && matches!(entry, mise_pkg_store::source::Entry::Directory)
+                        && matches!(entry, jdix_store::source::Entry::Directory)
                 }),
                 "working directory is missing from the flake snapshot. Run from a directory included in the flake source"
             );
@@ -335,7 +335,7 @@ impl Session<'_> {
 
     /// Restore the pinned local build of this shell, if there is one,
     /// without fetching or building anything.
-    fn restore_local(&self, client: &Client) -> Result<Option<mise_pkg_nix_build::DevShellPlan>> {
+    fn restore_local(&self, client: &Client) -> Result<Option<jdix_nix_build::DevShellPlan>> {
         let closure = &self.resolved.closure;
         let entry = super::generation::Entry::lock(
             &crate::dirs::DATA,
@@ -369,9 +369,9 @@ impl Session<'_> {
         offline: bool,
         lease: &runtime::Lease,
         fetch: impl FnMut(&str) -> io::Result<R>,
-    ) -> Result<mise_pkg_nix_build::DevShellPlan> {
+    ) -> Result<jdix_nix_build::DevShellPlan> {
         use super::generation::Entry;
-        use mise_pkg_nix_build::SandboxCheck;
+        use jdix_nix_build::SandboxCheck;
 
         let closure = &self.resolved.closure;
         let entry = Entry::lock(

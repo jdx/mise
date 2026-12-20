@@ -485,7 +485,7 @@ mod tests {
 
         const CASE: &str = "__MISE_TEST_BWRAP_INTERRUPTS";
         let Ok(case) = std::env::var(CASE) else {
-            if let Err(e) = mise_pkg_nix_build::check_sandbox() {
+            if let Err(e) = jdix_nix_build::check_sandbox() {
                 eprintln!("skipping Bubblewrap interrupts: {e}");
                 return Ok(());
             }

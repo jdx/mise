@@ -1,6 +1,6 @@
 use super::*;
-use mise_pkg::nix::catalog::Index;
-use mise_pkg_index::Bundle;
+use jdix_index::Bundle;
+use jdix_lib::nix::catalog::Index;
 
 // Synthetic v2 rows for both supported systems.
 fn fixture_row(system: &str) -> InstallRecord {
@@ -19,7 +19,7 @@ fn fixture_row(system: &str) -> InstallRecord {
 }
 
 fn fixture_bundle() -> Bundle {
-    mise_pkg_index::generate_install(vec![
+    jdix_index::generate_install(vec![
         fixture_row("x86_64-linux"),
         fixture_row("aarch64-darwin"),
     ])
@@ -83,7 +83,7 @@ fn signed_shard(mark: Option<&str>) -> Result<Shard> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn signed_rows(rows: Vec<InstallRecord>, mark: Option<&str>) -> Result<Shard> {
-    let bundle = mise_pkg_index::generate_install_with_preference(rows, |r| {
+    let bundle = jdix_index::generate_install_with_preference(rows, |r| {
         mark == Some(r.resolution.version.as_str())
     })?;
     // The test bundle is consistent by construction; the shard comes out
