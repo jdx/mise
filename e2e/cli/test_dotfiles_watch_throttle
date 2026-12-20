@@ -73,6 +73,7 @@ mise bootstrap dotfiles watch --json >watch.log 2>&1 &
 watcher=$!
 churn=""
 cleanup() {
+  touch ~/release-apply 2>/dev/null || true
   kill "$churn" 2>/dev/null || true
   kill "$watcher" 2>/dev/null || true
 }
@@ -179,8 +180,8 @@ wait_until "[[ \$($throttled) -le 2 ]]"
 
 # the churn stops: the final state is captured promptly
 kill "$churn"
+wait "$churn" 2>/dev/null || true
 churn=""
-sleep 0.3
 final="$(cat ~/.config/hypr/state.json)"
 wait_until "mise bootstrap dotfiles history diff --path ~/.config/hypr/state.json --exit-code"
 # and nothing else is saved once everything is quiet
@@ -202,19 +203,21 @@ wait_until "mise bootstrap dotfiles history --json | jq -e '.[0].description | t
 # operation finishes. Its after boundary may already save the edit, in which
 # case the watcher correctly finds nothing more to commit.
 # The operation is an apply whose pre-dotfiles hook holds the operation lock
-# for a while
+# until released via ~/release-apply (bounded to 30s so it never hangs)
 replans="$(grep -c 'configuration changed; watching' watch.log || true)"
 cat <<'EOF' >>"$MISE_CONFIG_DIR/config.toml"
 
 [bootstrap.hooks.pre-dotfiles]
-run = "date +%s%N >>$HOME/applying && sleep 4"
+run = "date +%s%N >>$HOME/applying && i=0; while [ ! -f $HOME/release-apply ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done"
 EOF
 wait_until "[[ \$(grep -c 'configuration changed; watching' watch.log) -gt $replans ]]"
+rm -f ~/release-apply
 mise bootstrap dotfiles apply --yes >apply.log 2>&1 &
 applying=$!
 wait_until 'test -s ~/applying'
 echo 'monitor=DP-3' >~/.config/hypr/monitors.lua
 wait_until "grep -q '\"event\":\"deferred\"' watch.log"
+touch ~/release-apply
 wait "$applying" || true
 
 wait_until "mise bootstrap dotfiles history diff --path ~/.config/hypr/monitors.lua --exit-code"
@@ -237,10 +240,12 @@ assert "cat ~/.config/hypr/state.json" "$final"
 # `--once` reports that nothing was saved while an operation holds the lock
 # (the hook's marker says the lock is held; a slow start would let `--once`
 # run first)
+rm -f ~/release-apply
 mise bootstrap dotfiles apply --yes >apply.log 2>&1 &
 applying=$!
 wait_until 'test "$(wc -l <~/applying)" -ge 2'
 assert_fail "mise bootstrap dotfiles watch --once --json 2>&1" '"reason":"deferred"'
+touch ~/release-apply
 wait "$applying" || true
 
 # Stopped watcher diagnostics are historical, and a successful one-shot
