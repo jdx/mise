@@ -79,6 +79,10 @@ pub fn select_requests(
 
 pub fn inspect_requests(_requests: &mut [ServiceRequest]) {}
 
+pub fn has_pending_reloads() -> bool {
+    false
+}
+
 pub fn plans_with_notifications(
     _requests: &[ServiceRequest],
     _notifications: &ServiceNotifications,

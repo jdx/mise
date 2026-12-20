@@ -489,6 +489,12 @@ fn instantiated_unit_template(unit: &str) -> Option<String> {
     (!instance.starts_with('.')).then(|| format!("{prefix}@{suffix}"))
 }
 
+/// Whether an earlier apply left a reload that a managed file's `notify`
+/// asked for, which the next services apply makes.
+pub fn has_pending_reloads() -> bool {
+    crate::pending_reloads::any_recorded(&crate::pending_reloads::default_path())
+}
+
 pub fn plans_with_notifications(
     requests: &[ServiceRequest],
     notifications: &ServiceNotifications,

@@ -567,10 +567,13 @@ impl BootstrapFilesApply {
                 system::managed_files::requests_from_config(&config, &secrets)?;
             (files, directories, vec![])
         };
+        // A reload an earlier run recorded and did not make is made here too,
+        // even once no file still notifies its service.
         let mut services = if files.iter().any(|file| !file.notify.is_empty())
             || directories
                 .iter()
                 .any(|directory| !directory.notify.is_empty())
+            || system::services::has_pending_reloads()
         {
             let services = system::services::prepare_requests_from_config(&config)?;
             let user_services = system::services_common::user_service_names(&config)?;

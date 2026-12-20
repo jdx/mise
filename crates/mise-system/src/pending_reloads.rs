@@ -90,6 +90,11 @@ pub(crate) fn default_path() -> PathBuf {
 /// Hold the returned guard until the files are written: it keeps the record
 /// locked, so a services apply running at the same time waits for the new
 /// files instead of reloading with the old ones and clearing the entry.
+///
+/// Like every change to the record, this is best effort: a record that
+/// cannot be locked or written is reported and the files are still applied,
+/// so a state directory mise cannot write costs only the reloads a stopped
+/// run would leave, not the apply.
 pub(crate) fn record(path: &Path, notifications: &ServiceNotifications) -> RecordGuard {
     if notifications.sources.is_empty() {
         return RecordGuard { _lock: None };
@@ -167,6 +172,11 @@ impl Recorded {
         }
         out
     }
+}
+
+/// Whether the record at `path` holds any reload still to do.
+pub(crate) fn any_recorded(path: &Path) -> bool {
+    !read(path).services.is_empty()
 }
 
 /// `notifications` and the reloads recorded at `path` that are still to do.
@@ -587,6 +597,17 @@ mod tests {
         let pending = services_apply(&path, &ServiceNotifications::default(), ["app"], &["app"]);
         pending.applied("app");
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn any_recorded_tells_whether_a_reload_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pending.toml");
+        assert!(!any_recorded(&path));
+        drop(record(&path, &notified("/etc/app.conf", &["app"])));
+        assert!(any_recorded(&path));
+        services_apply(&path, &ServiceNotifications::default(), ["app"], &[]);
+        assert!(!any_recorded(&path));
     }
 
     #[test]
