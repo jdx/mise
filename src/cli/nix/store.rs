@@ -22,7 +22,7 @@ mod system {
     pub(super) struct Setup {
         /// Print the plan without changing anything
         #[usage(long)]
-        dry_run: bool,
+        pub(super) dry_run: bool,
     }
 
     impl Setup {
@@ -37,7 +37,7 @@ mod system {
     pub(super) struct Teardown {
         /// Print the plan without changing anything
         #[usage(long)]
-        dry_run: bool,
+        pub(super) dry_run: bool,
     }
 
     impl Teardown {
@@ -80,12 +80,27 @@ enum Command {
 
 impl Store {
     pub(super) fn is_dry_run(&self) -> bool {
-        matches!(&self.command, Command::Gc(gc) if gc.dry_run)
+        match &self.command {
+            Command::Gc(gc) => gc.dry_run,
+            #[cfg(nix_platform)]
+            Command::Setup(setup) => setup.dry_run,
+            #[cfg(nix_platform)]
+            Command::Teardown(teardown) => teardown.dry_run,
+            _ => false,
+        }
     }
 
     pub(super) fn inherit_dry_run(&mut self, dry_run: bool) {
-        if let Command::Gc(gc) = &mut self.command {
-            gc.dry_run |= dry_run;
+        match &mut self.command {
+            Command::Gc(gc) => gc.dry_run |= dry_run,
+            #[cfg(nix_platform)]
+            Command::Setup(setup) => setup.dry_run |= dry_run,
+            #[cfg(nix_platform)]
+            Command::Teardown(teardown) => teardown.dry_run |= dry_run,
+            Command::Repair(repair) => repair.dry_run |= dry_run,
+            Command::ForgetReceipt(forget) => forget.dry_run |= dry_run,
+            #[cfg(nix_platform)]
+            Command::Status(_) => {}
         }
     }
 
@@ -149,7 +164,7 @@ impl Gc {
 /// Nix store, so editing an installed file can change the store object too.
 /// mise then refuses the object and names this command. It moves the
 /// damaged object out of the store and lists the installs that still share
-/// its files. Reinstall those with `mise install --force`. The list is kept
+/// its files. Reinstall each with `mise install --force <tool>@<version>`. The list is kept
 /// in the store's runtime/repairs directory, and running the command again
 /// prints it, until you remove that file.
 ///
@@ -161,10 +176,18 @@ struct Repair {
     /// The store path from the error, as /nix/store/... or in mise's store
     #[usage(value_name = "PATH")]
     path: String,
+
+    /// Inherited from the root -n / --dry-run flag.
+    #[usage(skip)]
+    dry_run: bool,
 }
 
 impl Repair {
     fn run(self) -> Result<()> {
+        eyre::ensure!(
+            !self.dry_run,
+            "--dry-run is not supported for `mise nix store repair`"
+        );
         #[cfg(nix_store)]
         return crate::file::run_blocking(move || {
             crate::backend::NixRoot::repair_store_object(&self.path)
@@ -190,10 +213,18 @@ struct ForgetReceipt {
     /// The receipt selection (`shell:<drv>`, `output:<path>`, or `/nix/store/...`)
     #[usage(value_name = "SELECTION")]
     selection: String,
+
+    /// Inherited from the root -n / --dry-run flag.
+    #[usage(skip)]
+    dry_run: bool,
 }
 
 impl ForgetReceipt {
     fn run(self) -> Result<()> {
+        eyre::ensure!(
+            !self.dry_run,
+            "--dry-run is not supported for `mise nix store forget-receipt`"
+        );
         #[cfg(nix_store)]
         return crate::file::run_blocking(move || {
             if crate::backend::nix_flake::forget_receipt(&self.selection)? {

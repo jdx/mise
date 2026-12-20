@@ -426,6 +426,11 @@ pub async fn uninstall_version(
         return backend.uninstall_version(config, tv, pr, true).await;
     }
     let install_path = tv.install_path();
+    // Fix the destination once so routed requests (which bypass INSTALL_PATH_CACHE)
+    // cannot resolve to a different copy (e.g. shared installs) mid-removal.
+    let mut tv = tv.clone();
+    tv.install_path = Some(install_path.clone());
+    let tv = &tv;
     // Named while the installation is there, and forgotten even if nothing runs.
     let record = record_of(&install_path);
     let commands = find(config, tv).await;

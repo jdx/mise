@@ -43,14 +43,24 @@ impl PathEnv {
 
     /// A PATH mise built for a child process, to add more directories to. The command-wrapper
     /// directory keeps the lead it has there: what [`Self::add`] adds goes behind it, even when
-    /// that PATH has no shims directory to mark where mise's entries end.
+    /// that PATH has no shims directory to mark where mise's entries end, and even when an
+    /// explicit leading layer (such as a flake shell) precedes the command wrappers.
     pub fn from_child_path(paths: impl IntoIterator<Item = PathBuf>) -> Self {
-        let mut paths = paths.into_iter().peekable();
+        let mut paths: Vec<PathBuf> = paths.into_iter().collect();
         // Exact match: mise wrote this entry from the same value.
-        let wrappers = paths.next_if(|path| *path == *dirs::COMMAND_WRAPPERS);
-        let mut path_env = Self::from_iter(paths);
-        path_env.wrappers.extend(wrappers);
-        path_env
+        if let Some(pos) = paths
+            .iter()
+            .position(|path| *path == *dirs::COMMAND_WRAPPERS)
+        {
+            let rest = paths.split_off(pos + 1);
+            let wrapper = paths.pop().unwrap();
+            let mut path_env = Self::from_iter(rest);
+            path_env.lead = paths;
+            path_env.wrappers.push(wrapper);
+            path_env
+        } else {
+            Self::from_iter(paths)
+        }
     }
 
     /// Add a directory mise manages. It goes behind the inherited entries that precede the
@@ -414,5 +424,22 @@ mod tests {
         // lengthened after a collision
         assert!(is_installation_name("node-k7m3q2vdab"));
         assert!(!is_installation_name("-k7m3q2vd"));
+    }
+
+    #[test]
+    fn from_child_path_preserves_leading_and_wrapper_tiers() {
+        let flake = PathBuf::from("/flake/bin");
+        let wrappers = dirs::COMMAND_WRAPPERS.clone();
+        let task_dir = PathBuf::from("/task/bin");
+        let system = PathBuf::from("/usr/bin");
+
+        let mut path_env =
+            PathEnv::from_child_path([flake.clone(), wrappers.clone(), system.clone()]);
+        path_env.add(task_dir.clone());
+        assert_eq!(
+            path_env.to_vec(),
+            vec![flake, wrappers, task_dir, system],
+            "leading flake entries and wrappers must stay ahead of task _.path additions"
+        );
     }
 }

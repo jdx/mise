@@ -265,7 +265,6 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     // lets that template replace an existing config.
     ("edit", Destructive),
     ("env", Read),
-    ("nix eval", Read),
     ("fmt", Write),
     ("generate", Read),
     // Deprecated spelling of `generate install-script`.
@@ -498,6 +497,10 @@ pub(crate) const UNCLASSIFIED: &[(&str, &str)] = &[
     ("doctor project", "runs project-defined diagnostic commands"),
     ("en", "starts an interactive shell"),
     ("exec", "runs an arbitrary command"),
+    (
+        "nix eval",
+        "can run approved generator derivations with --build-import on Linux",
+    ),
     (
         "nix dev",
         "runs an arbitrary command in a flake development shell",

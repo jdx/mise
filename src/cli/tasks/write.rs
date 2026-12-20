@@ -113,7 +113,7 @@ pub(super) struct TaskFields {
     /// Do not print the command or its output
     #[usage(long)]
     pub(super) silent: bool,
-    /// Native package for a TOML task, such as sqlite or conda:openssl@>=3
+    /// Native package for a TOML task, such as sqlite or 'conda:openssl@>=3'
     ///
     /// Repeat for several packages. Without a version, writes `*`.
     #[usage(long, value_name = "PACKAGE@VERSION")]
@@ -705,9 +705,30 @@ pub(in crate::cli) fn write_config(path: &Path, content: &str) -> Result<Option<
         file::create_dir_all(parent)?;
     }
     let trusted_before = config_file::trusted_before_write(path, &destination);
+    let prior = match std::fs::read(&destination) {
+        Ok(bytes) => Some(bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
     file::write(&destination, content)?;
     let recorded = trusted_before.recorded_for(path);
-    config_file::trust_after_write(trusted_before, content)?;
+    if let Err(err) = config_file::trust_after_write(trusted_before, content) {
+        let restore: Result<()> = match prior {
+            Some(bytes) => file::write(&destination, bytes),
+            None => match std::fs::remove_file(&destination) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e.into()),
+            },
+        };
+        if let Err(restore_err) = restore {
+            return Err(err.wrap_err(format!(
+                "failed to roll back {} after trust update error: {restore_err:#}",
+                file::display_path(&destination)
+            )));
+        }
+        return Err(err);
+    }
     Ok(recorded.filter(|_| !already_trusted))
 }
 

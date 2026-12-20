@@ -689,7 +689,9 @@ pub async fn get_task_lists(
                     Ok(tasks) => Some(tasks),
                     Err(err)
                         if task.packages.is_empty()
-                            && !crate::packages::declares_task_packages(config) =>
+                            && !err.is::<crate::config::TaskPackagesDiscovered>()
+                            && !crate::packages::declares_task_packages(config)
+                            && !child_config_may_declare_packages(config, &abs_path) =>
                     {
                         warn!("cannot check unrelated task includes for package overlays: {err:#}");
                         None
@@ -890,6 +892,37 @@ pub async fn resolve_depends(config: &Arc<Config>, tasks: Vec<Task>) -> Result<V
         })
         .flatten_ok()
         .collect()
+}
+
+/// Check whether any config file between `script` and the monorepo root (not
+/// already loaded into `config.config_files`) may declare task packages.
+/// Fails closed (returns `true`) if a candidate config cannot be read.
+fn child_config_may_declare_packages(config: &Config, script: &std::path::Path) -> bool {
+    let Some(root) = config.monorepo_root() else {
+        return false;
+    };
+    let Some(start) = script.parent() else {
+        return false;
+    };
+    if !start.starts_with(&root) {
+        return false;
+    }
+    for dir in start.ancestors().take_while(|d| d.starts_with(&root)) {
+        for cfg in crate::config::config_paths_in_dir(dir) {
+            if config.config_files.contains_key(&cfg) {
+                continue;
+            }
+            match crate::file::read_config_to_string(&cfg) {
+                Ok(content) => {
+                    if crate::task::file_may_declare_packages(&cfg, &content) {
+                        return true;
+                    }
+                }
+                Err(_) => return true,
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

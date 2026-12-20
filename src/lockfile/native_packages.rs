@@ -110,7 +110,19 @@ pub(super) fn inherited_local_paths(config: &Config, file: &Path, base: &Path) -
         .config_files
         .iter()
         .filter_map(|(overlay, decl)| {
-            if decl.packages().is_empty() {
+            let has_packages = !decl.packages().is_empty()
+                || decl.tasks().iter().any(|t| !t.packages.is_empty())
+                || decl
+                    .task_templates()
+                    .values()
+                    .any(|t| !t.packages.is_empty())
+                || decl.monorepo().is_some_and(|workspace| {
+                    workspace
+                        .task_defaults
+                        .values()
+                        .any(|t| !t.packages.is_empty())
+                });
+            if !has_packages {
                 return None;
             }
             let parent = project_by_name(overlay);

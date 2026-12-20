@@ -308,7 +308,6 @@ impl Scope {
         let mut scope = Self::new(config, file, format!("task:{task}"), roots)?;
         if crate::lockfile::extract_env_from_config_path(file).is_none()
             && let Some(project) = project
-            && project.path.parent() == scope.path.parent()
             && let Some(env) =
                 crate::lockfile::extract_env_from_config_path(&project.path.with_extension("toml"))
         {

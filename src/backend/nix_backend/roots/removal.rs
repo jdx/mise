@@ -138,20 +138,67 @@ impl NixStoreRemoval {
         )?;
         #[cfg(not(target_os = "linux"))]
         let mounted = false;
-        for entry in walkdir::WalkDir::new(directory).follow_root_links(false) {
-            let entry = entry?;
-            if entry.file_name() == ".mise-data"
-                && entry.file_type().is_file()
-                && let Some(store) = entry.path().parent()
-                && (store.ends_with("nix")
-                    || store.ends_with(".mpkg")
-                    || (mounted && store == directory))
-                && Some(store) != authorized
-            {
-                eyre::bail!(
-                    "Move the managed Nix store at {} outside the directory being removed",
-                    store.display()
-                );
+        let mut restored = std::collections::HashSet::new();
+        loop {
+            let mut retry = false;
+            for entry in walkdir::WalkDir::new(directory).follow_root_links(false) {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(err)
+                        if err
+                            .io_error()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) =>
+                    {
+                        let target = err.path().unwrap_or(directory);
+                        let candidate = if target != directory
+                            && target
+                                .parent()
+                                .is_some_and(|p| p.starts_with(directory) && !restored.contains(p))
+                        {
+                            // A directory without owner +x fails stat on its children, so
+                            // try restoring the target first and fall back to its parent.
+                            if !restored.contains(target)
+                                && crate::file::restore_owner_access(target).is_ok()
+                            {
+                                Some(target.to_path_buf())
+                            } else {
+                                let parent = target.parent().unwrap();
+                                crate::file::restore_owner_access(parent)
+                                    .is_ok()
+                                    .then(|| parent.to_path_buf())
+                            }
+                        } else if !restored.contains(target)
+                            && crate::file::restore_owner_access(target).is_ok()
+                        {
+                            Some(target.to_path_buf())
+                        } else {
+                            None
+                        };
+                        if let Some(path) = candidate {
+                            restored.insert(path);
+                            retry = true;
+                            break;
+                        }
+                        return Err(err.into());
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                if entry.file_name() == ".mise-data"
+                    && entry.file_type().is_file()
+                    && let Some(store) = entry.path().parent()
+                    && (store.ends_with("nix")
+                        || store.ends_with(".mpkg")
+                        || (mounted && store == directory))
+                    && Some(store) != authorized
+                {
+                    eyre::bail!(
+                        "Move the managed Nix store at {} outside the directory being removed",
+                        store.display()
+                    );
+                }
+            }
+            if !retry {
+                break;
             }
         }
         Ok(mounted)
@@ -257,6 +304,9 @@ impl NixStoreRemoval {
         // A command started with a flake shell keeps its inputs, here, in
         // place for as long as it runs, even after mise has exited.
         let _slots = super::slots::lock_all(&self.path)?;
+        // A flake app or local build whose launcher was killed can leave a
+        // running workload marker after its lease lock is released.
+        let _workloads = Self::check_no_running_workloads(&self.path)?;
         // Keep the proof of ownership until all payloads have been removed.
         for entry in self.path.read_dir()? {
             let entry = entry?;
@@ -276,6 +326,37 @@ impl NixStoreRemoval {
         fs::rename(self.path, retired.path().join("store"))?;
         retired.close()?;
         Ok(())
+    }
+
+    fn check_no_running_workloads(root: &Path) -> Result<Option<File>> {
+        let runtime = root.join("runtime");
+        match runtime.symlink_metadata() {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        }
+        let store = runtime.join("store");
+        match store.symlink_metadata() {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        }
+        let guard = open_directory(&store)?;
+        try_lock_exclusive(&guard, &store)?;
+        for entry in fs::read_dir(&store)? {
+            let marker = entry?.path();
+            ensure!(
+                !marker
+                    .file_name()
+                    .is_some_and(|name| name.as_encoded_bytes().starts_with(b".mise-running-")),
+                "unfinished Nix workload, refusing to remove {}. Once every program mise ran \
+                 from the Nix store has exited, whichever mise command started it and \
+                 including anything those programs started, remove {} and retry",
+                root.display(),
+                marker.display()
+            );
+        }
+        Ok(Some(guard))
     }
 }
 

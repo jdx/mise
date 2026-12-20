@@ -6224,10 +6224,10 @@ If you cannot identify it, leave it in place.
         example "mise nix dev '.#ci' -- jq --version" help="Use the ci shell"
         example "mise nix dev --snapshot -- make test" help="Run tests with disposable project files"
         example "mise nix dev --shell-hook '.#ci' -- cc --version" help="Run the reviewed ci hook first on Linux"
-        example "mise nix dev --no-build -- cargo test" help="Use only inputs from the signed cache"
-        example "mise nix dev --public-go-module github.com/pkg/errors@v0.9.1 -- go build" help="Allow one reviewed public Go module download"
+        example "mise nix dev --snapshot --no-build -- cargo test" help="Use only inputs from the signed cache"
+        example "mise nix dev --snapshot --public-go-module github.com/pkg/errors@v0.9.1 -- go build" help="Allow one reviewed public Go module download"
     }
-    cmd eval help="[experimental] Resolve a package, app or development shell to its Nix store paths" effect=read {
+    cmd eval help="[experimental] Resolve a package, app or development shell to its Nix store paths" {
         long_help #"""
 [experimental] Resolve a package, app or development shell to its Nix store paths
 
@@ -6346,7 +6346,7 @@ Tool installs hard-link files that relocation left unchanged from mise's
 Nix store, so editing an installed file can change the store object too.
 mise then refuses the object and names this command. It moves the
 damaged object out of the store and lists the installs that still share
-its files. Reinstall those with `mise install --force`. The list is kept
+its files. Reinstall each with `mise install --force <tool>@<version>`. The list is kept
 in the store's runtime/repairs directory, and running the command again
 prints it, until you remove that file.
 
@@ -8823,9 +8823,9 @@ Written to the task's `env` table. `--env` chooses the config file instead.
             arg <SHELL>
         }
         flag --silent help="Do not print the command or its output"
-        flag --packages help="Native package for a TOML task, such as sqlite or conda:openssl@>=3" var=#true {
+        flag --packages help="Native package for a TOML task, such as sqlite or 'conda:openssl@>=3'" var=#true {
             long_help #"""
-Native package for a TOML task, such as sqlite or conda:openssl@>=3
+Native package for a TOML task, such as sqlite or 'conda:openssl@>=3'
 
 Repeat for several packages. Without a version, writes `*`.
 """#
@@ -9538,9 +9538,9 @@ Written to the task's `env` table. `--env` chooses the config file instead.
             arg <SHELL>
         }
         flag --silent help="Do not print the command or its output"
-        flag --packages help="Native package for a TOML task, such as sqlite or conda:openssl@>=3" var=#true {
+        flag --packages help="Native package for a TOML task, such as sqlite or 'conda:openssl@>=3'" var=#true {
             long_help #"""
-Native package for a TOML task, such as sqlite or conda:openssl@>=3
+Native package for a TOML task, such as sqlite or 'conda:openssl@>=3'
 
 Repeat for several packages. Without a version, writes `*`.
 """#

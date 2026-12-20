@@ -49,6 +49,16 @@ pub(in super::super) fn supported(prefix: &Path) -> bool {
 
 #[cfg(nix_store)]
 pub(super) fn candidate(root: &Path, id: &str, logical: &str, cache: &Runtime) -> Result<Prefix> {
+    candidate_with_lease(root, id, logical, &cache.lease)
+}
+
+#[cfg(nix_store)]
+pub(in super::super) fn candidate_with_lease(
+    root: &Path,
+    id: &str,
+    logical: &str,
+    lease: &std::sync::Arc<super::Lease>,
+) -> Result<Prefix> {
     use std::fs::{self, File};
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -82,6 +92,6 @@ pub(super) fn candidate(root: &Path, id: &str, logical: &str, cache: &Runtime) -
     Ok(Prefix {
         path,
         retained: true,
-        lease: Arc::clone(&cache.lease),
+        lease: Arc::clone(lease),
     })
 }

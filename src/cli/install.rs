@@ -278,11 +278,7 @@ impl Install {
                     let files = union
                         .as_ref()
                         .map_or(&config.config_files, |u| &u.config_files);
-                    for path in files.keys() {
-                        if !inputs.contains_key(path) {
-                            inputs.insert(path.clone(), super::lock::read_optional_file(path)?);
-                        }
-                    }
+                    super::lock::snapshot_config_files(files, &mut inputs)?;
                 }
                 let plan = crate::packages::Plan::prepare_before(
                     &config,

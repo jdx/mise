@@ -203,7 +203,7 @@ retries = { backoff = "fixed", count = 2, delay = "3s" }
 # Configuring CMake after replaying signed package groups exceeded all
 # three 2s attempts on a shared Mac mini in run 50201243333.
 [[profile.ci-self-hosted-mac.overrides]]
-filter = 'test(=packages::nix::tests::signed_group_replay_and_private_discovery)'
+filter = 'test(=packages::nix::tests::private_discovery_checks_every_output_and_task_paths)'
 slow-timeout = { period = "2s", terminate-after = 5 }
 
 # Each Nix package recovery case installs the signed fixture group, then

@@ -6,7 +6,6 @@ description: "[experimental] Resolve a package, app or development shell to its 
 # `mise nix eval`
 
 - **Usage:** `mise nix eval [FLAGS] [FLAKE]`
-- **Effect:** read-only
 - **Source code:** [`src/cli/nix/eval.rs`](https://github.com/jdx/mise/blob/main/src/cli/nix/eval.rs)
 
 [experimental] Resolve a package, app or development shell to its Nix store paths

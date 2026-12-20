@@ -71,11 +71,11 @@ use eyre::Result;
         help = "Run the reviewed ci hook first on Linux"
     ),
     example(
-        "mise nix dev --no-build -- cargo test",
+        "mise nix dev --snapshot --no-build -- cargo test",
         help = "Use only inputs from the signed cache"
     ),
     example(
-        "mise nix dev --public-go-module github.com/pkg/errors@v0.9.1 -- go build",
+        "mise nix dev --snapshot --public-go-module github.com/pkg/errors@v0.9.1 -- go build",
         help = "Allow one reviewed public Go module download"
     )
 )]

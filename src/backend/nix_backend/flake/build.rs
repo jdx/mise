@@ -269,24 +269,17 @@ pub(super) fn stage<R: Read>(
             no_local_builds_reason()
         )
     })?;
-    let report = policy.realize(
-        prepared.expect("local policy checked above"),
-        root,
-        client,
-        &dir,
-        offline,
-        (fetch, go::get),
-    )?;
-    let mut dir = dir;
-    let path = match purpose {
-        output::Purpose::Run(app) => app.path(&report, &dir.path.join("r"))?,
-        output::Purpose::Build(_) => {
-            let selected = output::selected(&report, logical)?;
-            dir.retain(logical)?;
-            selected
+    let prepared = prepared.expect("local policy checked above");
+    match purpose {
+        output::Purpose::Run(app) => {
+            let report = policy.realize(prepared, root, client, &dir, offline, (fetch, go::get))?;
+            let path = app.path(&report, &dir.path.join("r"))?;
+            Ok((dir, path))
         }
-    };
-    Ok((dir, path))
+        output::Purpose::Build(_) => {
+            policy.realize_build(prepared, root, client, dir, offline, (fetch, go::get))
+        }
+    }
 }
 
 #[cfg(test)]

@@ -201,8 +201,17 @@ fn supervise_with_ttou_blocked(
                 } else {
                     let _ = rustix::process::kill_process(pid, rustix::process::Signal::CONT);
                 }
-            } else if let Some(signal) = rustix::process::Signal::from_named_raw(signal) {
-                let _ = rustix::process::kill_process(pid, signal);
+            } else if let Some(sig) = rustix::process::Signal::from_named_raw(signal) {
+                if foreground {
+                    // The command runs in its own process group; forward to
+                    // the whole group so worker processes receive termination.
+                    let _ = rustix::process::kill_process_group(pid, sig);
+                } else if !matches!(signal, SIGINT | SIGQUIT | SIGTSTP) || !is_foreground_tty() {
+                    // In a shared process group on a foreground terminal,
+                    // terminal-generated SIGINT/SIGQUIT/SIGTSTP already hit
+                    // the command; only forward when mise alone received it.
+                    let _ = rustix::process::kill_process(pid, sig);
+                }
             }
         }
     });
@@ -218,6 +227,24 @@ fn supervise_with_ttou_blocked(
     }
     waited?;
     Ok(Ok(status?))
+}
+
+/// Whether mise's process group currently owns a controlling terminal, even
+/// when stdin itself was redirected.
+#[cfg(nix_store)]
+fn is_foreground_tty() -> bool {
+    let pgrp = rustix::process::getpgrp();
+    let stdout = std::io::stdout();
+    if rustix::termios::isatty(&stdout) && rustix::termios::tcgetpgrp(&stdout).ok() == Some(pgrp) {
+        return true;
+    }
+    let stderr = std::io::stderr();
+    if rustix::termios::isatty(&stderr) && rustix::termios::tcgetpgrp(&stderr).ok() == Some(pgrp) {
+        return true;
+    }
+    std::fs::File::open("/dev/tty")
+        .ok()
+        .is_some_and(|tty| rustix::termios::tcgetpgrp(&tty).ok() == Some(pgrp))
 }
 
 /// The terminal on mise's stdin, if any.

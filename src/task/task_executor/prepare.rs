@@ -279,10 +279,7 @@ impl TaskExecutor {
         // task set itself, but must undo our additions to those paths.
         // A nested mise cannot compose an explicit flake shell again, so it
         // inherits the shell's values rather than undoing them.
-        let mut pristine = match &self.context_builder.flake {
-            Some(layer) => std::borrow::Cow::Owned(layer.over(&crate::env::PRISTINE_ENV)?),
-            None => std::borrow::Cow::Borrowed(&*crate::env::PRISTINE_ENV),
-        };
+        let mut pristine = std::borrow::Cow::Borrowed(&*crate::env::PRISTINE_ENV);
         for (key, value) in crate::packages::activation::paths_for_child(
             package_environment,
             &mut env,
@@ -291,21 +288,22 @@ impl TaskExecutor {
             if nested_mise_diff_exclude_keys.contains(&key)
                 && let Some(original) = env.get(&key)
             {
-                // The diff stores originals in plaintext. Leave a redacted
-                // task path untouched so nested commands still inherit it.
-                if config.redact(original) != *original {
-                    continue;
+                // The diff stores originals in plaintext. Keep a redacted
+                // task path out of __MISE_DIFF while still applying package paths.
+                if config.redact(original) == *original {
+                    nested_mise_diff_exclude_keys.remove(&key);
+                    pristine.to_mut().insert(key.clone(), original.clone());
                 }
-                nested_mise_diff_exclude_keys.remove(&key);
-                pristine.to_mut().insert(key.clone(), original.clone());
             }
             mise_env_keys.insert(key.clone());
             env.insert(key, value);
         }
         // An explicit flake shell goes above the task's own environment and
-        // the package paths composed for it.
+        // the package paths composed for it. Apply the same precedence to the
+        // diff baseline so nested mise inherits explicit flake values.
         if let Some(layer) = &self.context_builder.flake {
             layer.apply(&mut env, &mut env_remove)?;
+            pristine = std::borrow::Cow::Owned(layer.over(&pristine)?);
         }
         let env_for_diff = self.env_for_nested_mise_diff(&env, &nested_mise_diff_exclude_keys);
         if let Ok(serialized) = EnvDiff::from_final_env(&pristine, &env_for_diff).serialize() {

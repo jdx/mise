@@ -421,7 +421,11 @@ fn list_task_include_files(
 
 /// Inspect only local files selected by discovery, without rendering any tasks.
 pub(crate) fn local_task_packages_for_dir(dir: &Path, files: &ConfigMap) -> Result<bool> {
-    let (roots, bounds) = task_includes_and_bounds_for_dir(dir, files)?;
+    let (mut roots, bounds) = task_includes_and_bounds_for_dir(dir, files)?;
+    let global_tasks = dirs::CONFIG.join("tasks");
+    if dir == env::MISE_GLOBAL_CONFIG_ROOT.as_path() && !roots.contains(&global_tasks) {
+        roots.push(global_tasks);
+    }
     let excludes = task_excludes_for_dir(dir, files)?;
     for root in roots {
         for path in list_task_include_files(

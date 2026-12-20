@@ -159,6 +159,124 @@ impl Entry {
         gc::sync_dir(parent)?;
         Ok(())
     }
+
+    fn build_pin_path(&self) -> PathBuf {
+        let mut name = self.pin.file_name().unwrap().to_os_string();
+        name.push(".build");
+        self.pin.with_file_name(name)
+    }
+
+    /// Read the pinned retained build prefix ID and tree digest for this local
+    /// build, if one was published.
+    pub(super) fn retained_build(&self) -> Result<Option<(String, [u8; 32])>> {
+        let path = self.build_pin_path();
+        let mut file = match File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(&path)
+        {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file()
+                && meta.nlink() == 1
+                && meta.uid() == nix::unistd::geteuid().as_raw()
+                && meta.mode() & 0o077 == 0
+                && meta.len() == (roots::ID_LEN + 32) as u64,
+            "invalid local Nix build prefix pin"
+        );
+        let mut id = [0; roots::ID_LEN];
+        let mut digest = [0; 32];
+        file.read_exact(&mut id)?;
+        file.read_exact(&mut digest)?;
+        ensure!(
+            id.iter().all(u8::is_ascii_alphanumeric),
+            "invalid local Nix build prefix reservation"
+        );
+        Ok(Some((String::from_utf8(id.to_vec())?, digest)))
+    }
+
+    /// Atomically record the retained build prefix ID and verified tree digest
+    /// so repeated local builds/replays reuse it instead of exhausting prefixes.
+    pub(super) fn publish_retained_build(&self, id: &str, digest: [u8; 32]) -> Result<()> {
+        ensure!(
+            id.len() == roots::ID_LEN && id.bytes().all(|b| b.is_ascii_alphanumeric()),
+            "invalid local Nix build prefix reservation"
+        );
+        let parent = self.pin.parent().unwrap();
+        let mut pending = tempfile::NamedTempFile::new_in(parent)?;
+        fs::set_permissions(pending.path(), fs::Permissions::from_mode(0o600))?;
+        pending.write_all(id.as_bytes())?;
+        pending.write_all(&digest)?;
+        pending.as_file().sync_all()?;
+        pending.persist(self.build_pin_path())?;
+        gc::sync_dir(parent)?;
+        Ok(())
+    }
+}
+
+/// Deterministic SHA-256 digest of a relocated build prefix tree (`<id>/r`),
+/// hashing relative paths, file types, modes, symlink targets, and file bytes
+/// without following symlinks.
+pub(super) fn hash_prefix_tree(root: &Path) -> Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+
+    fn walk(base: &Path, dir: &Path, hasher: &mut Sha256) -> Result<()> {
+        let mut entries = fs::read_dir(dir)?
+            .map(|e| e.map(|e| e.file_name()))
+            .collect::<io::Result<Vec<_>>>()?;
+        entries.sort();
+        for name in entries {
+            let path = dir.join(&name);
+            let rel = path.strip_prefix(base)?;
+            let meta = fs::symlink_metadata(&path)?;
+            let ft = meta.file_type();
+            hasher.update(rel.as_os_str().as_encoded_bytes());
+            hasher.update([0]);
+            if ft.is_dir() {
+                hasher.update(b"D");
+                hasher.update((meta.mode() & 0o7777).to_le_bytes());
+                walk(base, &path, hasher)?;
+            } else if ft.is_symlink() {
+                hasher.update(b"L");
+                let target = fs::read_link(&path)?;
+                let target_bytes = target.as_os_str().as_encoded_bytes();
+                hasher.update((target_bytes.len() as u64).to_le_bytes());
+                hasher.update(target_bytes);
+            } else if ft.is_file() {
+                hasher.update(b"F");
+                hasher.update((meta.mode() & 0o7777).to_le_bytes());
+                let mut file = File::options()
+                    .read(true)
+                    .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+                    .open(&path)?;
+                let mut buf = [0u8; 16 * 1024];
+                let mut total = 0u64;
+                loop {
+                    let n = file.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    total += n as u64;
+                    hasher.update(&buf[..n]);
+                }
+                hasher.update(total.to_le_bytes());
+            } else {
+                eyre::bail!(
+                    "unexpected non-regular entry in retained build prefix at {}",
+                    path.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"mise-local-build-tree-v1\0");
+    walk(root, root, &mut hasher)?;
+    Ok(hasher.finalize().into())
 }
 
 #[cfg(test)]
@@ -206,6 +324,21 @@ mod tests {
         fs::set_permissions(&pin, fs::Permissions::from_mode(0o600))?;
         assert!(Entry::pinned(&data, digest)?);
         assert!(!Entry::pinned(&data, [8; 32])?);
+        Ok(())
+    }
+
+    #[test]
+    fn hash_prefix_tree_detects_modifications() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let r = dir.path().join("r");
+        fs::create_dir_all(r.join("pkg/bin"))?;
+        fs::write(r.join("pkg/bin/hello"), b"v1")?;
+        let d1 = hash_prefix_tree(&r)?;
+        let d2 = hash_prefix_tree(&r)?;
+        assert_eq!(d1, d2);
+        fs::write(r.join("pkg/bin/hello"), b"v2")?;
+        let d3 = hash_prefix_tree(&r)?;
+        assert_ne!(d1, d3);
         Ok(())
     }
 }

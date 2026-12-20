@@ -794,6 +794,9 @@ Run the Model Context Protocol server over stdin/stdout
 \fBnix store\fR
 [experimental] Clean up and repair mise's Nix store, or set up /nix/store
 .TP
+\fBnix store forget\-receipt\fR
+[experimental] Forget a cached Nix flake receipt
+.TP
 \fBnix store gc\fR
 [experimental] Reclaim unreferenced signed objects in mise\-managed Nix stores
 .TP
@@ -9153,13 +9156,13 @@ mise nix dev \-\-shell\-hook '.#ci' \-\- cc \-\-version
 Use only inputs from the signed cache
 .PP
 .RS 4
-mise nix dev \-\-no\-build \-\- cargo test
+mise nix dev \-\-snapshot \-\-no\-build \-\- cargo test
 .RE
 .PP
 Allow one reviewed public Go module download
 .PP
 .RS 4
-mise nix dev \-\-public\-go\-module github.com/pkg/errors@v0.9.1 \-\- go build
+mise nix dev \-\-snapshot \-\-public\-go\-module github.com/pkg/errors@v0.9.1 \-\- go build
 .RE
 .SH "MISE NIX EVAL"
 [experimental] Resolve a package, app or development shell to its Nix store paths
@@ -9307,6 +9310,27 @@ mise nix run '.#demo' \-\- \-\-version
 .TP
 \fB\-h, \-\-help\fR
 Print help
+.SH "MISE NIX STORE FORGET-RECEIPT"
+[experimental] Forget a cached Nix flake receipt
+
+When a signed flake receipt fails verification, mise leaves the receipt
+unchanged and refuses to fall back automatically. Run this command with
+the selection from the error (`shell:/nix/store/...drv`,
+`output:/nix/store/...`, or `/nix/store/...`) so the next run can
+substitute and record a fresh receipt.
+.PP
+\fBUsage:\fR mise nix store forget\-receipt [OPTIONS] <SELECTION>
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBArguments:\fR
+.PP
+.TP
+\fB<SELECTION>\fR
+The receipt selection (`shell:<drv>`, `output:<path>`, or `/nix/store/...`)
 .SH "MISE NIX STORE GC"
 [experimental] Reclaim unreferenced signed objects in mise\-managed Nix stores
 
@@ -9344,7 +9368,7 @@ Tool installs hard\-link files that relocation left unchanged from mise's
 Nix store, so editing an installed file can change the store object too.
 mise then refuses the object and names this command. It moves the
 damaged object out of the store and lists the installs that still share
-its files. Reinstall those with `mise install \-\-force`. The list is kept
+its files. Reinstall each with `mise install \-\-force <tool>@<version>`. The list is kept
 in the store's runtime/repairs directory, and running the command again
 prints it, until you remove that file.
 
@@ -12902,7 +12926,7 @@ Run the task in a specific shell
 Do not print the command or its output
 .TP
 \fB\-\-packages\fR \fI<PACKAGE@VERSION>\fR
-Native package for a TOML task, such as sqlite or conda:openssl@>=3
+Native package for a TOML task, such as sqlite or 'conda:openssl@>=3'
 
 Repeat for several packages. Without a version, writes `*`.
 .TP
@@ -13485,7 +13509,7 @@ Run the task in a specific shell
 Do not print the command or its output
 .TP
 \fB\-\-packages\fR \fI<PACKAGE@VERSION>\fR
-Native package for a TOML task, such as sqlite or conda:openssl@>=3
+Native package for a TOML task, such as sqlite or 'conda:openssl@>=3'
 
 Repeat for several packages. Without a version, writes `*`.
 .TP

@@ -111,13 +111,13 @@ mise nix dev --shell-hook '.#ci' -- cc --version
 Use only inputs from the signed cache
 
 ```
-mise nix dev --no-build -- cargo test
+mise nix dev --snapshot --no-build -- cargo test
 ```
 
 Allow one reviewed public Go module download
 
 ```
-mise nix dev --public-go-module github.com/pkg/errors@v0.9.1 -- go build
+mise nix dev --snapshot --public-go-module github.com/pkg/errors@v0.9.1 -- go build
 ```
 
 <!-- generated reference navigation -->

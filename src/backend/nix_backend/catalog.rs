@@ -70,7 +70,7 @@ pub(super) struct CatalogVersions {
 
 fn target(name: &str, platform: &str) -> Result<(&'static str, &'static str)> {
     match platform {
-        "linux-x64" => Ok(("linux-x64", "x86_64-linux")),
+        "linux-x64" | "linux-x64-musl" => Ok(("linux-x64", "x86_64-linux")),
         "macos-arm64" => Ok(("macos-arm64", "aarch64-darwin")),
         _ => Err(unsupported(name, platform)),
     }

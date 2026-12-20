@@ -782,6 +782,35 @@ pub(super) fn read_optional_file(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// Capture config file bytes into `inputs` and verify they still match the
+/// content hash parsed into `Config`, so concurrent edits between config load
+/// and snapshot capture cannot publish stale package roots.
+pub(super) fn snapshot_config_files(
+    files: &ConfigMap,
+    inputs: &mut BTreeMap<PathBuf, Option<Vec<u8>>>,
+) -> Result<()> {
+    for (path, cf) in files {
+        let bytes = match inputs.get(path) {
+            Some(existing) => existing.as_deref(),
+            None => {
+                let read = read_optional_file(path)?;
+                inputs.insert(path.clone(), read);
+                inputs.get(path).and_then(|v| v.as_deref())
+            }
+        };
+        if let Some(loaded) = cf.loaded_hash() {
+            let current = bytes.map(crate::install_layout::snapshots::bytes_hash_of);
+            if current.as_deref() != Some(loaded.as_str()) {
+                bail!(
+                    "{} changed after config was loaded. Retry the command",
+                    crate::file::display_path(path)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Inputs shared by every phase of a lock run.
 struct LockSetup<'a> {
     installed: Option<&'a [crate::toolset::ToolVersion]>,
@@ -1183,10 +1212,8 @@ impl Lock {
 
         // Snapshot task files and all contributing configs before resolving
         // packages, then recheck these same bytes under the publication locks.
-        let mut config_snapshots = effective_config_files
-            .keys()
-            .map(|path| Ok((path.clone(), read_optional_file(path)?)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
+        let mut config_snapshots = BTreeMap::new();
+        snapshot_config_files(effective_config_files, &mut config_snapshots)?;
         snapshot_task_files(&tasks, &mut config_snapshots)?;
         let (packages, native_problem) = if installed.is_none() {
             match self.native_packages(&config, &mut config_snapshots).await {

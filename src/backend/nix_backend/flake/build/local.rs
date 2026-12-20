@@ -4,10 +4,9 @@ use super::go;
 use super::{Local, output};
 use eyre::{Result, WrapErr, ensure, eyre};
 use jdix_lib::nix::{Client, Report};
-#[cfg(target_os = "linux")]
-use jdix_nix_build::BuildError;
 use jdix_nix_build::{
-    BuildDirs, LocalPackage, PlanOptions, ResolvedInstallable, SandboxCheck, check_sandbox,
+    BuildDirs, BuildError, LocalPackage, PlanOptions, ResolvedInstallable, SandboxCheck,
+    check_sandbox,
 };
 use sha2::{Digest, Sha256};
 use std::io::{self, Read};
@@ -116,6 +115,86 @@ impl Local<'_> {
         )
     }
 
+    pub(super) fn realize_build<R: Read, M: Read>(
+        self,
+        selection: Prepared<'_>,
+        root: &Path,
+        client: &Client,
+        mut dir: output::Prefix,
+        offline: bool,
+        transport: (
+            impl FnMut(&str) -> io::Result<R>,
+            impl FnMut(&str) -> io::Result<M>,
+        ),
+    ) -> Result<(output::Prefix, std::path::PathBuf)> {
+        let logical = &selection.resolved.closure.outputs()[selection.name];
+        let entry = self.entry(root, (selection.resolved, selection.name), offline)?;
+        if entry.existing()?.is_some()
+            && let Some((id, expected_digest)) = entry.retained_build()?
+        {
+            match output::retained::candidate_with_lease(root, &id, logical, &dir.lease) {
+                Ok(reused) => {
+                    let prefix = reused.path.join("r");
+                    let actual_digest = super::super::generation::hash_prefix_tree(&prefix)?;
+                    ensure!(
+                        actual_digest == expected_digest,
+                        "retained local Nix build prefix {} was modified",
+                        reused.path.display()
+                    );
+                    let store_name = logical
+                        .strip_prefix("/nix/store/")
+                        .ok_or_else(|| eyre!("invalid Nix store path {logical}"))?;
+                    let selected = prefix.join(store_name);
+                    ensure!(
+                        selected.symlink_metadata().is_ok(),
+                        "retained local Nix build output {} is missing",
+                        selected.display()
+                    );
+                    return Ok((reused, selected));
+                }
+                Err(err)
+                    if err
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+                {
+                    // Retained prefix was removed externally; relocate fresh below.
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let lease = std::sync::Arc::clone(&dir.lease);
+        let prefix = dir.path.join("r");
+        let report = self.with_package_entry(
+            (entry, &lease),
+            selection,
+            client,
+            offline,
+            transport,
+            |entry, package| {
+                let report = package.relocate(&prefix, &prefix)?;
+                ensure!(
+                    report
+                        .relocation
+                        .objects
+                        .first()
+                        .is_some_and(|o| &o.source.store_path == logical),
+                    "unexpected local build output"
+                );
+                let selected = output::selected(&report.relocation, logical)?;
+                dir.retain(logical)?;
+                let digest = super::super::generation::hash_prefix_tree(&prefix)?;
+                let id = dir
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(|| eyre!("invalid flake build prefix name"))?;
+                entry.publish_retained_build(id, digest)?;
+                Ok(selected)
+            },
+        )?;
+        Ok((dir, report))
+    }
+
     // Validate the requested use before publishing the independent pin.
     // The entry lock never escapes to an app invocation.
     pub(super) fn with_package<R: Read, M: Read, T>(
@@ -124,11 +203,34 @@ impl Local<'_> {
         (root, lease): (&Path, &Lease),
         client: &Client,
         offline: bool,
-        (mut fetch, mut modules): (
+        transport: (
             impl FnMut(&str) -> io::Result<R>,
             impl FnMut(&str) -> io::Result<M>,
         ),
         select: impl FnOnce(LocalPackage) -> Result<T>,
+    ) -> Result<T> {
+        let entry = self.entry(root, (selection.resolved, selection.name), offline)?;
+        self.with_package_entry(
+            (entry, lease),
+            selection,
+            client,
+            offline,
+            transport,
+            |_, package| select(package),
+        )
+    }
+
+    fn with_package_entry<R: Read, M: Read, T>(
+        self,
+        (entry, lease): (Entry, &Lease),
+        selection: Prepared<'_>,
+        client: &Client,
+        offline: bool,
+        (mut fetch, mut modules): (
+            impl FnMut(&str) -> io::Result<R>,
+            impl FnMut(&str) -> io::Result<M>,
+        ),
+        select: impl FnOnce(&Entry, LocalPackage) -> Result<T>,
     ) -> Result<T> {
         let Prepared {
             resolved,
@@ -137,13 +239,12 @@ impl Local<'_> {
             mut vendor,
         } = selection;
         let closure = &resolved.closure;
-        let entry = self.entry(root, (resolved, name), offline)?;
 
         if let Some((receipt, store, builds)) = entry.existing()? {
             #[cfg(target_os = "linux")]
             if let Some(v) = &vendor {
                 let dirs = (store.as_path(), builds.as_path());
-                return select(v.request.restore_package(&receipt, client, dirs)?);
+                return select(&entry, v.request.restore_package(&receipt, client, dirs)?);
             }
             let package = receipt.restore_package(
                 self.snapshot,
@@ -153,7 +254,7 @@ impl Local<'_> {
                 BuildDirs::new(&store, &builds),
                 self.plan_options(),
             )?;
-            return select(package);
+            return select(&entry, package);
         }
         ensure!(!offline, OFFLINE_MISS);
         ensure!(
@@ -208,16 +309,7 @@ impl Local<'_> {
                 );
                 // Cache/proxy work is synchronous and outside the child lifetime.
                 // A wait I/O failure, on the other hand, is ambiguous.
-                if matches!(
-                    &plan,
-                    Ok(_)
-                        | Err(BuildError::Fetch { .. }
-                            | BuildError::Cache(_)
-                            | BuildError::Invalid(_)
-                            | BuildError::Unsupported(_)
-                            | BuildError::Failed(_)
-                            | BuildError::Fixed { .. })
-                ) {
+                if plan.is_ok() || plan.as_ref().is_err_and(confirms_stopped) {
                     running.finish()?;
                     work.disable_cleanup(false);
                 }
@@ -245,14 +337,31 @@ impl Local<'_> {
         let vendored = vendor.is_some();
         #[cfg(not(target_os = "linux"))]
         let vendored = false;
-        let (package, receipt) = recorded.realize_trusted_with_downloads(go::upstream(
+        let realized = recorded.realize_trusted_with_downloads(go::upstream(
             self.go.filter(|_| !vendored),
             &mut modules,
             super::super::runtime::download,
-        ))?;
-        running.finish()?;
-        let result = select(package)?;
+        ));
+        if realized.is_ok() || realized.as_ref().is_err_and(confirms_stopped) {
+            running.finish()?;
+        }
+        let (package, receipt) = realized?;
+        let result = select(&entry, package)?;
         entry.publish(&work, &receipt)?;
         Ok(result)
     }
+}
+
+/// Failures that confirm execution has stopped, so the running marker can be
+/// cleared. Wait/IO failures remain ambiguous and keep the marker.
+fn confirms_stopped(err: &BuildError) -> bool {
+    matches!(
+        err,
+        BuildError::Fetch { .. }
+            | BuildError::Cache(_)
+            | BuildError::Invalid(_)
+            | BuildError::Unsupported(_)
+            | BuildError::Failed(_)
+            | BuildError::Fixed { .. }
+    )
 }

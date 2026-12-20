@@ -131,7 +131,7 @@ impl Env {
         // Pre-compute final_env when needed by --redacted or --dotenv to
         // avoid calling it twice. final_env includes the tools-only pass
         // whose redactions are not in config.env_results().
-        let final_env = if self.redacted || self.dotenv {
+        let final_env = if self.redacted || (self.dotenv && ts.flake.is_none()) {
             Some(ts.final_env(&config).await?)
         } else {
             None
@@ -167,7 +167,12 @@ impl Env {
         } else if self.json_extended {
             self.output_extended_json(&config, ts, &redacted_keys).await
         } else if self.dotenv {
-            self.output_dotenv(final_env.unwrap().0, &redacted_keys)
+            let env = if ts.flake.is_some() {
+                ts.env_with_path(&config).await?
+            } else {
+                final_env.unwrap().0
+            };
+            self.output_dotenv(env, &redacted_keys)
         } else if self.values {
             self.output_values(&config, ts, &redacted_keys).await
         } else {

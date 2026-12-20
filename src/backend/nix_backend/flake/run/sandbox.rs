@@ -263,6 +263,16 @@ fn interrupt(monitor: u32, delivery: &mut Delivery, deadline: Instant) -> bool {
         return false;
     };
 
+    let Some(tick) = boot_tick() else {
+        return false;
+    };
+    // Rescan after reading `tick` and before pinning `app`/`init` (which
+    // consumes two of the three reserved descriptors) so commands started in
+    // the same tick after the initial scan are in `earlier`, while commands
+    // spawned by a cleanup trap afterwards remain excluded.
+    let Some(snapshot) = self::processes(deadline) else {
+        return false;
+    };
     // Keep both pins to confirm exit. A shell may defer its trap until a
     // synchronous command exits, so its commands are signalled next.
     let Some(app_fd) = app.pin() else {
@@ -274,19 +284,15 @@ fn interrupt(monitor: u32, delivery: &mut Delivery, deadline: Instant) -> bool {
     let mut sent = Sent {
         init: *init,
         app: *app,
-        tick: 0,
+        tick,
         earlier: HashSet::new(),
         delivered: HashSet::new(),
     };
-    sent.earlier = processes
+    sent.earlier = snapshot
         .iter()
         .filter(|p| sent.member(p))
         .map(|p| p.key())
         .collect();
-    let Some(tick) = boot_tick() else {
-        return false;
-    };
-    sent.tick = tick;
     // Revalidate the chain back to the unreaped monitor. Signal only
     // pinned processes, never a numeric group.
     if Process::read(app.pid).as_ref() != Some(app)

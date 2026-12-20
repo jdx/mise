@@ -1024,15 +1024,26 @@ impl CondaBackend {
             })
         };
         let private = Self::private_archive_path(dest, private_dir);
+        let take_within_limit = |source: &Path, hard_link: bool| -> bool {
+            if !within_limit(source)
+                || !Self::take_verified_copy(source, &private, checksum, hard_link)
+            {
+                return false;
+            }
+            if !within_limit(&private) {
+                let _ = file::remove_all(&private);
+                return false;
+            }
+            true
+        };
         // Every cache write here replaces the file, so a hard link keeps the
         // checked bytes.
-        if within_limit(dest) && Self::take_verified_copy(dest, &private, checksum, true) {
+        if take_within_limit(dest, true) {
             return Ok(private);
         }
         // An older mise may write its flat archive in place, so it is copied.
         if let Some(flat) = Self::flat_cached_archive_path(dest)
-            && within_limit(&flat)
-            && Self::take_verified_copy(&flat, &private, checksum, false)
+            && take_within_limit(&flat, false)
         {
             Self::cache_archive(&private, dest);
             return Ok(private);

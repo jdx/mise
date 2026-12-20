@@ -3396,20 +3396,42 @@ impl Lockfile {
     }
 
     pub fn read<P: AsRef<Path>>(path: P) -> Result<Self> {
+        Ok(Self::read_if_present(path)?.unwrap_or_default())
+    }
+
+    fn read_if_present<P: AsRef<Path>>(path: P) -> Result<Option<Self>> {
         let path = path.as_ref();
         // A lockfile name that is a pipe or links to a device is not a
         // lockfile, and reading one whole would never end.
-        if !path.is_file() {
-            return Ok(Lockfile::default());
+        match fs::metadata(path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Ok(Some(Lockfile::default())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
         }
         trace!("reading lockfile {}", path.display_user());
         // Sidecars belong to the lockfile target, including when only the
         // lockfile (and not its sidecar files) has been symlinked elsewhere.
-        let target = path
+        let target = match path
             .is_symlink()
             .then(|| fs::canonicalize(path))
-            .transpose()?;
-        Self::read_from(path, target.as_deref().unwrap_or(path))
+            .transpose()
+        {
+            Ok(target) => target,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        match Self::read_from(path, target.as_deref().unwrap_or(path)) {
+            Ok(lockfile) => Ok(Some(lockfile)),
+            Err(err)
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn read_from(link: &Path, path: &Path) -> Result<Self> {
@@ -8818,8 +8840,12 @@ pub(crate) fn read_lockfile_with_task_view(
     path: &Path,
     activation_project: Option<&str>,
 ) -> Result<Lockfile> {
-    let read = |source: &Path| -> Result<Lockfile> {
-        let mut lockfile = Lockfile::read(source)?;
+    let read = |source: &Path, must_exist: bool| -> Result<Option<Lockfile>> {
+        let mut lockfile = match Lockfile::read_if_present(source)? {
+            Some(lockfile) => lockfile,
+            None if must_exist => return Ok(None),
+            None => Lockfile::default(),
+        };
         if !lockfile_is_trusted(config, source) {
             // Only the in-memory view of a non-shared local lock is
             // host-specific. Publication reopens the complete file.
@@ -8850,10 +8876,11 @@ pub(crate) fn read_lockfile_with_task_view(
                 lockfile.native_packages = native;
             }
         }
-        Ok(lockfile)
+        Ok(Some(lockfile))
     };
     // Publication and rollback both move sources. A partial refresh can
-    // miss a restored child, so retry the entire view on a membership change.
+    // miss a restored child, so retry the entire view on a membership change
+    // or if a source disappears while being read.
     let sources = || -> Result<Vec<PathBuf>> {
         let mut paths = Vec::new();
         for (source, target) in monorepo_lockfile_migration_paths(config) {
@@ -8865,13 +8892,20 @@ pub(crate) fn read_lockfile_with_task_view(
     };
     let mut before = sources()?;
     for _ in 0..3 {
-        let mut lockfile = read(path)?;
-        let children = before
-            .iter()
-            .map(|source| read(source))
-            .collect::<Result<Vec<_>>>()?;
+        let mut lockfile = read(path, false)?.unwrap_or_default();
+        let mut children = Vec::with_capacity(before.len());
+        let mut source_vanished = false;
+        for source in &before {
+            match read(source, true)? {
+                Some(child) => children.push(child),
+                None => {
+                    source_vanished = true;
+                    break;
+                }
+            }
+        }
         let after = sources()?;
-        if before == after {
+        if !source_vanished && before == after {
             for (source, child) in before.iter().zip(children) {
                 merge_legacy_lockfile(&mut lockfile, child, source, config)?;
             }

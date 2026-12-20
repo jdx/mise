@@ -25,7 +25,7 @@ const REOPEN: &str = "  then: reopen /nix/store, which an unfinished teardown cl
 pub(super) struct Setup {
     /// Print the plan without changing anything
     #[usage(long)]
-    dry_run: bool,
+    pub(super) dry_run: bool,
 }
 
 impl Setup {
@@ -95,7 +95,7 @@ impl Setup {
 pub(super) struct Teardown {
     /// Print the plan without changing anything
     #[usage(long)]
-    dry_run: bool,
+    pub(super) dry_run: bool,
 }
 
 impl Teardown {
@@ -159,12 +159,17 @@ impl Status {
         let enabled = Settings::get().nix.system_store;
         println!("{status}");
         println!("{SETTING} = {enabled}");
-        match (enabled, status.is_healthy()) {
-            (true, false) => warn!(
+        let closed = crate::backend::nix_flake::system_store_closed()?;
+        match (enabled, status.is_healthy(), closed) {
+            (true, false, _) | (true, _, true) => warn!(
                 "{SETTING} is on but the store is not usable, so Nix commands fail. \
                  Run `mise nix store setup` to finish it, or `mise settings unset {SETTING}`"
             ),
-            (false, true) => {
+            (false, true, true) => info!(
+                "the store is closed by an unfinished teardown. \
+                 Run `mise nix store setup` to reopen it, or `mise nix store teardown` to finish removing it"
+            ),
+            (false, true, false) => {
                 info!(
                     "the store is set up but unused. Run `mise settings set {SETTING} true` to use it"
                 )

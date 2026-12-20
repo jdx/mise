@@ -199,7 +199,7 @@ fn remove_dir_all_restoring_owner_access(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn restore_owner_access(path: &Path) -> Result<()> {
+pub fn restore_owner_access(path: &Path) -> Result<()> {
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),

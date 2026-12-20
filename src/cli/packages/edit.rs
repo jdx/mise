@@ -66,11 +66,7 @@ impl Edit {
             None => None,
         };
         let config = owner.as_deref().unwrap_or(config);
-        for path in config.config_files.keys() {
-            if !inputs.contains_key(path) {
-                inputs.insert(path.clone(), crate::cli::lock::read_optional_file(path)?);
-            }
-        }
+        crate::cli::lock::snapshot_config_files(&config.config_files, inputs)?;
         snapshot_task_declarations(task.as_deref().into_iter(), inputs)?;
         if action == Action::Upgrade {
             if let Some(task) = task.as_deref() {

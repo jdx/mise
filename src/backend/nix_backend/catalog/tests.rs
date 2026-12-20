@@ -219,7 +219,7 @@ fn latest_requires_a_preferred_tool_output() -> Result<()> {
 
 #[test]
 fn signed_rows_are_bound_to_their_tool_and_platform() -> Result<()> {
-    for platform in ["linux-x64", "macos-arm64"] {
+    for platform in ["linux-x64", "linux-x64-musl", "macos-arm64"] {
         let selected = Output::lookup("jq", platform)?;
         let record = selected.indexed();
         assert_eq!(selected.version(), "test");
