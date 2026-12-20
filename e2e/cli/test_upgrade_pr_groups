@@ -619,6 +619,22 @@ fixed_tip=$(git -C "$REMOTE" rev-parse mise/upgrade-fix)
 # Nothing new: the branch keeps its fixup, and the pull request is untouched.
 assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --group fix 2>&1" "mise/upgrade-fix already has this update, with 1 fixup commit on top"
 assert "git -C \"$REMOTE\" rev-parse mise/upgrade-fix" "$fixed_tip"
+# So does a pull request whose description someone rewrote without mise's
+# marker.
+set_body() { # <pull request number> <body file>
+  python3 - "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/pulls/$1" "$2" <<'BODY'
+import json, sys, urllib.request
+body = open(sys.argv[2]).read()
+req = urllib.request.Request(sys.argv[1], json.dumps({"body": body}).encode(), method="PATCH")
+urllib.request.urlopen(req)
+BODY
+}
+curl -fsS "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/pulls/${fix_pull##*/}" | jq -r .body >../fix_body
+echo "Rewritten by hand" >../hand_body
+set_body "${fix_pull##*/}" ../hand_body
+assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --group fix 2>&1" "already has this update"
+assert "git -C \"$REMOTE\" rev-parse mise/upgrade-fix" "$fixed_tip"
+set_body "${fix_pull##*/}" ../fix_body
 # A new update replaces it.
 assert_contains "FIX_TO=v3 mise upgrade --pr --group fix" "$fix_pull"
 assert "git -C \"$REMOTE\" show mise/upgrade-fix:fix.lock" "v3"

@@ -1348,17 +1348,16 @@ where
     // the same files, with the same contents, from a base that has not
     // changed any file a commit on the branch changed. A new update, or a
     // base that changed one of those files, rebuilds the branch without them,
-    // and so does a ticked rebase box.
+    // and so does a ticked rebase box. So does a branch with no open pull
+    // request, which gets a new one; any open one keeps them, whoever wrote
+    // its description.
     if let Some(own) = own.as_ref().filter(|own| !own.fixups.is_empty())
         && opts.rebase.is_none()
         && files.iter().map(PathBuf::as_path).collect::<BTreeSet<_>>()
             == own_files.iter().map(Path::new).collect::<BTreeSet<_>>()
         && git.same_files(&own_files, &commit, &own.commit)?
         && git.same_files(&tip_files, &format!("{}^", own.commit), &start.head.commit)?
-        && let Some(pull) = repo
-            .open_pull(&target.branch, &target.base)
-            .await?
-            .filter(PullRequest::is_mise)
+        && let Some(pull) = repo.open_pull(&target.branch, &target.base).await?
     {
         info!(
             "{} already has this update, with {} fixup commit{} on top, so it was left as it is",
