@@ -60,7 +60,7 @@ pub(super) fn install(output: &Output, slot: &Path) -> Result<()> {
 fn install_verified(
     output: &Output,
     slot: &Path,
-    pin: mise_pkg::nix::catalog::Output<'_>,
+    pin: jdix_lib::nix::catalog::Output<'_>,
 ) -> Result<()> {
     let (root, _store_guard) = roots::prepare(output)?;
     fs::create_dir_all(slot)?;

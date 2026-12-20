@@ -4,7 +4,7 @@ use super::{install, roots};
 use crate::config::{Settings, SettingsExt};
 use crate::dirs;
 use eyre::{Result, WrapErr, ensure};
-use mise_pkg_index::{
+use jdix_index::{
     Shard,
     feed::{Client, ClientError},
 };
@@ -153,9 +153,7 @@ fn open(state: &Path, initialize: bool) -> Result<Client> {
 // missing object on disk or a network failure must remain a lookup error.
 fn lookup_error(tool: &str, system: &str, error: ClientError) -> eyre::Report {
     match error {
-        ClientError::Index(mise_pkg_index::Error::Missing) => {
-            super::catalog::unsupported(tool, system)
-        }
+        ClientError::Index(jdix_index::Error::Missing) => super::catalog::unsupported(tool, system),
         other => other.into(),
     }
 }

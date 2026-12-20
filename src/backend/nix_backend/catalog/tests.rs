@@ -36,7 +36,7 @@ fn signed_shard(mark: Option<&str>) -> Result<Shard> {
             record
         })
         .collect();
-    let bundle = mise_pkg_index::generate_install_with_preference(rows, |r| {
+    let bundle = jdix_index::generate_install_with_preference(rows, |r| {
         mark == Some(r.resolution.version.as_str())
     })?;
     // The test bundle is consistent by construction; the shard comes out

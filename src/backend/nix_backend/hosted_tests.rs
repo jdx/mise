@@ -108,12 +108,12 @@ fn only_bucket_absence_is_an_unsupported_target() {
             Some(crate::errors::Error::UnsupportedTarget(_))
         )
     };
-    assert!(unsupported(mise_pkg_index::Error::Missing.into()));
+    assert!(unsupported(jdix_index::Error::Missing.into()));
     assert!(!unsupported(
         io::Error::from(io::ErrorKind::NotFound).into()
     ));
-    assert!(!unsupported(mise_pkg_index::Error::Bucket.into()));
-    assert!(!unsupported(mise_pkg_index::feed::Error::Rollback.into()));
+    assert!(!unsupported(jdix_index::Error::Bucket.into()));
+    assert!(!unsupported(jdix_index::feed::Error::Rollback.into()));
 }
 
 #[test]

@@ -1,7 +1,7 @@
 use super::CACHE;
 use crate::lockfile::PlatformInfo;
 use eyre::{Result, WrapErr, ensure, eyre};
-use mise_pkg::nix::catalog::{self, Index, InstallRecord, Shard};
+use jdix_lib::nix::catalog::{self, Index, InstallRecord, Shard};
 use once_cell::sync::OnceCell;
 use rust_embed::Embed;
 use sha2::{Digest, Sha256};
@@ -308,7 +308,7 @@ impl Output {
                 _ => e.into(),
             })?;
         let record = pin.record().clone();
-        let key = mise_pkg::narinfo_path(&record.resolution.store_path)
+        let key = jdix_lib::narinfo_path(&record.resolution.store_path)
             .ok_or_else(|| eyre!("invalid Nix output path for {name}"))?;
         Ok(Self {
             identity: identity(&record)?,
