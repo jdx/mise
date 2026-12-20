@@ -456,5 +456,7 @@ impl Output {
     }
 }
 
-#[cfg(test)]
+// The fixtures sign rows with mise-pkg-index, a dependency only where the
+// hosted Nix catalog is used.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;
