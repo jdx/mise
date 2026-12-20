@@ -43,14 +43,30 @@ export MISE_TRUSTED_CONFIG_PATHS=/nonexistent MISE_YES=0
 assert_fail_contains "mise x --flake -- printenv MIXED </dev/null" "untrusted flake project"
 assert_fail_contains "mise x --flake -- printenv MIXED </dev/null" "mise trust"
 # On a terminal mise asks, and yes trusts the project as `mise trust` does.
-# The assertions run in a new shell, so the command is spelled out.
+# Only a person can answer: not in CI, nor under an AI agent, so `attended`
+# keeps only what a person's terminal would have. The assertions run in a
+# new shell, so the command is spelled out.
+attended="$PWD/../attended"
+cat >"$attended" <<'SH'
+#!/usr/bin/env bash
+while IFS= read -r name; do
+  case $name in
+  HOME | PATH | USER | LOGNAME | SHELL | TERM | TMPDIR | LANG | LC_* | XDG_* | MISE_* | __MISE_*) ;;
+  *) unset "$name" ;;
+  esac
+done < <(compgen -e)
+exec "$@"
+SH
+chmod +x "$attended"
 yes_on_tty() {
   if [[ $MISE_PLATFORM_OS == linux ]]; then
-    printf '%s\n' "printf 'y\n' | script -qec '$1' /dev/null"
+    printf '%s\n' "printf 'y\n' | $attended script -qec '$1' /dev/null"
   else
-    printf '%s\n' "printf 'y\n' | script -q /dev/null $1"
+    printf '%s\n' "printf 'y\n' | $attended script -q /dev/null $1"
   fi
 }
+# A CI step with a terminal is not a person either.
+assert_fail_contains "$(yes_on_tty "env CI=1 mise x --flake -- printenv MIXED")" "untrusted flake project"
 # With stderr on a terminal but stdin piped, as the command's input, the
 # piped lines answer nothing.
 piped_yes_on_tty() {
