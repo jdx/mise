@@ -156,7 +156,7 @@ mise-tls = { path = "crates/mise-tls", version = "0.1", default-features = false
 mise-settings = { path = "crates/mise-settings", version = "2026" }
 mise-daemons = { path = "crates/mise-daemons", version = "0.1" }
 mise-lsp = { path = "crates/mise-lsp", version = "0.1" }
-jdix-lib = { version = "0.0.4", git = "https://github.com/jdx/jdix", rev = "fa7a8cd3bd7824ea51414bff4ff0a13ed859d498" }
+jdix-lib = { version = "0.0.4", git = "https://github.com/jdx/jdix", rev = "ce29aec1f4e4918c8e5e5f4fcd55053c1d3aaca6" }
 mise-oci = { path = "crates/mise-oci", version = "0.1" }
 mise-system = { path = "crates/mise-system", version = "0.1" }
 mise-config = { path = "crates/mise-config", version = "0.1" }
