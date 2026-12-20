@@ -7462,7 +7462,7 @@ The repository secret holding the token mise opens pull requests with [default: 
 GitHub starts no workflows for pull requests opened with the workflow's own GITHUB_TOKEN, so CI does not run on them. A GitHub App token or a fine\-grained personal access token with contents and pull request write access does start it.
 .TP
 \fB\-\-daily\-group\fR \fI<GLOB>\fR
-Also run the `[upgrade_prs]` groups whose names match this glob on the other days of the week (repeatable)
+Also run the `[upgrade_prs]` groups whose names match this glob, or a comma\-separated list of them, on the other days of the week (repeatable)
 .TP
 \fB\-h, \-\-help\fR
 Print help
@@ -13606,7 +13606,7 @@ With `[upgrade_prs]` in mise.toml, each group there gets a pull request of its o
 Needs a clean working tree and a GitHub token (see https://mise.jdx.dev/dev\-tools/github\-tokens.html). Experimental.
 .TP
 \fB\-\-group\fR \fI<GLOB>\fR
-With \-\-pr, run only the `[upgrade_prs]` groups whose names match this glob (repeatable)
+With \-\-pr, run only the `[upgrade_prs]` groups whose names match this glob, or a comma\-separated list of them (repeatable)
 .TP
 \fB\-\-json\fR
 With \-\-pr \-\-dry\-run, print the `[upgrade_prs]` groups' pull requests as JSON

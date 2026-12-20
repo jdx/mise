@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+
+if [[ "$(uname -s)" != "Linux" ]] || ! sudo -n true 2>/dev/null; then
+  echo "skipping: bootstrap sub-ID tests require Linux and passwordless sudo"
+  exit 0
+fi
+usermod=$(command -v usermod || echo /usr/sbin/usermod)
+if ! "$usermod" --help 2>&1 | grep -q -- --add-subuids; then
+  echo "skipping: usermod cannot edit /etc/subuid here"
+  exit 0
+fi
+
+group="misesub$$_g"
+user="misesub$$_u"
+other="misesub$$_o"
+
+cleanup_accounts() {
+  sudo userdel --remove "$user" >/dev/null 2>&1 || true
+  sudo userdel --remove "$other" >/dev/null 2>&1 || true
+  sudo groupdel "$group" >/dev/null 2>&1 || true
+  for file in /etc/subuid /etc/subgid; do
+    [[ -f $file ]] && sudo sed -i "/^$user:/d; /^$other:/d" "$file"
+  done
+}
+trap cleanup_accounts EXIT
+
+# The plan action of the user; assert runs it in a new shell.
+user_action="mise bootstrap plan --json | jq -r '.resources[] | select(.id.kind == \"user\" and .id.name == \"$user\") | .action'"
+
+write_config() {
+  cat <<EOF >mise.toml
+[bootstrap.groups.$group]
+
+[bootstrap.users.$user]
+group = "$group"
+create_home = false
+subuids = { start = $1, count = 131072 }
+subgids = { start = $1, count = 131072 }
+EOF
+}
+
+# A new user gets the declared range in place of useradd's default.
+write_config 3900000000
+assert_contains "mise bootstrap plan" "subuids 3900000000-3900131071"
+assert_succeed "mise bootstrap accounts apply --yes"
+assert "grep '^$user:' /etc/subuid" "$user:3900000000:131072"
+assert "grep '^$user:' /etc/subgid" "$user:3900000000:131072"
+assert "$user_action" "noop"
+
+# Another range is drift, and the plan says container storage needs a migrate.
+echo "$user:3950000000:10" | sudo tee -a /etc/subuid >/dev/null
+assert "$user_action" "update"
+assert_contains "mise bootstrap plan" "podman system migrate"
+assert_contains "mise bootstrap accounts apply --yes 2>&1" "needs \`podman system migrate\` as $user"
+assert "grep '^$user:' /etc/subuid" "$user:3900000000:131072"
+
+# Moving the range replaces the old one.
+write_config 3910000000
+assert_succeed "mise bootstrap accounts apply --yes"
+assert "grep '^$user:' /etc/subuid" "$user:3910000000:131072"
+assert "grep '^$user:' /etc/subgid" "$user:3910000000:131072"
+
+# A free range that a running process still uses, such as a container of its
+# former owner, is refused until the process is gone.
+if command -v setpriv >/dev/null; then
+  sudo setpriv --reuid=3920000005 --regid=3920000005 --clear-groups sleep 60 &
+  sleeper=$!
+  sleep 1
+  write_config 3920000000
+  assert_fail "mise bootstrap accounts apply --yes 2>&1" "uses UID 3920000005"
+  assert "grep '^$user:' /etc/subuid" "$user:3910000000:131072"
+  sudo pkill -u 3920000005 sleep || true
+  wait "$sleeper" 2>/dev/null || true
+  assert_succeed "mise bootstrap accounts apply --yes"
+  assert "grep '^$user:' /etc/subuid" "$user:3920000000:131072"
+  write_config 3910000000
+  assert_succeed "mise bootstrap accounts apply --yes"
+fi
+
+# The same goes for a range a user namespace still maps, as the pause process
+# of rootless Podman does while it runs as its owner.
+map="--map-users=0:3920000010:1 --map-groups=0:3920000010:1"
+# shellcheck disable=SC2086
+if sudo unshare --user $map true 2>/dev/null; then
+  # shellcheck disable=SC2086
+  sudo unshare --user $map sleep 60 &
+  mapper=$!
+  sleep 1
+  write_config 3920000000
+  assert_fail "mise bootstrap accounts apply --yes 2>&1" "uses UID 3920000010"
+  sudo kill "$mapper" 2>/dev/null || true
+  wait "$mapper" 2>/dev/null || true
+  write_config 3910000000
+fi
+
+# A range another owner holds is refused and left alone.
+echo "$other:3910100000:10" | sudo tee -a /etc/subgid >/dev/null
+assert "$user_action" "unknown"
+assert_contains "mise bootstrap plan" "overlaps $other's range 3910100000-3910100009 in /etc/subgid"
+assert_fail "mise bootstrap accounts apply --yes" "refusing unsafe change"
+assert "grep '^$user:' /etc/subuid" "$user:3910000000:131072"
+
+# A range that this run frees by removing its owner is handed over in the
+# same run: the removal goes first.
+sudo sed -i "/^$other:/d" /etc/subgid
+cat <<EOF >mise.toml
+[bootstrap.groups.$group]
+
+[bootstrap.users.$other]
+group = "$group"
+create_home = false
+subuids = { start = 3930000000, count = 10 }
+EOF
+assert_succeed "mise bootstrap accounts apply --yes"
+cat <<EOF >mise.toml
+[bootstrap.groups.$group]
+
+[bootstrap.users.$other]
+state = "absent"
+
+[bootstrap.users.$user]
+group = "$group"
+subuids = { start = 3930000000, count = 10 }
+EOF
+assert_contains "mise bootstrap plan" "which this run releases first"
+assert_succeed "mise bootstrap accounts apply --yes"
+assert_fail "getent passwd $other"
+assert "grep '^$user:' /etc/subuid" "$user:3930000000:10"
+
+# A line left behind by a user that no longer exists frees nothing.
+echo "$other:3940000000:10" | sudo tee -a /etc/subuid >/dev/null
+sed -i 's/3930000000/3940000000/' mise.toml
+assert_contains "mise bootstrap plan" "overlaps $other's range 3940000000-3940000009"
+assert_fail "mise bootstrap accounts apply --yes" "refusing unsafe change"
+sudo sed -i "/^$other:/d" /etc/subuid
+
+# A user declared after one that useradd gives a default range still gets its
+# own, even when that default would have been the same range: the other new
+# user gets its default once the declared ranges are in place.
+sudo userdel "$user"
+lowest_free() {
+  sort -t: -k2,2n "$1" | awk -F: -v cur=100000 '$2 + $3 > cur { if ($2 - cur >= 65536) exit; cur = $2 + $3 } END { print cur }'
+}
+# A running process in the gap the plain user's default would take pushes
+# that default past it.
+busy=$(($(lowest_free /etc/subuid) + 65536))
+busy_pid=
+if command -v setpriv >/dev/null; then
+  sudo setpriv --reuid="$busy" --regid="$busy" --clear-groups sleep 60 &
+  busy_pid=$!
+  sleep 1
+fi
+cat <<EOF >mise.toml
+[bootstrap.groups.$group]
+
+[bootstrap.users.$other]
+group = "$group"
+create_home = false
+
+[bootstrap.users.$user]
+group = "$group"
+create_home = false
+subuids = { start = $(lowest_free /etc/subuid), count = 65536 }
+subgids = { start = $(lowest_free /etc/subgid), count = 65536 }
+EOF
+assert_succeed "mise bootstrap accounts apply --yes"
+assert "grep -c '^$user:' /etc/subuid" "1"
+assert "grep -c '^$other:' /etc/subuid" "1"
+assert "grep -c '^$other:' /etc/subgid" "1"
+if [[ -n $busy_pid ]]; then
+  assert_fail "awk -F: -v id=$busy -v u=$other '\$1 == u && \$2 <= id && id < \$2 + \$3 { f = 1 } END { exit !f }' /etc/subuid"
+  sudo pkill -u "$busy" sleep || true
+  wait "$busy_pid" 2>/dev/null || true
+fi
+sudo userdel "$other"
+
+# Two declared users cannot share a range.
+cat <<EOF >mise.toml
+[bootstrap.users.$user]
+group = "$group"
+subuids = { start = 3920000000, count = 10 }
+
+[bootstrap.users.$other]
+group = "$group"
+subuids = { start = 3920000005, count = 10 }
+EOF
+assert_fail "mise bootstrap plan" "declare overlapping subuids"

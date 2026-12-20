@@ -4905,7 +4905,7 @@ GitHub starts no workflows for pull requests opened with the workflow's own GITH
 """#
             arg <SECRET>
         }
-        flag --daily-group help="Also run the `[upgrade_prs]` groups whose names match this glob on the other days of the week (repeatable)" var=#true requires=--upgrade-pr {
+        flag --daily-group help="Also run the `[upgrade_prs]` groups whose names match this glob, or a comma-separated list of them, on the other days of the week (repeatable)" var=#true requires=--upgrade-pr {
             arg <GLOB>
         }
         flag "-h --help" help="Print help" action=help builtin=#true
@@ -9660,7 +9660,7 @@ Needs a clean working tree and a GitHub token (see https://mise.jdx.dev/dev-tool
 """#
         conflicts "--dry-run-code" "--global" "--local" "--inactive" "--prune"
     }
-    flag --group help="With --pr, run only the `[upgrade_prs]` groups whose names match this glob (repeatable)" var=#true requires=--pr {
+    flag --group help="With --pr, run only the `[upgrade_prs]` groups whose names match this glob, or a comma-separated list of them (repeatable)" var=#true requires=--pr {
         arg <GLOB>
     }
     flag --json help="With --pr --dry-run, print the `[upgrade_prs]` groups' pull requests as JSON" requires=--pr {
