@@ -435,6 +435,9 @@ async fn resolve_closure(
     let mut canonical: HashMap<FormulaKey, FormulaKey> = HashMap::new();
     let mut on_request: HashSet<FormulaKey> = HashSet::new();
     let mut runtime_only_keys: HashSet<FormulaKey> = HashSet::new();
+    // whether a formula was resolved again with other options, which can
+    // leave dependencies of the first resolution that nothing needs
+    let mut replaced = false;
     // set aside in a dry run for want of a Ruby, by the key they were asked by
     let mut unplanned_keys: HashSet<FormulaKey> = HashSet::new();
     let mut unplanned: Vec<(String, String)> = vec![];
@@ -526,6 +529,7 @@ async fn resolve_closure(
                 }
                 formulae.remove(&existing_key);
                 runtime_only_keys.remove(&existing_key);
+                replaced = true;
                 moved_from = combined;
             }
             let canonical_key = FormulaKey::new(
@@ -654,7 +658,13 @@ async fn resolve_closure(
         });
         Ok(())
     }
-    let mut keys: Vec<FormulaKey> = formulae.keys().cloned().collect();
+    // After a replacement, only what the requested formulae reach is part of
+    // the closure: the replaced formula's old dependencies may not be.
+    let mut keys: Vec<FormulaKey> = formulae
+        .keys()
+        .filter(|key| !replaced || on_request.contains(*key))
+        .cloned()
+        .collect();
     keys.sort_by(|a, b| {
         a.tap_name
             .cmp(&b.tap_name)
