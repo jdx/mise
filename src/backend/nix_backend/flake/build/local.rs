@@ -4,7 +4,8 @@ use super::{Local, go, output};
 use eyre::{Result, WrapErr, ensure, eyre};
 use mise_pkg::nix::{Client, Report};
 use mise_pkg_nix_build::{
-    BuildError, LocalPackage, ResolvedInstallable, SandboxCheck, check_sandbox,
+    BuildDirs, BuildError, LocalPackage, PlanOptions, ResolvedInstallable, SandboxCheck,
+    check_sandbox,
 };
 use sha2::{Digest, Sha256};
 use std::io::{self, Read};
@@ -31,6 +32,16 @@ pub(super) struct Prepared<'a> {
 }
 
 impl Local<'_> {
+    /// The planning options this build was approved with. Go module
+    /// approvals take precedence over shallow Git trees, as they always have.
+    fn plan_options(&self) -> PlanOptions<'_> {
+        match (self.go, self.trees) {
+            (Some(go), _) => PlanOptions::new().with_public_go_proxy(&go.policy),
+            (None, Some(trees)) => PlanOptions::new().with_shallow_git(trees),
+            (None, None) => PlanOptions::new(),
+        }
+    }
+
     fn entry(
         &self,
         root: &Path,
@@ -160,21 +171,16 @@ impl Local<'_> {
 
         if let Some((receipt, store, builds)) = entry.existing()? {
             let dirs = (store.as_path(), builds.as_path());
-            let package = match (&vendor, self.go) {
-                (Some(v), _) => v.request.restore_package(&receipt, client, dirs)?,
-                (None, Some(go)) => receipt.restore_package_with_public_go_proxy(
+            let package = match &vendor {
+                Some(v) => v.request.restore_package(&receipt, client, dirs)?,
+                None => receipt.restore_package(
                     self.snapshot,
-                    (closure, name),
+                    closure,
+                    name,
                     client,
-                    dirs,
-                    &go.policy,
+                    BuildDirs::new(&store, &builds),
+                    self.plan_options(),
                 )?,
-                (None, None) if let Some(trees) = self.trees => {
-                    trees.restore_package(&receipt, self.snapshot, (closure, name), client, dirs)?
-                }
-                (None, None) => {
-                    receipt.restore_package(self.snapshot, (closure, name), client, dirs)?
-                }
             };
             return select(package);
         }
@@ -259,24 +265,14 @@ impl Local<'_> {
                 }
                 plan
             }
-            (None, Some(go)) => self.snapshot.plan_recorded_with_public_go_proxy(
-                (closure, name),
+            (None, _) => self.snapshot.plan_recorded(
+                closure,
+                name,
                 client,
-                (&store, &builds),
-                &go.policy,
+                BuildDirs::new(&store, &builds),
+                self.plan_options(),
                 cache,
             ),
-            (None, None) if let Some(trees) = self.trees => trees.plan_recorded(
-                self.snapshot,
-                (closure, name),
-                client,
-                (&store, &builds),
-                cache,
-            ),
-            (None, None) => {
-                self.snapshot
-                    .plan_recorded((closure, name), client, &store, &builds, cache)
-            }
         }
         .wrap_err("planning a local build with signed dependencies")?;
         ensure!(
