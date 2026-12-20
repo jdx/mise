@@ -927,7 +927,8 @@ fn tool_output(program: &str, args: &[&str]) -> Result<String> {
 
 /// Replaces `/etc/hosts` with `content`, so a failed write never leaves it half written.
 ///
-/// A regular file is replaced by a new one with the same owner and mode. `/etc/hosts` is often a
+/// A regular file is replaced by a new one with the same owner, mode and extended attributes (an
+/// SELinux label, ACLs), or written in place when those cannot be copied. `/etc/hosts` is often a
 /// bind mount, as in a container, which a rename cannot replace, and `/etc` may be read-only
 /// while the mount is not: those are written in place, after keeping a copy of the old content
 /// in `/etc/hosts.mise-bak`, or in a temporary file when `/etc` cannot hold one. A link is
@@ -1026,6 +1027,14 @@ fn replace_by_rename(
         })
         .and_then(|()| temp.as_file().sync_all());
     written.map_err(|err| eyre!("cannot write {}: {err}", path.display()))?;
+    // after the mode, which an ACL's mask follows
+    if metadata.is_some() && !copy_attributes(path, temp.as_file()) {
+        debug!(
+            "cannot give a new {} the old one's attributes; writing it in place",
+            path.display()
+        );
+        return Ok(false);
+    }
     match temp.persist(path) {
         Ok(_) => Ok(true),
         Err(err)
@@ -1037,6 +1046,23 @@ fn replace_by_rename(
         }
         Err(err) => Err(eyre!("cannot replace {}: {}", path.display(), err.error)),
     }
+}
+
+/// Copies the extended attributes of `from`, such as its SELinux label and ACLs, to `to`, so a
+/// file that replaces it is as readable as it was. False when one cannot be copied; a file system
+/// without extended attributes has none to copy.
+#[cfg(target_os = "linux")]
+fn copy_attributes(from: &Path, to: &std::fs::File) -> bool {
+    use xattr::FileExt;
+    let names = match xattr::list(from) {
+        Ok(names) => names,
+        Err(err) => return err.raw_os_error() == Some(nix::errno::Errno::EOPNOTSUPP as i32),
+    };
+    names.into_iter().all(|name| match xattr::get(from, &name) {
+        Ok(Some(value)) => to.set_xattr(&name, &value).is_ok(),
+        Ok(None) => true,
+        Err(_) => false,
+    })
 }
 
 /// Keeps `old`, the content of `path`, in a new file next to it: `hosts.mise-bak`, or
@@ -1371,6 +1397,26 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&target).unwrap(),
             "127.0.0.1\tlocalhost\n"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_replaced_hosts_keeps_its_extended_attributes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts");
+        std::fs::write(&path, "127.0.0.1 localhost\n").unwrap();
+        // a user attribute stands in for an SELinux label or ACL, which need root
+        if xattr::set(&path, "user.mise-test", b"label").is_err() {
+            eprintln!("skipped: no user extended attributes on this file system");
+            return;
+        }
+        let metadata = std::fs::symlink_metadata(&path).unwrap();
+        assert!(replace_by_rename(&path, Some(&metadata), "127.0.1.1 web-1\n").unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "127.0.1.1 web-1\n");
+        assert_eq!(
+            xattr::get(&path, "user.mise-test").unwrap().as_deref(),
+            Some(&b"label"[..])
         );
     }
 
