@@ -541,6 +541,12 @@ empty without `allow_empty`; fnox runs only when a template needs the value.
 - `bootstrap.users.<key>.move_home` (`boolean`): move the existing home directory to home. Default: `false`.
 - `bootstrap.users.<key>.remove_home` (`boolean`): remove the home directory when removing the user. Default: `false`.
 - `bootstrap.users.<key>.hidden` (`boolean`): hide the user from the macOS login window and user lists (IsHidden); macOS only.
+- `bootstrap.users.<key>.subuids` (`table`): the user's only sub-UID range in /etc/subuid, for rootless containers; Linux only.
+- `bootstrap.users.<key>.subuids.start` (`integer`): first ID of the range.
+- `bootstrap.users.<key>.subuids.count` (`integer`): number of IDs in the range.
+- `bootstrap.users.<key>.subgids` (`table`): the user's only sub-GID range in /etc/subgid, for rootless containers; Linux only.
+- `bootstrap.users.<key>.subgids.start` (`integer`): first ID of the range.
+- `bootstrap.users.<key>.subgids.count` (`integer`): number of IDs in the range.
 - `bootstrap.ssh` (`table`): SSH trust: the keys that may log in as each user, and the current user's client Host entries.
 - `bootstrap.ssh.authorized_keys` (`table`): the public keys that may log in as each user, keyed by user name; written to that user's ~/.ssh/authorized_keys.
 - `bootstrap.ssh.authorized_keys.<key>` (`table`): the public keys that may log in as one user.

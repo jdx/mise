@@ -80,6 +80,77 @@ config.
 - mise does not change the UID 0 user or the GID 0 group. One that differs from
   its declaration is reported as `unknown`, and apply fails.
 
+## Sub-UIDs and sub-GIDs
+
+Rootless containers, such as Podman's, map a range of host IDs into each
+container. `/etc/subuid` and `/etc/subgid` list the ranges each user may use.
+`useradd` gives a new user 65536 IDs, enough for one container's user
+namespace, but too few for Podman's `--userns=auto`, which gives each container
+its own range. On Linux, `subuids` and `subgids` declare a user's range:
+
+```toml
+[bootstrap.groups.e2e]
+
+[bootstrap.users.e2e]
+group = "e2e"
+# IDs 1000000 through 3097151: 32 containers of 65536 IDs each
+subuids = { start = 1000000, count = 2097152 }
+subgids = { start = 1000000, count = 2097152 }
+```
+
+- The declared range becomes the user's only range in that file. mise removes
+  the user's other lines, because the kernel refuses a container ID map that
+  spans two ranges. When a run declares any range, `useradd` gives the users it
+  creates no default ranges. Once every declared range is in place, mise gives
+  each new non-system user the default range `useradd` would have given for
+  each kind it does not declare. It uses the first free range that fits
+  `SUB_UID_MIN`, `SUB_UID_MAX`, and `SUB_UID_COUNT` (or the `SUB_GID_` keys)
+  from `/etc/login.defs`. So a new user's default cannot take a declared
+  range.
+- A range that overlaps another user's line in the file is reported as
+  `unknown`, and apply fails. Two declared users cannot have overlapping ranges
+  of the same kind.
+- A range that the same run frees can be handed over in that run. mise runs
+  every account command first, so new users exist before old ones are removed.
+  Then it changes ranges in an order that frees each range before giving it
+  away: it removes the owner (an existing user declared `state = "absent"`;
+  `userdel` refuses while that user has processes), or moves the owner to
+  another range first. The plan says `takes over ... which this run releases
+  first`. A user that is already gone frees nothing, so delete its leftover
+  line by hand. Two users that swap ranges stay `unknown`; move one of them to
+  a free range first.
+- Right before giving a user a range, mise refuses if a running process uses an
+  ID in it outside the user's existing ranges, as its own ID, a supplementary
+  group, or through its user namespace's ID map. That catches a container or Podman pause process that
+  its former owner started before moving. Stopping the process does not
+  migrate the container storage the former owner made under that range, so
+  before the run that hands a range on, run `podman system migrate` (or
+  `podman system reset`) as the former owner, or hand the range on in two runs:
+  move the former owner first, migrate it, then declare the range for the new
+  user. mise also refuses if the user's UID changed since the plan, as when
+  someone removed and re-created the account.
+- A new user's default range, which mise gives in place of `useradd` when the
+  run declares any range, follows `useradd`'s rules: only users with a UID
+  between `UID_MIN` and `UID_MAX` get one, and it never takes a range that was
+  held when the run began or that the run declares.
+- mise changes the files only through `usermod --del-subuids`, `--add-subuids`,
+  `--del-subgids`, and `--add-subgids`, which lock them and rewrite them
+  atomically. Two runs of mise never change accounts at the same time, and
+  right before writing mise checks again that no other user holds the range.
+- A line that names the user's UID by number rather than its name counts as the
+  user's, but `usermod` cannot delete it. When such a line would have to go, or
+  the user's `uid` is about to change, the user is reported as `unknown` until
+  you delete the line by hand.
+- `mise bootstrap status` and `mise bootstrap plan` show the user's current
+  ranges next to the declared ones.
+- Podman keeps the ID mapping it started with. After mise changes the range of
+  a user that already had one, the plan and apply say so, even when a later
+  account change fails: run `podman system migrate` as that user, and
+  `podman system reset` if its existing images or containers no longer start.
+  mise runs neither.
+
+`subuids` and `subgids` work only on Linux; on macOS they fail.
+
 ## How configs combine
 
 When several config files declare the same user or group, the most local
@@ -147,6 +218,8 @@ User fields:
 | `state`            | `"present"`                             | `"absent"` removes the user; it then takes only `remove_home`             |
 | `remove_home`      | `false`                                 | With `state = "absent"`, also delete the home directory and mail spool    |
 | `hidden`           | Not managed                             | macOS only: hide the user from the login window and user lists            |
+| `subuids`          | Not managed                             | Linux only: the user's only `/etc/subuid` range, as `{ start, count }`    |
+| `subgids`          | Not managed                             | Linux only: the user's only `/etc/subgid` range, as `{ start, count }`    |
 
 Group fields:
 
@@ -232,8 +305,8 @@ Some fields work differently on macOS:
   accounts at the same time.
 - Removing a user also takes it out of every group that lists it. Removing a
   group fails while it is still a user's primary group.
-- `system`, `exclusive_groups`, `move_home`, and `remove_home` fail on macOS
-  rather than being ignored. `hidden` fails on Linux.
+- `system`, `exclusive_groups`, `move_home`, `remove_home`, `subuids`, and
+  `subgids` fail on macOS rather than being ignored. `hidden` fails on Linux.
 
 ## On Windows
 
