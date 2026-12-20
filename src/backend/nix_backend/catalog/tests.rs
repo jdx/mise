@@ -83,7 +83,6 @@ fn signed_shard(mark: Option<&str>) -> Result<Shard> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn signed_rows(rows: Vec<InstallRecord>, mark: Option<&str>) -> Result<Shard> {
-    use ed25519_dalek::{Signer, SigningKey};
     let bundle = mise_pkg_index::generate_install_with_preference(rows, |r| {
         mark == Some(r.resolution.version.as_str())
     })?;
