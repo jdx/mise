@@ -174,9 +174,9 @@ impl Recorded {
     }
 }
 
-/// Whether the record at `path` holds any reload still to do.
-pub(crate) fn any_recorded(path: &Path) -> bool {
-    !read(path).services.is_empty()
+/// The services the record at `path` holds a reload for.
+pub(crate) fn recorded_services(path: &Path) -> BTreeSet<String> {
+    read(path).services.into_keys().collect()
 }
 
 /// `notifications` and the reloads recorded at `path` that are still to do.
@@ -600,14 +600,20 @@ mod tests {
     }
 
     #[test]
-    fn any_recorded_tells_whether_a_reload_is_left() {
+    fn recorded_services_names_each_service_with_a_reload_left() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pending.toml");
-        assert!(!any_recorded(&path));
-        drop(record(&path, &notified("/etc/app.conf", &["app"])));
-        assert!(any_recorded(&path));
+        assert!(recorded_services(&path).is_empty());
+        drop(record(
+            &path,
+            &notified("/etc/app.conf", &["app", "worker"]),
+        ));
+        assert_eq!(
+            recorded_services(&path),
+            ["app".to_string(), "worker".to_string()].into()
+        );
         services_apply(&path, &ServiceNotifications::default(), ["app"], &[]);
-        assert!(!any_recorded(&path));
+        assert_eq!(recorded_services(&path), ["worker".to_string()].into());
     }
 
     #[test]

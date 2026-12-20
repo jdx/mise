@@ -567,15 +567,20 @@ impl BootstrapFilesApply {
                 system::managed_files::requests_from_config(&config, &secrets)?;
             (files, directories, vec![])
         };
-        // A reload an earlier run recorded and did not make is made here too,
-        // even once no file still notifies its service.
-        let mut services = if files.iter().any(|file| !file.notify.is_empty())
+        let notifies = files.iter().any(|file| !file.notify.is_empty())
             || directories
                 .iter()
-                .any(|directory| !directory.notify.is_empty())
-            || system::services::has_pending_reloads()
-        {
-            let services = system::services::prepare_requests_from_config(&config)?;
+                .any(|directory| !directory.notify.is_empty());
+        // A reload an earlier run recorded and did not make is made here too,
+        // even once no file still notifies its service. The record is shared
+        // by every config, so without a `notify` here only the declared
+        // services it names are applied.
+        let pending = system::services::pending_reload_services();
+        let mut services = if notifies || !pending.is_empty() {
+            let mut services = system::services::prepare_requests_from_config(&config)?;
+            if !notifies {
+                services.retain(|service| pending.contains(&service.name));
+            }
             let user_services = system::services_common::user_service_names(&config)?;
             system::services::validate_notifications(
                 &files,
@@ -583,7 +588,7 @@ impl BootstrapFilesApply {
                 &services,
                 &user_services,
             )?;
-            Some(services)
+            (notifies || !services.is_empty()).then_some(services)
         } else {
             None
         };
