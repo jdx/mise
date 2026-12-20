@@ -24,7 +24,7 @@ pub use run::cleanup::maybe_reap_workers;
 pub use run::run;
 pub use runtime::{close_system_store, reopen_system_store, system_store_closed};
 
-pub(super) fn fetch_pinned(lock: &str) -> Result<mise_pkg_nix_build::FetchedSources> {
+pub(super) fn fetch_pinned(lock: &str) -> Result<jdix_nix_build::FetchedSources> {
     let root = dirs::CACHE.join("nix-inputs");
     ensure!(root.is_absolute(), "expected an absolute Nix input cache");
     let cache = cache::Cache::new(root)?;
@@ -34,7 +34,7 @@ pub(super) fn fetch_pinned(lock: &str) -> Result<mise_pkg_nix_build::FetchedSour
 use crate::config::{Config, Settings, SettingsExt, config_file};
 use crate::dirs;
 use eyre::{Result, WrapErr, ensure, eyre};
-use mise_pkg_nix_build::{
+use jdix_nix_build::{
     ClosureProfile, Installable, LocalFlake, ResolvedInstallable, ShallowGitResolution,
 };
 use std::collections::BTreeMap;
@@ -84,7 +84,7 @@ fn valid_import(input: &str) -> bool {
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"+-._?=".contains(&c))
     };
-    mise_pkg::narinfo_path(drv).is_some()
+    jdix_lib::narinfo_path(drv).is_some()
         && drv
             .split_once('-')
             .and_then(|(_, name)| name.strip_suffix(".drv"))
@@ -184,7 +184,7 @@ fn trust_on_prompt(root: &Path) -> Result<bool> {
 
 /// What a hook approval pins: the hook, stdenv's functions, which the hook
 /// can call and the launch defines before it, and the shell's variables that
-/// carry code (see [mise_pkg_core::is_code_bearing]), which only a session
+/// carry code (see [jdix_core::is_code_bearing]), which only a session
 /// that runs the hook applies. Each part is length-prefixed, so moving text
 /// from one into another changes the digest.
 fn hook_digest(hook: &str, functions: &str, code: &BTreeMap<String, String>) -> String {
@@ -208,7 +208,7 @@ fn hook_digest(hook: &str, functions: &str, code: &BTreeMap<String, String>) -> 
 pub fn code_bearing(variables: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     variables
         .iter()
-        .filter(|(name, _)| mise_pkg_core::is_code_bearing(name))
+        .filter(|(name, _)| jdix_core::is_code_bearing(name))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect()
 }
@@ -388,7 +388,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
                         )
                     }
                     #[cfg(not(target_os = "linux"))]
-                    Err(mise_pkg_nix_build::BuildError::Unsupported(format!(
+                    Err(jdix_nix_build::BuildError::Unsupported(format!(
                         "generated input {} requires Linux",
                         producer.drv_path
                     )))

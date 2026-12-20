@@ -108,12 +108,12 @@ fn only_bucket_absence_is_an_unsupported_target() {
             Some(crate::errors::Error::UnsupportedTarget(_))
         )
     };
-    assert!(unsupported(mise_pkg_index::Error::Missing.into()));
+    assert!(unsupported(jdix_index::Error::Missing.into()));
     assert!(!unsupported(
         io::Error::from(io::ErrorKind::NotFound).into()
     ));
-    assert!(!unsupported(mise_pkg_index::Error::Bucket.into()));
-    assert!(!unsupported(mise_pkg_index::feed::Error::Rollback.into()));
+    assert!(!unsupported(jdix_index::Error::Bucket.into()));
+    assert!(!unsupported(jdix_index::feed::Error::Rollback.into()));
 }
 
 #[test]
@@ -161,17 +161,17 @@ fn fallback_is_reserved_for_authenticated_absence() {
             .wrap_err("refresh")
             .is::<Absent>()
     };
-    assert!(absent(mise_pkg_index::Error::Missing.into()));
+    assert!(absent(jdix_index::Error::Missing.into()));
     assert!(!absent(io::Error::from(io::ErrorKind::NotFound).into()));
-    assert!(!absent(mise_pkg_index::Error::Bucket.into()));
-    assert!(!absent(mise_pkg_index::feed::Error::Rollback.into()));
+    assert!(!absent(jdix_index::Error::Bucket.into()));
+    assert!(!absent(jdix_index::feed::Error::Rollback.into()));
 }
 
 #[test]
 fn failed_index_validation_and_later_fetches_never_authorize_a_switch() {
-    use mise_pkg_index::feed::Error;
+    use jdix_index::feed::Error;
     for error in [
-        Error::Index(mise_pkg_index::Error::Digest),
+        Error::Index(jdix_index::Error::Digest),
         Error::Signature,
         Error::Expired,
         Error::Rollback,

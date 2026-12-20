@@ -84,6 +84,7 @@ mod collection;
 #[cfg(nix_store)]
 pub(super) use collection::automatic;
 mod removal;
+pub(crate) mod slots;
 pub use removal::NixStoreRemoval;
 
 fn validate_spelling(path: &Path) -> Result<()> {

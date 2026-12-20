@@ -76,7 +76,7 @@ pub(super) fn download(url: &str) -> io::Result<Box<dyn Read>> {
 
 /// Say what a local plan downloads and builds before anything runs, so a
 /// long build is no surprise.
-pub(super) fn announce(plan: &mise_pkg_nix_build::ClosurePlan) {
+pub(super) fn announce(plan: &jdix_nix_build::ClosurePlan) {
     let (fetches, builds) = (plan.fetches(), plan.builds());
     if fetches.is_empty() && builds.is_empty() {
         return;
@@ -112,7 +112,7 @@ const MAX_RECEIPT_BYTES: u64 = 32 << 20;
 /// the store is set up for this user. On but unusable is an error, never a
 /// silent fallback to the private store.
 pub(crate) fn system_store() -> Result<bool> {
-    use mise_pkg_store::system::{self, Status};
+    use jdix_store::system::{self, Status};
     if !crate::config::Settings::get().nix.system_store {
         return Ok(false);
     }
@@ -127,7 +127,7 @@ pub(crate) fn system_store() -> Result<bool> {
 impl Runtime {
     /// Whether this runtime's store is the user's own /nix/store.
     pub(super) fn in_system_store(&self) -> bool {
-        mise_pkg_store::system::is_system_store(&self.store)
+        jdix_store::system::is_system_store(&self.store)
     }
 }
 
@@ -157,7 +157,7 @@ impl Runtime {
         // objects this one lacks.
         let (store, key) = if system_store()? {
             let key = format!("system-store:{identity}");
-            (PathBuf::from(mise_pkg_store::system::STORE), key)
+            (PathBuf::from(jdix_store::system::STORE), key)
         } else {
             (private, identity.to_owned())
         };

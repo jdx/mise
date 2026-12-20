@@ -10,8 +10,8 @@ use super::{DevelopOptions, GoApprovals, Session, signed_transport, slots};
 use crate::config::Config;
 use crate::toolset::FlakeEnv;
 use eyre::{Result, WrapErr};
-use mise_pkg::nix::Client;
-use mise_pkg_nix_build::{BuildError, DevShellEnv, DevShellPlan};
+use jdix_lib::nix::Client;
+use jdix_nix_build::{BuildError, DevShellEnv, DevShellPlan};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

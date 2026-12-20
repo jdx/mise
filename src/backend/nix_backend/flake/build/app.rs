@@ -1,8 +1,8 @@
 //! Select an app in the original store, without creating a host prefix.
 use super::{Local, go, output, runtime};
 use eyre::{Result, ensure, eyre};
-use mise_pkg::nix::Client;
-use mise_pkg_nix_build::{
+use jdix_lib::nix::Client;
+use jdix_nix_build::{
     AppProgram, CachedProgramReceipt, ResolvedInstallable, SandboxedProgram, SubstitutionReceipt,
 };
 use std::io::{self, Read};

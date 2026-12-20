@@ -47,6 +47,13 @@ pub(crate) use crate::backend::nix_flake::FlakeLayer;
 #[cfg(not(nix_store))]
 pub(crate) enum FlakeLayer {}
 
+#[cfg(not(nix_store))]
+impl FlakeLayer {
+    pub(crate) fn share_with_children(&self) -> Result<()> {
+        match *self {}
+    }
+}
+
 impl FlakeArgs {
     /// The selected flake, if any.
     pub(crate) fn selected(&self) -> Option<&str> {
@@ -126,7 +133,7 @@ pub(crate) async fn run_with_hook(
     argv: Vec<std::ffi::OsString>,
     env: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
 ) -> Result<()> {
-    use mise_pkg_nix_build::{DevShellLaunch, DevShellProgram};
+    use jdix_nix_build::{DevShellLaunch, DevShellProgram};
     let cwd = crate::dirs::CWD.clone().unwrap_or_default();
     // The shell's own bash comes first on its PATH.
     let bash = which::which_in("bash", env.get(std::ffi::OsStr::new("PATH")), &cwd)
