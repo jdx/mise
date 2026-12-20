@@ -202,9 +202,18 @@ jobs:
         let (daily_cron, daily_env, daily_args) = if self.daily_group.is_empty() {
             (String::new(), String::new(), String::new())
         } else {
-            let groups = self
-                .daily_group
-                .iter()
+            // One `--group` per glob, which any mise with upgrade groups
+            // reads, and no line break inside the workflow's script.
+            let mut globs = vec![];
+            for list in &self.daily_group {
+                let split = crate::cli::upgrade_groups::split_globs(list);
+                if split.is_empty() || split.iter().any(|glob| glob.contains(['\n', '\r'])) {
+                    bail!("--daily-group {list:?} names no group");
+                }
+                globs.extend(split);
+            }
+            let groups = globs
+                .into_iter()
                 .map(|glob| format!("--group {}", shell_escape::unix::escape(glob.into())))
                 .collect::<Vec<_>>()
                 .join(" ");
