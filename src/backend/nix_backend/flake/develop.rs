@@ -6,7 +6,9 @@ use super::runtime::{self, Runtime};
 use super::{Config, Settings, SettingsExt, Target, evaluate};
 use eyre::{Result, WrapErr, ensure};
 use mise_pkg::nix::Client;
-use mise_pkg_nix_build::{DevShellReceipt, LocalFlake, ResolvedInstallable, check_sandbox};
+use mise_pkg_nix_build::{
+    BuildDirs, DevShellReceipt, LocalFlake, PlanOptions, ResolvedInstallable, check_sandbox,
+};
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::ExitStatus;
@@ -342,7 +344,13 @@ impl Session<'_> {
             return Ok(None);
         };
         receipt
-            .restore_dev_shell(self.snapshot, closure, client, (&store, &builds))
+            .restore_dev_shell(
+                self.snapshot,
+                closure,
+                client,
+                BuildDirs::new(&store, &builds),
+                PlanOptions::new(),
+            )
             .wrap_err("verifying the locally built development shell inputs")
             .map(Some)
     }
@@ -371,7 +379,13 @@ impl Session<'_> {
         )?;
         if let Some((receipt, store, builds)) = entry.existing()? {
             return receipt
-                .restore_dev_shell(self.snapshot, closure, client, (&store, &builds))
+                .restore_dev_shell(
+                    self.snapshot,
+                    closure,
+                    client,
+                    BuildDirs::new(&store, &builds),
+                    PlanOptions::new(),
+                )
                 .wrap_err("verifying the locally built development shell inputs");
         }
         ensure!(!offline, OFFLINE_LOCAL_MISS);
@@ -382,7 +396,13 @@ impl Session<'_> {
         let (work, store, builds) = entry.stage()?;
         let recorded = self
             .snapshot
-            .plan_dev_shell_recorded(closure, client, (&store, &builds), fetch)
+            .plan_dev_shell_recorded(
+                closure,
+                client,
+                BuildDirs::new(&store, &builds),
+                PlanOptions::new(),
+                fetch,
+            )
             .wrap_err("planning local builds for the development shell inputs")?;
         runtime::announce(recorded.plan());
         let running = lease.before_launch()?;

@@ -101,7 +101,7 @@ fn index_must_be_private_and_must_not_be_a_link() {
 }
 
 #[test]
-fn only_manifest_absence_is_an_unsupported_target() {
+fn only_bucket_absence_is_an_unsupported_target() {
     let unsupported = |error| {
         matches!(
             lookup_error("gum", "aarch64-darwin", error).downcast_ref::<crate::errors::Error>(),
@@ -112,9 +112,7 @@ fn only_manifest_absence_is_an_unsupported_target() {
     assert!(!unsupported(
         io::Error::from(io::ErrorKind::NotFound).into()
     ));
-    assert!(!unsupported(
-        mise_pkg_index::Error::MissingInstallMetadata.into()
-    ));
+    assert!(!unsupported(mise_pkg_index::Error::Bucket.into()));
     assert!(!unsupported(mise_pkg_index::feed::Error::Rollback.into()));
 }
 
@@ -165,9 +163,7 @@ fn fallback_is_reserved_for_authenticated_absence() {
     };
     assert!(absent(mise_pkg_index::Error::Missing.into()));
     assert!(!absent(io::Error::from(io::ErrorKind::NotFound).into()));
-    assert!(!absent(
-        mise_pkg_index::Error::MissingInstallMetadata.into()
-    ));
+    assert!(!absent(mise_pkg_index::Error::Bucket.into()));
     assert!(!absent(mise_pkg_index::feed::Error::Rollback.into()));
 }
 
@@ -175,7 +171,7 @@ fn fallback_is_reserved_for_authenticated_absence() {
 fn failed_index_validation_and_later_fetches_never_authorize_a_switch() {
     use mise_pkg_index::feed::Error;
     for error in [
-        Error::Manifest,
+        Error::Index(mise_pkg_index::Error::Digest),
         Error::Signature,
         Error::Expired,
         Error::Rollback,
