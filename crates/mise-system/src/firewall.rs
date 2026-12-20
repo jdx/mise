@@ -868,6 +868,22 @@ fn inspect_privileged(request: &FirewallRequest) -> FirewallInspection {
             };
         }
     };
+    let listed_units = match enabled_units(Path::new(ENABLED_UNIT_PATH)) {
+        Ok(units) => units,
+        Err(error) => {
+            return FirewallInspection {
+                backend: None,
+                managed: true,
+                exact: false,
+                active: false,
+                reason: Some(format!("{error:#}")),
+                current_rules: None,
+                preview: None,
+                unit: None,
+                undeclared_rules: undeclared_rules(request, state.as_ref()),
+            };
+        }
+    };
     let backend = match resolve_backend(request.backend, state.as_ref()) {
         Ok(backend) => backend,
         Err(error) => {
@@ -939,14 +955,10 @@ fn inspect_privileged(request: &FirewallRequest) -> FirewallInspection {
             // saved its record loads the rules again at boot, whichever
             // backend is in use now
             // and so does a boot unit mise enabled that is not disabled yet
-            FirewallState::Absent => {
-                !managed
-                    && !nftables_leftover()
-                    && enabled_units(Path::new(ENABLED_UNIT_PATH)).is_empty()
-            }
+            FirewallState::Absent => !managed && !nftables_leftover() && listed_units.is_empty(),
             FirewallState::Disabled => {
                 no_nftables_leftover
-                    && !other_units_listed(backend)
+                    && !other_units_listed(backend, &listed_units)
                     && state.as_ref().is_some_and(|state| {
                         state.backend == backend
                             && state.digest == expected_digest
@@ -956,7 +968,7 @@ fn inspect_privileged(request: &FirewallRequest) -> FirewallInspection {
             }
             FirewallState::Enabled => {
                 no_nftables_leftover
-                    && !other_units_listed(backend)
+                    && !other_units_listed(backend, &listed_units)
                     && state.as_ref().is_some_and(|state| {
                         state.backend == backend
                             && state.digest == expected_digest
@@ -1052,7 +1064,11 @@ fn apply_privileged(request: &FirewallRequest) -> Result<()> {
             Removal::Switch
         };
         remove_backend(state.backend, removal)?;
-        restore_boot_units(Path::new(ENABLED_UNIT_PATH), boot_unit(state.backend));
+        if let Err(error) =
+            restore_boot_units(Path::new(ENABLED_UNIT_PATH), boot_unit(state.backend))
+        {
+            warn!("{error:#}");
+        }
     }
     if request.state == FirewallState::Absent {
         remove_backend(backend, Removal::Absent)?;
@@ -1060,7 +1076,7 @@ fn apply_privileged(request: &FirewallRequest) -> Result<()> {
             remove_nftables(Removal::Absent)?;
         }
         // the firewall is gone, so every unit mise enabled for it goes back
-        restore_boot_units(Path::new(ENABLED_UNIT_PATH), None);
+        restore_boot_units(Path::new(ENABLED_UNIT_PATH), None)?;
         remove_state()?;
         return Ok(());
     }
@@ -1092,8 +1108,10 @@ fn apply_privileged(request: &FirewallRequest) -> Result<()> {
         remove_nftables(Removal::Switch)?;
     }
     for other in PACKAGE_UNIT_BACKENDS {
-        if other != backend {
-            restore_boot_units(Path::new(ENABLED_UNIT_PATH), boot_unit(other));
+        if other != backend
+            && let Err(error) = restore_boot_units(Path::new(ENABLED_UNIT_PATH), boot_unit(other))
+        {
+            warn!("{error:#}");
         }
     }
     write_state(&FirewallStateFile {
@@ -1108,24 +1126,29 @@ fn apply_privileged(request: &FirewallRequest) -> Result<()> {
 const PACKAGE_UNIT_BACKENDS: [FirewallBackend; 2] =
     [FirewallBackend::Ufw, FirewallBackend::Firewalld];
 
-/// Whether mise still lists a unit it enabled for a backend other than
+/// Whether `listed` still holds a unit mise enabled for a backend other than
 /// `backend`, which an apply that stopped early can leave enabled.
-fn other_units_listed(backend: FirewallBackend) -> bool {
-    let listed = enabled_units(Path::new(ENABLED_UNIT_PATH));
+fn other_units_listed(backend: FirewallBackend, listed: &[String]) -> bool {
     PACKAGE_UNIT_BACKENDS.into_iter().any(|other| {
         other != backend
             && boot_unit(other).is_some_and(|unit| listed.iter().any(|name| name == unit))
     })
 }
 
-fn enabled_units(path: &Path) -> Vec<String> {
-    fs::read_to_string(path)
-        .unwrap_or_default()
+fn enabled_units(path: &Path) -> Result<Vec<String>> {
+    let body = match fs::read_to_string(path) {
+        Ok(body) => body,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(error) => {
+            return Err(error).wrap_err_with(|| format!("could not read {}", path.display()));
+        }
+    };
+    Ok(body
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .map(str::to_string)
-        .collect()
+        .collect())
 }
 
 fn write_enabled_units(path: &Path, units: &[String]) -> Result<()> {
@@ -1140,7 +1163,7 @@ fn write_enabled_units(path: &Path, units: &[String]) -> Result<()> {
 
 /// Adds a unit to the ones mise enabled, keeping any already listed.
 fn record_enabled_unit(path: &Path, unit: &str) -> Result<()> {
-    let mut units = enabled_units(path);
+    let mut units = enabled_units(path)?;
     if !units.iter().any(|listed| listed == unit) {
         units.push(unit.to_string());
         write_enabled_units(path, &units)?;
@@ -1150,19 +1173,36 @@ fn record_enabled_unit(path: &Path, unit: &str) -> Result<()> {
 
 /// Disables the boot units mise enabled, only `only` when given, so that
 /// removing the firewall leaves them as mise found them. The rules are gone
-/// by then, so a failure only warns, and the unit stays listed for the next
-/// removal.
-fn restore_boot_units(path: &Path, only: Option<&str>) {
+/// by then, so a disable failure only warns and keeps the unit listed for the
+/// next removal, unless the package's unit itself was uninstalled.
+fn restore_boot_units(path: &Path, only: Option<&str>) -> Result<()> {
     restore_boot_units_with(path, only, |unit| {
         let systemctl =
             mise_util::file::which("systemctl").ok_or_else(|| eyre!("systemctl not found"))?;
-        run(&systemctl, &["disable", "--", unit])
-    });
+        match run(&systemctl, &["disable", "--", unit]) {
+            Ok(()) => Ok(()),
+            Err(_) if unit_uninstalled(&systemctl, unit) => Ok(()),
+            Err(error) => Err(error),
+        }
+    })
 }
 
-fn restore_boot_units_with(path: &Path, only: Option<&str>, disable: impl Fn(&str) -> Result<()>) {
+fn unit_uninstalled(systemctl: &Path, unit: &str) -> bool {
+    systemd_booted()
+        && command_output_path(
+            systemctl,
+            &["show", "--property=LoadState", "--value", "--", unit],
+        )
+        .is_ok_and(|output| output.status.success() && output.stdout.trim_ascii() == b"not-found")
+}
+
+fn restore_boot_units_with(
+    path: &Path,
+    only: Option<&str>,
+    disable: impl Fn(&str) -> Result<()>,
+) -> Result<()> {
     let mut kept = vec![];
-    for unit in enabled_units(path) {
+    for unit in enabled_units(path)? {
         if only.is_some_and(|only| only != unit) {
             kept.push(unit);
         } else if let Err(error) = disable(&unit) {
@@ -1170,9 +1210,8 @@ fn restore_boot_units_with(path: &Path, only: Option<&str>, disable: impl Fn(&st
             kept.push(unit);
         }
     }
-    if let Err(error) = write_enabled_units(path, &kept) {
-        warn!("could not update {}: {error:#}", path.display());
-    }
+    write_enabled_units(path, &kept)
+        .wrap_err_with(|| format!("could not update {}", path.display()))
 }
 
 /// Whether mise's nftables unit, rules file or table is left on the host.
@@ -1560,9 +1599,10 @@ fn nftables_preflight(request: &FirewallRequest, digest: &str) -> Result<Nftable
     let systemctl = mise_util::file::which("systemctl")
         .ok_or_else(|| eyre!("nftables persistence requires systemctl"))?;
     // writing the unit file would replace a mask's link to /dev/null
-    if boot_unit_state(FirewallBackend::Nftables).is_some_and(|unit| unit.masked()) {
-        bail!("{NFT_UNIT} is masked; run `systemctl unmask {NFT_UNIT}` before applying");
-    }
+    check_nftables_boot_unit(
+        Path::new(NFT_UNIT_PATH),
+        boot_unit_state(FirewallBackend::Nftables).as_ref(),
+    )?;
     let rules = render_nftables(request, digest);
     run_with_stdin(&nft, &["-c", "-f", "-"], rules.as_bytes())?;
     let staged_rules = stage_atomic(Path::new(NFT_RULES_PATH), rules.as_bytes(), 0o600)?;
@@ -1575,6 +1615,23 @@ fn nftables_preflight(request: &FirewallRequest, digest: &str) -> Result<Nftable
         staged_rules,
         staged_unit,
     })
+}
+
+fn unit_file_masked(path: &Path) -> bool {
+    fs::read_link(path).is_ok_and(|target| target == Path::new("/dev/null"))
+}
+
+fn check_nftables_boot_unit(unit_path: &Path, unit: Option<&BootUnitState>) -> Result<()> {
+    if unit_file_masked(unit_path) || unit.is_some_and(BootUnitState::masked) {
+        bail!("{NFT_UNIT} is masked; run `systemctl unmask {NFT_UNIT}` before applying");
+    }
+    if unit.is_some_and(|unit| !unit.known()) {
+        bail!(
+            "could not inspect {NFT_UNIT} via systemctl before writing {}",
+            unit_path.display()
+        );
+    }
+    Ok(())
 }
 
 fn apply_nftables(plan: NftablesPlan) -> Result<()> {
@@ -1608,10 +1665,17 @@ fn remove_nftables(removal: Removal) -> Result<()> {
         run(&nft, &["delete", "table", "inet", NFT_TABLE])
             .wrap_err_with(|| format!("could not delete nftables table {NFT_TABLE}"))?;
     }
-    // stopping the unit leaves it inactive to match
+    // stopping the unit leaves it inactive to match; when its file exists on
+    // disk without `daemon-reload` having loaded it, `disable --now` would
+    // fail to stop an unloaded unit and wedge `state = "disabled"`
     let stopped = match mise_util::file::which("systemctl") {
         Some(systemctl) if Path::new(NFT_UNIT_PATH).exists() => {
-            run(&systemctl, &["disable", "--now", NFT_UNIT])
+            run(&systemctl, &["disable", NFT_UNIT]).and_then(|()| {
+                match boot_unit_state(FirewallBackend::Nftables) {
+                    Some(unit) if unit.active != "inactive" => run(&systemctl, &["stop", NFT_UNIT]),
+                    _ => Ok(()),
+                }
+            })
         }
         // a unit whose file an earlier removal deleted may no longer be
         // disabled, but it can be stopped; disabling then only drops an
@@ -5043,16 +5107,17 @@ render
         record_enabled_unit(&path, UFW_UNIT).unwrap();
         record_enabled_unit(&path, FIREWALLD_UNIT).unwrap();
         record_enabled_unit(&path, UFW_UNIT).unwrap();
-        assert_eq!(enabled_units(&path), [UFW_UNIT, FIREWALLD_UNIT]);
+        assert_eq!(enabled_units(&path).unwrap(), [UFW_UNIT, FIREWALLD_UNIT]);
 
         // a backend switch disables only the old backend's unit
         let disabled = std::cell::RefCell::new(vec![]);
         restore_boot_units_with(&path, Some(UFW_UNIT), |unit| {
             disabled.borrow_mut().push(unit.to_string());
             Ok(())
-        });
+        })
+        .unwrap();
         assert_eq!(*disabled.borrow(), [UFW_UNIT]);
-        assert_eq!(enabled_units(&path), [FIREWALLD_UNIT]);
+        assert_eq!(enabled_units(&path).unwrap(), [FIREWALLD_UNIT]);
 
         // a unit that cannot be disabled stays listed for the next removal
         record_enabled_unit(&path, UFW_UNIT).unwrap();
@@ -5061,10 +5126,43 @@ render
                 bail!("refused")
             }
             Ok(())
-        });
-        assert_eq!(enabled_units(&path), [FIREWALLD_UNIT]);
-        restore_boot_units_with(&path, None, |_| Ok(()));
+        })
+        .unwrap();
+        assert_eq!(enabled_units(&path).unwrap(), [FIREWALLD_UNIT]);
+        restore_boot_units_with(&path, None, |_| Ok(())).unwrap();
         assert!(!path.exists());
+
+        // an unreadable record fails closed instead of reading as empty or
+        // being overwritten
+        fs::write(&path, [0xff]).unwrap();
+        assert!(enabled_units(&path).is_err());
+        assert!(record_enabled_unit(&path, UFW_UNIT).is_err());
+        assert!(restore_boot_units_with(&path, None, |_| Ok(())).is_err());
+        assert_eq!(fs::read(&path).unwrap(), [0xff]);
+    }
+
+    #[test]
+    fn nftables_boot_unit_preflight_refuses_masked_symlinks_and_unknown_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit_path = dir.path().join(NFT_UNIT);
+        let unit = |active: &str, enabled: &str| BootUnitState {
+            name: NFT_UNIT.to_string(),
+            active: active.to_string(),
+            enabled: enabled.to_string(),
+        };
+        assert!(check_nftables_boot_unit(&unit_path, None).is_ok());
+        assert!(check_nftables_boot_unit(&unit_path, Some(&unit("inactive", "disabled"))).is_ok());
+        assert!(check_nftables_boot_unit(&unit_path, Some(&unit("unknown", "unknown"))).is_err());
+
+        std::os::unix::fs::symlink("/dev/null", &unit_path).unwrap();
+        let err = check_nftables_boot_unit(&unit_path, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is masked"), "{err}");
+        let err = check_nftables_boot_unit(&unit_path, Some(&unit("unknown", "unknown")))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is masked"), "{err}");
     }
 
     #[test]
