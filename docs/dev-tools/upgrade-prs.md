@@ -182,11 +182,13 @@ With fixups on the branch:
 - A run whose update is the same as the one mise's commit makes (the same
   files with the same contents) leaves the branch, fixups included, as it is.
   A group's `verify` task still runs first, and has to pass.
-- A run with a new update, or whose base changed a file that mise's commit or
-  a fixup changed, rebuilds the branch from the base without the fixups. The job then has to
-  push its fix again, as it would after Renovate rebases.
-- The pull request closes as stale only once every file mise's commit and the
-  fixups changed is the same on the base.
+- A run with an update to publish rebuilds the branch from the base without
+  the fixups when the update is new or the base changed a file that mise's
+  commit or a fixup changed. The job then has to push its fix again, as it
+  would after Renovate rebases.
+- A run with nothing to update leaves the branch as it is, even when the base
+  changed one of those files. The pull request closes as stale only once every
+  file mise's commit and the fixups changed is the same on the base.
 - The [rebase box](#rebase-a-pull-request) replaces the fixups, as it does
   any other commit.
 

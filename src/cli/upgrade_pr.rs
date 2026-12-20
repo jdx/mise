@@ -2831,7 +2831,16 @@ impl GitRepo {
 
     /// The files that differ between commits `from` and `to`.
     fn changed_between(&self, from: &str, to: &str) -> Result<Vec<String>> {
-        let changed = self.git(&["diff", "--name-only", "--no-renames", "-z", from, to])?;
+        // A gitlink counts too, whatever the checkout's config says.
+        let changed = self.git(&[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "-z",
+            from,
+            to,
+        ])?;
         Ok(changed.split_terminator('\0').map(str::to_string).collect())
     }
 
@@ -2902,6 +2911,7 @@ impl GitRepo {
             "--no-ext-diff",
             "--no-textconv",
             "--no-renames",
+            "--ignore-submodules=none",
             a,
             b,
             "--",
