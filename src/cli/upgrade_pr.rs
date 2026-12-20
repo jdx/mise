@@ -1483,6 +1483,18 @@ where
             own.fixups.len(),
             if own.fixups.len() == 1 { "" } else { "s" }
         );
+        // It publishes the update only while the fixups left mise's files as
+        // they were: a group could otherwise retire another pull request for
+        // an update this one no longer makes.
+        if let Some(tip) = &tip
+            && !git.same_files(&own_files, tip, &own.commit)?
+        {
+            info!(
+                "the fixup commits on {} changed the files of mise's update, so it does not count as publishing it",
+                target.branch
+            );
+            return Ok(None);
+        }
         return Ok(Some(pull));
     }
     if fixups > 0 {

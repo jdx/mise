@@ -650,7 +650,15 @@ set_body "${fix_pull##*/}" ../hand_body
 assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --group fix 2>&1" "already has this update"
 assert "git -C \"$REMOTE\" rev-parse mise/upgrade-fix" "$fixed_tip"
 set_body "${fix_pull##*/}" ../fix_body
-# A new update replaces it.
+# A fixup that rewrites one of mise's files is kept too, but the run does not
+# count as publishing the update.
+push_fixup test@test.com fix.lock "$(printf 'Rewrite\n\nMise-Upgrade-Fixup: mise/upgrade-fix')"
+fixed_tip=$(git -C "$REMOTE" rev-parse mise/upgrade-fix)
+MISE_LOG_LEVEL=info mise upgrade --pr --group fix >../keep.out 2>&1
+assert_contains "cat ../keep.out" "changed the files of mise's update"
+assert_not_contains "cat ../keep.out" "$fix_pull"
+assert "git -C \"$REMOTE\" rev-parse mise/upgrade-fix" "$fixed_tip"
+# A new update replaces them.
 assert_contains "FIX_TO=v3 mise upgrade --pr --group fix" "$fix_pull"
 assert "git -C \"$REMOTE\" show mise/upgrade-fix:fix.lock" "v3"
 assert_fail "git -C \"$REMOTE\" cat-file -e mise/upgrade-fix:fixed.txt"
