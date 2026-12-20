@@ -6,7 +6,7 @@ use eyre::{Result, eyre};
 use std::collections::BTreeSet;
 use std::path::Path;
 
-const DISCOVERY_PATHS: [&str; 3] = mise_pkg_env::VARIABLES;
+const DISCOVERY_PATHS: [&str; 3] = jdix_env::VARIABLES;
 
 /// A shim inherits the selected package paths. Record just those managed
 /// values so a nested explicit exec can restore the pristine environment.
@@ -84,9 +84,9 @@ fn installed_paths(
                 .map(|value| (key.into(), value.into()))
         })
         .collect();
-    let package = mise_pkg_env::from_output_roots([prefix])?;
+    let package = jdix_env::from_output_roots([prefix])?;
     let mut paths = EnvMap::new();
-    for (key, value) in mise_pkg_env::activation(&[package], &inherited)? {
+    for (key, value) in jdix_env::activation(&[package], &inherited)? {
         let key = key
             .into_string()
             .map_err(|_| eyre!("invalid package environment key"))?;

@@ -2,7 +2,7 @@
 //! The provider's installation inputs live for the duration of the plan.
 use super::{NativeLock, Roots, package_name, spec};
 use eyre::{Result, bail, ensure};
-use mise_pkg_core::{PackageRequest, Provider};
+use jdix_core::{PackageRequest, Provider};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -17,7 +17,7 @@ pub enum Group {
 #[serde(deny_unknown_fields)]
 pub struct CondaGroup {
     pub(super) channel: String,
-    pub(super) lock: mise_pkg_conda::GroupLock,
+    pub(super) lock: jdix_conda::GroupLock,
 }
 
 /// Declarations without a qualifier do not constrain the provider of a group.
