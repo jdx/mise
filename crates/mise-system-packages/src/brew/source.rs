@@ -523,25 +523,38 @@ fn build_env(
     let host_tag = tag::host_tag();
     let rf_tag = super::resolve::dep_tag(&rf.formula, &host_tag);
     let mut deps: Vec<&ResolvedFormula> = vec![];
-    let mut seen: std::collections::HashSet<&str> =
-        std::iter::once(rf.formula.name.as_str()).collect();
-    let mut queue = super::resolve::install_deps(&rf.formula, &rf_tag);
-    while let Some(dep) = queue.pop() {
-        let Some(other) = by_name.get(dep.as_str()) else {
+    // by identity: two taps can each have a formula of the same name
+    let mut seen: std::collections::HashSet<String> =
+        std::iter::once(super::resolve::formula_identity(&rf.formula)).collect();
+    // each name with the formula that names it, which says what tap a name
+    // without one is looked up in
+    let mut queue: Vec<(&String, &ResolvedFormula)> =
+        super::resolve::install_deps(&rf.formula, &rf_tag)
+            .into_iter()
+            .map(|dep| (dep, rf))
+            .collect();
+    while let Some((dep, dependent)) = queue.pop() {
+        let Some(other) = super::resolve::dependency(&by_name, dependent, dep) else {
             continue;
         };
-        if !seen.insert(other.formula.name.as_str()) {
+        if !seen.insert(super::resolve::formula_identity(&other.formula)) {
             continue;
         }
         deps.push(other);
         let other_tag = super::resolve::dep_tag(&other.formula, &host_tag);
-        queue.extend(super::resolve::runtime_deps(&other.formula, &other_tag));
+        queue.extend(
+            super::resolve::runtime_deps(&other.formula, &other_tag)
+                .into_iter()
+                .map(|dep| (dep, other)),
+        );
     }
-    let dep_opts: Vec<PathBuf> = deps
-        .iter()
-        .map(|other| opt.join(&other.formula.name))
-        .filter(|p| p.is_dir())
-        .collect();
+    let mut dep_opts: Vec<PathBuf> = vec![];
+    for other in &deps {
+        let path = opt.join(&other.formula.name);
+        if path.is_dir() && !dep_opts.contains(&path) {
+            dep_opts.push(path);
+        }
+    }
 
     let mut path: Vec<String> = dep_opts
         .iter()
@@ -1517,9 +1530,13 @@ end
         mise_util::file::write(&shim, SHIM_RB)?;
         mise_util::file::write(
             &formula_rb,
-            "class Example < Formula\n  option \"with-fancy\"\n  uses_from_macos \"zlib\" => :recommended\n  uses_from_macos \"bzip2\", { since: :catalina }\n  uses_from_macos \"expat\", since: :catalina\n  FANCY = build.with?(\"fancy\")\n  ZLIB = build.with?(\"zlib\")\n  def install\n    (prefix/\"fancy\").write(FANCY.to_s)\n    (prefix/\"zlib\").write(ZLIB.to_s)\n  end\nend\n",
+            "class Example < Formula\n  option \"with-fancy\"\n  depends_on \"python@3.12\" => :optional\n  uses_from_macos \"zlib\" => :recommended\n  uses_from_macos \"bzip2\", { since: :catalina }\n  uses_from_macos \"expat\", since: :catalina\n  FANCY = build.with?(\"fancy\")\n  ZLIB = build.with?(\"zlib\")\n  def install\n    (prefix/\"fancy\").write(FANCY.to_s)\n    (prefix/\"zlib\").write(ZLIB.to_s)\n    (prefix/\"declared\").write(self.class.declared_dependency_names.join(\",\"))\n  end\nend\n",
         )?;
-        for (options, expected) in [("", "false"), ("with-fancy", "true")] {
+        for (options, expected) in [
+            ("", "false"),
+            ("with-fancy", "true"),
+            ("with-python@3.12", "false"),
+        ] {
             let output = std::process::Command::new(&ruby)
                 .arg(&shim)
                 .current_dir(&buildpath)
@@ -1541,6 +1558,14 @@ end
             let got =
                 mise_util::file::read_to_string(tmp.path().join("Cellar/example/1.0.0/fancy"))?;
             assert_eq!(got, expected, "options: {options:?}");
+            // an unselected optional dependency does not steer the python helpers
+            let declared =
+                mise_util::file::read_to_string(tmp.path().join("Cellar/example/1.0.0/declared"))?;
+            assert_eq!(
+                declared.contains("python@3.12"),
+                options == "with-python@3.12",
+                "{declared}"
+            );
             // a recommended `uses_from_macos` is default-on on Linux only
             let zlib =
                 mise_util::file::read_to_string(tmp.path().join("Cellar/example/1.0.0/zlib"))?;

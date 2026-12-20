@@ -77,7 +77,20 @@ pub fn select_requests(
     }
 }
 
+/// Nothing: system services are only applied on Linux, and nothing records
+/// a reload for one anywhere else.
+pub fn select_pending(
+    _declared: Vec<ServiceRequest>,
+    _pending: &std::collections::BTreeSet<String>,
+) -> Vec<ServiceRequest> {
+    vec![]
+}
+
 pub fn inspect_requests(_requests: &mut [ServiceRequest]) {}
+
+pub fn pending_reload_services() -> std::collections::BTreeSet<String> {
+    std::collections::BTreeSet::new()
+}
 
 pub fn plans_with_notifications(
     _requests: &[ServiceRequest],

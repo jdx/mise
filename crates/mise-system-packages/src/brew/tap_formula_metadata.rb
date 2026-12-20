@@ -273,25 +273,27 @@ class BottleSpec
 end
 
 # What `build` answers in a formula's class body (`depends_on "x" if
-# build.with?("y")`). The metadata is the same whatever options a config
-# selects, so it describes the formula as built with none: an option is off
-# unless the formula declares `without-<name>`, which `recommended` dependencies
-# do as well.
+# build.with?("y")`): the options the config selected, as the build shim sees
+# them. An option is off unless selected, except one the formula makes
+# default-on with `without-<name>` (which a `:recommended` dependency does).
 class MetadataBuildOptions
+  SELECTED = ENV.fetch("MISE_BREW_OPTIONS", "").split.freeze
+
   def initialize(klass) = @klass = klass
 
   def with?(name)
     name = name.respond_to?(:option_name) ? name.option_name : name.to_s
+    return true if include?("with-#{name}")
     return false if @klass.declared_options.include?("with-#{name}")
-    @klass.declared_options.include?("without-#{name}")
+    @klass.declared_options.include?("without-#{name}") && !include?("without-#{name}")
   end
 
   def without?(name) = !with?(name)
   def head? = false
   def stable? = true
   def bottle? = false
-  def include?(_name) = false
-  def used_options = []
+  def include?(name) = SELECTED.include?(name.to_s)
+  def used_options = SELECTED.map { |name| "--#{name}" }
   def unused_options = []
 end
 
@@ -366,6 +368,8 @@ class Formula
       declared_options << "with-#{short_name}" if kinds.include?(:optional)
       declared_options << "without-#{short_name}" if kinds.include?(:recommended)
       return if kind == :test || (!kinds.empty? && kinds.all? { |value| value == :test })
+      # an optional or recommended one counts only if this build selects it
+      return if (kinds.include?(:optional) || kinds.include?(:recommended)) && !build.with?(short_name)
       target = kind == :build || kinds.include?(:build) ? @build_dependencies : @runtime_dependencies
       target << name.to_s
     end
@@ -373,17 +377,7 @@ class Formula
     # older formulae pass the bounds as a trailing positional hash
     def uses_from_macos(spec = nil, _bounds = nil, **options)
       return unless OS.linux?
-      # A positional spec is recorded as it always was. The keyword form
-      # (`uses_from_macos "zlib" => :optional`) was dropped before; its optional
-      # ones stay off, since the metadata cannot know the selected options, but
-      # still declare their option.
-      return depends_on(spec) unless spec.nil?
-      keyword_spec = options.select { |key, _| key.is_a?(String) }
-      if Array(keyword_spec.values.first).include?(:optional)
-        declared_options << "with-#{keyword_spec.keys.first.split("/").last}"
-        return
-      end
-      depends_on(keyword_spec)
+      depends_on(spec.nil? ? options.select { |key, _| key.is_a?(String) } : spec)
     end
 
     def stable(&block)

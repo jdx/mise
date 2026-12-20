@@ -198,6 +198,17 @@ impl OutdatedInfo {
                 oi.tool_version.request.version()
             );
         }
+        // The lockfile can pin a release younger than a release-age cutoff
+        // allows, and an upgrade PR job installs nothing, which leaves
+        // `current` empty. The cutoff holds back new releases; it must not
+        // move that pin back.
+        if precedes_locked(config, &t, &oi.tool_version, &oi.latest).await {
+            trace!(
+                "skipping {}: {} comes before the locked {}",
+                oi.name, oi.latest, oi.tool_version.version
+            );
+            return Ok(None);
+        }
         // Asked for after the up-to-date checks above, so a tool that is not
         // going to be reported does not pay for the lookup, and only by callers
         // that report it: it can read a version list resolution did not need.
@@ -552,6 +563,39 @@ fn is_up_to_date(unordered: bool, current: &str, latest: &str) -> bool {
     } else {
         !is_outdated_version(current, latest)
     }
+}
+
+/// Whether `candidate` is an earlier release than the version the lockfile
+/// pins for `tv`. The lockfile's version is opaque, so the backend says which
+/// release is earlier: its list of releases, selected with the request's own
+/// options as the candidate was, is in release order. False when `tv` did
+/// not resolve from the lockfile, when the backend's versions have no order,
+/// or when it does not list both.
+async fn precedes_locked(
+    config: &Arc<Config>,
+    backend: &ABackend,
+    tv: &ToolVersion,
+    candidate: &str,
+) -> bool {
+    // Set wherever resolution took the lockfile's version, after expanding an
+    // alias too, so no second lookup can miss what the first one found.
+    if !tv.resolved_from_lockfile()
+        || tv.version == candidate
+        || backend.versions_are_unordered(&tv.request.version())
+    {
+        return false;
+    }
+    let Ok(versions) = backend
+        .list_remote_versions_with_selection_options(config, &tv.request.options(), false)
+        .await
+    else {
+        return false;
+    };
+    let position = |version: &str| versions.iter().position(|v| v == version);
+    matches!(
+        (position(candidate), position(&tv.version)),
+        (Some(candidate), Some(locked)) if candidate < locked
+    )
 }
 
 /// Checks whether the current version is older than a backend-selected candidate.

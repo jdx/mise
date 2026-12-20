@@ -85,6 +85,49 @@ pub struct AccountRequests {
     pub users: Vec<UserRequest>,
 }
 
+impl AccountRequests {
+    /// Leave these accounts as they are: their own entries, and any group
+    /// declared absent that one of them is in now, since removing it would
+    /// change that account's access too.
+    pub fn leave_users(&mut self, users: &[String]) {
+        if users.is_empty() {
+            return;
+        }
+        self.users.retain(|user| !users.contains(&user.name));
+        let memberships: Vec<Option<BTreeSet<String>>> =
+            users.iter().map(|user| groups_of(user)).collect();
+        self.groups.retain(|group| {
+            group.state != AccountState::Absent
+                || !memberships.iter().any(|groups| {
+                    // when they cannot be listed, keep the group rather than
+                    // guess
+                    groups
+                        .as_ref()
+                        .is_none_or(|groups| groups.contains(&group.name))
+                })
+        });
+    }
+}
+
+/// The groups `user` is in now, as the system resolves them (`id -Gn`, which
+/// asks the name service, and on macOS the membership API, rather than
+/// reading member lists); empty for a user that does not exist, `None` when
+/// they cannot be listed.
+fn groups_of(user: &str) -> Option<BTreeSet<String>> {
+    match nix::unistd::User::from_name(user) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Some(BTreeSet::new()),
+        Err(_) => return None,
+    }
+    let output = Command::new("id").args(["-Gn", "--", user]).output().ok()?;
+    output.status.success().then(|| {
+        String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .map(str::to_string)
+            .collect()
+    })
+}
+
 #[derive(Clone, Debug)]
 enum GroupInspection {
     Missing,
@@ -2018,6 +2061,19 @@ fn run_account_command(program: &str, args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn groups_of_asks_the_system() {
+        let root_group = nix::unistd::Group::from_gid(nix::unistd::Gid::from_raw(0))
+            .unwrap()
+            .unwrap()
+            .name;
+        assert!(groups_of("root").unwrap().contains(&root_group));
+        assert_eq!(
+            groups_of("mise-no-such-user-for-tests"),
+            Some(BTreeSet::new())
+        );
+    }
 
     fn user(platform: Platform, inspection: UserInspection) -> UserRequest {
         UserRequest {

@@ -61,3 +61,94 @@ assert_succeed "mise bootstrap packages use --yes apt:bc"
 assert_contains "cat mise.toml" '"apt:bc" = "latest"'
 assert_contains "mise bootstrap packages status" "installed"
 assert_succeed "bc --version"
+
+# state = "absent" removes an installed package with apt-get remove
+cat <<EOF2 >mise.toml
+[bootstrap.packages]
+"apt:bc" = { state = "absent" }
+EOF2
+assert_contains "mise bootstrap packages status" "unexpectedly installed"
+assert_fail "mise bootstrap packages status --missing"
+assert_contains "mise bootstrap packages apply --dry-run" "apt-get -y -o APT::Get::AutomaticRemove=false -o APT::Get::Purge=false remove -- bc"
+assert_succeed "bc --version"
+assert_succeed "mise bootstrap packages apply --yes"
+assert_fail "bc --version"
+assert_succeed "mise bootstrap packages status --missing"
+assert_contains "mise bootstrap packages apply --yes 2>&1" "already absent"
+
+# a removal that would take a package nobody declared absent removes nothing
+mkdir -p debs/lib/DEBIAN debs/app/DEBIAN
+cat <<EOF2 >debs/lib/DEBIAN/control
+Package: mise-e2e-lib
+Version: 1.0
+Architecture: all
+Maintainer: mise <e2e@mise.invalid>
+Description: mise e2e library
+EOF2
+cat <<EOF2 >debs/app/DEBIAN/control
+Package: mise-e2e-app
+Version: 1.0
+Architecture: all
+Depends: mise-e2e-lib
+Maintainer: mise <e2e@mise.invalid>
+Description: mise e2e app
+EOF2
+dpkg-deb --build debs/lib lib.deb >/dev/null
+dpkg-deb --build debs/app app.deb >/dev/null
+# dpkg runs ldconfig and start-stop-daemon from the sbin directories
+PATH="/usr/sbin:/sbin:$PATH" dpkg -i lib.deb app.deb >/dev/null
+cat <<EOF2 >mise.toml
+[bootstrap.packages]
+"apt:mise-e2e-lib" = { state = "absent" }
+EOF2
+assert_fail "mise bootstrap packages apply --dry-run" "would also remove mise-e2e-app"
+assert_fail "mise bootstrap packages apply --yes" "would also remove mise-e2e-app"
+assert_contains "dpkg-query -W -f='\${db:Status-Status}' mise-e2e-lib" "installed"
+assert_not_contains "dpkg-query -W -f='\${db:Status-Status}' mise-e2e-lib" "not-installed"
+cat <<EOF2 >mise.toml
+[bootstrap.packages]
+"apt:mise-e2e-lib" = { state = "absent" }
+"apt:mise-e2e-app" = { state = "absent" }
+EOF2
+assert_succeed "mise bootstrap packages apply --yes"
+assert_succeed "mise bootstrap packages status --missing"
+
+# an absent source removes the file mise wrote and the keyring an early build
+# left, and never a file of the same name that someone else wrote
+mkdir -p /etc/apt/keyrings
+cat <<EOF2 >/etc/apt/sources.list.d/mise-gone.sources
+# Written by mise for [bootstrap.apt.sources.gone]; changes here are overwritten.
+Types: deb
+URIs: file:/nonexistent
+Suites: ./
+Enabled: no
+EOF2
+echo key >/etc/apt/keyrings/mise-gone.gpg
+cat <<EOF2 >/etc/apt/sources.list.d/mise-handmade.sources
+Types: deb
+URIs: file:/nonexistent
+Suites: ./
+Enabled: no
+EOF2
+cat <<EOF2 >mise.toml
+[bootstrap.apt.sources]
+gone = { state = "absent" }
+handmade = { state = "absent" }
+never-added = { state = "absent" }
+# present sources still wait for a package that needs them
+vendor = { uris = "https://example.com/apt", key = "https://example.com/key.asc", fingerprint = "9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88" }
+EOF2
+mise bootstrap packages apply --dry-run >dry-run.log 2>&1
+cat dry-run.log
+assert_contains "cat dry-run.log" "remove /etc/apt/sources.list.d/mise-gone.sources"
+assert_contains "cat dry-run.log" "remove /etc/apt/keyrings/mise-gone.gpg"
+assert_contains "cat dry-run.log" "which mise did not write"
+assert_not_contains "cat dry-run.log" "remove /etc/apt/sources.list.d/mise-handmade.sources"
+assert_not_contains "cat dry-run.log" "never-added"
+assert_not_contains "cat dry-run.log" "mise-vendor"
+assert_succeed "test -e /etc/apt/sources.list.d/mise-gone.sources"
+assert_succeed "mise bootstrap packages apply --yes"
+assert_fail "test -e /etc/apt/sources.list.d/mise-gone.sources"
+assert_fail "test -e /etc/apt/keyrings/mise-gone.gpg"
+assert_succeed "test -e /etc/apt/sources.list.d/mise-handmade.sources"
+assert_not_contains "mise bootstrap packages apply --dry-run 2>&1" "mise-gone"

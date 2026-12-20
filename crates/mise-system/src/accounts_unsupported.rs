@@ -45,6 +45,13 @@ pub struct AccountRequests {
     pub users: Vec<UserRequest>,
 }
 
+impl AccountRequests {
+    /// Leave these accounts' own entries as they are.
+    pub fn leave_users(&mut self, users: &[String]) {
+        self.users.retain(|user| !users.contains(&user.name));
+    }
+}
+
 impl GroupRequest {
     pub(crate) fn plan(&self) -> ResourcePlan {
         ResourcePlan::new(

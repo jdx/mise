@@ -79,6 +79,9 @@ pub struct RemoteRunOptions {
     pub connect_timeout: u16,
     /// Secrets resolved on this machine and handed to each host's bootstrap.
     pub forwarded_secrets: crate::secrets::ForwardedSecrets,
+    /// The account a host starts with (`--initial-user`), which creates the
+    /// inventory user before the run; see [`super::remote_first_run`].
+    pub initial_user: Option<String>,
 }
 
 #[derive(Default)]
@@ -425,7 +428,45 @@ pub async fn run(
     repository: Option<&super::remote_repository::Source>,
     fleet: HostRun,
 ) -> Result<Option<u64>> {
-    run_inner(host, options, artifacts, repository, fleet).await
+    use super::remote_first_run::{FirstRun, hand_over, revoke};
+    let grant = match &options.initial_user {
+        Some(initial_user) => match hand_over(
+            host,
+            initial_user,
+            options,
+            artifacts,
+            fleet.prefix.as_deref(),
+            fleet.batch_mode,
+        )
+        .await?
+        {
+            FirstRun::NotNeeded => None,
+            // the inventory user does not exist yet, so there is nothing more
+            // a dry run can inspect
+            FirstRun::Previewed => return Ok(None),
+            FirstRun::HandedOver { grant } => grant,
+        },
+        None => None,
+    };
+    let batch_mode = fleet.batch_mode;
+    let result = run_inner(host, options, artifacts, repository, fleet, grant.is_some()).await;
+    let Some(grant) = grant else {
+        return result;
+    };
+    if options.dry_run {
+        // only a grant an earlier run left gets here in a dry run
+        miseprintln!("Would then remove {}", super::first_run_grant::PATH);
+        return result;
+    }
+    // also after a failed run: the grant is for this run only
+    match revoke(host, options.connect_timeout, batch_mode, &grant).await {
+        Ok(()) => result,
+        Err(error) if result.is_ok() => Err(error),
+        Err(error) => {
+            warn!("{error:#}");
+            result
+        }
+    }
 }
 
 /// Check one host for `mise bootstrap remote status`: open an SSH session,
@@ -518,7 +559,7 @@ pub async fn status(
                     None
                 }
             };
-            let mut argv = bootstrap_env(&session, &path, &project, true, &[])?;
+            let mut argv = bootstrap_env(&session, host, &path, &project, true, &[])?;
             argv.extend(provisioned.durable_env());
             argv.extend([
                 mise,
@@ -619,6 +660,7 @@ async fn run_inner(
     artifacts: &tokio::sync::Mutex<RemoteArtifactResolver>,
     repository: Option<&super::remote_repository::Source>,
     fleet: HostRun,
+    first_run_grant: bool,
 ) -> Result<Option<u64>> {
     let ssh = mise_util::file::which_spawnable("ssh")
         .ok_or_else(|| eyre!("required command 'ssh' not found"))?;
@@ -662,7 +704,10 @@ async fn run_inner(
             options,
             artifacts,
             repository,
-            fleet.sudo_password,
+            StagedAccess {
+                sudo_password: fleet.sudo_password,
+                first_run_grant,
+            },
         )
         .await
     })
@@ -672,7 +717,7 @@ async fn run_inner(
 
 // Cleanup deliberately lives outside the interruptible future. Two bounded
 // attempts handle transient failures without blocking a Tokio worker in Drop.
-async fn finish_session<T>(
+pub(crate) async fn finish_session<T>(
     session: &SshSession<'_>,
     staging: Option<&str>,
     retain: bool,
@@ -741,6 +786,14 @@ printf 'mktemp returned an unsafe staging path: %s\n' "$staging" >&2
 exit 1"#
 }
 
+/// How the bootstrap on the host gets root.
+struct StagedAccess {
+    /// The checked sudo password, to answer the host's sudo with
+    sudo_password: Option<super::remote_sudo::Password>,
+    /// The run uses the temporary sudo grant of `--initial-user`
+    first_run_grant: bool,
+}
+
 async fn run_staged(
     session: &SshSession<'_>,
     tar: &Path,
@@ -748,8 +801,12 @@ async fn run_staged(
     options: &RemoteRunOptions,
     artifacts: &tokio::sync::Mutex<RemoteArtifactResolver>,
     repository: Option<&super::remote_repository::Source>,
-    sudo_password: Option<super::remote_sudo::Password>,
+    access: StagedAccess,
 ) -> Result<Option<u64>> {
+    let StagedAccess {
+        sudo_password,
+        first_run_grant,
+    } = access;
     let project = format!("{staging}/project");
     let preview_setup = options.dry_run
         && match repository {
@@ -879,12 +936,18 @@ async fn run_staged(
     let sudo_env: &[String] = &[];
     let mut argv = bootstrap_env(
         session,
+        session.host,
         staging,
         &project,
         repository.is_none() || preview_setup,
         sudo_env,
     )?;
     argv.extend(provisioned.durable_env());
+    if first_run_grant {
+        // the grant is this run's own, removed after it: the host's bootstrap
+        // must not take it for one an earlier run left behind
+        argv.push(format!("{}=1", super::first_run_grant::IN_USE_ENV));
+    }
     let source = match repository {
         Some(repository) => super::last_applied::Source {
             commit: Some(repository.revision.clone()),
@@ -1042,8 +1105,9 @@ async fn last_applied(session: &SshSession<'_>, mise: &str) -> Option<String> {
 /// The `env` words that start a bootstrap command in `project` on the host:
 /// trust the project, select the host's config environments, and, with
 /// `ceiling`, stop config search at the staging directory.
-fn bootstrap_env(
+pub(crate) fn bootstrap_env(
     session: &SshSession<'_>,
+    context: &RemoteHost,
     staging: &str,
     project: &str,
     ceiling: bool,
@@ -1063,7 +1127,7 @@ fn bootstrap_env(
     argv.push(format!(
         "{}={}",
         crate::host_context::ENV_VAR,
-        session.host.host_context()?
+        context.host_context()?
     ));
     argv.extend(sudo_env.iter().cloned());
     if ceiling {
@@ -1591,7 +1655,11 @@ impl RemoteHost {
     }
 }
 
-async fn upload_source(session: &SshSession<'_>, tar: &Path, project: &str) -> Result<()> {
+pub(crate) async fn upload_source(
+    session: &SshSession<'_>,
+    tar: &Path,
+    project: &str,
+) -> Result<()> {
     if session.quiet {
         debug!(
             "{}: uploading {}",
@@ -3112,7 +3180,7 @@ pub(crate) struct SshSession<'a> {
 }
 
 impl SshSession<'_> {
-    async fn status_async(&self, remote_argv: &[&str], tty: bool) -> Result<()> {
+    pub(crate) async fn status_async(&self, remote_argv: &[&str], tty: bool) -> Result<()> {
         if let Some(prefix) = &self.prefix {
             return self
                 .prefixed_status_async(remote_argv, prefix, Stdio::null())

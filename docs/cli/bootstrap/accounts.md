@@ -21,7 +21,7 @@ state.
 
 ## Subcommands
 
-- [`mise bootstrap accounts apply [-n --dry-run] [-y --yes]`](/cli/bootstrap/accounts/apply.html)
+- [`mise bootstrap accounts apply [FLAGS]`](/cli/bootstrap/accounts/apply.html)
 - [`mise bootstrap accounts status [-J --json] [--missing]`](/cli/bootstrap/accounts/status.html)
 
 <!-- generated reference navigation -->

@@ -66,7 +66,7 @@ prerequisites, package names, and the commands mise runs.
 | Manager                                                     | Runs on                                           | Version pins                                        | `state = "absent"` | Import, prune                             |
 | ----------------------------------------------------------- | ------------------------------------------------- | --------------------------------------------------- | ------------------ | ----------------------------------------- |
 | [`apk`](/bootstrap/packages/apk.html)                       | Alpine Linux                                      | Yes                                                 | No                 | No                                        |
-| [`apt`](/bootstrap/packages/apt.html)                       | Debian, Ubuntu, and derivatives                   | Yes                                                 | No                 | Prune                                     |
+| [`apt`](/bootstrap/packages/apt.html)                       | Debian, Ubuntu, and derivatives                   | Yes                                                 | Yes                | Prune                                     |
 | [`aur`](/bootstrap/packages/aur.html)                       | Arch-based Linux with `yay` or `paru`             | No                                                  | No                 | Prune                                     |
 | [`brew`](/bootstrap/packages/brew.html)                     | macOS on Apple Silicon, Linux x86_64 and arm64    | No; use a versioned formula such as `postgresql@17` | No                 | Import and prune                          |
 | [`brew-cask`](/bootstrap/packages/brew-cask.html)           | macOS; font casks on Linux                        | No                                                  | No                 | Prune casks mise installed                |
@@ -240,8 +240,8 @@ manager with `--manager` is an error.
 
 ## Remove packages {#remove-a-package-declaratively}
 
-`macports`, `pacman`, `scoop`, `snap`, and `zypper` remove a package declared
-with `state = "absent"`. So does `dnf` on a
+`apt`, `macports`, `pacman`, `scoop`, `snap`, and `zypper` remove a package
+declared with `state = "absent"`. So does `dnf` on a
 [Fedora Atomic host](/bootstrap/packages/dnf.html#fedora-atomic-hosts) that
 layers packages.
 

@@ -51,6 +51,10 @@ use crate::ui::table::MiseTable;
         help = "Ask each host's sudo password up front, then run four hosts at a time"
     ),
     example(
+        "mise bootstrap remote web1 --initial-user root",
+        help = "First run on a host that has only root: create the inventory user, then run as it"
+    ),
+    example(
         "mise bootstrap remote --host ubuntu@cache.example.com -i ~/.ssh/mise-cache --install-mise",
         help = "Leave mise installed on the host after the run"
     ),
@@ -135,6 +139,28 @@ pub(super) struct BootstrapRemote {
     /// inspects the target.
     #[usage(long, short = 'n')]
     dry_run: bool,
+
+    /// Account to create the host's inventory user with, on a host that has only root
+    ///
+    /// For a host whose installer left only root (or an account with
+    /// passwordless sudo). mise first connects as this account and applies
+    /// only `[bootstrap.users]`, `[bootstrap.groups]` and
+    /// `[bootstrap.ssh.authorized_keys]`. It then checks, over a new
+    /// connection, that the host's own user can log in and sudo without a
+    /// password, granting it sudo for the run in
+    /// `/etc/sudoers.d/mise-first-run` if it cannot. Only then does it run the
+    /// whole bootstrap as that user, and it removes the grant afterwards. If a
+    /// check fails, the run stops and this account can still log in. When
+    /// the host's own user can already log in and sudo, this does nothing. A
+    /// grant a run could not remove is removed by the next `mise bootstrap`
+    /// on the host. See
+    /// https://mise.jdx.dev/bootstrap/remote.html#hosts-that-start-with-only-root.
+    #[usage(
+        long,
+        value_name = "USER",
+        conflicts = ["adopt", "ask_sudo_password", "sudo_askpass"]
+    )]
+    initial_user: Option<String>,
 
     /// Install the provisioned mise on each host instead of only staging it
     ///
@@ -629,6 +655,24 @@ impl BootstrapRemote {
             );
         }
 
+        // the first run applies accounts and authorized keys before anything
+        // the selection could leave out, so it needs both parts selected
+        if self.initial_user.is_some() {
+            use super::parts::BootstrapPart;
+            for (part, name) in [
+                (BootstrapPart::Accounts, "accounts"),
+                (BootstrapPart::Ssh, "ssh"),
+            ] {
+                let left_out = self.skip.iter().any(|arg| arg.part == part)
+                    || (!self.only.is_empty() && !self.only.iter().any(|arg| arg.part == part));
+                if left_out {
+                    bail!(
+                        "--initial-user applies the {name} part as the initial user before anything else, so --only and --skip must keep it"
+                    );
+                }
+            }
+        }
+
         let overrides = system::remote::RemoteOverrides {
             from_git: self.adopt.is_some(),
             source: self.source,
@@ -669,6 +713,7 @@ impl BootstrapRemote {
                 config.clone() as Arc<dyn system::host::BootstrapConfig>,
                 self.prompt_secrets,
             )?,
+            initial_user: self.initial_user.clone(),
         };
         if !self.dry_run {
             // before the first connection, so a missing value cannot leave
@@ -678,6 +723,9 @@ impl BootstrapRemote {
         let mut configuration_errors = vec![];
         for host in selected.values_mut() {
             let checked = host.apply_overrides(&overrides).and_then(|()| {
+                if let Some(initial_user) = &self.initial_user {
+                    system::remote_first_run::check(host, initial_user)?;
+                }
                 // before the first connection, so one bad source cannot leave
                 // other hosts half bootstrapped
                 if overrides.from_git || self.yes {
@@ -1062,6 +1110,7 @@ impl BootstrapRemote {
             host,
             identity_file,
             dry_run,
+            initial_user,
             install_mise,
             keep_staging,
             max_failures,
@@ -1111,6 +1160,7 @@ impl BootstrapRemote {
             ("--host", !host.is_empty()),
             ("--identity-file", identity_file.is_some()),
             ("--dry-run", *dry_run),
+            ("--initial-user", initial_user.is_some()),
             ("--install-mise", install_mise.is_some()),
             ("--keep-staging", *keep_staging),
             ("--max-failures", max_failures.is_some()),
