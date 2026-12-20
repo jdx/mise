@@ -89,12 +89,25 @@ fn reopen(store: &Path) -> Result<()> {
     }
 }
 
-fn check_open(store: &Path) -> Result<()> {
+/// Whether an unfinished teardown closed the user's own /nix/store, so
+/// that setup would reopen it.
+pub fn system_store_closed() -> Result<bool> {
+    closed(Path::new(mise_pkg_store::system::STORE))
+}
+
+fn closed(store: &Path) -> Result<bool> {
     match store.join(TEARDOWN).symlink_metadata() {
-        Ok(_) => bail!(TEARDOWN_PENDING),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(err.into()),
     }
+}
+
+fn check_open(store: &Path) -> Result<()> {
+    if closed(store)? {
+        bail!(TEARDOWN_PENDING);
+    }
+    Ok(())
 }
 
 /// Held from before receipt lookup through publication or command completion.
@@ -219,13 +232,16 @@ mod tests {
         assert!(error.contains("unfinished Nix workload"), "{error}");
         assert!(!store.join(TEARDOWN).exists());
         fs::remove_file(path)?;
+        assert!(!closed(&store)?);
         // Then it closes the store, and no later lease starts there.
         close(&store)?;
+        assert!(closed(&store)?);
         let error = check_open(&store).unwrap_err().to_string();
         assert!(error.contains("being removed"), "{error}");
         // An interrupted teardown runs again, and setup reopens the store.
         close(&store)?;
         reopen(&store)?;
+        assert!(!closed(&store)?);
         check_open(&store)?;
         // With no store directory, nothing can be using it.
         close(&tmp.path().join("missing"))
