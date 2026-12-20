@@ -8,8 +8,8 @@ use super::{Config, Settings, SettingsExt, Target};
 #[cfg(test)]
 use crate::cmd::RunningPidGuard;
 use eyre::{Result, WrapErr};
-use mise_pkg::nix::Client;
-use mise_pkg_nix_build::{AppProgram, ResolvedInstallable};
+use jdix_lib::nix::Client;
+use jdix_nix_build::{AppProgram, ResolvedInstallable};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -76,7 +76,7 @@ pub async fn run(
 
 #[cfg(target_os = "linux")]
 pub(super) fn launch_sandboxed(
-    program: mise_pkg_nix_build::SandboxedProgram,
+    program: jdix_nix_build::SandboxedProgram,
     lease: Arc<runtime::Lease>,
     args: Vec<String>,
 ) -> Result<ExitStatus> {

@@ -378,8 +378,8 @@ pub(crate) fn develop_libraries(
     config: &Config,
     project: &Path,
     store: &Path,
-    client: &mise_pkg::nix::Client,
-) -> Result<mise_pkg_nix_build::DevShellLibraries> {
+    client: &jdix_lib::nix::Client,
+) -> Result<jdix_nix_build::DevShellLibraries> {
     ensure_enabled()?;
     let file = project.join("mise.toml");
     let mut declarations = config
@@ -421,7 +421,7 @@ pub(crate) fn develop_libraries(
 pub(crate) fn environment(
     config: &Config,
     task: Option<(&Task, &Config)>,
-) -> Result<Option<mise_pkg_core::PackageEnvironment>> {
+) -> Result<Option<jdix_core::PackageEnvironment>> {
     let project = Scope::project(config)?;
     let (scope, project_only) = match task {
         Some((t, _)) if !t.packages.is_empty() => {

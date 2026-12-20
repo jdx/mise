@@ -7,7 +7,7 @@ use super::{
 use crate::config::Settings;
 use crate::dirs;
 use eyre::{Result, WrapErr, ensure};
-use mise_pkg::nix::{
+use jdix_lib::nix::{
     Client, Object,
     gc::{Entry, Inventory, Registry, Root, RootKind},
 };

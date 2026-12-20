@@ -3,7 +3,7 @@
 use super::{Settings, SettingsExt};
 use eyre::{Result, ensure, eyre};
 use futures_util::TryStreamExt;
-use mise_pkg_nix_build::{FlakeClosure, GoVendorPackage, LocalFlake, PublicGoProxy};
+use jdix_nix_build::{FlakeClosure, GoVendorPackage, LocalFlake, PublicGoProxy};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Cursor, Read};
 use std::sync::Arc;
@@ -105,7 +105,7 @@ impl Approvals {
             return Ok(None);
         };
         let request = GoVendorPackage::new(root, package, drv, toolchain, &self.policy)?;
-        let key = mise_pkg::narinfo_path(&package.0.derivations[drv].outputs["out"])
+        let key = jdix_lib::narinfo_path(&package.0.derivations[drv].outputs["out"])
             .ok_or_else(|| eyre!("invalid Go vendor output"))?;
         Ok(Some(Vendor {
             request,

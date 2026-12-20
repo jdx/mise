@@ -158,7 +158,7 @@ fn sandbox_local_app_replays_without_relocation_or_writer_locks() -> Result<()> 
         go: None,
         trees: None,
     };
-    let target = mise_pkg::narinfo_path(app.store_path()).unwrap();
+    let target = jdix_lib::narinfo_path(app.store_path()).unwrap();
     let prepare = |offline| {
         sandbox_program(
             &resolved,

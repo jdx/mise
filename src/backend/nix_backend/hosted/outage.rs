@@ -158,7 +158,7 @@ mod tests {
             Ok(Box::new(io::repeat(b'x')))
         })?;
         assert_eq!(bytes.len(), 257);
-        assert!(mise_pkg_index::feed::Checkpoint::from_pointer(&bytes).is_err());
+        assert!(jdix_index::feed::Checkpoint::from_pointer(&bytes).is_err());
         Ok(())
     }
 
