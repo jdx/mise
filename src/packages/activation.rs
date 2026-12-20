@@ -3,10 +3,10 @@ use crate::config::Config;
 use crate::env;
 use crate::env_diff::{EnvDiff, EnvMap};
 use eyre::{Result, eyre};
-use mise_pkg_core::PackageEnvironment;
+use jdix_core::PackageEnvironment;
 use std::collections::BTreeSet;
 
-const DISCOVERY_PATHS: [&str; 3] = mise_pkg_env::VARIABLES;
+const DISCOVERY_PATHS: [&str; 3] = jdix_env::VARIABLES;
 
 /// A shim inherits the selected package paths. Record just those managed
 /// values so a nested explicit exec can restore the pristine environment.
@@ -85,7 +85,7 @@ fn installed_paths(
         })
         .collect();
     let mut paths = EnvMap::new();
-    for (key, value) in mise_pkg_env::activation(std::slice::from_ref(package), &inherited)? {
+    for (key, value) in jdix_env::activation(std::slice::from_ref(package), &inherited)? {
         let key = key
             .into_string()
             .map_err(|_| eyre!("invalid package environment key"))?;
@@ -119,7 +119,7 @@ mod tests {
         let mut env = EnvMap::from([("CMAKE_PREFIX_PATH".into(), "/task/cmake".into())]);
         let mut remove = BTreeSet::new();
         let paths = discovery_paths(
-            Some(&mise_pkg_env::from_output_roots([&root])?),
+            Some(&jdix_env::from_output_roots([&root])?),
             &mut env,
             &mut remove,
             &pristine,
@@ -144,7 +144,7 @@ mod tests {
         env.extend(paths.clone());
         assert_eq!(
             installed_paths(
-                &mise_pkg_env::from_output_roots([&root])?,
+                &jdix_env::from_output_roots([&root])?,
                 &env,
                 &remove,
                 &pristine
@@ -167,7 +167,7 @@ mod tests {
             fs::create_dir_all(&pc)?;
             fs::create_dir_all(root.join("lib/cmake"))?;
             let paths = discovery_paths(
-                Some(&mise_pkg_env::from_output_roots([&root])?),
+                Some(&jdix_env::from_output_roots([&root])?),
                 &mut shared,
                 &mut remove,
                 &pristine,
@@ -192,7 +192,7 @@ mod tests {
         let root = dir.path().join("prefix");
         fs::create_dir_all(root.join("lib"))?;
         std::os::unix::fs::symlink(dir.path(), root.join("lib/pkgconfig"))?;
-        assert!(mise_pkg_env::from_output_roots([&root]).is_err());
+        assert!(jdix_env::from_output_roots([&root]).is_err());
         Ok(())
     }
 
@@ -215,7 +215,7 @@ mod tests {
         fs::create_dir_all(root.join("lib/cmake"))?;
         let mut remove = BTreeSet::new();
         let paths = discovery_paths(
-            Some(&mise_pkg_env::from_output_roots([&root])?),
+            Some(&jdix_env::from_output_roots([&root])?),
             &mut env,
             &mut remove,
             &pristine,

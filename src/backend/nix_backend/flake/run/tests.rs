@@ -2,7 +2,7 @@ use super::super::build;
 use super::*;
 use base64::prelude::*;
 use ed25519_dalek::{Signer, SigningKey};
-use mise_pkg_nix_build::{Installable, LocalFlake};
+use jdix_nix_build::{Installable, LocalFlake};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -122,7 +122,7 @@ impl Cache {
         );
         let files = std::collections::BTreeMap::from([
             (url, nar),
-            (mise_pkg::narinfo_path(path).unwrap(), info.into_bytes()),
+            (jdix_lib::narinfo_path(path).unwrap(), info.into_bytes()),
         ]);
         Ok(Self { client, files })
     }

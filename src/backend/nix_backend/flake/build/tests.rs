@@ -1,5 +1,5 @@
 use super::*;
-use mise_pkg_nix_build::{Installable, LocalFlake};
+use jdix_nix_build::{Installable, LocalFlake};
 use std::fs;
 
 fn no_fetch(key: &str) -> io::Result<io::Empty> {
@@ -101,7 +101,7 @@ fn local_build_requires_a_definite_miss_and_explicit_permission() -> Result<()> 
 fn sandboxed_local_build_after_miss() -> Result<()> {
     use base64::prelude::*;
     use ed25519_dalek::{Signer, SigningKey};
-    use mise_pkg_store::source::nar_from_files;
+    use jdix_store::source::nar_from_files;
     use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
 
@@ -188,7 +188,7 @@ fn sandboxed_local_build_after_miss() -> Result<()> {
             BASE64_STANDARD.encode(sig.to_bytes())
         );
         files.insert(url, nar);
-        files.insert(mise_pkg::narinfo_path(path).unwrap(), info.into_bytes());
+        files.insert(jdix_lib::narinfo_path(path).unwrap(), info.into_bytes());
     }
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::Builder::new()
@@ -204,7 +204,7 @@ fn sandboxed_local_build_after_miss() -> Result<()> {
     };
     let build = |fetch| realize(&pkg, "out", root.path(), &client, false, Some(local), fetch);
     assert!(build(miss).is_err());
-    let selected = mise_pkg::narinfo_path(&pkg.closure.outputs()["out"]).unwrap();
+    let selected = jdix_lib::narinfo_path(&pkg.closure.outputs()["out"]).unwrap();
     let mut probes = 0;
     let path = realize(
         &pkg,

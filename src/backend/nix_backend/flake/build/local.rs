@@ -3,8 +3,8 @@
 use super::super::super::{gc, roots};
 use super::{Local, output, runtime};
 use eyre::{Result, WrapErr, ensure, eyre};
-use mise_pkg::nix::{Client, Report};
-use mise_pkg_nix_build::{
+use jdix_lib::nix::{Client, Report};
+use jdix_nix_build::{
     BuildDirs, LocalBuildReceipt, PlanOptions, ResolvedInstallable, SandboxCheck, check_sandbox,
 };
 use sha2::{Digest, Sha256};
@@ -152,7 +152,7 @@ impl Local<'_> {
         let builds = work.path().join("builds");
         runtime::private_dir(&store)?;
         runtime::private_dir(&builds)?;
-        let missing = mise_pkg::narinfo_path(&closure.outputs()["out"])
+        let missing = jdix_lib::narinfo_path(&closure.outputs()["out"])
             .ok_or_else(|| eyre!("invalid output path"))?;
         let recorded = self
             .snapshot

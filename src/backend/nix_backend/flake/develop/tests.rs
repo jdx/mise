@@ -1,8 +1,8 @@
 use super::*;
 use base64::prelude::*;
 use ed25519_dalek::{Signer, SigningKey};
-use mise_pkg_nix_build::Installable;
-use mise_pkg_store::source::nar_from_files;
+use jdix_nix_build::Installable;
+use jdix_store::source::nar_from_files;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
@@ -44,7 +44,7 @@ fn sign(
     let info = format!(
         "StorePath: {path}\nURL: {url}\nCompression: none\nFileHash: {hash}\nFileSize: {size}\nNarHash: {hash}\nNarSize: {size}\nReferences: {name}\nSig: fixture:{sig}\n"
     );
-    files.insert(mise_pkg::narinfo_path(path).unwrap(), info.into_bytes());
+    files.insert(jdix_lib::narinfo_path(path).unwrap(), info.into_bytes());
     files.insert(url, nar);
 }
 

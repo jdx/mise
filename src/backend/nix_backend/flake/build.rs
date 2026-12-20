@@ -5,8 +5,8 @@ use super::{output, runtime};
 #[cfg(target_os = "linux")]
 use eyre::ensure;
 use eyre::{Result, WrapErr, eyre};
-use mise_pkg::nix::Client;
-use mise_pkg_nix_build::{LocalFlake, ResolvedInstallable};
+use jdix_lib::nix::Client;
+use jdix_nix_build::{LocalFlake, ResolvedInstallable};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
