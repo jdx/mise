@@ -7,7 +7,9 @@ use eyre::{Result, WrapErr, ensure, eyre};
 use mise_pkg::nix::{Client, Report};
 #[cfg(target_os = "linux")]
 use mise_pkg_nix_build::BuildError;
-use mise_pkg_nix_build::{LocalPackage, ResolvedInstallable, SandboxCheck, check_sandbox};
+use mise_pkg_nix_build::{
+    BuildDirs, LocalPackage, PlanOptions, ResolvedInstallable, SandboxCheck, check_sandbox,
+};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read};
 use std::path::Path;
@@ -20,6 +22,18 @@ pub(super) struct Prepared<'a> {
 }
 
 impl Local<'_> {
+    /// The planning options this build was approved with: the flake's
+    /// locked fetches, plus Go module approvals or, without them, shallow
+    /// Git trees.
+    fn plan_options(&self) -> PlanOptions<'_> {
+        let options = PlanOptions::new().with_fetches(self.fetched);
+        match (self.go, self.trees) {
+            (Some(go), _) => options.with_public_go_proxy(&go.policy),
+            (None, Some(trees)) => options.with_shallow_git(trees),
+            (None, None) => options,
+        }
+    }
+
     fn entry(
         &self,
         root: &Path,
@@ -128,32 +142,19 @@ impl Local<'_> {
         let entry = self.entry(root, (resolved, name), offline)?;
 
         if let Some((receipt, store, builds)) = entry.existing()? {
-            let dirs = (store.as_path(), builds.as_path());
-            let package = match self.go {
-                #[cfg(target_os = "linux")]
-                _ if let Some(v) = &vendor => v.request.restore_package(&receipt, client, dirs)?,
-                Some(go) => receipt.restore_package_with_public_go_proxy_and_fetches(
-                    self.snapshot,
-                    (closure, name),
-                    client,
-                    dirs,
-                    (&go.policy, self.fetched),
-                )?,
-                None if let Some(trees) = self.trees => trees.restore_package_with_fetches(
-                    &receipt,
-                    self.snapshot,
-                    (closure, name),
-                    client,
-                    (dirs, self.fetched),
-                )?,
-                None => receipt.restore_package_with_fetches(
-                    self.snapshot,
-                    (closure, name),
-                    client,
-                    dirs,
-                    self.fetched,
-                )?,
-            };
+            #[cfg(target_os = "linux")]
+            if let Some(v) = &vendor {
+                let dirs = (store.as_path(), builds.as_path());
+                return select(v.request.restore_package(&receipt, client, dirs)?);
+            }
+            let package = receipt.restore_package(
+                self.snapshot,
+                closure,
+                name,
+                client,
+                BuildDirs::new(&store, &builds),
+                self.plan_options(),
+            )?;
             return select(package);
         }
         ensure!(!offline, OFFLINE_MISS);
@@ -168,15 +169,15 @@ impl Local<'_> {
             .ok_or_else(|| eyre!("invalid output path"))?;
         // As in Nix, every definite narinfo miss is built or fetched. Any
         // other cache failure stops planning.
-        let cache = |key: &str| {
+        let mut cache = |key: &str| {
             if key == missing {
                 return Err(io::ErrorKind::NotFound.into());
             }
             fetch(key).map_err(|e| output::cache_error(key, e))
         };
-        let recorded = match self.go {
-            #[cfg(target_os = "linux")]
-            _ if vendor.is_some() => {
+        #[cfg(target_os = "linux")]
+        let trusted = match vendor.as_mut() {
+            Some(v) => {
                 // mise-pkg plans vendored Go modules without the sources
                 // evaluation fetched, so the build could not find them.
                 ensure!(
@@ -184,7 +185,6 @@ impl Local<'_> {
                     "--go-vendor cannot build a flake whose evaluation fetched sources itself \
                      (fetchTarball, fetchTree)"
                 );
-                let v = vendor.as_mut().expect("checked by the guard");
                 // Planning can launch bin/go. Keep its generation and GC
                 // blocker if the supervisor cannot confirm completion.
                 let running = lease.before_launch()?;
@@ -193,7 +193,7 @@ impl Local<'_> {
                     client,
                     (&store, &builds),
                     Default::default(),
-                    cache,
+                    &mut cache,
                     |url| v.downloads.request(url, &mut modules),
                 );
                 // Cache/proxy work is synchronous and outside the child lifetime.
@@ -211,34 +211,24 @@ impl Local<'_> {
                     running.finish()?;
                     work.disable_cleanup(false);
                 }
-                plan
+                Some(plan)
             }
-            Some(go) => self
-                .snapshot
-                .plan_recorded_with_public_go_proxy_and_fetches(
-                    (closure, name),
+            None => None,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let trusted = None;
+        let recorded = trusted
+            .unwrap_or_else(|| {
+                self.snapshot.plan_recorded(
+                    closure,
+                    name,
                     client,
-                    (&store, &builds),
-                    (&go.policy, self.fetched),
-                    cache,
-                ),
-            None if let Some(trees) = self.trees => trees.plan_recorded_with_fetches(
-                self.snapshot,
-                (closure, name),
-                client,
-                (&store, &builds),
-                self.fetched,
-                cache,
-            ),
-            None => self.snapshot.plan_recorded_with_fetches(
-                (closure, name),
-                client,
-                (&store, &builds),
-                self.fetched,
-                cache,
-            ),
-        }
-        .wrap_err("planning a local build")?;
+                    BuildDirs::new(&store, &builds),
+                    self.plan_options(),
+                    &mut cache,
+                )
+            })
+            .wrap_err("planning a local build")?;
         // An uncached fixed output is downloaded rather than built.
         ensure!(
             recorded.plan().builds().contains(&closure.drv_path)
