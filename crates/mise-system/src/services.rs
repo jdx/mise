@@ -154,6 +154,27 @@ pub fn select_requests(
     Ok(selected)
 }
 
+/// The requests in `declared` that a reload recorded for one of `pending`
+/// applies to: those services, and every other entry that names the same
+/// unit, so the unit is applied as a whole, as a full apply would.
+/// Uninspected.
+pub fn select_pending(
+    declared: Vec<ServiceRequest>,
+    pending: &std::collections::BTreeSet<String>,
+) -> Vec<ServiceRequest> {
+    let units = declared
+        .iter()
+        .filter(|request| pending.contains(&request.name))
+        .map(|request| (request.user, effective_unit(&request.unit).into_owned()))
+        .collect::<std::collections::HashSet<_>>();
+    declared
+        .into_iter()
+        .filter(|request| {
+            units.contains(&(request.user, effective_unit(&request.unit).into_owned()))
+        })
+        .collect()
+}
+
 /// The unit `systemctl` acts on when given `unit`: a name with no unit type
 /// is a service, so `dev.mise.agent` is `dev.mise.agent.service`.
 fn effective_unit(unit: &str) -> std::borrow::Cow<'_, str> {
@@ -1076,6 +1097,25 @@ mod tests {
         );
         assert!(normalize_unit_name("../docker").is_err());
         assert!(normalize_unit_name("--help").is_err());
+    }
+
+    #[test]
+    fn a_pending_reload_selects_every_entry_for_its_unit() {
+        let declared = ["docker", "docker.service", "nginx", "redis"]
+            .into_iter()
+            .map(|name| ServiceRequest::from_toml(name.to_string(), Default::default()).unwrap())
+            .collect::<Vec<_>>();
+        let pending = [
+            "docker".to_string(),
+            "redis".to_string(),
+            "gone".to_string(),
+        ]
+        .into();
+        let selected = select_pending(declared, &pending)
+            .into_iter()
+            .map(|request| request.name)
+            .collect::<Vec<_>>();
+        assert_eq!(selected, ["docker", "docker.service", "redis"]);
     }
 
     #[test]

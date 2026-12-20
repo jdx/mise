@@ -779,24 +779,14 @@ impl BootstrapServicesApply {
     }
 }
 
-/// The declared system services with a reload recorded in `pending`,
-/// selected as `mise bootstrap services apply <names>` selects them, so a unit
-/// another declaration also names is refused rather than half applied.
+/// The declared system services with a reload recorded in `pending`, with
+/// every other entry for the same unit.
 fn pending_requests(
     config: &Config,
     pending: &BTreeSet<String>,
 ) -> Result<Vec<system::services::ServiceRequest>> {
     let declared = system::services::declared_requests_from_config(config)?;
-    let names = declared
-        .iter()
-        .filter(|request| pending.contains(&request.name))
-        .map(|request| request.name.clone())
-        .collect::<Vec<_>>();
-    if names.is_empty() {
-        return Ok(vec![]);
-    }
-    let user_requests = system::user_services::requests_from_config(config)?;
-    system::services::select_requests(declared, &names, &user_requests)
+    Ok(system::services::select_pending(declared, pending))
 }
 
 /// Fails when `names` holds one that `[bootstrap.services]` does not declare:
