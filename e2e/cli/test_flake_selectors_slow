@@ -46,9 +46,9 @@ assert_fail_contains "mise x --flake -- printenv MIXED </dev/null" "mise trust"
 # The assertions run in a new shell, so the command is spelled out.
 yes_on_tty() {
   if [[ $MISE_PLATFORM_OS == linux ]]; then
-    echo "printf 'y\n' | script -qec '$1' /dev/null"
+    printf '%s\n' "printf 'y\n' | script -qec '$1' /dev/null"
   else
-    echo "printf 'y\n' | script -q /dev/null $1"
+    printf '%s\n' "printf 'y\n' | script -q /dev/null $1"
   fi
 }
 # Paranoid mode never asks, and records nothing.
@@ -161,7 +161,10 @@ fi
 # A termination signal sent to mise alone reaches the command it waits for.
 mise x --flake -- sh -c 'trap "echo stopped > term-seen; exit 0" TERM; touch started; while :; do sleep 1; done' &
 pid=$!
-for _ in $(seq 300); do [ -e started ] && break; sleep 0.1; done
+for _ in $(seq 300); do
+  [ -e started ] && break
+  sleep 0.1
+done
 kill -TERM "$pid"
 wait "$pid" || true
 assert "cat term-seen" "stopped"
