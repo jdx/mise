@@ -67,7 +67,7 @@ if command -v setpriv >/dev/null; then
   sleeper=$!
   sleep 1
   write_config 3920000000
-  assert_fail "mise bootstrap accounts apply --yes 2>&1" "runs with UID 3920000005"
+  assert_fail "mise bootstrap accounts apply --yes 2>&1" "uses UID 3920000005"
   assert "grep '^$user:' /etc/subuid" "$user:3910000000:131072"
   sudo pkill -u 3920000005 sleep || true
   wait "$sleeper" 2>/dev/null || true
@@ -75,6 +75,22 @@ if command -v setpriv >/dev/null; then
   assert "grep '^$user:' /etc/subuid" "$user:3920000000:131072"
   write_config 3910000000
   assert_succeed "mise bootstrap accounts apply --yes"
+fi
+
+# The same goes for a range a user namespace still maps, as the pause process
+# of rootless Podman does while it runs as its owner.
+map="--map-users=0:3920000010:1 --map-groups=0:3920000010:1"
+# shellcheck disable=SC2086
+if sudo unshare --user $map true 2>/dev/null; then
+  # shellcheck disable=SC2086
+  sudo unshare --user $map sleep 60 &
+  mapper=$!
+  sleep 1
+  write_config 3920000000
+  assert_fail "mise bootstrap accounts apply --yes 2>&1" "uses UID 3920000010"
+  sudo kill "$mapper" 2>/dev/null || true
+  wait "$mapper" 2>/dev/null || true
+  write_config 3910000000
 fi
 
 # A range another owner holds is refused and left alone.

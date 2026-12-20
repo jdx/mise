@@ -387,7 +387,7 @@ pub fn apply(
         // keeps the mapping it started with.
         if let Some((pid, id)) = process_using(*kind, *range, &declared.inspection.own)? {
             bail!(
-                "refusing to give user {user} {} {range}: process {pid} runs with {} {id}, which is in that range; stop it first",
+                "refusing to give user {user} {} {range}: process {pid} uses {} {id}, which is in that range; stop it first",
                 kind.key(),
                 match kind {
                     Kind::Uid => "UID",
@@ -437,15 +437,19 @@ pub fn apply(
     Ok(())
 }
 
-/// A running process with an ID of `kind` in `range` but outside `own`, the
-/// ranges the user already has, as `(pid, id)`. Run as root, which sees every
-/// process and its IDs as the host knows them.
+/// A running process that uses an ID of `kind` in `range` but outside `own`,
+/// the ranges the user already has, as `(pid, id)`. A process uses an ID that
+/// it runs with, that is one of its supplementary groups, or that its user
+/// namespace maps, as the pause process of rootless Podman keeps doing while
+/// itself running as its owner. Run as root, which sees every process and its
+/// IDs as the host knows them.
 fn process_using(kind: Kind, range: IdRange, own: &[IdRange]) -> Result<Option<(u32, u64)>> {
     let entries = match std::fs::read_dir("/proc") {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).wrap_err("reading /proc"),
     };
+    let host_namespace = std::fs::read_link("/proc/self/ns/user").ok();
     for entry in entries {
         let entry = entry?;
         let Some(pid) = entry
@@ -455,39 +459,83 @@ fn process_using(kind: Kind, range: IdRange, own: &[IdRange]) -> Result<Option<(
         else {
             continue;
         };
-        // A process can exit between the listing and the read.
+        // A process can exit between the listing and the reads.
         let Ok(status) = std::fs::read_to_string(entry.path().join("status")) else {
             continue;
         };
-        if let Some(id) = status_ids(kind, &status).into_iter().find(|id| {
-            let id = IdRange {
-                start: *id,
+        let mut used = status_ids(kind, &status)
+            .into_iter()
+            .map(|id| IdRange {
+                start: id,
                 count: 1,
+            })
+            .collect::<Vec<_>>();
+        // The host namespace maps every ID to itself.
+        let namespace = std::fs::read_link(entry.path().join("ns/user")).ok();
+        if namespace.is_some() && namespace != host_namespace {
+            let map = match kind {
+                Kind::Uid => "uid_map",
+                Kind::Gid => "gid_map",
             };
-            id.overlaps(range) && !own.iter().any(|own| own.overlaps(id))
-        }) {
+            if let Ok(map) = std::fs::read_to_string(entry.path().join(map)) {
+                used.extend(mapped_ranges(&map));
+            }
+        }
+        if let Some(id) = used
+            .into_iter()
+            .find_map(|used| first_unowned(used, range, own))
+        {
             return Ok(Some((pid, id)));
         }
     }
     Ok(None)
 }
 
-/// The real, effective, saved, and filesystem IDs of `kind` in the text of
-/// `/proc/PID/status`.
+/// The IDs of `kind` that `/proc/PID/status` lists: real, effective, saved,
+/// and filesystem, and for GIDs the supplementary groups too.
 fn status_ids(kind: Kind, status: &str) -> Vec<u64> {
-    let key = match kind {
-        Kind::Uid => "Uid:",
-        Kind::Gid => "Gid:",
+    let keys: &[&str] = match kind {
+        Kind::Uid => &["Uid:"],
+        Kind::Gid => &["Gid:", "Groups:"],
     };
     status
         .lines()
-        .find_map(|line| line.strip_prefix(key))
-        .map(|ids| {
-            ids.split_whitespace()
-                .filter_map(|id| id.parse().ok())
-                .collect()
+        .filter_map(|line| keys.iter().find_map(|key| line.strip_prefix(key)))
+        .flat_map(|ids| ids.split_whitespace().filter_map(|id| id.parse().ok()))
+        .collect()
+}
+
+/// The host ranges in the text of `/proc/PID/uid_map` or `gid_map`: each line
+/// is the first ID inside the namespace, the first outside it, and a count.
+fn mapped_ranges(map: &str) -> Vec<IdRange> {
+    map.lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace().skip(1);
+            let start = fields.next()?.parse().ok()?;
+            let count = fields.next()?.parse().ok()?;
+            (count > 0).then_some(IdRange { start, count })
         })
-        .unwrap_or_default()
+        .collect()
+}
+
+/// The first ID of `used` that is in `range` and in none of `own`.
+fn first_unowned(used: IdRange, range: IdRange, own: &[IdRange]) -> Option<u64> {
+    if !used.overlaps(range) {
+        return None;
+    }
+    let (start, last) = (used.start.max(range.start), used.last().min(range.last()));
+    // The first free ID is the start or right after one of the own ranges.
+    std::iter::once(start)
+        .chain(own.iter().filter_map(|own| own.last().checked_add(1)))
+        .filter(|id| (start..=last).contains(id))
+        .find(|id| {
+            !own.iter().any(|own| {
+                own.overlaps(IdRange {
+                    start: *id,
+                    count: 1,
+                })
+            })
+        })
 }
 
 /// `useradd`'s defaults for new ranges: the first and last ID it may hand
@@ -818,7 +866,32 @@ mod tests {
             [1000000, 1000001, 1000000, 1000002]
         );
         assert_eq!(status_ids(Kind::Gid, status), [1000005; 4]);
+        let status = "Gid:\t1000\t1000\t1000\t1000\nGroups:\t27 1000006 \n";
+        assert_eq!(
+            status_ids(Kind::Gid, status),
+            [1000, 1000, 1000, 1000, 27, 1000006]
+        );
         assert_eq!(status_ids(Kind::Uid, "Name:\tx\n"), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn reads_host_ranges_from_a_namespace_map() {
+        assert_eq!(
+            mapped_ranges("         0       1000          1\n         1    1000000      65536\n"),
+            [range(1000, 1), range(1000000, 65536)]
+        );
+        assert_eq!(mapped_ranges("0 0 0\nbad\n"), []);
+    }
+
+    #[test]
+    fn finds_the_first_used_id_the_user_does_not_own() {
+        let declared = range(1000, 100);
+        assert_eq!(first_unowned(range(0, 10), declared, &[]), None);
+        assert_eq!(first_unowned(range(990, 20), declared, &[]), Some(1000));
+        // The user's own range in use is fine, but past its end is not.
+        let own = [range(1000, 50)];
+        assert_eq!(first_unowned(range(1000, 50), declared, &own), None);
+        assert_eq!(first_unowned(range(1000, 60), declared, &own), Some(1050));
     }
 
     #[test]
