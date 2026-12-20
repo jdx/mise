@@ -18,7 +18,7 @@ mod darwin;
 mod layer;
 #[cfg(any(target_os = "macos", test))]
 mod reuse;
-mod slots;
+pub(crate) mod slots;
 
 pub use layer::{FlakeLayer, prepare_layer};
 

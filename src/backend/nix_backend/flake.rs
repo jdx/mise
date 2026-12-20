@@ -4,7 +4,7 @@ mod build;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod builder_fixture;
 mod cache;
-mod develop;
+pub(crate) mod develop;
 mod fetches;
 mod generation;
 #[cfg(target_os = "linux")]

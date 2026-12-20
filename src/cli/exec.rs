@@ -257,6 +257,12 @@ impl Exec {
             "--hook cannot be combined with --secrets or --secrets-all: the flake shell's hook \
              would receive the command's secrets"
         );
+        // The sandbox does not grant the flake shell's inputs yet. Refused
+        // before the flake asks for trust or approval, or stages anything.
+        eyre::ensure!(
+            self.flake.selected().is_none() || !self.sandbox_config().is_active(),
+            "--flake cannot be combined with sandbox restrictions yet"
+        );
         // An explicit flake shell is the top layer of the environment.
         let layer = self.flake.prepare(&config).await?;
         if let Some(layer) = &layer {
@@ -345,6 +351,34 @@ impl Exec {
             None,
         )
         .await
+    }
+
+    /// The sandbox from settings and CLI flags, before the environment.
+    fn sandbox_config(&self) -> SandboxConfig {
+        SandboxConfig::from_settings_and_cli(
+            &Settings::get().sandbox,
+            self.deny_all,
+            SandboxConfig {
+                deny_read: self.deny_read,
+                deny_write: self.deny_write,
+                deny_net: self.deny_net,
+                deny_unix: self.deny_unix,
+                deny_env: self.deny_env,
+                deny_process: false,
+                deny_temp_write: false,
+                deny_temp_read: false,
+                allow_read: self.allow_read.clone(),
+                allow_write: self.allow_write.clone(),
+                allow_list_dirs: vec![],
+                allow_net: self.allow_net.clone(),
+                allow_connect_port: self.allow_connect_port.clone(),
+                allow_unix: self.allow_unix.clone(),
+                allow_env: self.allow_env.clone(),
+                pass_through_env: vec![],
+                cache_env: vec![],
+                symlinked_allow_paths: vec![],
+            },
+        )
     }
 
     pub(crate) async fn run_with_command_wrapper(
@@ -564,30 +598,7 @@ impl Exec {
         }
 
         // Build sandbox config from settings and CLI flags.
-        let mut sandbox = SandboxConfig::from_settings_and_cli(
-            &Settings::get().sandbox,
-            self.deny_all,
-            SandboxConfig {
-                deny_read: self.deny_read,
-                deny_write: self.deny_write,
-                deny_net: self.deny_net,
-                deny_unix: self.deny_unix,
-                deny_env: self.deny_env,
-                deny_process: false,
-                deny_temp_write: false,
-                deny_temp_read: false,
-                allow_read: self.allow_read,
-                allow_write: self.allow_write,
-                allow_list_dirs: vec![],
-                allow_net: self.allow_net,
-                allow_connect_port: self.allow_connect_port,
-                allow_unix: self.allow_unix,
-                allow_env: self.allow_env,
-                pass_through_env: vec![],
-                cache_env: vec![],
-                symlinked_allow_paths: vec![],
-            },
-        );
+        let mut sandbox = self.sandbox_config();
         // The sandbox does not grant the flake shell's inputs yet.
         eyre::ensure!(
             layer.is_none() || !sandbox.is_active(),

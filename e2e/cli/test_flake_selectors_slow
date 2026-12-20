@@ -51,6 +51,16 @@ yes_on_tty() {
     printf '%s\n' "printf 'y\n' | script -q /dev/null $1"
   fi
 }
+# With stderr on a terminal but stdin piped, as the command's input, the
+# piped lines answer nothing.
+piped_yes_on_tty() {
+  if [[ $MISE_PLATFORM_OS == linux ]]; then
+    printf '%s\n' "script -qec 'yes | $1' /dev/null"
+  else
+    printf '%s\n' "script -q /dev/null sh -c 'yes | $1'"
+  fi
+}
+assert_fail_contains "$(piped_yes_on_tty "mise x --flake -- printenv MIXED")" "untrusted flake project"
 # Paranoid mode never asks, and records nothing.
 assert_fail_contains "$(yes_on_tty "env MISE_PARANOID=config mise x --flake -- printenv MIXED")" "untrusted flake project"
 assert_fail_contains "mise x --flake -- printenv MIXED </dev/null" "untrusted flake project"
@@ -81,6 +91,9 @@ assert_contains "mise x --flake -- true 2>&1" "PAGER"
 assert_fail "test -e hook-ran"
 assert_fail_contains "mise x --flake --hook -- true </dev/null" "shellHook"
 assert_fail "test -e hook-ran"
+# Nor does a piped stdin, even with stderr on a terminal.
+assert_fail_contains "$(piped_yes_on_tty "mise x --flake --hook -- true")" "is not approved"
+assert_fail "test -e hook-ran"
 # --hook never gets the command's secrets.
 assert_fail_contains "mise x --flake --hook --secrets=TOKEN -- true" "--hook cannot be combined with --secrets"
 # Approved, it runs on the host after stdenv's functions are defined, and
@@ -93,6 +106,9 @@ assert "mise x --flake --hook -- printenv HOOK_SEARCH" "$PWD/from-hook"
 assert "mise x --flake --hook -- printenv PAGER" "flake-pager"
 # The approval is recorded.
 assert "MISE_YES=0 mise x --flake --hook -- printenv MIXED </dev/null" "hook"
+# A mise run inside the hook refuses task secrets, as in mise's own hooks;
+# the command after it is not marked.
+assert "mise x --flake --hook -- printenv __MISE_SECRETS_DENIED" ""
 rm hook-ran
 assert_fail_contains "mise env --flake --hook" "--hook needs a command"
 # Nothing keeps the inputs a printed environment names once mise exits.

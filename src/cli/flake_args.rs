@@ -111,7 +111,10 @@ pub(crate) fn apply(layer: &FlakeLayer, ts: &mut crate::toolset::Toolset) {
 
 /// Run the shell hook in bash on the host, with stdenv's functions defined,
 /// then replace bash with `argv`, in the complete environment `env`. The
-/// shell is the top layer, so nothing is set again after its hook. mise
+/// shell is the top layer, so nothing else is set again after its hook. As
+/// for mise's own hooks, a `mise run` the hook starts refuses task secrets;
+/// the command after it keeps its own, unless a launcher outside mise
+/// already refused them. mise
 /// waits for the command and exits with its status. The command inherits
 /// the inputs' lock too, so they stay in place should mise exit first.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -131,12 +134,23 @@ pub(crate) async fn run_with_hook(
         .prefix("mise-flake-")
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()?;
+    let mut env = env;
+    let mut above = std::collections::BTreeMap::new();
+    let marker = std::ffi::OsStr::new(crate::secrets::DENIED_MARKER);
+    if env.get(marker).is_none_or(|value| value.is_empty()) {
+        env.insert(
+            marker.into(),
+            crate::secrets::SecretsDenied::FlakeHook.marker().into(),
+        );
+        // Empty is unmarked: set again after the hook, for the command.
+        above.insert(marker.into(), std::ffi::OsString::new());
+    }
     let launch = DevShellLaunch {
         env: &env,
         bash: &bash,
         hook: Some(hook),
         functions: &layer.functions,
-        above: &Default::default(),
+        above: &above,
         record: false,
         runtime: runtime.path(),
     };
