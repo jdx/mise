@@ -190,7 +190,7 @@ pub(super) fn may_run(path: &Path) -> bool {
     };
     foreign_component(path, &[], trusted_uid).is_none()
         && world_writable_component(path, &[]).is_none()
-        && !group_writable_component(path, |gid| trusted_group(gid, trusted_uid))
+        && !group_writable_component(path, trusted_group)
 }
 
 /// Whether a path met on the way to `path` is writable by a group `trusted`
@@ -206,27 +206,14 @@ fn group_writable_component(path: &Path, trusted: impl Fn(u32) -> bool) -> bool 
     })
 }
 
-/// A group whose write access to the prefix lets in no one beyond root and
-/// `trusted_uid`, or no one who could not already become root: root's group,
-/// `admin` on macOS (the group Homebrew's installer gives the prefix there;
-/// its members are the administrators), and the user's own private group
-/// (named after them, with no other members), which the installer gives a
-/// Linux prefix.
-fn trusted_group(gid: u32, trusted_uid: Option<u32>) -> bool {
-    use nix::unistd::{Gid, Group, Uid, User};
-    if gid == 0 || (cfg!(target_os = "macos") && gid == 80) {
-        return true;
-    }
-    let Some(Ok(Some(user))) = trusted_uid.map(|uid| User::from_uid(Uid::from_raw(uid))) else {
-        return false;
-    };
-    if user.gid.as_raw() != gid {
-        return false;
-    }
-    let Ok(Some(group)) = Group::from_gid(Gid::from_raw(gid)) else {
-        return false;
-    };
-    group.name == user.name && group.mem.iter().all(|member| *member == user.name)
+/// A group whose write access to the prefix lets in no one who could not
+/// already become root: root's group, and `admin` on macOS (the group
+/// Homebrew's installer gives the prefix there; its members are the
+/// administrators). A user's own group is not trusted however private it
+/// looks: its member list leaves out accounts whose primary group it is, so
+/// nothing shows that only they are in it.
+fn trusted_group(gid: u32) -> bool {
+    gid == 0 || (cfg!(target_os = "macos") && gid == 80)
 }
 
 /// Refuse to work as root in a prefix another account controls. Root can
@@ -625,8 +612,8 @@ mod tests {
             "a directory a group can write to"
         );
         assert!(!group_writable_component(&ruby, |g| g == gid));
-        assert!(trusted_group(0, None));
-        assert!(!trusted_group(12345, None));
+        assert!(trusted_group(0));
+        assert!(!trusted_group(12345));
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
         // the sticky bit keeps a directory's entries, not a file's contents
         std::fs::set_permissions(&ruby, std::fs::Permissions::from_mode(0o1777))?;

@@ -158,8 +158,8 @@ then one it installed, then one in the Homebrew prefix, such as the keg-only
 `ruby` formula. A Ruby in the prefix is used only when it and the directories
 leading to it belong to root or to you (to you as well, under `sudo mise`) and
 no other user can write to them, so no other account can swap in a program for
-mise to run. Group write access is accepted only for root's group, `admin` on
-macOS, and your own private group, which are what Homebrew's installer uses. If none of those is
+mise to run. Group write access is accepted only for root's group and, on macOS,
+`admin`, the group Homebrew's installer gives the prefix. If none of those is
 there, applying installs one through mise.
 A `--dry-run` installs nothing, so it warns about each formula it could not plan
 and plans the rest.
