@@ -60,6 +60,9 @@ enum ServiceInspection {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ServiceAction {
+    /// the `[bootstrap.services]` entry it applies; not sent to the helper
+    #[serde(skip)]
+    name: String,
     unit: String,
     state: ServiceState,
     enabled: bool,
@@ -378,6 +381,7 @@ impl ServiceRequest {
                 Ok(None)
             }
             ResourceAction::Noop | ResourceAction::Update => Ok(Some(ServiceAction {
+                name: self.name.clone(),
                 unit: self.unit.clone(),
                 state: self.state,
                 enabled: self.enabled,
@@ -389,6 +393,7 @@ impl ServiceRequest {
                 active: self.is_active(),
             })),
             ResourceAction::Unknown if change.provides_unit && missing => Ok(Some(ServiceAction {
+                name: self.name.clone(),
                 unit: self.unit.clone(),
                 state: self.state,
                 enabled: self.enabled,
@@ -643,11 +648,9 @@ pub fn apply_with_notifications(
         let keys = notified.keys().cloned().collect::<indexmap::IndexSet<_>>();
         move |key: &(bool, String)| keys.contains(key)
     };
-    let mark_applied = move |key: &(bool, String)| {
-        for name in notified.get(key).into_iter().flatten() {
-            pending.applied(name);
-        }
-    };
+    // Only the entry whose action succeeded is done: another entry for the
+    // same unit may reload or restart it differently, or fail.
+    let mark_applied = move |name: &str| pending.applied(name);
     if actions.is_empty() {
         info!("services: already converged");
         return Ok(GatedServices::default());
@@ -695,11 +698,10 @@ pub fn apply_with_notifications(
                     gated,
                     false,
                     |action| {
-                        let key = (action.user, action.unit.clone());
-                        let notified = action.notified;
+                        let done = action.notified.then(|| action.name.clone());
                         apply_now(vec![action])?;
-                        if notified {
-                            mark_applied(&key);
+                        if let Some(name) = done {
+                            mark_applied(&name);
                         }
                         Ok(())
                     },
@@ -736,10 +738,12 @@ pub fn apply_with_notifications(
                 record(apply_now(std::mem::take(&mut batch)));
             }
             // Another entry for the same unit is applied on its own too, but
-            // only the notified action's success makes the reload done.
-            let notified = action.notified;
-            if record(apply_now(vec![action])) && notified {
-                mark_applied(&key);
+            // only the notified action's success makes its reload done.
+            let done = action.notified.then(|| action.name.clone());
+            if record(apply_now(vec![action]))
+                && let Some(name) = done
+            {
+                mark_applied(&name);
             }
         }
         if !batch.is_empty() {
@@ -1064,6 +1068,7 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
         let action = ServiceAction {
+            name: String::new(),
             unit: "gnome-keyring-daemon.service".to_string(),
             state: ServiceState::Running,
             enabled: true,
@@ -1306,6 +1311,7 @@ mod tests {
     #[test]
     fn orders_mask_and_unmask_actions_safely() {
         let masked = ServiceAction {
+            name: String::new(),
             unit: "example.service".to_string(),
             state: ServiceState::Stopped,
             enabled: false,
@@ -1325,6 +1331,7 @@ mod tests {
             ]
         );
         let running = ServiceAction {
+            name: String::new(),
             unit: "example.service".to_string(),
             state: ServiceState::Running,
             enabled: true,
@@ -1345,6 +1352,7 @@ mod tests {
         );
 
         let notified = ServiceAction {
+            name: String::new(),
             dependency_changed: true,
             notified: true,
             active: true,
