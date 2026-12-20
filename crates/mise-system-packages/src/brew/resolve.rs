@@ -875,8 +875,12 @@ async fn fetch_formula_with_fallback(
                 // a dependency named without a tap still has core to try
                 Err(lookup) if is_untapped_dependency_name(key) => {
                     debug!("brew: {lookup:#}");
-                    // what the tap says about it beats core not having it
-                    return core_fallback(key, err).await.map_err(|_| lookup);
+                    // what the tap says about it beats core not having it,
+                    // but not core failing to answer
+                    return match core_fallback(key, err).await {
+                        Err(core) if api::is_not_found(&core) => Err(lookup),
+                        result => result,
+                    };
                 }
                 Err(lookup) => return Err(lookup),
             };

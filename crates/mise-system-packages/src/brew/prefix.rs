@@ -178,10 +178,9 @@ fn sudo_invoking_uid() -> Option<u32> {
 /// every directory and link leading to it, is owned by root or by the user
 /// running mise (or, as root, by the user who ran `sudo mise`), none of them
 /// is writable by every user without the sticky bit, and none is writable by
-/// a group other than root's. Any other owner, and any member of such a
-/// group, could swap in a program of their own and have it run as that user.
-/// Homebrew's own prefix passes: its directories are writable only by their
-/// owner.
+/// a group other than one of [`trusted_group`]. Any other owner, and any
+/// member of such a group, could swap in a program of their own and have it
+/// run as that user.
 pub(super) fn may_run(path: &Path) -> bool {
     let euid = nix::unistd::geteuid();
     let trusted_uid = if euid.is_root() {
@@ -191,20 +190,43 @@ pub(super) fn may_run(path: &Path) -> bool {
     };
     foreign_component(path, &[], trusted_uid).is_none()
         && world_writable_component(path, &[]).is_none()
-        && !group_writable_component(path)
+        && !group_writable_component(path, |gid| trusted_group(gid, trusted_uid))
 }
 
-/// Whether a path met on the way to `path` is writable by a group other than
-/// root's, apart from a sticky directory such as `/tmp`.
-fn group_writable_component(path: &Path) -> bool {
+/// Whether a path met on the way to `path` is writable by a group `trusted`
+/// does not accept, apart from a sticky directory such as `/tmp`.
+fn group_writable_component(path: &Path, trusted: impl Fn(u32) -> bool) -> bool {
     use std::os::unix::fs::MetadataExt;
     guarded_paths(path, &[]).into_iter().any(|path| {
         let Ok(meta) = path.symlink_metadata() else {
             return false;
         };
         let sticky_dir = meta.is_dir() && meta.mode() & 0o1000 != 0;
-        !meta.is_symlink() && meta.mode() & 0o020 != 0 && meta.gid() != 0 && !sticky_dir
+        !meta.is_symlink() && meta.mode() & 0o020 != 0 && !sticky_dir && !trusted(meta.gid())
     })
+}
+
+/// A group whose write access to the prefix lets in no one beyond root and
+/// `trusted_uid`, or no one who could not already become root: root's group,
+/// `admin` on macOS (the group Homebrew's installer gives the prefix there;
+/// its members are the administrators), and the user's own private group
+/// (named after them, with no other members), which the installer gives a
+/// Linux prefix.
+fn trusted_group(gid: u32, trusted_uid: Option<u32>) -> bool {
+    use nix::unistd::{Gid, Group, Uid, User};
+    if gid == 0 || (cfg!(target_os = "macos") && gid == 80) {
+        return true;
+    }
+    let Some(Ok(Some(user))) = trusted_uid.map(|uid| User::from_uid(Uid::from_raw(uid))) else {
+        return false;
+    };
+    if user.gid.as_raw() != gid {
+        return false;
+    }
+    let Ok(Some(group)) = Group::from_gid(Gid::from_raw(gid)) else {
+        return false;
+    };
+    group.name == user.name && group.mem.iter().all(|member| *member == user.name)
 }
 
 /// Refuse to work as root in a prefix another account controls. Root can
@@ -593,10 +615,18 @@ mod tests {
         assert!(may_run(&ruby));
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777))?;
         assert!(!may_run(&ruby), "a directory anyone can write to");
-        if nix::unistd::getegid().as_raw() != 0 {
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775))?;
-            assert!(!may_run(&ruby), "a directory a group can write to");
-        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775))?;
+        let gid = {
+            use std::os::unix::fs::MetadataExt;
+            dir.metadata()?.gid()
+        };
+        assert!(
+            group_writable_component(&ruby, |_| false),
+            "a directory a group can write to"
+        );
+        assert!(!group_writable_component(&ruby, |g| g == gid));
+        assert!(trusted_group(0, None));
+        assert!(!trusted_group(12345, None));
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
         // the sticky bit keeps a directory's entries, not a file's contents
         std::fs::set_permissions(&ruby, std::fs::Permissions::from_mode(0o1777))?;
