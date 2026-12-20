@@ -137,10 +137,38 @@ impl BootstrapStatus {
         system::repeat::check(&*config)?;
         let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
         let mut report = self.collect(&config, &secrets).await?;
+        // a sudo grant an interrupted `bootstrap remote --initial-user` run
+        // left; the next `mise bootstrap` removes it
+        let first_run_grant = system::first_run_grant::find(false);
+        if matches!(
+            first_run_grant,
+            Some(system::first_run_grant::Found::Leftover(_))
+        ) {
+            report.any_missing = true;
+        }
         if self.json {
             report
                 .json
                 .insert("last_applied".to_string(), json!(last_applied));
+            report.json.insert(
+                "first_run_grant".to_string(),
+                match &first_run_grant {
+                    None => json!(null),
+                    Some(found) => json!({
+                        "path": system::first_run_grant::PATH,
+                        "state": match found {
+                            system::first_run_grant::Found::Leftover(_) => "leftover",
+                            system::first_run_grant::Found::NotOurs => "not_ours",
+                            system::first_run_grant::Found::Unreadable(_) => "unreadable",
+                        },
+                        "user": match found {
+                            system::first_run_grant::Found::Leftover(user) => json!(user),
+                            _ => json!(null),
+                        },
+                        "message": system::first_run_grant::describe(found),
+                    }),
+                },
+            );
             miseprintln!("{}", serde_json::to_string_pretty(&report.json)?);
         } else {
             if report.rows.is_empty() {
@@ -157,6 +185,9 @@ impl BootstrapStatus {
                     miseprintln!("Last applied {}", record.describe(jiff::Timestamp::now()))
                 }
                 None => miseprintln!("Last applied: never"),
+            }
+            if let Some(found) = &first_run_grant {
+                warn!("{}", system::first_run_grant::describe(found));
             }
         }
         if self.missing && report.any_missing {

@@ -105,11 +105,13 @@ pub use packages::options::{
 };
 pub mod power;
 // Deleted with the cleanup it guards, which lives in `packages::apt_sources`.
+pub mod first_run_grant;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod pending_reloads;
 pub mod pull;
 pub mod remote;
 pub mod remote_exec;
+pub mod remote_first_run;
 pub mod remote_fleet;
 pub mod remote_hooks;
 pub mod remote_repository;

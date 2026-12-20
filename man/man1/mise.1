@@ -1896,6 +1896,9 @@ Show what would change without changing anything
 \fB\-y, \-\-yes\fR
 Skip the confirmation prompt
 .TP
+\fB\-\-except\-user\fR \fI<USER>\fR
+Leave this user as it is: its `[bootstrap.users]` entry, and any group declared absent that it is in; repeat for more
+.TP
 \fB\-h, \-\-help\fR
 Print help
 .SH "MISE BOOTSTRAP ACCOUNTS STATUS"
@@ -3418,6 +3421,11 @@ Show what would change on each target without changing it
 
 It still connects to each target, uploads the project, stages mise, and inspects the target.
 .TP
+\fB\-\-initial\-user\fR \fI<USER>\fR
+Account to create the host's inventory user with, on a host that has only root
+
+For a host whose installer left only root (or an account with passwordless sudo). mise first connects as this account and applies only `[bootstrap.users]`, `[bootstrap.groups]` and `[bootstrap.ssh.authorized_keys]`. It then checks, over a new connection, that the host's own user can log in and sudo without a password, granting it sudo for the run in `/etc/sudoers.d/mise\-first\-run` if it cannot. Only then does it run the whole bootstrap as that user, and it removes the grant afterwards. If a check fails, the run stops and this account can still log in. When the host's own user can already log in and sudo, this does nothing. A grant a run could not remove is removed by the next `mise bootstrap` on the host. See https://mise.jdx.dev/bootstrap/remote.html#hosts\-that\-start\-with\-only\-root.
+.TP
 \fB\-\-install\-mise\fR \fI<PATH>\fR
 Install the provisioned mise on each host instead of only staging it
 
@@ -3571,6 +3579,12 @@ Ask each host's sudo password up front, then run four hosts at a time
 .PP
 .RS 4
 mise bootstrap remote \-\-tag ci \-\-ask\-sudo\-password \-\-parallel 4 \-\-max\-failures 2
+.RE
+.PP
+First run on a host that has only root: create the inventory user, then run as it
+.PP
+.RS 4
+mise bootstrap remote web1 \-\-initial\-user root
 .RE
 .PP
 Leave mise installed on the host after the run
@@ -4182,6 +4196,12 @@ Skip the confirmation prompt
 .TP
 \fB\-\-force\fR
 Apply an exact authorized_keys entry even when it could lock you out
+.TP
+\fB\-\-authorized\-keys\fR
+Apply only `[bootstrap.ssh.authorized_keys]`, not the ~/.ssh/config Host entries
+.TP
+\fB\-\-except\-user\fR \fI<USER>\fR
+Leave this user's authorized keys as they are; repeat for more
 .TP
 \fB\-h, \-\-help\fR
 Print help
