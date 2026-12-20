@@ -101,7 +101,7 @@ fn index_must_be_private_and_must_not_be_a_link() {
 }
 
 #[test]
-fn only_manifest_absence_is_an_unsupported_target() {
+fn only_bucket_absence_is_an_unsupported_target() {
     let unsupported = |error| {
         matches!(
             lookup_error("gum", "aarch64-darwin", error).downcast_ref::<crate::errors::Error>(),
@@ -112,9 +112,7 @@ fn only_manifest_absence_is_an_unsupported_target() {
     assert!(!unsupported(
         io::Error::from(io::ErrorKind::NotFound).into()
     ));
-    assert!(!unsupported(
-        mise_pkg_index::Error::MissingInstallMetadata.into()
-    ));
+    assert!(!unsupported(mise_pkg_index::Error::Bucket.into()));
     assert!(!unsupported(mise_pkg_index::feed::Error::Rollback.into()));
 }
 

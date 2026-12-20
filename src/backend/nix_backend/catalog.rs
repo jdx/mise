@@ -1,43 +1,46 @@
 use super::CACHE;
 use crate::lockfile::PlatformInfo;
 use eyre::{Result, WrapErr, ensure, eyre};
-use mise_pkg::nix::catalog::{self, InstallRecord, Manifest, Shard};
+use mise_pkg::nix::catalog::{self, Index, InstallRecord, Shard};
 use once_cell::sync::OnceCell;
 use rust_embed::Embed;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-// The preview key authenticates only these embedded bytes. The hosted
-// channel has an independent key, checkpoint and expiry policy.
-const MANIFEST: &[u8] = include_bytes!("../../assets/nix/manifest");
-const SIGNATURE: &[u8; 64] = include_bytes!("../../assets/nix/manifest.sig");
-const PUBLIC_KEY: &[u8; 32] = include_bytes!("../../assets/nix/manifest.pub");
+// The compiled-in root digest authenticates only these embedded bytes. The
+// hosted channel has an independent key, checkpoint and expiry policy.
+const ROOT: &[u8] = include_bytes!("../../assets/nix/root");
+const ROOT_SHA256: &str = "301e96240185f4d903dfa58511d8a58b4947c7ddc2cbeb6e8a7442e8a0817c2c";
 
+/// The buckets and shards below [`ROOT`], each named by its SHA-256.
 #[derive(Embed)]
-#[folder = "src/assets/nix/shards/"]
-struct Shards;
+#[folder = "src/assets/nix/objects/"]
+struct Objects;
+
+fn object(sha256: &str) -> Option<Vec<u8>> {
+    Objects::get(sha256).map(|file| file.data.into_owned())
+}
 
 struct Catalog {
-    manifest: Manifest,
-    shards: BTreeMap<String, Shard>,
+    shards: BTreeMap<(String, String), Shard>,
 }
 
 impl Catalog {
     fn load() -> Result<Self> {
-        let manifest = Manifest::verify(MANIFEST, SIGNATURE, PUBLIC_KEY)
-            .wrap_err("invalid embedded Nix catalog")?;
+        let index = Index::open(ROOT, ROOT_SHA256).wrap_err("invalid embedded Nix catalog")?;
         let mut shards = BTreeMap::new();
-        for path in Shards::iter() {
-            let (system, tool) = path
-                .strip_suffix(".shard")
-                .and_then(|name| name.split_once('/'))
-                .ok_or_else(|| eyre!("invalid embedded Nix shard name {path}"))?;
-            let file = Shards::get(&path).ok_or_else(|| eyre!("missing Nix shard {path}"))?;
-            let shard = manifest.open(tool, system, &file.data)?;
-            let digest = manifest.digest(tool, system).expect("verified shard");
-            shards.insert(digest.to_owned(), shard);
+        for (slot, sha256) in index.buckets().iter().enumerate() {
+            let bytes =
+                object(sha256).ok_or_else(|| eyre!("missing embedded Nix bucket {slot}"))?;
+            let bucket = index.open_bucket_at(slot, &bytes)?;
+            for (tool, system, digest) in bucket.entries() {
+                let bytes = object(digest)
+                    .ok_or_else(|| eyre!("missing Nix shard for {tool} on {system}"))?;
+                let shard = bucket.open(tool, system, &bytes)?;
+                shards.insert((tool.to_owned(), system.to_owned()), shard);
+            }
         }
-        Ok(Self { manifest, shards })
+        Ok(Self { shards })
     }
 }
 
@@ -66,17 +69,15 @@ impl Source {
             Self::Embedded => {
                 static CATALOG: OnceCell<Catalog> = OnceCell::new();
                 let catalog = CATALOG.get_or_try_init(Catalog::load)?;
-                let digest = catalog.manifest.digest(name, system).ok_or_else(|| {
-                    crate::errors::Error::UnsupportedTarget(format!(
-                        "no indexed Nix output for nix:{name} on {system}"
-                    ))
-                })?;
-                consume(
-                    catalog
-                        .shards
-                        .get(digest)
-                        .ok_or_else(|| eyre!("missing signed Nix shard for {name} on {system}"))?,
-                )
+                let shard = catalog
+                    .shards
+                    .get(&(name.to_owned(), system.to_owned()))
+                    .ok_or_else(|| {
+                        crate::errors::Error::UnsupportedTarget(format!(
+                            "no indexed Nix output for nix:{name} on {system}"
+                        ))
+                    })?;
+                consume(shard)
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Hosted => super::hosted::with_cached(name, system, consume),
@@ -239,7 +240,7 @@ impl Output {
         platform: &'static str,
         shard: &Shard,
     ) -> Result<CatalogVersions> {
-        let preferred = if shard.preferred_install()?.is_some() {
+        let preferred = if shard.preferred_install().is_some() {
             Some(
                 Self::select(source, name, platform, None, shard)?
                     .record
@@ -289,7 +290,7 @@ impl Output {
         let (version, expected) = if let Some(version) = version {
             (version, None)
         } else {
-            let (version, output) = preferred(name, shard.preferred_install()?)?;
+            let (version, output) = preferred(name, shard.preferred_install())?;
             (version, Some(output))
         };
         let output = if shard.lookup(name, version, "bin").is_some() {

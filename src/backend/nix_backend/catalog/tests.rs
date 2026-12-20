@@ -27,7 +27,6 @@ fn hosted_check_requires_complete_digests_and_a_canonical_cache_url() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn signed_shard(mark: Option<&str>) -> Result<Shard> {
-    use ed25519_dalek::{Signer, SigningKey};
     let row = Output::lookup("jq", "linux-x64")?.record;
     let rows = ["1.8", "2.0", "2.0.1", "2.1", "edge"]
         .into_iter()
@@ -40,14 +39,9 @@ fn signed_shard(mark: Option<&str>) -> Result<Shard> {
     let bundle = mise_pkg_index::generate_install_with_preference(rows, |r| {
         mark == Some(r.resolution.version.as_str())
     })?;
-    let key = SigningKey::from_bytes(&[42; 32]);
-    let manifest = Manifest::verify(
-        &bundle.manifest,
-        &key.sign(&bundle.manifest).to_bytes(),
-        &key.verifying_key().to_bytes(),
-    )?;
-    let hash = manifest.digest("jq", "x86_64-linux").unwrap();
-    Ok(manifest.open("jq", "x86_64-linux", &bundle.shards[hash])?)
+    // The test bundle is consistent by construction; the shard comes out
+    // through its own root, bucket and shard digests.
+    Ok(bundle.shard("jq", "x86_64-linux")?)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -208,12 +202,14 @@ fn record_digest_binds_the_source_and_prefix_budget() -> Result<()> {
 }
 
 #[test]
-fn rejects_changed_manifest_or_substituted_shard() -> Result<()> {
-    let mut changed = MANIFEST.to_vec();
+fn rejects_changed_root_or_substituted_shard() -> Result<()> {
+    let mut changed = ROOT.to_vec();
     changed.push(b' ');
-    assert!(Manifest::verify(&changed, SIGNATURE, PUBLIC_KEY).is_err());
-    let manifest = Manifest::verify(MANIFEST, SIGNATURE, PUBLIC_KEY)?;
-    let bytes = Shards::get("aarch64-darwin/jq.shard").unwrap().data;
-    assert!(manifest.open("jq", "x86_64-linux", &bytes).is_err());
+    assert!(Index::open(&changed, ROOT_SHA256).is_err());
+    let index = Index::open(ROOT, ROOT_SHA256)?;
+    let bucket = index.open_bucket("jq", &object(index.bucket_sha256("jq")).unwrap())?;
+    let darwin = bucket.digest("jq", "aarch64-darwin")?.unwrap();
+    let bytes = object(darwin).unwrap();
+    assert!(bucket.open("jq", "x86_64-linux", &bytes).is_err());
     Ok(())
 }
