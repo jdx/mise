@@ -1044,14 +1044,28 @@ fn apply_privileged(request: &FirewallRequest) -> Result<()> {
     validate_effective_backend_request(request, &effective, backend)?;
     // refuse an apply that would fail before a switch removes the old
     // backend's rules, so a refused switch leaves them in force
+    let digest = request_digest(&effective, backend)?;
     let nftables = (backend == FirewallBackend::Nftables
         && request.state != FirewallState::Absent
         && effective.state == FirewallState::Enabled)
-        .then(|| nftables_preflight(&effective, &request_digest(&effective, backend)?))
+        .then(|| nftables_preflight(&effective, &digest))
         .transpose()?;
     let switching = state.as_ref().is_some_and(|state| state.backend != backend);
     if request.state != FirewallState::Absent && backend != FirewallBackend::Nftables {
         package_backend_preflight(backend, &effective, switching)?;
+    }
+    // record a unit that does not start at boot until this apply enables it
+    // before removing the previous backend, so a failed write leaves the old
+    // firewall in force
+    if request.state != FirewallState::Absent
+        && effective.state == FirewallState::Enabled
+        && backend != FirewallBackend::Nftables
+        && let Some(unit) = boot_unit_state(backend)
+        && unit.known()
+        && !unit.starts_at_boot()
+        && unit.enabled != "not-found"
+    {
+        record_enabled_unit(Path::new(ENABLED_UNIT_PATH), &unit.name)?;
     }
     if let Some(state) = &state
         && state.backend != backend
@@ -1080,18 +1094,6 @@ fn apply_privileged(request: &FirewallRequest) -> Result<()> {
         remove_state()?;
         return Ok(());
     }
-    // a unit that does not start at boot until this apply enables it is
-    // mise's to disable again on removal
-    if effective.state == FirewallState::Enabled
-        && backend != FirewallBackend::Nftables
-        && let Some(unit) = boot_unit_state(backend)
-        && unit.known()
-        && !unit.starts_at_boot()
-        && unit.enabled != "not-found"
-    {
-        record_enabled_unit(Path::new(ENABLED_UNIT_PATH), &unit.name)?;
-    }
-    let digest = request_digest(&effective, backend)?;
     match effective.state {
         FirewallState::Enabled => apply_backend(backend, &effective, &digest, nftables)?,
         FirewallState::Disabled => disable_backend(backend)?,
@@ -2069,6 +2071,12 @@ fn check_package_boot_unit(
     if !has_systemctl {
         let action = if needs_enable { "enabling" } else { "starting" };
         bail!("{action} {} requires systemctl", unit.name);
+    }
+    if !unit.known() {
+        bail!(
+            "could not inspect {} via systemctl before applying",
+            unit.name
+        );
     }
     if unit.masked() {
         bail!(
@@ -5090,10 +5098,22 @@ render
             .unwrap_err()
             .to_string();
         assert!(err.contains("cannot be loaded"), "{err}");
+        for unknown in [
+            unit("unknown", "unknown"),
+            unit("active", "unknown"),
+            unit("unknown", "enabled"),
+        ] {
+            let err = check_package_boot_unit(Some(&unknown), true, true)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("could not inspect"), "{err}");
+        }
 
         // removing policies from a stopped firewalld only starts it
         assert!(check_package_boot_unit(Some(&unit("inactive", "disabled")), true, false).is_ok());
         assert!(check_package_boot_unit(Some(&unit("active", "masked")), false, false).is_ok());
+        assert!(check_package_boot_unit(Some(&unit("active", "unknown")), false, false).is_ok());
+        assert!(check_package_boot_unit(Some(&unit("unknown", "disabled")), true, false).is_err());
         assert!(check_package_boot_unit(Some(&unit("inactive", "masked")), true, false).is_err());
         assert!(
             check_package_boot_unit(Some(&unit("inactive", "not-found")), true, false).is_err()
