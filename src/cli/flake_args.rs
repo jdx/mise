@@ -76,7 +76,13 @@ impl FlakeArgs {
             if self.hook
                 && let Some(hook) = layer.hook.as_deref()
             {
-                nix_flake::approve_hook(&layer.dir, &layer.attribute, hook, &layer.functions)?;
+                nix_flake::approve_hook(
+                    &layer.dir,
+                    &layer.attribute,
+                    hook,
+                    &layer.functions,
+                    &nix_flake::code_bearing(&layer.env.variables),
+                )?;
             }
             Ok(Some(layer))
         }

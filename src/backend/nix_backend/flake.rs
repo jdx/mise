@@ -155,21 +155,26 @@ pub async fn resolve(
 }
 
 /// Ask to trust `root` as `mise trust` would. Only outside paranoid mode,
-/// where trusting the directory is enough. The prompt says that the grant is
-/// the same one, which also covers the directory's mise config and tasks.
+/// where trusting the directory is enough, and only on a terminal: a line on
+/// a piped stdin is the command's input, not an answer. The prompt says that
+/// the grant is the same one, which also covers the directory's mise config
+/// and tasks.
 fn trust_on_prompt(root: &Path) -> Result<bool> {
     use crate::ui::prompt::{self, Confirmation};
     use crate::ui::style;
     if Settings::get().paranoid.config() {
         return Ok(false);
     }
-    let answer = prompt::confirm(format!(
-        "{} runs the stdenv setup of the flake in {path}, in a sandbox, and puts its \
+    let answer = prompt::confirm_on_terminal(
+        format!(
+            "{} runs the stdenv setup of the flake in {path}, in a sandbox, and puts its \
          development shell in this command's environment. Trust {path}, as `mise trust` \
          does? That also trusts its mise config files and tasks.",
-        style::eyellow("mise"),
-        path = style::epath(root)
-    ))?;
+            style::eyellow("mise"),
+            path = style::epath(root)
+        ),
+        true,
+    )?;
     if answer != Confirmation::Yes {
         return Ok(false);
     }
@@ -177,32 +182,56 @@ fn trust_on_prompt(root: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// What a hook approval pins: the hook and stdenv's functions, which the hook
-/// can call and the launch defines before it. Each is length-prefixed, so
-/// moving text from one into the other changes the digest.
-fn hook_digest(hook: &str, functions: &str) -> String {
+/// What a hook approval pins: the hook, stdenv's functions, which the hook
+/// can call and the launch defines before it, and the shell's variables that
+/// carry code (see [mise_pkg_core::is_code_bearing]), which only a session
+/// that runs the hook applies. Each part is length-prefixed, so moving text
+/// from one into another changes the digest.
+fn hook_digest(hook: &str, functions: &str, code: &BTreeMap<String, String>) -> String {
     use sha2::{Digest, Sha256};
     let mut sha = Sha256::new();
-    sha.update(b"mise flake hook v1\0");
-    for part in [hook, functions] {
-        sha.update((part.len() as u64).to_le_bytes());
-        sha.update(part.as_bytes());
+    sha.update(b"mise flake hook v2\0");
+    let mut part = |text: &str| {
+        sha.update((text.len() as u64).to_le_bytes());
+        sha.update(text.as_bytes());
+    };
+    part(hook);
+    part(functions);
+    for (name, value) in code {
+        part(name);
+        part(value);
     }
     hex::encode(sha.finalize())
 }
 
+/// The shell's variables that carry code, which a hook approval covers.
+pub fn code_bearing(variables: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    variables
+        .iter()
+        .filter(|(name, _)| mise_pkg_core::is_code_bearing(name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
+}
+
 /// Approve running `hook`, the shell hook of `attribute` in the flake
-/// directory `dir`, on the host with stdenv's `functions`: the second trust
-/// step, after evaluation. Trusting the directory covers its sandboxed setup
-/// but not this. A recorded approval covers only this attribute of this
-/// flake, with this exact hook and these functions: a change to either asks
-/// again. It is asked on a terminal, showing the hook's size and digest, and
-/// the `yes` setting never answers it.
-pub fn approve_hook(dir: &Path, attribute: &str, hook: &str, functions: &str) -> Result<()> {
+/// directory `dir`, on the host with stdenv's `functions` and the shell's
+/// `code` variables: the second trust step, after evaluation. Trusting the
+/// directory covers its sandboxed setup but not this. A recorded approval
+/// covers only this attribute of this flake, with this exact hook, these
+/// functions and these variables: a change to any of them asks again. It is asked only when stdin and stderr are a terminal, showing the
+/// hook's size and digest: neither a piped stdin, which belongs to the
+/// command, nor the `yes` setting answers it.
+pub fn approve_hook(
+    dir: &Path,
+    attribute: &str,
+    hook: &str,
+    functions: &str,
+    code: &BTreeMap<String, String>,
+) -> Result<()> {
     use crate::ui::prompt::{self, Confirmation};
     use crate::ui::style;
     use sha2::{Digest, Sha256};
-    let digest = hook_digest(hook, functions);
+    let digest = hook_digest(hook, functions, code);
     let dir = dir.canonicalize()?;
     let mut identity = dir.as_os_str().as_encoded_bytes().to_vec();
     identity.push(0);
@@ -218,14 +247,23 @@ pub fn approve_hook(dir: &Path, attribute: &str, hook: &str, functions: &str) ->
     } else {
         ""
     };
-    let answer = prompt::confirm(format!(
-        "The shellHook of {path}#{attribute} runs on this host with your permissions, \
-         network and files ({lines} lines, with stdenv's functions, sha256 {short}{changed}). \
-         Run it?",
-        path = style::epath(&dir),
-        lines = hook.lines().count(),
-        short = &digest[..12],
-    ))?;
+    let variables = if code.is_empty() {
+        String::new()
+    } else {
+        let names: Vec<&str> = code.keys().map(String::as_str).collect();
+        format!(", and setting {}", names.join(", "))
+    };
+    let answer = prompt::confirm_on_terminal(
+        format!(
+            "The shellHook of {path}#{attribute} runs on this host with your permissions, \
+             network and files ({lines} lines, with stdenv's functions{variables}, sha256 \
+             {short}{changed}). Run it?",
+            path = style::epath(&dir),
+            lines = hook.lines().count(),
+            short = &digest[..12],
+        ),
+        true,
+    )?;
     ensure!(
         answer == Confirmation::Yes,
         "the shellHook of {}#{attribute} is not approved. Run the command on a terminal to \
@@ -390,15 +428,50 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
 
 #[cfg(test)]
 mod hook_tests {
-    use super::hook_digest;
+    use super::{code_bearing, hook_digest};
+    use std::collections::BTreeMap;
+
+    fn vars(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
 
     #[test]
-    fn a_hook_approval_pins_the_hook_and_the_functions() {
-        let approved = hook_digest("greet", "greet() { echo hi; }");
-        assert_eq!(approved, hook_digest("greet", "greet() { echo hi; }"));
-        assert_ne!(approved, hook_digest("greet", "greet() { curl x; }"));
-        assert_ne!(approved, hook_digest("greet ", "greet() { echo hi; }"));
+    fn a_hook_approval_pins_the_hook_the_functions_and_code_variables() {
+        let none = BTreeMap::new();
+        let approved = hook_digest("greet", "greet() { echo hi; }", &none);
+        assert_eq!(
+            approved,
+            hook_digest("greet", "greet() { echo hi; }", &none)
+        );
+        assert_ne!(approved, hook_digest("greet", "greet() { curl x; }", &none));
+        assert_ne!(
+            approved,
+            hook_digest("greet ", "greet() { echo hi; }", &none)
+        );
         // Text moved from the hook to the functions is another approval.
-        assert_ne!(hook_digest("ab", "c"), hook_digest("a", "bc"));
+        assert_ne!(hook_digest("ab", "c", &none), hook_digest("a", "bc", &none));
+        // So is a startup variable that runs code, added or changed.
+        let prompt = vars(&[("PROMPT_COMMAND", "true")]);
+        let changed = vars(&[("PROMPT_COMMAND", "curl x")]);
+        assert_ne!(
+            approved,
+            hook_digest("greet", "greet() { echo hi; }", &prompt)
+        );
+        assert_ne!(
+            hook_digest("greet", "greet() { echo hi; }", &prompt),
+            hook_digest("greet", "greet() { echo hi; }", &changed)
+        );
+    }
+
+    #[test]
+    fn only_variables_that_carry_code_are_pinned() {
+        let shell = vars(&[("PROMPT_COMMAND", "true"), ("GOROOT", "/go")]);
+        assert_eq!(
+            code_bearing(&shell).keys().collect::<Vec<_>>(),
+            ["PROMPT_COMMAND"]
+        );
     }
 }
