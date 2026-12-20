@@ -203,9 +203,11 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
 - **`--hook`** — [experimental] Run the flake shell's hook on the host before the command
 
   Only `mise x` runs the hook. For tasks, use
-  `mise x --flake --hook -- mise run TASK`. The hook is project code. It
-  runs with your permissions, files and network, in bash, after you
-  approve its exact text, and what it exports reaches the command.
+  `mise x --flake --hook -- mise run TASK`, which runs them
+  inside the shell, below the project's tools and [env]. The hook is
+  project code. It runs with your permissions, files and network, in
+  bash, after you approve its exact text, and what it exports
+  reaches the command.
 
 ## Examples
 

@@ -23,6 +23,8 @@ export MISE_EXPERIMENTAL=1 MISE_NIX_INDEX=hosted
 # is too long.
 MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
 export MISE_NIX_ROOT
+# Where the root really is: macOS's /tmp is a symlink to /private/tmp.
+nix_root_real=$(cd "$MISE_NIX_ROOT" && pwd -P)
 trap 'chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
 chmod 700 "$MISE_DATA_DIR"
 mkdir project
@@ -118,6 +120,10 @@ MIXED = "mise"
 [tasks.show]
 env = { MIXED = "task", TASK_ONLY = "task" }
 run = 'echo "MIXED=$MIXED jq=$(command -v jq) cc=${NIX_CC:+set} task=$TASK_ONLY"'
+
+[tasks.template]
+env = { CC_COPY = "{{ env.NIX_CC }}" }
+run = 'echo "copy=${CC_COPY:+set}"'
 TOML
 export MISE_TRUSTED_CONFIG_PATHS="$PWD"
 mise install
@@ -133,12 +139,33 @@ rm hook-ran
 assert_contains "mise x --flake -- printenv NIX_CC" "$MISE_NIX_ROOT/"
 assert_contains "mise run show" "MIXED=task jq=$MISE_DATA_DIR/"
 assert_not_contains "mise run show" "cc=set"
-assert_contains "mise run --flake show" "MIXED=flake jq=$MISE_NIX_ROOT/"
+assert_contains "mise run --flake show" "MIXED=flake jq=$nix_root_real/"
 assert_contains "mise run --flake show" "cc=set task=task"
 assert_fail_contains "mise run --flake --hook show" "--hook is not supported by mise run yet"
 # A dry run prepares no shell, so even one that does not exist is fine.
 assert_succeed "mise run --dry-run --flake=.#nonexistent show"
 assert_fail_contains "mise run --on=somewhere --flake show" "--flake"
+assert_fail_contains "mise run --flake --deny-net show" "sandbox restrictions"
+# A task's env templates read the shell's variables.
+assert_contains "mise run --flake template" "copy=set"
+# A nested mise run keeps the shell's variables, below the project's layers.
+assert_contains "mise x --flake -- mise run show" "MIXED=task jq=$MISE_DATA_DIR/"
+assert_contains "mise x --flake -- mise run show" "cc=set task=task"
+assert_contains "mise x --flake --hook -- mise run show" "cc=set task=task"
+rm hook-ran
+# Under fish too, what the hook exports wins.
+if command -v fish >/dev/null; then
+  assert "mise x --flake --hook -- fish --no-config -c 'echo \$MIXED'" "hook"
+  rm hook-ran
+fi
+# A termination signal sent to mise alone reaches the command it waits for.
+mise x --flake -- sh -c 'trap "echo stopped > term-seen; exit 0" TERM; touch started; while :; do sleep 1; done' &
+pid=$!
+for _ in $(seq 300); do [ -e started ] && break; sleep 0.1; done
+kill -TERM "$pid"
+wait "$pid" || true
+assert "cat term-seen" "stopped"
+rm started term-seen
 
 # Nothing was written to the checkout but the config.
 assert_empty "git status --porcelain --ignored --untracked-files=all -- . ':!mise.toml'"
