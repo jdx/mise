@@ -5,12 +5,12 @@ use super::generation::Entry;
 use super::runtime::Runtime;
 use super::{Settings, SettingsExt, dirs, output, runtime};
 use eyre::{Result, ensure, eyre};
-use mise_pkg::nix::Client;
-use mise_pkg_nix_build::{
+use jdix_lib::nix::Client;
+use jdix_nix_build::{
     BuildDirs, BuildError, FlakeClosure, LocalFlake, PlanOptions, RecordedPlan, SandboxCheck,
     ShallowGitSources, check_sandbox,
 };
-use mise_pkg_store::source::SourceSnapshot;
+use jdix_store::source::SourceSnapshot;
 use sha2::{Digest, Sha256};
 use std::io::{self, Read};
 use std::path::Path;
@@ -125,7 +125,7 @@ impl<'a> Generator<'a> {
         }
         ensure!(!offline, "{missing}");
         let (work, store, builds) = entry.stage()?;
-        let key = mise_pkg::narinfo_path(logical).ok_or_else(|| eyre!("invalid producer path"))?;
+        let key = jdix_lib::narinfo_path(logical).ok_or_else(|| eyre!("invalid producer path"))?;
         let cache = |k: &str| {
             fetch(k).map_err(|e| {
                 let e = output::cache_error(k, e);

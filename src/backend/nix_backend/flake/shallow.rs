@@ -3,7 +3,7 @@
 use super::super::{install, nixpkgs};
 use super::{cache::Cache, inputs};
 use eyre::{Result, ensure, eyre};
-use mise_pkg_nix_build::{
+use jdix_nix_build::{
     FetchLocation, FetchPin, LocalFlake, Request, ShallowGitCache, ShallowGitPolicy, SourceCache,
 };
 use std::collections::BTreeSet;

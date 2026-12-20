@@ -1,7 +1,7 @@
 //! Synthetic Linux builds and replay against a temporary, signed input store.
 use super::*;
 use base64::prelude::*;
-use mise_pkg_store::source::nar_from_files;
+use jdix_store::source::nar_from_files;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::ffi::OsStrExt;
@@ -52,7 +52,7 @@ fn snapshot(
         FLAKE
             .replace("PACKAGE_OUTPUTS", outputs)
             .replace("WITH_GO", if with_go { "true" } else { "false" })
-            .replace("GO_SHA256", &mise_pkg_store::source::nar_hash(&nar))
+            .replace("GO_SHA256", &jdix_store::source::nar_hash(&nar))
             .replace(
                 "GO_SHA512",
                 &format!(
@@ -97,7 +97,7 @@ fn module_inputs(pkg: &mut ResolvedInstallable) -> BTreeSet<String> {
             })
             .collect::<Vec<_>>();
         module.json["inputs"]["srcs"] = serde_json::json!(scripts);
-        module_keys.insert(mise_pkg::narinfo_path(&module.outputs["out"]).unwrap());
+        module_keys.insert(jdix_lib::narinfo_path(&module.outputs["out"]).unwrap());
     }
     assert_eq!(module_keys.len(), 2);
 
@@ -143,7 +143,7 @@ impl Fixture {
         } else {
             MESSAGE.to_owned()
         };
-        let selected = mise_pkg::narinfo_path(&pkg.closure.outputs()[&name]).unwrap();
+        let selected = jdix_lib::narinfo_path(&pkg.closure.outputs()[&name]).unwrap();
         let helper = pkg
             .closure
             .derivations
@@ -151,7 +151,7 @@ impl Fixture {
             .find(|(_, d)| d.json["name"] == "local-helper");
         assert_eq!(helper.is_some(), with_dependency);
         let dependency_key =
-            helper.map(|(_, d)| mise_pkg::narinfo_path(&d.outputs["out"]).unwrap());
+            helper.map(|(_, d)| jdix_lib::narinfo_path(&d.outputs["out"]).unwrap());
         let private = || {
             tempfile::Builder::new()
                 .permissions(fs::Permissions::from_mode(0o700))

@@ -1,7 +1,7 @@
 use super::super::super::{builder_fixture, cache::Cache, shallow::Grants};
 use super::*;
 use base64::prelude::*;
-use mise_pkg_nix_build::ShallowGitCache;
+use jdix_nix_build::ShallowGitCache;
 use std::os::unix::fs::PermissionsExt;
 
 // Synthetic Git pack of a single file named language containing "grammar".
@@ -156,7 +156,7 @@ fn build_git(
     offline: bool,
 ) -> Result<Vec<u8>> {
     let (client, files) = builder_fixture::inputs_for_shell(&pkg.closure, None, shell)?;
-    let key = mise_pkg::narinfo_path(&pkg.closure.outputs()["out"]).unwrap();
+    let key = jdix_lib::narinfo_path(&pkg.closure.outputs()["out"]).unwrap();
     let path = realize(pkg, "out", root, &client, offline, Some(local), |k| {
         assert!(!offline, "unexpected download");
         if k == key {

@@ -192,7 +192,7 @@ pub(super) fn uninstall(slot: &Path) -> Result<()> {
 
 // Only called after check_prefix. Leave the ownership proof intact until
 // every payload entry (including any interrupted relocation) is gone.
-fn remove_copy(prefix: &Path, client: &mise_pkg::nix::Client) -> Result<()> {
+fn remove_copy(prefix: &Path, client: &jdix_lib::nix::Client) -> Result<()> {
     let retirement = gc::Retirement::load(prefix, client)?;
     for entry in prefix.read_dir()? {
         let entry = entry?;
@@ -305,16 +305,16 @@ pub(super) mod tests {
         Ok(())
     }
     pub(in super::super) fn signed_fixture()
-    -> Result<(mise_pkg::nix::Client, &'static str, String, Vec<u8>)> {
+    -> Result<(jdix_lib::nix::Client, &'static str, String, Vec<u8>)> {
         signed_at("/nix/store/00000000000000000000000000000000-example")
     }
 
     pub(in super::super) fn signed_at(
         path: &str,
-    ) -> Result<(mise_pkg::nix::Client, &str, String, Vec<u8>)> {
+    ) -> Result<(jdix_lib::nix::Client, &str, String, Vec<u8>)> {
         use base64::{Engine, prelude::BASE64_STANDARD};
         use ed25519_dalek::{Signer, SigningKey};
-        use mise_pkg::nix::Client;
+        use jdix_lib::nix::Client;
         let key = SigningKey::from_bytes(&[7; 32]);
         let client = Client::new(&format!(
             "test:{}",
@@ -347,7 +347,7 @@ pub(super) mod tests {
 
     #[test]
     fn gc_receipts_survive_failed_publication_and_retire_only_the_owned_copy() -> Result<()> {
-        use mise_pkg::nix::{
+        use jdix_lib::nix::{
             Client,
             gc::{Entry, Inventory, Registry},
         };
@@ -414,7 +414,7 @@ pub(super) mod tests {
                 let record = serde_json::json!({
                     "prefix": interrupted,
                     "owners": { (path): id },
-                    "infos": { (mise_pkg::narinfo_path(path).unwrap()): info }
+                    "infos": { (jdix_lib::narinfo_path(path).unwrap()): info }
                 });
                 serde_json::to_writer(&mut file, &record)?;
                 file.sync_all()?;
