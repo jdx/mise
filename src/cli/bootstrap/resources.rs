@@ -627,16 +627,12 @@ impl BootstrapFilesStatus {
             // not created yet as pending, as a dry run does.
             true,
         )?;
-        let mut resources = directories
-            .into_iter()
-            .map(|request| request.plan())
-            .collect::<Result<Vec<_>>>()?;
-        resources.extend(
-            files
-                .into_iter()
-                .map(|request| request.plan())
-                .collect::<Result<Vec<_>>>()?,
-        );
+        let (file_plans, mut resources) = system::managed_files::plans(
+            &files,
+            &directories,
+            system::managed_files::ApplyBatches::One,
+        )?;
+        resources.extend(file_plans);
         resources.append(&mut unavailable);
         let missing = resources
             .iter()
@@ -652,7 +648,7 @@ impl BootstrapFilesStatus {
             );
             for resource in resources {
                 table.add_row(vec![
-                    resource.action.to_string(),
+                    resource.action_label(),
                     resource.id.to_string(),
                     resource.current,
                     resource.desired,
