@@ -2407,7 +2407,7 @@ fn commit_ufw_reorder(
             ))
         } else {
             error.wrap_err(format!(
-                "could not {step} {path} with mise's UFW rules in the declared order, nor put back the previous order everywhere ({}); run the apply again to finish putting them in order",
+                "could not {step} {path} with mise's UFW rules in the declared order, nor put back the previous order everywhere ({}); UFW's live rules may differ from its files: run the apply again to finish putting them in order, or `ufw reload` to load the order in the files",
                 failures.join("; ")
             ))
         }

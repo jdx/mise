@@ -160,14 +160,16 @@ than having its change overwritten; a hand edit of those files is not covered.
 mise loads each file with `iptables-restore -n`, which replaces that address
 family's UFW chains in one transaction, and writes the files only after every
 family has loaded. If a load or a file write fails, mise loads and writes back
-the previous order of every family it had changed, so the two families, and
-UFW's live rules and its files, agree when the apply returns. A file it cannot
-write back keeps the new order live too, and the error says what is left for
-the next apply. If mise itself is killed in the middle, `ufw reload` loads the
-order in the files. An order that would
-move one of mise's rules past a rule mise does not manage could change what
-either rule lets in, so the apply refuses it before changing anything, and
-`--dry-run` shows only that refusal. A switch from another backend to UFW
+the previous order of every family it had changed, so once that succeeds the
+two families, and UFW's live rules and its files, agree again. A file it cannot
+write back keeps the new order live too. If loading a previous order back
+fails, or mise itself is killed in the middle, UFW's live rules can differ from
+its files: the error says so, and `ufw reload` loads the order in the files.
+Status reads the files, and reports drift until the next apply finishes. An
+order that would move one of mise's rules past a rule mise does not manage
+could change what either rule lets in, so the apply refuses it, before changing
+anything for a rule that was there before the apply, and `--dry-run` shows only
+that refusal. A switch from another backend to UFW
 checks this before it removes the other backend's rules. With `IPV6=no` in
 `/etc/default/ufw`, mise checks only the IPv4 rules.
 
