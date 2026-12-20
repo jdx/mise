@@ -880,7 +880,45 @@ impl ManagedFileRequest {
                 self.mode,
                 false,
             )?,
+            needs_sudo_in_own_directory: self.needs_sudo_in_own_directory(plan.action)?,
         })
+    }
+
+    /// What [`change_runs_elevated`] decides once the parent is a directory
+    /// the user owns and can read, write and search: only the identity the
+    /// entry declares and the entry itself count.
+    #[cfg(unix)]
+    fn needs_sudo_in_own_directory(&self, action: ResourceAction) -> Result<bool> {
+        // A directory's owner may remove any entry in it.
+        if action == ResourceAction::Remove {
+            return Ok(false);
+        }
+        let (owner, group) = (self.owner.as_deref(), self.group.as_deref());
+        if declared_identity_needs_privilege(owner, group, self.mode, false)? {
+            return Ok(true);
+        }
+        let entry = match own_directory_entry(&self.path) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return Ok(false),
+            // Only root can inspect it now.
+            Err(error) if is_permission_denied(&error) => return Ok(true),
+            Err(error) => return Err(error),
+        };
+        let uid = nix::unistd::geteuid().as_raw();
+        Ok(if self.is_metadata_only() {
+            entry.kind == ManagedPathKind::File && entry.uid != uid
+        } else {
+            entry.kind != ManagedPathKind::File
+                || ((owner.is_some() || group.is_some()) && entry.uid != uid)
+                || (self.block.is_some()
+                    && group.is_none()
+                    && keeps_a_group_the_user_lacks(&self.path)?)
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn needs_sudo_in_own_directory(&self, _action: ResourceAction) -> Result<bool> {
+        Ok(false)
     }
 
     fn inspection_request(&self) -> PrivilegedPathInspection {
@@ -1129,7 +1167,39 @@ impl ManagedDirectoryRequest {
                 Some(self.mode),
                 true,
             )?,
+            needs_sudo_in_own_directory: self.needs_sudo_in_own_directory()?,
         })
+    }
+
+    /// What [`directory_change_needs_sudo`] decides once the parent is a
+    /// directory the user owns and can read, write and search.
+    #[cfg(unix)]
+    fn needs_sudo_in_own_directory(&self) -> Result<bool> {
+        // A recursive removal always runs as root; see
+        // `requires_preemptive_elevation`.
+        if self.state != ManagedState::Present {
+            return Ok(self.recursive);
+        }
+        let (owner, group) = (self.owner.as_deref(), self.group.as_deref());
+        if declared_identity_needs_privilege(owner, group, Some(self.mode), true)? {
+            return Ok(true);
+        }
+        let entry = match own_directory_entry(&self.path) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return Ok(false),
+            // Only root can inspect it now.
+            Err(error) if is_permission_denied(&error) => return Ok(true),
+            Err(error) => return Err(error),
+        };
+        // Apply opens the directory for reading before changing it.
+        Ok(entry.kind != ManagedPathKind::Directory
+            || entry.uid != nix::unistd::geteuid().as_raw()
+            || entry.mode & 0o400 == 0)
+    }
+
+    #[cfg(not(unix))]
+    fn needs_sudo_in_own_directory(&self) -> Result<bool> {
+        Ok(false)
     }
 
     fn inspection_request(&self) -> PrivilegedPathInspection {
@@ -1251,6 +1321,9 @@ struct BatchChange {
     /// Whether it needs sudo once its parent is a directory the user
     /// created; see [`declared_identity_needs_privilege`].
     needs_sudo_in_new_directory: bool,
+    /// Whether it needs sudo once its parent is a directory the user owns
+    /// and can read, write and search, judging only the entry itself.
+    needs_sudo_in_own_directory: bool,
 }
 
 /// Which of one batch's changes, in apply order, go through sudo: the first
@@ -1271,9 +1344,13 @@ fn runs_with_sudo(changes: &[BatchChange]) -> Vec<bool> {
             elevated |= match planned_parent(&change.path, &directories) {
                 // A mode that keeps its owner out leaves the change to root.
                 Some(parent) if !parent.allows(change.parent_access, change.directory) => true,
+                // Nothing exists yet inside a directory the batch creates.
                 Some(parent) if parent.created && change.creates => {
                     change.needs_sudo_in_new_directory
                 }
+                // The user's own parent, as an earlier change leaves it, which
+                // may open up what it denies now.
+                Some(parent) if parent.is_parent => change.needs_sudo_in_own_directory,
                 _ => change.needs_sudo,
             };
             if !elevated && (change.creates_directory || change.updates_directory) {
@@ -1303,25 +1380,48 @@ struct PlannedDirectory<P> {
 struct PlannedParent {
     mode: u32,
     created: bool,
-    /// It is the path's parent itself. Otherwise the directories between
-    /// are created along the way with default permissions, which give their
-    /// owner everything, and apply only passes through it.
+    /// It is the path's parent itself. Otherwise apply passes through it,
+    /// and the directories it creates along the way get the default mode
+    /// (see [`implicit_directory_mode`]).
     is_parent: bool,
+    /// The next directory down toward the path is missing now, so creating
+    /// a directory there creates it inside this one.
+    missing_below: bool,
 }
 
 impl PlannedParent {
     /// Whether its owner can make a change that needs `access` on the
     /// parent directory, for a directory when `directory`.
     fn allows(&self, access: u32, directory: bool) -> bool {
-        let needed = if self.is_parent {
-            access
-        } else if directory {
-            walk_access()
-        } else {
-            0o100
-        };
-        self.mode & needed == needed
+        let grants = |mode: u32, needed: u32| mode & needed == needed;
+        if self.is_parent {
+            return grants(self.mode, access);
+        }
+        let walk = if directory { walk_access() } else { 0o100 };
+        if !self.missing_below {
+            return grants(self.mode, walk);
+        }
+        // The directories between are created now, inside this one, with
+        // the default mode; the last of them is the parent.
+        grants(self.mode, walk_access() | 0o200)
+            && grants(implicit_directory_mode(), walk_access() | 0o200 | access)
     }
+}
+
+/// The mode a directory gets when apply creates it along the way to another:
+/// `0777` less the umask. Linux reports the umask without changing it;
+/// elsewhere mise assumes it leaves the owner's bits, as nearly all do.
+fn implicit_directory_mode() -> u32 {
+    let umask = fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("Umask:"))
+                .and_then(|umask| u32::from_str_radix(umask.trim(), 8).ok())
+        })
+        .unwrap_or(0o022);
+    0o777 & !umask
 }
 
 /// The deepest of `directories` above `path`, if any.
@@ -1336,10 +1436,20 @@ fn planned_parent<P: AsRef<Path>>(
             path != directory && path.starts_with(directory)
         })
         .max_by_key(|directory| directory.path.as_ref().components().count())
-        .map(|directory| PlannedParent {
-            mode: directory.mode,
-            created: directory.created,
-            is_parent: path.parent() == Some(directory.path.as_ref()),
+        .map(|directory| {
+            let directory_path = directory.path.as_ref();
+            let below = path
+                .strip_prefix(directory_path)
+                .ok()
+                .and_then(|rest| rest.components().next())
+                .map(|next| directory_path.join(next));
+            PlannedParent {
+                mode: directory.mode,
+                created: directory.created,
+                is_parent: path.parent() == Some(directory_path),
+                missing_below: directory.created
+                    || below.is_some_and(|below| fs::symlink_metadata(below).is_err()),
+            }
         })
 }
 
@@ -2169,6 +2279,8 @@ impl PrivilegedAction {
         &self,
         directories: &[PlannedDirectory<PathBuf>],
     ) -> Result<bool> {
+        // The path, the access apply needs on its parent, and whether it is
+        // a directory.
         let target = match self {
             Self::WriteFile { path, .. } | Self::EditBlock { path, .. } => {
                 Some((path, parent_access(false, true, true), false))
@@ -2196,7 +2308,7 @@ impl PrivilegedAction {
         {
             return Ok(true);
         }
-        let in_new_directory = parent.is_some_and(|(parent, _, _)| parent.created);
+        let in_new_directory = parent.is_some_and(|(parent, ..)| parent.created);
         let declared = match self {
             Self::WriteFile {
                 path,
@@ -2386,6 +2498,16 @@ fn declared_identity_needs_privilege(
     _directory: bool,
 ) -> Result<bool> {
     Ok(owner.is_some() || group.is_some())
+}
+
+/// The entry at `path` as the user sees it now, `None` when it is missing.
+#[cfg(unix)]
+fn own_directory_entry(path: &Path) -> Result<Option<EntryMetadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(EntryMetadata::from_metadata(&metadata))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Whether a block edit that declares no group, which keeps the file's
@@ -5345,6 +5467,7 @@ mod tests {
             directory: false,
             needs_sudo,
             needs_sudo_in_new_directory: in_new_directory,
+            needs_sudo_in_own_directory: in_new_directory,
         };
         let directory = |path: &str, needs_sudo: bool| BatchChange {
             creates_directory: true,
@@ -5379,20 +5502,40 @@ mod tests {
             ]),
             vec![false, false, true]
         );
-        // Above the parent, a planned directory needs no write: the parent
-        // between is created along the way with default permissions, and
-        // apply only passes through it.
+        // Above an existing parent, a planned directory only has to let a
+        // file change through.
+        let temp = tempfile::tempdir().unwrap();
+        let top = temp.path().join("top");
+        fs::create_dir_all(top.join("a")).unwrap();
         assert_eq!(
             runs_with_sudo(&[
                 BatchChange {
-                    directory_mode: 0o500,
-                    ..directory("/home/user/top", false)
+                    creates: false,
+                    creates_directory: false,
+                    updates_directory: true,
+                    directory_mode: 0o100,
+                    parent_access: parent_access(true, false, false),
+                    ..directory(top.to_str().unwrap(), false)
                 },
-                directory("/home/user/top/a/b", false),
-                change("/home/user/top/a/file", false, false),
+                change(top.join("a/file").to_str().unwrap(), false, false),
             ]),
-            vec![false, false, false]
+            vec![false, false]
         );
+        // But a directory created below a missing one creates that one
+        // inside it, which needs write.
+        for (mode, sudo) in [(0o500, true), (0o700, false)] {
+            assert_eq!(
+                runs_with_sudo(&[
+                    BatchChange {
+                        directory_mode: mode,
+                        ..directory("/home/user/top", false)
+                    },
+                    directory("/home/user/top/a/b", false),
+                ]),
+                vec![false, sudo],
+                "{mode:o}"
+            );
+        }
         // Nor in one whose mode keeps its owner out, which root must write:
         // read-only, or for a file, which syncs its parent, unreadable.
         for mode in [0o555, 0o300] {
@@ -5436,6 +5579,22 @@ mod tests {
             ]),
             vec![false, true]
         );
+        // And one opened up again lets a write inside it that is refused
+        // now run as the user.
+        assert_eq!(
+            runs_with_sudo(&[
+                BatchChange {
+                    creates: false,
+                    creates_directory: false,
+                    updates_directory: true,
+                    directory_mode: 0o700,
+                    parent_access: parent_access(true, false, false),
+                    ..directory("/home/user/reopened", false)
+                },
+                change("/home/user/reopened/file", true, false),
+            ]),
+            vec![false, false]
+        );
         // A directory created through sudo is no help.
         assert_eq!(
             runs_with_sudo(&[
@@ -5444,6 +5603,47 @@ mod tests {
             ]),
             vec![true, true]
         );
+    }
+
+    /// Creating a directory below a missing one inside a planned directory
+    /// needs write there: the prediction before the batch runs matches where
+    /// apply, run as the user, stops for sudo.
+    #[cfg(unix)]
+    #[test]
+    fn nested_directory_prediction_matches_apply() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        for (mode, sudo) in [(0o500, true), (0o700, false)] {
+            let temp = tempfile::tempdir().unwrap();
+            let top = temp.path().join("top");
+            let create = |path: PathBuf, mode: u32| PrivilegedAction::CreateDirectory {
+                path,
+                owner: None,
+                group: None,
+                mode,
+                replace: false,
+            };
+            let plan = PrivilegedPlan {
+                actions: vec![create(top.clone(), mode), create(top.join("a/b"), 0o755)],
+            };
+            let planned = [PlannedDirectory {
+                path: top.clone(),
+                mode,
+                created: true,
+            }];
+            let predicted = plan.actions[1]
+                .requires_preemptive_elevation_after(&planned)
+                .unwrap();
+            let pending = plan.apply_until_elevation_required().unwrap();
+            // Let TempDir clean up even if an assertion below fails.
+            fs::set_permissions(&top, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(predicted, sudo, "{mode:o}");
+            assert_eq!(pending.actions.len(), usize::from(sudo), "{mode:o}");
+            assert_eq!(top.join("a/b").is_dir(), !sudo, "{mode:o}");
+        }
     }
 
     /// The helper is checked first when a change predicted to need sudo,
