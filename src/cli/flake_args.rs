@@ -109,28 +109,39 @@ pub(crate) fn apply(layer: &FlakeLayer, ts: &mut crate::toolset::Toolset) {
     ts.flake = Some(env(layer));
 }
 
-/// Run the shell hook in bash on the host, with stdenv's functions defined,
-/// then replace bash with `argv`, in the complete environment `env`. The
-/// shell is the top layer, so nothing else is set again after its hook. As
-/// for mise's own hooks, a `mise run` the hook starts refuses task secrets;
-/// the command after it keeps its own, unless a launcher outside mise
-/// already refused them. mise
-/// waits for the command and exits with its status. The command inherits
-/// the inputs' lock too, so they stay in place should mise exit first.
+/// Directories to skip when looking up a bare command on `PATH` after the hook.
+///
+/// Mirrors the non-hook lookup in `exec_program`: mise's shim directories are
+/// never searched (avoiding recursive re-entry through a shim), and the command
+/// wrapper directory is skipped when `skip_wrapper_dirs` is set (either the
+/// wrapper is already running or this config does not wrap the command).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) async fn run_with_hook(
-    layer: &FlakeLayer,
+fn hook_exclude_dirs(skip_wrapper_dirs: bool) -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::with_capacity(if skip_wrapper_dirs { 3 } else { 2 });
+    dirs.push(crate::dirs::shims());
+    dirs.push(crate::dirs::system_shims());
+    if skip_wrapper_dirs {
+        dirs.push(crate::dirs::COMMAND_WRAPPERS.clone());
+    }
+    dirs.retain(|dir| !dir.as_os_str().is_empty());
+    dirs
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn build_hook_command(
     hook: &str,
-    argv: Vec<std::ffi::OsString>,
-    env: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
-) -> Result<()> {
+    functions: &str,
+    function_names: &[String],
+    argv: &[std::ffi::OsString],
+    mut env: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+    exclude_dirs: &[std::path::PathBuf],
+    runtime: &std::path::Path,
+) -> Result<(std::process::Command, std::path::PathBuf)> {
     use jdix_nix_build::{DevShellLaunch, DevShellProgram};
     let cwd = crate::dirs::CWD.clone().unwrap_or_default();
     // The shell's own bash comes first on its PATH.
     let bash = which::which_in("bash", env.get(std::ffi::OsStr::new("PATH")), &cwd)
         .unwrap_or_else(|_| "/bin/bash".into());
-    let runtime = layer.launcher_dir()?;
-    let mut env = env;
     let mut above = std::collections::BTreeMap::new();
     let marker = std::ffi::OsStr::new(crate::secrets::DENIED_MARKER);
     if env.get(marker).is_none_or(|value| value.is_empty()) {
@@ -145,13 +156,43 @@ pub(crate) async fn run_with_hook(
         env: &env,
         bash: &bash,
         hook: Some(hook),
-        functions: &layer.functions,
-        function_names: &layer.function_names,
+        functions,
+        function_names,
         above: &above,
         record: false,
-        runtime: runtime.path(),
+        runtime,
     };
-    let mut command = launch.command(DevShellProgram::Command(&argv))?;
+    let command = launch.command(DevShellProgram::CommandExcluding { argv, exclude_dirs })?;
+    Ok((command, bash))
+}
+
+/// Run the shell hook in bash on the host, with stdenv's functions defined,
+/// then replace bash with `argv`, in the complete environment `env`. The
+/// shell is the top layer, so nothing else is set again after its hook. As
+/// for mise's own hooks, a `mise run` the hook starts refuses task secrets;
+/// the command after it keeps its own, unless a launcher outside mise
+/// already refused them. mise
+/// waits for the command and exits with its status. The command inherits
+/// the inputs' lock too, so they stay in place should mise exit first.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) async fn run_with_hook(
+    layer: &FlakeLayer,
+    hook: &str,
+    argv: Vec<std::ffi::OsString>,
+    env: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+    skip_wrapper_dirs: bool,
+) -> Result<()> {
+    let runtime = layer.launcher_dir()?;
+    let exclude_dirs = hook_exclude_dirs(skip_wrapper_dirs);
+    let (mut command, bash) = build_hook_command(
+        hook,
+        &layer.functions,
+        &layer.function_names,
+        &argv,
+        env,
+        &exclude_dirs,
+        runtime.path(),
+    )?;
     debug!(
         "running the {} hook in {} before {:?}",
         layer.attribute,
@@ -164,4 +205,116 @@ pub(crate) async fn run_with_hook(
         tokio::task::spawn_blocking(move || super::flake::supervise(&mut command)).await???;
     drop(runtime);
     super::flake::exit_status(status)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_executable(dir: &std::path::Path, name: &str, body: &str) {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn hook_exclude_dirs_includes_shims_and_optional_wrappers() {
+        let without_wrappers = hook_exclude_dirs(false);
+        assert!(without_wrappers.contains(&crate::dirs::shims()));
+        assert!(without_wrappers.contains(&crate::dirs::system_shims()));
+        assert!(!without_wrappers.contains(&*crate::dirs::COMMAND_WRAPPERS));
+
+        let with_wrappers = hook_exclude_dirs(true);
+        assert!(with_wrappers.contains(&crate::dirs::shims()));
+        assert!(with_wrappers.contains(&crate::dirs::system_shims()));
+        assert!(with_wrappers.contains(&*crate::dirs::COMMAND_WRAPPERS));
+    }
+
+    #[test]
+    fn build_hook_command_skips_excluded_wrapper_dir_after_hook() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let wrapper_dir = root.join("command-wrappers");
+        let real_dir = root.join("real-bin");
+        let runtime = root.join("runtime");
+        std::fs::create_dir(&wrapper_dir).unwrap();
+        std::fs::create_dir(&real_dir).unwrap();
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        write_executable(
+            &wrapper_dir,
+            "demo-tool",
+            "#!/bin/sh\necho wrapper:$HOOK_MARKER:$PATH\n",
+        );
+        write_executable(
+            &real_dir,
+            "demo-tool",
+            "#!/bin/sh\necho real:$HOOK_MARKER:$PATH\n",
+        );
+
+        let path = std::env::join_paths([
+            wrapper_dir.as_path(),
+            real_dir.as_path(),
+            std::path::Path::new("/usr/bin"),
+            std::path::Path::new("/bin"),
+        ])
+        .unwrap();
+        let mut env = BTreeMap::new();
+        env.insert(OsString::from("PATH"), path);
+        let argv = vec![OsString::from("demo-tool")];
+
+        // Even if the hook re-prepends the wrapper dir, CommandExcluding skips it
+        // while keeping PATH intact for the child.
+        let hook = format!(
+            "export HOOK_MARKER=ran PATH=\"{}:$PATH\"",
+            wrapper_dir.display()
+        );
+        let (mut cmd, _) = build_hook_command(
+            &hook,
+            "",
+            &[],
+            &argv,
+            env.clone(),
+            std::slice::from_ref(&wrapper_dir),
+            &runtime,
+        )
+        .unwrap();
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.starts_with("real:ran:"),
+            "unexpected stdout: {stdout}"
+        );
+        assert!(
+            stdout.contains(&wrapper_dir.to_string_lossy().into_owned()),
+            "child PATH should retain wrapper dir: {stdout}"
+        );
+
+        // When wrapper dir is not excluded, the wrapper wins.
+        let runtime2 = root.join("runtime2");
+        std::fs::create_dir(&runtime2).unwrap();
+        std::fs::set_permissions(&runtime2, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (mut cmd, _) = build_hook_command(&hook, "", &[], &argv, env, &[], &runtime2).unwrap();
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.starts_with("wrapper:ran:"),
+            "unexpected stdout: {stdout}"
+        );
+    }
 }
