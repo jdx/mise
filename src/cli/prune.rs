@@ -258,6 +258,8 @@ async fn delete(
     explain: Option<&NeededVersions>,
     unavailable: UnavailableConfirmation,
 ) -> Result<Vec<PathBuf>> {
+    #[cfg(all(nix_platform, not(nix_store)))]
+    let to_delete = keep_nix_installs(to_delete);
     let mpr = MultiProgressReport::get();
     if dry_run {
         let uninstalling = to_delete
@@ -368,6 +370,29 @@ async fn delete(
 
 /// The session key for a version being removed: the same `short@version`
 /// shape the install scheduler uses.
+/// A build without the Nix backend can't retire a Nix install's private
+/// prefix. Pruning keeps such installs, so the rest of the batch, or an
+/// `unuse` whose config edit is already saved, still finishes. Removing one
+/// by name, as `mise uninstall` does, still refuses.
+#[cfg(all(nix_platform, not(nix_store)))]
+fn keep_nix_installs(
+    to_delete: Vec<(Arc<dyn Backend>, ToolVersion)>,
+) -> Vec<(Arc<dyn Backend>, ToolVersion)> {
+    to_delete
+        .into_iter()
+        .filter(|(backend, tv)| {
+            let nix = backend.get_type() == crate::backend::backend_type::BackendType::Nix;
+            if nix {
+                warn!(
+                    "keeping {}: removing it requires mise's Nix backend (Linux or macOS, built with the `nix` feature)",
+                    tv.style()
+                );
+            }
+            !nix
+        })
+        .collect()
+}
+
 pub(crate) fn removal_key(tv: &ToolVersion) -> String {
     match crate::install_layout::resolver::dir_name_of(&tv.install_path()) {
         // Variants of one version are separate rows.
