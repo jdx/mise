@@ -99,41 +99,188 @@ impl Source {
 }
 
 /// Start `command` and wait for it, as a command run in a flake shell's
-/// environment: mise stays alive to keep the shell's inputs. The terminal's
-/// interrupt reaches the command through its process group, and mise
-/// outlives it. A termination signal sent to mise alone, as a service
-/// manager or a script sends it to the PID it started, is passed on, since
-/// the command would have had that PID had mise replaced itself. The outer
+/// environment: mise stays alive to keep the shell's inputs. The command runs
+/// in its own process group, as a job of its own would. When mise's group
+/// has the terminal on stdin, the command's group gets it, so the terminal's
+/// signals (interrupt, quit, suspend, resize) reach the command alone, and a
+/// stopped command stops mise, whose shell then sees its job stop and can
+/// continue it, in the foreground or not. A command a script starts in the
+/// background reads /dev/null, so it never takes the script's terminal.
+/// A signal sent to mise or to mise's group, as a service manager or a
+/// script sends it, is passed on once, since the command would have had that
+/// PID and group had mise replaced itself. The command is not reaped until
+/// forwarding has stopped, so its PID cannot be reused by then. The outer
 /// error is mise's own; the inner one is the command's failure to start.
 #[cfg(nix_store)]
 pub(super) fn supervise(
     command: &mut std::process::Command,
 ) -> Result<std::io::Result<std::process::ExitStatus>> {
-    use signal_hook::consts::{SIGHUP, SIGTERM, SIGUSR1, SIGUSR2};
+    use nix::sys::signal::{SigSet, SigmaskHow, Signal, pthread_sigmask};
     crate::ui::ctrlc::exit_on_ctrl_c(false);
+    // Taking the terminal back from the command's group, once mise's own is
+    // in the background, must not stop mise.
+    let mut ttou = SigSet::empty();
+    ttou.add(Signal::SIGTTOU);
+    let mut mask = SigSet::empty();
+    pthread_sigmask(SigmaskHow::SIG_BLOCK, Some(&ttou), Some(&mut mask))?;
+    let result = supervise_with_ttou_blocked(command);
+    pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&mask), None)?;
+    result
+}
+
+#[cfg(nix_store)]
+fn supervise_with_ttou_blocked(
+    command: &mut std::process::Command,
+) -> Result<std::io::Result<std::process::ExitStatus>> {
+    use nix::sys::signal::{SigSet, SigmaskHow, Signal, pthread_sigmask};
+    use signal_hook::consts::{
+        SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP, SIGUSR1, SIGUSR2,
+    };
+    use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+    use std::os::unix::process::CommandExt;
+    let terminal = Terminal::open();
     // Registered before the command starts, so a signal in between is
     // queued for it rather than ending mise.
-    let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGHUP, SIGUSR1, SIGUSR2])?;
+    let mut signals = signal_hook::iterator::Signals::new([
+        SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGTSTP, SIGUSR1, SIGUSR2, SIGCONT,
+    ])?;
     let handle = signals.handle();
-    let mut child = match command.spawn() {
+    command.process_group(0);
+    if let Some(tty) = terminal.as_ref().filter(|tty| tty.is_foreground()) {
+        let fd = tty.fd.as_raw_fd();
+        // SAFETY: only async-signal-safe calls, on a descriptor that stays
+        // open until the command has started.
+        unsafe {
+            command.pre_exec(move || {
+                // The child's signal mask is empty here; SIGTTOU is held
+                // while its new group takes the terminal, then released.
+                let mut ttou = SigSet::empty();
+                ttou.add(Signal::SIGTTOU);
+                pthread_sigmask(SigmaskHow::SIG_BLOCK, Some(&ttou), None)?;
+                let taken = rustix::termios::tcsetpgrp(
+                    BorrowedFd::borrow_raw(fd),
+                    rustix::process::getpid(),
+                );
+                pthread_sigmask(SigmaskHow::SIG_UNBLOCK, Some(&ttou), None)?;
+                Ok(taken?)
+            });
+        }
+    }
+    let child = match command.spawn() {
         Ok(child) => child,
         Err(err) => {
             handle.close();
             return Ok(Err(err));
         }
     };
-    let pid = nix::unistd::Pid::from_raw(child.id() as i32);
+    let pid = rustix::process::Pid::from_child(&child);
+    if let Some(tty) = terminal.as_ref().filter(|tty| tty.is_foreground()) {
+        // Also here, as a shell does, in case the child has not yet.
+        let _ = rustix::termios::tcsetpgrp(tty.fd.as_fd(), pid);
+    }
+    let tty = terminal.as_ref().and_then(|tty| tty.fd.try_clone().ok());
     let forward = std::thread::spawn(move || {
+        let mut ttou = SigSet::empty();
+        ttou.add(Signal::SIGTTOU);
+        let _ = pthread_sigmask(SigmaskHow::SIG_BLOCK, Some(&ttou), None);
         for signal in signals.forever() {
-            if let Ok(signal) = nix::sys::signal::Signal::try_from(signal) {
-                let _ = nix::sys::signal::kill(pid, signal);
+            if signal == SIGCONT {
+                // A shell continuing mise's job, as `fg` or `bg` does,
+                // continues the command's group too, and in the foreground
+                // hands it the terminal.
+                if let Some(tty) = &tty
+                    && rustix::termios::tcgetpgrp(tty).ok() == Some(rustix::process::getpgrp())
+                {
+                    let _ = rustix::termios::tcsetpgrp(tty, pid);
+                }
+                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::CONT);
+            } else if let Some(signal) = rustix::process::Signal::from_named_raw(signal) {
+                let _ = rustix::process::kill_process(pid, signal);
             }
         }
     });
-    let status = child.wait();
+    let waited = wait_without_reaping(pid, terminal.as_ref());
     handle.close();
     let _ = forward.join();
+    let mut child = child;
+    let status = child.wait();
+    if let Some(tty) = &terminal
+        && tty.was_foreground
+    {
+        let _ = rustix::termios::tcsetpgrp(tty.fd.as_fd(), rustix::process::getpgrp());
+    }
+    waited?;
     Ok(Ok(status?))
+}
+
+/// The terminal on mise's stdin, if any.
+#[cfg(nix_store)]
+struct Terminal {
+    fd: std::os::fd::OwnedFd,
+    /// Whether mise's group had the terminal when the command started, and
+    /// so takes it back when the command ends.
+    was_foreground: bool,
+}
+
+#[cfg(nix_store)]
+impl Terminal {
+    fn open() -> Option<Self> {
+        use std::os::fd::AsFd;
+        let stdin = std::io::stdin();
+        if !rustix::termios::isatty(&stdin) {
+            return None;
+        }
+        let fd = stdin.as_fd().try_clone_to_owned().ok()?;
+        let mut tty = Self {
+            fd,
+            was_foreground: false,
+        };
+        tty.was_foreground = tty.is_foreground();
+        Some(tty)
+    }
+
+    /// Whether mise's own group has the terminal now.
+    fn is_foreground(&self) -> bool {
+        rustix::termios::tcgetpgrp(&self.fd).ok() == Some(rustix::process::getpgrp())
+    }
+}
+
+/// Wait until the command exits, leaving it to be reaped. When it stops, as
+/// a job stops on a suspend key or on reading the terminal from the
+/// background, mise stops too, with the terminal back in its group; when
+/// mise is continued, the command is continued, in the foreground if mise is.
+#[cfg(nix_store)]
+fn wait_without_reaping(
+    pid: rustix::process::Pid,
+    terminal: Option<&Terminal>,
+) -> std::io::Result<()> {
+    use rustix::process::{Signal, WaitId, WaitIdOptions, waitid};
+    loop {
+        let status = match waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::EXITED | WaitIdOptions::STOPPED | WaitIdOptions::NOWAIT,
+        ) {
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(err) => return Err(err.into()),
+            Ok(status) => status,
+        };
+        if !status.is_some_and(|status| status.stopped()) {
+            return Ok(());
+        }
+        // Take this stop, leaving any exit to be reaped later.
+        let _ = waitid(WaitId::Pid(pid), WaitIdOptions::STOPPED);
+        let foreground =
+            terminal.filter(|tty| rustix::termios::tcgetpgrp(&tty.fd).ok() == Some(pid));
+        if let Some(tty) = foreground {
+            let _ = rustix::termios::tcsetpgrp(&tty.fd, rustix::process::getpgrp());
+        }
+        // Returns once mise's shell continues it.
+        let _ = rustix::process::kill_process(rustix::process::getpid(), Signal::STOP);
+        if let Some(tty) = terminal.filter(|tty| tty.is_foreground()) {
+            let _ = rustix::termios::tcsetpgrp(&tty.fd, pid);
+        }
+        let _ = rustix::process::kill_process_group(pid, Signal::CONT);
+    }
 }
 
 #[cfg(nix_store)]

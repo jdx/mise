@@ -37,6 +37,21 @@ impl FlakeLayer {
     pub fn share_with_children(&self) -> Result<()> {
         Ok(self.hold.inherit()?)
     }
+
+    /// An empty, private directory for the hook launcher's files, removed
+    /// when dropped. It is made under the Nix root's private runtime
+    /// directory, not `TMPDIR`: the launcher refuses a directory with an
+    /// ancestor another user can change, and `TMPDIR` can be one that is
+    /// group-writable.
+    pub fn launcher_dir(&self) -> Result<tempfile::TempDir> {
+        use std::os::unix::fs::PermissionsExt;
+        let runtime = self._root.path().join("runtime");
+        super::super::runtime::private_dir(&runtime)?;
+        Ok(tempfile::Builder::new()
+            .prefix("hook-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(runtime)?)
+    }
 }
 
 /// Evaluate the selected shell, realize its inputs as `mise nix dev`
@@ -117,6 +132,7 @@ pub async fn prepare_layer(
             Ok(FlakeLayer {
                 env: Arc::new(FlakeEnv {
                     root: dir.clone(),
+                    shell: closure.drv_path.clone(),
                     variables: env.variables,
                     trusted: runs_hook,
                 }),

@@ -76,7 +76,13 @@ impl FlakeArgs {
             if self.hook
                 && let Some(hook) = layer.hook.as_deref()
             {
-                nix_flake::approve_hook(&layer.dir, &layer.attribute, hook, &layer.functions)?;
+                nix_flake::approve_hook(
+                    &layer.dir,
+                    &layer.attribute,
+                    hook,
+                    &layer.functions,
+                    &nix_flake::code_bearing(&layer.env.variables),
+                )?;
             }
             Ok(Some(layer))
         }
@@ -107,7 +113,10 @@ pub(crate) fn apply(layer: &FlakeLayer, ts: &mut crate::toolset::Toolset) {
 
 /// Run the shell hook in bash on the host, with stdenv's functions defined,
 /// then replace bash with `argv`, in the complete environment `env`. The
-/// shell is the top layer, so nothing is set again after its hook. mise
+/// shell is the top layer, so nothing else is set again after its hook. As
+/// for mise's own hooks, a `mise run` the hook starts refuses task secrets;
+/// the command after it keeps its own, unless a launcher outside mise
+/// already refused them. mise
 /// waits for the command and exits with its status. The command inherits
 /// the inputs' lock too, so they stay in place should mise exit first.
 #[cfg(nix_store)]
@@ -118,21 +127,28 @@ pub(crate) async fn run_with_hook(
     env: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
 ) -> Result<()> {
     use mise_pkg_nix_build::{DevShellLaunch, DevShellProgram};
-    use std::os::unix::fs::PermissionsExt;
     let cwd = crate::dirs::CWD.clone().unwrap_or_default();
     // The shell's own bash comes first on its PATH.
     let bash = which::which_in("bash", env.get(std::ffi::OsStr::new("PATH")), &cwd)
         .unwrap_or_else(|_| "/bin/bash".into());
-    let runtime = tempfile::Builder::new()
-        .prefix("mise-flake-")
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()?;
+    let runtime = layer.launcher_dir()?;
+    let mut env = env;
+    let mut above = std::collections::BTreeMap::new();
+    let marker = std::ffi::OsStr::new(crate::secrets::DENIED_MARKER);
+    if env.get(marker).is_none_or(|value| value.is_empty()) {
+        env.insert(
+            marker.into(),
+            crate::secrets::SecretsDenied::FlakeHook.marker().into(),
+        );
+        // Empty is unmarked: set again after the hook, for the command.
+        above.insert(marker.into(), std::ffi::OsString::new());
+    }
     let launch = DevShellLaunch {
         env: &env,
         bash: &bash,
         hook: Some(hook),
         functions: &layer.functions,
-        above: &Default::default(),
+        above: &above,
         record: false,
         runtime: runtime.path(),
     };

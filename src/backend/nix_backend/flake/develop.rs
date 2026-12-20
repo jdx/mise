@@ -20,7 +20,7 @@ mod darwin;
 mod layer;
 #[cfg(any(target_os = "macos", test))]
 mod reuse;
-mod slots;
+pub(crate) mod slots;
 
 pub use layer::{FlakeLayer, prepare_layer};
 
@@ -286,7 +286,29 @@ impl Session<'_> {
                 Err(err)
             }
         });
-        let status = result.wrap_err("running the trusted development command")?;
+        // A command that never started cannot be using the store, so its
+        // marker would only block teardown until removed by hand. One that
+        // may have started keeps it: it may still run.
+        let status = match result {
+            Ok(status) => status,
+            Err(err) => {
+                #[cfg(target_os = "linux")]
+                let (started, running) = (err.may_have_launched(), Some(running));
+                #[cfg(target_os = "macos")]
+                let started = err
+                    .downcast_ref::<mise_pkg_nix_build::BuildError>()
+                    .is_none_or(|err| err.may_have_launched());
+                if !started
+                    && let Some(running) = running
+                    && let Err(cleanup) = running.finish()
+                {
+                    warn!(
+                        "could not remove the running marker of a command that never started: {cleanup}"
+                    );
+                }
+                return Err(err).wrap_err("running the trusted development command");
+            }
+        };
         #[cfg(target_os = "linux")]
         running.finish()?;
         #[cfg(target_os = "macos")]

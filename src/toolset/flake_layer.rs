@@ -16,6 +16,10 @@ type EnvMap = BTreeMap<String, String>;
 pub struct FlakeEnv {
     /// The flake's directory, for messages.
     pub root: PathBuf,
+    /// The development shell's derivation path, which identifies it and
+    /// everything it puts in the environment. The variables cannot: they
+    /// name the host slot the inputs were placed in.
+    pub shell: String,
     /// What stdenv setup exported, naming host-visible inputs.
     pub variables: EnvMap,
     /// Whether the command runs the shell's hook, approved. Only then does
@@ -26,7 +30,7 @@ pub struct FlakeEnv {
 
 impl FlakeEnv {
     /// The shell's own `PATH` entries, in order, without empty entries.
-    pub(crate) fn path(&self) -> Vec<PathBuf> {
+    pub fn path(&self) -> Vec<PathBuf> {
         self.variables
             .get("PATH")
             .map(|value| {
@@ -41,7 +45,7 @@ impl FlakeEnv {
     /// the command below it, and take them out of `env_remove`: the layer
     /// wins over an `[env]` removal too. `PATH` is left to the caller, which
     /// puts [Self::path] first.
-    pub(crate) fn apply_variables(
+    pub fn apply_variables(
         &self,
         env: &mut EnvMap,
         env_remove: &mut BTreeSet<String>,
@@ -125,6 +129,7 @@ mod tests {
     fn layer() -> FlakeEnv {
         FlakeEnv {
             root: PathBuf::from("/p"),
+            shell: "/nix/store/00000000000000000000000000000000-shell.drv".into(),
             variables: map(&[
                 ("PATH", "/s/go/bin::/s/coreutils/bin"),
                 ("GOROOT", "/s/go/share/go"),
