@@ -148,9 +148,13 @@ UFW checks incoming and outgoing rules separately, so mise orders each
 direction on its own. It moves its rules within UFW's rule files
 (`/etc/ufw/user.rules` for IPv4 and `user6.rules` for IPv6), each into a place
 one of its rules held, so rules it does not manage keep their places. A rule
-you edit goes back between the same rules as before. mise refuses to move one
-of its rules past a rule another `ufw` command added during the apply, as it
-cannot tell where that rule was meant to go; the next apply sees it. While it rewrites the
+you edit goes back between the same rules as before. An apply adds all of
+mise's rules again at the end before it puts them back, so it first saves
+where they were in `/var/lib/mise/bootstrap/ufw-order.json`; if it fails in
+between, status reports drift and the next apply puts them back by that file.
+mise refuses to move one of its rules past a rule it does not manage that was
+added or changed in the meantime, as it cannot tell where that rule belongs;
+delete it, apply, and add it back. While it rewrites the
 files, mise holds UFW's own lock, so a `ufw` command run meanwhile waits rather
 than having its change overwritten; a hand edit of those files is not covered.
 mise loads each file with `iptables-restore -n`, which replaces that address
