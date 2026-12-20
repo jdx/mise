@@ -80,7 +80,7 @@ pub(super) struct GithubAction {
     /// request write access does start it.
     #[usage(long, requires = "upgrade_pr", value_name = "SECRET")]
     token_secret: Option<String>,
-    /// Also run the `[upgrade_prs]` groups whose names match this glob on the other days of the week (repeatable)
+    /// Also run the `[upgrade_prs]` groups whose names match this glob, or a comma-separated list of them, on the other days of the week (repeatable)
     #[usage(long, requires = "upgrade_pr", value_name = "GLOB")]
     daily_group: Vec<String>,
 }

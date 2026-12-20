@@ -779,16 +779,21 @@ async fn run_groups(
 }
 
 /// The groups whose names match any of `patterns`, in the order they are
-/// written; every group without patterns.
+/// written; every group without patterns. A pattern can be a comma-separated
+/// list of globs, as `--group a,b` and a workflow input are written.
 fn select<'a>(
     names: impl Iterator<Item = &'a String> + Clone,
     patterns: &[String],
 ) -> Result<Vec<String>> {
+    let patterns = patterns
+        .iter()
+        .flat_map(|pattern| split_globs(pattern))
+        .collect_vec();
     if patterns.is_empty() {
         return Ok(names.cloned().collect());
     }
     let mut set = GlobSetBuilder::new();
-    for pattern in patterns {
+    for pattern in &patterns {
         let glob = Glob::new(pattern).wrap_err_with(|| format!("--group {pattern:?}"))?;
         let one = glob.compile_matcher();
         if !names.clone().any(|name| one.is_match(name)) {
@@ -801,6 +806,32 @@ fn select<'a>(
     }
     let set = set.build()?;
     Ok(names.filter(|name| set.is_match(name)).cloned().collect())
+}
+
+/// The globs of a comma-separated list, trimmed. A comma inside braces
+/// belongs to the glob's alternation (`cargo-{aube,usage}`).
+fn split_globs(list: &str) -> Vec<String> {
+    let mut globs = vec![];
+    let mut glob = String::new();
+    let mut depth = 0usize;
+    for c in list.chars() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                globs.push(std::mem::take(&mut glob));
+                continue;
+            }
+            _ => {}
+        }
+        glob.push(c);
+    }
+    globs.push(glob);
+    globs
+        .into_iter()
+        .map(|glob| glob.trim().to_string())
+        .filter(|glob| !glob.is_empty())
+        .collect()
 }
 
 /// The group `branch` belongs to: its own branch, or one of its breaking
@@ -2021,5 +2052,16 @@ mod tests {
         assert_eq!(picked, ["cargo-aube", "cargo-usage"]);
         assert_eq!(select(names.iter(), &[]).unwrap().len(), 4);
         assert!(select(names.iter(), &["nope".into()]).is_err());
+    }
+
+    #[test]
+    fn a_group_pattern_can_be_a_comma_separated_list() {
+        let names = ["tools", "cargo-aube", "cargo-usage", "cargo"].map(String::from);
+        let picked = select(names.iter(), &["cargo, tools".into()]).unwrap();
+        assert_eq!(picked, ["tools", "cargo"]);
+        let picked = select(names.iter(), &["cargo-{aube,usage},tools".into()]).unwrap();
+        assert_eq!(picked, ["tools", "cargo-aube", "cargo-usage"]);
+        assert!(select(names.iter(), &["tools,nope".into()]).is_err());
+        assert_eq!(split_globs(" a ,, {b,c} ,"), ["a", "{b,c}"]);
     }
 }
