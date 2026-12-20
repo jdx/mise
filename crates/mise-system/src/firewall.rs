@@ -1565,7 +1565,7 @@ fn apply_ufw(ufw: &Path, files: &UfwFiles, request: &FirewallRequest) -> Result<
         let before = ufw_preflight(files, &existing, request)?;
         // the next steps move mise's rules to the end; until they are back
         // in order, a later apply puts them where this layout has them
-        files.save_pending(&before)?;
+        files.save_pending(&before, None)?;
         let nonce = mise_util::rand::random_string(8);
         let transition = request
             .rules
@@ -1583,16 +1583,24 @@ fn apply_ufw(ufw: &Path, files: &UfwFiles, request: &FirewallRequest) -> Result<
         // bootstrap. A unique transition marker also lets a later run safely
         // recover after interruption at any point in this sequence: it stages
         // another complete replacement before cleaning up either marker set.
-        add_ufw_rules(ufw, &transition)?;
-        remove_ufw_rules(ufw, &existing)?;
         let stable = request
             .rules
             .iter()
             .map(render_ufw_rule)
             .collect::<Vec<_>>();
-        add_ufw_rules(ufw, &stable)?;
-        remove_ufw_commands(ufw, &transition)?;
-        reorder_ufw_rules(ufw, files, &before, request)?;
+        let moved = add_ufw_rules(ufw, &transition)
+            .and_then(|()| remove_ufw_rules(ufw, &existing))
+            .and_then(|()| add_ufw_rules(ufw, &stable))
+            .and_then(|()| remove_ufw_commands(ufw, &transition))
+            .and_then(|()| reorder_ufw_rules(ufw, files, &before, request));
+        if let Err(error) = moved {
+            // what this apply left, so that the next one can tell whether
+            // anyone has changed UFW's rules since
+            if let Ok(left) = files.layout() {
+                let _ = files.save_pending(&before, Some(left));
+            }
+            return Err(error);
+        }
         files.clear_pending()?;
         return finish_ufw_apply(ufw, request);
     }
@@ -1833,24 +1841,40 @@ impl UfwFiles {
                     .wrap_err_with(|| format!("could not read {}", self.pending.display()));
             }
         };
-        let saved: UfwLayout = serde_json::from_str(&text)
+        let saved: UfwPendingOrder = serde_json::from_str(&text)
             .wrap_err_with(|| format!("could not read {}", self.pending.display()))?;
         // a layout saved before IPv6 was turned on or off no longer fits
-        Ok(if saved.families.len() == current.families.len() {
-            saved
-        } else {
-            current.clone()
-        })
+        if saved.intended.families.len() != current.families.len() {
+            return Ok(current.clone());
+        }
+        // Someone who changed UFW's rules since may have meant a rule to go
+        // ahead of one of mise's or behind it, and where mise's rules stand
+        // now does not say which, so mise does not guess.
+        let changed = match &saved.left {
+            Some(left) => left != current,
+            None => saved.intended.unmanaged_moved(current),
+        };
+        if changed {
+            bail!(
+                "UFW's rules changed after an apply stopped with mise's rules out of order, so mise cannot tell where its rules belong among them; check `ufw status numbered`, then delete {} to let mise keep its rules where they are now",
+                self.pending.display()
+            );
+        }
+        Ok(saved.intended)
     }
 
     fn pending(&self) -> bool {
         self.pending.exists()
     }
 
-    fn save_pending(&self, layout: &UfwLayout) -> Result<()> {
+    fn save_pending(&self, intended: &UfwLayout, left: Option<UfwLayout>) -> Result<()> {
+        let order = UfwPendingOrder {
+            intended: intended.clone(),
+            left,
+        };
         write_atomic(
             &self.pending,
-            serde_json::to_string(layout)?.as_bytes(),
+            serde_json::to_string(&order)?.as_bytes(),
             0o600,
         )
     }
@@ -2175,6 +2199,16 @@ fn ufw_arrangement(
 /// UFW's user rules in the order UFW checks them, one list per address
 /// family UFW filters. `ufw show added` cannot stand in for this: it lists
 /// IPv6-only rules after all the others.
+/// What an apply that has not put mise's rules back in order yet leaves
+/// for the next one.
+#[derive(Serialize, Deserialize)]
+struct UfwPendingOrder {
+    /// The layout before that apply, where mise's rules belong
+    intended: UfwLayout,
+    /// The layout the apply left when it failed, if it got to record it
+    left: Option<UfwLayout>,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 struct UfwLayout {
     families: Vec<Vec<UfwEntry>>,
@@ -2217,6 +2251,32 @@ impl UfwLayout {
                             earlier.chain != entry.chain || earlier_rank < rank
                         })
                 })
+    }
+
+    /// Whether rules mise does not manage that are in both layouts are in a
+    /// different order relative to each other within a chain in `current`.
+    fn unmanaged_moved(&self, current: &Self) -> bool {
+        self.families
+            .iter()
+            .zip(&current.families)
+            .any(|(saved, current)| {
+                let order = |entries: &[UfwEntry], other: &[UfwEntry]| {
+                    let mut order = entries
+                        .iter()
+                        .filter(|entry| {
+                            entry.unmanaged()
+                                && other
+                                    .iter()
+                                    .any(|o| o.unmanaged() && o.tuple == entry.tuple)
+                        })
+                        .map(|entry| (entry.chain.clone(), entry.tuple.clone()))
+                        .collect::<Vec<_>>();
+                    // rules in different chains never see the same packet
+                    order.sort_by(|a, b| a.0.cmp(&b.0));
+                    order
+                };
+                order(saved, current) != order(current, saved)
+            })
     }
 
     fn matches(&self, rules: &[FirewallRule]) -> bool {
@@ -3688,10 +3748,50 @@ render
             families: vec![left.entries(), vec![]],
         };
         assert_eq!(files.intended(&current).unwrap(), current);
-        files.save_pending(&saved).unwrap();
+        files.save_pending(&saved, Some(current.clone())).unwrap();
         assert!(files.pending());
         let before = files.intended(&current).unwrap();
         assert_eq!(before, saved);
+        // the rules changed after the apply that stopped: mise does not guess
+        let mut changed = left.clone();
+        let last = changed.rules.pop().unwrap();
+        changed.rules.insert(0, last);
+        let changed = UfwLayout {
+            families: vec![changed.entries(), vec![]],
+        };
+        let error = files.intended(&changed).unwrap_err().to_string();
+        assert!(error.contains("changed after an apply stopped"), "{error}");
+        // an apply that stopped before it recorded what it left: a rule mise
+        // does not manage that moved past another is a change too
+        files.save_pending(&saved, None).unwrap();
+        assert_eq!(files.intended(&current).unwrap(), saved);
+        let mut moved = left.clone();
+        moved.rules.insert(
+            0,
+            UfwRuleBlock {
+                comment: None,
+                lines: vec![
+                    "### tuple ### deny tcp 99 0.0.0.0/0 any 0.0.0.0/0 in".to_string(),
+                    "-A ufw-user-input -p tcp --dport 99 -j DROP".to_string(),
+                ],
+            },
+        );
+        let mut saved_with_two = file.clone();
+        saved_with_two.rules.push(moved.rules[0].clone());
+        files
+            .save_pending(
+                &UfwLayout {
+                    families: vec![saved_with_two.entries(), vec![]],
+                },
+                None,
+            )
+            .unwrap();
+        let moved = UfwLayout {
+            families: vec![moved.entries(), vec![]],
+        };
+        let error = files.intended(&moved).unwrap_err().to_string();
+        assert!(error.contains("changed after an apply stopped"), "{error}");
+        files.save_pending(&saved, Some(current.clone())).unwrap();
         let names = ["ssh", "lim", "dns", "web"];
         let moved = left
             .arranged(&before.families[0], &names, Path::new("user.rules"))
