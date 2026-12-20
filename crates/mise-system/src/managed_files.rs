@@ -1749,6 +1749,17 @@ pub(crate) fn apply_labeled(
         info!("{label}: skipped");
         return Ok(ApplyReport::default());
     }
+    // Written down before any file changes: once a file that notifies a
+    // service matches, a later run has nothing to notify, so a run that stops
+    // before its services stage would lose the reload. A failed write keeps
+    // the record too, since part of the plan may already be applied. The
+    // record stays locked until the files are written, so a services apply
+    // running meanwhile reloads with the new files, not the old ones.
+    #[cfg(target_os = "linux")]
+    let _recorded = crate::pending_reloads::record(
+        &crate::pending_reloads::default_path(),
+        &report.notified_services,
+    );
     let change_count = plan.actions.len();
     if elevate {
         plan.run_predicted(&predicted_sudo)?;
@@ -6969,6 +6980,37 @@ mod tests {
         let notifications = pending_notifications(&[changed, unsafe_change], &[]).unwrap();
         assert!(notifications.contains("example"));
         assert!(!notifications.contains("ignored"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn notifications_are_recorded_before_the_file_is_written() {
+        let temp = tempfile::tempdir().unwrap();
+        let record = temp.path().join("state").join("pending.toml");
+        crate::pending_reloads::TEST_PATH.set(Some(record.clone()));
+        let path = temp.path().join("app.conf");
+        let mut request = file(path.to_str().unwrap(), ManagedState::Present);
+        request.notify.push("app".to_string());
+        let mut files = vec![request];
+        inspect_requests(&mut files, &mut []).unwrap();
+
+        // a dry run changes nothing, so it records nothing
+        apply_labeled(&files, &[], "files", &[], true, true, false).unwrap();
+        assert!(!record.exists());
+
+        let report = apply_labeled(&files, &[], "files", &[], false, true, false).unwrap();
+        assert!(report.notified_services.contains("app"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "content");
+
+        // The run stops here, before its services stage. The next one finds
+        // the file already matching, so it has nothing to notify...
+        inspect_requests(&mut files, &mut []).unwrap();
+        let notifications = pending_notifications(&files, &[]).unwrap();
+        assert!(!notifications.contains("app"));
+        // ...and its services stage replays the reload from the record.
+        let replayed = crate::pending_reloads::with_recorded(&record, &notifications);
+        assert!(replayed.contains("app"));
+        crate::pending_reloads::TEST_PATH.set(None);
     }
 
     #[cfg(unix)]

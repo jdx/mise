@@ -60,6 +60,9 @@ enum ServiceInspection {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ServiceAction {
+    /// the `[bootstrap.services]` entry it applies; not sent to the helper
+    #[serde(skip)]
+    name: String,
     unit: String,
     state: ServiceState,
     enabled: bool,
@@ -152,6 +155,27 @@ pub fn select_requests(
     }
     inspect_requests(&mut selected);
     Ok(selected)
+}
+
+/// The requests in `declared` that a reload recorded for one of `pending`
+/// applies to: those services, and every other entry that names the same
+/// unit, so the unit is applied as a whole, as a full apply would.
+/// Uninspected.
+pub fn select_pending(
+    declared: Vec<ServiceRequest>,
+    pending: &std::collections::BTreeSet<String>,
+) -> Vec<ServiceRequest> {
+    let units = declared
+        .iter()
+        .filter(|request| pending.contains(&request.name))
+        .map(|request| (request.user, effective_unit(&request.unit).into_owned()))
+        .collect::<std::collections::HashSet<_>>();
+    declared
+        .into_iter()
+        .filter(|request| {
+            units.contains(&(request.user, effective_unit(&request.unit).into_owned()))
+        })
+        .collect()
 }
 
 /// The unit `systemctl` acts on when given `unit`: a name with no unit type
@@ -357,6 +381,7 @@ impl ServiceRequest {
                 Ok(None)
             }
             ResourceAction::Noop | ResourceAction::Update => Ok(Some(ServiceAction {
+                name: self.name.clone(),
                 unit: self.unit.clone(),
                 state: self.state,
                 enabled: self.enabled,
@@ -368,6 +393,7 @@ impl ServiceRequest {
                 active: self.is_active(),
             })),
             ResourceAction::Unknown if change.provides_unit && missing => Ok(Some(ServiceAction {
+                name: self.name.clone(),
                 unit: self.unit.clone(),
                 state: self.state,
                 enabled: self.enabled,
@@ -489,6 +515,12 @@ fn instantiated_unit_template(unit: &str) -> Option<String> {
     (!instance.starts_with('.')).then(|| format!("{prefix}@{suffix}"))
 }
 
+/// The services an earlier apply left a reload for, which a managed file's
+/// `notify` asked for and the next services apply makes.
+pub fn pending_reload_services() -> std::collections::BTreeSet<String> {
+    crate::pending_reloads::recorded_services(&crate::pending_reloads::default_path())
+}
+
 pub fn plans_with_notifications(
     requests: &[ServiceRequest],
     notifications: &ServiceNotifications,
@@ -515,9 +547,17 @@ pub fn apply_with_notifications(
     yes: bool,
 ) -> Result<GatedServices> {
     // a reload an earlier apply did not make is asked for again: the file
-    // that notified it already matches, so it notifies nothing now
+    // that notified it already matches, so it notifies nothing now. A files
+    // apply still writing what it recorded is waited for, except by a dry
+    // run, which changes nothing.
     let pending_path = crate::pending_reloads::default_path();
-    let notifications = &crate::pending_reloads::with_recorded(&pending_path, notifications);
+    let recorded = if dry_run {
+        crate::pending_reloads::Recorded::read(&pending_path)
+    } else {
+        crate::pending_reloads::Recorded::read_after_writes(&pending_path)
+    };
+    let own_notifications = notifications;
+    let notifications = &recorded.with(own_notifications);
     let mut actions = vec![];
     let mut unknown = vec![];
     // the entries notified for each unit, by manager and unit
@@ -599,7 +639,8 @@ pub fn apply_with_notifications(
     // not make, for whatever reason, is made by a later one.
     let pending = std::sync::Arc::new(crate::pending_reloads::Pending::begin(
         pending_path,
-        notifications,
+        &recorded,
+        own_notifications,
         requests.iter().map(|request| request.name.as_str()),
         notified.values().flatten().cloned(),
     ));
@@ -607,11 +648,9 @@ pub fn apply_with_notifications(
         let keys = notified.keys().cloned().collect::<indexmap::IndexSet<_>>();
         move |key: &(bool, String)| keys.contains(key)
     };
-    let mark_applied = move |key: &(bool, String)| {
-        for name in notified.get(key).into_iter().flatten() {
-            pending.applied(name);
-        }
-    };
+    // Only the entry whose action succeeded is done: another entry for the
+    // same unit may reload or restart it differently, or fail.
+    let mark_applied = move |name: &str| pending.applied(name);
     if actions.is_empty() {
         info!("services: already converged");
         return Ok(GatedServices::default());
@@ -659,9 +698,11 @@ pub fn apply_with_notifications(
                     gated,
                     false,
                     |action| {
-                        let key = (action.user, action.unit.clone());
+                        let done = action.notified.then(|| action.name.clone());
                         apply_now(vec![action])?;
-                        mark_applied(&key);
+                        if let Some(name) = done {
+                            mark_applied(&name);
+                        }
                         Ok(())
                     },
                 )?;
@@ -696,8 +737,13 @@ pub fn apply_with_notifications(
             if !batch.is_empty() {
                 record(apply_now(std::mem::take(&mut batch)));
             }
-            if record(apply_now(vec![action])) {
-                mark_applied(&key);
+            // Another entry for the same unit is applied on its own too, but
+            // only the notified action's success makes its reload done.
+            let done = action.notified.then(|| action.name.clone());
+            if record(apply_now(vec![action]))
+                && let Some(name) = done
+            {
+                mark_applied(&name);
             }
         }
         if !batch.is_empty() {
@@ -1022,6 +1068,7 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
         let action = ServiceAction {
+            name: String::new(),
             unit: "gnome-keyring-daemon.service".to_string(),
             state: ServiceState::Running,
             enabled: true,
@@ -1061,6 +1108,25 @@ mod tests {
         );
         assert!(normalize_unit_name("../docker").is_err());
         assert!(normalize_unit_name("--help").is_err());
+    }
+
+    #[test]
+    fn a_pending_reload_selects_every_entry_for_its_unit() {
+        let declared = ["docker", "docker.service", "nginx", "redis"]
+            .into_iter()
+            .map(|name| ServiceRequest::from_toml(name.to_string(), Default::default()).unwrap())
+            .collect::<Vec<_>>();
+        let pending = [
+            "docker".to_string(),
+            "redis".to_string(),
+            "gone".to_string(),
+        ]
+        .into();
+        let selected = select_pending(declared, &pending)
+            .into_iter()
+            .map(|request| request.name)
+            .collect::<Vec<_>>();
+        assert_eq!(selected, ["docker", "docker.service", "redis"]);
     }
 
     #[test]
@@ -1245,6 +1311,7 @@ mod tests {
     #[test]
     fn orders_mask_and_unmask_actions_safely() {
         let masked = ServiceAction {
+            name: String::new(),
             unit: "example.service".to_string(),
             state: ServiceState::Stopped,
             enabled: false,
@@ -1264,6 +1331,7 @@ mod tests {
             ]
         );
         let running = ServiceAction {
+            name: String::new(),
             unit: "example.service".to_string(),
             state: ServiceState::Running,
             enabled: true,
@@ -1284,6 +1352,7 @@ mod tests {
         );
 
         let notified = ServiceAction {
+            name: String::new(),
             dependency_changed: true,
             notified: true,
             active: true,
