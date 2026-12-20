@@ -650,6 +650,13 @@ mise upgrade --pr --dry-run --json
 
 - **Failures.** A group that fails is reported, the others still run, and the
   command exits non-zero at the end.
+- **Commit messages.** The first line of each commit message, which is also
+  the pull request's title, is `chore(deps): <summary>`, such as
+  `chore(deps): update serde to 1.0.200`. `upgrade_prs.commit_message`, or a
+  group's own, changes it: a [Tera](/templates.html) template with `summary`
+  (what mise changed, starting in lowercase), `group` (the group's name) and
+  `breaking` (true in a breaking update's own pull request). See
+  [Commit messages](/dev-tools/upgrade-prs.html#commit-messages).
 
 Each group takes these keys:
 
@@ -667,6 +674,7 @@ Each group takes these keys:
 | `exclude_packages`       | Actions, reusable workflows or images (`name` or `name:tag`) the group leaves as they are, such as one pinned to a commit no release tag names; no group in the directory updates an excluded action                              |
 | `source_urls`            | Globs of the repositories the group's cargo packages come from, such as `["https://github.com/jdx/*"]`, read with `cargo metadata`                                                                                                |
 | `verify`                 | A task to run before opening the pull request, as `--pr-verify`, without the GitHub token                                                                                                                                         |
+| `commit_message`         | Overrides `upgrade_prs.commit_message`, the template of the commit message's first line and the pull request's title                                                                                                              |
 
 A group's `verify` task is the project's choice, not the operator's, so it runs
 without the GitHub token variables. It still runs in the checkout, with the Git

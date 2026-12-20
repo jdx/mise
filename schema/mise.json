@@ -13022,6 +13022,11 @@
           "description": "what each group's branch name starts with; the group's name follows it",
           "default": "mise/upgrade-"
         },
+        "commit_message": {
+          "type": "string",
+          "description": "the first line of each group's commit message, which is also its pull request's title: a Tera template with `summary` (what mise changed, starting in lowercase, such as \"update node to 26.15.0\"), `group` (the group's name) and `breaking` (true in a breaking update's own pull request)",
+          "default": "chore(deps): {{ summary }}"
+        },
         "groups": {
           "type": "object",
           "description": "the groups, each opening its own pull request on the branch named after it",
@@ -13108,6 +13113,10 @@
               "verify": {
                 "type": "string",
                 "description": "a task to run after upgrading; the group opens no pull request if it fails"
+              },
+              "commit_message": {
+                "type": "string",
+                "description": "the first line of this group's commit message and its pull request's title; overrides upgrade_prs.commit_message"
               }
             },
             "additionalProperties": {

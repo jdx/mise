@@ -688,6 +688,7 @@ impl Upgrade {
                 base: self.pr_base.take(),
                 verify: self.pr_verify.take(),
                 title: self.pr_title.take(),
+                subject: None,
                 scope: Some(self.scope()),
                 defer_lazy: self.defers_missing_lazy(),
                 tools: true,

@@ -150,6 +150,38 @@ mise upgrade --pr --dry-run
 [Pull request groups](/dev-tools/mise-lock.html#upgrade-pull-request-groups)
 lists every key and how groups share tools and packages.
 
+## Commit messages
+
+Each pull request has one commit, whose message's first line is also the pull
+request's title. It is a [conventional commit](https://www.conventionalcommits.org)
+by default, `chore(deps):` and then what mise changed:
+
+```text
+chore(deps): upgrade node to 26.15.0
+chore(deps): update serde to 1.0.200
+chore(deps): update cargo dependencies
+```
+
+`commit_message` changes it, for every group or for one. It is a
+[Tera](/templates.html) template with `summary` (what mise changed, starting in
+lowercase), `group` (the group's name) and `breaking` (true in a breaking
+update's own pull request):
+
+```toml
+[upgrade_prs]
+commit_message = "build(deps): {{ summary }}"
+
+[upgrade_prs.groups.cargo]
+cargo = ["*"]
+bump = true
+breaking = "separate"
+commit_message = "{% if breaking %}feat(deps)!{% else %}chore(deps){% endif %}: {{ summary }}"
+```
+
+For no prefix at all, use `commit_message = "{{ summary | capitalize }}"`. The
+template has to render one line; mise checks every selected group's before
+it runs any.
+
 ## Rebase a pull request
 
 Each pull request mise opens has a box in its description. Ticking it has the
@@ -173,6 +205,7 @@ commits pushed to its branch. See
 | `ignorePaths`                            | `exclude_paths` (Docker)                                                                                           |
 | `lockFileMaintenance`                    | A group without `bump` that takes a provider whole, such as `cargo = ["*"]`                                        |
 | `schedule`                               | The workflow's `cron`, and `--daily-group` for groups that run more often                                          |
+| `commitMessagePrefix`, `semanticCommits` | `commit_message`, such as `"chore(deps): {{ summary }}"` (the default)                                             |
 | `postUpgradeTasks`                       | `verify`, a task that must pass before the pull request is opened; it checks the update and cannot add files       |
 | The rebase checkbox                      | The rebase box in each pull request's description                                                                  |
 | Custom managers (`regexManagers`)        | A [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider, named in a group like any other                |
@@ -188,6 +221,7 @@ commits pushed to its branch. See
 | `ignore`                        | `exclude_tools`, or `exclude_packages` for actions and images |
 | `cooldown`                      | `minimum_release_age`                                         |
 | `versioning-strategy: increase` | `bump = true`                                                 |
+| `commit-message.prefix`         | `commit_message`, such as `"chore(deps): {{ summary }}"`      |
 
 ## What it does not do
 
