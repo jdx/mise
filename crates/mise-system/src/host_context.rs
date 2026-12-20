@@ -6,7 +6,7 @@
 //! reads it back and adds the host's own hostname and login user. A local
 //! bootstrap, which has no inventory entry, describes this machine instead.
 
-use std::sync::LazyLock;
+use std::sync::{LazyLock, RwLock};
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -89,18 +89,53 @@ fn entry_from_env() -> Option<HostEntry> {
     }
 }
 
-static CONTEXT: LazyLock<serde_json::Value> = LazyLock::new(|| {
-    let host = TemplateHost::new(
+static HOST: LazyLock<RwLock<TemplateHost>> = LazyLock::new(|| {
+    RwLock::new(TemplateHost::new(
         entry_from_env(),
         crate::history::store::hostname(),
         current_user(),
-    );
-    serde_json::json!({ "host": host })
+    ))
 });
 
 /// Add `bootstrap.host` to a bootstrap template context.
 pub(crate) fn insert(context: &mut tera::Context) {
-    context.insert("bootstrap", &*CONTEXT);
+    let host = HOST.read().unwrap_or_else(|err| err.into_inner());
+    context.insert("bootstrap", &serde_json::json!({ "host": &*host }));
+}
+
+/// Whether `mise bootstrap remote` started this bootstrap, so `bootstrap.host.name` is an
+/// inventory name rather than this machine's hostname.
+pub(crate) fn is_remote() -> bool {
+    HOST.read().unwrap_or_else(|err| err.into_inner()).remote
+}
+
+/// The machine's hostname as templates see it: `bootstrap.host.hostname`.
+pub(crate) fn hostname() -> String {
+    HOST.read()
+        .unwrap_or_else(|err| err.into_inner())
+        .hostname
+        .clone()
+}
+
+/// Templates rendered after `[bootstrap.settings.host]` renames the machine see the new name.
+pub(crate) fn hostname_changed(hostname: &str) {
+    let mut host = HOST.write().unwrap_or_else(|err| err.into_inner());
+    host.hostname = hostname.to_string();
+    if !host.remote {
+        host.name = hostname.to_string();
+        host.host = hostname.to_string();
+    }
+}
+
+/// Runs `f` with templates seeing `hostname`, as they will once `[bootstrap.settings.host]` has
+/// renamed the machine, then puts the running name back. Checks that run before the rename use
+/// it to render the templates the run renders after it.
+pub fn with_hostname<T>(hostname: &str, f: impl FnOnce() -> T) -> T {
+    let saved = HOST.read().unwrap_or_else(|err| err.into_inner()).clone();
+    hostname_changed(hostname);
+    let out = f();
+    *HOST.write().unwrap_or_else(|err| err.into_inner()) = saved;
+    out
 }
 
 fn current_user() -> String {

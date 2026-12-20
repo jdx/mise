@@ -26,13 +26,14 @@ use crate::ui::table::MiseTable;
 
 /// Show the state of every configured bootstrap part
 ///
-/// Lists secret inputs, packages, accounts, files and directories, services,
-/// the firewall, Compose projects, repositories, dotfiles, shell activation,
-/// macOS defaults, LaunchAgents and LaunchDaemons, systemd user units, the
-/// login shell, `[tools]`, and the system dependencies of those tools, without
-/// changing anything.
+/// Lists the hostname and timezone, secret inputs, packages, accounts, files
+/// and directories, services, the firewall, Compose projects, repositories,
+/// dotfiles, shell activation, macOS defaults, LaunchAgents and LaunchDaemons,
+/// systemd user units, the login shell, `[tools]`, and the system dependencies
+/// of those tools, without changing anything.
 /// Checking dotfiles can render trusted templates, which may run `exec()`.
-/// `[bootstrap.settings]` is not checked yet: use `mise bootstrap settings status`.
+/// The rest of `[bootstrap.settings]` is not checked yet: use
+/// `mise bootstrap settings status`.
 ///
 /// `--missing` exits with status 1 if anything differs from the config; it
 /// still lists every entry.
@@ -228,6 +229,7 @@ impl BootstrapStatus {
         // reporting used secrets, but append their rows in the usual order.
         let mut dotfiles_report = BootstrapStatusReport::new();
         self.collect_dotfiles(config, secrets, &mut dotfiles_report)?;
+        self.collect_host(config, &mut report)?;
         self.collect_secrets(&secrets.used_statuses()?, &mut report);
         self.collect_command_line_tools(config, &mut report);
         self.collect_packages(config, &mut report).await?;
@@ -250,6 +252,40 @@ impl BootstrapStatus {
         self.collect_account_tools(config, &mut report)?;
         self.collect_plugin_deps(config, &mut report).await?;
         Ok(report)
+    }
+
+    /// `[bootstrap.settings.host]`, which `mise bootstrap` applies first.
+    fn collect_host(&self, config: &Arc<Config>, report: &mut BootstrapStatusReport) -> Result<()> {
+        let statuses = system::host_settings::status(&system::host_settings::from_config(config)?);
+        for status in &statuses {
+            let current = if status.is_set() || status.current.is_empty() {
+                status.current.clone()
+            } else {
+                format!("{} (want {})", status.current, status.desired)
+            };
+            report.row(
+                "host",
+                status.key,
+                current,
+                status.state_str(),
+                !status.is_set(),
+            );
+        }
+        report.json.insert(
+            "host".to_string(),
+            json!(
+                statuses
+                    .iter()
+                    .map(|status| json!({
+                        "key": status.key,
+                        "value": status.desired,
+                        "current": status.current,
+                        "state": status.state_str(),
+                    }))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        Ok(())
     }
 
     fn collect_secrets(

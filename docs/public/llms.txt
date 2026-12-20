@@ -147,6 +147,7 @@ pages for the version that is installed, as a skill for coding agents:
 - [winget](https://mise.jdx.dev/bootstrap/packages/winget.md): Install and upgrade Windows packages with WinGet from mise.toml, including version pins.
 - [zypper](https://mise.jdx.dev/bootstrap/packages/zypper.md): Install and remove openSUSE and SUSE Linux Enterprise packages with zypper from mise.toml.
 - [Package manager plugins](https://mise.jdx.dev/bootstrap/packages/plugins.md): Extend bootstrap packages with plugins for VS Code extensions, Helm plugins, and similar state.
+- [Hostname and timezone](https://mise.jdx.dev/bootstrap/host.md): Set a machine's hostname and timezone from mise.toml, with hostnamectl and timedatectl on Linux and scutil and systemsetup on macOS.
 - [Linux users and groups](https://mise.jdx.dev/bootstrap/accounts.md): Create, update, and remove local Linux and macOS users and groups with mise bootstrap.
 - [Tools for other accounts](https://mise.jdx.dev/bootstrap/account-tools.md): Install tools as another account, such as a CI runner's service account, with mise bootstrap.
 - [System files and directories](https://mise.jdx.dev/bootstrap/files.md): Write system files and directories with exact content, owner, group, and mode, using sudo only where a change needs it.
