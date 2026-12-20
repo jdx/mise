@@ -99,6 +99,59 @@ loopback traffic, and ICMP and ICMPv6 before the declared rules, whatever
 `default_incoming` says. mise checks the generated ruleset before it loads it,
 and firewalld validates its permanent configuration before mise reloads it.
 
+### Boot units {#boot-units}
+
+Each backend has a systemd unit that loads its rules at boot:
+`mise-bootstrap-firewall.service` for nftables, which mise writes, and
+`firewalld.service` and `ufw.service`, which the packages ship. An apply that
+enables the firewall also enables and starts or reloads that unit, so
+`systemctl is-active` on it says whether the rules are loaded and they load
+again after a reboot. Starting it leaves no gap: the nftables unit loads the
+same ruleset again in one transaction, and the others do nothing while their
+rules are loaded. mise writes the nftables rules file and unit before it loads
+the rules, and before a switch removes another backend's rules, so a full disk
+fails the apply before anything changes, but puts them in place only after the
+rules load, so a reload never loads rules an apply did not
+finish loading; two applies at once take turns. `state = "disabled"` stops and
+disables the nftables unit; mise leaves `firewalld.service` and `ufw.service`
+running, and enabled or not as it found them. mise notes each of those two
+that an apply has to enable for boot, before it does so. A switch away from that
+backend disables its unit again once mise's rules are gone, a successful apply
+for another backend disables one that an apply which stopped early left
+enabled (status reports such a unit as drift),
+and `state = "absent"` disables every unit mise enabled.
+
+`mise bootstrap firewall status` shows the unit's state after the backend,
+for example `enabled via nftables; mise-bootstrap-firewall.service active,
+enabled`. A unit that is stopped or would not start at boot counts as drift,
+and the next apply fixes it. Only `enabled` counts as starting at boot:
+`enabled-runtime` ends at the next reboot, so an apply enables the unit for
+good. A masked unit also counts as drift, and the apply fails to enable it
+rather than skipping it; unmask it with `systemctl unmask`. So does a missing
+`ufw.service` or `firewalld.service`: without it nothing loads the rules at
+boot. A masked
+`mise-bootstrap-firewall.service`, or nftables rules that `nft -c` rejects,
+stops a switch to nftables before it removes the old backend's rules. With
+`state = "absent"`, a `mise-bootstrap-firewall.service`, rules file or table
+that an earlier apply left behind is disabled and deleted, whichever backend is
+in use now, so it cannot load the rules again at boot. When the old backend's
+rules are gone but its unit cannot be stopped, a switch to another backend
+still goes ahead once the unit and rules files are deleted, and warns;
+`state = "absent"` reports the failure instead, whichever backend it names,
+and the next apply stops the unit, which stays active after its file is
+deleted. If the
+table cannot be deleted, the apply stops before it touches the unit or its
+files, so the old rules stay in force now and at boot.
+
+The nftables backend neither needs nor starts the distribution's
+`nftables.service`, which is disabled by default on Ubuntu and Debian. If you
+use it, its `/etc/nftables.conf` usually starts with `flush ruleset`, so
+`mise-bootstrap-firewall.service` loads after it at boot, stops when it stops,
+and loads its table again when it restarts or reloads. Starting
+`nftables.service` while mise's unit is running is the exception: it removes
+mise's table and leaves the unit active. `status` reports that as drift, and
+an apply loads the table again.
+
 If you name a backend and its command is not installed, apply fails instead of
 falling back to another backend. `status` and `plan` show which backend is in
 use. When the backend changes, for example from UFW to nftables, mise removes
@@ -247,7 +300,7 @@ runs and the `ufw default` policy commands.
 ## Preview and apply
 
 ```sh
-mise bootstrap firewall status            # backend, policy, and each rule
+mise bootstrap firewall status            # backend, boot unit, policy, and each rule
 mise bootstrap firewall status --json     # the same, as JSON
 mise bootstrap firewall status --missing  # exit 1 if anything would change
 mise bootstrap firewall apply --dry-run   # print the backend commands
