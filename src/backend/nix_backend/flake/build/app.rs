@@ -25,11 +25,14 @@ pub(in super::super) fn sandbox_program<R: Read>(
     let path = app.store_path();
     let cache = output::signed_output(root, path)?;
     if let Some(saved) = cache.read::<output::SignedOutput>()? {
-        let program = app.replay(
-            &CachedProgramReceipt::from(saved.receipt),
-            &cache.store,
-            &[client],
-        )?;
+        let selection = format!("output:{path}");
+        let program = app
+            .replay(
+                &CachedProgramReceipt::from(saved.receipt),
+                &cache.store,
+                &[client],
+            )
+            .map_err(|err| runtime::replay_error(err, &selection))?;
         return Ok((program.into_program(), cache.lease));
     }
     if offline {

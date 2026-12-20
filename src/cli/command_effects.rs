@@ -308,6 +308,8 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("lsp", Read),
     ("nix", Read),
     ("nix store", Read),
+    // Forgets one cached flake receipt so the next run substitutes a fresh one.
+    ("nix store forget-receipt", Write),
     // Deletes unreferenced store objects; reinstalling downloads them again.
     ("nix store gc", Destructive),
     // Moves a damaged object out of the store; the installs that link it

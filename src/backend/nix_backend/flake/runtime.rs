@@ -161,12 +161,11 @@ impl Runtime {
         } else {
             (private, identity.to_owned())
         };
-        let key = hex::encode(Sha256::digest(key));
         Ok(Self {
             _guard: guard,
             lease: Arc::new(Lease::acquire(&store)?),
             store,
-            metadata: cache.join(format!("{key}.json")),
+            metadata: receipt_file(&cache, &key),
         })
     }
 
@@ -206,9 +205,116 @@ impl Runtime {
     }
 }
 
+fn receipt_file(cache: &Path, key: &str) -> PathBuf {
+    let digest = hex::encode(Sha256::digest(key));
+    cache.join(format!("{digest}.json"))
+}
+
+fn receipt_keys(selection: &str) -> Result<Vec<String>> {
+    ensure!(
+        !selection.is_empty(),
+        "Nix receipt selection cannot be empty; expected `shell:/nix/store/...drv`, `output:/nix/store/...`, or `/nix/store/...`"
+    );
+    let (system_only, rest) = match selection.strip_prefix("system-store:") {
+        Some(rest) => (true, rest),
+        None => (false, selection),
+    };
+    let identity = if let Some(drv) = rest.strip_prefix("shell:") {
+        ensure!(
+            jdix_lib::narinfo_path(drv).is_some() && drv.ends_with(".drv"),
+            "invalid Nix shell receipt selection `{selection}`; expected `shell:/nix/store/...drv`"
+        );
+        format!("shell:{drv}")
+    } else if let Some(path) = rest.strip_prefix("output:") {
+        ensure!(
+            jdix_lib::narinfo_path(path).is_some(),
+            "invalid Nix output receipt selection `{selection}`; expected `output:/nix/store/...`"
+        );
+        format!("output:{path}")
+    } else if rest.starts_with("/nix/store/") {
+        ensure!(
+            jdix_lib::narinfo_path(rest).is_some(),
+            "invalid Nix store path `{selection}`"
+        );
+        if rest.ends_with(".drv") {
+            format!("shell:{rest}")
+        } else {
+            format!("output:{rest}")
+        }
+    } else {
+        eyre::bail!(
+            "invalid Nix receipt selection `{selection}`; expected `shell:/nix/store/...drv`, `output:/nix/store/...`, or `/nix/store/...`"
+        );
+    };
+    if system_only {
+        Ok(vec![format!("system-store:{identity}")])
+    } else {
+        Ok(vec![identity.clone(), format!("system-store:{identity}")])
+    }
+}
+
+fn forget_receipt_keys(root: &Path, keys: &[String]) -> Result<bool> {
+    let cache = root.join("runtime");
+    let guard = match File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(&cache)
+    {
+        Ok(guard) => guard,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    roots::private(&cache)?;
+    guard.lock()?;
+    let mut removed = false;
+    for key in keys {
+        let path = receipt_file(&cache, key);
+        match fs::remove_file(&path) {
+            Ok(()) => removed = true,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    if removed {
+        gc::sync_dir(&cache)?;
+    }
+    Ok(removed)
+}
+
+#[cfg(test)]
+pub(super) fn forget_receipt_in(root: &Path, selection: &str) -> Result<bool> {
+    let keys = receipt_keys(selection)?;
+    forget_receipt_keys(root, &keys)
+}
+
+/// Remove a cached flake runtime receipt from the existing Nix root, if present.
+pub fn forget_receipt(selection: &str) -> Result<bool> {
+    crate::config::Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
+    let keys = receipt_keys(selection)?;
+    let Some(root) = roots::NixRoot::existing()? else {
+        return Ok(false);
+    };
+    forget_receipt_keys(root.path(), &keys)
+}
+
+/// Wrap a failed receipt replay so the user learns which selection failed,
+/// that its receipt was left unchanged, and how to forget it explicitly.
+pub(super) fn replay_error(err: impl Into<eyre::Report>, selection: &str) -> eyre::Report {
+    err.into().wrap_err(format!(
+        "replaying cached Nix receipt for {selection} failed; the receipt was left unchanged. \
+         If you want to substitute and record a fresh receipt, run `mise nix store forget-receipt {selection}`"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{is_go_proxy, redirect};
+    use super::{forget_receipt_in, is_go_proxy, receipt_file, redirect, replay_error};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    const SHELL_DRV: &str = "/nix/store/00000000000000000000000000000000-dev.drv";
+    const OUTPUT_A: &str = "/nix/store/11111111111111111111111111111111-pkg-a";
+    const OUTPUT_B: &str = "/nix/store/22222222222222222222222222222222-pkg-b";
 
     #[test]
     fn the_go_proxy_is_matched_by_host() {
@@ -232,5 +338,102 @@ mod tests {
             assert!(redirect(&url, 4).is_ok(), "{url}");
             assert!(redirect(&url, 5).is_err(), "{url}");
         }
+    }
+
+    #[test]
+    fn forget_receipt_removes_only_targeted_receipt() {
+        let root = tempfile::tempdir().unwrap();
+        let shell_sel = format!("shell:{SHELL_DRV}");
+        let out_a_sel = format!("output:{OUTPUT_A}");
+        let out_b_sel = format!("output:{OUTPUT_B}");
+
+        // Absent runtime/ returns Ok(false) without creating it.
+        assert!(!forget_receipt_in(root.path(), &shell_sel).unwrap());
+        assert!(!root.path().join("runtime").exists());
+
+        let runtime = root.path().join("runtime");
+        fs::create_dir(&runtime).unwrap();
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let shell_priv = receipt_file(&runtime, &shell_sel);
+        let shell_sys = receipt_file(&runtime, &format!("system-store:{shell_sel}"));
+        let out_a_priv = receipt_file(&runtime, &out_a_sel);
+        let out_a_sys = receipt_file(&runtime, &format!("system-store:{out_a_sel}"));
+        let out_b_priv = receipt_file(&runtime, &out_b_sel);
+
+        for file in [
+            &shell_priv,
+            &shell_sys,
+            &out_a_priv,
+            &out_a_sys,
+            &out_b_priv,
+        ] {
+            fs::write(file, b"{}").unwrap();
+        }
+
+        // Removing a shell selection removes both private and system-store receipts for it only.
+        assert!(forget_receipt_in(root.path(), &shell_sel).unwrap());
+        assert!(!shell_priv.exists());
+        assert!(!shell_sys.exists());
+        assert!(out_a_priv.exists());
+        assert!(out_a_sys.exists());
+        assert!(out_b_priv.exists());
+        assert!(!forget_receipt_in(root.path(), &shell_sel).unwrap());
+
+        // Explicit system-store: prefix removes only the system-store receipt.
+        assert!(forget_receipt_in(root.path(), &format!("system-store:{out_a_sel}")).unwrap());
+        assert!(out_a_priv.exists());
+        assert!(!out_a_sys.exists());
+        assert!(out_b_priv.exists());
+
+        // Bare /nix/store/... output path removes the matching output receipt.
+        assert!(forget_receipt_in(root.path(), OUTPUT_A).unwrap());
+        assert!(!out_a_priv.exists());
+        assert!(out_b_priv.exists());
+
+        // Bare /nix/store/...drv path removes the matching shell receipt.
+        fs::write(&shell_priv, b"{}").unwrap();
+        assert!(forget_receipt_in(root.path(), SHELL_DRV).unwrap());
+        assert!(!shell_priv.exists());
+        assert!(out_b_priv.exists());
+    }
+
+    #[test]
+    fn forget_receipt_rejects_invalid_selections() {
+        let root = tempfile::tempdir().unwrap();
+        for invalid in [
+            "",
+            "   ",
+            "shell:",
+            "output:",
+            "shell:/tmp/foo.drv",
+            "shell:/nix/store/not-a-hash-foo.drv",
+            &format!("shell:{OUTPUT_A}"),
+            "output:/nix/store/not-a-hash-pkg",
+            "/tmp/not-nix",
+            "/nix/store/not-a-hash-pkg",
+            "system-store:",
+            "system-store:invalid",
+        ] {
+            assert!(
+                forget_receipt_in(root.path(), invalid).is_err(),
+                "expected `{invalid}` to be rejected"
+            );
+        }
+        assert!(!root.path().join("runtime").exists());
+    }
+
+    #[test]
+    fn replay_error_names_selection_and_forget_command() {
+        let selection = format!("output:{OUTPUT_A}");
+        let err = replay_error(eyre::eyre!("hash mismatch"), &selection);
+        let msg = format!("{err:#}");
+        assert!(msg.contains(&selection), "{msg}");
+        assert!(msg.contains("left unchanged"), "{msg}");
+        assert!(
+            msg.contains(&format!("mise nix store forget-receipt {selection}")),
+            "{msg}"
+        );
+        assert!(msg.contains("hash mismatch"), "{msg}");
     }
 }

@@ -341,7 +341,9 @@ impl Session<'_> {
         // writer lock: their per-selection pin lock serializes them, and
         // other flake commands need not wait for downloads and builds.
         Ok(if let Some(receipt) = cache.read::<DevShellReceipt>()? {
-            let plan = receipt.replay(self.snapshot, closure, client, &cache.store)?;
+            let plan = receipt
+                .replay(self.snapshot, closure, client, &cache.store)
+                .map_err(|err| runtime::replay_error(err, &key))?;
             (plan, cache.lease, system)
         } else if self.options.build_local && offline {
             // Offline, only an earlier local build can supply the shell.
@@ -374,7 +376,9 @@ impl Session<'_> {
                 // Another run may have published the signed shell while
                 // the writer lock was released.
                 if let Some(receipt) = cache.read::<DevShellReceipt>()? {
-                    let plan = receipt.replay(self.snapshot, closure, client, &cache.store)?;
+                    let plan = receipt
+                        .replay(self.snapshot, closure, client, &cache.store)
+                        .map_err(|err| runtime::replay_error(err, &key))?;
                     return Ok((plan, cache.lease, system));
                 }
                 cache

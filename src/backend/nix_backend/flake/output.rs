@@ -1,7 +1,7 @@
 //! An authenticated output is portable between callers. A private relocation
 //! and the right to execute a particular program are not.
 use super::super::{gc, install::HttpStatus, roots};
-use super::runtime::{Lease, Runtime, private_dir};
+use super::runtime::{self, Lease, Runtime, private_dir};
 use eyre::{Result, ensure};
 use jdix_lib::nix::{Client, Report};
 use jdix_nix_build::{
@@ -168,6 +168,7 @@ pub(super) fn stage<R: Read>(
         Purpose::Run(app) => (app.output(), "app"),
     };
     let logical = &closure.outputs()[name];
+    let selection = format!("output:{logical}");
     let cache = signed_output(root, logical)?;
     let saved = cache.read::<SignedOutput>()?;
     ensure!(
@@ -193,7 +194,7 @@ pub(super) fn stage<R: Read>(
             {
                 debug!("replaying flake build {logical}: {err}");
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => return Err(runtime::replay_error(err, &selection)),
         }
     }
 
@@ -206,10 +207,10 @@ pub(super) fn stage<R: Read>(
             // Replay records this mise's relocation transform in the receipt.
             // Save it again when that changed, so later checks accept the prefix.
             let before = serde_json::to_vec(&saved.receipt)?;
-            let report =
-                saved
-                    .receipt
-                    .replay(closure, name, client, &cache.store, &prefix, &prefix)?;
+            let report = saved
+                .receipt
+                .replay(closure, name, client, &cache.store, &prefix, &prefix)
+                .map_err(|err| runtime::replay_error(err, &selection))?;
             publish |= serde_json::to_vec(&saved.receipt)? != before;
             (report, saved)
         }

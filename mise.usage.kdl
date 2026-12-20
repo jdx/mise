@@ -6307,6 +6307,19 @@ A sandbox error stops the command without retrying it on the host.
     }
     cmd store subcommand_required=#true help="[experimental] Clean up and repair mise's Nix store, or set up /nix/store" effect=read {
         flag "-h --help" help="Print help" action=help builtin=#true
+        cmd forget-receipt help="[experimental] Forget a cached Nix flake receipt" effect=write {
+            long_help #"""
+[experimental] Forget a cached Nix flake receipt
+
+When a signed flake receipt fails verification, mise leaves the receipt
+unchanged and refuses to fall back automatically. Run this command with
+the selection from the error (`shell:/nix/store/...drv`,
+`output:/nix/store/...`, or `/nix/store/...`) so the next run can
+substitute and record a fresh receipt.
+"""#
+            flag "-h --help" help="Print help" action=help builtin=#true
+            arg <SELECTION> help="The receipt selection (`shell:<drv>`, `output:<path>`, or `/nix/store/...`)"
+        }
         cmd gc help="[experimental] Reclaim unreferenced signed objects in mise-managed Nix stores" effect=destructive {
             long_help #"""
 [experimental] Reclaim unreferenced signed objects in mise-managed Nix stores

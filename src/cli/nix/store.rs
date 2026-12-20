@@ -67,6 +67,7 @@ pub(super) struct Store {
 
 #[derive(Debug, usage_rs::Subcommands)]
 enum Command {
+    ForgetReceipt(ForgetReceipt),
     Gc(Gc),
     Repair(Repair),
     #[cfg(nix_platform)]
@@ -94,6 +95,7 @@ impl Store {
 
     pub(super) fn run(self) -> Result<()> {
         match self.command {
+            Command::ForgetReceipt(cmd) => cmd.run(),
             Command::Gc(cmd) => cmd.run(),
             Command::Repair(cmd) => cmd.run(),
             #[cfg(nix_platform)]
@@ -171,6 +173,40 @@ impl Repair {
         eyre::bail!(
             "cannot repair {}: the Nix store requires mise's Nix backend (Linux or macOS, built with the `nix` feature)",
             self.path
+        );
+    }
+}
+
+/// [experimental] Forget a cached Nix flake receipt
+///
+/// When a signed flake receipt fails verification, mise leaves the receipt
+/// unchanged and refuses to fall back automatically. Run this command with
+/// the selection from the error (`shell:/nix/store/...drv`,
+/// `output:/nix/store/...`, or `/nix/store/...`) so the next run can
+/// substitute and record a fresh receipt.
+#[derive(Debug, usage_rs::Args)]
+#[usage(verbatim_doc_comment)]
+struct ForgetReceipt {
+    /// The receipt selection (`shell:<drv>`, `output:<path>`, or `/nix/store/...`)
+    #[usage(value_name = "SELECTION")]
+    selection: String,
+}
+
+impl ForgetReceipt {
+    fn run(self) -> Result<()> {
+        #[cfg(nix_store)]
+        return crate::file::run_blocking(move || {
+            if crate::backend::nix_flake::forget_receipt(&self.selection)? {
+                info!("forgot Nix receipt for {}", self.selection);
+            } else {
+                info!("no Nix receipt found for {}", self.selection);
+            }
+            Ok(())
+        });
+        #[cfg(not(nix_store))]
+        eyre::bail!(
+            "cannot forget receipt {}: the Nix store requires mise's Nix backend (Linux or macOS, built with the `nix` feature)",
+            self.selection
         );
     }
 }

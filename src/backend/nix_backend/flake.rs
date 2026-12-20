@@ -22,7 +22,7 @@ pub use develop::{DevelopOptions, FlakeLayer, GoApprovals, develop, prepare_laye
 #[cfg(target_os = "linux")]
 pub use run::cleanup::maybe_reap_workers;
 pub use run::run;
-pub use runtime::{close_system_store, reopen_system_store, system_store_closed};
+pub use runtime::{close_system_store, forget_receipt, reopen_system_store, system_store_closed};
 
 pub(super) fn fetch_pinned(lock: &str) -> Result<jdix_nix_build::FetchedSources> {
     let root = dirs::CACHE.join("nix-inputs");
