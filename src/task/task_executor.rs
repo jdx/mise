@@ -643,11 +643,15 @@ impl TaskExecutor {
             && task.cache.as_ref().is_some_and(|cache| cache.enabled)
             && grant.is_empty()
             && !parallel_script;
+        // Source freshness knows nothing of tools. An explicit flake shell
+        // can change every tool a task runs, so with one the task runs; the
+        // artifact cache keys the shell instead.
         if !artifact_cache_enabled
             && !parallel_script
             && !self.force
             && !unkeyed_run
             && !dependency_did_work
+            && self.context_builder.flake.is_none()
             && sources_are_fresh(task, config, dependency_snapshot.as_deref()).await?
         {
             if !self.quiet(Some(task)) {

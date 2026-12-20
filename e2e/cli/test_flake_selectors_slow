@@ -196,6 +196,21 @@ MISE_EXPERIMENTAL=1 mise run cached
 assert "wc -l < cached-runs | tr -d ' '" "2"
 assert_contains "cat cached-out/jq" "$MISE_DATA_DIR/"
 rm -r cached-out cached-runs
+# Without the artifact cache, fresh sources skip a task, but never one run
+# with an explicit shell.
+cat >>mise.toml <<'TOML'
+
+[tasks.fresh]
+run = 'echo ran >> fresh-runs; touch fresh-out'
+sources = ["mise.toml"]
+outputs = ["fresh-out"]
+TOML
+mise run fresh
+mise run fresh
+assert "wc -l < fresh-runs | tr -d ' '" "1"
+mise run --flake fresh
+assert "wc -l < fresh-runs | tr -d ' '" "2"
+rm fresh-runs fresh-out
 # A task's env templates read the shell's variables.
 assert_contains "mise run --flake template" "copy=set"
 # A nested mise run keeps the shell's variables, below the project's layers.
