@@ -941,6 +941,9 @@ state.
         cmd apply help="Create, update, or remove the configured Linux and macOS users and groups" effect=destructive {
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
+            flag --except-user help="Leave this user as it is: its `[bootstrap.users]` entry, and any group declared absent that it is in; repeat for more" var=#true {
+                arg <USER>
+            }
             flag "-h --help" help="Print help" action=help builtin=#true
         }
         cmd status help="Show the state of the configured Linux and macOS users and groups" effect=read {
@@ -1939,7 +1942,7 @@ Install or remove packages to match `[bootstrap.packages]`
 
 Installs each configured package that is missing or does not match its
 declared version, and removes packages declared `state = "absent"` on the
-managers that support removal (macports, pacman, scoop, snap, zypper, and dnf
+managers that support removal (apt, macports, pacman, scoop, snap, zypper, and dnf
 when it layers packages with rpm-ostree). On other
 managers, an installed package declared absent is left in place with a
 warning; `apply` fails for it only when you pass `--manager` or name the
@@ -2536,6 +2539,15 @@ Show what would change on each target without changing it
 It still connects to each target, uploads the project, stages mise, and inspects the target.
 """#
         }
+        flag --initial-user help="Account to create the host's inventory user with, on a host that has only root" {
+            long_help #"""
+Account to create the host's inventory user with, on a host that has only root
+
+For a host whose installer left only root (or an account with passwordless sudo). mise first connects as this account and applies only `[bootstrap.users]`, `[bootstrap.groups]` and `[bootstrap.ssh.authorized_keys]`. It then checks, over a new connection, that the host's own user can log in and sudo without a password, granting it sudo for the run in `/etc/sudoers.d/mise-first-run` if it cannot. Only then does it run the whole bootstrap as that user, and it removes the grant afterwards. If a check fails, the run stops and this account can still log in. When the host's own user can already log in and sudo, this does nothing. A grant a run could not remove is removed by the next `mise bootstrap` on the host. See https://mise.jdx.dev/bootstrap/remote.html#hosts-that-start-with-only-root.
+"""#
+            conflicts "--adopt" "--ask-sudo-password" "--sudo-askpass"
+            arg <USER>
+        }
         flag --install-mise help="Install the provisioned mise on each host instead of only staging it" require_equals=#true value_optional=#true default_missing="~/.local/bin/mise" {
             long_help #"""
 Install the provisioned mise on each host instead of only staging it
@@ -2849,6 +2861,7 @@ Output is not prefixed with host names, since a prompt needs the terminal as it 
         example "mise bootstrap remote --tag canary --yes" help="Bootstrap every inventory host tagged canary, without prompts"
         example "mise bootstrap remote --all --fail-fast" help="Bootstrap every inventory host and stop at the first failure"
         example "mise bootstrap remote --tag ci --ask-sudo-password --parallel 4 --max-failures 2" help="Ask each host's sudo password up front, then run four hosts at a time"
+        example "mise bootstrap remote web1 --initial-user root" help="First run on a host that has only root: create the inventory user, then run as it"
         example "mise bootstrap remote --host ubuntu@cache.example.com -i ~/.ssh/mise-cache --install-mise" help="Leave mise installed on the host after the run"
         example "mise bootstrap remote --host devbox --github-relay-read-only --github-relay-repo example/setup" help="Let the host read one private GitHub repository during the run"
         complete path type=path
@@ -3032,6 +3045,10 @@ lock you out. `--force` applies it anyway.
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
             flag --force help="Apply an exact authorized_keys entry even when it could lock you out"
+            flag --authorized-keys help="Apply only `[bootstrap.ssh.authorized_keys]`, not the ~/.ssh/config Host entries"
+            flag --except-user help="Leave this user's authorized keys as they are; repeat for more" var=#true {
+                arg <USER>
+            }
             flag "-h --help" help="Print help" action=help builtin=#true
         }
         cmd status help="Show the state of the configured authorized keys and ~/.ssh/config Host entries" effect=read {
@@ -6363,7 +6380,7 @@ By default, `mise outdated` checks only tools that come from the current config.
 """#
         conflicts "--local" "--no-global"
     }
-    flag --global help="Only check tools defined in the global config" {
+    flag "-g --global" help="Only check tools defined in the global config" {
         long_help #"""
 Only check tools defined in the global config
 
@@ -7022,7 +7039,7 @@ It runs in the worktree's copy of the directory mise was started from (not a tas
         arg <CMD>
     }
     flag --all help="Open the task picker with tasks from every project in the monorepo" conflicts=--affected
-    flag --global help="Use only the global tasks" {
+    flag "-g --global" help="Use only the global tasks" {
         long_help #"""
 Use only the global tasks
 
@@ -8655,7 +8672,7 @@ It runs in the worktree's copy of the directory mise was started from (not a tas
             arg <CMD>
         }
         flag --all help="Open the task picker with tasks from every project in the monorepo" conflicts=--affected
-        flag --global help="Use only the global tasks" {
+        flag "-g --global" help="Use only the global tasks" {
             long_help #"""
 Use only the global tasks
 
@@ -9560,7 +9577,7 @@ Use it in scripts that check whether tools need upgrading.
     flag --inactive help="Also upgrade installed tools that the current config does not request" {
         conflicts "--local" "--no-global"
     }
-    flag --global help="Only upgrade tools defined in the global config" {
+    flag "-g --global" help="Only upgrade tools defined in the global config" {
         long_help #"""
 Only upgrade tools defined in the global config
 

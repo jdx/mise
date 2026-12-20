@@ -804,6 +804,23 @@ pub fn ensure_sudo_available(manual_cmd: &str) -> Result<()> {
     )
 }
 
+/// Before anything changes, make sure mise's privileged helper will run, by
+/// running it, `program args...`, with `input`, which must be a payload that
+/// changes nothing (an empty plan). The elevator's policy for that very
+/// command then decides whether a password is needed and whether the helper
+/// is allowed. sudo caches the credentials for the real run; doas without
+/// `persist` and run0 ask again then.
+pub fn ensure_helper_elevation_available(
+    program: &str,
+    args: &[String],
+    input: &[u8],
+) -> Result<()> {
+    if runs_unelevated() {
+        return Ok(());
+    }
+    run_with_input(program, args, input)
+}
+
 /// Like [`ensure_elevation_available`] for helpers that read their payload
 /// from stdin. The helper cannot be run on its own, so the hint is to rerun
 /// the mise command that needs it as root instead of printing its argv.

@@ -16,8 +16,6 @@ workflows:
     '.github/workflows/dependency-updates.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc'
-        - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
-        - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         - 'jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca'
     '.github/workflows/docker.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'

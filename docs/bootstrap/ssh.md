@@ -323,6 +323,7 @@ mise bootstrap ssh status --missing  # exit 1 if anything would change
 mise bootstrap ssh apply --dry-run   # list removed keys, the diff, and each write
 mise bootstrap ssh apply             # apply after a confirmation prompt
 mise bootstrap ssh apply --yes       # apply without prompting
+mise bootstrap ssh apply --authorized-keys  # only authorized_keys, no Host entries
 ```
 
 `mise bootstrap` applies `ssh` after [system files](/bootstrap/files.html) and

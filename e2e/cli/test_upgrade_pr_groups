@@ -31,6 +31,8 @@ GIT_ROOT = sys.argv[2]
 PULLS = []
 API = "/api/v3/repos/acme/app/pulls"
 ISSUES = "/api/v3/repos/acme/app/issues/"
+GRAPHQL = "/api/graphql"
+COMPARE = "/api/v3/repos/acme/app/compare/"
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -108,6 +110,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     and base in (None, p["base"]["ref"])
                 ],
             )
+        if self.path.startswith(COMPARE):
+            # GitHub's status of the second commit against the first.
+            older, _, newer = self.path[len(COMPARE):].partition("...")
+            bare = f"{GIT_ROOT}/acme/app.git"
+            known = subprocess.run(["git", "-C", bare, "cat-file", "-e", f"{older}^{{commit}}"]).returncode == 0
+            if not known:
+                return self.send(404, {"message": "Not Found"})
+            if older == newer:
+                return self.send(200, {"status": "identical"})
+            ancestor = subprocess.run(["git", "-C", bare, "merge-base", "--is-ancestor", older, newer]).returncode == 0
+            return self.send(200, {"status": "ahead" if ancestor else "diverged"})
         if self.path.startswith(API + "/"):
             pull = PULLS[int(self.path.rsplit("/", 1)[1]) - 1]
             base = pull["base"]["ref"] if isinstance(pull["base"], dict) else pull["base"]
@@ -127,10 +140,42 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = self.record()
         if self.path.startswith(ISSUES) and self.path.endswith("/comments"):
             return self.send(201, {"body": body["body"]})
+        if self.path == GRAPHQL:
+            # An Enterprise Server's GraphQL endpoint needs the token too.
+            if self.headers.get("Authorization") != "Bearer test-token":
+                return self.send(401, {"message": "Requires authentication"})
+            # While the file exists, pull requests can already merge, which
+            # GitHub refuses auto-merge for.
+            clean = os.path.exists(os.path.join(GIT_ROOT, "clean"))
+            if "enablePullRequestAutoMerge" in body["query"]:
+                if clean:
+                    return self.send(200, {"errors": [{"message": "Pull request is in clean status"}]})
+                pull = PULLS[int(body["variables"]["id"].removeprefix("PR_")) - 1]
+                pull["auto_merge"] = {"merge_method": body["variables"]["method"].lower()}
+                return self.send(200, {"data": {"enablePullRequestAutoMerge": {"clientMutationId": None}}})
+            if "disablePullRequestAutoMerge" in body["query"]:
+                pull = PULLS[int(body["variables"]["id"].removeprefix("PR_")) - 1]
+                pull["auto_merge"] = None
+                return self.send(200, {"data": {"disablePullRequestAutoMerge": {"clientMutationId": None}}})
+            if "mergePullRequest" in body["query"]:
+                pull = PULLS[int(body["variables"]["id"].removeprefix("PR_")) - 1]
+                pull["state"] = "closed"
+                return self.send(200, {"data": {"mergePullRequest": {"clientMutationId": None}}})
+            if "pullRequest(number" in body["query"]:
+                return self.send(200, {"data": {"repository": {"pullRequest": {
+                    "mergeStateStatus": "CLEAN" if clean else "BLOCKED",
+                }}}})
+            # Squash is off, so the first method mise may use is a merge commit.
+            return self.send(200, {"data": {"repository": {
+                "autoMergeAllowed": True,
+                "squashMergeAllowed": False,
+                "mergeCommitAllowed": True,
+                "rebaseMergeAllowed": True,
+            }}})
         if self.path != API:
             return self.send(404, {"message": "Not Found"})
         number = len(PULLS) + 1
-        pull = dict(body, number=number, state="open", base={"ref": body["base"]})
+        pull = dict(body, number=number, state="open", base={"ref": body["base"]}, node_id=f"PR_{number}")
         pull["html_url"] = f"https://github.example/acme/app/pull/{number}"
         PULLS.append(pull)
         self.send(201, pull)
@@ -453,6 +498,160 @@ assert_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-mix--mix/plu
 assert "git -C \"$REMOTE\" show mise/upgrade-mix:mix.extra" "plug 1.0"
 assert_empty "git status --porcelain"
 
+# A group with bump and one without can each take a tool: the second updates
+# it within its requirement, and the first only changes the requirement, so a
+# new major version gets a pull request of its own.
+cat >mise.toml <<'TOML'
+[tools]
+dummy = "1.0.0"
+
+[upgrade_prs.groups.major]
+tools = ["dummy"]
+bump = true
+
+[upgrade_prs.groups.refresh]
+tools = ["*"]
+TOML
+mise lock
+sed 's/^dummy = "1.0.0"$/dummy = "1"/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+git add -A
+git commit -qm "a refresh group and a major group"
+git push -q -f "$REMOTE" HEAD:main
+mise upgrade --pr --group major --group refresh
+assert "git -C \"$REMOTE\" diff --name-only main mise/upgrade-refresh" "mise.lock"
+assert_contains "git -C \"$REMOTE\" show mise/upgrade-refresh:mise.lock" 'version = "1.1.0"'
+assert "git -C \"$REMOTE\" diff --name-only main mise/upgrade-major" "mise.lock
+mise.toml"
+assert_contains "git -C \"$REMOTE\" show mise/upgrade-major:mise.toml" 'dummy = "2"'
+assert_contains "git -C \"$REMOTE\" show mise/upgrade-major:mise.lock" 'version = "2.0.0"'
+assert_empty "git status --porcelain"
+# Once the requirement names the latest major, a newer version within it is
+# the refresh group's alone: the major group has nothing to update.
+git fetch -q origin mise/upgrade-major
+git reset -q --hard FETCH_HEAD
+git push -q -f "$REMOTE" HEAD:main
+major=$(git -C "$REMOTE" rev-parse mise/upgrade-major)
+assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --group major 2>&1" "changed no config or lockfile"
+assert "git -C \"$REMOTE\" rev-parse mise/upgrade-major" "$major"
+# A newer version within the latest major goes to the refresh group alone.
+# twomajor is the dummy plugin with 1.0.0, 2.0.0 and 2.1.0.
+cp -RL "$MISE_DATA_DIR/plugins/dummy" "$MISE_DATA_DIR/plugins/twomajor"
+printf '#!/usr/bin/env bash\necho 1.0.0 2.0.0 2.1.0\n' >"$MISE_DATA_DIR/plugins/twomajor/bin/list-all"
+rm "$MISE_DATA_DIR/plugins/twomajor/bin/latest-stable"
+cat >mise.toml <<'TOML'
+[tools]
+twomajor = "2.0.0"
+
+[upgrade_prs.groups.major]
+tools = ["twomajor"]
+bump = true
+
+[upgrade_prs.groups.refresh]
+tools = ["*"]
+TOML
+mise lock
+sed 's/^twomajor = "2.0.0"$/twomajor = "2"/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+git add -A
+git commit -qm "a release within the latest major"
+git push -q -f "$REMOTE" HEAD:main
+assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --group major 2>&1" "changed no config or lockfile"
+mise upgrade --pr --group refresh
+assert "git -C \"$REMOTE\" diff --name-only main mise/upgrade-refresh" "mise.lock"
+assert_contains "git -C \"$REMOTE\" show mise/upgrade-refresh:mise.lock" 'version = "2.1.0"'
+# A group that pins in its place writes that version into the requirement.
+sed 's/^\[upgrade_prs.groups.major\]$/[upgrade_prs.groups.exact]/; s/^bump = true$/pin = true/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+git commit -qam "pin twomajor"
+git push -q -f "$REMOTE" HEAD:main
+mise upgrade --pr --group exact
+assert_contains "git -C \"$REMOTE\" show mise/upgrade-exact:mise.toml" 'twomajor = "2.1.0"'
+assert_contains "git -C \"$REMOTE\" show mise/upgrade-exact:mise.lock" 'version = "2.1.0"'
+assert_empty "git status --porcelain"
+# A tool whose requirement the pin may not change, with bump = false, is left
+# to the refresh group.
+sed 's/^twomajor = "2"$/twomajor = { version = "2", bump = false }/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+git commit -qam "keep twomajor's requirement"
+git push -q -f "$REMOTE" HEAD:main
+assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --group exact 2>&1" "changed no config or lockfile"
+# So is one with two versions, whose requirement mise does not rewrite.
+sed 's/^twomajor = .*$/twomajor = ["2", "1.0.0"]/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+mise lock
+git add -A
+git commit -qm "two versions of twomajor"
+git push -q -f "$REMOTE" HEAD:main
+assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --group exact 2>&1" "changed no config or lockfile"
+# So is one an idiomatic version file asks for, which mise does not write.
+cat >mise.toml <<'TOML'
+[settings]
+idiomatic_version_file_enable_tools = ["dummy"]
+
+[upgrade_prs.groups.major]
+tools = ["dummy"]
+bump = true
+
+[upgrade_prs.groups.refresh]
+tools = ["*"]
+TOML
+echo 1 >.dummy-version
+mise lock
+git add -A
+git commit -qm "an idiomatic version file"
+git push -q -f "$REMOTE" HEAD:main
+assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --group major 2>&1" "changed no config or lockfile"
+assert "cat .dummy-version" "1"
+
+# A tool's own minimum_release_age wins over its group's release age. The
+# dummy plugin dates no release, so mise names the cutoff it could not check
+# for each version it installs under one. sameage is the dummy plugin under another name.
+cp -RL "$MISE_DATA_DIR/plugins/dummy" "$MISE_DATA_DIR/plugins/sameage"
+cat >mise.toml <<'TOML'
+[tools]
+dummy = { version = "1.0.0", minimum_release_age = "0s" }
+sameage = "1.0.0"
+
+[upgrade_prs]
+minimum_release_age = "7d"
+
+[upgrade_prs.groups.tools]
+tools = ["*"]
+TOML
+mise lock
+sed 's/"1.0.0"/"1"/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+git add -A
+git commit -qm "release ages"
+git push -q -f "$REMOTE" HEAD:main
+out=$(mise upgrade --pr --group tools 2>&1)
+assert_contains "echo '$out'" "asdf:sameage@1.1.0 has no release date"
+assert_not_contains "echo '$out'" "asdf:dummy@1.1.0 has no release date"
+assert_contains "git -C \"$REMOTE\" show mise/upgrade-tools:mise.lock" 'version = "1.1.0"'
+assert_empty "git status --porcelain"
+
+# A group with automerge turns on auto-merge for its pull request, with the
+# first merge method the repository allows, and leaves it on in later runs.
+cat >mise.toml <<'TOML'
+[deps.hex.upgrade]
+files = ["mix.lock"]
+run = 'echo "$AUTOMERGE_RUN" >mix.lock'
+
+[upgrade_prs.groups.hex]
+hex = ["*"]
+automerge = true
+TOML
+git add -A
+git commit -qm automerge
+git push -q -f "$REMOTE" HEAD:main
+AUTOMERGE_RUN=1 mise upgrade --pr --group hex >/dev/null
+assert "grep -c '/api/graphql' \"$API_LOG\"" "2"
+assert_contains "grep enablePullRequestAutoMerge \"$API_LOG\"" '"method": "MERGE"'
+AUTOMERGE_RUN=2 mise upgrade --pr --group hex >/dev/null
+assert "grep -c '/api/graphql' \"$API_LOG\"" "2"
+assert_empty "git status --porcelain"
+
 # A group's dir must be in this repository: its pull request goes to it.
 git init -q other
 cat >>mise.toml <<'TOML'
@@ -462,3 +661,60 @@ dir = "other"
 tools = ["*"]
 TOML
 assert_fail_contains "mise upgrade --pr --dry-run --group nested" "a group's dir must be in the repository its pull requests go to"
+
+# GitHub refuses auto-merge for a pull request that can already merge, such
+# as one in a repository that requires no checks. mise merges that one itself,
+# pinned to the head GitHub judged.
+cat >mise.toml <<'TOML'
+[deps.rebar.upgrade]
+files = ["rebar.lock"]
+run = 'echo "$AUTOMERGE_RUN" >rebar.lock'
+
+[upgrade_prs.groups.rebar]
+rebar = ["*"]
+automerge = true
+TOML
+echo 0 >rebar.lock
+git add mise.toml rebar.lock
+git commit -qm clean
+git push -q -f "$REMOTE" HEAD:main
+touch "$REMOTE/../../clean"
+AUTOMERGE_RUN=1 mise upgrade --pr --group rebar >../clean.out 2>&1
+assert_contains "cat ../clean.out" "merged pull request"
+assert_contains "grep mergePullRequest \"$API_LOG\"" "\"head\": \"$(git -C "$REMOTE" rev-parse mise/upgrade-rebar)\""
+assert_contains "grep mergePullRequest \"$API_LOG\"" '"method": "MERGE"'
+
+# Turning automerge on later doesn't reach a pull request that stays open with
+# nothing new to update: that run made no commit. The next one that pushes
+# mise's commit turns it on.
+rm "$REMOTE/../../clean"
+sed -i 's/^automerge = true/automerge = false/' mise.toml
+git commit -qam "no automerge"
+git push -q -f "$REMOTE" HEAD:main
+AUTOMERGE_RUN=4 mise upgrade --pr --group rebar >/dev/null
+enabled=$(grep -c enablePullRequestAutoMerge "$API_LOG")
+sed -i 's/^automerge = false/automerge = true/' mise.toml
+git commit -qam "automerge again"
+git push -q -f "$REMOTE" HEAD:main
+out=$(AUTOMERGE_RUN=0 mise upgrade --pr --group rebar 2>&1)
+assert_contains "echo '$out'" "stays open"
+assert "grep -c enablePullRequestAutoMerge \"$API_LOG\"" "$enabled"
+AUTOMERGE_RUN=7 mise upgrade --pr --group rebar >/dev/null
+assert "grep -c enablePullRequestAutoMerge \"$API_LOG\"" "$((enabled + 1))"
+
+# A checkout behind the base adds no commits of its own, so auto-merge
+# stays on.
+git commit -q --allow-empty -m "base moves on"
+git push -q "$REMOTE" HEAD:main
+git reset -q --hard HEAD~1
+AUTOMERGE_RUN=6 mise upgrade --pr --group rebar >../behind.out 2>&1
+assert_not_contains "cat ../behind.out" "turned off auto-merge"
+
+# A checkout ahead of the base puts its own commits in the pull request,
+# which is then left for review: the auto-merge turned on above goes off.
+echo work >work.txt
+git add work.txt
+git commit -qm "local work"
+AUTOMERGE_RUN=5 mise upgrade --pr --group rebar >../ahead.out 2>&1
+assert_contains "cat ../ahead.out" "left for review"
+assert_contains "cat ../ahead.out" "turned off auto-merge for pull request #13"

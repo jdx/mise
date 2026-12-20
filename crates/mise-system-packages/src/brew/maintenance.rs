@@ -153,11 +153,22 @@ pub fn linked_formulae(include_all: bool) -> Result<Vec<InstalledFormula>> {
     Ok(formulae.into_values().collect())
 }
 
+/// The brew packages one config declares, with the formula options that same
+/// config selects for them.
+pub type PruneGroup = (Vec<PackageRequest>, BTreeMap<String, Vec<String>>);
+
+/// `groups` are resolved each with its own options, and `others` (packages no
+/// config's options apply to, such as a cask's formula dependencies) with none;
+/// what is kept is the union of the closures.
 pub async fn prune_plan(
-    configured: &[PackageRequest],
+    others: &[PackageRequest],
+    groups: &[PruneGroup],
     tap_urls: &BTreeMap<String, String>,
 ) -> Result<PrunePlan> {
-    let keep = configured_package_closure(configured, tap_urls).await?;
+    let mut keep = configured_package_closure(others, tap_urls, &BTreeMap::new()).await?;
+    for (requests, formula_options) in groups {
+        keep.extend(configured_package_closure(requests, tap_urls, formula_options).await?);
+    }
     prune_plan_from_linked_formulae(&keep)
 }
 
@@ -380,6 +391,7 @@ fn repoint_opt_aliases(candidates: &[PruneCandidate]) -> Result<()> {
 async fn configured_package_closure(
     configured: &[PackageRequest],
     tap_urls: &BTreeMap<String, String>,
+    formula_options: &BTreeMap<String, Vec<String>>,
 ) -> Result<HashSet<String>> {
     if configured.is_empty() {
         return Ok(HashSet::new());
@@ -388,21 +400,54 @@ async fn configured_package_closure(
     for rf in resolve::resolve_closure_with_taps(
         configured,
         tap_urls,
-        // options add no runtime dependencies
-        &BTreeMap::new(),
-        false,
+        // the options decide a tap formula's option-gated dependencies
+        formula_options,
+        resolve::MetadataRuby::Available,
         resolve::ClosurePurpose::Keep,
     )
     .await?
+    .formulae
     {
-        // Older mise wrote a core receipt when tap metadata omitted the tap.
-        // Keep that short identity as well as the new qualified identity.
-        if rf.tap_inferred {
-            keep.insert(rf.formula.name.clone());
-        }
-        keep.insert(formula_package_name(&rf.formula));
+        keep.extend(kept_identities(&rf, |name, version| {
+            pour::keg_installed(name, version).then(|| pour::linked_tap(name).unwrap_or_default())
+        }));
     }
     Ok(keep)
+}
+
+/// The installed identities that a configured formula keeps. `linked_tap`
+/// gives the tap of the keg linked under a name when that keg is the given
+/// version (empty when its receipt names none).
+fn kept_identities(
+    rf: &resolve::ResolvedFormula,
+    linked_tap: impl Fn(&str, &str) -> Option<String>,
+) -> Vec<String> {
+    let mut kept = vec![formula_package_name(&rf.formula)];
+    // An install takes a keg of the resolved version as installed, whatever
+    // tap poured it (such as the tap that moved this formula), so prune keeps
+    // that keg too.
+    if let Ok(version) = rf.formula.pkg_version()
+        && let Some(tap) = linked_tap(&rf.formula.name, &version)
+    {
+        kept.push(match tap.as_str() {
+            "" | "homebrew/core" => rf.formula.name.clone(),
+            tap => format!("{tap}/{}", rf.formula.name),
+        });
+    }
+    // Older mise wrote a core receipt when tap metadata omitted the tap.
+    // Keep that short identity as well as the new qualified identity.
+    if rf.tap_inferred {
+        kept.push(rf.formula.name.clone());
+    }
+    // A formula its tap moved (`tap_migrations.json`) can still be linked
+    // from a keg the old tap installed. That keg is what the config has until
+    // an apply replaces it, so it is kept, and so are its receipt's
+    // dependencies.
+    for moved_from in &rf.moved_from {
+        kept.push(moved_from.clone());
+        kept.push(resolve::tap_spelling(moved_from));
+    }
+    kept
 }
 
 /// The formulae a kept, installed formula still links against. An installed
@@ -478,7 +523,7 @@ fn prune_plan_from_linked_formulae(keep: &HashSet<String>) -> Result<PrunePlan> 
     Ok(plan)
 }
 
-fn formula_package_name(formula: &api::Formula) -> String {
+pub(super) fn formula_package_name(formula: &api::Formula) -> String {
     match formula.tap.as_deref().filter(|tap| *tap != "homebrew/core") {
         Some(tap) => format!("{tap}/{}", formula.name),
         None => formula.name.clone(),
@@ -640,6 +685,45 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+
+    #[test]
+    fn a_moved_formula_keeps_the_keg_its_old_tap_installed() {
+        let rf = resolve::ResolvedFormula {
+            formula: serde_json::from_value(serde_json::json!({
+                "name": "tart", "tap": "openai/tools", "versions": {"stable": "1.0"},
+            }))
+            .unwrap(),
+            tap_raw_base: None,
+            tap_inferred: false,
+            on_request: true,
+            moved_from: vec!["CirrusLabs/homebrew-cli/tart".to_string()],
+            dependencies: Default::default(),
+        };
+        assert_eq!(
+            kept_identities(&rf, |_, _| None),
+            [
+                "openai/tools/tart",
+                "CirrusLabs/homebrew-cli/tart",
+                "cirruslabs/cli/tart"
+            ]
+        );
+        // the config names the new tap, and the old tap's keg of the same
+        // version is what an install keeps
+        let rf = resolve::ResolvedFormula {
+            moved_from: vec![],
+            ..rf
+        };
+        assert_eq!(
+            kept_identities(&rf, |name, version| {
+                (name == "tart" && version == "1.0").then(|| "cirruslabs/cli".to_string())
+            }),
+            ["openai/tools/tart", "cirruslabs/cli/tart"]
+        );
+        assert_eq!(
+            kept_identities(&rf, |_, _| Some(String::new())),
+            ["openai/tools/tart", "tart"]
+        );
+    }
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 

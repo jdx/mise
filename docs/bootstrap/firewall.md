@@ -192,8 +192,48 @@ rule by its `name`, so keep names stable.
 | `destination` | IPv4 or IPv6 CIDR                          | Any          | Same address family as `source`                                |
 | `interface`   | Interface name, such as `"eth0"`           | Any          | nftables and UFW only                                          |
 
-With nftables and UFW, rules apply in the order you declare them; firewalld
-orders the rules in a policy itself. When a rule needs a feature the chosen
+With nftables and UFW, rules apply in the order you declare them, and the
+first rule that matches wins; after a successful apply, mise's rules are in
+that order. An apply moves existing rules when you reorder them. nftables
+replaces its whole table in one transaction.
+
+UFW checks incoming and outgoing rules separately, so mise orders each
+direction on its own. It moves its rules within UFW's rule files
+(`/etc/ufw/user.rules` for IPv4 and `user6.rules` for IPv6), each into a place
+one of its rules held, so rules it does not manage keep their places. A rule
+you edit goes back between the same rules as before. An apply adds all of
+mise's rules again at the end before it puts them back, so it first saves
+where they were in `/var/lib/mise/bootstrap/ufw-order.json`; if it fails in
+between, status reports drift and the next apply puts them back by that file.
+Rules you add or delete after the failed apply are fine; mise's rules stay on
+the side of an added rule that they were on when you added it. If you moved a
+rule instead, mise cannot tell where you meant it to go relative to its own, so
+it refuses until you put that rule back, or delete that file to keep mise's
+rules where they are. mise cannot always tell a change made while it applies
+from its own, so don't change UFW's rules during an apply.
+mise refuses to move one of its rules past a rule it does not manage that was
+added or changed in the meantime, as it cannot tell where that rule belongs;
+delete it, apply, and add it back. While it rewrites the
+files, mise holds UFW's own lock, so a `ufw` command run meanwhile waits rather
+than having its change overwritten; a hand edit of those files is not covered.
+mise loads each file with `iptables-restore -n`, which replaces that address
+family's UFW chains in one transaction, and writes the files only after every
+family has loaded. If a load or a file write fails, mise loads and writes back
+the previous order of every family it had changed, so once that succeeds the
+two families, and UFW's live rules and its files, agree again. A file it cannot
+write back keeps the new order live too. If loading a previous order back
+fails, or mise itself is killed in the middle, UFW's live rules can differ from
+its files: the error says so, and `ufw reload` loads the order in the files.
+Status reads the files, and reports drift until the next apply finishes. An
+order that would move one of mise's rules past a rule mise does not manage
+could change what either rule lets in, so the apply refuses it, before changing
+anything for a rule that was there before the apply, and `--dry-run` shows only
+that refusal. A switch from another backend to UFW
+checks this before it removes the other backend's rules. With `IPV6=no` in
+`/etc/default/ufw`, mise checks only the IPv4 rules.
+
+firewalld checks every deny and reject rule in a policy before
+any allow rule, whatever the order. When a rule needs a feature the chosen
 backend lacks, mise asks you to pick another backend instead of applying a
 weaker rule.
 
@@ -214,11 +254,18 @@ one file is an error.
 
 ## Remove rules or the firewall {#ownership-and-deletion}
 
-Deleting a rule, or the whole section, from your configuration changes nothing
-on the host. mise keeps the rules it applied until you remove them explicitly,
-so several config files can each add rules without removing each other's.
+Deleting a rule, or the whole section, from your configuration does not delete
+anything on the host. mise keeps the rules it applied until you remove them
+explicitly, so several config files can each add rules without removing each
+other's. The rule's place can still change: see the next list.
 
 - To remove one rule, keep its `name` and set `state = "absent"`.
+- A rule kept on record moves after every declared rule on the next
+  successful apply, and kept rules keep their order among themselves. With
+  nftables and UFW a rule that no config declares then never overrides one
+  that a config does. So if you remove the declaration of an allow rule that
+  came before an overlapping deny, the allow stays but moves behind the deny,
+  and stops letting that traffic in.
 - `state = "disabled"` removes mise's policy from the running firewall but
   keeps its rules on record. With UFW it disables UFW for the whole host.
 - `state = "absent"` deletes mise's rules and its record of them, and leaves
