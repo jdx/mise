@@ -153,6 +153,31 @@ impl Slot {
     }
 }
 
+/// Lock every slot under the Nix root `root` exclusively, for removing the
+/// root, and keep them locked until the returned locks are dropped. A slot
+/// that a command, or a command it started, still holds is an error: its
+/// inputs must stay in place for as long as that command runs.
+pub(crate) fn lock_all(root: &Path) -> eyre::Result<Vec<File>> {
+    let dir = root.join(SLOTS);
+    let numbers = match slots(&dir) {
+        Ok(numbers) => numbers,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err.into()),
+    };
+    let mut locks = Vec::new();
+    for n in numbers {
+        let slot = Slot::new(&dir, n);
+        let lock = open_lock(&slot.lock)?;
+        eyre::ensure!(
+            lock.try_lock().is_ok(),
+            "a command started with a flake shell still uses {}. Stop it, then retry",
+            slot.inputs.display()
+        );
+        locks.push(lock);
+    }
+    Ok(locks)
+}
+
 /// The slots that exist, in order.
 fn slots(dir: &Path) -> io::Result<Vec<usize>> {
     let mut slots = Vec::new();
@@ -387,6 +412,26 @@ mod tests {
             .filter(|&n| Slot::new(&dir, n).inputs.exists())
             .count();
         assert_eq!(trees, KEEP);
+        Ok(())
+    }
+
+    #[test]
+    fn removing_the_root_waits_for_no_slot_in_use() -> eyre::Result<()> {
+        let root = root();
+        assert!(lock_all(root.path())?.is_empty());
+        let (held, inputs) = acquire(root.path(), "a", shell("a"))?;
+        let err = lock_all(root.path()).unwrap_err();
+        assert!(
+            err.to_string().contains(&inputs.display().to_string()),
+            "{err}"
+        );
+        drop(held);
+        let locks = lock_all(root.path())?;
+        assert_eq!(locks.len(), 1);
+        // Held for the removal: a command meanwhile gets another slot.
+        let (_other, other) = acquire(root.path(), "a", shell("a"))?;
+        assert_ne!(other, inputs);
+        drop(locks);
         Ok(())
     }
 
