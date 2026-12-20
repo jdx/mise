@@ -3,8 +3,8 @@
 use super::super::{gc, install::HttpStatus, roots};
 use super::runtime::{Lease, Runtime, private_dir};
 use eyre::{Result, ensure};
-use mise_pkg::nix::{Client, Report};
-use mise_pkg_nix_build::{AppProgram, ClosurePlan, ResolvedInstallable, SubstitutionReceipt};
+use jdix_lib::nix::{Client, Report};
+use jdix_nix_build::{AppProgram, ClosurePlan, ResolvedInstallable, SubstitutionReceipt};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Read, Write};

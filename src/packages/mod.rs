@@ -370,7 +370,7 @@ impl Scope {
 pub(crate) fn environment(
     config: &Config,
     task: Option<(&Task, &Config)>,
-) -> Result<Option<mise_pkg_core::PackageEnvironment>> {
+) -> Result<Option<jdix_core::PackageEnvironment>> {
     let project = Scope::project(config)?;
     let (scope, project_only) = match task {
         Some((t, _)) if !t.packages.is_empty() => {

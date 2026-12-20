@@ -4,8 +4,8 @@ use super::runtime;
 use super::{Config, Settings, SettingsExt, Target, evaluate};
 use crate::cmd::{RunningPidGuard, prepare_task_child, signal_child_tree};
 use eyre::{Result, WrapErr, eyre};
-use mise_pkg::nix::Client;
-use mise_pkg_nix_build::{AppProgram, ResolvedInstallable};
+use jdix_lib::nix::Client;
+use jdix_nix_build::{AppProgram, ResolvedInstallable};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -133,8 +133,8 @@ fn sandbox_program<R: Read>(
     client: &Client,
     offline: bool,
     mut fetch: impl FnMut(&str) -> io::Result<R>,
-) -> Result<(mise_pkg_nix_build::CachedProgram, Arc<runtime::Lease>)> {
-    use mise_pkg_nix_build::{CachedProgram, CachedProgramReceipt, SubstitutionReceipt};
+) -> Result<(jdix_nix_build::CachedProgram, Arc<runtime::Lease>)> {
+    use jdix_nix_build::{CachedProgram, CachedProgramReceipt, SubstitutionReceipt};
     let app = AppProgram::new(resolved)?;
     let path = app.store_path();
     let executable = app.relative_executable();

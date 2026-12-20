@@ -188,7 +188,7 @@ pub(super) fn uninstall(slot: &Path) -> Result<()> {
 
 // Only called after check_prefix. Leave the ownership proof intact until
 // every payload entry (including any interrupted relocation) is gone.
-fn remove_copy(prefix: &Path, client: &mise_pkg::nix::Client) -> Result<()> {
+fn remove_copy(prefix: &Path, client: &jdix_lib::nix::Client) -> Result<()> {
     let retirement = gc::Retirement::load(prefix, client)?;
     for entry in prefix.read_dir()? {
         let entry = entry?;
@@ -270,7 +270,7 @@ mod tests {
     fn gc_receipts_survive_failed_publication_and_retire_only_the_owned_copy() -> Result<()> {
         use base64::{Engine, prelude::BASE64_STANDARD};
         use ed25519_dalek::{Signer, SigningKey};
-        use mise_pkg::nix::{
+        use jdix_lib::nix::{
             Client,
             gc::{Entry, Inventory, Registry},
         };
