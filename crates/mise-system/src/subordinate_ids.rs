@@ -538,6 +538,28 @@ fn first_unowned(used: IdRange, range: IdRange, own: &[IdRange]) -> Option<u64> 
         })
 }
 
+/// A number that `/etc/login.defs` sets for `key`, or `default`. The last
+/// setting wins, as in shadow-utils.
+fn login_defs_value(login_defs: &str, key: &str, default: u64) -> u64 {
+    login_defs
+        .lines()
+        .rev()
+        .find_map(|line| {
+            let mut fields = line.split_whitespace();
+            (fields.next()? == key).then(|| fields.next()?.parse::<u64>().ok())?
+        })
+        .unwrap_or(default)
+}
+
+/// Whether `useradd` gives a user with `uid` default ranges at all: only
+/// when it is between `UID_MIN` and `UID_MAX`, as for a user that is not a
+/// system user and has no UID outside the usual range.
+pub fn uid_gets_defaults(uid: u32, login_defs: &str) -> bool {
+    let uid = u64::from(uid);
+    (login_defs_value(login_defs, "UID_MIN", 1000)..=login_defs_value(login_defs, "UID_MAX", 60000))
+        .contains(&uid)
+}
+
 /// `useradd`'s defaults for new ranges: the first and last ID it may hand
 /// out and how many IDs each new user gets, from `/etc/login.defs`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -550,17 +572,7 @@ pub struct Defaults {
 impl Defaults {
     pub fn parse(kind: Kind, login_defs: &str) -> Self {
         let (min_key, max_key) = kind.login_defs_bounds();
-        let value = |key: &str, default: u64| {
-            // The last setting wins, as in shadow-utils.
-            login_defs
-                .lines()
-                .rev()
-                .find_map(|line| {
-                    let mut fields = line.split_whitespace();
-                    (fields.next()? == key).then(|| fields.next()?.parse::<u64>().ok())?
-                })
-                .unwrap_or(default)
-        };
+        let value = |key: &str, default: u64| login_defs_value(login_defs, key, default);
         Self {
             min: value(min_key, 100000),
             max: value(max_key, 600100000),
@@ -568,10 +580,9 @@ impl Defaults {
         }
     }
 
-    /// The first range of `count` IDs between `min` and `max` that no line
-    /// holds, found as `useradd` finds a new user's range.
-    /// The first range that fits after the file's `entries` and the
-    /// `reserved` ranges, which a plan declares but may not have written yet.
+    /// The first range of `count` IDs between `min` and `max` that neither a
+    /// line of the file, one of `entries`, nor one of `reserved` holds, found
+    /// as `useradd` finds a new user's range.
     pub fn free_range(self, entries: &[Entry], reserved: &[IdRange]) -> Option<IdRange> {
         if self.count == 0 {
             return None;
@@ -615,6 +626,12 @@ pub fn apply_defaults(
     run_usermod: &dyn Fn(&[String]) -> Result<()>,
 ) -> Result<()> {
     let login_defs = std::fs::read_to_string("/etc/login.defs").unwrap_or_default();
+    let Some(account) = mise_util::unix_accounts::user_by_name(user)? else {
+        bail!("user {user} does not exist");
+    };
+    if !uid_gets_defaults(account.uid.as_raw(), &login_defs) {
+        return Ok(());
+    }
     let mut args = vec![];
     for kind in kinds {
         if !kind.path().exists() {
@@ -634,10 +651,12 @@ pub fn apply_defaults(
             .map(|(_, range)| *range)
             .collect::<Vec<_>>();
         let range = defaults.free_range(&entries, &reserved).ok_or_else(|| {
+            let (min, max) = kind.login_defs_bounds();
             eyre::eyre!(
-                "no free range of {} IDs left in {} for user {user}",
+                "no free range of {} IDs left between {min} and {max} in {} for new user {user}; declare `{}` for it, since mise does not give an existing user a default range later",
                 defaults.count,
-                kind.path().display()
+                kind.path().display(),
+                kind.key()
             )
         })?;
         args.extend([kind.add_flag().to_string(), range.to_string()]);
@@ -786,6 +805,15 @@ mod tests {
                 count: 65536
             }
         );
+    }
+
+    #[test]
+    fn only_uids_in_the_usual_range_get_defaults() {
+        assert!(uid_gets_defaults(1000, ""));
+        assert!(uid_gets_defaults(60000, ""));
+        assert!(!uid_gets_defaults(999, ""));
+        assert!(!uid_gets_defaults(70000, ""));
+        assert!(uid_gets_defaults(70000, "UID_MAX 80000\n"));
     }
 
     #[test]

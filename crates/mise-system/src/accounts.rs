@@ -180,6 +180,11 @@ enum AccountAction {
         /// created again since the plan.
         #[serde(default)]
         planned_uid: Option<u32>,
+        /// The UID the plan saw. A plan that sets sub-IDs checks it before
+        /// the update, so a renumbering cannot turn a same-named account
+        /// made since into the planned one.
+        #[serde(default)]
+        inspected_uid: Option<u32>,
     },
     RemoveUser {
         name: String,
@@ -200,6 +205,8 @@ enum AccountStep {
         program: &'static str,
         args: Vec<String>,
     },
+    /// Refuse to go on unless `user` has `uid`. Linux only.
+    CheckUid { user: String, uid: u32 },
     /// Create a macOS home directory owned by the new user. `useradd` does
     /// this itself on Linux.
     CreateHome { path: PathBuf, uid: u32, gid: u32 },
@@ -1069,6 +1076,10 @@ impl UserRequest {
                     UserInspection::Present { uid, .. } => self.uid.or(Some(*uid)),
                     _ => self.uid,
                 },
+                inspected_uid: match &self.inspection {
+                    UserInspection::Present { uid, .. } => Some(*uid),
+                    _ => None,
+                },
             })),
             ResourceAction::Remove => Ok(Some(AccountAction::RemoveUser {
                 name: self.name.clone(),
@@ -1622,7 +1633,28 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
 /// it have none, and a later run would not add them, since mise does not
 /// manage ranges a user does not declare.
 fn apply_linux_plan(actions: Vec<AccountAction>) -> Result<()> {
-    let passes = linux_passes(actions);
+    let mut passes = linux_passes(actions);
+    // Defaults also stay off every range held when the run began, which a
+    // move or a removal in it may free: its former owner may still need to
+    // migrate off it.
+    if !passes.defaults.is_empty() {
+        let held = [subordinate_ids::Kind::Uid, subordinate_ids::Kind::Gid]
+            .into_iter()
+            .map(|kind| {
+                Ok(subordinate_ids::read(kind)?
+                    .into_iter()
+                    .map(move |entry| (kind, entry.range)))
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        for (_, step) in &mut passes.defaults {
+            if let AccountStep::DefaultSubordinateIds { reserved, .. } = step {
+                reserved.extend(held.iter().copied());
+            }
+        }
+    }
     // The `useradd` commands that created their user, judged by exit status
     // alone: looking the name up races with other tools that add accounts.
     let mut created = BTreeSet::new();
@@ -1763,7 +1795,21 @@ impl AccountAction {
             }
             _ => None,
         };
-        std::iter::once(self.linux_step())
+        let check = match &self {
+            Self::UpdateUser {
+                name,
+                subordinate_ids,
+                inspected_uid: Some(uid),
+                ..
+            } if !subordinate_ids.is_empty() => Some(AccountStep::CheckUid {
+                user: name.clone(),
+                uid: *uid,
+            }),
+            _ => None,
+        };
+        check
+            .into_iter()
+            .chain(std::iter::once(self.linux_step()))
             .chain(ranges)
             .chain(defaults)
             .collect()
@@ -1858,6 +1904,7 @@ impl AccountAction {
                 hidden: _,
                 subordinate_ids: _,
                 planned_uid: _,
+                inspected_uid: _,
             } => {
                 let mut args = vec![];
                 if let Some(uid) = uid {
@@ -2022,6 +2069,7 @@ impl AccountAction {
                 move_home: _,
                 subordinate_ids: _,
                 planned_uid: _,
+                inspected_uid: _,
             } => {
                 let gid = primary_gid
                     .ok_or_else(|| eyre!("cannot find the GID of group '{group}' for '{name}'"))?;
@@ -2204,6 +2252,7 @@ impl AccountStep {
         match self {
             Self::Run { program, args } => format!("{program} {}", args.join(" ")),
             Self::CreateHome { path, .. } => format!("creating home {}", path.display()),
+            Self::CheckUid { user, uid } => format!("checking that {user} has UID {uid}"),
             Self::DefaultSubordinateIds { user, kinds, .. } => format!(
                 "giving {user} default {}",
                 kinds
@@ -2233,6 +2282,17 @@ impl AccountStep {
         match self {
             Self::Run { program, args } => run_account_command(program, &args).map(|()| None),
             Self::CreateHome { path, uid, gid } => create_home(&path, uid, gid),
+            Self::CheckUid { user, uid } => {
+                let actual = mise_util::unix_accounts::user_by_name(&user)?
+                    .map(|account| account.uid.as_raw());
+                if actual != Some(uid) {
+                    bail!(
+                        "refusing to update user {user}: it has {}, not UID {uid} as planned; run `mise bootstrap` again",
+                        actual.map_or("no account".to_string(), |actual| format!("UID {actual}"))
+                    );
+                }
+                Ok(None)
+            }
             Self::SubordinateIds { user, uid, ranges } => {
                 subordinate_ids::apply(&user, uid, &ranges, &|args| {
                     run_account_command("usermod", args)
@@ -3188,6 +3248,11 @@ mod tests {
         assert_eq!(
             steps,
             vec![
+                // A replacement made since the plan is refused before usermod.
+                AccountStep::CheckUid {
+                    user: "example".to_string(),
+                    uid: 1500,
+                },
                 run("usermod", &["--gid", "example", "example"]),
                 AccountStep::SubordinateIds {
                     user: "example".to_string(),

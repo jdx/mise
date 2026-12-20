@@ -122,10 +122,17 @@ subgids = { start = 1000000, count = 2097152 }
 - Right before giving a user a range, mise refuses if a running process uses an
   ID in it, as its own ID, a supplementary group, or through its user
   namespace's ID map. That catches a container or Podman pause process that
-  its former owner started before moving. Stop
-  that process, or migrate the former owner, and apply again. It also refuses
-  if the user's UID changed since the plan, as when someone removed and
-  re-created the account.
+  its former owner started before moving. Stopping the process does not
+  migrate the container storage the former owner made under that range, so
+  before the run that hands a range on, run `podman system migrate` (or
+  `podman system reset`) as the former owner, or hand the range on in two runs:
+  move the former owner first, migrate it, then declare the range for the new
+  user. mise also refuses if the user's UID changed since the plan, as when
+  someone removed and re-created the account.
+- A new user's default range, which mise gives in place of `useradd` when the
+  run declares any range, follows `useradd`'s rules: only users with a UID
+  between `UID_MIN` and `UID_MAX` get one, and it never takes a range that was
+  held when the run began or that the run declares.
 - mise changes the files only through `usermod --del-subuids`, `--add-subuids`,
   `--del-subgids`, and `--add-subgids`, which lock them and rewrite them
   atomically. Two runs of mise never change accounts at the same time, and
