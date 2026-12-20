@@ -3,7 +3,7 @@ use crate::lockfile::PlatformInfo;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use eyre::WrapErr;
 use eyre::{Result, ensure, eyre};
-use mise_pkg::nix::catalog::{self, InstallRecord, Shard};
+use jdix_lib::nix::catalog::{self, InstallRecord, Shard};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,13 +41,13 @@ mod native;
 enum Record {
     Indexed(Box<InstallRecord>),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    Native(std::sync::Arc<mise_pkg::nix::nixpkgs::Tool>),
+    Native(std::sync::Arc<jdix_lib::nix::nixpkgs::Tool>),
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) enum Pin<'a> {
     Indexed(catalog::Output<'a>),
-    Native(&'a mise_pkg::nix::nixpkgs::Tool),
+    Native(&'a jdix_lib::nix::nixpkgs::Tool),
 }
 
 pub(super) struct Output {
@@ -352,7 +352,7 @@ impl Output {
                 _ => e.into(),
             })?;
         let record = pin.record().clone();
-        let key = mise_pkg::narinfo_path(&record.resolution.store_path)
+        let key = jdix_lib::narinfo_path(&record.resolution.store_path)
             .ok_or_else(|| eyre!("invalid Nix output path for {name}"))?;
         Ok(Self {
             identity: identity(&record)?,

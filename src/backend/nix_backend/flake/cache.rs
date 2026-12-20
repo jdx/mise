@@ -1,7 +1,7 @@
 //! Shared, immutable flake inputs. Never save project sources or a second lock.
 use super::super::roots;
 use eyre::Result;
-use mise_pkg_nix_build::SourceCache;
+use jdix_nix_build::SourceCache;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};

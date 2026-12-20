@@ -1,5 +1,5 @@
 use super::*;
-use mise_pkg::nix::gc::LeasedInstall;
+use jdix_lib::nix::gc::LeasedInstall;
 
 fn with_recovery(
     check: impl FnOnce(&Recovery<'_>, &Registry, &Inventory<'_>) -> Result<()>,
@@ -131,7 +131,7 @@ fn interrupted_detach_rechecks_identity_before_removing_anything() -> Result<()>
 fn check_missing_registration(
     parent: &Path,
     group: &NixGroup,
-    client: &mise_pkg::nix::Client,
+    client: &jdix_lib::nix::Client,
     inventory: &Inventory<'_>,
     visible: bool,
 ) -> Result<()> {
@@ -146,7 +146,7 @@ fn check_missing_registration(
         fs::remove_file(&path)?;
     }
     let store = parent.join("store");
-    let registry = mise_pkg::nix::gc::Registry::open(&store)?;
+    let registry = jdix_lib::nix::gc::Registry::open(&store)?;
     let recover = || recover_group(parent, group, client, &path, &journal, None);
     file::remove_all(&published.root)?;
     fs::rename(&store, parent.join("offline"))?;
@@ -450,7 +450,7 @@ impl Recovery<'_> {
         let registration = fs::read(&record)?;
         let moved = parent.join("original");
         let retry = || recover_group(parent, group, client, &path, &journal, None);
-        let registry = mise_pkg::nix::gc::Registry::open(&parent.join("store"))?;
+        let registry = jdix_lib::nix::gc::Registry::open(&parent.join("store"))?;
         let assert_retained = || -> Result<()> {
             assert_eq!(fs::read(&journal)?, saved);
             assert_eq!(fs::read(&path)?, receipt);

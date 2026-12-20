@@ -4,10 +4,10 @@ use super::super::runtime::Lease;
 use super::go;
 use super::{Local, output};
 use eyre::{Result, WrapErr, ensure, eyre};
-use mise_pkg::nix::{Client, Report};
+use jdix_lib::nix::{Client, Report};
 #[cfg(target_os = "linux")]
-use mise_pkg_nix_build::BuildError;
-use mise_pkg_nix_build::{
+use jdix_nix_build::BuildError;
+use jdix_nix_build::{
     BuildDirs, LocalPackage, PlanOptions, ResolvedInstallable, SandboxCheck, check_sandbox,
 };
 use sha2::{Digest, Sha256};
@@ -165,7 +165,7 @@ impl Local<'_> {
 
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let (mut work, store, builds) = entry.stage()?;
-        let missing = mise_pkg::narinfo_path(&closure.outputs()[name])
+        let missing = jdix_lib::narinfo_path(&closure.outputs()[name])
             .ok_or_else(|| eyre!("invalid output path"))?;
         // As in Nix, every definite narinfo miss is built or fetched. Any
         // other cache failure stops planning.

@@ -23,7 +23,7 @@ pub use develop::{DevelopOptions, develop};
 pub use run::cleanup::maybe_reap_workers;
 pub use run::run;
 
-pub(super) fn fetch_pinned(lock: &str) -> Result<mise_pkg_nix_build::FetchedSources> {
+pub(super) fn fetch_pinned(lock: &str) -> Result<jdix_nix_build::FetchedSources> {
     let root = dirs::CACHE.join("nix-inputs");
     ensure!(root.is_absolute(), "expected an absolute Nix input cache");
     let cache = cache::Cache::new(root)?;
@@ -33,7 +33,7 @@ pub(super) fn fetch_pinned(lock: &str) -> Result<mise_pkg_nix_build::FetchedSour
 use crate::config::{Config, Settings, SettingsExt, config_file};
 use crate::dirs;
 use eyre::{Result, WrapErr, ensure, eyre};
-use mise_pkg_nix_build::{
+use jdix_nix_build::{
     ClosureProfile, Installable, LocalFlake, ResolvedInstallable, ShallowGitResolution,
 };
 use std::collections::BTreeMap;
@@ -80,7 +80,7 @@ fn valid_import(input: &str) -> bool {
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"+-._?=".contains(&c))
     };
-    mise_pkg::narinfo_path(drv).is_some()
+    jdix_lib::narinfo_path(drv).is_some()
         && drv
             .split_once('-')
             .and_then(|(_, name)| name.strip_suffix(".drv"))
@@ -288,7 +288,7 @@ async fn evaluate_with_trees<T: Send + 'static, A>(
                         )
                     }
                     #[cfg(not(target_os = "linux"))]
-                    Err(mise_pkg_nix_build::BuildError::Unsupported(format!(
+                    Err(jdix_nix_build::BuildError::Unsupported(format!(
                         "generated input {} requires Linux",
                         producer.drv_path
                     )))

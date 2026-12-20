@@ -1,5 +1,5 @@
 use super::*;
-use mise_pkg_nix_build::Installable;
+use jdix_nix_build::Installable;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
@@ -35,7 +35,7 @@ fn approved_generator_replays_only_the_pinned_source_offline() -> Result<()> {
     let inputs = snapshot.fetch(|_| -> io::Result<io::Empty> { panic!("unlocked input") })?;
     let system = "x86_64-linux";
     let selection = Installable::Package("");
-    let mise_pkg_nix_build::EvaluationStep::NeedsOutput { producer, .. } =
+    let jdix_nix_build::EvaluationStep::NeedsOutput { producer, .. } =
         snapshot.plan_evaluation(&inputs, system, selection, &[], &[])?
     else {
         panic!("missing demand")
@@ -63,7 +63,7 @@ fn approved_generator_replays_only_the_pinned_source_offline() -> Result<()> {
                     offline,
                     |key| {
                         assert!(!offline, "unexpected offline fetch of {key}");
-                        if key == mise_pkg::narinfo_path(approved.logical).unwrap() {
+                        if key == jdix_lib::narinfo_path(approved.logical).unwrap() {
                             return Err(io::Error::other(
                                 super::super::super::install::HttpStatus(
                                     reqwest::StatusCode::NOT_FOUND,
@@ -110,7 +110,7 @@ pub(in super::super) fn git_generator(
         .map_err(|err| BuildError::Invalid(format!("{err:#}")))?;
     let load = |sources| -> Result<_> {
         let approved = Generator::approve(producer, approvals, sources)?;
-        let key = mise_pkg::narinfo_path(approved.logical).unwrap();
+        let key = jdix_lib::narinfo_path(approved.logical).unwrap();
         approved.load(
             project,
             snapshot,
