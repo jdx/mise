@@ -152,7 +152,7 @@ fn sandbox_local_app_replays_without_relocation_or_writer_locks() -> Result<()> 
         trees: None,
         fetched: crate::backend::nix_backend::flake::fetches::none(),
     };
-    let target = mise_pkg::narinfo_path(app.store_path()).unwrap();
+    let target = jdix_lib::narinfo_path(app.store_path()).unwrap();
     let prepare = |offline| {
         sandbox_program(
             &resolved,

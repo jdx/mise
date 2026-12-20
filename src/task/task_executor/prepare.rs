@@ -42,7 +42,7 @@ impl TaskExecutor {
         &self,
         config: &Arc<Config>,
         task: &Task,
-        package_environment: Option<&mise_pkg_core::PackageEnvironment>,
+        package_environment: Option<&jdix_core::PackageEnvironment>,
         otel_span_cx: Option<&opentelemetry::trace::SpanContext>,
     ) -> Result<PreparedTaskContext> {
         let mut tools = self.tool.clone();
