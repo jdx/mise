@@ -1476,9 +1476,32 @@ pub async fn prunable_tools(
     tools: Vec<&BackendArg>,
     scope: PruneScope,
 ) -> Result<Vec<(Arc<dyn Backend>, ToolVersion)>> {
-    Ok(prunable_tools_with_sources(config, tools, scope, None)
+    #[allow(unused_mut)]
+    let mut to_delete = prunable_tools_with_sources(config, tools, scope, None)
         .await?
-        .to_delete)
+        .to_delete;
+    #[cfg(all(nix_platform, not(nix_store)))]
+    keep_nix_installs(&mut to_delete);
+    Ok(to_delete)
+}
+
+/// A build without the Nix backend can't retire a Nix install's private
+/// prefix, so pruning keeps those installs and removes the rest. Removing
+/// one by name, as `mise uninstall` does, still refuses. Returns the kept
+/// versions.
+#[cfg(all(nix_platform, not(nix_store)))]
+pub fn keep_nix_installs(
+    to_delete: &mut Vec<(Arc<dyn Backend>, ToolVersion)>,
+) -> Vec<ToolVersion> {
+    let mut kept = vec![];
+    to_delete.retain(|(backend, tv)| {
+        let nix = backend.get_type() == crate::backend::backend_type::BackendType::Nix;
+        if nix {
+            kept.push(tv.clone());
+        }
+        !nix
+    });
+    kept
 }
 
 /// Which install directories pruning may remove versions from.
