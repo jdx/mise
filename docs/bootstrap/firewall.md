@@ -152,9 +152,12 @@ you edit goes back between the same rules as before. An apply adds all of
 mise's rules again at the end before it puts them back, so it first saves
 where they were in `/var/lib/mise/bootstrap/ufw-order.json`; if it fails in
 between, status reports drift and the next apply puts them back by that file.
-If UFW's rules changed after the failed apply, mise cannot tell where you
-meant them to go relative to its own, so it refuses until you check `ufw status
-numbered` and delete that file, which keeps mise's rules where they are.
+Rules you add or delete after the failed apply are fine; mise's rules stay on
+the side of an added rule that they were on when you added it. If you moved a
+rule instead, mise cannot tell where you meant it to go relative to its own, so
+it refuses until you put that rule back, or delete that file to keep mise's
+rules where they are. mise cannot always tell a change made while it applies
+from its own, so don't change UFW's rules during an apply.
 mise refuses to move one of its rules past a rule it does not manage that was
 added or changed in the meantime, as it cannot tell where that rule belongs;
 delete it, apply, and add it back. While it rewrites the

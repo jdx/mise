@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::net::IpAddr;
@@ -1565,7 +1565,7 @@ fn apply_ufw(ufw: &Path, files: &UfwFiles, request: &FirewallRequest) -> Result<
         let before = ufw_preflight(files, &existing, request)?;
         // the next steps move mise's rules to the end; until they are back
         // in order, a later apply puts them where this layout has them
-        files.save_pending(&before, None)?;
+        files.record_left(&before.intended)?;
         let nonce = mise_util::rand::random_string(8);
         let transition = request
             .rules
@@ -1588,17 +1588,19 @@ fn apply_ufw(ufw: &Path, files: &UfwFiles, request: &FirewallRequest) -> Result<
             .iter()
             .map(render_ufw_rule)
             .collect::<Vec<_>>();
-        let moved = add_ufw_rules(ufw, &transition)
-            .and_then(|()| remove_ufw_rules(ufw, &existing))
-            .and_then(|()| add_ufw_rules(ufw, &stable))
-            .and_then(|()| remove_ufw_commands(ufw, &transition))
-            .and_then(|()| reorder_ufw_rules(ufw, files, &before, request));
-        if let Err(error) = moved {
-            // what this apply left, so that the next one can tell whether
-            // anyone has changed UFW's rules since
-            if let Ok(left) = files.layout() {
-                let _ = files.save_pending(&before, Some(left));
-            }
+        // after each step, record what this apply has left, so that if it
+        // stops, the next one can tell whether anyone has changed UFW's
+        // rules since
+        add_ufw_rules(ufw, &transition)?;
+        files.record_left(&before.intended)?;
+        remove_ufw_rules(ufw, &existing)?;
+        files.record_left(&before.intended)?;
+        add_ufw_rules(ufw, &stable)?;
+        files.record_left(&before.intended)?;
+        remove_ufw_commands(ufw, &transition)?;
+        files.record_left(&before.intended)?;
+        if let Err(error) = reorder_ufw_rules(ufw, files, &before, request) {
+            let _ = files.record_left(&before.intended);
             return Err(error);
         }
         files.clear_pending()?;
@@ -1619,7 +1621,7 @@ fn ufw_preflight(
     files: &UfwFiles,
     existing: &[String],
     request: &FirewallRequest,
-) -> Result<UfwLayout> {
+) -> Result<UfwBefore> {
     let parsed = existing
         .iter()
         .filter_map(|line| line.strip_prefix("ufw "))
@@ -1630,8 +1632,18 @@ fn ufw_preflight(
     let projected = current.projected(&request.rules, |rule| {
         parsed.iter().any(|tokens| ufw_rule_matches(tokens, rule))
     });
-    before.check_arrangement(&projected, &request.rules, &files.dir)?;
-    Ok(before)
+    before.check_arrangement(&current, &projected, &request.rules, &files.dir)?;
+    Ok(UfwBefore {
+        intended: before,
+        seen: current,
+    })
+}
+
+/// Where mise's rules belong (see [`UfwFiles::intended`]), and the rules as
+/// an apply found them.
+struct UfwBefore {
+    intended: UfwLayout,
+    seen: UfwLayout,
 }
 
 fn finish_ufw_apply(ufw: &Path, request: &FirewallRequest) -> Result<()> {
@@ -1850,13 +1862,9 @@ impl UfwFiles {
         // Someone who changed UFW's rules since may have meant a rule to go
         // ahead of one of mise's or behind it, and where mise's rules stand
         // now does not say which, so mise does not guess.
-        let changed = match &saved.left {
-            Some(left) => left != current,
-            None => saved.intended.unmanaged_moved(current),
-        };
-        if changed {
+        if saved.left.moved(current) {
             bail!(
-                "UFW's rules changed after an apply stopped with mise's rules out of order, so mise cannot tell where its rules belong among them; check `ufw status numbered`, then delete {} to let mise keep its rules where they are now",
+                "a UFW rule moved after an apply stopped with mise's rules out of order, so mise cannot tell where its rules belong relative to it; check `ufw status numbered` and put that rule back, or delete {} to let mise keep its rules where they are now",
                 self.pending.display()
             );
         }
@@ -1867,7 +1875,15 @@ impl UfwFiles {
         self.pending.exists()
     }
 
-    fn save_pending(&self, intended: &UfwLayout, left: Option<UfwLayout>) -> Result<()> {
+    /// Saves `intended` with the rules as they are now, read under UFW's
+    /// lock so that no `ufw` command is halfway through writing them.
+    fn record_left(&self, intended: &UfwLayout) -> Result<()> {
+        let _lock = self.lock()?;
+        let left = self.layout()?;
+        self.save_pending(intended, left)
+    }
+
+    fn save_pending(&self, intended: &UfwLayout, left: UfwLayout) -> Result<()> {
         let order = UfwPendingOrder {
             intended: intended.clone(),
             left,
@@ -1979,8 +1995,23 @@ impl UfwRulesFile {
     /// The file with mise's rules in the order of `names` within each chain,
     /// each between the same rules mise does not manage as in `before` (see
     /// [`ufw_arrangement`]); `None` when they are in that order already.
+    #[cfg(test)]
     fn arranged(&self, before: &[UfwEntry], names: &[&str], path: &Path) -> Result<Option<Self>> {
-        let order = ufw_arrangement(before, &self.entries(), names, path)?;
+        self.arranged_seen(before, before, names, path)
+    }
+
+    /// The file with mise's rules in the order of `names` within each chain,
+    /// each between the same rules mise does not manage as in `before`, for
+    /// an apply that found the rules as in `seen` (see [`ufw_arrangement`]);
+    /// `None` when they are in that order already.
+    fn arranged_seen(
+        &self,
+        before: &[UfwEntry],
+        seen: &[UfwEntry],
+        names: &[&str],
+        path: &Path,
+    ) -> Result<Option<Self>> {
+        let order = ufw_arrangement(before, seen, &self.entries(), names, path)?;
         let rules = order
             .into_iter()
             .map(|index| self.rules[index].clone())
@@ -2045,6 +2076,7 @@ impl UfwEntry {
 /// manage that is not in `before`.
 fn ufw_arrangement(
     before: &[UfwEntry],
+    seen: &[UfwEntry],
     after: &[UfwEntry],
     names: &[&str],
     path: &Path,
@@ -2157,22 +2189,47 @@ fn ufw_arrangement(
                     .any(|entry| entry.unmanaged() && entry.tuple == after[*anchor].tuple)
             })
             .collect::<HashSet<_>>();
-        let ahead = |order: &mut dyn Iterator<Item = usize>| {
-            let mut seen = 0;
-            let mut counts = HashMap::new();
-            for index in order {
-                if added.contains(&index) {
-                    seen += 1;
-                } else if !after[index].unmanaged() {
-                    counts.insert(index, seen);
-                }
-            }
-            counts
+        // Which side of such a rule one of mise's rules goes on: where the
+        // apply found them both (`seen`), if it did, as the rule was added
+        // there before this apply re-added mise's rules at the end; else,
+        // as it was added during this apply, where they are now.
+        let name_of = |entry: &UfwEntry| {
+            entry
+                .comment
+                .as_deref()
+                .and_then(ufw_managed_name)
+                .map(str::to_string)
         };
-        let was = ahead(&mut slots.iter().copied());
-        let now = ahead(&mut chain_order.iter().copied());
-        if let Some(moved) = slots.iter().find(|index| was.get(index) != now.get(index)) {
-            let name = after[*moved]
+        let seen_at = |entry: &UfwEntry| {
+            seen.iter().position(|other| {
+                other.chain == entry.chain
+                    && if entry.unmanaged() {
+                        other.unmanaged() && other.tuple == entry.tuple
+                    } else {
+                        name_of(other).is_some() && name_of(other) == name_of(entry)
+                    }
+            })
+        };
+        let position = |order: &std::collections::VecDeque<usize>, index: usize| {
+            order.iter().position(|at| *at == index)
+        };
+        let slot_order = slots
+            .iter()
+            .copied()
+            .collect::<std::collections::VecDeque<_>>();
+        let crossed = slots.iter().copied().find(|ours| {
+            !after[*ours].unmanaged()
+                && added.iter().any(|anchor| {
+                    let was_ahead = match (seen_at(&after[*anchor]), seen_at(&after[*ours])) {
+                        (Some(anchor_at), Some(ours_at)) => anchor_at < ours_at,
+                        _ => position(&slot_order, *anchor) < position(&slot_order, *ours),
+                    };
+                    let now_ahead = position(&chain_order, *anchor) < position(&chain_order, *ours);
+                    was_ahead != now_ahead
+                })
+        });
+        if let Some(moved) = crossed {
+            let name = after[moved]
                 .comment
                 .as_deref()
                 .and_then(ufw_managed_name)
@@ -2205,8 +2262,8 @@ fn ufw_arrangement(
 struct UfwPendingOrder {
     /// The layout before that apply, where mise's rules belong
     intended: UfwLayout,
-    /// The layout the apply left when it failed, if it got to record it
-    left: Option<UfwLayout>,
+    /// The layout after the last step that apply finished
+    left: UfwLayout,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -2253,29 +2310,28 @@ impl UfwLayout {
                 })
     }
 
-    /// Whether rules mise does not manage that are in both layouts are in a
-    /// different order relative to each other within a chain in `current`.
-    fn unmanaged_moved(&self, current: &Self) -> bool {
+    /// Whether a rule that is in both this layout and `current` is in a
+    /// different place relative to the others there, within its chain.
+    /// Deleting a rule moves none, and nor does adding one: mise's rules do
+    /// not move past a rule added since anyway. One of mise's rules that
+    /// only one of them has, as when an apply stopped halfway through a
+    /// `ufw` command, is left out.
+    fn moved(&self, current: &Self) -> bool {
         self.families
             .iter()
             .zip(&current.families)
-            .any(|(saved, current)| {
+            .any(|(left, current)| {
                 let order = |entries: &[UfwEntry], other: &[UfwEntry]| {
                     let mut order = entries
                         .iter()
-                        .filter(|entry| {
-                            entry.unmanaged()
-                                && other
-                                    .iter()
-                                    .any(|o| o.unmanaged() && o.tuple == entry.tuple)
-                        })
-                        .map(|entry| (entry.chain.clone(), entry.tuple.clone()))
+                        .filter(|entry| other.contains(entry))
+                        .cloned()
                         .collect::<Vec<_>>();
                     // rules in different chains never see the same packet
-                    order.sort_by(|a, b| a.0.cmp(&b.0));
+                    order.sort_by(|a, b| a.chain.cmp(&b.chain));
                     order
                 };
-                order(saved, current) != order(current, saved)
+                order(left, current) != order(current, left)
             })
     }
 
@@ -2322,6 +2378,7 @@ impl UfwLayout {
     /// the apply.
     fn check_arrangement(
         &self,
+        seen: &Self,
         projected: &Self,
         rules: &[FirewallRule],
         dir: &Path,
@@ -2332,6 +2389,7 @@ impl UfwLayout {
                 .collect::<Vec<_>>();
             ufw_arrangement(
                 &self.families[family],
+                &seen.families[family],
                 entries,
                 &names,
                 &dir.join(UFW_FAMILY_FILES[family]),
@@ -2382,7 +2440,7 @@ fn ufw_family_rules(rules: &[FirewallRule], family: usize) -> impl Iterator<Item
 fn reorder_ufw_rules(
     ufw: &Path,
     files: &UfwFiles,
-    before: &UfwLayout,
+    before: &UfwBefore,
     request: &FirewallRequest,
 ) -> Result<()> {
     let active = ufw_active_at(ufw);
@@ -2396,7 +2454,12 @@ fn reorder_ufw_rules(
             .map(|rule| rule.name.as_str())
             .collect::<Vec<_>>();
         let current = files.read(family)?;
-        if let Some(arranged) = current.arranged(&before.families[family], &names, &path)? {
+        if let Some(arranged) = current.arranged_seen(
+            &before.intended.families[family],
+            &before.seen.families[family],
+            &names,
+            &path,
+        )? {
             changes.push(UfwFileChange {
                 family,
                 path,
@@ -2512,6 +2575,7 @@ const PREVIEW_NOTE: &str = "# ";
 /// leave it, for the dry-run preview.
 struct UfwPreviewLayout {
     before: UfwLayout,
+    seen: UfwLayout,
     projected: UfwLayout,
 }
 
@@ -2526,6 +2590,7 @@ impl UfwPreviewLayout {
             .collect::<Vec<_>>();
         ufw_arrangement(
             &self.before.families[family],
+            &self.seen.families[family],
             projected,
             &names,
             Path::new(UFW_FAMILY_FILES[family]),
@@ -2546,7 +2611,11 @@ fn ufw_preview_layout(rules: &[FirewallRule]) -> Result<UfwPreviewLayout> {
     let projected = current.projected(rules, |rule| {
         added.iter().any(|tokens| ufw_rule_matches(tokens, rule))
     });
-    Ok(UfwPreviewLayout { before, projected })
+    Ok(UfwPreviewLayout {
+        before,
+        seen: current,
+        projected,
+    })
 }
 
 fn ufw_added_rules() -> Result<Vec<String>> {
@@ -2738,6 +2807,7 @@ fn effective_preview_commands(
                         Some(Ok(layout)) => layout
                             .before
                             .check_arrangement(
+                                &layout.seen,
                                 &layout.projected,
                                 &effective.rules,
                                 Path::new(UFW_RULES_DIR),
@@ -3508,6 +3578,7 @@ COMMIT
         let preview = |unchanged: &dyn Fn(&FirewallRule) -> bool| {
             let layout = Ok(UfwPreviewLayout {
                 projected: before.projected(&request.rules, unchanged),
+                seen: before.clone(),
                 before: before.clone(),
             });
             effective_preview_commands(&request, FirewallBackend::Ufw, Some(&layout))
@@ -3564,6 +3635,7 @@ COMMIT
         };
         let crossing = preview(Ok(UfwPreviewLayout {
             projected: before.projected(&request.rules, |_| true),
+            seen: before.clone(),
             before,
         }));
         assert_eq!(crossing.len(), 1, "{crossing:?}");
@@ -3748,25 +3820,19 @@ render
             families: vec![left.entries(), vec![]],
         };
         assert_eq!(files.intended(&current).unwrap(), current);
-        files.save_pending(&saved, Some(current.clone())).unwrap();
+        files.save_pending(&saved, current.clone()).unwrap();
         assert!(files.pending());
         let before = files.intended(&current).unwrap();
         assert_eq!(before, saved);
-        // the rules changed after the apply that stopped: mise does not guess
-        let mut changed = left.clone();
-        let last = changed.rules.pop().unwrap();
-        changed.rules.insert(0, last);
-        let changed = UfwLayout {
-            families: vec![changed.entries(), vec![]],
+        let layout = |file: &UfwRulesFile| UfwLayout {
+            families: vec![file.entries(), vec![]],
         };
-        let error = files.intended(&changed).unwrap_err().to_string();
-        assert!(error.contains("changed after an apply stopped"), "{error}");
-        // an apply that stopped before it recorded what it left: a rule mise
-        // does not manage that moved past another is a change too
-        files.save_pending(&saved, None).unwrap();
-        assert_eq!(files.intended(&current).unwrap(), saved);
-        let mut moved = left.clone();
-        moved.rules.insert(
+        // rule 25 deleted since, or a rule added: nothing moved
+        let mut deleted = left.clone();
+        let rule_25 = deleted.rules.remove(0);
+        assert_eq!(files.intended(&layout(&deleted)).unwrap(), saved);
+        let mut added = left.clone();
+        added.rules.insert(
             0,
             UfwRuleBlock {
                 comment: None,
@@ -3776,22 +3842,66 @@ render
                 ],
             },
         );
-        let mut saved_with_two = file.clone();
-        saved_with_two.rules.push(moved.rules[0].clone());
-        files
-            .save_pending(
-                &UfwLayout {
-                    families: vec![saved_with_two.entries(), vec![]],
-                },
-                None,
-            )
-            .unwrap();
-        let moved = UfwLayout {
-            families: vec![moved.entries(), vec![]],
+        assert_eq!(files.intended(&layout(&added)).unwrap(), saved);
+        // a rule appended after the failed apply, behind mise's rules where
+        // that apply left them, stays behind them, though the retry adds
+        // them again after it
+        let appended = UfwRuleBlock {
+            comment: None,
+            lines: vec![
+                "### tuple ### allow tcp 27 0.0.0.0/0 any 0.0.0.0/0 in".to_string(),
+                "-A ufw-user-input -p tcp --dport 27 -j ACCEPT".to_string(),
+            ],
         };
-        let error = files.intended(&moved).unwrap_err().to_string();
-        assert!(error.contains("changed after an apply stopped"), "{error}");
-        files.save_pending(&saved, Some(current.clone())).unwrap();
+        let mut seen = left.clone();
+        seen.rules.push(appended.clone());
+        let mut retried = file.clone();
+        retried.rules.retain(|rule| rule.comment.is_none());
+        retried.rules.push(appended.clone());
+        retried.rules.extend(
+            file.rules
+                .iter()
+                .filter(|rule| rule.comment.is_some())
+                .cloned(),
+        );
+        let names = ["ssh", "lim", "dns", "web"];
+        let placed = retried
+            .arranged_seen(
+                &saved.families[0],
+                &seen.entries(),
+                &names,
+                Path::new("user.rules"),
+            )
+            .unwrap()
+            .unwrap();
+        let mut expected = file.clone();
+        expected.rules.push(appended.clone());
+        let incoming = |file: &UfwRulesFile| {
+            file.rules
+                .iter()
+                .filter(|rule| rule.entry().chain == "ufw-user-input")
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(incoming(&placed), incoming(&expected));
+        // inserted ahead of them instead, it stays ahead
+        let mut seen = left.clone();
+        seen.rules.insert(0, appended);
+        let error = retried
+            .arranged_seen(
+                &saved.families[0],
+                &seen.entries(),
+                &names,
+                Path::new("user.rules"),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("added or changed while"), "{error}");
+        // rule 25 moved behind mise's rules since: mise does not guess
+        let mut moved = deleted.clone();
+        moved.rules.push(rule_25);
+        let error = files.intended(&layout(&moved)).unwrap_err().to_string();
+        assert!(error.contains("moved after an apply stopped"), "{error}");
         let names = ["ssh", "lim", "dns", "web"];
         let moved = left
             .arranged(&before.families[0], &names, Path::new("user.rules"))
@@ -4152,7 +4262,7 @@ render
         let envs = command
             .get_envs()
             .map(|(key, value)| (key.to_owned(), value.map(ToOwned::to_owned)))
-            .collect::<HashMap<_, _>>();
+            .collect::<std::collections::HashMap<_, _>>();
         assert_eq!(
             envs[std::ffi::OsStr::new("LC_ALL")].as_deref(),
             Some("C".as_ref())
