@@ -71,6 +71,44 @@ impl Flake {
     }
 }
 
+/// Start `command` and wait for it, as a command run in a flake shell's
+/// environment: mise stays alive to keep the shell's inputs. The terminal's
+/// interrupt reaches the command through its process group, and mise
+/// outlives it. A termination signal sent to mise alone, as a service
+/// manager or a script sends it to the PID it started, is passed on, since
+/// the command would have had that PID had mise replaced itself. The outer
+/// error is mise's own; the inner one is the command's failure to start.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn supervise(
+    command: &mut std::process::Command,
+) -> Result<std::io::Result<std::process::ExitStatus>> {
+    use signal_hook::consts::{SIGHUP, SIGTERM, SIGUSR1, SIGUSR2};
+    crate::ui::ctrlc::exit_on_ctrl_c(false);
+    // Registered before the command starts, so a signal in between is
+    // queued for it rather than ending mise.
+    let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGHUP, SIGUSR1, SIGUSR2])?;
+    let handle = signals.handle();
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            handle.close();
+            return Ok(Err(err));
+        }
+    };
+    let pid = nix::unistd::Pid::from_raw(child.id() as i32);
+    let forward = std::thread::spawn(move || {
+        for signal in signals.forever() {
+            if let Ok(signal) = nix::sys::signal::Signal::try_from(signal) {
+                let _ = nix::sys::signal::kill(pid, signal);
+            }
+        }
+    });
+    let status = child.wait();
+    handle.close();
+    let _ = forward.join();
+    Ok(Ok(status?))
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn exit_status(status: std::process::ExitStatus) -> Result<()> {
     use std::os::unix::process::ExitStatusExt;
