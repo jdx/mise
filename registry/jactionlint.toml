@@ -6,7 +6,7 @@ backends = [
   { full = "github:jdx/jactionlint", max_version = "3.0.0" },
 ]
 bins = ["jactionlint"]
-deprecated = "jactionlint was renamed to arbitre. Run `mise use arbitre` instead."
+deprecated = "jactionlint was renamed to arbitre. Run `mise packslip forget github.com/jdx/jactionlint && mise use arbitre` instead."
 description = "Static checker for GitHub Actions workflow files, an actively maintained fork of actionlint"
 test = { cmd = "jactionlint --version", expected = "{{version}}" }
 version_order = "semver"
