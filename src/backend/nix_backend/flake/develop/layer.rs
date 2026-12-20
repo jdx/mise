@@ -23,6 +23,8 @@ pub struct FlakeLayer {
     pub hook: Option<String>,
     /// stdenv's functions, defined before the hook. Code: never exported.
     pub functions: String,
+    /// Names of `functions` as reported by Bash (`declare -F`).
+    pub function_names: Vec<String>,
     /// The selected `devShells` attribute.
     pub attribute: String,
     /// The flake's directory, which a hook approval names.
@@ -138,6 +140,7 @@ pub async fn prepare_layer(
                 }),
                 hook: env.hook,
                 functions: env.functions,
+                function_names: env.function_names,
                 attribute: closure.attribute.clone(),
                 dir,
                 hold,
