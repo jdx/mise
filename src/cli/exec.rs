@@ -543,7 +543,13 @@ impl Exec {
         let active_wrappers_marker = env.remove(crate::shims::ACTIVE_WRAPPERS_ENV);
         #[cfg(unix)]
         super::shim::replay::note_child_env(&env, &env_remove);
-        let serialized = child_env_diff(&env::PRISTINE_ENV, &env_remove, &env);
+        // A nested mise cannot compose an explicit flake shell again, so it
+        // inherits the shell's values rather than undoing them.
+        let pristine = match &ts.flake {
+            Some(layer) => std::borrow::Cow::Owned(layer.over(&env::PRISTINE_ENV)?),
+            None => std::borrow::Cow::Borrowed(&*env::PRISTINE_ENV),
+        };
+        let serialized = child_env_diff(&pristine, &env_remove, &env);
         env.extend(removed_mise_env);
         if let Some(marker) = active_wrappers_marker {
             env.insert(crate::shims::ACTIVE_WRAPPERS_ENV.to_string(), marker);
@@ -636,6 +642,14 @@ impl Exec {
             scrub_on_failure = secrets.scrub_keys();
         }
 
+        // With --hook, fish starts after the hook, which may set what is
+        // re-applied below: each value it leaves is copied into the
+        // temporary variable after it runs, see [fish_after_hook].
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let hook_mode = self.flake.hook && layer.as_ref().is_some_and(|layer| layer.hook.is_some());
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let hook_mode = false;
+        let mut fish_copies: Vec<(String, String)> = vec![];
         // After sandbox filtering, so a variable the sandbox removed is not put back.
         if program.rsplit('/').next() == Some("fish") {
             let mut cmd = vec![];
@@ -654,15 +668,33 @@ impl Exec {
                 if tmp.starts_with(mise_util::env::FISH_SECRET_PREFIX) {
                     scrub_on_failure.push(tmp.clone());
                 }
-                cmd.push(format!(
-                    "set -gx {} \"${tmp}\"; set -e {tmp}",
-                    crate::shell::fish_escape(k.as_str().into()),
-                ));
+                let name = crate::shell::fish_escape(k.as_str().into());
+                if hook_mode && is_shell_identifier(&k) {
+                    // The hook can set or unset it, so fish gets what it leaves.
+                    cmd.push(format!(
+                        "if set -q {tmp}; set -gx {name} \"${tmp}\"; else; set -e {name}; end; set -e {tmp}"
+                    ));
+                    fish_copies.push((k.clone(), tmp.clone()));
+                } else {
+                    cmd.push(format!("set -gx {name} \"${tmp}\"; set -e {tmp}"));
+                }
                 env.insert(tmp, v);
+            }
+            if hook_mode {
+                // The PATH the hook leaves, which starts with the shell's
+                // entries and mise's, goes ahead of what fish's config adds.
+                fish_copies.push(("PATH".into(), FISH_HOOK_PATH.into()));
+                cmd.push(format!(
+                    "fish_add_path -gm (string split : -- \"${FISH_HOOK_PATH}\"); set -e {FISH_HOOK_PATH}"
+                ));
             }
             // TODO: env is being calculated twice with final_env and env_with_path
             let (_, env_results) = ts.final_env(&config).await?;
-            let paths = ts.list_final_paths(&config, env_results).await?;
+            let paths = if hook_mode {
+                vec![]
+            } else {
+                ts.list_final_paths(&config, env_results).await?
+            };
             if !paths.is_empty() {
                 // One call with every path, not one call per path. fish's own
                 // config.fish installs an `--on-variable fish_user_paths` handler
@@ -708,7 +740,9 @@ impl Exec {
                     full.remove(std::ffi::OsStr::new(key));
                 }
                 full.extend(env.iter().map(|(k, v)| (k.into(), v.into())));
-                let argv = std::iter::once(program.into())
+                let argv = fish_after_hook(&fish_copies)
+                    .into_iter()
+                    .chain(std::iter::once(program.into()))
                     .chain(env::args_as_given(
                         args.into_iter().map(Into::into).collect(),
                     ))
@@ -760,6 +794,41 @@ pub(crate) fn child_env_diff(
 /// The temporary variable that carries `key`'s value to fish. A key that is granted now, or was
 /// already marked secret by a parent mise (a sandbox may restore it from the live environment),
 /// gets the name a nested mise treats as a secret; plain values get the ordinary name.
+/// Where the PATH a flake shell's hook leaves travels to fish.
+const FISH_HOOK_PATH: &str = "__MISE_FISH_HOOK_PATH";
+
+/// Whether `name` can be a POSIX shell variable, as every variable a hook
+/// can export is.
+fn is_shell_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The start of the command a flake shell's hook runs before fish: a
+/// `/bin/sh` step that copies each `(name, temporary)` value the hook left
+/// into its temporary variable, or removes the temporary one when the hook
+/// unset the name, then becomes fish. Empty when nothing is copied.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn fish_after_hook(copies: &[(String, String)]) -> Vec<OsString> {
+    if copies.is_empty() {
+        return vec![];
+    }
+    let mut script = String::new();
+    for (name, tmp) in copies {
+        script.push_str(&format!(
+            "if [ -n \"${{{name}+x}}\" ]; then {tmp}=${name}; export {tmp}; else unset {tmp}; fi\n"
+        ));
+    }
+    script.push_str("exec \"$@\"");
+    ["/bin/sh", "-c", &script, "mise-fish"]
+        .into_iter()
+        .map(OsString::from)
+        .collect()
+}
+
 fn fish_copy_name(
     i: usize,
     key: &str,
@@ -1172,15 +1241,14 @@ async fn err_cannot_find_binary_path(program_name: &str) -> eyre::Report {
     }
 }
 
-/// Run `program` as a child and wait for it. A failure exits mise with the
-/// program's status. Returns the error if the program cannot be started. The
-/// terminal's interrupt reaches the program, and mise outlives it.
+/// Run `program` as a child and wait for it, as [super::flake::supervise]
+/// does. A failure exits mise with the program's status. Returns the error
+/// if the program cannot be started.
 #[cfg(all(not(test), unix))]
 fn supervised(program: &OsString, args: &[OsString]) -> Result<Option<String>> {
     #[cfg(nix_store)]
     {
-        crate::ui::ctrlc::exit_on_ctrl_c(false);
-        match std::process::Command::new(program).args(args).status() {
+        match super::flake::supervise(std::process::Command::new(program).args(args))? {
             Ok(status) => super::flake::exit_status(status).map(|()| None),
             Err(err) => Ok(Some(err.to_string())),
         }
@@ -1554,6 +1622,36 @@ fn parse_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn fish_gets_the_values_a_hook_leaves() {
+        let copies = [
+            ("SET".to_string(), "__MISE_FISH_ENV_0".to_string()),
+            ("GONE".to_string(), "__MISE_FISH_ENV_1".to_string()),
+        ];
+        let mut argv = fish_after_hook(&copies);
+        argv.extend(
+            [
+                "/bin/sh",
+                "-c",
+                "echo \"${__MISE_FISH_ENV_0}|${__MISE_FISH_ENV_1-unset}\"",
+            ]
+            .map(OsString::from),
+        );
+        let output = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .env_clear()
+            .env("SET", "from hook")
+            .env("__MISE_FISH_ENV_0", "before")
+            .env("__MISE_FISH_ENV_1", "before")
+            .output()
+            .unwrap();
+        assert_eq!(output.stdout, b"from hook|unset\n", "{output:?}");
+        assert!(is_shell_identifier("_A1"));
+        assert!(!is_shell_identifier("1A"));
+        assert!(!is_shell_identifier("A-B"));
+    }
 
     #[test]
     fn fish_copies_of_granted_or_inherited_secrets_get_the_secret_name() {

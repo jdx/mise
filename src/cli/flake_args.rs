@@ -31,9 +31,11 @@ pub(crate) struct FlakeArgs {
     /// [experimental] Run the flake shell's hook on the host before the command
     ///
     /// Only `mise x` runs the hook. For tasks, use
-    /// `mise x --flake --hook -- mise run TASK`. The hook is project code. It
-    /// runs with your permissions, files and network, in bash, after you
-    /// approve its exact text, and what it exports reaches the command.
+    /// `mise x --flake --hook -- mise run TASK`, which runs them
+    /// inside the shell, below the project's tools and [env]. The hook is
+    /// project code. It runs with your permissions, files and network, in
+    /// bash, after you approve its exact text, and what it exports
+    /// reaches the command.
     #[usage(long, requires = ["flake"], verbatim_doc_comment)]
     pub hook: bool,
 }
@@ -142,10 +144,9 @@ pub(crate) async fn run_with_hook(
         argv
     );
     layer.share_with_children()?;
-    // The terminal's interrupt goes to the command. mise outlives it, so
-    // the inputs stay in place until it exits.
-    crate::ui::ctrlc::exit_on_ctrl_c(false);
-    let status = tokio::task::spawn_blocking(move || command.status()).await??;
+    // mise outlives the command, so the inputs stay in place until it exits.
+    let status =
+        tokio::task::spawn_blocking(move || super::flake::supervise(&mut command)).await???;
     drop(runtime);
     super::flake::exit_status(status)
 }
