@@ -512,6 +512,11 @@ impl Exec {
         } else {
             crate::packages::activation::forward(&mut env, &env_remove);
         }
+        // An explicit flake shell is the top layer, above the package
+        // discovery paths composed just now too.
+        if let Some(layer) = &ts.flake {
+            layer.apply_variables(&mut env, &mut env_remove)?;
+        }
 
         // Ensure MISE_ENV is set in the spawned shell if it was specified via -E flag
         let child_mise_env = env::mise_env_for_child();
@@ -755,6 +760,10 @@ impl Exec {
             layer.share_with_children()?;
         }
         time!("exec");
+        let flake_paths = layer
+            .as_ref()
+            .map(|layer| flake_args::env(layer).path())
+            .unwrap_or_default();
         // shell_body_mode: true only for the `-c`/`--command` path, where
         // parse_command synthesized `shell + [flags.., body]`. A positional
         // command must not be reinterpreted as a shell body.
@@ -770,6 +779,7 @@ impl Exec {
                 configured_paths: &configured_paths,
                 skip_wrapper_dirs,
                 supervise: layer.is_some(),
+                flake_paths: &flake_paths,
             },
         )
         .await
@@ -1023,6 +1033,9 @@ pub(crate) struct ExecExtras<'a> {
     /// something the program needs for as long as it runs, such as a flake shell's inputs,
     /// which a program that closes its inherited descriptors would otherwise let go.
     pub supervise: bool,
+    /// An explicit flake shell's `PATH` entries, the top layer: the program is looked up in
+    /// them first, ahead of command wrappers, as the child's `PATH` has them.
+    pub flake_paths: &'a [std::path::PathBuf],
 }
 
 #[cfg(all(not(test), unix))]
@@ -1045,6 +1058,7 @@ where
         configured_paths,
         skip_wrapper_dirs,
         supervise,
+        flake_paths,
     } = *extras;
     // Capture the marker before deny-env removes variables from the process.
     // The lazy state must retain the dispatching shim for candidate filtering.
@@ -1103,6 +1117,8 @@ where
             // Each entry is sorted once: telling a wrapper or shims directory apart resolves
             // the entry, and asking again for each of the three lists did that five times.
             let shims = crate::file::ShimsDirs::current();
+            // An explicit flake shell's entries first, as the child's PATH has them.
+            let mut flake = vec![];
             let mut wrappers = vec![];
             // Mise-added paths first (preserving relative order)
             let mut mise_added = vec![];
@@ -1110,7 +1126,9 @@ where
             let mut original = vec![];
             let all_paths: Vec<_> = std::env::split_paths(&OsString::from(path_val)).collect();
             for p in &all_paths {
-                if crate::file::is_command_wrapper_dir(p) {
+                if flake_paths.contains(p) {
+                    flake.push(p);
+                } else if crate::file::is_command_wrapper_dir(p) {
                     if !skip_wrapper_dirs {
                         wrappers.push(p);
                     }
@@ -1123,8 +1141,9 @@ where
                 }
             }
             std::env::join_paths(
-                wrappers
+                flake
                     .iter()
+                    .chain(wrappers.iter())
                     .chain(mise_added.iter())
                     .chain(original.iter()),
             )
@@ -1285,6 +1304,7 @@ where
         configured_paths,
         skip_wrapper_dirs,
         supervise,
+        flake_paths: _,
     } = *extras;
     // No flake shell runs on Windows, so nothing is supervised.
     debug_assert!(!supervise);
@@ -1555,9 +1575,10 @@ where
         configured_paths,
         skip_wrapper_dirs,
         supervise,
+        flake_paths,
     } = *extras;
     trace!(
-        "exec extras: scrub {scrub_on_failure:?}, configured paths {configured_paths:?}, skip wrapper dirs {skip_wrapper_dirs}, supervise {supervise}"
+        "exec extras: scrub {scrub_on_failure:?}, configured paths {configured_paths:?}, skip wrapper dirs {skip_wrapper_dirs}, supervise {supervise}, flake paths {flake_paths:?}"
     );
     let mut cmd = cmd::cmd(program, args);
     for (k, v) in env.iter() {

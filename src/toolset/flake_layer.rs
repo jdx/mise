@@ -26,7 +26,7 @@ pub struct FlakeEnv {
 
 impl FlakeEnv {
     /// The shell's own `PATH` entries, in order, without empty entries.
-    pub(crate) fn path(&self) -> Vec<PathBuf> {
+    pub fn path(&self) -> Vec<PathBuf> {
         self.variables
             .get("PATH")
             .map(|value| {
@@ -41,7 +41,7 @@ impl FlakeEnv {
     /// the command below it, and take them out of `env_remove`: the layer
     /// wins over an `[env]` removal too. `PATH` is left to the caller, which
     /// puts [Self::path] first.
-    pub(crate) fn apply_variables(
+    pub fn apply_variables(
         &self,
         env: &mut EnvMap,
         env_remove: &mut BTreeSet<String>,
