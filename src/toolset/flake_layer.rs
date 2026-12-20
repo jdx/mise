@@ -16,6 +16,10 @@ type EnvMap = BTreeMap<String, String>;
 pub struct FlakeEnv {
     /// The flake's directory, for messages.
     pub root: PathBuf,
+    /// The development shell's derivation path, which identifies it and
+    /// everything it puts in the environment. The variables cannot: they
+    /// name the host slot the inputs were placed in.
+    pub shell: String,
     /// What stdenv setup exported, naming host-visible inputs.
     pub variables: EnvMap,
     /// Whether the command runs the shell's hook, approved. Only then does
@@ -125,6 +129,7 @@ mod tests {
     fn layer() -> FlakeEnv {
         FlakeEnv {
             root: PathBuf::from("/p"),
+            shell: "/nix/store/00000000000000000000000000000000-shell.drv".into(),
             variables: map(&[
                 ("PATH", "/s/go/bin::/s/coreutils/bin"),
                 ("GOROOT", "/s/go/share/go"),

@@ -117,6 +117,7 @@ pub async fn prepare_layer(
             Ok(FlakeLayer {
                 env: Arc::new(FlakeEnv {
                     root: dir.clone(),
+                    shell: closure.drv_path.clone(),
                     variables: env.variables,
                     trusted: runs_hook,
                 }),

@@ -140,7 +140,14 @@ run = 'echo "MIXED=$MIXED jq=$(command -v jq) cc=${NIX_CC:+set} task=$TASK_ONLY"
 [tasks.template]
 env = { CC_COPY = "{{ env.NIX_CC }}" }
 run = 'echo "copy=${CC_COPY:+set}"'
+
+[tasks.cached]
+run = 'command -v jq > cached-out/jq; echo ran >> cached-runs'
+sources = ["mise.toml"]
+outputs = ["cached-out/jq"]
+cache = { enabled = true }
 TOML
+mkdir -p cached-out
 export MISE_TRUSTED_CONFIG_PATHS="$PWD"
 mise install
 assert_contains "mise x -- sh -c 'command -v jq'" "$MISE_DATA_DIR/"
@@ -162,6 +169,17 @@ assert_fail_contains "mise run --flake --hook show" "--hook is not supported by 
 assert_succeed "mise run --dry-run --flake=.#nonexistent show"
 assert_fail_contains "mise run --on=somewhere --flake show" "--flake"
 assert_fail_contains "mise run --flake --deny-net show" "sandbox restrictions"
+assert_fail_contains "mise x --flake --deny-net -- true" "sandbox restrictions"
+# The artifact cache keeps runs with and without the shell apart.
+MISE_EXPERIMENTAL=1 mise run cached
+MISE_EXPERIMENTAL=1 mise run --flake cached
+MISE_EXPERIMENTAL=1 mise run --flake cached
+assert "wc -l < cached-runs | tr -d ' '" "2"
+assert_contains "cat cached-out/jq" "$nix_root_real/"
+MISE_EXPERIMENTAL=1 mise run cached
+assert "wc -l < cached-runs | tr -d ' '" "2"
+assert_contains "cat cached-out/jq" "$MISE_DATA_DIR/"
+rm -r cached-out cached-runs
 # A task's env templates read the shell's variables.
 assert_contains "mise run --flake template" "copy=set"
 # A nested mise run keeps the shell's variables, below the project's layers.
