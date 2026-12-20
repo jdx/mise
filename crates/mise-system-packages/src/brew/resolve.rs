@@ -275,6 +275,74 @@ pub(super) fn formula_identity(formula: &Formula) -> String {
     format!("{tap}/{}", formula.name)
 }
 
+/// The resolution state a response for an already resolved formula updates.
+struct Resolved<'a> {
+    formulae: &'a mut HashMap<FormulaKey, ResolvedFormula>,
+    canonical: &'a mut HashMap<FormulaKey, FormulaKey>,
+    on_request: &'a mut HashSet<FormulaKey>,
+    runtime_only: &'a mut HashSet<FormulaKey>,
+}
+
+/// What [`merge_resolved`] left to do with a response.
+#[derive(Debug, PartialEq)]
+enum Merge {
+    /// another name resolved the formula, and this one now leads to it
+    Merged,
+    /// another name resolved it with other options: resolve it again with
+    /// these old names
+    Replaced(Vec<String>),
+    /// nothing resolved it yet
+    New(Vec<String>),
+}
+
+/// Fold a response for `key`, a formula that resolved as `canonical_key`,
+/// into a formula another name already resolved. The other name's old names
+/// are kept, and `key` leads to the formula from then on. When the names
+/// together select other options than the ones it was resolved with, it is
+/// taken out to be resolved again from this response, which was evaluated
+/// with this name's options.
+fn merge_resolved(
+    key: &FormulaKey,
+    canonical_key: &FormulaKey,
+    requested: bool,
+    moved_from: Vec<String>,
+    state: &mut Resolved<'_>,
+    formula_options: &BTreeMap<String, Vec<String>>,
+) -> Result<Merge> {
+    let existing_key = [state.canonical.get(key), Some(key), Some(canonical_key)]
+        .into_iter()
+        .flatten()
+        .find(|k| state.formulae.contains_key(*k))
+        .cloned();
+    let Some(existing_key) = existing_key else {
+        return Ok(Merge::New(moved_from));
+    };
+    let existing = state
+        .formulae
+        .get_mut(&existing_key)
+        .expect("found just above");
+    let mut combined = existing.moved_from.clone();
+    merge_moved_from(&mut combined, moved_from);
+    let wanted = configured_options(&existing.formula, &combined, formula_options)?
+        .cloned()
+        .unwrap_or_default();
+    if !same_options(&wanted, &existing.formula.selected_options) {
+        state.formulae.remove(&existing_key);
+        state.runtime_only.remove(&existing_key);
+        return Ok(Merge::Replaced(combined));
+    }
+    existing.moved_from = combined;
+    // the closure walk looks this name up by its key
+    state
+        .canonical
+        .entry(key.clone())
+        .or_insert_with(|| existing_key.clone());
+    if requested {
+        state.on_request.insert(existing_key);
+    }
+    Ok(Merge::Merged)
+}
+
 /// Whether two option lists select the same options.
 fn same_options(a: &[String], b: &[String]) -> bool {
     a.iter().collect::<HashSet<_>>() == b.iter().collect::<HashSet<_>>()
@@ -497,46 +565,31 @@ async fn resolve_closure(
                     continue;
                 }
             };
-            // Another name already resolved this formula. Its old names are
-            // kept; when they bring options other than the ones it was
-            // resolved with, this response, evaluated with them, replaces it.
-            let mut moved_from = moved_from;
-            if let Some(existing_key) = canonical
-                .get(&key)
-                .cloned()
-                .or_else(|| formulae.contains_key(&key).then(|| key.clone()))
-                .or_else(|| {
-                    let key = FormulaKey::new(
-                        formula.name.clone(),
-                        effective_tap_name.clone(),
-                        effective_tap_url.clone(),
-                    );
-                    formulae.contains_key(&key).then_some(key)
-                })
-                && let Some(existing) = formulae.get_mut(&existing_key)
-            {
-                let mut combined = existing.moved_from.clone();
-                merge_moved_from(&mut combined, moved_from);
-                let wanted = configured_options(&existing.formula, &combined, formula_options)?
-                    .cloned()
-                    .unwrap_or_default();
-                if same_options(&wanted, &existing.formula.selected_options) {
-                    existing.moved_from = combined;
-                    if requested {
-                        on_request.insert(existing_key);
-                    }
-                    continue;
-                }
-                formulae.remove(&existing_key);
-                runtime_only_keys.remove(&existing_key);
-                replaced = true;
-                moved_from = combined;
-            }
             let canonical_key = FormulaKey::new(
                 formula.name.clone(),
                 effective_tap_name.clone(),
                 effective_tap_url.clone(),
             );
+            let moved_from = match merge_resolved(
+                &key,
+                &canonical_key,
+                requested,
+                moved_from,
+                &mut Resolved {
+                    formulae: &mut formulae,
+                    canonical: &mut canonical,
+                    on_request: &mut on_request,
+                    runtime_only: &mut runtime_only_keys,
+                },
+                formula_options,
+            )? {
+                Merge::Merged => continue,
+                Merge::Replaced(moved_from) => {
+                    replaced = true;
+                    moved_from
+                }
+                Merge::New(moved_from) => moved_from,
+            };
             canonical.insert(key.clone(), canonical_key.clone());
             canonical.insert(canonical_key.clone(), canonical_key.clone());
             for alias in &formula.aliases {
@@ -1459,6 +1512,78 @@ mod tests {
             configured_options(&closure[0].formula, &[], &options).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn a_name_that_reaches_a_resolved_formula_leads_to_it() {
+        let core = FormulaKey::new("openssl@3".into(), None, None);
+        let mut formulae = HashMap::from([(
+            core.clone(),
+            resolved(serde_json::json!({"name": "openssl@3", "versions": {"stable": "3.0"}})),
+        )]);
+        let mut canonical = HashMap::from([(core.clone(), core.clone())]);
+        let mut on_request = HashSet::new();
+        let mut runtime_only = HashSet::new();
+        let mut state = Resolved {
+            formulae: &mut formulae,
+            canonical: &mut canonical,
+            on_request: &mut on_request,
+            runtime_only: &mut runtime_only,
+        };
+        // a tap formula's bare dependency, which core supplies
+        let from_tap = FormulaKey::new("openssl@3".into(), Some("acme/tools".into()), None);
+        let merge = merge_resolved(
+            &from_tap,
+            &core,
+            false,
+            vec![],
+            &mut state,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(merge, Merge::Merged);
+        assert_eq!(state.canonical.get(&from_tap), Some(&core));
+
+        let new = FormulaKey::new("zlib".into(), None, None);
+        let merge =
+            merge_resolved(&new, &new, false, vec![], &mut state, &BTreeMap::new()).unwrap();
+        assert_eq!(merge, Merge::New(vec![]));
+    }
+
+    #[test]
+    fn an_old_name_with_options_resolves_the_formula_again() {
+        let new = FormulaKey::new("new/tools/widget".into(), Some("new/tools".into()), None);
+        let mut formulae = HashMap::from([(
+            new.clone(),
+            resolved(serde_json::json!({
+                "name": "widget", "tap": "new/tools", "versions": {"stable": "1.0"},
+                "options": ["with-x"],
+            })),
+        )]);
+        let mut canonical = HashMap::new();
+        let mut on_request = HashSet::new();
+        let mut runtime_only = HashSet::from([new.clone()]);
+        let mut state = Resolved {
+            formulae: &mut formulae,
+            canonical: &mut canonical,
+            on_request: &mut on_request,
+            runtime_only: &mut runtime_only,
+        };
+        let old = FormulaKey::new("old/tools/widget".into(), Some("old/tools".into()), None);
+        let options =
+            BTreeMap::from([("old/tools/widget".to_string(), vec!["with-x".to_string()])]);
+        let merge = merge_resolved(
+            &old,
+            &new,
+            true,
+            vec!["old/tools/widget".to_string()],
+            &mut state,
+            &options,
+        )
+        .unwrap();
+        assert_eq!(merge, Merge::Replaced(vec!["old/tools/widget".to_string()]));
+        assert!(state.formulae.is_empty());
+        assert!(state.runtime_only.is_empty());
     }
 
     #[test]
