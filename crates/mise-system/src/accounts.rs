@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(target_os = "linux")]
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
@@ -1623,22 +1623,44 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
 /// manage ranges a user does not declare.
 fn apply_linux_plan(actions: Vec<AccountAction>) -> Result<()> {
     let passes = linux_passes(actions);
-    let mut ran = 0;
+    let pending = passes
+        .defaults
+        .iter()
+        .filter_map(|(command, step)| match step {
+            AccountStep::DefaultSubordinateIds { user, .. } => Some((*command, user.clone())),
+            _ => None,
+        })
+        .collect::<BTreeMap<_, _>>();
+    let exists = |user: &str| {
+        mise_util::unix_accounts::user_by_name(user)
+            .map(|user| user.is_some())
+            .unwrap_or(false)
+    };
+    // The `useradd` commands that created their user. One can write the
+    // account and still fail, as when it cannot create the home, so what
+    // counts is that the account is there now and was not before; an account
+    // that was there before is someone else's.
+    let mut created = BTreeSet::new();
     let result = passes
         .commands
         .into_iter()
-        .try_for_each(|step| {
-            step.run()?;
-            ran += 1;
-            Ok(())
+        .enumerate()
+        .try_for_each(|(index, step)| {
+            let Some(user) = pending.get(&index) else {
+                return step.run();
+            };
+            let existed = exists(user);
+            let result = step.run();
+            if !existed && exists(user) {
+                created.insert(index);
+            }
+            result
         })
         .and_then(|()| passes.ranges.into_iter().try_for_each(AccountStep::run));
-    // Only users whose own `useradd` ran and succeeded: one that failed
-    // may have met an account someone else made after the plan.
     let defaults = passes
         .defaults
         .into_iter()
-        .filter(|(command, _)| *command < ran)
+        .filter(|(command, _)| created.contains(command))
         .map(|(_, step)| step.run())
         .fold(Ok(()), Result::and);
     match (result, defaults) {
@@ -1657,7 +1679,7 @@ struct LinuxPasses {
     /// The declared sub-ID changes.
     ranges: Vec<AccountStep>,
     /// New users' default sub-IDs, each with the index in `commands` of the
-    /// `useradd` that created the user, and with every declared range
+    /// `useradd` that creates the user, and with every declared range
     /// reserved.
     defaults: Vec<(usize, AccountStep)>,
 }
