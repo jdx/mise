@@ -645,9 +645,9 @@ impl Exec {
         // With --hook, fish starts after the hook, which may set what is
         // re-applied below: each value it leaves is copied into the
         // temporary variable after it runs, see [fish_after_hook].
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(nix_store)]
         let hook_mode = self.flake.hook && layer.as_ref().is_some_and(|layer| layer.hook.is_some());
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(nix_store))]
         let hook_mode = false;
         let mut fish_copies: Vec<(String, String)> = vec![];
         // After sandbox filtering, so a variable the sandbox removed is not put back.
@@ -811,7 +811,7 @@ fn is_shell_identifier(name: &str) -> bool {
 /// `/bin/sh` step that copies each `(name, temporary)` value the hook left
 /// into its temporary variable, or removes the temporary one when the hook
 /// unset the name, then becomes fish. Empty when nothing is copied.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(nix_store)]
 fn fish_after_hook(copies: &[(String, String)]) -> Vec<OsString> {
     if copies.is_empty() {
         return vec![];
@@ -1623,7 +1623,7 @@ fn parse_command(
 mod tests {
     use super::*;
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(nix_store)]
     #[test]
     fn fish_gets_the_values_a_hook_leaves() {
         let copies = [
