@@ -146,6 +146,7 @@ pub(crate) async fn run_with_hook(
         bash: &bash,
         hook: Some(hook),
         functions: &layer.functions,
+        function_names: &layer.function_names,
         above: &above,
         record: false,
         runtime: runtime.path(),
