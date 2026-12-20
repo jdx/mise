@@ -9,7 +9,7 @@ use gix::objs::{
     Kind, Tree, compute_hash,
     tree::{Entry as TreeEntry, EntryKind},
 };
-use mise_pkg_store::source::Entry;
+use jdix_store::source::Entry;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;

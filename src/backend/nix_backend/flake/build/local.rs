@@ -2,8 +2,8 @@ use super::super::generation::{Entry, OFFLINE_MISS};
 use super::super::runtime::Lease;
 use super::{Local, go, output};
 use eyre::{Result, WrapErr, ensure, eyre};
-use mise_pkg::nix::{Client, Report};
-use mise_pkg_nix_build::{
+use jdix_lib::nix::{Client, Report};
+use jdix_nix_build::{
     BuildDirs, BuildError, LocalPackage, PlanOptions, ResolvedInstallable, SandboxCheck,
     check_sandbox,
 };
@@ -96,7 +96,7 @@ impl Local<'_> {
                 input
                     .outputs
                     .values()
-                    .filter_map(|out| mise_pkg::narinfo_path(out)),
+                    .filter_map(|out| jdix_lib::narinfo_path(out)),
             );
         }
         let vendor = match self.go {
@@ -191,7 +191,7 @@ impl Local<'_> {
         );
 
         let (mut work, store, builds) = entry.stage()?;
-        let missing = mise_pkg::narinfo_path(&closure.outputs()[name])
+        let missing = jdix_lib::narinfo_path(&closure.outputs()[name])
             .ok_or_else(|| eyre!("invalid output path"))?;
         // Only approved inputs may fall back on a definite narinfo miss.
         // Check the actual planner selections again before any execution.
@@ -202,7 +202,7 @@ impl Local<'_> {
             for (path, drv) in &closure.derivations {
                 if go.approves(&drv.json)
                     && let Some(output) = drv.outputs.get("out")
-                    && let Some(key) = mise_pkg::narinfo_path(output)
+                    && let Some(key) = jdix_lib::narinfo_path(output)
                 {
                     approved.insert(path, key);
                 }
@@ -226,7 +226,7 @@ impl Local<'_> {
                 if let Some((drv, _)) = closure.derivations.iter().find(|(drv, input)| {
                     *drv != &closure.drv_path
                         && ordinary_outputs(&input.json)
-                        && input.outputs.values().any(|out| mise_pkg::narinfo_path(out).as_deref() == Some(key))
+                        && input.outputs.values().any(|out| jdix_lib::narinfo_path(out).as_deref() == Some(key))
                 }) {
                     return io::Error::other(format!(
                         "dependency {drv} is missing from the signed cache. For build inputs, review the builder before using --build-dependency. Signed outputs require all references in the signed cache."

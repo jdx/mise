@@ -5,8 +5,8 @@ use super::Selection;
 use super::{Config, Settings, SettingsExt, Target, evaluate_with_trees};
 use super::{output, runtime};
 use eyre::{Result, WrapErr, ensure, eyre};
-use mise_pkg::nix::Client;
-use mise_pkg_nix_build::{LocalFlake, ResolvedInstallable};
+use jdix_lib::nix::Client;
+use jdix_nix_build::{LocalFlake, ResolvedInstallable};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,7 +27,7 @@ pub(super) struct Local<'a> {
     project: &'a Path,
     data: &'a Path,
     go: Option<&'a go::Approvals>,
-    trees: Option<&'a mise_pkg_nix_build::ShallowGitSources<'a>>,
+    trees: Option<&'a jdix_nix_build::ShallowGitSources<'a>>,
     dependencies: &'a std::collections::BTreeSet<String>,
 }
 
@@ -176,10 +176,7 @@ pub(super) async fn with_selection<T: Send + 'static>(
 #[cfg(target_os = "linux")]
 impl Selection {
     // Check before opening the output cache, including fully signed hits.
-    fn build_trees(
-        &self,
-        count: usize,
-    ) -> Result<Option<mise_pkg_nix_build::ShallowGitSources<'_>>> {
+    fn build_trees(&self, count: usize) -> Result<Option<jdix_nix_build::ShallowGitSources<'_>>> {
         match self {
             Self::Plain(_) if count == 0 => Ok(None),
             Self::Git(answer) if count > 0 && answer.pins().count() == count => {

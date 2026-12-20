@@ -2,7 +2,7 @@
 //! output until its individual receipt is durable and the prefix is visible.
 use super::private;
 use eyre::{Result, WrapErr, ensure, eyre};
-use mise_pkg::nix::{
+use jdix_lib::nix::{
     Client, Object,
     gc::{LeasedInstall, Registry},
 };
@@ -140,11 +140,11 @@ pub(crate) fn install<'a, 'r, R: Read + 'r>(
     registry: &'a Registry,
     client: &Client,
     root: &str,
-    pin: Option<&mise_pkg::nix::catalog::InstallRecord>,
+    pin: Option<&jdix_lib::nix::catalog::InstallRecord>,
     infos: &mut Infos,
     mut fetch: impl FnMut(&str) -> io::Result<R>,
 ) -> Result<LeasedInstall<'a>> {
-    let root_key = mise_pkg::narinfo_path(root).ok_or_else(|| eyre!("invalid Nix root"))?;
+    let root_key = jdix_lib::narinfo_path(root).ok_or_else(|| eyre!("invalid Nix root"))?;
     Ok(
         registry.install(client, root, |key| -> io::Result<Box<dyn Read + 'r>> {
             if !key.ends_with(".narinfo") {
@@ -329,7 +329,7 @@ pub(crate) fn publish(
     };
     for install in installs {
         for entry in install.objects() {
-            let key = mise_pkg::narinfo_path(&entry.object.store_path)
+            let key = jdix_lib::narinfo_path(&entry.object.store_path)
                 .ok_or_else(|| eyre!("invalid Nix path"))?;
             let info = infos
                 .get(&key)
@@ -430,7 +430,7 @@ pub(crate) fn replay_group(
     prefix: &Path,
     roots: &[&str],
     client: &Client,
-) -> Result<mise_pkg_store::VerifiedGroup> {
+) -> Result<jdix_store::VerifiedGroup> {
     let record = Record::read(&prefix.join(RECORD))?
         .ok_or_else(|| eyre!("missing Nix package group registration"))?;
     ensure!(
