@@ -1628,7 +1628,12 @@ fn ufw_preflight(
         .filter_map(|line| line.strip_prefix("ufw "))
         .filter_map(|line| shell_words::split(line).ok())
         .collect::<Vec<_>>();
-    let current = files.layout()?;
+    // read under UFW's lock, so that no `ufw` command is halfway through
+    // writing the files: a rule missing from them counts as deleted
+    let current = {
+        let _lock = files.lock()?;
+        files.layout()?
+    };
     let before = files.intended(&current)?;
     let projected = current.projected(&request.rules, |rule| {
         parsed.iter().any(|tokens| ufw_rule_matches(tokens, rule))
