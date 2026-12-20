@@ -696,8 +696,11 @@ pub fn apply_with_notifications(
                     false,
                     |action| {
                         let key = (action.user, action.unit.clone());
+                        let notified = action.notified;
                         apply_now(vec![action])?;
-                        mark_applied(&key);
+                        if notified {
+                            mark_applied(&key);
+                        }
                         Ok(())
                     },
                 )?;
@@ -732,7 +735,10 @@ pub fn apply_with_notifications(
             if !batch.is_empty() {
                 record(apply_now(std::mem::take(&mut batch)));
             }
-            if record(apply_now(vec![action])) {
+            // Another entry for the same unit is applied on its own too, but
+            // only the notified action's success makes the reload done.
+            let notified = action.notified;
+            if record(apply_now(vec![action])) && notified {
                 mark_applied(&key);
             }
         }
