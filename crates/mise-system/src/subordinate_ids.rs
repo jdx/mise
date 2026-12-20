@@ -546,9 +546,26 @@ fn login_defs_value(login_defs: &str, key: &str, default: u64) -> u64 {
         .rev()
         .find_map(|line| {
             let mut fields = line.split_whitespace();
-            (fields.next()? == key).then(|| fields.next()?.parse::<u64>().ok())?
+            (fields.next()? == key).then(|| parse_c_number(fields.next()?))?
         })
         .unwrap_or(default)
+}
+
+/// A number written as `strtol` with base 0 reads it, as shadow-utils reads
+/// login.defs: `0x` for hexadecimal, a leading `0` for octal.
+fn parse_c_number(value: &str) -> Option<u64> {
+    if let Some(hex) = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16).ok()
+    } else if value.len() > 1
+        && let Some(octal) = value.strip_prefix('0')
+    {
+        u64::from_str_radix(octal, 8).ok()
+    } else {
+        value.parse().ok()
+    }
 }
 
 /// Whether `useradd` gives a user with `uid` default ranges at all: only
@@ -807,6 +824,18 @@ mod tests {
                 count: 65536
             }
         );
+    }
+
+    #[test]
+    fn login_defs_numbers_read_like_strtol() {
+        assert_eq!(parse_c_number("65536"), Some(65536));
+        assert_eq!(parse_c_number("0"), Some(0));
+        assert_eq!(parse_c_number("0x0"), Some(0));
+        assert_eq!(parse_c_number("0x10000"), Some(65536));
+        assert_eq!(parse_c_number("010"), Some(8));
+        assert_eq!(parse_c_number("09"), None);
+        let defaults = Defaults::parse(Kind::Uid, "SUB_UID_COUNT 0x0\n");
+        assert_eq!(defaults.count, 0);
     }
 
     #[test]

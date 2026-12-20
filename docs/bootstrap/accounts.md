@@ -120,8 +120,8 @@ subgids = { start = 1000000, count = 2097152 }
   line by hand. Two users that swap ranges stay `unknown`; move one of them to
   a free range first.
 - Right before giving a user a range, mise refuses if a running process uses an
-  ID in it, as its own ID, a supplementary group, or through its user
-  namespace's ID map. That catches a container or Podman pause process that
+  ID in it outside the user's existing ranges, as its own ID, a supplementary
+  group, or through its user namespace's ID map. That catches a container or Podman pause process that
   its former owner started before moving. Stopping the process does not
   migrate the container storage the former owner made under that range, so
   before the run that hands a range on, run `podman system migrate` (or
