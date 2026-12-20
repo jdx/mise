@@ -2,7 +2,7 @@ use super::super::install;
 use super::cache::Cache;
 use crate::config::{Settings, SettingsExt};
 use eyre::Result;
-use mise_pkg_nix_build::{FetchedSources, LocalFlake};
+use jdix_nix_build::{FetchedSources, LocalFlake};
 use std::io::{self, Read};
 
 pub(super) fn fetch(project: &LocalFlake, cache: &Cache) -> Result<FetchedSources> {

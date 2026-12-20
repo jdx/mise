@@ -4,8 +4,8 @@ use super::super::roots::NixRoot;
 use super::runtime::{self, Runtime};
 use super::{Config, Settings, SettingsExt, Target, evaluate};
 use eyre::{Result, WrapErr, ensure};
-use mise_pkg::nix::Client;
-use mise_pkg_nix_build::{DevShellReceipt, check_sandbox};
+use jdix_lib::nix::Client;
+use jdix_nix_build::{DevShellReceipt, check_sandbox};
 use std::process::ExitStatus;
 use std::sync::Arc;
 

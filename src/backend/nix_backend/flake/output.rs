@@ -3,8 +3,8 @@
 use super::super::{install::HttpStatus, roots};
 use super::runtime::{Runtime, private_dir};
 use eyre::{Result, ensure, eyre};
-use mise_pkg::nix::{Client, Report};
-use mise_pkg_nix_build::{ClosurePlan, ResolvedInstallable, SubstitutionReceipt};
+use jdix_lib::nix::{Client, Report};
+use jdix_nix_build::{ClosurePlan, ResolvedInstallable, SubstitutionReceipt};
 use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;

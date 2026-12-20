@@ -1,7 +1,7 @@
 use super::*;
 use base64::prelude::*;
 use ed25519_dalek::{Signer, SigningKey};
-use mise_pkg_nix_build::{Installable, LocalFlake};
+use jdix_nix_build::{Installable, LocalFlake};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -120,7 +120,7 @@ fn signed_app_replays_offline_and_rejects_tampering() -> Result<()> {
         if key == url {
             Ok(nar.as_slice())
         } else {
-            assert_eq!(key, mise_pkg::narinfo_path(path).unwrap());
+            assert_eq!(key, jdix_lib::narinfo_path(path).unwrap());
             Ok(info.as_bytes())
         }
     })?;

@@ -75,7 +75,7 @@ fn signed_group_replay_and_private_discovery() -> Result<()> {
     assert!(select(&source, &requests, Some(&changed)).is_err());
 
     let key = SigningKey::from_bytes(&[23; 32]);
-    let client = mise_pkg::nix::Client::new(&format!(
+    let client = jdix_lib::nix::Client::new(&format!(
         "fixture:{}",
         BASE64_STANDARD.encode(key.verifying_key().to_bytes())
     ))?;
@@ -95,7 +95,7 @@ fn signed_group_replay_and_private_discovery() -> Result<()> {
         let info = format!(
             "StorePath: {store}\nURL: {url}\nCompression: none\nFileHash: {hash}\nFileSize: {size}\nNarHash: {hash}\nNarSize: {size}\nReferences: \nSig: fixture:{sig}\n"
         );
-        cache.insert(mise_pkg::narinfo_path(store).unwrap(), info.into_bytes());
+        cache.insert(jdix_lib::narinfo_path(store).unwrap(), info.into_bytes());
         cache.insert(url, nar);
     }
     let temp = tempfile::Builder::new()
@@ -106,7 +106,7 @@ fn signed_group_replay_and_private_discovery() -> Result<()> {
     fs::create_dir(&tool)?;
     fs::write(tool.join(".owner"), "tool slot")?;
     assert!(!group_id(&tool, &parent));
-    let second = mise_pkg::narinfo_path(&group.outputs[1].store_path).unwrap();
+    let second = jdix_lib::narinfo_path(&group.outputs[1].store_path).unwrap();
     let failed = materialize(
         &parent,
         &parent.join("store"),
