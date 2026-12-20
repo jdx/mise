@@ -161,7 +161,7 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             "2026.12.11",
             "2027.12.11",
             "deps-upgrade-jactionlint",
-            "jactionlint was renamed to arbitre. Run `mise packslip forget github.com/jdx/jactionlint && mise use arbitre` so `mise deps upgrade github-actions` uses it."
+            "jactionlint was renamed to arbitre. Run `mise packslip forget github.com/jdx/jactionlint`, then `mise use arbitre` so `mise deps upgrade github-actions` uses it."
         );
         "jactionlint"
     } else {
