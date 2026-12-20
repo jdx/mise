@@ -1862,7 +1862,14 @@ impl UfwFiles {
         // Someone who changed UFW's rules since may have meant a rule to go
         // ahead of one of mise's or behind it, and where mise's rules stand
         // now does not say which, so mise does not guess.
-        if saved.left.moved(current) {
+        let moved = (0..current.families.len()).any(|family| {
+            saved.left.family_moved(family, current)
+                && saved
+                    .planned
+                    .as_ref()
+                    .is_none_or(|planned| planned.family_moved(family, current))
+        });
+        if moved {
             bail!(
                 "a UFW rule moved after an apply stopped with mise's rules out of order, so mise cannot tell where its rules belong relative to it; check `ufw status numbered` and put that rule back, or delete {} to let mise keep its rules where they are now",
                 self.pending.display()
@@ -1880,13 +1887,19 @@ impl UfwFiles {
     fn record_left(&self, intended: &UfwLayout) -> Result<()> {
         let _lock = self.lock()?;
         let left = self.layout()?;
-        self.save_pending(intended, left)
+        self.save_pending(intended, left, None)
     }
 
-    fn save_pending(&self, intended: &UfwLayout, left: UfwLayout) -> Result<()> {
+    fn save_pending(
+        &self,
+        intended: &UfwLayout,
+        left: UfwLayout,
+        planned: Option<UfwLayout>,
+    ) -> Result<()> {
         let order = UfwPendingOrder {
             intended: intended.clone(),
             left,
+            planned,
         };
         write_atomic(
             &self.pending,
@@ -2264,6 +2277,10 @@ struct UfwPendingOrder {
     intended: UfwLayout,
     /// The layout after the last step that apply finished
     left: UfwLayout,
+    /// The layout its reorder was putting in place, which an apply that
+    /// stopped in the middle of it may have left in some families
+    #[serde(default)]
+    planned: Option<UfwLayout>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -2316,23 +2333,22 @@ impl UfwLayout {
     /// not move past a rule added since anyway. One of mise's rules that
     /// only one of them has, as when an apply stopped halfway through a
     /// `ufw` command, is left out.
-    fn moved(&self, current: &Self) -> bool {
-        self.families
-            .iter()
-            .zip(&current.families)
-            .any(|(left, current)| {
-                let order = |entries: &[UfwEntry], other: &[UfwEntry]| {
-                    let mut order = entries
-                        .iter()
-                        .filter(|entry| other.contains(entry))
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    // rules in different chains never see the same packet
-                    order.sort_by(|a, b| a.chain.cmp(&b.chain));
-                    order
-                };
-                order(left, current) != order(current, left)
-            })
+    fn family_moved(&self, family: usize, current: &Self) -> bool {
+        let (Some(left), Some(current)) = (self.families.get(family), current.families.get(family))
+        else {
+            return true;
+        };
+        let order = |entries: &[UfwEntry], other: &[UfwEntry]| {
+            let mut order = entries
+                .iter()
+                .filter(|entry| other.contains(entry))
+                .cloned()
+                .collect::<Vec<_>>();
+            // rules in different chains never see the same packet
+            order.sort_by(|a, b| a.chain.cmp(&b.chain));
+            order
+        };
+        order(left, current) != order(current, left)
     }
 
     fn matches(&self, rules: &[FirewallRule]) -> bool {
@@ -2448,18 +2464,23 @@ fn reorder_ufw_rules(
     // so none of their changes is lost when the files are replaced
     let _lock = files.lock()?;
     let mut changes = vec![];
+    let mut left = UfwLayout::default();
+    let mut planned = UfwLayout::default();
     for family in files.families() {
         let path = files.path(family);
         let names = ufw_family_rules(&request.rules, family)
             .map(|rule| rule.name.as_str())
             .collect::<Vec<_>>();
         let current = files.read(family)?;
+        left.families.push(current.entries());
+        planned.families.push(current.entries());
         if let Some(arranged) = current.arranged_seen(
             &before.intended.families[family],
             &before.seen.families[family],
             &names,
             &path,
         )? {
+            planned.families[family] = arranged.entries();
             changes.push(UfwFileChange {
                 family,
                 path,
@@ -2468,6 +2489,9 @@ fn reorder_ufw_rules(
             });
         }
     }
+    // if this apply stops partway through the reorder, the next one finishes
+    // it rather than take mise's own moves for someone else's
+    files.save_pending(&before.intended, left, Some(planned))?;
     commit_ufw_reorder(files, active, &changes, write_atomic)
 }
 
@@ -3820,7 +3844,7 @@ render
             families: vec![left.entries(), vec![]],
         };
         assert_eq!(files.intended(&current).unwrap(), current);
-        files.save_pending(&saved, current.clone()).unwrap();
+        files.save_pending(&saved, current.clone(), None).unwrap();
         assert!(files.pending());
         let before = files.intended(&current).unwrap();
         assert_eq!(before, saved);
@@ -3902,6 +3926,15 @@ render
         moved.rules.push(rule_25);
         let error = files.intended(&layout(&moved)).unwrap_err().to_string();
         assert!(error.contains("moved after an apply stopped"), "{error}");
+        // an apply that stopped partway through its reorder left the order it
+        // was putting in place: the retry finishes it
+        let error = files.intended(&saved).unwrap_err().to_string();
+        assert!(error.contains("moved after an apply stopped"), "{error}");
+        files
+            .save_pending(&saved, current.clone(), Some(saved.clone()))
+            .unwrap();
+        assert_eq!(files.intended(&saved).unwrap(), saved);
+        files.save_pending(&saved, current.clone(), None).unwrap();
         let names = ["ssh", "lim", "dns", "web"];
         let moved = left
             .arranged(&before.families[0], &names, Path::new("user.rules"))
