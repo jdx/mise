@@ -32,6 +32,7 @@ PULLS = []
 API = "/api/v3/repos/acme/app/pulls"
 ISSUES = "/api/v3/repos/acme/app/issues/"
 GRAPHQL = "/api/graphql"
+COMPARE = "/api/v3/repos/acme/app/compare/"
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -109,6 +110,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     and base in (None, p["base"]["ref"])
                 ],
             )
+        if self.path.startswith(COMPARE):
+            # GitHub's status of the second commit against the first.
+            older, _, newer = self.path[len(COMPARE):].partition("...")
+            bare = f"{GIT_ROOT}/acme/app.git"
+            known = subprocess.run(["git", "-C", bare, "cat-file", "-e", f"{older}^{{commit}}"]).returncode == 0
+            if not known:
+                return self.send(404, {"message": "Not Found"})
+            if older == newer:
+                return self.send(200, {"status": "identical"})
+            ancestor = subprocess.run(["git", "-C", bare, "merge-base", "--is-ancestor", older, newer]).returncode == 0
+            return self.send(200, {"status": "ahead" if ancestor else "diverged"})
         if self.path.startswith(API + "/"):
             pull = PULLS[int(self.path.rsplit("/", 1)[1]) - 1]
             base = pull["base"]["ref"] if isinstance(pull["base"], dict) else pull["base"]
@@ -672,8 +684,9 @@ assert_contains "cat ../clean.out" "merged pull request"
 assert_contains "grep mergePullRequest \"$API_LOG\"" "\"head\": \"$(git -C "$REMOTE" rev-parse mise/upgrade-rebar)\""
 assert_contains "grep mergePullRequest \"$API_LOG\"" '"method": "MERGE"'
 
-# Turning automerge on later reaches a pull request that stays open with
-# nothing new to update.
+# Turning automerge on later doesn't reach a pull request that stays open with
+# nothing new to update: that run made no commit. The next one that pushes
+# mise's commit turns it on.
 rm "$REMOTE/../../clean"
 sed -i 's/^automerge = true/automerge = false/' mise.toml
 git commit -qam "no automerge"
@@ -685,6 +698,8 @@ git commit -qam "automerge again"
 git push -q -f "$REMOTE" HEAD:main
 out=$(AUTOMERGE_RUN=0 mise upgrade --pr --group rebar 2>&1)
 assert_contains "echo '$out'" "stays open"
+assert "grep -c enablePullRequestAutoMerge \"$API_LOG\"" "$enabled"
+AUTOMERGE_RUN=7 mise upgrade --pr --group rebar >/dev/null
 assert "grep -c enablePullRequestAutoMerge \"$API_LOG\"" "$((enabled + 1))"
 
 # A checkout behind the base adds no commits of its own, so auto-merge

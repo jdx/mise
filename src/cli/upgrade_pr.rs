@@ -1162,15 +1162,9 @@ where
                     "{} still has updates that are not on {}, so its pull request stays open",
                     target.branch, target.base
                 );
-                // automerge may have been turned on since it was opened.
-                if opts.automerge
-                    && let Some(pull) = repo
-                        .open_pull(&target.branch, &target.base)
-                        .await?
-                        .filter(PullRequest::is_mise)
-                {
-                    auto_merge(repo, &pull, tip).await;
-                }
+                // Auto-merge isn't turned on here: this run made no commit,
+                // and the tip's trailers don't show who pushed it. The next
+                // run that pushes mise's commit turns it on.
             }
             let pull = match close {
                 true => repo
@@ -1441,22 +1435,25 @@ where
     // checkout is the base's tip or behind it, the push carries its other
     // commits, so it goes off first; `auto_merge` turns it on again for
     // mise's commit alone. A failure here stops the push rather than leave
-    // it on. A base that can't be read counts as one the checkout is ahead of.
-    let only_mise = match git.remote_tip(repo, &target.base)? {
-        Some(base) if base == start.head.commit => true,
-        Some(base) => git
-            .fetch_tip(repo, &target.base, &base)
-            .and_then(|base| git.is_ancestor(&start.head.commit, &base))
-            .unwrap_or(false),
-        None => false,
-    };
-    if !only_mise
-        && let Some(open) = repo
-            .open_pull(&target.branch, &target.base)
-            .await?
-            .filter(PullRequest::is_mise)
+    // it on. GitHub answers whether the checkout is behind, since a shallow
+    // clone's history may not reach it; a base or commit it can't compare
+    // counts as one the checkout is ahead of.
+    if let Some(open) = repo
+        .open_pull(&target.branch, &target.base)
+        .await?
+        .filter(|pull| pull.is_mise() && pull.merges_automatically())
     {
-        repo.disable_auto_merge(&open).await?;
+        let behind = match git.remote_tip(repo, &target.base)? {
+            Some(base) if base == start.head.commit => true,
+            Some(base) => repo
+                .contains(&base, &start.head.commit)
+                .await
+                .unwrap_or(false),
+            None => false,
+        };
+        if !behind {
+            repo.disable_auto_merge(&open).await?;
+        }
     }
     git.push(repo, &commit, &target.branch, tip.as_deref())?;
     let pull = repo
@@ -2520,6 +2517,18 @@ impl GithubRepo {
         Ok(open.into_iter().next())
     }
 
+    /// Whether `commit` is `base` or one of its ancestors, as GitHub sees
+    /// them. GitHub can't compare a commit it doesn't have.
+    async fn contains(&self, base: &str, commit: &str) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct Comparison {
+            status: String,
+        }
+        let url = self.url(&format!("compare/{commit}...{base}"))?;
+        let comparison: Comparison = self.request(Method::GET, url, None).await?;
+        Ok(matches!(comparison.status.as_str(), "ahead" | "identical"))
+    }
+
     /// How many commits pull request `number` has.
     async fn commit_count(&self, number: u64) -> Result<u64> {
         #[derive(Deserialize)]
@@ -3015,18 +3024,6 @@ impl GitRepo {
         let mut ids = first.split_whitespace();
         let tree = ids.next().unwrap_or_default();
         Ok(ids.count() == 1 && has_trailers(message, branch, tree))
-    }
-
-    /// Whether `commit` is `base` or one of its ancestors.
-    fn is_ancestor(&self, commit: &str, base: &str) -> Result<bool> {
-        let mut cmd = self.cmd();
-        cmd.args(["merge-base", "--is-ancestor", commit, base]);
-        let shown = format!("{cmd:?}");
-        match cmd.output()?.status.code() {
-            Some(0) => Ok(true),
-            Some(1) => Ok(false),
-            _ => bail!("{shown} failed"),
-        }
     }
 
     /// Whether `files`, which mise's commit `tip` changed, are already the
