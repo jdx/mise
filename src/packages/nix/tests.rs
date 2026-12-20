@@ -1,7 +1,7 @@
 use super::*;
 use base64::{Engine, prelude::BASE64_STANDARD};
 use ed25519_dalek::{Signer, SigningKey};
-use mise_pkg::nix::{
+use jdix_lib::nix::{
     Client, Object,
     gc::{Entry, Inventory, Reason, Registry, RootKind},
 };
@@ -136,7 +136,7 @@ impl SignedGroup {
         fs::create_dir(&tool)?;
         fs::write(tool.join(".owner"), "tool slot")?;
         assert!(!group_id(&tool, parent));
-        let second = mise_pkg::narinfo_path(&self.group.outputs[1].store_path).unwrap();
+        let second = jdix_lib::narinfo_path(&self.group.outputs[1].store_path).unwrap();
         let failed = materialize(
             parent,
             &parent.join("store"),
@@ -222,7 +222,7 @@ fn signed_cache(group: &NixGroup) -> Result<(Client, BTreeMap<String, Vec<u8>>)>
         let info = format!(
             "StorePath: {store}\nURL: {url}\nCompression: none\nFileHash: {hash}\nFileSize: {size}\nNarHash: {hash}\nNarSize: {size}\nReferences: \nSig: fixture:{sig}\n"
         );
-        cache.insert(mise_pkg::narinfo_path(store).unwrap(), info.into_bytes());
+        cache.insert(jdix_lib::narinfo_path(store).unwrap(), info.into_bytes());
         cache.insert(url, nar);
     }
     Ok((client, cache))

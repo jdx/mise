@@ -5,8 +5,8 @@ use super::project::Project;
 use super::runtime::{self, Runtime};
 use super::{Config, Settings, SettingsExt, Target, evaluate};
 use eyre::{Result, WrapErr, ensure};
-use mise_pkg::nix::Client;
-use mise_pkg_nix_build::{DevShellReceipt, LocalFlake, ResolvedInstallable, check_sandbox};
+use jdix_lib::nix::Client;
+use jdix_nix_build::{DevShellReceipt, LocalFlake, ResolvedInstallable, check_sandbox};
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::ExitStatus;
@@ -83,8 +83,8 @@ struct Session<'a> {
     options: DevelopOptions,
 }
 
-fn check_snapshot_size(source: &mise_pkg_store::source::LargeSource<'_>) -> Result<()> {
-    let limit = mise_pkg_nix_build::DevShellPlan::MAX_SNAPSHOT_ENTRIES;
+fn check_snapshot_size(source: &jdix_store::source::LargeSource<'_>) -> Result<()> {
+    let limit = jdix_nix_build::DevShellPlan::MAX_SNAPSHOT_ENTRIES;
     // The archive starts with the root directory. Only its contents are copied.
     let mut copied = source.entries().skip(1);
     ensure!(
@@ -115,7 +115,7 @@ impl Session<'_> {
             ensure!(
                 source.entries().any(|(path, entry)| {
                     path == relative.as_os_str().as_encoded_bytes()
-                        && matches!(entry, mise_pkg_store::source::Entry::Directory)
+                        && matches!(entry, jdix_store::source::Entry::Directory)
                 }),
                 "working directory is missing from the flake snapshot. Run from a directory included in the flake source"
             );

@@ -1,8 +1,8 @@
 use super::*;
 use base64::prelude::*;
 use ed25519_dalek::{Signer, SigningKey};
-use mise_pkg_nix_build::Installable;
-use mise_pkg_store::source::nar_from_files;
+use jdix_nix_build::Installable;
+use jdix_store::source::nar_from_files;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
@@ -11,9 +11,9 @@ use std::process::Command;
 
 #[test]
 fn snapshot_limit_excludes_only_the_root() -> Result<()> {
-    use mise_pkg_store::source::{LargeSource, nar_hash};
+    use jdix_store::source::{LargeSource, nar_hash};
 
-    let limit = mise_pkg_nix_build::DevShellPlan::MAX_SNAPSHOT_ENTRIES;
+    let limit = jdix_nix_build::DevShellPlan::MAX_SNAPSHOT_ENTRIES;
     let files: Vec<_> = (0..limit).map(|i| format!("dir/{i}")).collect();
     // The nested directory counts as one entry.
     for count in [limit - 1, limit] {
@@ -64,7 +64,7 @@ fn sign(
     let info = format!(
         "StorePath: {path}\nURL: {url}\nCompression: none\nFileHash: {hash}\nFileSize: {size}\nNarHash: {hash}\nNarSize: {size}\nReferences: {name}\nSig: fixture:{sig}\n"
     );
-    files.insert(mise_pkg::narinfo_path(path).unwrap(), info.into_bytes());
+    files.insert(jdix_lib::narinfo_path(path).unwrap(), info.into_bytes());
     files.insert(url, nar);
 }
 
@@ -270,7 +270,7 @@ exit "$4"
             .to_string()
             .contains("missing from the flake snapshot")
     );
-    let limit = mise_pkg_nix_build::DevShellPlan::MAX_SNAPSHOT_ENTRIES;
+    let limit = jdix_nix_build::DevShellPlan::MAX_SNAPSHOT_ENTRIES;
     for i in 0..=limit {
         fs::write(missing.join(i.to_string()), "")?;
     }

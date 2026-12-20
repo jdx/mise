@@ -1,5 +1,5 @@
 use super::*;
-use mise_pkg_nix_build::{Installable, LocalFlake};
+use jdix_nix_build::{Installable, LocalFlake};
 use std::fs;
 
 fn no_fetch(key: &str) -> io::Result<io::Empty> {
