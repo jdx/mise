@@ -1437,6 +1437,18 @@ where
             );
         }
     }
+    // Auto-merge turned on earlier merges whatever is pushed. Unless the
+    // checkout is the base's tip, the push may carry its other commits, so
+    // it goes off first; `auto_merge` turns it on again for mise's commit
+    // alone. A failure here stops the push rather than leave it on.
+    if git.remote_tip(repo, &target.base)?.as_deref() != Some(start.head.commit.as_str())
+        && let Some(open) = repo
+            .open_pull(&target.branch, &target.base)
+            .await?
+            .filter(PullRequest::is_mise)
+    {
+        repo.disable_auto_merge(&open).await?;
+    }
     git.push(repo, &commit, &target.branch, tip.as_deref())?;
     let pull = repo
         .open_or_update(&target.branch, &target.base, &title, &body, opts.rebase)
@@ -1463,12 +1475,20 @@ async fn auto_merge(repo: &GithubRepo, pull: &PullRequest, head: &str) {
                 "pull request #{} has commits besides mise's, so it is left for review rather than merged automatically",
                 pull.number
             );
-            repo.disable_auto_merge(pull).await;
+            if let Err(err) = repo.disable_auto_merge(pull).await {
+                warn!("{err:#}");
+            }
         }
-        Err(err) => warn!(
-            "could not turn on auto-merge for pull request #{}: {err:#}",
-            pull.number
-        ),
+        Err(err) => {
+            warn!(
+                "could not turn on auto-merge for pull request #{}: {err:#}",
+                pull.number
+            );
+            // Without the count, auto-merge left on could merge others' commits.
+            if let Err(err) = repo.disable_auto_merge(pull).await {
+                warn!("{err:#}");
+            }
+        }
     }
 }
 
@@ -2436,30 +2456,22 @@ impl GithubRepo {
 
     /// Turns off auto-merge for `pull`, if it is on. Only warns when it
     /// cannot.
-    async fn disable_auto_merge(&self, pull: &PullRequest) {
+    async fn disable_auto_merge(&self, pull: &PullRequest) -> Result<()> {
         if !pull.merges_automatically() {
-            return;
+            return Ok(());
         }
-        let Some(id) = pull.node_id.as_deref() else {
-            warn!(
-                "could not turn off auto-merge for pull request #{}: GitHub named no node id for it",
-                pull.number
-            );
-            return;
-        };
-        match self
-            .graphql(
-                "mutation($id: ID!) { disablePullRequestAutoMerge(input: { pullRequestId: $id }) { clientMutationId } }",
-                json!({ "id": id }),
-            )
-            .await
-        {
-            Ok(_) => info!("turned off auto-merge for pull request #{}", pull.number),
-            Err(err) => warn!(
-                "could not turn off auto-merge for pull request #{}: {err:#}",
-                pull.number
-            ),
-        }
+        let id = pull
+            .node_id
+            .as_deref()
+            .ok_or_else(|| eyre!("GitHub named no node id for pull request #{}", pull.number))?;
+        self.graphql(
+            "mutation($id: ID!) { disablePullRequestAutoMerge(input: { pullRequestId: $id }) { clientMutationId } }",
+            json!({ "id": id }),
+        )
+        .await
+        .wrap_err_with(|| format!("turning off auto-merge for pull request #{}", pull.number))?;
+        info!("turned off auto-merge for pull request #{}", pull.number);
+        Ok(())
     }
 
     /// The first of squash, merge commit and rebase that the repository
