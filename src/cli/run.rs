@@ -1946,6 +1946,9 @@ impl Run {
             self.flake.prepare(&config).await?
         };
         if let Some(layer) = &_flake {
+            // Tasks inherit the inputs' lock too, so the inputs stay in
+            // place for any task that outlives mise.
+            layer.share_with_children()?;
             crate::cli::flake_args::apply(layer, &mut ts);
             self.context_builder.flake = Some(crate::cli::flake_args::env(layer));
             #[cfg(nix_store)]

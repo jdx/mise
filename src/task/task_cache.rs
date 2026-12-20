@@ -105,6 +105,10 @@ struct CacheKeyMaterial<'a> {
     command_inputs: Vec<CommandInput>,
     vars: BTreeMap<String, String>,
     tools: Vec<String>,
+    /// The flake development shell `--flake` put above the tools, by its
+    /// derivation, and whether its hook ran. Absent without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flake: Option<String>,
     os: &'static str,
     arch: &'static str,
     /// Present when the task ran in the sandbox `cache.sandbox` derives, so
@@ -404,6 +408,10 @@ impl TaskArtifactCacheBuilder {
             command_inputs,
             vars,
             tools,
+            flake: toolset
+                .flake
+                .as_ref()
+                .map(|flake| format!("{} hook:{}", flake.shell, flake.trusted)),
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
             sandbox,

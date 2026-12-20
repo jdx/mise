@@ -624,6 +624,12 @@ impl TaskContextBuilder {
             );
         }
 
+        // An explicit flake shell is the top layer, over the hierarchy's env too, so the
+        // task's templates read its values here, as they do for a task in this project.
+        if let Some(layer) = &ts.flake {
+            layer.apply_variables(&mut env, &mut env_remove)?;
+        }
+
         // The task's own vars apply to its env, not to the config-level env above.
         // Its vars read `{{ env.X }}` from the env the config above resolved for the task's
         // own hierarchy, as they do when `run` is rendered.

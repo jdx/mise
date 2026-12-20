@@ -257,6 +257,12 @@ impl Exec {
             "--hook cannot be combined with --secrets or --secrets-all: the flake shell's hook \
              would receive the command's secrets"
         );
+        // The sandbox does not grant the flake shell's inputs yet. Refused
+        // before the flake asks for trust or approval, or stages anything.
+        eyre::ensure!(
+            self.flake.selected().is_none() || !self.sandbox_config().is_active(),
+            "--flake cannot be combined with sandbox restrictions yet"
+        );
         // An explicit flake shell is the top layer of the environment.
         let layer = self.flake.prepare(&config).await?;
         if let Some(layer) = &layer {
@@ -345,6 +351,34 @@ impl Exec {
             None,
         )
         .await
+    }
+
+    /// The sandbox from settings and CLI flags, before the environment.
+    fn sandbox_config(&self) -> SandboxConfig {
+        SandboxConfig::from_settings_and_cli(
+            &Settings::get().sandbox,
+            self.deny_all,
+            SandboxConfig {
+                deny_read: self.deny_read,
+                deny_write: self.deny_write,
+                deny_net: self.deny_net,
+                deny_unix: self.deny_unix,
+                deny_env: self.deny_env,
+                deny_process: false,
+                deny_temp_write: false,
+                deny_temp_read: false,
+                allow_read: self.allow_read.clone(),
+                allow_write: self.allow_write.clone(),
+                allow_list_dirs: vec![],
+                allow_net: self.allow_net.clone(),
+                allow_connect_port: self.allow_connect_port.clone(),
+                allow_unix: self.allow_unix.clone(),
+                allow_env: self.allow_env.clone(),
+                pass_through_env: vec![],
+                cache_env: vec![],
+                symlinked_allow_paths: vec![],
+            },
+        )
     }
 
     pub(crate) async fn run_with_command_wrapper(
@@ -512,6 +546,11 @@ impl Exec {
         } else {
             crate::packages::activation::forward(&mut env, &env_remove);
         }
+        // An explicit flake shell is the top layer, above the package
+        // discovery paths composed just now too.
+        if let Some(layer) = &ts.flake {
+            layer.apply_variables(&mut env, &mut env_remove)?;
+        }
 
         // Ensure MISE_ENV is set in the spawned shell if it was specified via -E flag
         let child_mise_env = env::mise_env_for_child();
@@ -559,30 +598,7 @@ impl Exec {
         }
 
         // Build sandbox config from settings and CLI flags.
-        let mut sandbox = SandboxConfig::from_settings_and_cli(
-            &Settings::get().sandbox,
-            self.deny_all,
-            SandboxConfig {
-                deny_read: self.deny_read,
-                deny_write: self.deny_write,
-                deny_net: self.deny_net,
-                deny_unix: self.deny_unix,
-                deny_env: self.deny_env,
-                deny_process: false,
-                deny_temp_write: false,
-                deny_temp_read: false,
-                allow_read: self.allow_read,
-                allow_write: self.allow_write,
-                allow_list_dirs: vec![],
-                allow_net: self.allow_net,
-                allow_connect_port: self.allow_connect_port,
-                allow_unix: self.allow_unix,
-                allow_env: self.allow_env,
-                pass_through_env: vec![],
-                cache_env: vec![],
-                symlinked_allow_paths: vec![],
-            },
-        );
+        let mut sandbox = self.sandbox_config();
         // The sandbox does not grant the flake shell's inputs yet.
         eyre::ensure!(
             layer.is_none() || !sandbox.is_active(),
@@ -755,6 +771,10 @@ impl Exec {
             layer.share_with_children()?;
         }
         time!("exec");
+        let flake_paths = layer
+            .as_ref()
+            .map(|layer| flake_args::env(layer).path())
+            .unwrap_or_default();
         // shell_body_mode: true only for the `-c`/`--command` path, where
         // parse_command synthesized `shell + [flags.., body]`. A positional
         // command must not be reinterpreted as a shell body.
@@ -770,6 +790,7 @@ impl Exec {
                 configured_paths: &configured_paths,
                 skip_wrapper_dirs,
                 supervise: layer.is_some(),
+                flake_paths: &flake_paths,
             },
         )
         .await
@@ -1023,6 +1044,9 @@ pub(crate) struct ExecExtras<'a> {
     /// something the program needs for as long as it runs, such as a flake shell's inputs,
     /// which a program that closes its inherited descriptors would otherwise let go.
     pub supervise: bool,
+    /// An explicit flake shell's `PATH` entries, the top layer: the program is looked up in
+    /// them first, ahead of command wrappers, as the child's `PATH` has them.
+    pub flake_paths: &'a [std::path::PathBuf],
 }
 
 #[cfg(all(not(test), unix))]
@@ -1045,6 +1069,7 @@ where
         configured_paths,
         skip_wrapper_dirs,
         supervise,
+        flake_paths,
     } = *extras;
     // Capture the marker before deny-env removes variables from the process.
     // The lazy state must retain the dispatching shim for candidate filtering.
@@ -1103,6 +1128,8 @@ where
             // Each entry is sorted once: telling a wrapper or shims directory apart resolves
             // the entry, and asking again for each of the three lists did that five times.
             let shims = crate::file::ShimsDirs::current();
+            // An explicit flake shell's entries first, as the child's PATH has them.
+            let mut flake = vec![];
             let mut wrappers = vec![];
             // Mise-added paths first (preserving relative order)
             let mut mise_added = vec![];
@@ -1110,7 +1137,9 @@ where
             let mut original = vec![];
             let all_paths: Vec<_> = std::env::split_paths(&OsString::from(path_val)).collect();
             for p in &all_paths {
-                if crate::file::is_command_wrapper_dir(p) {
+                if flake_paths.contains(p) {
+                    flake.push(p);
+                } else if crate::file::is_command_wrapper_dir(p) {
                     if !skip_wrapper_dirs {
                         wrappers.push(p);
                     }
@@ -1123,8 +1152,9 @@ where
                 }
             }
             std::env::join_paths(
-                wrappers
+                flake
                     .iter()
+                    .chain(wrappers.iter())
                     .chain(mise_added.iter())
                     .chain(original.iter()),
             )
@@ -1285,6 +1315,7 @@ where
         configured_paths,
         skip_wrapper_dirs,
         supervise,
+        flake_paths: _,
     } = *extras;
     // No flake shell runs on Windows, so nothing is supervised.
     debug_assert!(!supervise);
@@ -1555,9 +1586,10 @@ where
         configured_paths,
         skip_wrapper_dirs,
         supervise,
+        flake_paths,
     } = *extras;
     trace!(
-        "exec extras: scrub {scrub_on_failure:?}, configured paths {configured_paths:?}, skip wrapper dirs {skip_wrapper_dirs}, supervise {supervise}"
+        "exec extras: scrub {scrub_on_failure:?}, configured paths {configured_paths:?}, skip wrapper dirs {skip_wrapper_dirs}, supervise {supervise}, flake paths {flake_paths:?}"
     );
     let mut cmd = cmd::cmd(program, args);
     for (k, v) in env.iter() {
