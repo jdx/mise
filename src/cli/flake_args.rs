@@ -125,15 +125,11 @@ pub(crate) async fn run_with_hook(
     env: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
 ) -> Result<()> {
     use mise_pkg_nix_build::{DevShellLaunch, DevShellProgram};
-    use std::os::unix::fs::PermissionsExt;
     let cwd = crate::dirs::CWD.clone().unwrap_or_default();
     // The shell's own bash comes first on its PATH.
     let bash = which::which_in("bash", env.get(std::ffi::OsStr::new("PATH")), &cwd)
         .unwrap_or_else(|_| "/bin/bash".into());
-    let runtime = tempfile::Builder::new()
-        .prefix("mise-flake-")
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()?;
+    let runtime = layer.launcher_dir()?;
     let mut env = env;
     let mut above = std::collections::BTreeMap::new();
     let marker = std::ffi::OsStr::new(crate::secrets::DENIED_MARKER);
