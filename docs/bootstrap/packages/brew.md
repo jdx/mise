@@ -156,8 +156,9 @@ error that names the feature.
 Reading a Ruby definition needs Ruby 3 or newer. mise uses the one on `PATH`,
 then one it installed, then one in the Homebrew prefix, such as the keg-only
 `ruby` formula. A Ruby in the prefix is used only when it and the directories
-leading to it belong to root or to you (to you as well, under `sudo mise`), so
-no other account can swap in a program for mise to run. If none of those is
+leading to it belong to root or to you (to you as well, under `sudo mise`) and
+no other user or group can write to them, so no other account can swap in a
+program for mise to run. If none of those is
 there, applying installs one through mise.
 A `--dry-run` installs nothing, so it warns about each formula it could not plan
 and plans the rest.
