@@ -6341,6 +6341,128 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4754a1731458af0443709c9667302793d3f63cc90ec4ba4c8259f2b9515478e5"
 
 [[package]]
+name = "jdix-brew"
+version = "0.0.3"
+source = "git+https://github.com/jdx/jdix?rev=4f3775f7f47a1a8f96865d41e085950533b97bfd#4f3775f7f47a1a8f96865d41e085950533b97bfd"
+dependencies = [
+ "flate2",
+ "hex",
+ "jdix-core",
+ "object 0.41.1",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+]
+
+[[package]]
+name = "jdix-conda"
+version = "0.0.3"
+source = "git+https://github.com/jdx/jdix?rev=4f3775f7f47a1a8f96865d41e085950533b97bfd#4f3775f7f47a1a8f96865d41e085950533b97bfd"
+dependencies = [
+ "bzip2",
+ "hex",
+ "jdix-core",
+ "rattler_conda_types",
+ "rattler_solve",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zip",
+ "zstd",
+]
+
+[[package]]
+name = "jdix-core"
+version = "0.0.3"
+source = "git+https://github.com/jdx/jdix?rev=4f3775f7f47a1a8f96865d41e085950533b97bfd#4f3775f7f47a1a8f96865d41e085950533b97bfd"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "jdix-env"
+version = "0.0.3"
+source = "git+https://github.com/jdx/jdix?rev=4f3775f7f47a1a8f96865d41e085950533b97bfd#4f3775f7f47a1a8f96865d41e085950533b97bfd"
+dependencies = [
+ "jdix-core",
+]
+
+[[package]]
+name = "jdix-index"
+version = "0.0.3"
+source = "git+https://github.com/jdx/jdix?rev=4f3775f7f47a1a8f96865d41e085950533b97bfd#4f3775f7f47a1a8f96865d41e085950533b97bfd"
+dependencies = [
+ "ed25519-dalek 3.0.0",
+ "hex",
+ "jdix-core",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "jdix-lib"
+version = "0.0.3"
+source = "git+https://github.com/jdx/jdix?rev=4f3775f7f47a1a8f96865d41e085950533b97bfd#4f3775f7f47a1a8f96865d41e085950533b97bfd"
+dependencies = [
+ "getrandom 0.4.4",
+ "jdix-brew",
+ "jdix-conda",
+ "jdix-core",
+ "jdix-env",
+ "jdix-index",
+ "jdix-relocate",
+ "jdix-store",
+ "rattler_conda_types",
+ "rustix 1.1.6",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "jdix-relocate"
+version = "0.0.3"
+source = "git+https://github.com/jdx/jdix?rev=4f3775f7f47a1a8f96865d41e085950533b97bfd#4f3775f7f47a1a8f96865d41e085950533b97bfd"
+dependencies = [
+ "data-encoding",
+ "exacl",
+ "jdix-core",
+ "memchr",
+ "object 0.41.1",
+ "rustix 1.1.6",
+ "sha2 0.11.3",
+ "tempfile",
+]
+
+[[package]]
+name = "jdix-store"
+version = "0.0.3"
+source = "git+https://github.com/jdx/jdix?rev=4f3775f7f47a1a8f96865d41e085950533b97bfd#4f3775f7f47a1a8f96865d41e085950533b97bfd"
+dependencies = [
+ "base64 0.23.1",
+ "ed25519-dalek 3.0.0",
+ "exacl",
+ "flate2",
+ "jdix-core",
+ "log",
+ "lzma-rust2 0.26.1",
+ "rustix 1.1.6",
+ "sha2 0.11.3",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zstd",
+]
+
+[[package]]
 name = "jdx-tar"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7179,6 +7301,7 @@ dependencies = [
  "indoc",
  "insta",
  "itertools 0.15.0",
+ "jdix-lib",
  "jdx-tar",
  "jiff 0.2.46",
  "jiff 1.1.1",
@@ -7195,7 +7318,6 @@ dependencies = [
  "mise-interactive-config",
  "mise-lsp",
  "mise-oci",
- "mise-pkg",
  "mise-settings",
  "mise-system",
  "mise-tls",
@@ -7475,127 +7597,6 @@ dependencies = [
  "tokio-util",
  "url",
  "walkdir 3.1.1",
- "zstd",
-]
-
-[[package]]
-name = "mise-pkg"
-version = "0.0.3"
-source = "git+https://github.com/jdx/mise-pkg?rev=1deed6f219e5ca466dd879f3a5aa1336fa9f05cd#1deed6f219e5ca466dd879f3a5aa1336fa9f05cd"
-dependencies = [
- "getrandom 0.4.4",
- "mise-pkg-brew",
- "mise-pkg-conda",
- "mise-pkg-core",
- "mise-pkg-env",
- "mise-pkg-index",
- "mise-pkg-relocate",
- "mise-pkg-store",
- "rattler_conda_types",
- "rustix 1.1.6",
- "serde",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "mise-pkg-brew"
-version = "0.0.3"
-source = "git+https://github.com/jdx/mise-pkg?rev=1deed6f219e5ca466dd879f3a5aa1336fa9f05cd#1deed6f219e5ca466dd879f3a5aa1336fa9f05cd"
-dependencies = [
- "flate2",
- "hex",
- "mise-pkg-core",
- "object 0.41.1",
- "rustix 1.1.6",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tar",
- "tempfile",
-]
-
-[[package]]
-name = "mise-pkg-conda"
-version = "0.0.3"
-source = "git+https://github.com/jdx/mise-pkg?rev=1deed6f219e5ca466dd879f3a5aa1336fa9f05cd#1deed6f219e5ca466dd879f3a5aa1336fa9f05cd"
-dependencies = [
- "bzip2",
- "hex",
- "mise-pkg-core",
- "rattler_conda_types",
- "rattler_solve",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tar",
- "tempfile",
- "thiserror 2.0.21",
- "zip",
- "zstd",
-]
-
-[[package]]
-name = "mise-pkg-core"
-version = "0.0.3"
-source = "git+https://github.com/jdx/mise-pkg?rev=1deed6f219e5ca466dd879f3a5aa1336fa9f05cd#1deed6f219e5ca466dd879f3a5aa1336fa9f05cd"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "mise-pkg-env"
-version = "0.0.3"
-source = "git+https://github.com/jdx/mise-pkg?rev=1deed6f219e5ca466dd879f3a5aa1336fa9f05cd#1deed6f219e5ca466dd879f3a5aa1336fa9f05cd"
-dependencies = [
- "mise-pkg-core",
-]
-
-[[package]]
-name = "mise-pkg-index"
-version = "0.0.3"
-source = "git+https://github.com/jdx/mise-pkg?rev=1deed6f219e5ca466dd879f3a5aa1336fa9f05cd#1deed6f219e5ca466dd879f3a5aa1336fa9f05cd"
-dependencies = [
- "ed25519-dalek 3.0.0",
- "hex",
- "mise-pkg-core",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "mise-pkg-relocate"
-version = "0.0.3"
-source = "git+https://github.com/jdx/mise-pkg?rev=1deed6f219e5ca466dd879f3a5aa1336fa9f05cd#1deed6f219e5ca466dd879f3a5aa1336fa9f05cd"
-dependencies = [
- "data-encoding",
- "exacl",
- "memchr",
- "object 0.41.1",
- "rustix 1.1.6",
- "sha2 0.11.3",
- "tempfile",
-]
-
-[[package]]
-name = "mise-pkg-store"
-version = "0.0.3"
-source = "git+https://github.com/jdx/mise-pkg?rev=1deed6f219e5ca466dd879f3a5aa1336fa9f05cd#1deed6f219e5ca466dd879f3a5aa1336fa9f05cd"
-dependencies = [
- "base64 0.23.1",
- "ed25519-dalek 3.0.0",
- "exacl",
- "flate2",
- "log",
- "lzma-rust2 0.26.1",
- "mise-pkg-core",
- "rustix 1.1.6",
- "sha2 0.11.3",
- "tar",
- "tempfile",
- "thiserror 2.0.21",
  "zstd",
 ]
 

@@ -5,7 +5,7 @@
 use super::CACHE;
 use crate::lockfile::PlatformInfo;
 use eyre::{Result, WrapErr, ensure, eyre};
-use mise_pkg::nix::catalog::{self, Index, Shard};
+use jdix_lib::nix::catalog::{self, Index, Shard};
 use once_cell::sync::OnceCell;
 use rust_embed::Embed;
 use std::collections::BTreeMap;
@@ -83,7 +83,7 @@ impl Output {
             "out"
         };
         let pin = catalog::select(shard, name, system, name, [version], output)?;
-        let key = mise_pkg::narinfo_path(&pin.record().resolution.store_path)
+        let key = jdix_lib::narinfo_path(&pin.record().resolution.store_path)
             .ok_or_else(|| eyre!("invalid Nix output path for {name}"))?;
         Ok(Self { pin, key, platform })
     }
