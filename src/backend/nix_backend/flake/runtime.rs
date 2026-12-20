@@ -74,7 +74,7 @@ pub(super) fn download(url: &str) -> io::Result<Box<dyn Read>> {
 
 /// Say what a local plan downloads and builds before anything runs, so a
 /// long build is no surprise.
-pub(super) fn announce(plan: &mise_pkg_nix_build::ClosurePlan) {
+pub(super) fn announce(plan: &jdix_nix_build::ClosurePlan) {
     let (fetches, builds) = (plan.fetches(), plan.builds());
     if fetches.is_empty() && builds.is_empty() {
         return;

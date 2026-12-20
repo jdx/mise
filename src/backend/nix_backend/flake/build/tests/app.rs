@@ -1,6 +1,6 @@
 use super::*;
-use mise_pkg_nix_build::AppProgram;
-use mise_pkg_store::source::nar_from_files;
+use jdix_nix_build::AppProgram;
+use jdix_store::source::nar_from_files;
 use std::process::Command;
 
 const FLAKE: &str = r#"{
@@ -57,7 +57,7 @@ fn local_app_selects_the_executable_output_and_replays_privately() -> Result<()>
         trees: None,
         fetched: crate::backend::nix_backend::flake::fetches::none(),
     };
-    let path = mise_pkg::narinfo_path(app.store_path()).unwrap();
+    let path = jdix_lib::narinfo_path(app.store_path()).unwrap();
     let fetch = |key: &str| {
         if key == path {
             return Err(miss(key).unwrap_err());

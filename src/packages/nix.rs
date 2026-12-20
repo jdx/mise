@@ -10,8 +10,8 @@ use crate::backend::{
 };
 use crate::{file, hash};
 use eyre::{Result, WrapErr, ensure, eyre};
-use mise_pkg::nix::nixpkgs::{self, LargeSource, Output};
-use mise_pkg_core::{PackageEnvironment, PackageRequest};
+use jdix_core::{PackageEnvironment, PackageRequest};
+use jdix_lib::nix::nixpkgs::{self, LargeSource, Output};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -291,7 +291,7 @@ fn discover(root: &Path, count: usize) -> Result<PackageEnvironment> {
             selected.push(&objects[0]);
         }
     }
-    let env = mise_pkg_env::from_closure_roots(&selected, closure)?;
+    let env = jdix_env::from_closure_roots(&selected, closure)?;
     // Find modules such as FindZLIB also need split headers and library
     // outputs without a CMake config. Discovery above checked directory links.
     let cmake_prefixes = selected
@@ -307,7 +307,7 @@ fn discover(root: &Path, count: usize) -> Result<PackageEnvironment> {
     // Group installs write .pc files with runtime library paths here. It
     // exists only when the group has .pc files. Groups installed before
     // the overlay keep the outputs' own directories until reinstalled.
-    let overlay = root.join(mise_pkg::group::NIX_PKG_CONFIG_DIR);
+    let overlay = root.join(jdix_lib::group::NIX_PKG_CONFIG_DIR);
     let pkg_config_dirs = if overlay.is_dir() {
         vec![overlay]
     } else {
@@ -385,8 +385,8 @@ fn check_requests(group: &NixGroup, requests: &[PackageRequest]) -> Result<()> {
                     && record.version == out.version
                     && record.drv_path == out.drv_path
                     && record.drv_path.ends_with(".drv")
-                    && mise_pkg::narinfo_path(&record.drv_path).is_some()
-                    && mise_pkg::narinfo_path(&record.store_path).is_some()
+                    && jdix_lib::narinfo_path(&record.drv_path).is_some()
+                    && jdix_lib::narinfo_path(&record.store_path).is_some()
                     && paths.insert(&record.store_path),
                 "invalid locked output for nix:{attr}"
             );
@@ -404,8 +404,8 @@ pub(super) fn develop(
     parent: &Path,
     group: &NixGroup,
     requests: &[PackageRequest],
-    client: &mise_pkg::nix::Client,
-) -> Result<mise_pkg_nix_build::DevShellLibraries> {
+    client: &jdix_lib::nix::Client,
+) -> Result<jdix_nix_build::DevShellLibraries> {
     check_requests(group, requests)?;
     let (receipt, meta) = read_receipt(parent, group)?
         .ok_or_else(|| eyre!("missing installed Nix packages. Run `mise install`"))?;
@@ -441,7 +441,7 @@ pub(super) fn develop(
         .map(|out| out.store_path.as_str())
         .collect();
     let verified = crate::backend::nix_backend::gc::replay_group(&prefix, &roots, client)?;
-    Ok(mise_pkg_nix_build::DevShellLibraries::from_store(
+    Ok(jdix_nix_build::DevShellLibraries::from_store(
         verified, lease,
     )?)
 }
@@ -466,7 +466,7 @@ pub(super) fn install(group: &NixGroup, outputs: &[Output]) -> Result<()> {
             &root.store(),
             group,
             outputs,
-            &mise_pkg::nix::Client::default(),
+            &jdix_lib::nix::Client::default(),
             |key| {
                 let client = match cache.as_ref() {
                     Some(client) => client,

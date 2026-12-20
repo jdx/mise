@@ -7,7 +7,7 @@ use super::{
 use crate::backend::nix_backend::gc;
 use crate::dirs;
 use eyre::{Result, ensure};
-use mise_pkg::nix::Client;
+use jdix_lib::nix::Client;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};

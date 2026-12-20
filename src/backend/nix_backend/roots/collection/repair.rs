@@ -6,7 +6,7 @@ use crate::backend::nix_backend::{NixRoot, gc};
 use crate::config::Settings;
 use crate::dirs;
 use eyre::{Result, bail, ensure, eyre};
-use mise_pkg::nix::Client;
+use jdix_lib::nix::Client;
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io;

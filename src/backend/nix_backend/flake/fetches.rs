@@ -9,7 +9,7 @@ use super::super::install;
 use super::cache::Cache;
 use super::inputs;
 use hyper_util::client::proxy::matcher::{Intercept, Matcher};
-use mise_pkg_nix_build::{LockedFetchPolicy, LockedFetches, Request};
+use jdix_nix_build::{LockedFetchPolicy, LockedFetches, Request};
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};

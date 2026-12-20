@@ -3,7 +3,7 @@
 use super::super::super::gc;
 use super::{present, private};
 use eyre::{Result, ensure, eyre};
-use mise_pkg::nix::{Client, Object};
+use jdix_lib::nix::{Client, Object};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;

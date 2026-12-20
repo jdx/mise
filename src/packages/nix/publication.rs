@@ -8,7 +8,7 @@ use super::{
 use crate::config::settings::SettingsExt;
 use crate::{backend::nix_backend::gc, file, lock_file::LockFile};
 use eyre::{Result, WrapErr, ensure, eyre};
-use mise_pkg::nix::nixpkgs::{self, Output};
+use jdix_lib::nix::nixpkgs::{self, Output};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 pub(super) fn recover_group(
     parent: &Path,
     group: &NixGroup,
-    client: &mise_pkg::nix::Client,
+    client: &jdix_lib::nix::Client,
     receipt: &Path,
     journal: &Path,
     rollback: Option<(&Path, &File)>,
@@ -238,7 +238,7 @@ pub(super) fn materialize<R: Read>(
     store: &Path,
     group: &NixGroup,
     outputs: &[Output],
-    client: &mise_pkg::nix::Client,
+    client: &jdix_lib::nix::Client,
     mut fetch: impl FnMut(&str) -> io::Result<R>,
 ) -> Result<()> {
     ensure!(
@@ -298,7 +298,7 @@ pub(super) fn materialize<R: Read>(
             root.path().join(".mise-package"),
             receipt_path.as_os_str().as_encoded_bytes(),
         )?;
-        let mise_pkg::group::Local::Nix(reports) = installed.local else {
+        let jdix_lib::group::Local::Nix(reports) = installed.local else {
             eyre::bail!("expected Nix installation reports");
         };
         let objects = reports
