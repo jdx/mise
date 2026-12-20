@@ -2781,13 +2781,13 @@
               "description": "Build Nix flake outputs and dev shell inputs that the signed cache lacks.",
               "type": "boolean"
             },
+            "prefer": {
+              "description": "Prefer the experimental Nix backend for registry tools that offer it on this platform.",
+              "type": "boolean"
+            },
             "system_store": {
               "default": false,
               "description": "Use a /nix/store set up for you with `mise nix store setup`, with no relocation.",
-              "type": "boolean"
-            },
-            "prefer": {
-              "description": "Prefer the experimental Nix backend for registry tools that offer it on this platform.",
               "type": "boolean"
             }
           }
