@@ -181,6 +181,7 @@ With fixups on the branch:
 
 - A run whose update is the same as the one mise's commit makes (the same
   files with the same contents) leaves the branch, fixups included, as it is.
+  A group's `verify` task still runs first, and has to pass.
 - A run with a new update, or whose base changed a file that mise's commit or
   a fixup changed, rebuilds the branch from the base without the fixups. The job then has to
   push its fix again, as it would after Renovate rebases.

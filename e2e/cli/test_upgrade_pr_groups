@@ -108,6 +108,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     and base in (None, p["base"]["ref"])
                 ],
             )
+        if self.path.startswith(API + "/") and self.path.partition("?")[0].endswith("/commits"):
+            pull = PULLS[int(self.path.partition("?")[0].split("/")[-2]) - 1]
+            base = pull["base"]["ref"] if isinstance(pull["base"], dict) else pull["base"]
+            shas = subprocess.run(
+                ["git", "-C", f"{GIT_ROOT}/acme/app.git", "rev-list", f"refs/heads/{base}..refs/heads/{pull['head']}"],
+                capture_output=True, text=True,
+            ).stdout.split()
+            return self.send(200, [{"sha": sha} for sha in shas])
         if self.path.startswith(API + "/"):
             pull = PULLS[int(self.path.rsplit("/", 1)[1]) - 1]
             base = pull["base"]["ref"] if isinstance(pull["base"], dict) else pull["base"]
@@ -595,11 +603,15 @@ cat >mise.toml <<'TOML'
 files = ["fix.lock"]
 run = 'echo "${FIX_TO:-v2}" >fix.lock'
 
+[tasks.fixcheck]
+run = '[ -z "$FAIL_FIXCHECK" ]'
+
 [upgrade_prs]
 fixup_authors = ["Fixer@Example.com"]
 
 [upgrade_prs.groups.fix]
 fixdep = ["*"]
+verify = "fixcheck"
 TOML
 echo v1 >fix.lock
 git add -A
@@ -618,6 +630,9 @@ push_fixup test@test.com fixed.txt "$(printf 'Relock\n\nMise-Upgrade-Fixup: mise
 fixed_tip=$(git -C "$REMOTE" rev-parse mise/upgrade-fix)
 # Nothing new: the branch keeps its fixup, and the pull request is untouched.
 assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --group fix 2>&1" "mise/upgrade-fix already has this update, with 1 fixup commit on top"
+assert "git -C \"$REMOTE\" rev-parse mise/upgrade-fix" "$fixed_tip"
+# The group's verify task still has to pass.
+assert_fail_contains "FAIL_FIXCHECK=1 mise upgrade --pr --group fix 2>&1" "failed, so no pull request was opened"
 assert "git -C \"$REMOTE\" rev-parse mise/upgrade-fix" "$fixed_tip"
 # So does a pull request whose description someone rewrote without mise's
 # marker.

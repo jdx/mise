@@ -107,6 +107,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 p for p in PULLS
                 if p["state"] == "open" and p["head"] == head and base in (None, p["base"])
             ])
+        if self.path.startswith(API + "/") and self.path.partition("?")[0].endswith("/commits"):
+            pull = PULLS[int(self.path.partition("?")[0].split("/")[-2]) - 1]
+            base = pull["base"]["ref"] if isinstance(pull["base"], dict) else pull["base"]
+            shas = subprocess.run(
+                ["git", "-C", f"{GIT_ROOT}/acme/app.git", "rev-list", f"refs/heads/{base}..refs/heads/{pull['head']}"],
+                capture_output=True, text=True,
+            ).stdout.split()
+            return self.send(200, [{"sha": sha} for sha in shas])
         if self.path.startswith(API + "/"):
             pull = PULLS[int(self.path.rsplit("/", 1)[1]) - 1]
             base = pull["base"]["ref"] if isinstance(pull["base"], dict) else pull["base"]

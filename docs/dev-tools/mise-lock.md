@@ -632,7 +632,8 @@ mise upgrade --pr --dry-run --json
   breaking update (or, for a split with none, every update it makes) in the
   same run, from and to the same versions; its files need not match the base.
   [Fixups](/dev-tools/upgrade-prs.html#let-a-ci-job-fix-a-pull-request) on top
-  of mise's commit do not keep it open. An
+  of mise's commit keep it open until their files are on the base, since the
+  other pull request does not carry them. An
   update the release age holds back, or that went to another group, stays open
   until it lands, even next to a smaller update of the same package. A branch
   whose commit mise made for another group is left alone, and a group takes

@@ -1044,6 +1044,14 @@ where
         }
         None => (vec![], vec![]),
     };
+    // Whether the base still has every file a commit on the branch changed as
+    // mise's commit started from, read before the upgrade too.
+    let inputs_unchanged = match &own {
+        Some(own) if !own.fixups.is_empty() => {
+            git.same_files(&tip_files, &format!("{}^", own.commit), &start.head.commit)?
+        }
+        _ => false,
+    };
     run.await?;
     // A project manifest can itself be a mise config (for example, a
     // custom pyproject.toml). Keep the tool bump but reject subsequent
@@ -1177,8 +1185,14 @@ where
             };
             // With fixups, their files have to be on the base too.
             let landed = !base.is_empty() && git.same_files(&tip_files, tip, &base)?;
-            let close = landed || retire;
-            if !close {
+            // Fixups another pull request does not carry stay until they land.
+            let close = landed || (retire && fixups == 0);
+            if retire && !landed && fixups > 0 {
+                info!(
+                    "{} has fixup commits that are not on {}, so its pull request stays open",
+                    target.branch, target.base
+                );
+            } else if !close {
                 info!(
                     "{} still has updates that are not on {}, so its pull request stays open",
                     target.branch, target.base
@@ -1191,23 +1205,25 @@ where
                     .filter(PullRequest::is_mise),
                 false => None,
             };
-            // More than mise's commit and its fixups means the pull request
+            // A commit besides mise's and its fixups means the pull request
             // also carries commits from the checkout it was made in that the
-            // base lacks. Those the base already has are not counted.
-            let ours = match (&own, &pull) {
-                (Some(own), Some(_)) => {
-                    let mut ours = 0;
-                    for commit in std::iter::once(&own.commit).chain(&own.fixups) {
-                        if !git.is_ancestor(commit, &base)? {
-                            ours += 1;
-                        }
-                    }
-                    ours
-                }
-                _ => 1,
+            // base lacks. GitHub lists the ones the base lacks, which a
+            // shallow checkout cannot tell.
+            let ours: HashSet<&str> = match &own {
+                Some(own) => std::iter::once(&own.commit)
+                    .chain(&own.fixups)
+                    .map(String::as_str)
+                    .collect(),
+                None => HashSet::from([tip.as_str()]),
             };
             let pull = match pull {
-                Some(pull) if repo.commit_count(pull.number).await? != ours => {
+                Some(pull)
+                    if !repo
+                        .pull_commits(pull.number)
+                        .await?
+                        .iter()
+                        .all(|sha| ours.contains(sha.as_str())) =>
+                {
                     info!(
                         "pull request #{} has commits besides mise's and its fixups that are not on {}, so it stays open",
                         pull.number, target.base
@@ -1344,36 +1360,6 @@ where
         }
     }
 
-    // Fixups stay while the update is the one mise's commit already makes:
-    // the same files, with the same contents, from a base that has not
-    // changed any file a commit on the branch changed. A new update, or a
-    // base that changed one of those files, rebuilds the branch without them,
-    // and so does a ticked rebase box. So does a branch with no open pull
-    // request, which gets a new one; any open one keeps them, whoever wrote
-    // its description.
-    if let Some(own) = own.as_ref().filter(|own| !own.fixups.is_empty())
-        && opts.rebase.is_none()
-        && files.iter().map(PathBuf::as_path).collect::<BTreeSet<_>>()
-            == own_files.iter().map(Path::new).collect::<BTreeSet<_>>()
-        && git.same_files(&own_files, &commit, &own.commit)?
-        && git.same_files(&tip_files, &format!("{}^", own.commit), &start.head.commit)?
-        && let Some(pull) = repo.open_pull(&target.branch, &target.base).await?
-    {
-        info!(
-            "{} already has this update, with {} fixup commit{} on top, so it was left as it is",
-            target.branch,
-            own.fixups.len(),
-            if own.fixups.len() == 1 { "" } else { "s" }
-        );
-        return Ok(Some(pull));
-    }
-    if fixups > 0 {
-        info!(
-            "replacing the fixup commits on {} with the new update",
-            target.branch
-        );
-    }
-
     if let Some(task) = &opts.verify {
         info!("verifying the upgrade with `mise run {task}`");
         let committed = files
@@ -1470,6 +1456,38 @@ where
             );
         }
         Config::reset().await?;
+    }
+
+    // Fixups stay while the update is the one mise's commit already makes,
+    // and passed verification as one would be published: the same files,
+    // with the same contents, from a base that has not changed any file a
+    // commit on the branch changed. A new update, or a base that changed one
+    // of those files, rebuilds the branch without them, and so does a ticked
+    // rebase box. So does a branch with no open pull request, which gets a
+    // new one; any open one keeps them, whoever wrote its description, as
+    // long as the branch is still where this run read it.
+    if let Some(own) = own.as_ref().filter(|own| !own.fixups.is_empty())
+        && opts.rebase.is_none()
+        && inputs_unchanged
+        && files.iter().map(PathBuf::as_path).collect::<BTreeSet<_>>()
+            == own_files.iter().map(Path::new).collect::<BTreeSet<_>>()
+        && git.same_files(&own_files, &commit, &own.commit)?
+        && let Some(pull) = repo.open_pull(&target.branch, &target.base).await?
+        && git.remote_tip(repo, &target.branch)? == tip
+    {
+        info!(
+            "{} already has this update, with {} fixup commit{} on top, so it was left as it is",
+            target.branch,
+            own.fixups.len(),
+            if own.fixups.len() == 1 { "" } else { "s" }
+        );
+        return Ok(Some(pull));
+    }
+    if fixups > 0 {
+        info!(
+            "replacing the fixup commits on {} with the new update",
+            target.branch
+        );
     }
 
     repo.check_base(&target.branch, &target.base).await?;
@@ -2335,15 +2353,17 @@ impl GithubRepo {
         Ok(open.into_iter().next())
     }
 
-    /// How many commits pull request `number` has.
-    async fn commit_count(&self, number: u64) -> Result<u64> {
+    /// The commits of pull request `number` that its base lacks, up to a
+    /// page of them: more than mise's commit and its fixups can fill.
+    async fn pull_commits(&self, number: u64) -> Result<Vec<String>> {
         #[derive(Deserialize)]
-        struct Commits {
-            commits: u64,
+        struct Commit {
+            sha: String,
         }
-        let url = self.url(&format!("pulls/{number}"))?;
-        let pull: Commits = self.request(Method::GET, url, None).await?;
-        Ok(pull.commits)
+        let mut url = self.url(&format!("pulls/{number}/commits"))?;
+        url.query_pairs_mut().append_pair("per_page", "100");
+        let commits: Vec<Commit> = self.request(Method::GET, url, None).await?;
+        Ok(commits.into_iter().map(|commit| commit.sha).collect())
     }
 
     /// Unticks the rebase box of pull request `number`, if mise wrote its
@@ -2865,18 +2885,6 @@ impl GitRepo {
             fixups.push(std::mem::replace(&mut commit, parent));
         }
         Ok(None)
-    }
-
-    /// Whether commit `ancestor` is in the history of commit `of`.
-    fn is_ancestor(&self, ancestor: &str, of: &str) -> Result<bool> {
-        let mut cmd = self.cmd();
-        cmd.args(["merge-base", "--is-ancestor", ancestor, of]);
-        let shown = format!("{cmd:?}");
-        match cmd.output()?.status.code() {
-            Some(0) => Ok(true),
-            Some(1) => Ok(false),
-            _ => bail!("{shown} failed"),
-        }
     }
 
     /// Whether `files` are the same in commits `a` and `b`.
