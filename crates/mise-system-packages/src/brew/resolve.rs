@@ -766,12 +766,15 @@ async fn resolve_closure(
     // all: a formula resolved again with other options may no longer need it,
     // and a later frontier may have resolved its name as another formula's
     // alias. Report only those the walk reached unresolved, and the requested
-    // ones nothing resolved.
+    // ones whose name did not lead to a formula in the plan.
     let reported: HashSet<String> = unplanned_keys
         .iter()
         .filter(|key| {
             reached_unplanned.contains(*key)
-                || (roots.contains(*key) && !canonical.contains_key(*key))
+                || (roots.contains(*key)
+                    && !canonical
+                        .get(*key)
+                        .is_some_and(|resolved| done.contains(resolved)))
         })
         .map(FormulaKey::display_name)
         .collect();
