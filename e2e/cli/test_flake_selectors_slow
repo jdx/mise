@@ -169,6 +169,27 @@ kill -TERM "$pid"
 wait "$pid" || true
 assert "cat term-seen" "stopped"
 rm started term-seen
+# The command has its own process group: a signal sent to mise's whole
+# group reaches it once, and an interrupt sent to mise alone reaches it too.
+# setsid gives mise a group of its own, and SIGINT its default action, which
+# a background job of this script would otherwise ignore.
+perl -MPOSIX -e '$SIG{INT} = "DEFAULT"; POSIX::setsid() >= 0 or die "setsid: $!"; exec @ARGV or die "exec: $!"' \
+  mise x --flake -- sh -c 'trap "echo usr1 >> seen" USR1; trap "echo int >> seen; exit 0" INT; touch started; while :; do sleep 0.1; done' </dev/null &
+pid=$!
+for _ in $(seq 300); do
+  [ -e started ] && break
+  sleep 0.1
+done
+kill -USR1 -- "-$pid"
+for _ in $(seq 50); do
+  [ -s seen ] && break
+  sleep 0.1
+done
+kill -INT "$pid"
+wait "$pid" || true
+assert "cat seen" "usr1
+int"
+rm started seen
 
 # Nothing was written to the checkout but the config.
 assert_empty "git status --porcelain --ignored --untracked-files=all -- . ':!mise.toml'"
