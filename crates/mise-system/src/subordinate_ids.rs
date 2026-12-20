@@ -385,7 +385,9 @@ pub fn apply(
         }
         // A free range can still be in use: a container of its former owner
         // keeps the mapping it started with.
-        if let Some((pid, id)) = process_using(*kind, *range, &declared.inspection.own)? {
+        if let Some(ProcessUse { pid, id, .. }) =
+            process_using(*kind, *range, &declared.inspection.own)?
+        {
             bail!(
                 "refusing to give user {user} {} {range}: process {pid} uses {} {id}, which is in that range; stop it first",
                 kind.key(),
@@ -443,7 +445,7 @@ pub fn apply(
 /// namespace maps, as the pause process of rootless Podman keeps doing while
 /// itself running as its owner. Run as root, which sees every process and its
 /// IDs as the host knows them.
-fn process_using(kind: Kind, range: IdRange, own: &[IdRange]) -> Result<Option<(u32, u64)>> {
+fn process_using(kind: Kind, range: IdRange, own: &[IdRange]) -> Result<Option<ProcessUse>> {
     let entries = match std::fs::read_dir("/proc") {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -481,14 +483,23 @@ fn process_using(kind: Kind, range: IdRange, own: &[IdRange]) -> Result<Option<(
                 used.extend(mapped_ranges(&map));
             }
         }
-        if let Some(id) = used
+        if let Some(process_use) = used
             .into_iter()
-            .find_map(|used| first_unowned(used, range, own))
+            .find_map(|used| first_unowned(used, range, own).map(|id| ProcessUse { pid, id, used }))
         {
-            return Ok(Some((pid, id)));
+            return Ok(Some(process_use));
         }
     }
     Ok(None)
+}
+
+/// A process that uses an ID: its pid, the first such ID in the range asked
+/// about, and the whole run of IDs it uses there (one ID, or a namespace map
+/// line).
+struct ProcessUse {
+    pid: u32,
+    id: u64,
+    used: IdRange,
 }
 
 /// The IDs of `kind` that `/proc/PID/status` lists: real, effective, saved,
@@ -546,7 +557,8 @@ fn login_defs_value(login_defs: &str, key: &str, default: u64) -> u64 {
         .rev()
         .find_map(|line| {
             let mut fields = line.split_whitespace();
-            (fields.next()? == key).then(|| parse_c_number(fields.next()?))?
+            // shadow-utils drops double quotes around a value.
+            (fields.next()? == key).then(|| parse_c_number(fields.next()?.trim_matches('"')))?
         })
         .unwrap_or(default)
 }
@@ -664,20 +676,29 @@ pub fn apply_defaults(
         if entries.iter().any(|entry| entry.owner == user) {
             continue;
         }
-        let reserved = reserved
+        let mut reserved = reserved
             .iter()
             .filter(|(reserved, _)| reserved == kind)
             .map(|(_, range)| *range)
             .collect::<Vec<_>>();
-        let range = defaults.free_range(&entries, &reserved).ok_or_else(|| {
-            let (min, max) = kind.login_defs_bounds();
-            eyre::eyre!(
-                "no free range of {} IDs left between {min} and {max} in {} for new user {user}; declare `{}` for it, since mise does not give an existing user a default range later",
-                defaults.count,
-                kind.path().display(),
-                kind.key()
-            )
-        })?;
+        // Like a declared range, a default is never one a running process
+        // still uses, as one its former owner moved off in an earlier run
+        // may be: skip past what it uses to the next gap.
+        let range = loop {
+            let range = defaults.free_range(&entries, &reserved).ok_or_else(|| {
+                let (min, max) = kind.login_defs_bounds();
+                eyre::eyre!(
+                    "no free range of {} IDs left between {min} and {max} in {} for new user {user}; declare `{}` for it, since mise does not give an existing user a default range later",
+                    defaults.count,
+                    kind.path().display(),
+                    kind.key()
+                )
+            })?;
+            match process_using(*kind, range, &[])? {
+                Some(process_use) => reserved.push(process_use.used),
+                None => break range,
+            }
+        };
         args.extend([kind.add_flag().to_string(), range.to_string()]);
     }
     if args.is_empty() {
@@ -835,6 +856,8 @@ mod tests {
         assert_eq!(parse_c_number("010"), Some(8));
         assert_eq!(parse_c_number("09"), None);
         let defaults = Defaults::parse(Kind::Uid, "SUB_UID_COUNT 0x0\n");
+        assert_eq!(defaults.count, 0);
+        let defaults = Defaults::parse(Kind::Uid, "SUB_UID_COUNT \"0\"\n");
         assert_eq!(defaults.count, 0);
     }
 

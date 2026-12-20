@@ -141,6 +141,15 @@ sudo userdel "$user"
 lowest_free() {
   sort -t: -k2,2n "$1" | awk -F: -v cur=100000 '$2 + $3 > cur { if ($2 - cur >= 65536) exit; cur = $2 + $3 } END { print cur }'
 }
+# A running process in the gap the plain user's default would take pushes
+# that default past it.
+busy=$(($(lowest_free /etc/subuid) + 65536))
+busy_pid=
+if command -v setpriv >/dev/null; then
+  sudo setpriv --reuid="$busy" --regid="$busy" --clear-groups sleep 60 &
+  busy_pid=$!
+  sleep 1
+fi
 cat <<EOF >mise.toml
 [bootstrap.groups.$group]
 
@@ -158,6 +167,11 @@ assert_succeed "mise bootstrap accounts apply --yes"
 assert "grep -c '^$user:' /etc/subuid" "1"
 assert "grep -c '^$other:' /etc/subuid" "1"
 assert "grep -c '^$other:' /etc/subgid" "1"
+if [[ -n $busy_pid ]]; then
+  assert_fail "awk -F: -v id=$busy -v u=$other '\$1 == u && \$2 <= id && id < \$2 + \$3 { f = 1 } END { exit !f }' /etc/subuid"
+  sudo pkill -u "$busy" sleep || true
+  wait "$busy_pid" 2>/dev/null || true
+fi
 sudo userdel "$other"
 
 # Two declared users cannot share a range.

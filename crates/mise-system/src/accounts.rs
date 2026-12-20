@@ -2557,8 +2557,8 @@ impl std::fmt::Display for AccountCommandFailed {
 impl std::error::Error for AccountCommandFailed {}
 
 /// Whether a `useradd` with this outcome wrote the account. It can write it
-/// and still fail: 12 is a home it could not create and 14 an SELinux
-/// mapping it could not set. Other failures are not counted: 9 is a name
+/// and still fail: 12 is a home it could not create, 13 a mail spool, and 14
+/// an SELinux mapping it could not set. Other failures are not counted: 9 is a name
 /// that was already taken, and 10, a group file it could not update, can come
 /// before the account is written, so a lookup could not tell this run's
 /// account from another tool's. Every failure is reported either way.
@@ -2568,7 +2568,7 @@ fn useradd_wrote_account(
 ) -> bool {
     match result {
         Ok(()) => true,
-        Err(error) => matches!(exit_code(error), Some(12 | 14)),
+        Err(error) => matches!(exit_code(error), Some(12..=14)),
     }
 }
 
@@ -3541,6 +3541,7 @@ mod tests {
         let failed: Result<()> = Err(eyre!("useradd failed"));
         assert!(useradd_wrote_account(&Ok(()), |_| None));
         assert!(useradd_wrote_account(&failed, |_| Some(12)));
+        assert!(useradd_wrote_account(&failed, |_| Some(13)));
         assert!(useradd_wrote_account(&failed, |_| Some(14)));
         assert!(!useradd_wrote_account(&failed, |_| Some(10)));
         // The name was taken: the account is someone else's.
