@@ -1490,9 +1490,7 @@ pub async fn prunable_tools(
 /// one by name, as `mise uninstall` does, still refuses. Returns the kept
 /// versions.
 #[cfg(all(nix_platform, not(nix_store)))]
-pub fn keep_nix_installs(
-    to_delete: &mut Vec<(Arc<dyn Backend>, ToolVersion)>,
-) -> Vec<ToolVersion> {
+pub fn keep_nix_installs(to_delete: &mut Vec<(Arc<dyn Backend>, ToolVersion)>) -> Vec<ToolVersion> {
     let mut kept = vec![];
     to_delete.retain(|(backend, tv)| {
         let nix = backend.get_type() == crate::backend::backend_type::BackendType::Nix;
