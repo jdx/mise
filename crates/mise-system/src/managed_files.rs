@@ -2515,11 +2515,23 @@ fn declared_identity_needs_privilege(
 }
 
 /// Whether `path`'s parent lists it, which a parent the user may read but
-/// not search still answers; `None` when the user cannot tell.
+/// not search still answers; `None` when the user cannot tell. A lookup may
+/// ignore case (as on macOS by default), so any listed name that differs
+/// only in case counts, and a name outside ASCII, which a lookup may also
+/// match in another Unicode normalization, cannot be told apart.
 fn listed_in_parent(path: &Path) -> Option<bool> {
-    let name = path.file_name()?;
+    let name = path.file_name()?.to_str()?;
+    if !name.is_ascii() {
+        return None;
+    }
+    let name = name.to_lowercase();
     let entries = fs::read_dir(path.parent()?).ok()?;
-    Some(entries.flatten().any(|entry| entry.file_name() == name))
+    Some(entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .is_some_and(|listed| listed.to_lowercase() == name)
+    }))
 }
 
 /// The entry at `path` as the user sees it now, `None` when it is missing.
@@ -5685,12 +5697,17 @@ mod tests {
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o600)).unwrap();
         let hidden = own_directory_entry(&directory.join("present"));
         let present = listed_in_parent(&directory.join("present"));
+        // A lookup may ignore case, so another case counts as listed.
+        let other_case = listed_in_parent(&directory.join("PRESENT"));
         let missing = listed_in_parent(&directory.join("missing"));
+        let unicode = listed_in_parent(&directory.join("caf\u{e9}"));
         // Let TempDir clean up even if an assertion below fails.
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(hidden.is_err_and(|error| is_permission_denied(&error)));
         assert_eq!(present, Some(true));
+        assert_eq!(other_case, Some(true));
         assert_eq!(missing, Some(false));
+        assert_eq!(unicode, None);
     }
 
     /// The helper is checked first when a change predicted to need sudo,
