@@ -508,6 +508,10 @@ async fn resolve_closure(
     let mut replaced = false;
     // set aside in a dry run for want of a Ruby, by the key they were asked by
     let mut unplanned_keys: HashSet<FormulaKey> = HashSet::new();
+    // Dependencies that failed to resolve, reported when the closure walk
+    // reaches them: one that only a formula resolved again with other
+    // options needed is not part of the closure.
+    let mut failed_dependencies: HashMap<FormulaKey, Report> = HashMap::new();
     let mut unplanned: Vec<(String, String)> = vec![];
     let mut queue: Vec<(FormulaKey, bool)> = roots.iter().cloned().map(|key| (key, true)).collect();
     while !queue.is_empty() {
@@ -655,6 +659,16 @@ async fn resolve_closure(
         } else {
             failed
         };
+        let failed = failed
+            .into_iter()
+            .filter_map(|(key, requested, err)| {
+                if requested || canonical.contains_key(&key) {
+                    return Some((key, requested, err));
+                }
+                failed_dependencies.insert(key, err);
+                None
+            })
+            .collect();
         accept_resolved_alias_failures(failed, &canonical, &mut on_request)?;
     }
 
@@ -672,6 +686,7 @@ async fn resolve_closure(
         on_request: &'a HashSet<FormulaKey>,
         runtime_only: &'a HashSet<FormulaKey>,
         unplanned: &'a HashSet<FormulaKey>,
+        failed: &'a mut HashMap<FormulaKey, Report>,
         sorted: &'a mut Vec<ResolvedFormula>,
     }
     fn visit(key: &FormulaKey, ctx: &mut VisitContext<'_>) -> Result<()> {
@@ -688,6 +703,9 @@ async fn resolve_closure(
             // reported, with the reason, as a formula the dry run could not plan
             if ctx.unplanned.contains(key) {
                 return Ok(());
+            }
+            if let Some(err) = ctx.failed.remove(key) {
+                return Err(err);
             }
             bail!("unresolved dependency: {}", key.name);
         };
@@ -734,6 +752,7 @@ async fn resolve_closure(
         on_request: &on_request,
         runtime_only: &runtime_only_keys,
         unplanned: &unplanned_keys,
+        failed: &mut failed_dependencies,
         sorted: &mut sorted,
     };
     for key in keys {
