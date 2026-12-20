@@ -262,6 +262,8 @@ export const values: Record<string, string> = {
 
   // ---------------------------------------------------------------- upgrade pull requests
   "upgrade_prs.minimum_release_age": '"7d"',
+  "upgrade_prs.fixup_authors":
+    '["123456+relock-bot[bot]@users.noreply.github.com"]',
   "upgrade_prs.groups.<key>.tools": '["node", "python"]',
   "upgrade_prs.groups.<key>.exclude_tools": '["node"]',
   "upgrade_prs.groups.<key>.minimum_release_age": '"0s"',
