@@ -132,12 +132,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # An Enterprise Server's GraphQL endpoint needs the token too.
             if self.headers.get("Authorization") != "Bearer test-token":
                 return self.send(401, {"message": "Requires authentication"})
-            # The file holds the head's check state of a pull request that
-            # can already merge, which GitHub refuses auto-merge for.
-            clean = os.path.join(GIT_ROOT, "clean")
-            checks = open(clean).read().strip() if os.path.exists(clean) else None
+            # While the file exists, pull requests can already merge, which
+            # GitHub refuses auto-merge for.
+            clean = os.path.exists(os.path.join(GIT_ROOT, "clean"))
             if "enablePullRequestAutoMerge" in body["query"]:
-                if checks:
+                if clean:
                     return self.send(200, {"errors": [{"message": "Pull request is in clean status"}]})
                 pull = PULLS[int(body["variables"]["id"].removeprefix("PR_")) - 1]
                 pull["auto_merge"] = {"merge_method": body["variables"]["method"].lower()}
@@ -148,9 +147,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send(200, {"data": {"mergePullRequest": {"clientMutationId": None}}})
             if "pullRequest(number" in body["query"]:
                 return self.send(200, {"data": {"repository": {"pullRequest": {
-                    "mergeStateStatus": "CLEAN" if checks else "BLOCKED",
+                    "mergeStateStatus": "CLEAN" if clean else "BLOCKED",
                     "headRefOid": "0123abc",
-                    "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": checks}}}]},
                 }}}})
             # Squash is off, so the first method mise may use is a merge commit.
             return self.send(200, {"data": {"repository": {
@@ -649,9 +647,9 @@ tools = ["*"]
 TOML
 assert_fail_contains "mise upgrade --pr --dry-run --group nested" "a group's dir must be in the repository its pull requests go to"
 
-# GitHub refuses auto-merge for a pull request that can already merge. mise
-# merges that one itself once every check on its head has passed, and leaves
-# it open for a later run while they are still running.
+# GitHub refuses auto-merge for a pull request that can already merge, such
+# as one in a repository that requires no checks. mise merges that one itself,
+# pinned to the head GitHub judged.
 cat >mise.toml <<'TOML'
 [deps.rebar.upgrade]
 files = ["rebar.lock"]
@@ -665,12 +663,9 @@ echo 0 >rebar.lock
 git add mise.toml rebar.lock
 git commit -qm clean
 git push -q -f "$REMOTE" HEAD:main
-echo PENDING >"$REMOTE/../../clean"
-out=$(AUTOMERGE_RUN=1 mise upgrade --pr --group rebar 2>&1)
-assert_contains "echo '$out'" "a later run merges it"
-assert_not_contains "cat \"$API_LOG\"" "mergePullRequest"
-echo SUCCESS >"$REMOTE/../../clean"
-AUTOMERGE_RUN=2 mise upgrade --pr --group rebar >/dev/null
+touch "$REMOTE/../../clean"
+AUTOMERGE_RUN=1 mise upgrade --pr --group rebar >../clean.out 2>&1
+assert_contains "cat ../clean.out" "merged pull request"
 assert_contains "grep mergePullRequest \"$API_LOG\"" '"head": "0123abc"'
 assert_contains "grep mergePullRequest \"$API_LOG\"" '"method": "MERGE"'
 

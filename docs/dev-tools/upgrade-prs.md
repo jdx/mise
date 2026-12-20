@@ -201,8 +201,9 @@ commits pushed to its branch. See
   the pull request once the checks your branch protection requires pass. The
   repository needs "Allow auto-merge" on, and the token needs to be allowed to
   merge. GitHub won't turn auto-merge on for a pull request that can already
-  merge, such as one in a repository that requires no checks; mise merges that
-  one itself once every check on it has passed, in that run or a later one.
+  merge; mise merges that one itself. In a repository whose branch protection
+  requires no checks, that is at once, so make the CI checks required for the
+  pull request to wait for them.
 - There is no dependency dashboard: `mise upgrade --pr --dry-run --json` lists
   what each group would open.
 - GitHub starts no workflow for a pull request with merge conflicts, so its

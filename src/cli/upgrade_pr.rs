@@ -2054,13 +2054,6 @@ struct PullRequest {
     auto_merge: Option<serde_json::Value>,
 }
 
-/// What [`GithubRepo::merge_if_ready`] found.
-enum Ready {
-    Merged,
-    ChecksPending,
-    NotMergeable,
-}
-
 impl PullRequest {
     /// Whether mise wrote this pull request's description.
     fn is_mise(&self) -> bool {
@@ -2351,9 +2344,8 @@ impl GithubRepo {
     /// it cannot: the pull request is published either way.
     ///
     /// GitHub refuses auto-merge for a pull request that can already merge,
-    /// such as one whose required checks have passed or that needs none. Once
-    /// every check on its head has passed, mise merges that one itself; until
-    /// then it is left open, and a later run merges it.
+    /// such as one in a repository whose branch protection requires no
+    /// checks. mise merges that one itself, as auto-merge would have.
     async fn enable_auto_merge(&self, pull: &PullRequest) {
         if pull.auto_merge.as_ref().is_some_and(|a| !a.is_null()) {
             debug!("pull request #{} already merges automatically", pull.number);
@@ -2389,13 +2381,12 @@ impl GithubRepo {
             );
             return;
         };
-        match self.merge_if_ready(pull.number, id, method.0).await {
-            Ok(Ready::Merged) => info!("merged pull request #{} ({})", pull.number, method.1),
-            Ok(Ready::ChecksPending) => info!(
-                "pull request #{} can merge but its checks have not all passed; a later run merges it",
-                pull.number
+        match self.merge_if_clean(pull.number, id, method.0).await {
+            Ok(true) => info!(
+                "merged pull request #{} ({}): nothing branch protection requires was left",
+                pull.number, method.1
             ),
-            Ok(Ready::NotMergeable) => warn!(
+            Ok(false) => warn!(
                 "could not turn on auto-merge for pull request #{}: {err:#}",
                 pull.number
             ),
@@ -2406,32 +2397,30 @@ impl GithubRepo {
         }
     }
 
-    /// Merges pull request `number` when GitHub calls it mergeable as it is
-    /// and every check on its head commit has passed.
-    async fn merge_if_ready(&self, number: u64, id: &str, method: &str) -> Result<Ready> {
+    /// Merges pull request `number` when GitHub calls it `CLEAN`: mergeable,
+    /// with everything branch protection requires done. Returns whether it
+    /// merged.
+    async fn merge_if_clean(&self, number: u64, id: &str, method: &str) -> Result<bool> {
         let data = self
             .graphql(
-                "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { mergeStateStatus headRefOid commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } } }",
+                "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { mergeStateStatus headRefOid } } }",
                 json!({ "owner": self.owner, "name": self.name, "number": number }),
             )
             .await?;
         let pull = &data["repository"]["pullRequest"];
         if pull["mergeStateStatus"] != "CLEAN" {
-            return Ok(Ready::NotMergeable);
-        }
-        if pull["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"] != "SUCCESS" {
-            return Ok(Ready::ChecksPending);
+            return Ok(false);
         }
         let head = pull["headRefOid"]
             .as_str()
             .ok_or_else(|| eyre!("GitHub named no head commit"))?;
-        // Merges only the commit the checks passed on.
+        // Only the commit GitHub judged: a push since then is not merged.
         self.graphql(
             "mutation($id: ID!, $method: PullRequestMergeMethod!, $head: GitObjectID!) { mergePullRequest(input: { pullRequestId: $id, mergeMethod: $method, expectedHeadOid: $head }) { clientMutationId } }",
             json!({ "id": id, "method": method, "head": head }),
         )
         .await?;
-        Ok(Ready::Merged)
+        Ok(true)
     }
 
     /// The first of squash, merge commit and rebase that the repository
