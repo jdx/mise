@@ -763,7 +763,7 @@ impl Exec {
                         args.into_iter().map(Into::into).collect(),
                     ))
                     .collect();
-                return flake_args::run_with_hook(layer, hook, argv, full).await;
+                return flake_args::run_with_hook(layer, hook, argv, full, skip_wrapper_dirs).await;
             }
             // mise supervises the command, keeping the inputs for as long as
             // it runs, and the command inherits their lock in case mise
