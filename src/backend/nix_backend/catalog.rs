@@ -243,7 +243,7 @@ impl Output {
     // A shard can serve exact versions without authorizing a preference.
     // Keep the signed preference separate from the listing order.
     fn listing(name: &str, platform: &'static str, shard: &Shard) -> Result<CatalogVersions> {
-        let preferred = if shard.preferred_install()?.is_some() {
+        let preferred = if shard.preferred_install().is_some() {
             Some(
                 Self::select(name, platform, None, shard)?
                     .version()
@@ -298,7 +298,7 @@ impl Output {
         let (version, expected) = if let Some(version) = version {
             (version, None)
         } else {
-            let (version, output) = preferred(name, shard.preferred_install()?)?;
+            let (version, output) = preferred(name, shard.preferred_install())?;
             (version, Some(output))
         };
         let output = if shard.lookup(name, version, "bin").is_some() {

@@ -151,7 +151,7 @@ fn open(state: &Path, initialize: bool) -> Result<Client> {
     Ok(client)
 }
 
-// Only a verified manifest can establish the absence of a target. A
+// Only a tool's own verified bucket can establish the absence of a target. A
 // missing object on disk or a network failure must remain a lookup error.
 #[derive(Debug, thiserror::Error)]
 #[error("verified hosted manifest has no matching Nix shard")]

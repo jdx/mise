@@ -166,12 +166,17 @@ pub(super) fn stage<R: Read>(
     private_dir(&prefix)?;
     let mut publish = saved.is_none();
     let (report, mut saved) = match saved {
-        Some(saved) => (
-            saved
-                .receipt
-                .replay(closure, name, client, &cache.store, &prefix, &prefix)?,
-            saved,
-        ),
+        Some(mut saved) => {
+            // Replay records this mise's relocation transform in the receipt.
+            // Save it again when that changed, so later checks accept the prefix.
+            let before = serde_json::to_vec(&saved.receipt)?;
+            let report =
+                saved
+                    .receipt
+                    .replay(closure, name, client, &cache.store, &prefix, &prefix)?;
+            publish |= serde_json::to_vec(&saved.receipt)? != before;
+            (report, saved)
+        }
         None if lookup == Lookup::LocalOffline => return Ok((dir, None)),
         None => {
             let Some((report, receipt)) = ClosurePlan::substitute_recorded(

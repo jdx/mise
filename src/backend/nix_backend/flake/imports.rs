@@ -7,8 +7,8 @@ use super::{Settings, SettingsExt, dirs, output, runtime};
 use eyre::{Result, ensure, eyre};
 use mise_pkg::nix::Client;
 use mise_pkg_nix_build::{
-    BuildError, FlakeClosure, LocalFlake, RecordedPlan, SandboxCheck, ShallowGitSources,
-    check_sandbox,
+    BuildDirs, BuildError, FlakeClosure, LocalFlake, PlanOptions, RecordedPlan, SandboxCheck,
+    ShallowGitSources, check_sandbox,
 };
 use mise_pkg_store::source::SourceSnapshot;
 use sha2::{Digest, Sha256};
@@ -114,12 +114,13 @@ impl<'a> Generator<'a> {
                 receipt.store_path() == logical,
                 "incorrect generated input receipt"
             );
-            let source = match trees {
-                Some(trees) => {
-                    trees.replay_source(&receipt, snapshot, producer, client, (&store, &builds))?
-                }
-                None => receipt.replay_source(snapshot, producer, client, &store, &builds)?,
-            };
+            let source = receipt.replay_source(
+                snapshot,
+                producer,
+                client,
+                BuildDirs::new(&store, &builds),
+                shallow_git(trees),
+            )?;
             return Ok((logical.to_owned(), source));
         }
         ensure!(!offline, "{missing}");
@@ -134,12 +135,14 @@ impl<'a> Generator<'a> {
                 e
             })
         };
-        let recorded = match trees {
-            Some(trees) => {
-                trees.plan_source(snapshot, producer, client, (&store, &builds), cache)?
-            }
-            None => RecordedPlan::for_source(snapshot, producer, client, &store, &builds, cache)?,
-        };
+        let recorded = RecordedPlan::for_source(
+            snapshot,
+            producer,
+            client,
+            BuildDirs::new(&store, &builds),
+            shallow_git(trees),
+            cache,
+        )?;
         let plan = recorded.plan();
         ensure!(
             plan.store_path() == logical
@@ -164,6 +167,14 @@ impl<'a> Generator<'a> {
         }
         entry.publish(&work, &receipt)?;
         Ok((logical.to_owned(), source))
+    }
+}
+
+/// Planning options for a generator that reads the given shallow Git trees.
+fn shallow_git<'a>(trees: Option<&'a ShallowGitSources<'a>>) -> PlanOptions<'a> {
+    match trees {
+        Some(trees) => PlanOptions::new().with_shallow_git(trees),
+        None => PlanOptions::new(),
     }
 }
 
