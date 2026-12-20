@@ -35,6 +35,9 @@ impl Setup {
         // or other files say right now.
         let enable = stored()? != Some(true);
         if plan.is_done() && !enable {
+            if system::status().is_healthy() {
+                crate::backend::nix_flake::reopen_system_store()?;
+            }
             warn_if_turned_off()?;
             println!("{}", system::status());
             return Ok(());
@@ -57,6 +60,7 @@ impl Setup {
         if !status.is_healthy() {
             bail!("{status}. {SETTING} is unchanged");
         }
+        crate::backend::nix_flake::reopen_system_store()?;
         if enable {
             crate::cli::settings::set(SETTING, "true", false, false, false)?;
         }
@@ -119,6 +123,8 @@ impl Teardown {
         if disable {
             crate::cli::settings::unset(SETTING, false, false)?;
         }
+        // Never delete inputs a running command still uses.
+        crate::backend::nix_flake::close_system_store()?;
         run(&plan)?;
         if system::plan(Action::Teardown)?.is_done() {
             println!("The /nix/store mise set up is removed");
