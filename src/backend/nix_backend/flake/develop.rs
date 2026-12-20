@@ -7,7 +7,9 @@ use super::runtime::{self, Runtime};
 use super::{Config, Settings, SettingsExt, Target, evaluate_with_trees};
 use eyre::{Result, WrapErr, ensure};
 use mise_pkg::nix::Client;
-use mise_pkg_nix_build::{DevShellReceipt, LocalFlake, ResolvedInstallable, check_sandbox};
+use mise_pkg_nix_build::{
+    BuildDirs, DevShellReceipt, LocalFlake, PlanOptions, ResolvedInstallable, check_sandbox,
+};
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::ExitStatus;
@@ -420,32 +422,33 @@ impl Session<'_> {
             .map(Some)
     }
 
+    /// The planning options of this shell's local build: the evaluation's
+    /// locked fetches and, when approved, the public Go module proxy.
+    fn plan_options(&self) -> PlanOptions<'_> {
+        let options = PlanOptions::new().with_fetches(self.fetched);
+        match self.go {
+            Some(go) => options.with_public_go_proxy(&go.policy),
+            None => options,
+        }
+    }
+
     /// Recheck a pinned local build offline under the current approvals and
     /// evaluation fetches, as it was planned.
     fn restore_receipt(
         &self,
         receipt: &mise_pkg_nix_build::LocalBuildReceipt,
         client: &Client,
-        directories: (&Path, &Path),
+        (store, builds): (&Path, &Path),
     ) -> Result<mise_pkg_nix_build::DevShellPlan> {
-        let closure = &self.resolved.closure;
-        match self.go {
-            Some(go) => receipt.restore_dev_shell_with_public_go_proxy_and_fetches(
+        receipt
+            .restore_dev_shell(
                 self.snapshot,
-                closure,
+                &self.resolved.closure,
                 client,
-                directories,
-                (&go.policy, self.fetched),
-            ),
-            None => receipt.restore_dev_shell_with_fetches(
-                self.snapshot,
-                closure,
-                client,
-                directories,
-                self.fetched,
-            ),
-        }
-        .wrap_err("verifying the locally built development shell inputs")
+                BuildDirs::new(store, builds),
+                self.plan_options(),
+            )
+            .wrap_err("verifying the locally built development shell inputs")
     }
 
     /// Substitute what the signed cache has, then fetch and build the rest of
@@ -479,26 +482,16 @@ impl Session<'_> {
             "could not verify the build sandbox"
         );
         let (work, store, builds) = entry.stage()?;
-        let directories = (store.as_path(), builds.as_path());
-        let recorded = match self.go {
-            Some(go) => self
-                .snapshot
-                .plan_dev_shell_recorded_with_public_go_proxy_and_fetches(
-                    closure,
-                    client,
-                    directories,
-                    (&go.policy, self.fetched),
-                    fetch,
-                ),
-            None => self.snapshot.plan_dev_shell_recorded_with_fetches(
+        let recorded = self
+            .snapshot
+            .plan_dev_shell_recorded(
                 closure,
                 client,
-                directories,
-                self.fetched,
+                BuildDirs::new(&store, &builds),
+                self.plan_options(),
                 fetch,
-            ),
-        }
-        .wrap_err("planning local builds for the development shell inputs")?;
+            )
+            .wrap_err("planning local builds for the development shell inputs")?;
         runtime::announce(recorded.plan());
         let running = lease.before_launch()?;
         // Keep the inputs and blocker on an ambiguous execution failure.
