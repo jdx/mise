@@ -148,16 +148,19 @@ UFW checks incoming and outgoing rules separately, so mise orders each
 direction on its own. It moves its rules within UFW's rule files
 (`/etc/ufw/user.rules` for IPv4 and `user6.rules` for IPv6), each into a place
 one of its rules held, so rules it does not manage keep their places. A rule
-you edit goes back between the same rules as before, and a rule another `ufw`
-command adds during the apply stays behind mise's rules. While it rewrites the
+you edit goes back between the same rules as before. mise refuses to move one
+of its rules past a rule another `ufw` command added during the apply, as it
+cannot tell where that rule was meant to go; the next apply sees it. While it rewrites the
 files, mise holds UFW's own lock, so a `ufw` command run meanwhile waits rather
 than having its change overwritten; a hand edit of those files is not covered.
 mise loads each file with `iptables-restore -n`, which replaces that address
 family's UFW chains in one transaction, and writes the files only after every
 family has loaded. If a load or a file write fails, mise loads and writes back
 the previous order of every family it had changed, so the two families, and
-UFW's live rules and its files, never disagree. If that fails too, the error
-says so, and `ufw reload` loads the order in the files. An order that would
+UFW's live rules and its files, agree when the apply returns. A file it cannot
+write back keeps the new order live too, and the error says what is left for
+the next apply. If mise itself is killed in the middle, `ufw reload` loads the
+order in the files. An order that would
 move one of mise's rules past a rule mise does not manage could change what
 either rule lets in, so the apply refuses it before changing anything, and
 `--dry-run` shows only that refusal. A switch from another backend to UFW

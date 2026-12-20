@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::net::IpAddr;
@@ -1959,7 +1959,8 @@ impl UfwEntry {
 /// again at the end because its match changed; a new rule stays where those
 /// steps added it. An order that would need one of mise's rules to move past
 /// a rule mise does not manage could change what either rule lets in or
-/// blocks, so it is refused.
+/// blocks, so it is refused, and so is moving one past a rule mise does not
+/// manage that was added while the apply ran.
 fn ufw_arrangement(
     before: &[UfwEntry],
     after: &[UfwEntry],
@@ -1994,8 +1995,7 @@ fn ufw_arrangement(
         // The gap between rules mise does not manage that a rule was in
         // before the apply: before the first of the rules that followed it
         // that is still there, or else after the last of the rules that
-        // preceded it, so that it stays ahead of any rule added since. A
-        // rule is found by name, as an interrupted apply can have left it
+        // preceded it. A rule is found by name, as an interrupted apply can have left it
         // with a transition comment.
         let gap_before = |name: &str| {
             let at = before_chain.iter().position(|entry| {
@@ -2062,6 +2062,43 @@ fn ufw_arrangement(
             } else {
                 chain_order.push_back(*slot);
             }
+        }
+        // A rule mise does not manage that was not there before the apply
+        // was added while it ran, so where it was meant to go among mise's
+        // rules is not known: none of them may move past it.
+        let added = anchors
+            .iter()
+            .copied()
+            .filter(|anchor| {
+                !before_chain
+                    .iter()
+                    .any(|entry| entry.unmanaged() && entry.tuple == after[*anchor].tuple)
+            })
+            .collect::<HashSet<_>>();
+        let ahead = |order: &mut dyn Iterator<Item = usize>| {
+            let mut seen = 0;
+            let mut counts = HashMap::new();
+            for index in order {
+                if added.contains(&index) {
+                    seen += 1;
+                } else if !after[index].unmanaged() {
+                    counts.insert(index, seen);
+                }
+            }
+            counts
+        };
+        let was = ahead(&mut slots.iter().copied());
+        let now = ahead(&mut chain_order.iter().copied());
+        if let Some(moved) = slots.iter().find(|index| was.get(index) != now.get(index)) {
+            let name = after[*moved]
+                .comment
+                .as_deref()
+                .and_then(ufw_managed_name)
+                .unwrap_or_default();
+            bail!(
+                "UFW rule '{name}' would have to move past a rule in {} that mise does not manage and that was added while this apply ran; run the apply again",
+                path.display()
+            );
         }
         placed.push((chain, chain_order));
     }
@@ -2265,7 +2302,8 @@ struct UfwFileChange {
 /// puts back what the earlier steps changed: the previous order in each
 /// family loaded and each file written, so UFW's live rules and its files
 /// stay in the same order, and the families in the same order as each
-/// other.
+/// other. A file that cannot be written back keeps its family's new order
+/// live as well, so that the next apply sees what is left to do.
 fn commit_ufw_reorder(
     files: &UfwFiles,
     active: bool,
@@ -2274,6 +2312,9 @@ fn commit_ufw_reorder(
 ) -> Result<()> {
     let undo = |loaded: &[UfwFileChange], written: &[UfwFileChange]| {
         let mut failures = vec![];
+        // a family whose file keeps the declared order keeps it live too, so
+        // that UFW loads the same order from the file as it has now
+        let mut kept = HashSet::new();
         for change in written {
             let restored = fs::metadata(&change.path)
                 .map_err(eyre::Report::from)
@@ -2283,9 +2324,13 @@ fn commit_ufw_reorder(
                 });
             if let Err(error) = restored {
                 failures.push(format!("writing {} back: {error:#}", change.path.display()));
+                kept.insert(change.family);
             }
         }
-        for change in loaded {
+        for change in loaded
+            .iter()
+            .filter(|change| !kept.contains(&change.family))
+        {
             if let Err(error) = run_with_stdin(
                 &files.restore[change.family],
                 &["-n"],
@@ -2304,7 +2349,7 @@ fn commit_ufw_reorder(
             ))
         } else {
             error.wrap_err(format!(
-                "could not {step} {path} with mise's UFW rules in the declared order, nor put back the previous order ({}); UFW's live rules may differ from its files until `ufw reload`",
+                "could not {step} {path} with mise's UFW rules in the declared order, nor put back the previous order everywhere ({}); run the apply again to finish putting them in order",
                 failures.join("; ")
             ))
         }
@@ -3234,7 +3279,7 @@ COMMIT
     /// A rule that another `ufw` command adds while mise applies is not one
     /// mise's rules were behind, so none moves past it.
     #[test]
-    fn ufw_rules_stay_ahead_of_a_rule_added_meanwhile() {
+    fn ufw_rules_do_not_move_past_a_rule_added_meanwhile() {
         let file = UfwRulesFile::parse(UFW_USER_RULES);
         let added = UfwRuleBlock {
             comment: None,
@@ -3247,17 +3292,39 @@ COMMIT
         // after the new rule
         let mut after = file.clone();
         after.rules.insert(4, added.clone());
-        let moved = after
+        let names = ["ssh", "lim", "dns", "web"];
+        let error = after
+            .arranged(&file.entries(), &names, Path::new("user.rules"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("'web'") && error.contains("added while this apply ran"),
+            "{error}"
+        );
+
+        // a rule `ufw insert` put ahead of one that did not change stays ahead
+        // of it, even when mise's rules change places behind rule 25
+        let mut after = file.clone();
+        after.rules.insert(2, added.clone());
+        let error = after
             .arranged(
                 &file.entries(),
-                &["ssh", "lim", "dns", "web"],
+                &["ssh", "web", "lim", "dns"],
                 Path::new("user.rules"),
             )
-            .unwrap()
-            .unwrap();
-        let mut expected = file.clone();
-        expected.rules.push(added);
-        assert_eq!(moved, expected);
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("added while this apply ran"), "{error}");
+
+        // appended after all of mise's rules, it stays there
+        let mut after = file.clone();
+        after.rules.push(added);
+        assert_eq!(
+            after
+                .arranged(&file.entries(), &names, Path::new("user.rules"))
+                .unwrap(),
+            None
+        );
     }
 
     fn ufw_entry(comment: Option<&str>) -> UfwEntry {
@@ -3535,6 +3602,43 @@ render
             assert_eq!(fs::read_to_string(files.path(family)).unwrap(), previous);
             let loaded = fs::read_to_string(dir.path().join(format!("loaded-{restore}"))).unwrap();
             assert_eq!(loaded, previous);
+        }
+    }
+
+    #[test]
+    fn ufw_reorder_keeps_a_file_it_cannot_write_back_in_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, files) = fake_ufw_files(dir.path());
+        let changes = (0..2)
+            .map(|family| {
+                let change = UfwFileChange {
+                    family,
+                    path: files.path(family),
+                    previous: format!("previous {family}\n"),
+                    text: format!("reordered {family}\n"),
+                };
+                fs::write(&change.path, &change.previous).unwrap();
+                change
+            })
+            .collect::<Vec<_>>();
+        // IPv4's file is written, IPv6's fails, and so does writing IPv4's back
+        let error = commit_ufw_reorder(&files, true, &changes, |path, body, mode| {
+            if path.ends_with("user6.rules") || body.starts_with(b"previous") {
+                bail!("disk full");
+            }
+            write_atomic(path, body, mode)
+        })
+        .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("run the apply again"), "{error}");
+        // each family's live order is the one in its file
+        for (family, restore, text) in [
+            (0, "iptables-restore", "reordered 0\n"),
+            (1, "ip6tables-restore", "previous 1\n"),
+        ] {
+            assert_eq!(fs::read_to_string(files.path(family)).unwrap(), text);
+            let loaded = fs::read_to_string(dir.path().join(format!("loaded-{restore}"))).unwrap();
+            assert_eq!(loaded, text);
         }
     }
 
@@ -3839,7 +3943,7 @@ render
         let envs = command
             .get_envs()
             .map(|(key, value)| (key.to_owned(), value.map(ToOwned::to_owned)))
-            .collect::<std::collections::HashMap<_, _>>();
+            .collect::<HashMap<_, _>>();
         assert_eq!(
             envs[std::ffi::OsStr::new("LC_ALL")].as_deref(),
             Some("C".as_ref())
