@@ -6364,8 +6364,8 @@ checksum = "4754a1731458af0443709c9667302793d3f63cc90ec4ba4c8259f2b9515478e5"
 
 [[package]]
 name = "jdix-brew"
-version = "0.0.3"
-source = "git+https://github.com/jdx/jdix?rev=4f3775f7f47a1a8f96865d41e085950533b97bfd#4f3775f7f47a1a8f96865d41e085950533b97bfd"
+version = "0.0.4"
+source = "git+https://github.com/jdx/jdix?rev=fa7a8cd3bd7824ea51414bff4ff0a13ed859d498#fa7a8cd3bd7824ea51414bff4ff0a13ed859d498"
 dependencies = [
  "flate2",
  "hex",
@@ -6381,8 +6381,8 @@ dependencies = [
 
 [[package]]
 name = "jdix-conda"
-version = "0.0.3"
-source = "git+https://github.com/jdx/jdix?rev=4f3775f7f47a1a8f96865d41e085950533b97bfd#4f3775f7f47a1a8f96865d41e085950533b97bfd"
+version = "0.0.4"
+source = "git+https://github.com/jdx/jdix?rev=fa7a8cd3bd7824ea51414bff4ff0a13ed859d498#fa7a8cd3bd7824ea51414bff4ff0a13ed859d498"
 dependencies = [
  "bzip2",
  "hex",
@@ -6401,24 +6401,24 @@ dependencies = [
 
 [[package]]
 name = "jdix-core"
-version = "0.0.3"
-source = "git+https://github.com/jdx/jdix?rev=4f3775f7f47a1a8f96865d41e085950533b97bfd#4f3775f7f47a1a8f96865d41e085950533b97bfd"
+version = "0.0.4"
+source = "git+https://github.com/jdx/jdix?rev=fa7a8cd3bd7824ea51414bff4ff0a13ed859d498#fa7a8cd3bd7824ea51414bff4ff0a13ed859d498"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "jdix-env"
-version = "0.0.3"
-source = "git+https://github.com/jdx/jdix?rev=4f3775f7f47a1a8f96865d41e085950533b97bfd#4f3775f7f47a1a8f96865d41e085950533b97bfd"
+version = "0.0.4"
+source = "git+https://github.com/jdx/jdix?rev=fa7a8cd3bd7824ea51414bff4ff0a13ed859d498#fa7a8cd3bd7824ea51414bff4ff0a13ed859d498"
 dependencies = [
  "jdix-core",
 ]
 
 [[package]]
 name = "jdix-index"
-version = "0.0.3"
-source = "git+https://github.com/jdx/jdix?rev=4f3775f7f47a1a8f96865d41e085950533b97bfd#4f3775f7f47a1a8f96865d41e085950533b97bfd"
+version = "0.0.4"
+source = "git+https://github.com/jdx/jdix?rev=fa7a8cd3bd7824ea51414bff4ff0a13ed859d498#fa7a8cd3bd7824ea51414bff4ff0a13ed859d498"
 dependencies = [
  "ed25519-dalek 3.0.0",
  "hex",
@@ -6431,8 +6431,8 @@ dependencies = [
 
 [[package]]
 name = "jdix-lib"
-version = "0.0.3"
-source = "git+https://github.com/jdx/jdix?rev=4f3775f7f47a1a8f96865d41e085950533b97bfd#4f3775f7f47a1a8f96865d41e085950533b97bfd"
+version = "0.0.4"
+source = "git+https://github.com/jdx/jdix?rev=fa7a8cd3bd7824ea51414bff4ff0a13ed859d498#fa7a8cd3bd7824ea51414bff4ff0a13ed859d498"
 dependencies = [
  "getrandom 0.4.4",
  "jdix-brew",
@@ -6452,8 +6452,8 @@ dependencies = [
 
 [[package]]
 name = "jdix-nix-build"
-version = "0.0.3"
-source = "git+https://github.com/jdx/jdix?rev=4f3775f7f47a1a8f96865d41e085950533b97bfd#4f3775f7f47a1a8f96865d41e085950533b97bfd"
+version = "0.0.4"
+source = "git+https://github.com/jdx/jdix?rev=fa7a8cd3bd7824ea51414bff4ff0a13ed859d498#fa7a8cd3bd7824ea51414bff4ff0a13ed859d498"
 dependencies = [
  "agent-bridle-fdguard",
  "base64 0.23.1",
@@ -6479,8 +6479,8 @@ dependencies = [
 
 [[package]]
 name = "jdix-nix-eval"
-version = "0.0.3"
-source = "git+https://github.com/jdx/jdix?rev=4f3775f7f47a1a8f96865d41e085950533b97bfd#4f3775f7f47a1a8f96865d41e085950533b97bfd"
+version = "0.0.4"
+source = "git+https://github.com/jdx/jdix?rev=fa7a8cd3bd7824ea51414bff4ff0a13ed859d498#fa7a8cd3bd7824ea51414bff4ff0a13ed859d498"
 dependencies = [
  "hex",
  "jdix-core",
@@ -6496,8 +6496,8 @@ dependencies = [
 
 [[package]]
 name = "jdix-nix-runtime"
-version = "0.0.3"
-source = "git+https://github.com/jdx/jdix?rev=4f3775f7f47a1a8f96865d41e085950533b97bfd#4f3775f7f47a1a8f96865d41e085950533b97bfd"
+version = "0.0.4"
+source = "git+https://github.com/jdx/jdix?rev=fa7a8cd3bd7824ea51414bff4ff0a13ed859d498#fa7a8cd3bd7824ea51414bff4ff0a13ed859d498"
 dependencies = [
  "lzma-rust2 0.26.1",
  "rustix 1.1.6",
@@ -6509,8 +6509,8 @@ dependencies = [
 
 [[package]]
 name = "jdix-relocate"
-version = "0.0.3"
-source = "git+https://github.com/jdx/jdix?rev=4f3775f7f47a1a8f96865d41e085950533b97bfd#4f3775f7f47a1a8f96865d41e085950533b97bfd"
+version = "0.0.4"
+source = "git+https://github.com/jdx/jdix?rev=fa7a8cd3bd7824ea51414bff4ff0a13ed859d498#fa7a8cd3bd7824ea51414bff4ff0a13ed859d498"
 dependencies = [
  "data-encoding",
  "exacl",
@@ -6524,8 +6524,8 @@ dependencies = [
 
 [[package]]
 name = "jdix-store"
-version = "0.0.3"
-source = "git+https://github.com/jdx/jdix?rev=4f3775f7f47a1a8f96865d41e085950533b97bfd#4f3775f7f47a1a8f96865d41e085950533b97bfd"
+version = "0.0.4"
+source = "git+https://github.com/jdx/jdix?rev=fa7a8cd3bd7824ea51414bff4ff0a13ed859d498#fa7a8cd3bd7824ea51414bff4ff0a13ed859d498"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek 3.0.0",
