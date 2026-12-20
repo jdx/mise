@@ -18,9 +18,10 @@ and skips shellHook by default. The command gets a temporary home and no network
 Only the flake's shell applies. A mise.toml next to the flake does not
 change it: its [tools] and [env] are not added, even when mise starts from
 a mise environment, and its locked [packages] are added only with
---with-packages. The other way round, mise exec, mise run and activation
-never use the flake. mise.lock and flake.lock are separate, and updating
-one never rewrites the other.
+--with-packages. The other way round, mise exec, mise run and mise env
+use the flake only when given --flake, and activation never does.
+mise.lock and flake.lock are separate, and updating one never rewrites
+the other.
 
 Like nix develop, mise installs the inputs the signed cache has and builds
 the rest in a sandbox with no network, credentials or home directory:

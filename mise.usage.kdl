@@ -4569,10 +4569,10 @@ Values are quoted and escaped where needed so mise reads them back unchanged. To
 
 FLAKE is a local directory with an optional #name, as for `mise nix
 dev`. Without a value, the nearest flake's default shell. Its
-stdenv setup runs once in a sandbox, and what it exports becomes a
-layer above the inherited environment and tools from global or parent
-configs, and below this project's tools and every [env]. The shell
-hook does not run unless --hook is given.
+stdenv setup runs once in a sandbox, and what it exports becomes the
+top layer of the environment: its variables win over every tool,
+[env] and task variable, and its PATH entries come first. The shell
+hook does not run unless `mise x` is given --hook.
 """#
         arg "[FLAKE]" required=#false var_min=0 var_max=1
     }
@@ -4581,8 +4581,10 @@ hook does not run unless --hook is given.
         long_help #"""
 [experimental] Run the flake shell's hook on the host before the command
 
-The hook is project code. It runs with your permissions, files and
-network, in bash, and what it exports reaches the command.
+Only `mise x` runs the hook. For tasks, use
+`mise x --flake --hook -- mise run TASK`. The hook is project code. It
+runs with your permissions, files and network, in bash, after you
+approve its exact text, and what it exports reaches the command.
 """#
     }
     flag "-h --help" help="Print help" action=help builtin=#true
@@ -4697,10 +4699,10 @@ SystemRoot and TEMP.
 
 FLAKE is a local directory with an optional #name, as for `mise nix
 dev`. Without a value, the nearest flake's default shell. Its
-stdenv setup runs once in a sandbox, and what it exports becomes a
-layer above the inherited environment and tools from global or parent
-configs, and below this project's tools and every [env]. The shell
-hook does not run unless --hook is given.
+stdenv setup runs once in a sandbox, and what it exports becomes the
+top layer of the environment: its variables win over every tool,
+[env] and task variable, and its PATH entries come first. The shell
+hook does not run unless `mise x` is given --hook.
 """#
         arg "[FLAKE]" required=#false var_min=0 var_max=1
     }
@@ -4709,8 +4711,10 @@ hook does not run unless --hook is given.
         long_help #"""
 [experimental] Run the flake shell's hook on the host before the command
 
-The hook is project code. It runs with your permissions, files and
-network, in bash, and what it exports reaches the command.
+Only `mise x` runs the hook. For tasks, use
+`mise x --flake --hook -- mise run TASK`. The hook is project code. It
+runs with your permissions, files and network, in bash, after you
+approve its exact text, and what it exports reaches the command.
 """#
     }
     flag "-h --help" help="Print help" action=help builtin=#true
@@ -6071,9 +6075,10 @@ cmd nix subcommand_required=#true help="[experimental] Develop, build, run and i
     long_help #"""
 [experimental] Develop, build, run and inspect local flakes, and manage mise's Nix store
 
-The same verbs and flags as jdix, without installing Nix. To use a flake's
-development shell in mise's own commands, pass --flake to mise exec, mise
-run or mise env.
+Named like jdix's commands, without installing Nix. So far mise has dev,
+build, run, eval and store; build selects an output with --output NAME,
+not jdix's ref^out syntax. To use a flake's development shell in mise's
+own commands, pass --flake to mise exec, mise run or mise env.
 """#
     flag "-h --help" help="Print help" action=help builtin=#true
     cmd build help="[experimental] Build a local flake package using the signed Nix cache" {
@@ -6142,9 +6147,10 @@ and skips shellHook by default. The command gets a temporary home and no network
 Only the flake's shell applies. A mise.toml next to the flake does not
 change it: its [tools] and [env] are not added, even when mise starts from
 a mise environment, and its locked [packages] are added only with
---with-packages. The other way round, mise exec, mise run and activation
-never use the flake. mise.lock and flake.lock are separate, and updating
-one never rewrites the other.
+--with-packages. The other way round, mise exec, mise run and mise env
+use the flake only when given --flake, and activation never does.
+mise.lock and flake.lock are separate, and updating one never rewrites
+the other.
 
 Like nix develop, mise installs the inputs the signed cache has and builds
 the rest in a sandbox with no network, credentials or home directory:
@@ -7704,10 +7710,10 @@ Set `task.timings = true` to show it by default.
 
 FLAKE is a local directory with an optional #name, as for `mise nix
 dev`. Without a value, the nearest flake's default shell. Its
-stdenv setup runs once in a sandbox, and what it exports becomes a
-layer above the inherited environment and tools from global or parent
-configs, and below this project's tools and every [env]. The shell
-hook does not run unless --hook is given.
+stdenv setup runs once in a sandbox, and what it exports becomes the
+top layer of the environment: its variables win over every tool,
+[env] and task variable, and its PATH entries come first. The shell
+hook does not run unless `mise x` is given --hook.
 """#
         arg "[FLAKE]" required=#false var_min=0 var_max=1
     }
@@ -7716,8 +7722,10 @@ hook does not run unless --hook is given.
         long_help #"""
 [experimental] Run the flake shell's hook on the host before the command
 
-The hook is project code. It runs with your permissions, files and
-network, in bash, and what it exports reaches the command.
+Only `mise x` runs the hook. For tasks, use
+`mise x --flake --hook -- mise run TASK`. The hook is project code. It
+runs with your permissions, files and network, in bash, after you
+approve its exact text, and what it exports reaches the command.
 """#
     }
     mount run="mise tasks --usage" synopsis="[TASK] [ARGS]…"
@@ -9367,10 +9375,10 @@ Set `task.timings = true` to show it by default.
 
 FLAKE is a local directory with an optional #name, as for `mise nix
 dev`. Without a value, the nearest flake's default shell. Its
-stdenv setup runs once in a sandbox, and what it exports becomes a
-layer above the inherited environment and tools from global or parent
-configs, and below this project's tools and every [env]. The shell
-hook does not run unless --hook is given.
+stdenv setup runs once in a sandbox, and what it exports becomes the
+top layer of the environment: its variables win over every tool,
+[env] and task variable, and its PATH entries come first. The shell
+hook does not run unless `mise x` is given --hook.
 """#
             arg "[FLAKE]" required=#false var_min=0 var_max=1
         }
@@ -9379,8 +9387,10 @@ hook does not run unless --hook is given.
             long_help #"""
 [experimental] Run the flake shell's hook on the host before the command
 
-The hook is project code. It runs with your permissions, files and
-network, in bash, and what it exports reaches the command.
+Only `mise x` runs the hook. For tasks, use
+`mise x --flake --hook -- mise run TASK`. The hook is project code. It
+runs with your permissions, files and network, in bash, after you
+approve its exact text, and what it exports reaches the command.
 """#
         }
         mount run="mise tasks --usage" synopsis="[TASK] [ARGS]…"
