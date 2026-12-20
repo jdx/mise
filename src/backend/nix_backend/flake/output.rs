@@ -68,10 +68,14 @@ pub(super) fn stage<R: Read>(
     let prefix = dir.path.join("r");
     private_dir(&prefix)?;
     let (report, pending) = match receipt {
-        Some(receipt) => (
-            receipt.replay(closure, name, client, &cache.store, &prefix, &prefix)?,
-            None,
-        ),
+        Some(mut receipt) => {
+            // Replay records this mise's relocation transform in the receipt.
+            // Save it again when that changed, so later checks accept the prefix.
+            let before = serde_json::to_vec(&receipt)?;
+            let report = receipt.replay(closure, name, client, &cache.store, &prefix, &prefix)?;
+            let changed = serde_json::to_vec(&receipt)? != before;
+            (report, changed.then_some(receipt))
+        }
         None => {
             let (report, receipt) = ClosurePlan::substitute_recorded(
                 closure, name, client, &cache.store, &prefix, &prefix,
