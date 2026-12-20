@@ -736,6 +736,10 @@ pub struct PruneDeclarations {
     /// The brew tap URLs of every config, also for dependencies of a declared
     /// package.
     pub brew_taps: BTreeMap<String, String>,
+    /// The brew packages of each config with that config's own formula options,
+    /// so the kept closure is the one each of those builds resolves.
+    #[cfg(unix)]
+    pub brew_groups: Vec<mise_system_packages::brew::PruneGroup>,
 }
 
 impl PruneDeclarations {
@@ -780,13 +784,47 @@ fn prune_declarations_from_config_files(
     let mut brew_taps = brew_taps_from_config_files(current);
     brew_taps.extend(brew_taps_from_config_files(tracked));
     let mut requests: IndexMap<String, Vec<PackageRequest>> = IndexMap::new();
+    #[cfg(unix)]
+    let mut brew_groups: Vec<mise_system_packages::brew::PruneGroup> = vec![];
     for (path, cf) in current.iter().chain(tracked) {
         cf.check_bootstrap_config()?;
         let file = ConfigMap::from_iter([(path.clone(), cf.clone())]);
         // a file's own tap URL wins over another project's for the same tap
         let mut file_taps = brew_taps.clone();
         file_taps.extend(brew_taps_from_config_files(&file));
-        let mut by_mgr = package_requests_from_config_files(&file, &file_taps, false).0;
+        let (mut by_mgr, file_options) =
+            package_requests_from_config_files(&file, &file_taps, false);
+        // Projects can select different options for one formula, which turn
+        // its dependencies on and off, so a config's packages are resolved with
+        // that config's options only.
+        #[cfg(unix)]
+        {
+            let mut options: BTreeMap<String, Vec<String>> = file_options
+                .get("brew")
+                .and_then(|options| options.brew_formula_options())
+                .cloned()
+                .unwrap_or_default();
+            for selected in options.values_mut() {
+                selected.sort();
+                selected.dedup();
+            }
+            let present: Vec<PackageRequest> = by_mgr
+                .get("brew")
+                .into_iter()
+                .flatten()
+                .filter(|request| {
+                    request.desired == mise_system_packages::PackageDesiredState::Present
+                })
+                .cloned()
+                .collect();
+            // projects that repeat a declaration are resolved once
+            let group = (present, options);
+            if !group.0.is_empty() && !brew_groups.contains(&group) {
+                brew_groups.push(group);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = file_options;
         for manager in managers {
             let merged = requests.entry(manager.to_string()).or_default();
             for request in by_mgr.shift_remove(*manager).unwrap_or_default() {
@@ -805,6 +843,8 @@ fn prune_declarations_from_config_files(
     Ok(PruneDeclarations {
         requests,
         brew_taps: brew_taps.into_iter().collect(),
+        #[cfg(unix)]
+        brew_groups,
     })
 }
 
@@ -2996,12 +3036,23 @@ fn preview_package_configs(
 
 /// Give the apt and dnf entries of `mgrs` the `[bootstrap.apt.sources]` and
 /// `[bootstrap.dnf.repos]` they install from, for callers that build requests
-/// without the config.
+/// without the config: a tool's system dependencies and `packages use`. They
+/// install named packages, so they add sources but remove none; a source
+/// declared absent is left to a run of the whole config.
 pub fn attach_package_sources(config: &Config, mgrs: &mut [ManagerPackages]) {
-    for (manager, sources) in package_sources_from_config_files(&config.config_files()) {
+    for (manager, mut sources) in package_sources_from_config_files(&config.config_files()) {
+        drop_absent_sources(&mut sources);
         for mp in mgrs.iter_mut().filter(|mp| mp.manager.name() == manager) {
             mp.options = sources.clone();
         }
+    }
+}
+
+/// Leave out the apt sources declared absent, for a run that installs named
+/// packages or upgrades, and must not remove sources.
+pub(crate) fn drop_absent_sources(options: &mut ManagerPackageOptions) {
+    if let ManagerPackageOptions::Apt { sources } = options {
+        sources.retain(|source| source.kind != packages::apt_sources::AptSourceKind::Absent);
     }
 }
 
@@ -3101,6 +3152,11 @@ fn resolve_managers(
         }
     }
     let ResolveOpts { strict } = opts;
+    // a run for named packages adds the sources they may come from, but does
+    // not remove sources: that is left to a run of the whole config
+    if strict && let Some(options) = manager_options.get_mut("apt") {
+        drop_absent_sources(options);
+    }
     let enabled = mise_settings::Settings::get()
         .system_packages
         .managers
@@ -3154,6 +3210,29 @@ fn resolve_managers(
                     );
                 }
             }
+        }
+    }
+    // A source declared absent is often what is left once its packages are
+    // gone from the config, so a whole-config run removes it even when no apt
+    // package is declared. Present sources still wait for a package that needs
+    // them, and a run for named packages leaves sources alone.
+    if !strict
+        && let Some(ManagerPackageOptions::Apt { sources }) = manager_options.shift_remove("apt")
+        && let Some(manager) = managers.get("apt")
+    {
+        let absent = sources
+            .into_iter()
+            .filter(|source| source.kind == packages::apt_sources::AptSourceKind::Absent)
+            .collect::<Vec<_>>();
+        if !absent.is_empty() {
+            out.push(ManagerPackages {
+                manager: manager.clone(),
+                requests: vec![],
+                options: ManagerPackageOptions::Apt { sources: absent },
+                disabled: enabled
+                    .as_ref()
+                    .is_some_and(|e| !e.iter().any(|m| m == "apt")),
+            });
         }
     }
     Ok(out)
@@ -3401,6 +3480,73 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
             ]
         );
         assert!(declared.take("brew-cask").is_empty());
+        Ok(())
+    }
+
+    /// A kept formula is resolved with the options its config selects, since
+    /// they decide a tap formula's dependencies; each config's selection is
+    /// kept apart, so one project's `without-` cannot drop another's dependency.
+    #[cfg(unix)]
+    #[test]
+    fn prune_declarations_collect_formula_options_of_every_config() -> Result<()> {
+        let (_current_dir, current) = config_map_from_toml(&[(
+            "current.toml",
+            r#"
+                [bootstrap.packages]
+                "brew:acme/tools/widget" = { options = ["with-fancy"] }
+                "brew:jq" = "latest"
+            "#,
+        )])?;
+        let (_tracked_dir, tracked) = config_map_from_toml(&[(
+            "tracked.toml",
+            r#"
+                [bootstrap.packages]
+                "brew:acme/tools/widget" = { options = ["without-libssl", "with-fancy"] }
+            "#,
+        )])?;
+        let declared = prune_declarations_from_config_files(&current, &tracked, &["brew"])?;
+        let widget = |options: &[&str]| {
+            BTreeMap::from([(
+                "acme/tools/widget".to_string(),
+                options.iter().map(|o| o.to_string()).collect::<Vec<_>>(),
+            )])
+        };
+        let groups = declared
+            .brew_groups
+            .iter()
+            .map(|(requests, options)| {
+                (
+                    requests.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+                    options.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            groups,
+            vec![
+                (vec!["acme/tools/widget", "jq"], widget(&["with-fancy"])),
+                (
+                    vec!["acme/tools/widget"],
+                    widget(&["with-fancy", "without-libssl"])
+                ),
+            ]
+        );
+        Ok(())
+    }
+
+    /// Projects that repeat a declaration and its options are resolved once.
+    #[cfg(unix)]
+    #[test]
+    fn prune_declarations_resolve_identical_brew_groups_once() -> Result<()> {
+        let toml = r#"
+            [bootstrap.packages]
+            "brew:acme/tools/widget" = { options = ["with-fancy"] }
+        "#;
+        let (_current_dir, current) = config_map_from_toml(&[("current.toml", toml)])?;
+        let (_tracked_dir, tracked) =
+            config_map_from_toml(&[("one.toml", toml), ("two.toml", toml)])?;
+        let declared = prune_declarations_from_config_files(&current, &tracked, &["brew"])?;
+        assert_eq!(declared.brew_groups.len(), 1);
         Ok(())
     }
 
@@ -4309,6 +4455,76 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
         let msg = err.to_string();
         assert!(msg.contains("'winget:Git.Git'"), "{msg}");
         assert!(msg.contains("'winget:git.git'"), "{msg}");
+        Ok(())
+    }
+
+    /// A source declared absent is removed even once no apt package is left in
+    /// the config.
+    #[cfg(unix)]
+    #[test]
+    fn absent_apt_source_runs_apt_without_packages() -> Result<()> {
+        let apt = |toml: &str| -> Result<Option<ManagerPackages>> {
+            let (_dir, config_files) = config_map_from_toml(&[("mise.toml", toml)])?;
+            Ok(packages_from_config_files(&config_files)?
+                .into_iter()
+                .find(|mp| mp.manager.name() == "apt"))
+        };
+        let apt_only_sources = apt(r#"
+            [bootstrap.apt.sources]
+            gone = { state = "absent" }
+            git-core = { ppa = "git-core/ppa" }
+        "#)?
+        .expect("an absent source runs apt");
+        assert!(apt_only_sources.requests.is_empty());
+        let ManagerPackageOptions::Apt { sources } = &apt_only_sources.options else {
+            panic!("expected apt sources");
+        };
+        // only the absent one: git-core is not added without a package from it
+        assert_eq!(
+            sources.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["gone"]
+        );
+        // a run for a named apt package adds sources but removes none
+        let (_dir, config_files) = config_map_from_toml(&[(
+            "mise.toml",
+            r#"
+                [bootstrap.apt.sources]
+                gone = { state = "absent" }
+                git-core = { ppa = "git-core/ppa" }
+            "#,
+        )])?;
+        let named = packages_from_specs_with_config_files(&["apt:git".to_string()], &config_files)?
+            .into_iter()
+            .find(|mp| mp.manager.name() == "apt")
+            .expect("apt runs for apt:git");
+        let ManagerPackageOptions::Apt { sources } = &named.options else {
+            panic!("expected apt sources");
+        };
+        assert_eq!(
+            sources.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["git-core"]
+        );
+        // so do system dependencies and `packages use`, which attach sources
+        let (_, mut attached) = package_sources_from_config_files(&config_files)
+            .into_iter()
+            .find(|(manager, _)| *manager == "apt")
+            .expect("apt sources");
+        drop_absent_sources(&mut attached);
+        let ManagerPackageOptions::Apt { sources } = &attached else {
+            panic!("expected apt sources");
+        };
+        assert_eq!(
+            sources.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["git-core"]
+        );
+        // sources alone add nothing until a package needs them, as before
+        assert!(
+            apt(r#"
+                [bootstrap.apt.sources]
+                git-core = { ppa = "git-core/ppa" }
+            "#)?
+            .is_none()
+        );
         Ok(())
     }
 

@@ -121,103 +121,103 @@ url = "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9
 url_api = "https://api.github.com/repos/nextest-rs/nextest/releases/assets/882050556"
 
 [[tools.arbitre]]
-version = "3.0.0"
+version = "3.1.0"
 backend = "packslip:github.com/jdx/arbitre"
 specifiers = ["latest"]
 
 [tools.arbitre."platforms.linux-arm64"]
-checksum = "sha256:3102ab2308012ea3c82e2ed8b7c6209be533cae444a3f49b730e9649ba96bcac"
-url = "https://github.com/jdx/arbitre/releases/download/v3.0.0/arbitre_3.0.0_linux_arm64.tar.gz"
+checksum = "sha256:e0adaa491c40591e6220c27c305124bcf9dde8d0c8dfd9264965a92e7b893156"
+url = "https://github.com/jdx/arbitre/releases/download/v3.1.0/arbitre_3.1.0_linux_arm64.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/arbitre/.github/workflows/release-v3.yaml"
 
 [tools.arbitre."platforms.linux-arm64-musl"]
-checksum = "sha256:3102ab2308012ea3c82e2ed8b7c6209be533cae444a3f49b730e9649ba96bcac"
-url = "https://github.com/jdx/arbitre/releases/download/v3.0.0/arbitre_3.0.0_linux_arm64.tar.gz"
+checksum = "sha256:e0adaa491c40591e6220c27c305124bcf9dde8d0c8dfd9264965a92e7b893156"
+url = "https://github.com/jdx/arbitre/releases/download/v3.1.0/arbitre_3.1.0_linux_arm64.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/arbitre/.github/workflows/release-v3.yaml"
 
 [tools.arbitre."platforms.linux-x64"]
-checksum = "sha256:044b6c032ca208eb68f1a0d2f811ccf212d9cc1b7579ea1b850db130bf358a6d"
-url = "https://github.com/jdx/arbitre/releases/download/v3.0.0/arbitre_3.0.0_linux_amd64.tar.gz"
+checksum = "sha256:158fc62366da34cf3461e2b606ca64026c62bbc1c85b2e4b97d31a64ed9a13e9"
+url = "https://github.com/jdx/arbitre/releases/download/v3.1.0/arbitre_3.1.0_linux_amd64.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/arbitre/.github/workflows/release-v3.yaml"
 
 [tools.arbitre."platforms.linux-x64-baseline"]
-checksum = "sha256:044b6c032ca208eb68f1a0d2f811ccf212d9cc1b7579ea1b850db130bf358a6d"
-url = "https://github.com/jdx/arbitre/releases/download/v3.0.0/arbitre_3.0.0_linux_amd64.tar.gz"
+checksum = "sha256:158fc62366da34cf3461e2b606ca64026c62bbc1c85b2e4b97d31a64ed9a13e9"
+url = "https://github.com/jdx/arbitre/releases/download/v3.1.0/arbitre_3.1.0_linux_amd64.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/arbitre/.github/workflows/release-v3.yaml"
 
 [tools.arbitre."platforms.linux-x64-musl"]
-checksum = "sha256:044b6c032ca208eb68f1a0d2f811ccf212d9cc1b7579ea1b850db130bf358a6d"
-url = "https://github.com/jdx/arbitre/releases/download/v3.0.0/arbitre_3.0.0_linux_amd64.tar.gz"
+checksum = "sha256:158fc62366da34cf3461e2b606ca64026c62bbc1c85b2e4b97d31a64ed9a13e9"
+url = "https://github.com/jdx/arbitre/releases/download/v3.1.0/arbitre_3.1.0_linux_amd64.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/arbitre/.github/workflows/release-v3.yaml"
 
 [tools.arbitre."platforms.linux-x64-musl-baseline"]
-checksum = "sha256:044b6c032ca208eb68f1a0d2f811ccf212d9cc1b7579ea1b850db130bf358a6d"
-url = "https://github.com/jdx/arbitre/releases/download/v3.0.0/arbitre_3.0.0_linux_amd64.tar.gz"
+checksum = "sha256:158fc62366da34cf3461e2b606ca64026c62bbc1c85b2e4b97d31a64ed9a13e9"
+url = "https://github.com/jdx/arbitre/releases/download/v3.1.0/arbitre_3.1.0_linux_amd64.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/arbitre/.github/workflows/release-v3.yaml"
 
 [tools.arbitre."platforms.macos-arm64"]
-checksum = "sha256:85994f7c5d89817c2c06e95d809def4ef98ca921c59270331ff27552e21608f6"
-url = "https://github.com/jdx/arbitre/releases/download/v3.0.0/arbitre_3.0.0_darwin_arm64.tar.gz"
+checksum = "sha256:930459d98e3006c5d1db3758971975f080d2e49600415a48c856d95f023f52e4"
+url = "https://github.com/jdx/arbitre/releases/download/v3.1.0/arbitre_3.1.0_darwin_arm64.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/arbitre/.github/workflows/release-v3.yaml"
 
 [tools.arbitre."platforms.windows-x64"]
-checksum = "sha256:a30a5a5d66cdd686d14d1e70d18f64f011454224592f0b8e5c54ea99d66c4380"
-url = "https://github.com/jdx/arbitre/releases/download/v3.0.0/arbitre_3.0.0_windows_amd64.zip"
+checksum = "sha256:90d7462c40342aff12c4205a388a400aa91ebeda896801b99ade879dbbd8f2fa"
+url = "https://github.com/jdx/arbitre/releases/download/v3.1.0/arbitre_3.1.0_windows_amd64.zip"
 signer = "sigstore-oidc:https://github.com/jdx/arbitre/.github/workflows/release-v3.yaml"
 
 [tools.arbitre."platforms.windows-x64-baseline"]
-checksum = "sha256:a30a5a5d66cdd686d14d1e70d18f64f011454224592f0b8e5c54ea99d66c4380"
-url = "https://github.com/jdx/arbitre/releases/download/v3.0.0/arbitre_3.0.0_windows_amd64.zip"
+checksum = "sha256:90d7462c40342aff12c4205a388a400aa91ebeda896801b99ade879dbbd8f2fa"
+url = "https://github.com/jdx/arbitre/releases/download/v3.1.0/arbitre_3.1.0_windows_amd64.zip"
 signer = "sigstore-oidc:https://github.com/jdx/arbitre/.github/workflows/release-v3.yaml"
 
 [[tools.aube]]
-version = "2.12.0"
+version = "2.13.0"
 backend = "packslip:github.com/aubepkg/aube"
 specifiers = ["latest"]
 
 [tools.aube."platforms.linux-arm64"]
-checksum = "sha256:ed67521d84093727b0d1be5c34e6122db65dfcc2c57e134717ec71c4b9218c22"
-url = "https://github.com/aubepkg/aube/releases/download/v2.12.0/aube-v2.12.0-aarch64-unknown-linux-gnu.tar.gz"
+checksum = "sha256:386ed6d08c4975fa5b63f370d4e154eb6ff3f6a68130cbaa96948cc21e0984c4"
+url = "https://github.com/aubepkg/aube/releases/download/v2.13.0/aube-v2.13.0-aarch64-unknown-linux-gnu.tar.gz"
 signer = "sigstore-oidc:https://github.com/aubepkg/aube/.github/workflows/release.yml"
 
 [tools.aube."platforms.linux-arm64-musl"]
-checksum = "sha256:522c92b2b2e10139f46af315d98089d626c7cf303886dfa8aa18a7de1f20d77b"
-url = "https://github.com/aubepkg/aube/releases/download/v2.12.0/aube-v2.12.0-aarch64-unknown-linux-musl.tar.gz"
+checksum = "sha256:5374a6700c707c4ef3ea1fd3fc359a55e1148fd4563dcb78878f50161ba44aa1"
+url = "https://github.com/aubepkg/aube/releases/download/v2.13.0/aube-v2.13.0-aarch64-unknown-linux-musl.tar.gz"
 signer = "sigstore-oidc:https://github.com/aubepkg/aube/.github/workflows/release.yml"
 
 [tools.aube."platforms.linux-x64"]
-checksum = "sha256:427c89f144cd12ed5b0deeff2a59658cffbcb792cbc7310b2c48ff2eb4133cea"
-url = "https://github.com/aubepkg/aube/releases/download/v2.12.0/aube-v2.12.0-x86_64-unknown-linux-gnu.tar.gz"
+checksum = "sha256:21ecf3d7173ba4b6cd212a1052f964d909c73f3d78046a0cb4219a99db514ea2"
+url = "https://github.com/aubepkg/aube/releases/download/v2.13.0/aube-v2.13.0-x86_64-unknown-linux-gnu.tar.gz"
 signer = "sigstore-oidc:https://github.com/aubepkg/aube/.github/workflows/release.yml"
 
 [tools.aube."platforms.linux-x64-baseline"]
-checksum = "sha256:427c89f144cd12ed5b0deeff2a59658cffbcb792cbc7310b2c48ff2eb4133cea"
-url = "https://github.com/aubepkg/aube/releases/download/v2.12.0/aube-v2.12.0-x86_64-unknown-linux-gnu.tar.gz"
+checksum = "sha256:21ecf3d7173ba4b6cd212a1052f964d909c73f3d78046a0cb4219a99db514ea2"
+url = "https://github.com/aubepkg/aube/releases/download/v2.13.0/aube-v2.13.0-x86_64-unknown-linux-gnu.tar.gz"
 signer = "sigstore-oidc:https://github.com/aubepkg/aube/.github/workflows/release.yml"
 
 [tools.aube."platforms.linux-x64-musl"]
-checksum = "sha256:ce6cbafbe1749383b3e34005007e2ca47ad8372bb709c261422c66c0d3c70d4c"
-url = "https://github.com/aubepkg/aube/releases/download/v2.12.0/aube-v2.12.0-x86_64-unknown-linux-musl.tar.gz"
+checksum = "sha256:5a5fffa2143276b2b950319da69af64e920aa5cecb78a976f17fc05d319f656b"
+url = "https://github.com/aubepkg/aube/releases/download/v2.13.0/aube-v2.13.0-x86_64-unknown-linux-musl.tar.gz"
 signer = "sigstore-oidc:https://github.com/aubepkg/aube/.github/workflows/release.yml"
 
 [tools.aube."platforms.linux-x64-musl-baseline"]
-checksum = "sha256:ce6cbafbe1749383b3e34005007e2ca47ad8372bb709c261422c66c0d3c70d4c"
-url = "https://github.com/aubepkg/aube/releases/download/v2.12.0/aube-v2.12.0-x86_64-unknown-linux-musl.tar.gz"
+checksum = "sha256:5a5fffa2143276b2b950319da69af64e920aa5cecb78a976f17fc05d319f656b"
+url = "https://github.com/aubepkg/aube/releases/download/v2.13.0/aube-v2.13.0-x86_64-unknown-linux-musl.tar.gz"
 signer = "sigstore-oidc:https://github.com/aubepkg/aube/.github/workflows/release.yml"
 
 [tools.aube."platforms.macos-arm64"]
-checksum = "sha256:1ed69913708d5f8a5aa45d7d4ad201d68d38c77e11d2bd1da4ba3baf7601bcc9"
-url = "https://github.com/aubepkg/aube/releases/download/v2.12.0/aube-v2.12.0-aarch64-apple-darwin.tar.gz"
+checksum = "sha256:12ab006bda53f7f15cebefcd2327771e37ec747c3237fb71c93c8df54babb891"
+url = "https://github.com/aubepkg/aube/releases/download/v2.13.0/aube-v2.13.0-aarch64-apple-darwin.tar.gz"
 signer = "sigstore-oidc:https://github.com/aubepkg/aube/.github/workflows/release.yml"
 
 [tools.aube."platforms.windows-x64"]
-checksum = "sha256:51a4f258c67a18214f6c50d6f3615a0588c1de70151ff243f3b2649ab29c1cba"
-url = "https://github.com/aubepkg/aube/releases/download/v2.12.0/aube-v2.12.0-x86_64-pc-windows-msvc.zip"
+checksum = "sha256:e533718384b624fe620b1d1af0fc7e44d0d6295d759261aede42ad93bc2ef67f"
+url = "https://github.com/aubepkg/aube/releases/download/v2.13.0/aube-v2.13.0-x86_64-pc-windows-msvc.zip"
 signer = "sigstore-oidc:https://github.com/aubepkg/aube/.github/workflows/release.yml"
 
 [tools.aube."platforms.windows-x64-baseline"]
-checksum = "sha256:51a4f258c67a18214f6c50d6f3615a0588c1de70151ff243f3b2649ab29c1cba"
-url = "https://github.com/aubepkg/aube/releases/download/v2.12.0/aube-v2.12.0-x86_64-pc-windows-msvc.zip"
+checksum = "sha256:e533718384b624fe620b1d1af0fc7e44d0d6295d759261aede42ad93bc2ef67f"
+url = "https://github.com/aubepkg/aube/releases/download/v2.13.0/aube-v2.13.0-x86_64-pc-windows-msvc.zip"
 signer = "sigstore-oidc:https://github.com/aubepkg/aube/.github/workflows/release.yml"
 
 [[tools.cargo-binstall]]
@@ -774,95 +774,95 @@ url = "https://github.com/LuaLS/lua-language-server/releases/download/3.19.4/lua
 url_api = "https://api.github.com/repos/LuaLS/lua-language-server/releases/assets/873951861"
 
 [[tools.mr-boxington]]
-version = "2.2.0"
+version = "2.4.0"
 backend = "packslip:github.com/jdx/mr-boxington"
 specifiers = ["latest"]
 
 [tools.mr-boxington."platforms.linux-arm64"]
-checksum = "sha256:2959bddb8800a8b425ae9af163f670f561691667a31eb32ce5b2028922518803"
-url = "https://github.com/jdx/mr-boxington/releases/download/v2.2.0/mbx-aarch64-unknown-linux-gnu.tar.gz"
+checksum = "sha256:401330424f59896e3cd7befb63e10c01dda131eac70c9aea172be446da05a5a3"
+url = "https://github.com/jdx/mr-boxington/releases/download/v2.4.0/mbx-aarch64-unknown-linux-gnu.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/mr-boxington/.github/workflows/release.yml"
 
 [tools.mr-boxington."platforms.linux-arm64-musl"]
-checksum = "sha256:e333266aef198510fd0547ad9237b6bd3895337c7d1208e0b5aa16817e057464"
-url = "https://github.com/jdx/mr-boxington/releases/download/v2.2.0/mbx-aarch64-unknown-linux-musl.tar.gz"
+checksum = "sha256:4bbe93b9b5692f461a262c4559d3b3a7458593b125e8f15521793983bb4849f6"
+url = "https://github.com/jdx/mr-boxington/releases/download/v2.4.0/mbx-aarch64-unknown-linux-musl.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/mr-boxington/.github/workflows/release.yml"
 
 [tools.mr-boxington."platforms.linux-x64"]
-checksum = "sha256:b3acce88bb46112ffe26f2a8610290a3a235b95ffe7f25b8e2e151e3071513a1"
-url = "https://github.com/jdx/mr-boxington/releases/download/v2.2.0/mbx-x86_64-unknown-linux-gnu.tar.gz"
+checksum = "sha256:82b84e9aff361d21a7285358d9bc311b8967705e335102de8b003b6d68fdef72"
+url = "https://github.com/jdx/mr-boxington/releases/download/v2.4.0/mbx-x86_64-unknown-linux-gnu.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/mr-boxington/.github/workflows/release.yml"
 
 [tools.mr-boxington."platforms.linux-x64-baseline"]
-checksum = "sha256:b3acce88bb46112ffe26f2a8610290a3a235b95ffe7f25b8e2e151e3071513a1"
-url = "https://github.com/jdx/mr-boxington/releases/download/v2.2.0/mbx-x86_64-unknown-linux-gnu.tar.gz"
+checksum = "sha256:82b84e9aff361d21a7285358d9bc311b8967705e335102de8b003b6d68fdef72"
+url = "https://github.com/jdx/mr-boxington/releases/download/v2.4.0/mbx-x86_64-unknown-linux-gnu.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/mr-boxington/.github/workflows/release.yml"
 
 [tools.mr-boxington."platforms.linux-x64-musl"]
-checksum = "sha256:da6408db1e6f546a7193efc2f9400912d801790c9e9a36ec269bdc39a053e1cc"
-url = "https://github.com/jdx/mr-boxington/releases/download/v2.2.0/mbx-x86_64-unknown-linux-musl.tar.gz"
+checksum = "sha256:882ca1c8a2ffe9000ce98048bd4f38b08299a14b84130fb02b972e1b9abae1f5"
+url = "https://github.com/jdx/mr-boxington/releases/download/v2.4.0/mbx-x86_64-unknown-linux-musl.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/mr-boxington/.github/workflows/release.yml"
 
 [tools.mr-boxington."platforms.linux-x64-musl-baseline"]
-checksum = "sha256:da6408db1e6f546a7193efc2f9400912d801790c9e9a36ec269bdc39a053e1cc"
-url = "https://github.com/jdx/mr-boxington/releases/download/v2.2.0/mbx-x86_64-unknown-linux-musl.tar.gz"
+checksum = "sha256:882ca1c8a2ffe9000ce98048bd4f38b08299a14b84130fb02b972e1b9abae1f5"
+url = "https://github.com/jdx/mr-boxington/releases/download/v2.4.0/mbx-x86_64-unknown-linux-musl.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/mr-boxington/.github/workflows/release.yml"
 
 [tools.mr-boxington."platforms.macos-arm64"]
-checksum = "sha256:98e1015f18f6b90c27365f0721f6ded9af5def1dbe5cb07ee2c1f253002eef72"
-url = "https://github.com/jdx/mr-boxington/releases/download/v2.2.0/mbx-aarch64-apple-darwin.tar.gz"
+checksum = "sha256:0e666dbad163e381c0be7e39170ed3bd8f132f284dfb064bcb0a68ecb6b975c8"
+url = "https://github.com/jdx/mr-boxington/releases/download/v2.4.0/mbx-aarch64-apple-darwin.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/mr-boxington/.github/workflows/release.yml"
 
 [tools.mr-boxington."platforms.windows-x64"]
-checksum = "sha256:246e5584a8d95ea21c62bb411f32ad2a7ce533c6b17c4b2f5903e38dd78ff58b"
-url = "https://github.com/jdx/mr-boxington/releases/download/v2.2.0/mbx-x86_64-pc-windows-msvc.zip"
+checksum = "sha256:0a2b7dab07dc790fd3eaa6bdd3cc8d854616775265b0b473dacf65b7f13a5f4b"
+url = "https://github.com/jdx/mr-boxington/releases/download/v2.4.0/mbx-x86_64-pc-windows-msvc.zip"
 signer = "sigstore-oidc:https://github.com/jdx/mr-boxington/.github/workflows/release.yml"
 
 [tools.mr-boxington."platforms.windows-x64-baseline"]
-checksum = "sha256:246e5584a8d95ea21c62bb411f32ad2a7ce533c6b17c4b2f5903e38dd78ff58b"
-url = "https://github.com/jdx/mr-boxington/releases/download/v2.2.0/mbx-x86_64-pc-windows-msvc.zip"
+checksum = "sha256:0a2b7dab07dc790fd3eaa6bdd3cc8d854616775265b0b473dacf65b7f13a5f4b"
+url = "https://github.com/jdx/mr-boxington/releases/download/v2.4.0/mbx-x86_64-pc-windows-msvc.zip"
 signer = "sigstore-oidc:https://github.com/jdx/mr-boxington/.github/workflows/release.yml"
 
 [[tools.node]]
-version = "24.24.0"
+version = "26.15.0"
 backend = "core:node"
-specifiers = ["24"]
+specifiers = ["26"]
 
 [tools.node."platforms.linux-arm64"]
-checksum = "sha256:b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8"
-url = "https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-arm64.tar.gz"
+checksum = "sha256:7fee839b2ac4e5f1ed4cf56c2e484b317e9ca8e06b7829fa10ba465a98251e67"
+url = "https://nodejs.org/dist/v26.15.0/node-v26.15.0-linux-arm64.tar.gz"
 
 [tools.node."platforms.linux-arm64-musl"]
-checksum = "sha256:95cdad33dd2b3747250d46ff0e043c08be465099690a7d5ce82d077662931049"
-url = "https://unofficial-builds.nodejs.org/download/release/v24.24.0/node-v24.24.0-linux-arm64-musl.tar.gz"
+checksum = "sha256:0627d69272f0f6a5e039ab6181886a58fb61c2a4f01f7988c04393551133008c"
+url = "https://unofficial-builds.nodejs.org/download/release/v26.15.0/node-v26.15.0-linux-arm64-musl.tar.gz"
 
 [tools.node."platforms.linux-x64"]
-checksum = "sha256:dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937"
-url = "https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-x64.tar.gz"
+checksum = "sha256:a531f5c08156828506cb0db029ef0ed4c4411482a2961763bcb1408ff2dbc0c0"
+url = "https://nodejs.org/dist/v26.15.0/node-v26.15.0-linux-x64.tar.gz"
 
 [tools.node."platforms.linux-x64-baseline"]
-checksum = "sha256:dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937"
-url = "https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-x64.tar.gz"
+checksum = "sha256:a531f5c08156828506cb0db029ef0ed4c4411482a2961763bcb1408ff2dbc0c0"
+url = "https://nodejs.org/dist/v26.15.0/node-v26.15.0-linux-x64.tar.gz"
 
 [tools.node."platforms.linux-x64-musl"]
-checksum = "sha256:88493a09f6c2e5c1d9606b96a8920c09645cef911c90c3a09ef37c9613d3d3f0"
-url = "https://unofficial-builds.nodejs.org/download/release/v24.24.0/node-v24.24.0-linux-x64-musl.tar.gz"
+checksum = "sha256:533401eda25d4f517d668d1f93bc586eca1e120ca9d68f966518fd4268cfa352"
+url = "https://unofficial-builds.nodejs.org/download/release/v26.15.0/node-v26.15.0-linux-x64-musl.tar.gz"
 
 [tools.node."platforms.linux-x64-musl-baseline"]
-checksum = "sha256:88493a09f6c2e5c1d9606b96a8920c09645cef911c90c3a09ef37c9613d3d3f0"
-url = "https://unofficial-builds.nodejs.org/download/release/v24.24.0/node-v24.24.0-linux-x64-musl.tar.gz"
+checksum = "sha256:533401eda25d4f517d668d1f93bc586eca1e120ca9d68f966518fd4268cfa352"
+url = "https://unofficial-builds.nodejs.org/download/release/v26.15.0/node-v26.15.0-linux-x64-musl.tar.gz"
 
 [tools.node."platforms.macos-arm64"]
-checksum = "sha256:a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14"
-url = "https://nodejs.org/dist/v24.24.0/node-v24.24.0-darwin-arm64.tar.gz"
+checksum = "sha256:6de622de10ad1bd66a25d6d5d9cef09aafc9b9985a79e83dfa0d52f0c93be406"
+url = "https://nodejs.org/dist/v26.15.0/node-v26.15.0-darwin-arm64.tar.gz"
 
 [tools.node."platforms.windows-x64"]
-checksum = "sha256:97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc"
-url = "https://nodejs.org/dist/v24.24.0/node-v24.24.0-win-x64.zip"
+checksum = "sha256:879421a4c4fc4c77a55c8e12ac1e1dadb3c4d4a52292d89d86a853468ba97f53"
+url = "https://nodejs.org/dist/v26.15.0/node-v26.15.0-win-x64.zip"
 
 [tools.node."platforms.windows-x64-baseline"]
-checksum = "sha256:97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc"
-url = "https://nodejs.org/dist/v24.24.0/node-v24.24.0-win-x64.zip"
+checksum = "sha256:879421a4c4fc4c77a55c8e12ac1e1dadb3c4d4a52292d89d86a853468ba97f53"
+url = "https://nodejs.org/dist/v26.15.0/node-v26.15.0-win-x64.zip"
 
 [[tools."npm:ajv-cli"]]
 version = "5.0.0"
@@ -1287,53 +1287,53 @@ url_api = "https://api.github.com/repos/tombi-toml/tombi/releases/assets/8560609
 provenance = "github-attestations"
 
 [[tools.usage]]
-version = "7.6.0"
+version = "7.6.1"
 backend = "packslip:github.com/jdx/usage"
 specifiers = ["latest"]
 
 [tools.usage."platforms.linux-arm64"]
-checksum = "sha256:bcbea19bc49173ad76256a19bb0daecf359f50da3af4744595441a753e9c8880"
-url = "https://github.com/jdx/usage/releases/download/v7.6.0/usage-aarch64-unknown-linux-gnu.tar.gz"
+checksum = "sha256:e06bc65fb2df18fe2cca37e3d5d572eb4fc233e3f32dbcb9f58e1cdcc9193f03"
+url = "https://github.com/jdx/usage/releases/download/v7.6.1/usage-aarch64-unknown-linux-gnu.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/usage/.github/workflows/publish-cli.yml"
 
 [tools.usage."platforms.linux-arm64-musl"]
-checksum = "sha256:f394689a194b95fc6b8132c0224eb932c415dba33492f33a5b2f8a0f05edfdb4"
-url = "https://github.com/jdx/usage/releases/download/v7.6.0/usage-aarch64-unknown-linux-musl.tar.gz"
+checksum = "sha256:e55955fb820ea2a0b4b41b0364251b1e61ef1363388da82485e77cede9c8d5b9"
+url = "https://github.com/jdx/usage/releases/download/v7.6.1/usage-aarch64-unknown-linux-musl.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/usage/.github/workflows/publish-cli.yml"
 
 [tools.usage."platforms.linux-x64"]
-checksum = "sha256:52a3ccd6dc782c8a96dc16ee6984ff687f652f4f5467d5486dd4a2897a4f566b"
-url = "https://github.com/jdx/usage/releases/download/v7.6.0/usage-x86_64-unknown-linux-gnu.tar.gz"
+checksum = "sha256:a2d104b85ae5cfd95b544b301ed37f6e6222fa33327447c333c23af7e3a52f5d"
+url = "https://github.com/jdx/usage/releases/download/v7.6.1/usage-x86_64-unknown-linux-gnu.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/usage/.github/workflows/publish-cli.yml"
 
 [tools.usage."platforms.linux-x64-baseline"]
-checksum = "sha256:52a3ccd6dc782c8a96dc16ee6984ff687f652f4f5467d5486dd4a2897a4f566b"
-url = "https://github.com/jdx/usage/releases/download/v7.6.0/usage-x86_64-unknown-linux-gnu.tar.gz"
+checksum = "sha256:a2d104b85ae5cfd95b544b301ed37f6e6222fa33327447c333c23af7e3a52f5d"
+url = "https://github.com/jdx/usage/releases/download/v7.6.1/usage-x86_64-unknown-linux-gnu.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/usage/.github/workflows/publish-cli.yml"
 
 [tools.usage."platforms.linux-x64-musl"]
-checksum = "sha256:7354c5aa21fef7f3f2d29c8de5e8ad9b646aa54aad53a6fbee6f51939d5883ca"
-url = "https://github.com/jdx/usage/releases/download/v7.6.0/usage-x86_64-unknown-linux-musl.tar.gz"
+checksum = "sha256:815761db2bfb98551f3ab9615d91524efa3f2d7b3404717a1f2d82e5f1c0c8f5"
+url = "https://github.com/jdx/usage/releases/download/v7.6.1/usage-x86_64-unknown-linux-musl.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/usage/.github/workflows/publish-cli.yml"
 
 [tools.usage."platforms.linux-x64-musl-baseline"]
-checksum = "sha256:7354c5aa21fef7f3f2d29c8de5e8ad9b646aa54aad53a6fbee6f51939d5883ca"
-url = "https://github.com/jdx/usage/releases/download/v7.6.0/usage-x86_64-unknown-linux-musl.tar.gz"
+checksum = "sha256:815761db2bfb98551f3ab9615d91524efa3f2d7b3404717a1f2d82e5f1c0c8f5"
+url = "https://github.com/jdx/usage/releases/download/v7.6.1/usage-x86_64-unknown-linux-musl.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/usage/.github/workflows/publish-cli.yml"
 
 [tools.usage."platforms.macos-arm64"]
-checksum = "sha256:d6175430b426aa5c238dc330b97d3fcab6e5ea666d45387482b1fd8d297bb958"
-url = "https://github.com/jdx/usage/releases/download/v7.6.0/usage-universal-apple-darwin.tar.gz"
+checksum = "sha256:40e56f0eaccb34d369d45dd576e0c3eccfd1a1f9aae0272403610c530df879a2"
+url = "https://github.com/jdx/usage/releases/download/v7.6.1/usage-universal-apple-darwin.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/usage/.github/workflows/publish-cli.yml"
 
 [tools.usage."platforms.windows-x64"]
-checksum = "sha256:b7c8b703de8679729c705016e802796dbb813d34f032cf1778057cefd7c50f03"
-url = "https://github.com/jdx/usage/releases/download/v7.6.0/usage-x86_64-pc-windows-msvc.zip"
+checksum = "sha256:385c960cb8bdad7d4db4716ffbefb99129e70d376fa54f3ca998794c1d455937"
+url = "https://github.com/jdx/usage/releases/download/v7.6.1/usage-x86_64-pc-windows-msvc.zip"
 signer = "sigstore-oidc:https://github.com/jdx/usage/.github/workflows/publish-cli.yml"
 
 [tools.usage."platforms.windows-x64-baseline"]
-checksum = "sha256:b7c8b703de8679729c705016e802796dbb813d34f032cf1778057cefd7c50f03"
-url = "https://github.com/jdx/usage/releases/download/v7.6.0/usage-x86_64-pc-windows-msvc.zip"
+checksum = "sha256:385c960cb8bdad7d4db4716ffbefb99129e70d376fa54f3ca998794c1d455937"
+url = "https://github.com/jdx/usage/releases/download/v7.6.1/usage-x86_64-pc-windows-msvc.zip"
 signer = "sigstore-oidc:https://github.com/jdx/usage/.github/workflows/publish-cli.yml"
 
 [[tools.wait-for-gh-rate-limit]]

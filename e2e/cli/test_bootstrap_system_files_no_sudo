@@ -148,22 +148,35 @@ assert_succeed "MISE_SYSTEM_PACKAGES_SUDO=0 mise bootstrap files apply --yes"
 assert "stat -c %a real-ssh/config" "600"
 assert "cat real-ssh/config" "host example"
 
-# Declared ownership is changed as root, which does not follow a symlink in a
-# directory another user could write. Status and apply both say so, and apply
-# leaves the file alone instead of asking for sudo. CI runs this as root in a
-# root-owned directory, which root trusts, so make the symlink's directory
-# writable by others for this case.
+# An owner only root can give is changed as root, which does not follow a
+# symlink in a directory another user could write. Status and apply both say
+# so, and apply leaves the file alone instead of asking for sudo. CI runs this
+# as root in a root-owned directory, which root trusts, so make the symlink's
+# directory writable by others for this case.
 chmod o+w "$PWD"
 cat <<EOF >mise.toml
 [bootstrap.files."$PWD/linked-ssh/config"]
 mode = "0640"
-owner = "$(id -un)"
+owner = "root"
 EOF
 
 assert_contains "MISE_SYSTEM_PACKAGES_SUDO=0 mise bootstrap files status" "declare the resolved path instead"
 assert_contains "MISE_SYSTEM_PACKAGES_SUDO=0 mise bootstrap files apply --dry-run 2>&1" "manual action required"
 assert_contains "MISE_SYSTEM_PACKAGES_SUDO=0 mise bootstrap files apply --yes 2>&1" "declare the resolved path instead"
 assert "stat -c %a real-ssh/config" "600"
+
+# The user's own name is applied as the user, who follows the link.
+if [[ $(id -u) != 0 ]]; then
+  cat <<EOF >mise.toml
+[bootstrap.files."$PWD/linked-ssh/config"]
+mode = "0640"
+owner = "$(id -un)"
+EOF
+  assert_contains "MISE_SYSTEM_PACKAGES_SUDO=0 mise bootstrap files apply --dry-run" "would set permissions on file $PWD/linked-ssh/config"
+  assert_succeed "MISE_SYSTEM_PACKAGES_SUDO=0 mise bootstrap files apply --yes"
+  assert "stat -c %a real-ssh/config" "640"
+  chmod 0600 real-ssh/config
+fi
 chmod o-w "$PWD"
 
 # A missing target is not created, and apply still succeeds.

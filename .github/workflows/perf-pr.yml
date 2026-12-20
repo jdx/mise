@@ -32,7 +32,7 @@ env:
   MBX_DISABLE: "1"
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  TAK_RUNNER: jdx-perf-v1-ubuntu24.04-x64-mise-rust1.97.1-img5263c143
+  TAK_RUNNER: jdx-perf-v1-ubuntu24.04-x64-mise-rust1.97.1-img89269c5f
 
 jobs:
   authorize:
@@ -84,7 +84,7 @@ jobs:
     # the report would say "nothing was compared" instead of anything useful.
     runs-on: [self-hosted, jdx-perf-v1]
     container:
-      image: ghcr.io/jdx/perf-runner:jdx-perf-v1@sha256:5263c143b12ce2234e7b0b21d3d6501c2ed05837b42937d0eaeaa191cd5c8e68
+      image: ghcr.io/jdx/perf-runner:jdx-perf-v1@sha256:89269c5fae629364246413e2cbd9334fa620a3c61e875b0d36e8e56139a16daa
       options: --cpuset-cpus 0-7
     # Room for a second release build when the base has to be measured too.
     timeout-minutes: 75
@@ -124,7 +124,7 @@ jobs:
             echo '### Runner metadata'
             echo '```text'
             echo 'environment-revision: perf-runner@fd66d9b'
-            echo 'image: ghcr.io/jdx/perf-runner@sha256:5263c143b12ce2234e7b0b21d3d6501c2ed05837b42937d0eaeaa191cd5c8e68'
+            echo 'image: ghcr.io/jdx/perf-runner@sha256:89269c5fae629364246413e2cbd9334fa620a3c61e875b0d36e8e56139a16daa'
             uname -a
             lscpu
             mise --version

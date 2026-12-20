@@ -168,23 +168,27 @@ pub struct BootstrapMiseShellActivate {
 pub struct BootstrapAptSources(pub BTreeMap<String, AptSourceDecl>);
 
 /// apt source: a Launchpad PPA, or repository URIs with the key that signs them
-// A PPA stands alone; any other source names its URIs and the key that signs them.
+// A PPA stands alone; any other source names its URIs and the key that signs them. An absent
+// source needs neither: mise only removes the file it wrote, and ignores the other fields.
 #[derive(JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(extend("oneOf" = [
-    {
-        "required": ["ppa"],
-        "properties": {"fingerprint": {"type": "string"}},
-        "not": {"anyOf": [
-            {"required": ["uris"]},
-            {"required": ["suites"]},
-            {"required": ["components"]},
-            {"required": ["architectures"]},
-            {"required": ["key"]}
-        ]}
-    },
-    {"required": ["uris", "key", "fingerprint"], "not": {"required": ["ppa"]}}
-]))]
+#[schemars(extend(
+    "if" = {"required": ["state"], "properties": {"state": {"const": "absent"}}},
+    "else" = {"oneOf": [
+        {
+            "required": ["ppa"],
+            "properties": {"fingerprint": {"type": "string"}},
+            "not": {"anyOf": [
+                {"required": ["uris"]},
+                {"required": ["suites"]},
+                {"required": ["components"]},
+                {"required": ["architectures"]},
+                {"required": ["key"]}
+            ]}
+        },
+        {"required": ["uris", "key", "fingerprint"], "not": {"required": ["ppa"]}}
+    ]}
+))]
 pub struct AptSourceDecl {
     /// Launchpad PPA as owner/archive, such as git-core/ppa; added on Ubuntu and Ubuntu-based releases only
     pub ppa: Option<String>,
@@ -200,6 +204,8 @@ pub struct AptSourceDecl {
     pub key: Option<String>,
     /// full primary key fingerprint(s) the signing key must have; required with key
     pub fingerprint: Option<OneOrManyStrings>,
+    /// present (the default) or absent; absent removes the source file mise wrote for this entry, and a deleted entry leaves it in place
+    pub state: Option<crate::packages::PackageDesiredStateTomlConfig>,
 }
 
 #[derive(JsonSchema)]

@@ -567,11 +567,11 @@ impl BootstrapFilesApply {
                 system::managed_files::requests_from_config(&config, &secrets)?;
             (files, directories, vec![])
         };
-        let mut services = if files.iter().any(|file| !file.notify.is_empty())
+        let notifies = files.iter().any(|file| !file.notify.is_empty())
             || directories
                 .iter()
-                .any(|directory| !directory.notify.is_empty())
-        {
+                .any(|directory| !directory.notify.is_empty());
+        let mut services = if notifies {
             let services = system::services::prepare_requests_from_config(&config)?;
             let user_services = system::services_common::user_service_names(&config)?;
             system::services::validate_notifications(
@@ -582,7 +582,22 @@ impl BootstrapFilesApply {
             )?;
             Some(services)
         } else {
-            None
+            // A reload an earlier run recorded and did not make is made here
+            // too, even once no file notifies its service. The record is
+            // shared by every config, so only the declared services it names
+            // are applied, and a problem with them does not stop the files apply.
+            let pending = system::services::pending_reload_services();
+            if pending.is_empty() {
+                None
+            } else {
+                match pending_requests(&config, &pending) {
+                    Ok(services) => (!services.is_empty()).then_some(services),
+                    Err(err) => {
+                        warn!("services: not making the pending reloads: {err:#}");
+                        None
+                    }
+                }
+            }
         };
         let accounts = if system::accounts::SUPPORTED {
             Some(system::accounts::requests_from_config(&config)?)
@@ -627,16 +642,12 @@ impl BootstrapFilesStatus {
             // not created yet as pending, as a dry run does.
             true,
         )?;
-        let mut resources = directories
-            .into_iter()
-            .map(|request| request.plan())
-            .collect::<Result<Vec<_>>>()?;
-        resources.extend(
-            files
-                .into_iter()
-                .map(|request| request.plan())
-                .collect::<Result<Vec<_>>>()?,
-        );
+        let (file_plans, mut resources) = system::managed_files::plans(
+            &files,
+            &directories,
+            system::managed_files::ApplyBatches::One,
+        )?;
+        resources.extend(file_plans);
         resources.append(&mut unavailable);
         let missing = resources
             .iter()
@@ -652,7 +663,7 @@ impl BootstrapFilesStatus {
             );
             for resource in resources {
                 table.add_row(vec![
-                    resource.action.to_string(),
+                    resource.action_label(),
                     resource.id.to_string(),
                     resource.current,
                     resource.desired,
@@ -762,6 +773,16 @@ impl BootstrapServicesApply {
         user_requests.retain(|request| self.names.contains(&request.name));
         Ok((requests, user_requests))
     }
+}
+
+/// The declared system services with a reload recorded in `pending`, with
+/// every other entry for the same unit.
+fn pending_requests(
+    config: &Config,
+    pending: &BTreeSet<String>,
+) -> Result<Vec<system::services::ServiceRequest>> {
+    let declared = system::services::declared_requests_from_config(config)?;
+    Ok(system::services::select_pending(declared, pending))
 }
 
 /// Fails when `names` holds one that `[bootstrap.services]` does not declare:

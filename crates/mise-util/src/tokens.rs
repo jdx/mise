@@ -16,14 +16,60 @@ use crate::file::path_env_without_shims;
 /// preserve host-aware lookups (so different GitHub Enterprise instances
 /// still spawn their own helper). Callers are responsible for not walking
 /// equivalent hosts (e.g. `github.com` and `api.github.com`) on this path.
-static CREDENTIAL_COMMAND_CACHE: Lazy<std::sync::Mutex<HashMap<String, Option<String>>>> =
-    Lazy::new(Default::default);
+static CREDENTIAL_COMMAND_CACHE: Lazy<KeyedCache<Option<String>>> = Lazy::new(Default::default);
 
 /// Cache for tokens obtained from `git credential fill`.
 /// Key format is `{provider}:{protocol}://{host}`, so providers do not collide
 /// and the origins Git tells apart stay apart.
-static GIT_CREDENTIAL_CACHE: Lazy<std::sync::Mutex<HashMap<String, Option<String>>>> =
-    Lazy::new(Default::default);
+static GIT_CREDENTIAL_CACHE: Lazy<KeyedCache<Option<GitCredential>>> = Lazy::new(Default::default);
+
+/// Results kept per key for the life of the process. A key's helper runs under that key's own
+/// lock, not one shared by every key, so a helper that stalls (a locked keychain, a prompt)
+/// holds up only requests for the same entry and not another host's credential lookup.
+struct KeyedCache<T>(
+    std::sync::Mutex<HashMap<String, std::sync::Arc<std::sync::Mutex<Option<T>>>>>,
+);
+
+impl<T> Default for KeyedCache<T> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+
+impl<T: Clone> KeyedCache<T> {
+    #[cfg(test)]
+    fn get_or_compute(&self, key: &str, compute: impl FnOnce() -> T) -> T {
+        self.get_or_compute_if(key, || (compute(), true))
+    }
+
+    /// Like [`Self::get_or_compute`], keeping the result only when `compute` says to: a helper
+    /// that stalled may answer once it recovers, so that miss is not remembered.
+    fn get_or_compute_if(&self, key: &str, compute: impl FnOnce() -> (T, bool)) -> T {
+        let slot = self
+            .0
+            .lock()
+            .expect("credential cache mutex poisoned")
+            .entry(key.to_string())
+            .or_default()
+            .clone();
+        let mut slot = slot.lock().expect("credential cache entry poisoned");
+        if let Some(value) = slot.as_ref() {
+            return value.clone();
+        }
+        let (value, keep) = compute();
+        if keep {
+            *slot = Some(value.clone());
+        }
+        value
+    }
+}
+
+/// What `git credential fill` returned for a host.
+#[derive(Clone)]
+pub struct GitCredential {
+    pub username: Option<String>,
+    pub password: String,
+}
 
 #[derive(Deserialize)]
 struct HostTokensFile {
@@ -98,38 +144,35 @@ pub fn get_credential_command_token(provider: &str, cmd: &str, host: &str) -> Op
         );
     }
 
-    let cache_key = format!("{provider}:{host}");
-    let mut cache = CREDENTIAL_COMMAND_CACHE
-        .lock()
-        .expect("CREDENTIAL_COMMAND_CACHE mutex poisoned");
-    if let Some(token) = cache.get(&cache_key) {
-        return token.clone();
-    }
+    CREDENTIAL_COMMAND_CACHE.get_or_compute_if(&format!("{provider}:{host}"), || {
+        run_credential_command(provider, cmd, host)
+    })
+}
 
+fn run_credential_command(provider: &str, cmd: &str, host: &str) -> (Option<String>, bool) {
     let Some(mut command) = credential_command_process(provider, cmd, host) else {
-        cache.insert(cache_key, None);
-        return None;
+        return (None, true);
     };
-    let result = command
+    command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .ok()
-        .and_then(|output| {
-            if !output.status.success() {
-                if let Ok(err) = String::from_utf8(output.stderr)
-                    && !err.trim().is_empty()
-                {
-                    debug!("{provider} credential_command stderr: {}", err.trim());
-                }
-                return None;
+        .stderr(std::process::Stdio::piped());
+    let ran = run_with_deadline(command, None, HELPER_DEADLINE);
+    let keep = !matches!(ran, Err(HelperStop::TimedOut));
+    let result = ran.ok().and_then(|output| {
+        if !output.status.success() {
+            if let Ok(err) = String::from_utf8(output.stderr)
+                && !err.trim().is_empty()
+            {
+                debug!("{provider} credential_command stderr: {}", err.trim());
             }
-            String::from_utf8(output.stdout)
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        });
+            return None;
+        }
+        String::from_utf8(output.stdout)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
 
     trace!(
         "{provider} credential_command for {host}: {}",
@@ -139,8 +182,135 @@ pub fn get_credential_command_token(provider: &str, cmd: &str, host: &str) -> Op
             "not found"
         }
     );
-    cache.insert(cache_key, result.clone());
-    result
+    (result, keep)
+}
+
+/// How long a credential helper may run. A stuck keychain or a command waiting on a prompt
+/// would otherwise keep the request that asked for the credential, and every request waiting on
+/// the same entry, from ever being sent.
+const HELPER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long to wait, once a helper has exited, for the end of its output, which a process it
+/// started can hold open. Short in tests, which hold a pipe on purpose.
+const PIPE_GRACE: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(200)
+} else {
+    std::time::Duration::from_secs(2)
+};
+
+/// Why a helper gave no output.
+#[derive(Debug, PartialEq)]
+enum HelperStop {
+    /// It was still running at its deadline and was stopped.
+    TimedOut,
+    /// It could not be started, or its output could not be read.
+    Failed,
+}
+
+/// [`run_with_deadline`] for a caller that does not care why there is no output.
+#[cfg(all(test, unix))]
+fn output_with_deadline(
+    command: std::process::Command,
+    input: Option<&[u8]>,
+    deadline: std::time::Duration,
+) -> Option<std::process::Output> {
+    run_with_deadline(command, input, deadline).ok()
+}
+
+/// Run `command` (already given its stdio) with `input` on its stdin, and collect its output,
+/// or kill it and report [`HelperStop::TimedOut`] once `deadline` has passed.
+fn run_with_deadline(
+    mut command: std::process::Command,
+    input: Option<&[u8]>,
+    deadline: std::time::Duration,
+) -> Result<std::process::Output, HelperStop> {
+    use HelperStop::Failed;
+    use std::io::{Read, Write};
+    if input.is_some() {
+        command.stdin(std::process::Stdio::piped());
+    }
+    prepare_noninteractive_child(&mut command);
+    let mut child = command.spawn().map_err(|_| Failed)?;
+    let running_pid = RunningPidGuard::new(Some(child.id()));
+    if let Some(input) = input {
+        child
+            .stdin
+            .take()
+            .ok_or(Failed)?
+            .write_all(input)
+            .map_err(|_| Failed)?;
+    }
+    // Read each pipe on its own thread so a full pipe never stalls the helper. The bytes go
+    // into a buffer the reader and this function share, so what a helper wrote before it
+    // exited is kept even when one of its own children holds the pipe open.
+    type Drained = std::sync::Arc<(std::sync::Mutex<Vec<u8>>, std::sync::atomic::AtomicBool)>;
+    fn drain(mut pipe: impl Read + Send + 'static) -> Drained {
+        let shared: Drained = Default::default();
+        let writer = shared.clone();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => writer.0.lock().unwrap().extend_from_slice(&chunk[..n]),
+                    // A signal is not the end of the output.
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            writer.1.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        shared
+    }
+    let stdout = child.stdout.take().map(drain);
+    let stderr = child.stderr.take().map(drain);
+    // A helper that starts other processes leaves them running if only it is killed, so the
+    // whole group it runs in goes.
+    let stop = |child: &mut std::process::Child| {
+        #[cfg(unix)]
+        crate::cmd::signal_child_tree(child.id(), nix::sys::signal::Signal::SIGKILL);
+        #[cfg(windows)]
+        crate::cmd::kill_child_tree(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Ok(None) => {
+                debug!("credential helper did not finish within {deadline:?}; stopping it");
+                stop(&mut child);
+                return Err(HelperStop::TimedOut);
+            }
+            Err(_) => return Err(Failed),
+        }
+    };
+    // The helper has exited and been reaped: its PID is no longer ours to signal, so the
+    // global interruption cleanup must not keep it while the output is collected.
+    drop(running_pid);
+    // A helper's own child can hold the pipe open after the helper exits: wait a moment for
+    // the end of the output, then take what has arrived.
+    let until = std::time::Instant::now() + PIPE_GRACE;
+    let collect = |drained: Option<Drained>| {
+        let Some(drained) = drained else {
+            return vec![];
+        };
+        while !drained.1.load(std::sync::atomic::Ordering::SeqCst)
+            && std::time::Instant::now() < until
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::mem::take(&mut *drained.0.lock().unwrap())
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: collect(stdout),
+        stderr: collect(stderr),
+    })
 }
 
 /// Whether `host` is spelled like a DNS name or an IP address, optionally with
@@ -284,23 +454,63 @@ pub fn get_git_credential_token(
     host: &str,
     url: Option<&url::Url>,
 ) -> Option<String> {
+    get_git_credential(provider, host, url, None).map(|credential| credential.password)
+}
+
+/// [`get_git_credential_token`] with the user name Git returned too, for
+/// callers that send HTTP Basic authentication. `username` is the account a
+/// URL names (`https://bob@host/`), which Git is asked for rather than the
+/// host's default one.
+pub fn get_git_credential(
+    provider: &str,
+    host: &str,
+    url: Option<&url::Url>,
+    username: Option<&str>,
+) -> Option<GitCredential> {
+    // The user name is written into a line of Git's input, so one with a line break would add
+    // fields of its own.
+    if username.is_some_and(|name| name.contains(['\n', '\r', '\0'])) {
+        return None;
+    }
     let protocol = url.map_or("https", |url| url.scheme());
     let host = credential_host(host, url.and_then(|url| url.port()));
-    let cache_key = format!("{provider}:{protocol}://{host}");
-    let mut cache = GIT_CREDENTIAL_CACHE
-        .lock()
-        .expect("GIT_CREDENTIAL_CACHE mutex poisoned");
-    if let Some(token) = cache.get(&cache_key) {
-        return token.clone();
-    }
+    let cache_key = match username {
+        Some(name) => format!("{provider}:{protocol}://{name}@{host}"),
+        None => format!("{provider}:{protocol}://{host}"),
+    };
+    GIT_CREDENTIAL_CACHE.get_or_compute_if(&cache_key, || {
+        run_git_credential_fill(provider, protocol, &host, username)
+    })
+}
 
+/// Set on the `git credential fill` child so a mise run by a credential helper can tell.
+const GIT_CREDENTIAL_FILL_ENV: &str = "__MISE_GIT_CREDENTIAL_FILL";
+
+fn run_git_credential_fill(
+    provider: &str,
+    protocol: &str,
+    host: &str,
+    username: Option<&str>,
+) -> (Option<GitCredential>, bool) {
+    // A helper that is a mise shim (`!~/.local/share/mise/shims/gh auth git-credential`)
+    // runs mise again, which may install the tool and ask git for a credential to do so.
+    // That second ask would wait on the install lock the first one holds, so a mise started
+    // by a helper skips the lookup and downloads unauthenticated.
+    if std::env::var_os(GIT_CREDENTIAL_FILL_ENV).is_some() {
+        trace!("{provider} git credential fill skipped: already inside one");
+        return (None, true);
+    }
     let path_without_shims = path_env_without_shims();
-    let input = format!("protocol={protocol}\nhost={host}\n\n");
+    let input = match username {
+        Some(name) => format!("protocol={protocol}\nhost={host}\nusername={name}\n\n"),
+        None => format!("protocol={protocol}\nhost={host}\n\n"),
+    };
     let mut command = std::process::Command::new("git");
     command
         .args(["credential", "fill"])
         .env("PATH", &path_without_shims)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env(GIT_CREDENTIAL_FILL_ENV, "1")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
@@ -308,20 +518,24 @@ pub fn get_git_credential_token(
     // shell command chosen by that project; use only the user's own helpers.
     crate::git::detach_git_command(&mut command);
     prepare_noninteractive_child(&mut command);
-    let result = command.spawn().ok().and_then(|mut child| {
-        let _running_pid = RunningPidGuard::new(Some(child.id()));
-        use std::io::Write;
-        child.stdin.take()?.write_all(input.as_bytes()).ok()?;
-        let output = child.wait_with_output().ok()?;
+    let ran = run_with_deadline(command, Some(input.as_bytes()), HELPER_DEADLINE);
+    let keep = !matches!(ran, Err(HelperStop::TimedOut));
+    let result = ran.ok().and_then(|output| {
         if !output.status.success() {
             return None;
         }
-        String::from_utf8(output.stdout)
-            .ok()?
-            .lines()
-            .find_map(|line| line.strip_prefix("password="))
-            .map(|p| p.to_string())
-            .filter(|s| !s.is_empty())
+        let stdout = String::from_utf8(output.stdout).ok()?;
+        let field = |name: &str| {
+            stdout
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .map(str::to_string)
+        };
+        Some(GitCredential {
+            // An empty user name is the answer for a helper that stores a bare token.
+            username: field("username="),
+            password: field("password=").filter(|password| !password.is_empty())?,
+        })
     });
 
     trace!(
@@ -332,8 +546,7 @@ pub fn get_git_credential_token(
             "not found"
         }
     );
-    cache.insert(cache_key, result.clone());
-    result
+    (result, keep)
 }
 
 /// Build an `Authorization: Bearer <token>` header value.
@@ -452,6 +665,128 @@ pub fn first_existing_file(candidates: Vec<PathBuf>, fallback: PathBuf) -> PathB
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_that_outlives_its_deadline_is_stopped() {
+        let started = std::time::Instant::now();
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", "sleep 30"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let output = output_with_deadline(command, None, std::time::Duration::from_millis(200));
+        assert!(output.is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", "cat; printf done >&2"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let output =
+            output_with_deadline(command, Some(b"echo"), std::time::Duration::from_secs(10))
+                .unwrap();
+        assert_eq!(output.stdout, b"echo");
+        assert_eq!(output.stderr, b"done");
+    }
+
+    /// What a helper started is stopped with it, and what it wrote is kept when one of those
+    /// holds its output open after it exits.
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_that_starts_other_processes_is_stopped_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let mut command = std::process::Command::new("sh");
+        command
+            .args([
+                "-c",
+                &format!("sleep 30 & echo $! > {}; wait", pidfile.display()),
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        assert!(
+            output_with_deadline(command, None, std::time::Duration::from_millis(300)).is_none()
+        );
+        let pid = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .to_string();
+        // A killed process that nothing has reaped yet is a zombie: gone, as far as this goes.
+        let running = || {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid])
+                .output()
+                .unwrap();
+            let state = String::from_utf8_lossy(&out.stdout);
+            let state = state.trim();
+            !state.is_empty() && !state.starts_with('Z')
+        };
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while running() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(!running(), "the helper's own child outlived it");
+
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", "printf token; sleep 5 & exit 0"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let output =
+            output_with_deadline(command, None, std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(output.stdout, b"token");
+    }
+
+    /// A helper that stalled may answer once it recovers, so that miss is not remembered.
+    #[test]
+    fn a_result_marked_not_to_keep_is_computed_again() {
+        let cache: KeyedCache<u32> = Default::default();
+        assert_eq!(cache.get_or_compute_if("k", || (1, false)), 1);
+        assert_eq!(cache.get_or_compute_if("k", || (2, true)), 2);
+        assert_eq!(cache.get_or_compute_if("k", || unreachable!()), 2);
+    }
+
+    /// A helper that stalls holds up its own key and no other.
+    #[test]
+    fn a_stalled_helper_does_not_block_another_key() {
+        use std::sync::mpsc;
+        let cache: std::sync::Arc<KeyedCache<String>> = Default::default();
+        let (started, started_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let slow = {
+            let cache = cache.clone();
+            std::thread::spawn(move || {
+                cache.get_or_compute("slow", || {
+                    started.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    "slow-result".to_string()
+                })
+            })
+        };
+        started_rx.recv().unwrap();
+        // the other key answers while "slow" is still running, and a repeat is cached
+        assert_eq!(
+            cache.get_or_compute("fast", || "fast-result".into()),
+            "fast-result"
+        );
+        assert_eq!(
+            cache.get_or_compute("fast", || unreachable!()),
+            "fast-result"
+        );
+        release.send(()).unwrap();
+        assert_eq!(slow.join().unwrap(), "slow-result");
+        assert_eq!(
+            cache.get_or_compute("slow", || unreachable!()),
+            "slow-result"
+        );
+    }
+
+    #[test]
+    fn a_git_user_name_with_a_line_break_is_refused() {
+        assert!(get_git_credential("test", "example.com", None, Some("bob\nhost=evil")).is_none());
+    }
+
     use super::*;
 
     #[test]

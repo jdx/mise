@@ -272,8 +272,35 @@ class BottleSpec
   def respond_to_missing?(*) = true
 end
 
+# What `build` answers in a formula's class body (`depends_on "x" if
+# build.with?("y")`): the options the config selected, as the build shim sees
+# them. An option is off unless selected, except one the formula makes
+# default-on with `without-<name>` (which a `:recommended` dependency does).
+class MetadataBuildOptions
+  SELECTED = ENV.fetch("MISE_BREW_OPTIONS", "").split.freeze
+
+  def initialize(klass) = @klass = klass
+
+  def with?(name)
+    name = name.respond_to?(:option_name) ? name.option_name : name.to_s
+    return true if include?("with-#{name}")
+    return false if @klass.declared_options.include?("with-#{name}")
+    @klass.declared_options.include?("without-#{name}") && !include?("without-#{name}")
+  end
+
+  def without?(name) = !with?(name)
+  def head? = false
+  def stable? = true
+  def bottle? = false
+  def include?(name) = SELECTED.include?(name.to_s)
+  def used_options = SELECTED.map { |name| "--#{name}" }
+  def unused_options = []
+end
+
 class Formula
   class << self
+    def build = (@build ||= MetadataBuildOptions.new(self))
+
     attr_reader :source_url, :source_using, :source_tag, :source_sha256, :explicit_version, :revision_value,
                 :runtime_dependencies, :build_dependencies, :keg_only_value,
                 :keg_only_reason_value
@@ -341,12 +368,16 @@ class Formula
       declared_options << "with-#{short_name}" if kinds.include?(:optional)
       declared_options << "without-#{short_name}" if kinds.include?(:recommended)
       return if kind == :test || (!kinds.empty? && kinds.all? { |value| value == :test })
+      # an optional or recommended one counts only if this build selects it
+      return if (kinds.include?(:optional) || kinds.include?(:recommended)) && !build.with?(short_name)
       target = kind == :build || kinds.include?(:build) ? @build_dependencies : @runtime_dependencies
       target << name.to_s
     end
 
-    def uses_from_macos(spec = nil, **)
-      depends_on(spec) if OS.linux?
+    # older formulae pass the bounds as a trailing positional hash
+    def uses_from_macos(spec = nil, _bounds = nil, **options)
+      return unless OS.linux?
+      depends_on(spec.nil? ? options.select { |key, _| key.is_a?(String) } : spec)
     end
 
     def stable(&block)
