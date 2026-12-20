@@ -332,8 +332,9 @@ fn lock_runtime(root: &Path) -> Result<Option<File>> {
             !marker
                 .file_name()
                 .is_some_and(|name| name.as_encoded_bytes().starts_with(b".mise-running-")),
-            "unfinished Nix workload, skipping cleanup. If no `mise nix` command or \
-             process it started is still running, remove {} and retry",
+            "unfinished Nix workload, skipping cleanup. Once every program mise ran \
+             from the Nix store has exited, whichever mise command started it and \
+             including anything those programs started, remove {} and retry",
             marker.display()
         );
     }
