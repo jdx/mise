@@ -153,7 +153,7 @@ is `success` or `failure`.
 - `bootstrap.packages.<key>.channel` (`string`): snap only: channel to install from and track, e.g. latest/stable or 22/edge.
 - `bootstrap.packages.<key>.classic` (`boolean`): snap only: install with classic confinement.
 - `bootstrap.packages.<key>.options` (`string[]`): brew only: formula build options, as `brew install --with-*` takes them without the leading dashes, e.g. ["with-custom-kernel"]; an entry with options is built from source.
-- `bootstrap.packages.<key>.state` (`string`): desired package state; macports, pacman, scoop, snap, zypper, and dnf layering packages with rpm-ostree support absent. Choices: `"present"`, `"absent"`. Default: `"present"`.
+- `bootstrap.packages.<key>.state` (`string`): desired package state; apt, macports, pacman, scoop, snap, zypper, and dnf layering packages with rpm-ostree support absent. Choices: `"present"`, `"absent"`. Default: `"present"`.
 - `bootstrap.packages.<key>.names` (`table`): package names per manager for a key without a manager prefix, e.g. { apt = "libssl-dev", dnf = "openssl-devel" }; a manager not listed uses the key as the name.
 - `bootstrap.packages.<key>.names.<key>` (`string`)
 - `bootstrap.repeat` (`table`): entries declared once and applied once per item, such as one LaunchDaemon, directory and user per CI runner, keyed by a name for the block; the count can come from the host's inventory vars.
@@ -377,6 +377,7 @@ is `success` or `failure`.
 - `bootstrap.apt.sources.<key>.architectures` (`string`): architecture(s) to fetch, space-separated.
 - `bootstrap.apt.sources.<key>.key` (`string`): http(s) URL of the repository's signing key, armored or binary.
 - `bootstrap.apt.sources.<key>.fingerprint` (`string | string[]`): full primary key fingerprint(s) the signing key must have; required with key.
+- `bootstrap.apt.sources.<key>.state` (`string`): present (the default) or absent; absent removes the source file mise wrote for this entry, and a deleted entry leaves it in place. Choices: `"present"`, `"absent"`.
 - `bootstrap.dnf` (`table`): dnf-specific bootstrap package config.
 - `bootstrap.dnf.repos` (`table`): dnf repositories enabled before dnf packages are installed, keyed by a name for the entry.
 - `bootstrap.dnf.repos.<key>` (`table`): dnf repository to enable, given as a COPR project.

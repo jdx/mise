@@ -332,6 +332,30 @@ fn parse_policy_origins(output: &str) -> HashMap<String, PolicyOrigins> {
     policies
 }
 
+/// The machine's native dpkg architecture, or `None` where dpkg cannot say.
+static NATIVE_ARCH: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
+    let output = std::process::Command::new("dpkg")
+        .arg("--print-architecture")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let arch = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!arch.is_empty()).then_some(arch)
+});
+
+/// The package a name declares: `name:<native>` and `name:all` are the
+/// package `name` declares, while another architecture is another package.
+/// Names are case-sensitive.
+fn apt_identity(name: &str, native: Option<&str>) -> String {
+    match (name.split_once(':'), native) {
+        (Some((bare, "all")), _) => bare.to_string(),
+        (Some((bare, arch)), Some(native)) if arch == native => bare.to_string(),
+        _ => name.to_string(),
+    }
+}
+
 /// `name` may carry an architecture qualifier (`gcc:arm64`); dpkg-query
 /// reports the bare package name
 fn dpkg_name(name: &str) -> &str {
@@ -360,22 +384,45 @@ fn parse_apt_cache_policy(output: &str) -> std::collections::HashSet<String> {
     installable
 }
 
-fn parse_dpkg_query(output: &str, requests: &[PackageRequest]) -> Vec<PackageStatus> {
+fn parse_dpkg_query(
+    output: &str,
+    requests: &[PackageRequest],
+    native: Option<&str>,
+) -> Vec<PackageStatus> {
     // keyed by both "name" and "name:arch" so arch-qualified requests
     // (gcc:arm64) only match that architecture. A package can be installed
     // for several architectures (multi-arch) at different versions, so keep
     // every installed version — a version pin must match if *any* arch
     // satisfies it, regardless of dpkg-query's output order
     let mut installed: HashMap<String, Vec<&str>> = HashMap::new();
+    // For a package declared absent: every package with files on disk, an
+    // interrupted install or removal included, since only `rc` (config files
+    // left) and `not-installed` mean it is gone. `apt-get remove gcc` removes
+    // only the native gcc, so a bare name counts the native (or `all`)
+    // package and no other architecture.
+    let mut on_disk: HashMap<String, Vec<&str>> = HashMap::new();
     for line in output.lines() {
         let mut parts = line.split('\t');
         if let (Some(name), Some(status), Some(version)) =
             (parts.next(), parts.next(), parts.next())
         {
+            if matches!(status, "not-installed" | "config-files") {
+                continue;
+            }
+            let arch = parts.next();
+            if let Some(arch) = arch {
+                on_disk
+                    .entry(format!("{name}:{arch}"))
+                    .or_default()
+                    .push(version);
+            }
+            if native.is_none() || arch.is_none_or(|arch| arch == "all" || Some(arch) == native) {
+                on_disk.entry(name.to_string()).or_default().push(version);
+            }
             if status != "installed" {
                 continue;
             }
-            if let Some(arch) = parts.next() {
+            if let Some(arch) = arch {
                 installed
                     .entry(format!("{name}:{arch}"))
                     .or_default()
@@ -387,7 +434,14 @@ fn parse_dpkg_query(output: &str, requests: &[PackageRequest]) -> Vec<PackageSta
     requests
         .iter()
         .map(|req| {
-            let state = match installed.get(&req.name) {
+            let versions = if req.desired == crate::PackageDesiredState::Absent {
+                // apt:tzdata:amd64 is the native tzdata, even when tzdata is
+                // Architecture: all
+                on_disk.get(&apt_identity(&req.name, native))
+            } else {
+                installed.get(&req.name)
+            };
+            let state = match versions {
                 Some(versions) => match &req.version {
                     Some(requested) if !versions.contains(&requested.as_str()) => {
                         PackageState::VersionMismatch {
@@ -420,6 +474,15 @@ impl SystemPackageManager for AptManager {
 
     fn is_available(&self) -> bool {
         cfg!(target_os = "linux") && mise_util::file::which("apt-get").is_some()
+    }
+
+    /// `curl` and `curl:<native arch>` are one package, so a config that
+    /// declares one present and the other absent is rejected rather than
+    /// installing and removing it on alternate runs.
+    fn package_identity(&self, name: &str) -> Option<String> {
+        // only a qualified name needs the native architecture
+        let native = name.contains(':').then(|| NATIVE_ARCH.as_deref()).flatten();
+        Some(apt_identity(name, native))
     }
 
     fn unavailable_reason(&self) -> String {
@@ -558,7 +621,12 @@ impl SystemPackageManager for AptManager {
             );
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
-        Ok(parse_dpkg_query(&stdout, pkgs))
+        let native = pkgs
+            .iter()
+            .any(|p| p.desired == crate::PackageDesiredState::Absent)
+            .then(|| NATIVE_ARCH.as_deref())
+            .flatten();
+        Ok(parse_dpkg_query(&stdout, pkgs, native))
     }
 
     async fn available(&self, names: &[String]) -> Result<Vec<bool>> {
@@ -641,6 +709,47 @@ impl SystemPackageManager for AptManager {
         self.record_installed_from_sources(pkgs).await;
         Ok(())
     }
+
+    fn supports_remove(&self) -> bool {
+        true
+    }
+
+    /// `apt-get remove` the `state = "absent"` packages, keeping their
+    /// configuration files. apt would also remove every package that depends
+    /// on one of them, without asking under `-y`, so a removal that takes
+    /// anything else removes nothing; the dry run reports it too. The check
+    /// is a simulation run just before the removal: a dependent installed
+    /// between the two would still be removed, the same window `prune` has.
+    /// `dpkg --remove` would refuse instead, but skips apt's resolver.
+    async fn remove(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
+        if pkgs.is_empty() {
+            return Ok(());
+        }
+        let names = pkgs.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        let besides = super::apt_prune::removed_besides(&names).await?;
+        if !besides.is_empty() {
+            let besides = besides
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "removing {} would also remove {besides}, so nothing was removed; declare those \
+                 absent as well, or remove them with apt-get",
+                names.join(", ")
+            );
+        }
+        let mut args = vec!["-y".to_string()];
+        args.extend(super::apt_prune::remove_names_args(names));
+        if opts.dry_run {
+            miseprintln!(
+                "{}",
+                sudo::argv_with_env("apt-get", &args, &debian_frontend()).join(" ")
+            );
+            return Ok(());
+        }
+        sudo::run("apt-get", &args, &debian_frontend())
+    }
 }
 
 #[cfg(test)]
@@ -654,6 +763,30 @@ mod tests {
             tap_url: None,
             desired: crate::PackageDesiredState::Present,
         }
+    }
+
+    #[test]
+    fn native_qualified_names_are_the_bare_package() {
+        let id = |name| apt_identity(name, Some("amd64"));
+        assert_eq!(id("curl:amd64"), "curl");
+        assert_eq!(id("curl:all"), "curl");
+        assert_eq!(id("curl"), "curl");
+        assert_eq!(id("curl:i386"), "curl:i386");
+        assert_eq!(id("Curl"), "Curl");
+        // without dpkg, a qualified name stays as written
+        assert_eq!(apt_identity("curl:amd64", None), "curl:amd64");
+        let pkgs = [
+            req("curl", None),
+            PackageRequest {
+                desired: crate::PackageDesiredState::Absent,
+                ..req("curl:amd64", None)
+            },
+        ];
+        let identities = pkgs
+            .iter()
+            .map(|p| apt_identity(&p.name, Some("amd64")))
+            .collect::<Vec<_>>();
+        assert_eq!(identities[0], identities[1]);
     }
 
     const GIT_POLICY: &str = "\
@@ -857,7 +990,7 @@ curl:
             req("curl", Some("9.9.9")),
         ];
         let output = "bc\tinstalled\t1.07.1-3\tamd64\nremoved-pkg\tdeinstall\t2.0\tamd64\ncurl\tinstalled\t8.5.0-2\tamd64\n";
-        let statuses = parse_dpkg_query(output, &requests);
+        let statuses = parse_dpkg_query(output, &requests, Some("amd64"));
         assert_eq!(
             statuses[0].state,
             PackageState::Installed {
@@ -883,7 +1016,7 @@ curl:
             "libssl3\tinstalled\t3.0.2\tamd64\nlibssl3\tdeinstall\t3.0.1\ti386\n",
             "libssl3\tdeinstall\t3.0.1\ti386\nlibssl3\tinstalled\t3.0.2\tamd64\n",
         ] {
-            let statuses = parse_dpkg_query(output, &requests);
+            let statuses = parse_dpkg_query(output, &requests, Some("amd64"));
             assert_eq!(
                 statuses[0].state,
                 PackageState::Installed {
@@ -902,7 +1035,7 @@ curl:
             "libssl3\tinstalled\t3.0.1\ti386\nlibssl3\tinstalled\t3.0.2\tamd64\n",
             "libssl3\tinstalled\t3.0.2\tamd64\nlibssl3\tinstalled\t3.0.1\ti386\n",
         ] {
-            let statuses = parse_dpkg_query(output, &requests);
+            let statuses = parse_dpkg_query(output, &requests, Some("amd64"));
             assert_eq!(
                 statuses[0].state,
                 PackageState::Installed {
@@ -916,7 +1049,7 @@ curl:
     fn test_parse_dpkg_query_arch_qualified() {
         let requests = vec![req("gcc:arm64", None), req("gcc:amd64", None)];
         let output = "gcc\tinstalled\t12.3\tarm64\n";
-        let statuses = parse_dpkg_query(output, &requests);
+        let statuses = parse_dpkg_query(output, &requests, Some("amd64"));
         // gcc:arm64 matches the installed arm64 package
         assert_eq!(
             statuses[0].state,
@@ -926,5 +1059,56 @@ curl:
         );
         // gcc:amd64 does not match the arm64 install
         assert_eq!(statuses[1].state, PackageState::Missing);
+    }
+
+    #[test]
+    fn absent_bare_name_ignores_foreign_architectures() {
+        let absent = |name: &str| PackageRequest {
+            desired: crate::PackageDesiredState::Absent,
+            ..req(name, None)
+        };
+        let requests = vec![
+            absent("gcc"),
+            absent("gcc:i386"),
+            req("gcc", None),
+            absent("tzdata"),
+        ];
+        let output = "gcc\tinstalled\t12.3\ti386\ntzdata\tinstalled\t2024a\tall\n";
+        let statuses = parse_dpkg_query(output, &requests, Some("amd64"));
+        // apt-get remove gcc would not touch gcc:i386, so gcc is absent
+        assert_eq!(statuses[0].state, PackageState::Missing);
+        assert!(matches!(statuses[1].state, PackageState::Installed { .. }));
+        // a present bare name still counts any architecture, as before
+        assert!(matches!(statuses[2].state, PackageState::Installed { .. }));
+        assert!(matches!(statuses[3].state, PackageState::Installed { .. }));
+        // without a native architecture, every architecture counts
+        let statuses = parse_dpkg_query(output, &requests, None);
+        assert!(matches!(statuses[0].state, PackageState::Installed { .. }));
+    }
+
+    #[test]
+    fn absent_counts_every_package_with_files() {
+        let absent = |name: &str| PackageRequest {
+            desired: crate::PackageDesiredState::Absent,
+            ..req(name, None)
+        };
+        let requests = vec![
+            absent("tzdata:amd64"),
+            absent("half"),
+            absent("rc"),
+            req("half", None),
+        ];
+        let output = "tzdata\tinstalled\t2024a\tall\n\
+                      half\thalf-installed\t1.0\tamd64\n\
+                      rc\tconfig-files\t1.0\tamd64\n";
+        let statuses = parse_dpkg_query(output, &requests, Some("amd64"));
+        // the native-qualified spelling finds an Architecture: all package
+        assert!(matches!(statuses[0].state, PackageState::Installed { .. }));
+        // an interrupted install still has files to remove
+        assert!(matches!(statuses[1].state, PackageState::Installed { .. }));
+        // config files alone count as removed, as `apt-get remove` leaves them
+        assert_eq!(statuses[2].state, PackageState::Missing);
+        // a present declaration still wants a complete install
+        assert_eq!(statuses[3].state, PackageState::Missing);
     }
 }

@@ -49,43 +49,58 @@
                 }
               }
             ]
+          },
+          "state": {
+            "type": "string",
+            "description": "present (the default) or absent; absent removes the source file mise wrote for this entry, and a deleted entry leaves it in place",
+            "enum": ["present", "absent"]
           }
         },
-        "oneOf": [
-          {
-            "required": ["ppa"],
-            "properties": {
-              "fingerprint": {
-                "type": "string"
-              }
-            },
-            "not": {
-              "anyOf": [
-                {
-                  "required": ["uris"]
-                },
-                {
-                  "required": ["suites"]
-                },
-                {
-                  "required": ["components"]
-                },
-                {
-                  "required": ["architectures"]
-                },
-                {
-                  "required": ["key"]
-                }
-              ]
-            }
-          },
-          {
-            "required": ["uris", "key", "fingerprint"],
-            "not": {
-              "required": ["ppa"]
+        "if": {
+          "required": ["state"],
+          "properties": {
+            "state": {
+              "const": "absent"
             }
           }
-        ]
+        },
+        "else": {
+          "oneOf": [
+            {
+              "required": ["ppa"],
+              "properties": {
+                "fingerprint": {
+                  "type": "string"
+                }
+              },
+              "not": {
+                "anyOf": [
+                  {
+                    "required": ["uris"]
+                  },
+                  {
+                    "required": ["suites"]
+                  },
+                  {
+                    "required": ["components"]
+                  },
+                  {
+                    "required": ["architectures"]
+                  },
+                  {
+                    "required": ["key"]
+                  }
+                ]
+              }
+            },
+            {
+              "required": ["uris", "key", "fingerprint"],
+              "not": {
+                "required": ["ppa"]
+              }
+            }
+          ]
+        }
       },
       "propertyNames": {
         "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"
@@ -2549,6 +2564,39 @@
               "default": false,
               "description": "Run the shell hook's full config check only when you change directories, not at every prompt.",
               "type": "boolean"
+            }
+          }
+        },
+        "http": {
+          "type": "object",
+          "unevaluatedProperties": false,
+          "properties": {
+            "credentials": {
+              "description": "Credentials mise sends to specific hosts, from a command or a Git credential helper run at request time.",
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "command": {
+                    "type": "string",
+                    "description": "Shell command that prints the secret on stdout."
+                  },
+                  "git_credentials": {
+                    "type": "boolean",
+                    "description": "Ask `git credential fill` for the host."
+                  },
+                  "scheme": {
+                    "type": "string",
+                    "enum": ["bearer", "basic"],
+                    "description": "How to send the secret: `Authorization: Bearer` or HTTP Basic."
+                  },
+                  "username": {
+                    "type": "string",
+                    "description": "With `scheme = \"basic\"`, the user name; `command` then prints only the password."
+                  }
+                }
+              }
             }
           }
         },
@@ -10282,7 +10330,7 @@
                   },
                   "state": {
                     "type": "string",
-                    "description": "desired package state; macports, pacman, scoop, snap, zypper, and dnf layering packages with rpm-ostree support absent",
+                    "description": "desired package state; apt, macports, pacman, scoop, snap, zypper, and dnf layering packages with rpm-ostree support absent",
                     "enum": ["present", "absent"],
                     "default": "present"
                   },
@@ -13040,7 +13088,7 @@
             "properties": {
               "tools": {
                 "type": "array",
-                "description": "globs of the tools this group upgrades, as named in [tools]",
+                "description": "globs of the tools this group upgrades, as named in [tools]; a tool goes to the first group with bump or pin that matches it and to the first without, and the one with bump then only changes its requirement",
                 "items": {
                   "type": "string"
                 }
@@ -13096,6 +13144,20 @@
               "exclude_paths": {
                 "type": "array",
                 "description": "project-relative files or directories the docker provider skips",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "exclude_packages": {
+                "type": "array",
+                "description": "GitHub Actions and Docker images this group leaves as they are, named as `mise deps upgrade --exclude-package` takes them (an action, reusable workflow, image, or image:tag); they do not go to a later group, and an excluded action is left alone by every group in the same directory",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "source_urls": {
+                "type": "array",
+                "description": "globs of the source repository URLs this group's packages come from, such as \"https://github.com/jdx/*\"; a package must match one as well as its provider's globs. Only cargo packages have one, read from each crate's `repository` with `cargo metadata`",
                 "items": {
                   "type": "string"
                 }
