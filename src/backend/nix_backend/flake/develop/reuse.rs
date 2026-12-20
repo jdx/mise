@@ -3,7 +3,7 @@
 //! a later run of the same shell verifies it instead of relocating again.
 //! The cache already holds the verbatim objects it was relocated from, and
 //! root scans and cleanup skip its other entries.
-use mise_pkg_nix_build::BuildError;
+use jdix_nix_build::BuildError;
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};

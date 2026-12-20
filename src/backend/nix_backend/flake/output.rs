@@ -3,8 +3,8 @@
 use super::super::{gc, install::HttpStatus, roots};
 use super::runtime::{Lease, Runtime, private_dir};
 use eyre::{Result, ensure};
-use mise_pkg::nix::{Client, Report};
-use mise_pkg_nix_build::{
+use jdix_lib::nix::{Client, Report};
+use jdix_nix_build::{
     AppProgram, ClosurePlan, FlakeClosure, ResolvedInstallable, SubstitutionReceipt,
 };
 use serde::{Deserialize, Serialize};
@@ -116,7 +116,7 @@ pub(super) fn is_miss(key: &str, err: &io::Error) -> bool {
 /// Name the store path behind a narinfo key, and what produces it, so a
 /// cache miss says which input is missing instead of a bare hash.
 pub(super) fn describe_miss(closure: &FlakeClosure, key: &str) -> Option<String> {
-    let matches = |path: &str| mise_pkg::narinfo_path(path).as_deref() == Some(key);
+    let matches = |path: &str| jdix_lib::narinfo_path(path).as_deref() == Some(key);
     for (drv, input) in &closure.derivations {
         if let Some(path) = input.outputs.values().find(|path| matches(path)) {
             let fixed = input.json["outputs"]
@@ -188,7 +188,7 @@ pub(super) fn stage<R: Read>(
             // The host can no longer authenticate the candidate, for example
             // after macOS gave a file a provenance attribute. Leave it as it
             // is and replay into a fresh prefix, as unsupported hosts do.
-            Err(mise_pkg_nix_build::BuildError::Io(err))
+            Err(jdix_nix_build::BuildError::Io(err))
                 if err.kind() == io::ErrorKind::Unsupported =>
             {
                 debug!("replaying flake build {logical}: {err}");

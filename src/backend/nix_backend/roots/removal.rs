@@ -245,7 +245,7 @@ impl NixStoreRemoval {
         self.preview()?;
         // A command started with a flake shell keeps its inputs, here, in
         // place for as long as it runs, even after mise has exited.
-        let _slots = super::super::flake::develop::slots::lock_all(&self.path)?;
+        let _slots = super::slots::lock_all(&self.path)?;
         // Keep the proof of ownership until all payloads have been removed.
         for entry in self.path.read_dir()? {
             let entry = entry?;

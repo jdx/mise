@@ -1,7 +1,7 @@
 use super::super::install;
 use super::cache::Cache;
 use eyre::Result;
-use mise_pkg_nix_build::{FetchedSources, LocalFlake, Request};
+use jdix_nix_build::{FetchedSources, LocalFlake, Request};
 use std::io::{self, Read};
 
 pub(super) fn fetch_pinned(lock: &str, cache: &Cache, offline: bool) -> Result<FetchedSources> {
@@ -120,7 +120,7 @@ fn github_component(name: &str) -> bool {
 // use a lock-supplied origin. The evaluator checks the revision and pin.
 fn archive_location(url: &str) -> io::Result<(&'static str, String)> {
     const RELEASES: &str = "https://releases.nixos.org";
-    if let Some(key) = mise_pkg_nix_build::nixos_release_path(url) {
+    if let Some(key) = jdix_nix_build::nixos_release_path(url) {
         return Ok((RELEASES, key.to_owned()));
     }
     Ok(("https://codeload.github.com", github_archive(url)?))
@@ -270,8 +270,8 @@ mod tests {
 
     #[test]
     fn offline_git_inputs_require_an_authenticated_cached_tree() -> Result<()> {
-        use mise_pkg_nix_build::SourceCache;
-        use mise_pkg_store::source::{nar_from_files, nar_hash};
+        use jdix_nix_build::SourceCache;
+        use jdix_store::source::{nar_from_files, nar_hash};
         let dir = tempfile::tempdir()?;
         let cache = Cache::new(dir.path().join("inputs"))?;
         let nar = nar_from_files([("file", b"content".as_slice(), false)])?;
