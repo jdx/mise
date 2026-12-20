@@ -208,7 +208,17 @@ async fn run_manager(
     // until its lists are fetched. A source that fails is reported with the
     // run's other failures, and the packages still get their turn: most do
     // not come from it.
-    if let Err(err) = mp.manager.apply_sources(&mp.options, opts).await {
+    // upgrade removes neither packages nor sources declared absent
+    let upgrade_options;
+    let source_options = if action == Action::Upgrade {
+        let mut options = mp.options.clone();
+        crate::drop_absent_sources(&mut options);
+        upgrade_options = options;
+        &upgrade_options
+    } else {
+        &mp.options
+    };
+    if let Err(err) = mp.manager.apply_sources(source_options, opts).await {
         failures.push(err);
     }
     if !d.dry_run {

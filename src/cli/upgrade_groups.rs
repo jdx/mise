@@ -1173,6 +1173,8 @@ async fn publish_job(
         .rebase
         .filter(|rebase| rebase.branch == job.branch)
         .map(|rebase| rebase.number);
+    // A breaking update split off on a branch of its own waits for review.
+    let automerge = group.automerge && job.branch == group_branch(ctx.config, name);
     let opts = super::upgrade_pr::PrOptions {
         branch: Some(job.branch),
         base: ctx.args.base.clone(),
@@ -1194,6 +1196,7 @@ async fn publish_job(
             Some(_) => ctx.rebased.clone(),
             None => Default::default(),
         },
+        automerge,
     };
     if !tools {
         return super::upgrade_pr::run(opts, async { Ok(()) }).await;

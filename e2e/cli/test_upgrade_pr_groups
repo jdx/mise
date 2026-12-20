@@ -31,6 +31,8 @@ GIT_ROOT = sys.argv[2]
 PULLS = []
 API = "/api/v3/repos/acme/app/pulls"
 ISSUES = "/api/v3/repos/acme/app/issues/"
+GRAPHQL = "/api/graphql"
+COMPARE = "/api/v3/repos/acme/app/compare/"
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -116,6 +118,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 capture_output=True, text=True,
             ).stdout.split()
             return self.send(200, [{"sha": sha} for sha in shas])
+        if self.path.startswith(COMPARE):
+            # GitHub's status of the second commit against the first.
+            older, _, newer = self.path[len(COMPARE):].partition("...")
+            bare = f"{GIT_ROOT}/acme/app.git"
+            known = subprocess.run(["git", "-C", bare, "cat-file", "-e", f"{older}^{{commit}}"]).returncode == 0
+            if not known:
+                return self.send(404, {"message": "Not Found"})
+            if older == newer:
+                return self.send(200, {"status": "identical"})
+            ancestor = subprocess.run(["git", "-C", bare, "merge-base", "--is-ancestor", older, newer]).returncode == 0
+            return self.send(200, {"status": "ahead" if ancestor else "diverged"})
         if self.path.startswith(API + "/"):
             pull = PULLS[int(self.path.rsplit("/", 1)[1]) - 1]
             base = pull["base"]["ref"] if isinstance(pull["base"], dict) else pull["base"]
@@ -135,10 +148,42 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = self.record()
         if self.path.startswith(ISSUES) and self.path.endswith("/comments"):
             return self.send(201, {"body": body["body"]})
+        if self.path == GRAPHQL:
+            # An Enterprise Server's GraphQL endpoint needs the token too.
+            if self.headers.get("Authorization") != "Bearer test-token":
+                return self.send(401, {"message": "Requires authentication"})
+            # While the file exists, pull requests can already merge, which
+            # GitHub refuses auto-merge for.
+            clean = os.path.exists(os.path.join(GIT_ROOT, "clean"))
+            if "enablePullRequestAutoMerge" in body["query"]:
+                if clean:
+                    return self.send(200, {"errors": [{"message": "Pull request is in clean status"}]})
+                pull = PULLS[int(body["variables"]["id"].removeprefix("PR_")) - 1]
+                pull["auto_merge"] = {"merge_method": body["variables"]["method"].lower()}
+                return self.send(200, {"data": {"enablePullRequestAutoMerge": {"clientMutationId": None}}})
+            if "disablePullRequestAutoMerge" in body["query"]:
+                pull = PULLS[int(body["variables"]["id"].removeprefix("PR_")) - 1]
+                pull["auto_merge"] = None
+                return self.send(200, {"data": {"disablePullRequestAutoMerge": {"clientMutationId": None}}})
+            if "mergePullRequest" in body["query"]:
+                pull = PULLS[int(body["variables"]["id"].removeprefix("PR_")) - 1]
+                pull["state"] = "closed"
+                return self.send(200, {"data": {"mergePullRequest": {"clientMutationId": None}}})
+            if "pullRequest(number" in body["query"]:
+                return self.send(200, {"data": {"repository": {"pullRequest": {
+                    "mergeStateStatus": "CLEAN" if clean else "BLOCKED",
+                }}}})
+            # Squash is off, so the first method mise may use is a merge commit.
+            return self.send(200, {"data": {"repository": {
+                "autoMergeAllowed": True,
+                "squashMergeAllowed": False,
+                "mergeCommitAllowed": True,
+                "rebaseMergeAllowed": True,
+            }}})
         if self.path != API:
             return self.send(404, {"message": "Not Found"})
         number = len(PULLS) + 1
-        pull = dict(body, number=number, state="open", base={"ref": body["base"]})
+        pull = dict(body, number=number, state="open", base={"ref": body["base"]}, node_id=f"PR_{number}")
         pull["html_url"] = f"https://github.example/acme/app/pull/{number}"
         PULLS.append(pull)
         self.send(201, pull)
@@ -711,6 +756,38 @@ assert_contains "FIX_TO=v5 mise upgrade --pr --group fix 2>&1" "mise/upgrade-fix
 assert "git -C \"$REMOTE\" rev-parse mise/upgrade-fix" "$human_tip"
 assert_empty "git status --porcelain"
 
+# A group with automerge turns on auto-merge for its pull request, with the
+# first merge method the repository allows, and leaves it on in later runs.
+cat >mise.toml <<'TOML'
+[deps.hex.upgrade]
+files = ["mix.lock"]
+run = 'echo "$AUTOMERGE_RUN" >mix.lock'
+
+[upgrade_prs.groups.hex]
+hex = ["*"]
+automerge = true
+TOML
+git add -A
+git commit -qm automerge
+git push -q -f "$REMOTE" HEAD:main
+AUTOMERGE_RUN=1 mise upgrade --pr --group hex >/dev/null
+assert "grep -c '/api/graphql' \"$API_LOG\"" "2"
+assert_contains "grep enablePullRequestAutoMerge \"$API_LOG\"" '"method": "MERGE"'
+AUTOMERGE_RUN=2 mise upgrade --pr --group hex >/dev/null
+assert "grep -c '/api/graphql' \"$API_LOG\"" "2"
+# A fixup is a commit besides mise's: a run that keeps it turns auto-merge off
+# and leaves the pull request for review.
+git -C ../fixer fetch -q origin mise/upgrade-hex
+git -C ../fixer reset -q --hard FETCH_HEAD
+GIT_AUTHOR_NAME=Fixer GIT_AUTHOR_EMAIL=fixer@example.com git -C ../fixer commit -q --allow-empty -m "$(printf 'Relock\n\nMise-Upgrade-Fixup: mise/upgrade-hex')"
+git -C ../fixer push -q origin HEAD:mise/upgrade-hex
+hex_tip=$(git -C "$REMOTE" rev-parse mise/upgrade-hex)
+MISE_LOG_LEVEL=info AUTOMERGE_RUN=2 mise upgrade --pr --group hex >../hex.out 2>&1
+assert_contains "cat ../hex.out" "has fixup commits, so it is left for review rather than merged automatically"
+assert_contains "cat \"$API_LOG\"" "disablePullRequestAutoMerge"
+assert "git -C \"$REMOTE\" rev-parse mise/upgrade-hex" "$hex_tip"
+assert_empty "git status --porcelain"
+
 # A group's dir must be in this repository: its pull request goes to it.
 git init -q other
 cat >>mise.toml <<'TOML'
@@ -720,3 +797,61 @@ dir = "other"
 tools = ["*"]
 TOML
 assert_fail_contains "mise upgrade --pr --dry-run --group nested" "a group's dir must be in the repository its pull requests go to"
+
+# GitHub refuses auto-merge for a pull request that can already merge, such
+# as one in a repository that requires no checks. mise merges that one itself,
+# pinned to the head GitHub judged.
+cat >mise.toml <<'TOML'
+[deps.rebar.upgrade]
+files = ["rebar.lock"]
+run = 'echo "$AUTOMERGE_RUN" >rebar.lock'
+
+[upgrade_prs.groups.rebar]
+rebar = ["*"]
+automerge = true
+TOML
+echo 0 >rebar.lock
+git add mise.toml rebar.lock
+git commit -qm clean
+git push -q -f "$REMOTE" HEAD:main
+touch "$REMOTE/../../clean"
+AUTOMERGE_RUN=1 mise upgrade --pr --group rebar >../clean.out 2>&1
+assert_contains "cat ../clean.out" "merged pull request"
+assert_contains "grep mergePullRequest \"$API_LOG\"" "\"head\": \"$(git -C "$REMOTE" rev-parse mise/upgrade-rebar)\""
+assert_contains "grep mergePullRequest \"$API_LOG\"" '"method": "MERGE"'
+
+# Turning automerge on later doesn't reach a pull request that stays open with
+# nothing new to update: that run made no commit. The next one that pushes
+# mise's commit turns it on.
+rm "$REMOTE/../../clean"
+sed -i 's/^automerge = true/automerge = false/' mise.toml
+git commit -qam "no automerge"
+git push -q -f "$REMOTE" HEAD:main
+AUTOMERGE_RUN=4 mise upgrade --pr --group rebar >/dev/null
+enabled=$(grep -c enablePullRequestAutoMerge "$API_LOG")
+sed -i 's/^automerge = false/automerge = true/' mise.toml
+git commit -qam "automerge again"
+git push -q -f "$REMOTE" HEAD:main
+out=$(AUTOMERGE_RUN=0 mise upgrade --pr --group rebar 2>&1)
+assert_contains "echo '$out'" "stays open"
+assert "grep -c enablePullRequestAutoMerge \"$API_LOG\"" "$enabled"
+AUTOMERGE_RUN=7 mise upgrade --pr --group rebar >/dev/null
+assert "grep -c enablePullRequestAutoMerge \"$API_LOG\"" "$((enabled + 1))"
+
+# A checkout behind the base adds no commits of its own, so auto-merge
+# stays on.
+git commit -q --allow-empty -m "base moves on"
+git push -q "$REMOTE" HEAD:main
+git reset -q --hard HEAD~1
+AUTOMERGE_RUN=6 mise upgrade --pr --group rebar >../behind.out 2>&1
+assert_not_contains "cat ../behind.out" "turned off auto-merge"
+
+# A checkout ahead of the base puts its own commits in the pull request,
+# which is then left for review: the auto-merge turned on above goes off.
+echo work >work.txt
+git add work.txt
+git commit -qm "local work"
+AUTOMERGE_RUN=5 mise upgrade --pr --group rebar >../ahead.out 2>&1
+assert_contains "cat ../ahead.out" "left for review"
+rebar_pull=$(grep -o 'updating pull request #[0-9]*' ../ahead.out | grep -o '[0-9]*$')
+assert_contains "cat ../ahead.out" "turned off auto-merge for pull request #$rebar_pull"

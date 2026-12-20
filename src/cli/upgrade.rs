@@ -700,6 +700,7 @@ impl Upgrade {
                 rebase: request.map(|request| request.number),
                 fixup_authors: vec![],
                 published: published.clone(),
+                automerge: false,
             };
             return super::upgrade_pr::run(opts, Box::pin(self.run_tools()))
                 .await

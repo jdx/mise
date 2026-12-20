@@ -95,17 +95,54 @@ pub async fn apply_prune_plan(plan: &[PrunePackage]) -> Result<()> {
 }
 
 fn remove_args(plan: &[PrunePackage]) -> Vec<String> {
+    remove_names_args(plan.iter().map(|p| p.name.clone()))
+}
+
+/// `apt-get remove` of exactly `names`: no autoremove of other packages and no
+/// purge of configuration files, whatever apt.conf says.
+pub(crate) fn remove_names_args(names: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut args = [
         "-o",
         "APT::Get::AutomaticRemove=false",
         "-o",
         "APT::Get::Purge=false",
         "remove",
+        "--",
     ]
     .map(str::to_string)
     .to_vec();
-    args.extend(plan.iter().map(|p| p.name.clone()));
+    args.extend(names);
     args
+}
+
+/// The packages `apt-get remove` of `names` would take with it besides
+/// `names` themselves, such as packages that depend on them. Simulated, so it
+/// needs no root.
+pub(crate) async fn removed_besides(names: &[String]) -> Result<Vec<PrunePackage>> {
+    let removal = simulate(&remove_names_args(names.iter().cloned())).await?;
+    let native = output("dpkg", &["--print-architecture".to_string()]).await?;
+    Ok(besides(removal, names, native.trim()))
+}
+
+/// The entries of `removal` that none of `names` asked for, architecture
+/// included. apt prints a package of the native architecture, or of `all`,
+/// without its `:arch`, and a name without one asks for the native
+/// architecture, so `libfoo` and `libfoo:<native>` are the same package while
+/// `libfoo:i386` is another.
+fn besides(removal: Vec<PrunePackage>, names: &[String], native: &str) -> Vec<PrunePackage> {
+    let qualified = |name: &str| match name.split_once(':') {
+        None => format!("{name}:{native}"),
+        Some((bare, "all")) => format!("{bare}:{native}"),
+        Some(_) => name.to_string(),
+    };
+    let asked = names
+        .iter()
+        .map(|name| qualified(name))
+        .collect::<HashSet<_>>();
+    removal
+        .into_iter()
+        .filter(|p| !asked.contains(&qualified(&p.name)))
+        .collect()
 }
 
 async fn simulate(args: &[String]) -> Result<Vec<PrunePackage>> {
@@ -256,5 +293,31 @@ mod tests {
             ["libfoo:i386@1.0", "tree@2.2-1"]
         );
         assert!(parse_simulation("Inst foo (1.0)\n").is_err());
+    }
+
+    #[test]
+    fn removal_besides_the_requested_packages() {
+        let removal = parse_simulation(
+            "Remv tailscale [1.80.2]\n\
+             Remv gcc:arm64 [13.2.0-7]\n\
+             Remv libfoo [1.0]\n\
+             Remv app [2.0] [libfoo ]\n",
+        )
+        .unwrap();
+        let names = ["tailscale", "gcc:arm64", "libfoo:amd64"].map(str::to_string);
+        let besides_names = |removal: Vec<PrunePackage>, names: &[String]| {
+            besides(removal, names, "amd64")
+                .into_iter()
+                .map(|p| p.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(besides_names(removal, &names), ["app"]);
+        // another architecture of a declared name is another package
+        let removal = parse_simulation(
+            "Remv libfoo [1.0]\nRemv libfoo:i386 [1.0]\nRemv gcc [13.2.0-7]\nRemv gcc:arm64 [13.2.0-7]\n",
+        )
+        .unwrap();
+        let names = ["libfoo", "gcc:arm64"].map(str::to_string);
+        assert_eq!(besides_names(removal, &names), ["gcc", "libfoo:i386"]);
     }
 }
