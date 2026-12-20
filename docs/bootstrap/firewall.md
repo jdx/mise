@@ -108,15 +108,17 @@ enables the firewall also enables and starts or reloads that unit, so
 `systemctl is-active` on it says whether the rules are loaded and they load
 again after a reboot. Starting it leaves no gap: the nftables unit loads the
 same ruleset again in one transaction, and the others do nothing while their
-rules are loaded. mise writes the nftables rules file before it loads the
-rules, so a full disk fails the apply before anything changes, but puts it in
-place only after they load, so a reload never loads rules an apply did not
+rules are loaded. mise writes the nftables rules file and unit before it loads
+the rules, and before a switch removes another backend's rules, so a full disk
+fails the apply before anything changes, but puts them in place only after the
+rules load, so a reload never loads rules an apply did not
 finish loading; two applies at once take turns. `state = "disabled"` stops and
 disables the nftables unit; mise leaves `firewalld.service` and `ufw.service`
 running, and enabled or not as it found them. mise notes each of those two
 that an apply has to enable for boot, before it does so. A switch away from that
-backend disables its unit again once mise's rules are gone, an apply for
-another backend disables one that an apply which stopped early left enabled,
+backend disables its unit again once mise's rules are gone, a successful apply
+for another backend disables one that an apply which stopped early left
+enabled (status reports such a unit as drift),
 and `state = "absent"` disables every unit mise enabled.
 
 `mise bootstrap firewall status` shows the unit's state after the backend,

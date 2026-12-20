@@ -802,19 +802,24 @@ fn inspect_privileged(request: &FirewallRequest) -> FirewallInspection {
                     && !nftables_leftover()
                     && enabled_units(Path::new(ENABLED_UNIT_PATH)).is_empty()
             }
-            FirewallState::Disabled => state.as_ref().is_some_and(|state| {
-                state.backend == backend
-                    && state.digest == expected_digest
-                    && !active
-                    && live_matches
-            }),
+            FirewallState::Disabled => {
+                !other_units_listed(backend)
+                    && state.as_ref().is_some_and(|state| {
+                        state.backend == backend
+                            && state.digest == expected_digest
+                            && !active
+                            && live_matches
+                    })
+            }
             FirewallState::Enabled => {
-                state.as_ref().is_some_and(|state| {
-                    state.backend == backend
-                        && state.digest == expected_digest
-                        && active
-                        && live_matches
-                }) && (backend != FirewallBackend::Nftables || nftables_unit_current())
+                !other_units_listed(backend)
+                    && state.as_ref().is_some_and(|state| {
+                        state.backend == backend
+                            && state.digest == expected_digest
+                            && active
+                            && live_matches
+                    })
+                    && (backend != FirewallBackend::Nftables || nftables_unit_current())
             }
         };
     FirewallInspection {
@@ -880,13 +885,6 @@ fn apply_privileged(request: &FirewallRequest) -> Result<()> {
         remove_state()?;
         return Ok(());
     }
-    // a unit mise enabled for another backend, in an apply that stopped
-    // before it saved its record, goes back too
-    for other in [FirewallBackend::Ufw, FirewallBackend::Firewalld] {
-        if other != backend {
-            restore_boot_units(Path::new(ENABLED_UNIT_PATH), boot_unit(other));
-        }
-    }
     // a unit that does not start at boot until this apply enables it is
     // mise's to disable again on removal
     if effective.state == FirewallState::Enabled
@@ -909,11 +907,32 @@ fn apply_privileged(request: &FirewallRequest) -> Result<()> {
     } else {
         None
     };
+    // a unit mise enabled for another backend, in an apply that stopped
+    // before it saved its record, goes back once this backend is in place
+    for other in PACKAGE_UNIT_BACKENDS {
+        if other != backend {
+            restore_boot_units(Path::new(ENABLED_UNIT_PATH), boot_unit(other));
+        }
+    }
     write_state(&FirewallStateFile {
         backend,
         digest,
         live_fingerprint,
         request: effective,
+    })
+}
+
+/// The backends whose boot unit their package ships, which mise may enable.
+const PACKAGE_UNIT_BACKENDS: [FirewallBackend; 2] =
+    [FirewallBackend::Ufw, FirewallBackend::Firewalld];
+
+/// Whether mise still lists a unit it enabled for a backend other than
+/// `backend`, which an apply that stopped early can leave enabled.
+fn other_units_listed(backend: FirewallBackend) -> bool {
+    let listed = enabled_units(Path::new(ENABLED_UNIT_PATH));
+    PACKAGE_UNIT_BACKENDS.into_iter().any(|other| {
+        other != backend
+            && boot_unit(other).is_some_and(|unit| listed.iter().any(|name| name == unit))
     })
 }
 
@@ -1335,10 +1354,16 @@ struct NftablesPlan {
     nft: PathBuf,
     systemctl: PathBuf,
     rules: String,
+    /// The rules file and the unit, written next to where they go and put
+    /// in place only after the rules load
+    staged_rules: tempfile::NamedTempFile,
+    staged_unit: tempfile::NamedTempFile,
 }
 
-/// Finds `nft` and `systemctl`, refuses a masked boot unit, and checks the
-/// rules with `nft -c`, all without changing anything.
+/// Finds `nft` and `systemctl`, refuses a masked boot unit, checks the rules
+/// with `nft -c`, and writes the rules file and the unit next to where they
+/// go, so that a full disk fails here, before a switch removes the old
+/// backend's rules; none of it changes what is in force.
 fn nftables_preflight(request: &FirewallRequest, digest: &str) -> Result<NftablesPlan> {
     let nft = mise_util::file::which("nft").ok_or_else(|| eyre!("nft not found"))?;
     let systemctl = mise_util::file::which("systemctl")
@@ -1349,10 +1374,15 @@ fn nftables_preflight(request: &FirewallRequest, digest: &str) -> Result<Nftable
     }
     let rules = render_nftables(request, digest);
     run_with_stdin(&nft, &["-c", "-f", "-"], rules.as_bytes())?;
+    let staged_rules = stage_atomic(Path::new(NFT_RULES_PATH), rules.as_bytes(), 0o600)?;
+    let unit = render_nftables_unit(&nft);
+    let staged_unit = stage_atomic(Path::new(NFT_UNIT_PATH), unit.as_bytes(), 0o644)?;
     Ok(NftablesPlan {
         nft,
         systemctl,
         rules,
+        staged_rules,
+        staged_unit,
     })
 }
 
@@ -1361,16 +1391,16 @@ fn apply_nftables(plan: NftablesPlan) -> Result<()> {
         nft,
         systemctl,
         rules,
+        staged_rules,
+        staged_unit,
     } = plan;
-    // write the rules file before loading, so that a full disk fails the
-    // apply before it changes anything, but put it in place only after
-    let staged = stage_atomic(Path::new(NFT_RULES_PATH), rules.as_bytes(), 0o600)?;
     run_with_stdin(&nft, &["-f", "-"], rules.as_bytes())?;
-    staged
+    staged_rules
         .persist(NFT_RULES_PATH)
         .map_err(|error| error.error)?;
-    let unit = render_nftables_unit(&nft);
-    write_atomic(Path::new(NFT_UNIT_PATH), unit.as_bytes(), 0o644)?;
+    staged_unit
+        .persist(NFT_UNIT_PATH)
+        .map_err(|error| error.error)?;
     run(&systemctl, &["daemon-reload"])?;
     run(&systemctl, &["enable", NFT_UNIT])?;
     run(&systemctl, &["reload-or-restart", NFT_UNIT])
