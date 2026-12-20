@@ -95,6 +95,9 @@ nix = { version = "0.32", features = [
   "user",
 ] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+xattr = "1"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [
   "Wdk_System_Threading",

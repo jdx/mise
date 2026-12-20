@@ -12324,7 +12324,7 @@
         },
         "settings": {
           "type": "object",
-          "description": "settings that mise bootstrap applies: the built-in git and macos, and each bootstrap settings plugin's, keyed by plugin name; which keys a plugin accepts is up to the plugin",
+          "description": "settings that mise bootstrap applies: the built-in git, host and macos, and each bootstrap settings plugin's, keyed by plugin name; which keys a plugin accepts is up to the plugin",
           "propertyNames": {
             "pattern": "^[A-Za-z0-9_.-]+$"
           },
@@ -12485,6 +12485,23 @@
                     }
                   },
                   "additionalProperties": false
+                }
+              },
+              "additionalProperties": false
+            },
+            "host": {
+              "type": "object",
+              "description": "the machine's hostname and timezone, which mise sets with sudo at the start of `mise bootstrap`; `host` is built in, not a plugin",
+              "properties": {
+                "hostname": {
+                  "type": "string",
+                  "description": "the hostname, such as \"elm\" or \"elm.example.com\": set with hostnamectl on Linux, which also keeps the 127.0.1.1 line of /etc/hosts naming it, and as HostName and ComputerName with scutil on macOS, with its first label, such as \"elm\", as LocalHostName; a Tera template, so \"{{ bootstrap.host.name }}\" names a remote host after its inventory entry and leaves a local machine's hostname alone",
+                  "minLength": 1
+                },
+                "timezone": {
+                  "type": "string",
+                  "description": "the timezone, an IANA name such as \"UTC\" or \"Europe/Berlin\": set with timedatectl on Linux and systemsetup on macOS; a Tera template",
+                  "minLength": 1
                 }
               },
               "additionalProperties": false

@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# [bootstrap.settings.host]: the hostname and timezone. Status, plan and dry
+# runs read the machine as the current user; apply goes through the privileged
+# helper, which a fake sudo captures here instead of running, so nothing on the
+# test machine changes.
+require_cmd jq
+
+case $(uname -s) in
+  Linux | Darwin) ;;
+  *)
+    echo "skipping: [bootstrap.settings.host] needs Linux or macOS"
+    exit 0
+    ;;
+esac
+
+# invalid values fail before anything runs
+cat >mise.toml <<'EOF'
+[bootstrap.settings.host]
+hostname = "mini_1"
+EOF
+assert_fail 'mise bootstrap status' 'is not a valid hostname'
+assert_fail 'mise bootstrap --dry-run' 'is not a valid hostname'
+
+cat >mise.toml <<'EOF'
+[bootstrap.settings.host]
+timezone = "../etc/passwd"
+EOF
+assert_fail 'mise bootstrap plan' 'is not a timezone name'
+
+# a timezone the machine does not have plans as unknown
+cat >mise.toml <<'EOF'
+[bootstrap.settings.host]
+timezone = "Mise/Nowhere"
+EOF
+assert_contains 'mise bootstrap plan --json | jq -r ".resources[] | select(.id.kind == \"host\") | .action"' unknown
+assert_fail 'mise bootstrap plan --detailed-exitcode' 'unknown state'
+assert_contains 'mise bootstrap settings status host --json | jq -r ".[0].state"' 'unknown (/usr/share/zoneinfo/Mise/Nowhere does not exist'
+assert_fail 'mise bootstrap settings status host --missing'
+# refused before anything is written, so no sudo is needed
+assert_fail 'mise bootstrap settings apply host' 'Mise/Nowhere does not exist'
+
+# the template context names the local machine, so on a local run
+# `bootstrap.host.name` leaves the hostname alone
+cat >mise.toml <<'EOF'
+[bootstrap.settings.host]
+hostname = "{{ bootstrap.host.name }}"
+EOF
+assert 'mise bootstrap plan --json | jq -r "[.resources[] | select(.id.kind == \"host\")] | length"' 0
+# the section is still configured, with nothing to change
+assert 'mise bootstrap settings status host --json' '[]'
+assert_succeed 'mise bootstrap settings apply host --dry-run'
+# and it still overrides a hostname from a global config
+mkdir -p "$MISE_CONFIG_DIR"
+cat >"$MISE_CONFIG_DIR/config.toml" <<'EOF'
+[bootstrap.settings.host]
+hostname = "mise-e2e-global"
+EOF
+assert 'mise bootstrap plan --json | jq -r "[.resources[] | select(.id.kind == \"host\")] | length"' 0
+rm "$MISE_CONFIG_DIR/config.toml"
+# a template that renders another name is managed
+cat >mise.toml <<'EOF'
+[bootstrap.settings.host]
+hostname = "mise-{{ bootstrap.host.name | length }}"
+EOF
+running=$(hostname)
+assert 'mise bootstrap plan --json | jq -r ".resources[] | select(.id.name == \"hostname\") | .desired"' "mise-${#running}"
+
+# a hostname and timezone the machine does not have: every read-only command
+# reports the drift, and none changes anything
+original_hostname=$(hostname)
+# a zone other than the machine's own
+tz=Pacific/Chatham
+if [[ $(readlink /etc/localtime 2>/dev/null) == */$tz ]] || cmp -s /etc/localtime "/usr/share/zoneinfo/$tz"; then
+  tz=Pacific/Kiritimati
+fi
+# schema: invalid
+cat >mise.toml <<EOF
+[bootstrap.settings.host]
+hostname = "mise-e2e-host"
+timezone = "$tz"
+unknown_key = true
+EOF
+assert_contains 'mise bootstrap status 2>&1' 'unknown key in'
+assert 'mise bootstrap status --json | jq -r ".host[] | select(.key == \"hostname\") | .state"' differs
+assert 'mise bootstrap status --json | jq -r ".host[] | select(.key == \"timezone\") | .value"' "$tz"
+assert_fail 'mise bootstrap status --missing'
+assert 'mise bootstrap plan --json | jq -r ".resources[] | select(.id.name == \"hostname\") | .action"' update
+assert 'mise bootstrap plan --json | jq -r ".resources[] | select(.id.name == \"hostname\") | .desired"' mise-e2e-host
+assert 'mise bootstrap settings status host --json | jq -r ".[] | select(.key == \"hostname\") | .state"' differs
+assert_contains 'mise bootstrap --dry-run --only settings 2>&1' 'host: would set hostname'
+assert_contains 'mise bootstrap --dry-run --only settings 2>&1' 'host: would set timezone'
+assert_contains 'mise bootstrap settings apply host --dry-run 2>&1' 'would set host: hostname'
+assert_not_contains 'mise bootstrap --dry-run --skip settings 2>&1' 'would set hostname'
+assert "hostname" "$original_hostname"
+
+# `host` is built in, so it needs no `experimental` and no plugin
+assert_not_contains 'MISE_EXPERIMENTAL=0 mise bootstrap settings status 2>&1' 'experimental'
+
+if [[ $(id -u) == 0 ]]; then
+  echo "skipping apply: as root the helper would change this machine"
+  exit 0
+fi
+
+# apply sends both changes to the privileged helper. The fake sudo records
+# them without running anything, so the read-back after it finds the old
+# values and fails.
+mkdir bin
+export PATH="$PWD/bin:$PATH"
+export SUDO_STDIN="$PWD/sudo.stdin"
+cat >bin/sudo <<'EOF'
+#!/usr/bin/env bash
+if [[ $* == "-n true" ]]; then
+  exit 0
+fi
+cat >>"$SUDO_STDIN"
+EOF
+chmod +x bin/sudo
+assert_fail 'mise bootstrap --yes --only settings' 'after setting it to mise-e2e-host'
+assert 'jq -c ".actions" sudo.stdin' '[{"type":"set_hostname","hostname":"mise-e2e-host"},{"type":"set_timezone","timezone":"'"$tz"'"}]'
+assert "hostname" "$original_hostname"
+
+# a run without the settings part leaves them alone (the helper may still
+# write the last-applied record)
+rm sudo.stdin
+assert_succeed 'mise bootstrap --yes --only files'
+assert_not_contains 'cat sudo.stdin 2>/dev/null' 'set_hostname'
+assert_not_contains 'cat sudo.stdin 2>/dev/null' 'set_timezone'
+
+# dotfiles are written after the host step, so their check before any change
+# renders them with the name it sets, as a dry run previews them
+echo '{% if bootstrap.host.hostname != "mise-e2e-host" %}{{ throw(message="not renamed yet") }}{% endif %}renamed' >named.tmpl
+printf '[dotfiles]\n"~/.named" = { source = "%s/named.tmpl", mode = "template" }\n' "$PWD" >"$MISE_CONFIG_DIR/config.toml"
+assert_succeed 'mise bootstrap --dry-run --only settings,dotfiles'
+assert_fail 'mise bootstrap --yes --only settings,dotfiles' 'after setting it to mise-e2e-host'
+assert_fail 'test -e ~/.named'

@@ -267,7 +267,9 @@ var, should test it with `is defined` or give a `default(value=...)`.
 
 `bootstrap.host` works in every [bootstrap template](/bootstrap.html#templates):
 file content with `template = true`, hooks, units, agents, Compose projects,
-repository paths, and dotfile templates. Dotfiles built into
+repository paths, dotfile templates, and the
+[hostname](/bootstrap/host.html#templates), so each host can be named after its
+inventory entry. Dotfiles built into
 [OCI image](/dev-tools/mise-oci.html) layers are the exception: an image runs on machines
 other than the one that builds it, so it has no `bootstrap.host`. The
 `mise bootstrap` on the host also

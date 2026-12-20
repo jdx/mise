@@ -13,7 +13,8 @@ use crate::ui::table::MiseTable;
 /// A bootstrap settings plugin reads and writes the settings of one program or
 /// desktop, such as a Linux distro's appearance settings. mise compares the
 /// values in `[bootstrap.settings.<plugin>]` with the values the plugin reports
-/// and asks it to write only the ones that differ.
+/// and asks it to write only the ones that differ. The built-in `git` and
+/// `host` sections work the same way and are not experimental.
 /// See https://mise.jdx.dev/bootstrap/settings-plugins.html
 #[derive(Debug, usage_rs::Args)]
 #[usage(verbatim_doc_comment)]
@@ -63,13 +64,17 @@ pub(super) struct BootstrapSettingsStatus {
 fn selected_settings_sections(
     config: &Config,
     plugins: &[String],
+    include_host: bool,
 ) -> Result<Vec<system::bootstrap_settings::SettingsSection>> {
-    let sections = system::bootstrap_settings::sections_from_config(config)?;
     // sections are keyed by the plugin's kebab-case name, so any spelling selects one
     let ids: Vec<String> = plugins
         .iter()
         .map(|name| mise_system::plugin_identity(name))
         .collect();
+    // the host section renders templates and checks its values, so only read it when selected
+    let include_host =
+        include_host && (ids.is_empty() || ids.iter().any(|id| id == system::host_settings::NAME));
+    let sections = system::bootstrap_settings::sections_from_config(config, include_host)?;
     for (name, id) in plugins.iter().zip(&ids) {
         if !sections.iter().any(|section| &section.plugin == id) {
             bail!("no [bootstrap.settings.{name}] section is configured");
@@ -91,14 +96,17 @@ fn ensure_settings_experimental(
     Ok(())
 }
 
-/// Applies `[bootstrap.settings]`, limited to `plugins` unless it is empty. Returns the
-/// follow-up items: steps a plugin asks the user to take, and each section that could not run.
+/// Applies `[bootstrap.settings]`, limited to `plugins` unless it is empty, and without
+/// `[bootstrap.settings.host]` unless `include_host`: `mise bootstrap` applies that one first.
+/// Returns the follow-up items: steps a plugin asks the user to take, and each section that could
+/// not run.
 pub(super) async fn apply_bootstrap_settings(
     config: &Config,
     plugins: &[String],
+    include_host: bool,
     dry_run: bool,
 ) -> Result<Vec<String>> {
-    let sections = selected_settings_sections(config, plugins)?;
+    let sections = selected_settings_sections(config, plugins, include_host)?;
     if sections.is_empty() {
         debug!("bootstrap: no [bootstrap.settings] configured, skipping");
         return Ok(vec![]);
@@ -153,7 +161,7 @@ impl BootstrapSettingsApply {
 
     async fn run_inner(self) -> Result<()> {
         let config = Config::get().await?;
-        for item in apply_bootstrap_settings(&config, &self.plugins, self.dry_run).await? {
+        for item in apply_bootstrap_settings(&config, &self.plugins, true, self.dry_run).await? {
             info!("follow-up: {item}");
         }
         Ok(())
@@ -163,7 +171,7 @@ impl BootstrapSettingsApply {
 impl BootstrapSettingsStatus {
     async fn run(self) -> Result<()> {
         let config = Config::get().await?;
-        let sections = selected_settings_sections(&config, &self.plugins)?;
+        let sections = selected_settings_sections(&config, &self.plugins, true)?;
         ensure_settings_experimental(&sections)?;
         let mut any_missing = false;
         let mut rows = vec![];
@@ -172,9 +180,8 @@ impl BootstrapSettingsStatus {
             match system::bootstrap_settings::BootstrapSettingsPlugin::load(&section.plugin).await {
                 Ok(plugin) => {
                     for status in plugin.status(section).await? {
-                        let differs = status.differs();
-                        any_missing |= differs;
-                        let state = if differs { "differs" } else { "set" };
+                        any_missing |= status.differs();
+                        let state = status.state();
                         rows.push(vec![
                             section.plugin.clone(),
                             status.key.clone(),
