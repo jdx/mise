@@ -120,6 +120,11 @@ impl Toolset {
         for farm in inserted_farms {
             path_env.mark_managed(farm);
         }
+        // An explicit flake shell is the top layer: its entries lead, ahead
+        // of the command wrappers and the inherited entries.
+        for path in self.flake.iter().flat_map(|layer| layer.path()) {
+            path_env.add_leading(path);
+        }
         for p in paths {
             // mise lists the wrapper directory as an entry of its own when the config has
             // wrappers. A project's commands run with this PATH, so the wrappers lead it.

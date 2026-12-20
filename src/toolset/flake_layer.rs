@@ -101,6 +101,17 @@ impl FlakeEnv {
         Ok(())
     }
 
+    /// `pristine` with this layer over it: what a mise started inside the
+    /// command takes as the environment it inherited. That mise has no
+    /// `--flake` and cannot compose the layer again, so the `__MISE_DIFF` it
+    /// undoes is computed from here and leaves the layer's values in place,
+    /// while the tools and `[env]` it does recompute are still undone.
+    pub fn over(&self, pristine: &EnvMap) -> Result<EnvMap> {
+        let mut env = pristine.clone();
+        self.apply(&mut env, &mut BTreeSet::new())?;
+        Ok(env)
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }

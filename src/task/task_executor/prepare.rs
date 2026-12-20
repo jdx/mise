@@ -73,6 +73,9 @@ impl TaskExecutor {
             .await?;
             task_tool_scope::apply(config, task, &task_aliases, &tools, &mut toolset);
         }
+        // An explicit flake shell's variables are there for the task's env
+        // templates to read, and its PATH entries lead the task's PATH.
+        toolset.flake = self.context_builder.flake.clone();
         trace!(
             "task {} ToolsetBuilder::build took {}ms",
             task.name,
@@ -97,11 +100,6 @@ impl TaskExecutor {
             task.name,
             env_render_start.elapsed().as_millis()
         );
-        // An explicit flake shell goes above the task's own environment.
-        if let Some(layer) = &self.context_builder.flake {
-            layer.apply(&mut env, &mut env_remove)?;
-        }
-
         let mut nested_mise_diff_exclude_keys: HashSet<String> = task_env
             .iter()
             .map(|(key, _)| key.clone())
@@ -279,7 +277,12 @@ impl TaskExecutor {
         // Overlay the private child copy after both env resolution paths.
         // A nested mise inherits task env, including any search paths the
         // task set itself, but must undo our additions to those paths.
-        let mut pristine = std::borrow::Cow::Borrowed(&*crate::env::PRISTINE_ENV);
+        // A nested mise cannot compose an explicit flake shell again, so it
+        // inherits the shell's values rather than undoing them.
+        let mut pristine = match &self.context_builder.flake {
+            Some(layer) => std::borrow::Cow::Owned(layer.over(&crate::env::PRISTINE_ENV)?),
+            None => std::borrow::Cow::Borrowed(&*crate::env::PRISTINE_ENV),
+        };
         for (key, value) in crate::packages::activation::paths_for_child(
             package_environment,
             &mut env,
@@ -298,6 +301,11 @@ impl TaskExecutor {
             }
             mise_env_keys.insert(key.clone());
             env.insert(key, value);
+        }
+        // An explicit flake shell goes above the task's own environment and
+        // the package paths composed for it.
+        if let Some(layer) = &self.context_builder.flake {
+            layer.apply(&mut env, &mut env_remove)?;
         }
         let env_for_diff = self.env_for_nested_mise_diff(&env, &nested_mise_diff_exclude_keys);
         if let Ok(serialized) = EnvDiff::from_final_env(&pristine, &env_for_diff).serialize() {
