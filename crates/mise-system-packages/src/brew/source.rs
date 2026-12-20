@@ -523,25 +523,38 @@ fn build_env(
     let host_tag = tag::host_tag();
     let rf_tag = super::resolve::dep_tag(&rf.formula, &host_tag);
     let mut deps: Vec<&ResolvedFormula> = vec![];
-    let mut seen: std::collections::HashSet<&str> =
-        std::iter::once(rf.formula.name.as_str()).collect();
-    let mut queue = super::resolve::install_deps(&rf.formula, &rf_tag);
-    while let Some(dep) = queue.pop() {
-        let Some(other) = by_name.get(dep.as_str()) else {
+    // by identity: two taps can each have a formula of the same name
+    let mut seen: std::collections::HashSet<String> =
+        std::iter::once(super::resolve::formula_identity(&rf.formula)).collect();
+    // each name with the formula that names it, which says what tap a name
+    // without one is looked up in
+    let mut queue: Vec<(&String, &ResolvedFormula)> =
+        super::resolve::install_deps(&rf.formula, &rf_tag)
+            .into_iter()
+            .map(|dep| (dep, rf))
+            .collect();
+    while let Some((dep, dependent)) = queue.pop() {
+        let Some(other) = super::resolve::dependency(&by_name, dependent, dep) else {
             continue;
         };
-        if !seen.insert(other.formula.name.as_str()) {
+        if !seen.insert(super::resolve::formula_identity(&other.formula)) {
             continue;
         }
         deps.push(other);
         let other_tag = super::resolve::dep_tag(&other.formula, &host_tag);
-        queue.extend(super::resolve::runtime_deps(&other.formula, &other_tag));
+        queue.extend(
+            super::resolve::runtime_deps(&other.formula, &other_tag)
+                .into_iter()
+                .map(|dep| (dep, other)),
+        );
     }
-    let dep_opts: Vec<PathBuf> = deps
-        .iter()
-        .map(|other| opt.join(&other.formula.name))
-        .filter(|p| p.is_dir())
-        .collect();
+    let mut dep_opts: Vec<PathBuf> = vec![];
+    for other in &deps {
+        let path = opt.join(&other.formula.name);
+        if path.is_dir() && !dep_opts.contains(&path) {
+            dep_opts.push(path);
+        }
+    }
 
     let mut path: Vec<String> = dep_opts
         .iter()
