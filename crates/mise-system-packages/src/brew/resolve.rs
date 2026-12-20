@@ -762,17 +762,20 @@ async fn resolve_closure(
     for key in keys {
         visit(&key, &mut visit_ctx)?;
     }
-    // After a replacement, a dependency set aside for want of a Ruby may no
-    // longer be in the plan: report only those the walk reached, and the
-    // requested ones.
-    if replaced {
-        let reported: HashSet<String> = unplanned_keys
-            .iter()
-            .filter(|key| reached_unplanned.contains(*key) || roots.contains(*key))
-            .map(FormulaKey::display_name)
-            .collect();
-        unplanned.retain(|(name, _)| reported.contains(name));
-    }
+    // A dependency set aside for want of a Ruby may not be in the plan after
+    // all: a formula resolved again with other options may no longer need it,
+    // and a later frontier may have resolved its name as another formula's
+    // alias. Report only those the walk reached unresolved, and the requested
+    // ones nothing resolved.
+    let reported: HashSet<String> = unplanned_keys
+        .iter()
+        .filter(|key| {
+            reached_unplanned.contains(*key)
+                || (roots.contains(*key) && !canonical.contains_key(*key))
+        })
+        .map(FormulaKey::display_name)
+        .collect();
+    unplanned.retain(|(name, _)| reported.contains(name));
     Ok(Closure {
         formulae: sorted,
         unplanned,

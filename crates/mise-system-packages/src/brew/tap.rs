@@ -474,7 +474,30 @@ pub(super) async fn available_metadata_ruby() -> Result<Option<PathBuf>> {
     {
         return Ok(Some(ruby));
     }
-    Ok(homebrew_ruby(&super::prefix::prefix()).await)
+    let Some(ruby) = homebrew_ruby(&super::prefix::prefix()).await else {
+        return Ok(None);
+    };
+    Ok(sandbox_can_read(&ruby).then_some(ruby))
+}
+
+/// Whether the metadata sandbox accepts what a prefix Ruby needs to read. It
+/// refuses, for one, a path reached through a link in the working directory
+/// that leads out of it; a Ruby it would refuse is no Ruby at all, so a
+/// lookup that may provision one still does.
+fn sandbox_can_read(ruby: &Path) -> bool {
+    let Ok(mut sandbox) = metadata_sandbox() else {
+        return true;
+    };
+    sandbox
+        .allow_read
+        .extend(ruby_read_paths(ruby, &super::prefix::prefix()));
+    match sandbox.resolve_paths(&[]) {
+        Ok(()) => true,
+        Err(err) => {
+            debug!("brew: not using {}: {err:#}", ruby.display());
+            false
+        }
+    }
 }
 
 /// What the metadata sandbox has to let `ruby` read beyond the paths it
