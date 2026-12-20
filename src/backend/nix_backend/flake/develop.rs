@@ -239,10 +239,14 @@ impl Session<'_> {
         #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
         let (plan, lease, in_system_store) = self.plan(client, offline, fetch)?;
         // Linux children mount the verbatim store and can outlive mise.
-        // Darwin runs only from its own relocated scratch tree. Keep the
-        // shared lease during staging without leaving a persistent marker.
+        // Darwin runs from its own relocated scratch tree, keeping only the
+        // shared lease, except in the user's own /nix/store, where it runs in
+        // place: a killed launcher would release the lease while its command
+        // still runs there, so it leaves the marker too.
         #[cfg(target_os = "linux")]
         let running = lease.before_launch()?;
+        #[cfg(target_os = "macos")]
+        let running = in_system_store.then(|| lease.before_launch()).transpose()?;
         #[cfg(target_os = "linux")]
         let result = match (&workspace, self.options.shell_hook) {
             (Some(source), true) => {
@@ -283,6 +287,10 @@ impl Session<'_> {
         let status = result.wrap_err("running the trusted development command")?;
         #[cfg(target_os = "linux")]
         running.finish()?;
+        #[cfg(target_os = "macos")]
+        if let Some(running) = running {
+            running.finish()?;
+        }
         #[cfg(target_os = "macos")]
         drop(lease);
         Ok(status)

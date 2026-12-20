@@ -3,10 +3,99 @@
 //! Keep a shared lock on the same directory as the mise-pkg installer. Any
 //! future collector must take it exclusively and reject unfinished workloads.
 use super::super::super::gc;
-use eyre::{Result, ensure};
+use eyre::{Result, bail, ensure};
 use std::fs::{self, File};
+use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+
+/// Left in the user's own /nix/store by `mise nix store teardown`, under the
+/// store's exclusive lock, once no workload holds or marks it. Every later
+/// lease there refuses, so nothing starts on a store being deleted.
+/// `mise nix store setup` removes it.
+const TEARDOWN: &str = ".mise-teardown";
+
+const TEARDOWN_PENDING: &str = "/nix/store is being removed by `mise nix store teardown`. \
+     Run it again to finish, or run `mise nix store setup` to keep the store";
+
+/// Before `mise nix store teardown` deletes the user's own /nix/store: fail
+/// while any Nix command holds its lease or an unfinished workload marks it,
+/// then leave [TEARDOWN] so that no later command starts there. The lock is
+/// released before the store goes, as removing it on macOS unmounts the
+/// volume, which an open descriptor would keep busy.
+pub fn close_system_store() -> Result<()> {
+    close(Path::new(mise_pkg_store::system::STORE))
+}
+
+fn close(store: &Path) -> Result<()> {
+    let directory = match File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(store)
+    {
+        Ok(directory) => directory,
+        // No store directory, so no command can be using one.
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound
+                || matches!(
+                    err.raw_os_error(),
+                    Some(nix::libc::ENOTDIR | nix::libc::ELOOP)
+                ) =>
+        {
+            return Ok(());
+        }
+        Err(err) => return Err(err.into()),
+    };
+    match directory.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => bail!(
+            "a Nix command is using /nix/store. Let it finish, then run `mise nix store teardown` again"
+        ),
+        Err(fs::TryLockError::Error(err)) => return Err(err.into()),
+    }
+    for entry in fs::read_dir(store)? {
+        let name = entry?.file_name();
+        // Liveness is not provable here, so only a person can clear a
+        // marker that an interrupted launcher left behind.
+        ensure!(
+            !name.as_encoded_bytes().starts_with(b".mise-running-"),
+            "unfinished Nix workload in /nix/store. If no `mise flake` command or process \
+             it started is still running, remove {} and retry",
+            store.join(&name).display()
+        );
+    }
+    File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(store.join(TEARDOWN))?
+        .sync_all()?;
+    gc::sync_dir(store)?;
+    Ok(())
+}
+
+/// After `mise nix store setup`: let commands use the user's own /nix/store
+/// again, if an unfinished teardown closed it.
+pub fn reopen_system_store() -> Result<()> {
+    reopen(Path::new(mise_pkg_store::system::STORE))
+}
+
+fn reopen(store: &Path) -> Result<()> {
+    match fs::remove_file(store.join(TEARDOWN)) {
+        Ok(()) => gc::sync_dir(store),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn check_open(store: &Path) -> Result<()> {
+    match store.join(TEARDOWN).symlink_metadata() {
+        Ok(_) => bail!(TEARDOWN_PENDING),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
 
 /// Held from before receipt lookup through publication or command completion.
 /// Each reader has its own descriptor. The runtime writer lock stays separate.
@@ -28,6 +117,11 @@ impl Lease {
             current.is_dir() && current.dev() == held.dev() && current.ino() == held.ino(),
             "Nix runtime store changed during lease acquisition"
         );
+        // Teardown leaves its marker under the exclusive lock, so a lease
+        // taken after it sees the marker.
+        if mise_pkg_store::system::is_system_store(store) {
+            check_open(store)?;
+        }
         Ok(Self {
             store: store.to_owned(),
             directory,
@@ -106,6 +200,36 @@ mod tests {
     use crate::backend::nix_backend::flake::runtime::Runtime;
     use std::fs::TryLockError;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn teardown_waits_for_every_workload_then_closes_the_store() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = tmp.path().join("store");
+        fs::create_dir(&store)?;
+        // A command holding the lease keeps teardown out.
+        let lease = Lease::acquire(&store)?;
+        let error = close(&store).unwrap_err().to_string();
+        assert!(error.contains("is using /nix/store"), "{error}");
+        // So does a workload a killed launcher left running.
+        let running = lease.before_launch()?;
+        let path = running.path.clone();
+        std::mem::forget(running);
+        drop(lease);
+        let error = close(&store).unwrap_err().to_string();
+        assert!(error.contains("unfinished Nix workload"), "{error}");
+        assert!(!store.join(TEARDOWN).exists());
+        fs::remove_file(path)?;
+        // Then it closes the store, and no later lease starts there.
+        close(&store)?;
+        let error = check_open(&store).unwrap_err().to_string();
+        assert!(error.contains("being removed"), "{error}");
+        // An interrupted teardown runs again, and setup reopens the store.
+        close(&store)?;
+        reopen(&store)?;
+        check_open(&store)?;
+        // With no store directory, nothing can be using it.
+        close(&tmp.path().join("missing"))
+    }
 
     #[test]
     fn running_workloads_release_the_writer_but_exclude_collection() -> Result<()> {
