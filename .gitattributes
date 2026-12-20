@@ -2,8 +2,6 @@ zipsign.pub binary
 src/assets/native-shim-marker binary
 # The embedded Nix catalog authenticates exact bytes on every platform.
 src/assets/nix/** -text
-src/assets/nix/manifest.pub binary
-src/assets/nix/manifest.sig binary
 crates/mise-util/src/gpg_testdata/node_v20.11.0_SHASUMS256.txt text eol=lf
 crates/mise-system/src/remote_testdata/* text eol=lf
 vendor/aqua-registry/** linguist-vendored
