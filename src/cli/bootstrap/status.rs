@@ -308,23 +308,19 @@ impl BootstrapStatus {
         mut unavailable: Vec<system::resources::ResourcePlan>,
         report: &mut BootstrapStatusReport,
     ) -> Result<()> {
-        let mut resources = directories
-            .into_iter()
-            .map(|request| request.plan())
-            .collect::<Result<Vec<_>>>()?;
-        resources.extend(
-            files
-                .into_iter()
-                .map(|request| request.plan())
-                .collect::<Result<Vec<_>>>()?,
-        );
+        let (file_plans, mut resources) = system::managed_files::plans(
+            &files,
+            &directories,
+            system::managed_files::ApplyBatches::PerPhase,
+        )?;
+        resources.extend(file_plans);
         resources.append(&mut unavailable);
         for resource in &resources {
             report.row(
                 resource.id.kind.clone(),
                 resource.id.name.clone(),
                 resource.current.clone(),
-                resource.action.to_string(),
+                resource.action_label(),
                 resource.action != system::resources::ResourceAction::Noop,
             );
         }
@@ -555,9 +551,15 @@ impl BootstrapStatus {
                         ("".to_string(), "error", Some(reason.as_str()), true)
                     }
                 };
+                // the manager's own name for an opaque identifier (a Mac App
+                // Store ID), or the tap a moved formula was installed from
+                let label = match &s.display_name {
+                    Some(display_name) => format!("{name}:{} ({display_name})", s.request),
+                    None => format!("{name}:{}", s.request),
+                };
                 report.row(
                     "packages",
-                    format!("{name}:{}", s.request),
+                    label,
                     installed_version.clone(),
                     if auto_updates {
                         format!("{state} (auto-updates)")
@@ -576,6 +578,9 @@ impl BootstrapStatus {
                     "state": state.replace(' ', "_"),
                     "installed_version": installed_version,
                 });
+                if let Some(display_name) = &s.display_name {
+                    package["name"] = json!(display_name);
+                }
                 if let Some(reason) = reason {
                     package["reason"] = json!(reason);
                 }

@@ -72,7 +72,7 @@ pub struct PackageOptionsTomlConfig {
     #[serde(default, deserialize_with = "deserialize_formula_options")]
     #[schemars(inner(regex(pattern = r"^[^-\s]\S*$")))]
     pub options: Vec<String>,
-    /// desired package state; macports, pacman, scoop, snap, zypper, and dnf layering packages with rpm-ostree support absent
+    /// desired package state; apt, macports, pacman, scoop, snap, zypper, and dnf layering packages with rpm-ostree support absent
     #[serde(default)]
     pub state: PackageDesiredStateTomlConfig,
     /// package names per manager for a key without a manager prefix, e.g. { apt = "libssl-dev", dnf = "openssl-devel" }; a manager not listed uses the key as the name

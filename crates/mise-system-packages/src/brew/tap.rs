@@ -96,8 +96,13 @@ async fn evaluate_formula(
     let checksum = mise_util::hash::hash_sha256_to_str(&source);
     let ruby = ruby_for_metadata(name, provision_ruby).await?;
     let mut sandbox = metadata_sandbox()?;
+    sandbox
+        .allow_read
+        .extend(ruby_read_paths(&ruby, &super::prefix::prefix()));
     if let Some(checkout) = &checkout {
         sandbox.allow_read.push(checkout.clone());
+    }
+    if !sandbox.allow_read.is_empty() {
         // Seatbelt matches real paths, so a cache reached through a symlink
         // has to be allowed by the path it resolves to.
         sandbox.resolve_paths(&[])?;
@@ -199,6 +204,13 @@ async fn evaluate_cask_source(
 ) -> Result<Cask> {
     let checksum = mise_util::hash::hash_sha256_to_str(&source);
     let ruby = ruby_for_metadata(token, provision_ruby).await?;
+    let mut sandbox = metadata_sandbox()?;
+    sandbox
+        .allow_read
+        .extend(ruby_read_paths(&ruby, &super::prefix::prefix()));
+    if !sandbox.allow_read.is_empty() {
+        sandbox.resolve_paths(&[])?;
+    }
     let mut runner = CmdLineRunner::new(&ruby)
         .arg("--disable-gems")
         .arg("-e")
@@ -214,7 +226,7 @@ async fn evaluate_cask_source(
             ("MISE_BREW_ARCH", std::env::consts::ARCH.to_string()),
         ])
         .with_timeout(METADATA_TIMEOUT)
-        .with_sandbox(metadata_sandbox()?);
+        .with_sandbox(sandbox);
     runner.apply_sandbox().await?;
     let output = runner
         .read_bounded(METADATA_MAX_OUTPUT_BYTES)
@@ -449,7 +461,10 @@ pub(crate) async fn ruby_is_compatible(ruby: &Path) -> bool {
 }
 
 /// A Ruby 3 or newer that is already on this machine: the one on `PATH`
-/// (never a mise shim), else mise's own.
+/// (never a mise shim), else mise's own, else one in the Homebrew prefix.
+/// Homebrew's `ruby` is keg-only, so a Mac that has it often has no Ruby 3 on
+/// `PATH`, and a dry run, which installs nothing, would otherwise stop at the
+/// first tap definition.
 pub(super) async fn available_metadata_ruby() -> Result<Option<PathBuf>> {
     if let Some(ruby) = usable_system_ruby().await {
         return Ok(Some(ruby));
@@ -459,7 +474,59 @@ pub(super) async fn available_metadata_ruby() -> Result<Option<PathBuf>> {
     {
         return Ok(Some(ruby));
     }
-    Ok(None)
+    let Some(ruby) = homebrew_ruby(&super::prefix::prefix()).await else {
+        return Ok(None);
+    };
+    Ok(sandbox_can_read(&ruby).then_some(ruby))
+}
+
+/// Whether the metadata sandbox accepts what a prefix Ruby needs to read. It
+/// refuses, for one, a path reached through a link in the working directory
+/// that leads out of it; a Ruby it would refuse is no Ruby at all, so a
+/// lookup that may provision one still does.
+fn sandbox_can_read(ruby: &Path) -> bool {
+    let Ok(mut sandbox) = metadata_sandbox() else {
+        return true;
+    };
+    sandbox
+        .allow_read
+        .extend(ruby_read_paths(ruby, &super::prefix::prefix()));
+    match sandbox.resolve_paths(&[]) {
+        Ok(()) => true,
+        Err(err) => {
+            debug!("brew: not using {}: {err:#}", ruby.display());
+            false
+        }
+    }
+}
+
+/// What the metadata sandbox has to let `ruby` read beyond the paths it
+/// always reads, for a Ruby in a prefix `MISE_SYSTEM_BREW_PREFIX` moved
+/// somewhere else: the directory of `brew`'s portable Ruby, or else the
+/// formula kegs, which a formula Ruby's libraries are linked from, however
+/// `ruby` reaches it (`opt`, `bin` or `Cellar`). The rest of the prefix (its
+/// configuration and data) stays out of reach.
+fn ruby_read_paths(ruby: &Path, prefix: &Path) -> Vec<PathBuf> {
+    let resolved = ruby.canonicalize().ok();
+    let spellings = std::iter::once(ruby).chain(resolved.as_deref());
+    let mut in_prefix = false;
+    for spelling in spellings {
+        if !spelling.starts_with(prefix) {
+            continue;
+        }
+        in_prefix = true;
+        if let Some(portable) = spelling
+            .ancestors()
+            .find(|dir| dir.ends_with("portable-ruby"))
+        {
+            return vec![portable.to_path_buf()];
+        }
+    }
+    if in_prefix {
+        vec![prefix.join("opt"), prefix.join("Cellar")]
+    } else {
+        vec![]
+    }
 }
 
 async fn ruby_for_metadata(name: &str, provision_ruby: bool) -> Result<PathBuf> {
@@ -482,7 +549,7 @@ async fn ruby_for_metadata(name: &str, provision_ruby: bool) -> Result<PathBuf> 
 /// available and this lookup was not allowed to provision one.
 #[derive(Debug)]
 pub(super) struct RubyRequired {
-    name: String,
+    pub(super) name: String,
 }
 
 impl std::fmt::Display for RubyRequired {
@@ -502,6 +569,148 @@ impl RubyRequired {
     pub(super) fn caused(err: &eyre::Report) -> bool {
         err.chain().any(|cause| cause.is::<Self>())
     }
+}
+
+/// The tap has no definition for the formula, which may have moved to
+/// another tap (see [`tap_migration`]).
+#[derive(Debug)]
+pub(super) struct MissingTapFormula {
+    name: String,
+    location: String,
+}
+
+impl std::fmt::Display for MissingTapFormula {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "tap has no formula named '{}' in {}",
+            self.name, self.location
+        )
+    }
+}
+
+impl std::error::Error for MissingTapFormula {}
+
+impl MissingTapFormula {
+    pub(super) fn caused(err: &eyre::Report) -> bool {
+        err.chain().any(|cause| cause.is::<Self>())
+    }
+}
+
+/// Where a tap's `tap_migrations.json` says one of its formulae went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TapMigration {
+    /// `owner/repo`, as Homebrew names a tap (`homebrew/core`, `openai/tools`)
+    pub(super) tap: String,
+    pub(super) name: String,
+}
+
+impl TapMigration {
+    pub(super) fn is_core(&self) -> bool {
+        self.tap == "homebrew/core"
+    }
+
+    /// Homebrew moves a formula that became a cask to `homebrew/cask`.
+    pub(super) fn is_cask(&self) -> bool {
+        self.tap == "homebrew/cask"
+    }
+
+    pub(super) fn full_name(&self) -> String {
+        format!("{}/{}", self.tap, self.name)
+    }
+}
+
+/// Where `name` went, when the tap no longer has it and its
+/// `tap_migrations.json` names a new home, as `brew` follows it.
+///
+/// The file is read at the commit the formula lookup used, so the answer is
+/// cached like the tap's other files. A tap without the file has no
+/// migrations.
+pub(super) async fn tap_migration(
+    owner: &str,
+    tap: &str,
+    name: &str,
+    tap_url: Option<&str>,
+) -> Result<Option<TapMigration>> {
+    let tap_source = resolve_tap_source(owner, tap, tap_url).await?;
+    tap_migration_at(&tap_source.raw_base, name).await
+}
+
+/// [`tap_migration`] in the tap whose files are under `raw_base`, pinned to a
+/// commit.
+async fn tap_migration_at(raw_base: &str, name: &str) -> Result<Option<TapMigration>> {
+    let url = ruby_source_url(raw_base, "tap_migrations.json");
+    let text = match immutable_text(url).await {
+        Ok(text) => text,
+        Err(err) if api::is_not_found(&err) => return Ok(None),
+        Err(err) => return Err(err).wrap_err("failed to fetch the tap's tap_migrations.json"),
+    };
+    parse_tap_migration(&text, name)
+}
+
+/// The entry for `name` in a `tap_migrations.json`, which maps a name to the
+/// tap it moved to (`"openai/tools"`), or to the tap and its new name there
+/// (`"openai/tools/tart"`). Tap names are matched as Homebrew's `Tap.fetch`
+/// matches them: case-insensitively, with or without the repository's
+/// `homebrew-` prefix.
+fn parse_tap_migration(text: &str, name: &str) -> Result<Option<TapMigration>> {
+    let migrations: HashMap<String, String> = mise_util::http::parse_json(text.as_bytes())
+        .wrap_err("invalid tap_migrations.json in the tap")?;
+    let Some(target) = migrations.get(name) else {
+        return Ok(None);
+    };
+    let mut parts = target.splitn(3, '/');
+    let (Some(owner), Some(repo)) = (parts.next(), parts.next()) else {
+        bail!("tap_migrations.json moves '{name}' to '{target}', which is not a tap");
+    };
+    let owner = owner.to_lowercase();
+    let repo = repo.to_lowercase();
+    let repo = repo.strip_prefix("homebrew-").unwrap_or(&repo).to_string();
+    if owner.is_empty() || repo.is_empty() {
+        bail!("tap_migrations.json moves '{name}' to '{target}', which is not a tap");
+    }
+    let new_name = parts.next().unwrap_or(name);
+    validate_name(new_name)
+        .wrap_err_with(|| format!("tap_migrations.json moves '{name}' to '{target}'"))?;
+    Ok(Some(TapMigration {
+        tap: format!("{owner}/{repo}"),
+        name: new_name.to_string(),
+    }))
+}
+
+/// A Ruby 3 or newer that Homebrew keeps in its prefix but not on `PATH`: the
+/// keg-only `ruby` formula (or a versioned `ruby@N`), or the portable Ruby
+/// `brew` itself runs on. Checking its version runs it, so only a Ruby that no
+/// other account can replace is tried (see [`super::prefix::may_run`]).
+async fn homebrew_ruby(prefix: &Path) -> Option<PathBuf> {
+    for ruby in homebrew_ruby_candidates(prefix) {
+        if ruby.is_file() && super::prefix::may_run(&ruby) && ruby_is_compatible(&ruby).await {
+            return Some(ruby);
+        }
+    }
+    None
+}
+
+/// Every candidate is checked for a compatible version, so the order only
+/// prefers the unversioned formula, then keeps the result the same from run
+/// to run.
+fn homebrew_ruby_candidates(prefix: &Path) -> Vec<PathBuf> {
+    let mut candidates = vec![prefix.join("opt/ruby/bin/ruby")];
+    let mut versioned = std::fs::read_dir(prefix.join("opt"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("ruby@"))
+        .map(|entry| entry.path().join("bin/ruby"))
+        .collect::<Vec<_>>();
+    versioned.sort();
+    candidates.extend(versioned);
+    // `brew` keeps its repository in the prefix on macOS, and in a
+    // `Homebrew` directory under it on Linux.
+    for repository in [prefix.to_path_buf(), prefix.join("Homebrew")] {
+        candidates.push(repository.join("Library/Homebrew/vendor/portable-ruby/current/bin/ruby"));
+    }
+    candidates
 }
 
 fn github_repository<'a>(
@@ -558,7 +767,10 @@ async fn fetch_formula_source(tap_source: &TapSource, name: &str) -> Result<(Str
         } else {
             directory
         };
-        eyre::eyre!("tap has no formula named '{name}' in {location}")
+        MissingTapFormula {
+            name: name.to_string(),
+            location: location.to_string(),
+        }
     })?;
     let source = immutable_text(ruby_source_url(&tap_source.raw_base, &source_path))
         .await
@@ -1257,6 +1469,7 @@ mod tests {
                 error.to_string(),
                 format!("tap has no formula named 'missing' in {location}")
             );
+            assert!(MissingTapFormula::caused(&error));
             root.assert_async().await;
             subtree.assert_async().await;
             raw.assert_async().await;
@@ -2753,5 +2966,167 @@ end
             assert_eq!(got, want, "{os} with {options:?}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn reads_where_tap_migrations_move_a_formula() -> Result<()> {
+        let migrations = r#"{
+            "tart": "openai/tools",
+            "orchard": "OpenAI/homebrew-tools/orchard-cli",
+            "gone": "homebrew/core",
+            "app": "homebrew/cask"
+        }"#;
+        let moved = |tap: &str, name: &str| {
+            Some(TapMigration {
+                tap: tap.to_string(),
+                name: name.to_string(),
+            })
+        };
+        assert_eq!(
+            parse_tap_migration(migrations, "tart")?,
+            moved("openai/tools", "tart")
+        );
+        // a new name, and the tap spelled as its repository, in any case
+        assert_eq!(
+            parse_tap_migration(migrations, "orchard")?,
+            moved("openai/tools", "orchard-cli")
+        );
+        let core = parse_tap_migration(migrations, "gone")?.unwrap();
+        assert!(core.is_core() && !core.is_cask());
+        assert!(parse_tap_migration(migrations, "app")?.unwrap().is_cask());
+        assert_eq!(parse_tap_migration(migrations, "softnet")?, None);
+
+        for invalid in [
+            r#"{"tart": "openai"}"#,
+            r#"{"tart": "/tools"}"#,
+            r#"{"tart": "openai/tools/../tart"}"#,
+            r#"{"tart": ["openai/tools"]}"#,
+            "not json",
+        ] {
+            assert!(
+                parse_tap_migration(invalid, "tart").is_err(),
+                "{invalid} was accepted"
+            );
+        }
+        Ok(())
+    }
+
+    /// A tap's `tap_migrations.json` is read at the commit the formula
+    /// lookup used, and a tap without one has no migrations.
+    #[tokio::test]
+    async fn reads_tap_migrations_from_a_synthetic_tap() -> Result<()> {
+        let mut server = mockito::Server::new_async().await;
+        // A port reused from an earlier run must not answer from its cache.
+        let commit = format!(
+            "{:x}{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        );
+        let moved = server
+            .mock(
+                "GET",
+                format!("/cirruslabs/homebrew-cli/{commit}/tap_migrations.json").as_str(),
+            )
+            .with_body(r#"{"tart": "openai/tools", "softnet": "openai/tools"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let plain = server
+            .mock(
+                "GET",
+                format!("/acme/homebrew-tools/{commit}/tap_migrations.json").as_str(),
+            )
+            .with_status(404)
+            .create_async()
+            .await;
+
+        let cirruslabs = format!("{}/cirruslabs/homebrew-cli/{commit}", server.url());
+        assert_eq!(
+            tap_migration_at(&cirruslabs, "tart").await?,
+            Some(TapMigration {
+                tap: "openai/tools".to_string(),
+                name: "tart".to_string(),
+            })
+        );
+        // the second name is read from the cached file
+        assert_eq!(
+            tap_migration_at(&cirruslabs, "softnet")
+                .await?
+                .map(|migration| migration.full_name()),
+            Some("openai/tools/softnet".to_string())
+        );
+        assert_eq!(tap_migration_at(&cirruslabs, "cirrus").await?, None);
+        let acme = format!("{}/acme/homebrew-tools/{commit}", server.url());
+        assert_eq!(tap_migration_at(&acme, "widget").await?, None);
+        moved.assert_async().await;
+        plain.assert_async().await;
+        forget_immutable(&ruby_source_url(&cirruslabs, "tap_migrations.json"));
+        Ok(())
+    }
+
+    /// Homebrew's `ruby` is keg-only, so it is found in the prefix rather
+    /// than on `PATH`, and only a Ruby 3 or newer is taken.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn finds_a_ruby_homebrew_keeps_off_path() -> Result<()> {
+        let prefix = tempfile::tempdir()?;
+        let prefix = prefix.path();
+        // exits 0 for the version check when `compatible`
+        let ruby = |path: &str, compatible: bool| -> Result<PathBuf> {
+            let path = prefix.join(path);
+            mise_util::file::create_dir_all(path.parent().unwrap())?;
+            let status = if compatible { 0 } else { 1 };
+            mise_util::file::write(&path, format!("#!/bin/sh\nexit {status}\n"))?;
+            mise_util::file::make_executable(&path)?;
+            Ok(path)
+        };
+        assert_eq!(homebrew_ruby(prefix).await, None);
+
+        ruby("opt/ruby/bin/ruby", false)?;
+        ruby("opt/ruby@2.7/bin/ruby", false)?;
+        assert_eq!(homebrew_ruby(prefix).await, None);
+        let portable = ruby(
+            "Homebrew/Library/Homebrew/vendor/portable-ruby/current/bin/ruby",
+            true,
+        )?;
+        assert_eq!(homebrew_ruby(prefix).await, Some(portable));
+        let versioned = ruby("opt/ruby@3.4/bin/ruby", true)?;
+        assert_eq!(homebrew_ruby(prefix).await, Some(versioned.clone()));
+        let keg = ruby("opt/ruby/bin/ruby", true)?;
+        assert_eq!(homebrew_ruby(prefix).await, Some(keg.clone()));
+        assert_eq!(homebrew_ruby_candidates(prefix)[0], keg);
+        // a Ruby any account could replace is not run
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = prefix.join("opt/ruby/bin");
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o777))?;
+            assert_eq!(homebrew_ruby(prefix).await, Some(versioned));
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_sandbox_reads_only_what_a_prefix_ruby_needs() {
+        let prefix = Path::new("/srv/brew");
+        assert_eq!(
+            ruby_read_paths(&prefix.join("opt/ruby/bin/ruby"), prefix),
+            [prefix.join("opt"), prefix.join("Cellar")]
+        );
+        let portable = prefix.join("Homebrew/Library/Homebrew/vendor/portable-ruby");
+        assert_eq!(
+            ruby_read_paths(&portable.join("current/bin/ruby"), prefix),
+            [portable]
+        );
+        for ruby in ["bin/ruby", "Cellar/ruby/3.4.1/bin/ruby"] {
+            assert_eq!(
+                ruby_read_paths(&prefix.join(ruby), prefix),
+                [prefix.join("opt"), prefix.join("Cellar")],
+                "{ruby}"
+            );
+        }
+        assert!(ruby_read_paths(Path::new("/usr/bin/ruby"), prefix).is_empty());
     }
 }

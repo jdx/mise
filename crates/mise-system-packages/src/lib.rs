@@ -381,8 +381,9 @@ pub trait SystemPackageManager: Send + Sync {
     /// `[bootstrap.packages]` keys on the literal spec, so `winget:Git.Git`
     /// and `winget:git.git` are two config entries even though WinGet matches
     /// both to one package. The default `None` compares names verbatim, which
-    /// is right for apt, dnf, pacman and apk: there two spellings really are
-    /// two packages, and a config may legitimately declare both. A manager
+    /// is right for dnf, pacman and apk: there two spellings really are two
+    /// packages, and a config may legitimately declare both. apt compares
+    /// names verbatim too, except that `name:<native arch>` is `name`. A manager
     /// that folds spellings returns the folded form, and
     /// [`check_name_conflicts`] rejects entries that fold together but
     /// disagree about the package.
@@ -637,7 +638,15 @@ mod tests {
 
     #[test]
     fn apt_compares_package_names_verbatim() {
-        assert_eq!(apt::AptManager::new().package_identity("Git"), None);
+        let apt = apt::AptManager::new();
+        // case matters: Git and git are two packages
+        assert_eq!(apt.package_identity("Git"), Some("Git".to_string()));
+        assert_ne!(apt.package_identity("Git"), apt.package_identity("git"));
+        // another architecture is another package
+        assert_ne!(
+            apt.package_identity("gcc:s390x-nonnative"),
+            apt.package_identity("gcc")
+        );
     }
 }
 
