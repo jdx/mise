@@ -306,9 +306,7 @@ impl Session<'_> {
                         "could not remove the running marker of a command that never started: {cleanup}"
                     );
                 }
-                return Err(
-                    eyre::Report::from(err).wrap_err("running the trusted development command")
-                );
+                return Err(err).wrap_err("running the trusted development command");
             }
         };
         #[cfg(target_os = "linux")]

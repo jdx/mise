@@ -65,8 +65,6 @@ yes_on_tty() {
     printf '%s\n' "printf 'y\n' | $attended script -q /dev/null $1"
   fi
 }
-# A CI step with a terminal is not a person either.
-assert_fail_contains "$(yes_on_tty "env CI=1 mise x --flake -- printenv MIXED")" "untrusted flake project"
 # With stderr on a terminal but stdin piped, as the command's input, the
 # piped lines answer nothing.
 piped_yes_on_tty() {
@@ -109,6 +107,10 @@ assert_fail_contains "mise x --flake --hook -- true </dev/null" "shellHook"
 assert_fail "test -e hook-ran"
 # Nor does a piped stdin, even with stderr on a terminal.
 assert_fail_contains "$(piped_yes_on_tty "mise x --flake --hook -- true")" "is not approved"
+assert_fail "test -e hook-ran"
+# Nor does a CI step with a terminal. (In CI, mise trusts the project's
+# config without asking, so only the hook is asked about there.)
+assert_fail_contains "$(yes_on_tty "env CI=1 mise x --flake --hook -- true")" "is not approved"
 assert_fail "test -e hook-ran"
 # --hook never gets the command's secrets.
 assert_fail_contains "mise x --flake --hook --secrets=TOKEN -- true" "--hook cannot be combined with --secrets"
