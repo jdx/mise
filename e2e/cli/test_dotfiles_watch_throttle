@@ -219,8 +219,11 @@ wait_until "[[ \$(grep -c 'configuration changed; watching' watch.log) -gt $repl
 mise bootstrap dotfiles apply --yes >apply.log 2>&1 &
 applying=$!
 wait_until 'test -s ~/applying'
+# Count deferrals only from here: the lock is held now, so a later one is an
+# attempt this apply blocked, not one left over from an earlier command.
+deferred="$(grep -c '"event":"deferred"' watch.log || true)"
 echo 'monitor=DP-3' >~/.config/hypr/monitors.lua
-wait_until "grep -q '\"event\":\"deferred\"' watch.log"
+wait_until "[[ \$(grep -c '\"event\":\"deferred\"' watch.log) -gt $deferred ]]"
 touch ~/release
 wait "$applying" || true
 
