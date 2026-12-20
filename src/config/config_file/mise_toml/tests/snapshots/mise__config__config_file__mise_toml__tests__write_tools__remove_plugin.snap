@@ -8,4 +8,5 @@ Toolset {
     tera_ctx: OnceCell {
         value: None,
     },
+    flake: None,
 }
