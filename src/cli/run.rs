@@ -1442,13 +1442,9 @@ impl Run {
         })
     }
 
-    /// `--on` runs every task on the host or none: refuse what it cannot carry there.
-    fn check_on_flags(&self) -> Result<()> {
-        Settings::get().ensure_experimental("remote task execution")?;
-        if cfg!(windows) {
-            bail!("mise run --on is not supported from Windows yet");
-        }
-        let sandbox_flags = self.deny_all
+    /// Whether any `--allow-*` or `--deny-*` flag is given.
+    fn sandbox_flags(&self) -> bool {
+        self.deny_all
             || self.deny_read
             || self.deny_write
             || self.deny_net
@@ -1458,7 +1454,16 @@ impl Run {
             || !self.allow_write.is_empty()
             || !self.allow_net.is_empty()
             || !self.allow_unix.is_empty()
-            || !self.allow_env.is_empty();
+            || !self.allow_env.is_empty()
+    }
+
+    /// `--on` runs every task on the host or none: refuse what it cannot carry there.
+    fn check_on_flags(&self) -> Result<()> {
+        Settings::get().ensure_experimental("remote task execution")?;
+        if cfg!(windows) {
+            bail!("mise run --on is not supported from Windows yet");
+        }
+        let sandbox_flags = self.sandbox_flags();
         let unsupported = [
             (
                 self.raw || Settings::get().raw,
@@ -1929,6 +1934,11 @@ impl Run {
         eyre::ensure!(
             !self.flake.hook,
             "--hook is not supported by mise run yet: use mise x --flake --hook -- mise run"
+        );
+        // The sandbox does not grant the flake shell's inputs yet.
+        eyre::ensure!(
+            self.flake.selected().is_none() || !self.sandbox_flags(),
+            "--flake cannot be combined with sandbox restrictions yet"
         );
         let _flake = if self.dry_run {
             None

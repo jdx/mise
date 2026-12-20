@@ -10,6 +10,10 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub struct PathEnv {
+    /// Directories of an explicitly selected environment that goes above everything mise
+    /// composes, such as a flake development shell's. They lead the PATH, ahead of the
+    /// command wrappers.
+    lead: Vec<PathBuf>,
     /// The command-wrapper directory, when [`Self::add_command_wrappers`] put it there. It leads
     /// the PATH, ahead of `pre`.
     wrappers: Vec<PathBuf>,
@@ -28,6 +32,7 @@ impl Default for PathEnv {
 impl PathEnv {
     pub fn new() -> Self {
         Self {
+            lead: Vec::new(),
             wrappers: Vec::new(),
             pre: Vec::new(),
             mise: Vec::new(),
@@ -69,6 +74,12 @@ impl PathEnv {
         self.wrappers.push(dirs::COMMAND_WRAPPERS.clone());
     }
 
+    /// Put a directory at the very head of the PATH, ahead of the command wrappers and every
+    /// inherited entry: for an environment the user selected explicitly as the top layer.
+    pub fn add_leading(&mut self, path: PathBuf) {
+        self.lead.push(path);
+    }
+
     /// First occurrence wins; later exact duplicates are dropped. A later duplicate of
     /// an earlier PATH entry can never win a lookup, so removing it changes nothing for
     /// resolution — but it keeps stale copies left by a previous activation (a session
@@ -82,8 +93,9 @@ impl PathEnv {
     /// user-owned duplicates there are preserved exactly as written.
     pub fn to_vec(&self) -> Vec<PathBuf> {
         let mut seen = HashSet::new();
-        self.wrappers
+        self.lead
             .iter()
+            .chain(self.wrappers.iter())
             .chain(self.pre.iter())
             .chain(self.mise.iter())
             .chain(self.post.iter())
@@ -103,8 +115,9 @@ impl PathEnv {
     /// in the result, so a directory mise moved forward is still reported.
     pub fn managed_entries(&self) -> Vec<PathBuf> {
         let managed: HashSet<&PathBuf> = self
-            .wrappers
+            .lead
             .iter()
+            .chain(self.wrappers.iter())
             .chain(self.mise.iter())
             .chain(self.marked.iter())
             .collect();
@@ -303,6 +316,18 @@ mod dedup_tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    #[test]
+    fn leading_entries_go_ahead_of_the_wrappers_and_the_inherited_path() {
+        let mut path_env = PathEnv::from_iter(["/usr/bin", "/shell/bin"].map(PathBuf::from));
+        path_env.add_command_wrappers();
+        path_env.add("/tool".into());
+        path_env.add_leading("/shell/bin".into());
+        let mut expected = vec![PathBuf::from("/shell/bin"), dirs::COMMAND_WRAPPERS.clone()];
+        expected.extend(["/tool", "/usr/bin"].map(PathBuf::from));
+        assert_eq!(path_env.to_vec(), expected);
+        assert_eq!(path_env.managed_entries()[0], PathBuf::from("/shell/bin"));
+    }
 
     #[test]
     fn to_vec_drops_later_exact_duplicates() {
