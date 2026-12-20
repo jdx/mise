@@ -55,7 +55,7 @@ cat <<'EOF' >>"$MISE_CONFIG_DIR/config.toml"
 
 [settings]
 history.watch.debounce = "2s"
-history.watch.max_interval = "8s"
+history.watch.max_interval = "16s"
 history.watch.reconcile = "0"
 
 [bootstrap.services.mise-history]
@@ -111,14 +111,20 @@ wait_until "[[ \$($captured) -gt $n ]]"
 # while these assertions run, so compare snapshot contents, not display
 # lines. A save the churning file is due for may share that capture, which
 # then carries its live content by design and proves nothing here — edit
-# again until a capture is the edit's alone. The churn is saved once per
-# interval at most, so this normally settles on the first attempt.
-edit_captures='[.[] | select(.event == "captured" and (.description | contains("monitors.lua")))]'
-edits="jq -rs '$edit_captures | length' watch.log"
+# again until a capture is the edit's alone. Use a fresh filename on retries
+# so a later edit cannot fold into a shared capture (which would keep
+# state.json in the folded checkpoint's description). The churn is saved once
+# per interval at most, so this normally settles on the first attempt.
 monitor_checkpoint=""
 for attempt in 1 2 3 4 5; do
+  target="monitors.lua"
+  if ((attempt > 1)); then
+    target="monitors-$attempt.lua"
+  fi
+  edit_captures="[.[] | select(.event == \"captured\" and (.description | contains(\"$target\")))]"
+  edits="jq -rs '$edit_captures | length' watch.log"
   n="$(eval "$edits")"
-  echo "monitor=DP-2.$attempt" >~/.config/hypr/monitors.lua
+  echo "monitor=DP-2.$attempt" >~/.config/hypr/"$target"
   wait_until "[[ \$($edits) -gt $n ]]"
   edit="$(jq -rs "$edit_captures | last" watch.log)"
   if ! printf '%s' "$edit" | jq -e '.description | contains("state.json")' >/dev/null; then
@@ -168,7 +174,7 @@ wait_until "[[ \$($throttled) -ge 2 ]]"
 
 # a timing setting changed while running takes effect: the interval is
 # clamped to the new maximum
-sed -i.bak 's/max_interval = "8s"/max_interval = "2s"/' "$MISE_CONFIG_DIR/config.toml"
+sed -i.bak 's/max_interval = "16s"/max_interval = "2s"/' "$MISE_CONFIG_DIR/config.toml"
 wait_until "[[ \$($throttled) -le 2 ]]"
 
 # the churn stops: the final state is captured promptly
