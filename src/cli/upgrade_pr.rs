@@ -1438,10 +1438,19 @@ where
         }
     }
     // Auto-merge turned on earlier merges whatever is pushed. Unless the
-    // checkout is the base's tip, the push may carry its other commits, so
-    // it goes off first; `auto_merge` turns it on again for mise's commit
-    // alone. A failure here stops the push rather than leave it on.
-    if git.remote_tip(repo, &target.base)?.as_deref() != Some(start.head.commit.as_str())
+    // checkout is the base's tip or behind it, the push carries its other
+    // commits, so it goes off first; `auto_merge` turns it on again for
+    // mise's commit alone. A failure here stops the push rather than leave
+    // it on. A base that can't be read counts as one the checkout is ahead of.
+    let only_mise = match git.remote_tip(repo, &target.base)? {
+        Some(base) if base == start.head.commit => true,
+        Some(base) => git
+            .fetch_tip(repo, &target.base, &base)
+            .and_then(|base| git.is_ancestor(&start.head.commit, &base))
+            .unwrap_or(false),
+        None => false,
+    };
+    if !only_mise
         && let Some(open) = repo
             .open_pull(&target.branch, &target.base)
             .await?
@@ -3006,6 +3015,18 @@ impl GitRepo {
         let mut ids = first.split_whitespace();
         let tree = ids.next().unwrap_or_default();
         Ok(ids.count() == 1 && has_trailers(message, branch, tree))
+    }
+
+    /// Whether `commit` is `base` or one of its ancestors.
+    fn is_ancestor(&self, commit: &str, base: &str) -> Result<bool> {
+        let mut cmd = self.cmd();
+        cmd.args(["merge-base", "--is-ancestor", commit, base]);
+        let shown = format!("{cmd:?}");
+        match cmd.output()?.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => bail!("{shown} failed"),
+        }
     }
 
     /// Whether `files`, which mise's commit `tip` changed, are already the

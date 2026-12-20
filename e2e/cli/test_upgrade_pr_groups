@@ -687,6 +687,14 @@ out=$(AUTOMERGE_RUN=0 mise upgrade --pr --group rebar 2>&1)
 assert_contains "echo '$out'" "stays open"
 assert "grep -c enablePullRequestAutoMerge \"$API_LOG\"" "$((enabled + 1))"
 
+# A checkout behind the base adds no commits of its own, so auto-merge
+# stays on.
+git commit -q --allow-empty -m "base moves on"
+git push -q "$REMOTE" HEAD:main
+git reset -q --hard HEAD~1
+AUTOMERGE_RUN=6 mise upgrade --pr --group rebar >../behind.out 2>&1
+assert_not_contains "cat ../behind.out" "turned off auto-merge"
+
 # A checkout ahead of the base puts its own commits in the pull request,
 # which is then left for review: the auto-merge turned on above goes off.
 echo work >work.txt
