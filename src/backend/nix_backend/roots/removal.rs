@@ -5,6 +5,17 @@ use std::fs::{self, File};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+fn try_lock_exclusive(directory: &File, path: &Path) -> Result<()> {
+    match directory.try_lock() {
+        Ok(()) => Ok(()),
+        Err(fs::TryLockError::WouldBlock) => eyre::bail!(
+            "another command is using {}. Let it finish or stop it, then retry",
+            path.display()
+        ),
+        Err(fs::TryLockError::Error(err)) => Err(err.into()),
+    }
+}
+
 /// Keep the observed directory open across the interactive removal prompt.
 pub struct NixStoreRemoval {
     path: PathBuf,
@@ -95,7 +106,7 @@ impl NixStoreRemoval {
 
     fn lock_tree(directory: &Path) -> Result<File> {
         let guard = open_directory(directory)?;
-        guard.try_lock()?;
+        try_lock_exclusive(&guard, directory)?;
         check_locked_directory(&guard, directory)?;
         Ok(guard)
     }
@@ -179,7 +190,7 @@ impl NixStoreRemoval {
     /// data removal. A replacement must not lose its new install record.
     pub fn lock_data(data: &Path) -> Result<File> {
         let parent = open_directory(data)?;
-        parent.lock()?;
+        try_lock_exclusive(&parent, data)?;
         check_locked_directory(&parent, data)?;
         Ok(parent)
     }
@@ -223,7 +234,7 @@ impl NixStoreRemoval {
                 "the Nix store must be separate from the mise data directory"
             );
         }
-        self.directory.lock()?;
+        try_lock_exclusive(&self.directory, &self.path)?;
         // When data was already absent there was nothing to lock. Recheck
         // under the store lock so a new install cannot lose its payload.
         if let Some(parent) = data_lock {

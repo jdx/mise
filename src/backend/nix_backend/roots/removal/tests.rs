@@ -227,3 +227,42 @@ fn publication_through_a_search_only_ancestor_still_locks_readable_parents() -> 
     assert!(owned_by_mise(&root, &data));
     Ok(())
 }
+
+#[test]
+fn removal_fails_fast_when_another_command_holds_shared_locks() -> Result<()> {
+    let tmp = private_home()?;
+    let home = tmp.path().canonicalize()?;
+    let data = home.join("data");
+    fs::create_dir(&data)?;
+    let root = home.join(".mpkg");
+    create_root(&root, &data, false)?;
+
+    let data_holder = open_directory(&data)?;
+    data_holder.lock_shared()?;
+    let err = NixStoreRemoval::lock_data(&data).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains(&format!("another command is using {}", data.display())),
+        "unexpected error: {err:#}"
+    );
+    drop(data_holder);
+
+    let root_holder = open_directory(&root)?;
+    root_holder.lock_shared()?;
+    let held = NixStoreRemoval::lock_data(&data)?;
+    let removal = NixStoreRemoval::inspect(root.clone(), &data).unwrap();
+    let err = removal.remove_owned(&data, Some(&held)).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains(&format!("another command is using {}", root.display())),
+        "unexpected error: {err:#}"
+    );
+    assert!(root.is_dir());
+    drop(root_holder);
+
+    NixStoreRemoval::inspect(root.clone(), &data)
+        .unwrap()
+        .remove_owned(&data, Some(&held))?;
+    assert!(!root.exists());
+    Ok(())
+}
