@@ -1,6 +1,6 @@
 use super::*;
 use base64::prelude::*;
-use mise_pkg_store::source::{nar_from_files, nar_hash};
+use jdix_store::source::{nar_from_files, nar_hash};
 use sha2::{Digest, Sha256};
 use std::io::{Cursor, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -266,7 +266,7 @@ echo 'module example.org/demo' > "$4/modules.txt"
         go: Some(&approvals),
         fetched: crate::backend::nix_backend::flake::fetches::none(),
     };
-    let key = mise_pkg::narinfo_path(&closure.derivations[&drv].outputs["out"]).unwrap();
+    let key = jdix_lib::narinfo_path(&closure.derivations[&drv].outputs["out"]).unwrap();
     let (dir, hit) = output::stage(
         &pkg,
         output::Purpose::Build("out"),

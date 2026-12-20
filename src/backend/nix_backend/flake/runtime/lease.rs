@@ -24,7 +24,7 @@ const TEARDOWN_PENDING: &str = "/nix/store is being removed by `mise nix store t
 /// released before the store goes, as removing it on macOS unmounts the
 /// volume, which an open descriptor would keep busy.
 pub fn close_system_store() -> Result<()> {
-    close(Path::new(mise_pkg_store::system::STORE))
+    close(Path::new(jdix_store::system::STORE))
 }
 
 fn close(store: &Path) -> Result<()> {
@@ -78,7 +78,7 @@ fn close(store: &Path) -> Result<()> {
 /// After `mise nix store setup`: let commands use the user's own /nix/store
 /// again, if an unfinished teardown closed it.
 pub fn reopen_system_store() -> Result<()> {
-    reopen(Path::new(mise_pkg_store::system::STORE))
+    reopen(Path::new(jdix_store::system::STORE))
 }
 
 fn reopen(store: &Path) -> Result<()> {
@@ -92,7 +92,7 @@ fn reopen(store: &Path) -> Result<()> {
 /// Whether an unfinished teardown closed the user's own /nix/store, so
 /// that setup would reopen it.
 pub fn system_store_closed() -> Result<bool> {
-    closed(Path::new(mise_pkg_store::system::STORE))
+    closed(Path::new(jdix_store::system::STORE))
 }
 
 fn closed(store: &Path) -> Result<bool> {
@@ -132,7 +132,7 @@ impl Lease {
         );
         // Teardown leaves its marker under the exclusive lock, so a lease
         // taken after it sees the marker.
-        if mise_pkg_store::system::is_system_store(store) {
+        if jdix_store::system::is_system_store(store) {
             check_open(store)?;
         }
         Ok(Self {

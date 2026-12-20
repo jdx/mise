@@ -3,7 +3,7 @@ use super::{install, roots};
 use crate::config::{Settings, SettingsExt};
 use crate::dirs;
 use eyre::{Result, WrapErr, ensure};
-use mise_pkg_index::{
+use jdix_index::{
     Shard,
     feed::{Client, ClientError},
 };
@@ -159,7 +159,7 @@ pub(super) struct Absent;
 
 fn lookup_error(tool: &str, system: &str, error: ClientError) -> eyre::Report {
     match error {
-        ClientError::Index(mise_pkg_index::Error::Missing) => {
+        ClientError::Index(jdix_index::Error::Missing) => {
             super::catalog::unsupported(tool, system).wrap_err(Absent)
         }
         other => other.into(),
@@ -212,7 +212,7 @@ fn refresh(tool: &str, system: &str, automatic: bool) -> Result<ReadPolicy> {
     });
     match result {
         // Both outcomes persist their proof. Recheck time and floor at use.
-        Ok(_) | Err(ClientError::Index(mise_pkg_index::Error::Missing)) => Ok(ReadPolicy::Strict),
+        Ok(_) | Err(ClientError::Index(jdix_index::Error::Missing)) => Ok(ReadPolicy::Strict),
         Err(error) => Err(lookup_error(tool, system, error))
             .wrap_err_with(|| format!("refreshing hosted Nix index for {tool} on {system}")),
     }

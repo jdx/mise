@@ -3,7 +3,7 @@
 use super::super::{gc, roots};
 use super::runtime;
 use eyre::{Result, ensure};
-use mise_pkg_nix_build::LocalBuildReceipt;
+use jdix_nix_build::LocalBuildReceipt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};

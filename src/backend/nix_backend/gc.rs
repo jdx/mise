@@ -2,7 +2,7 @@
 //! output until its individual receipt is durable and the prefix is visible.
 use super::private;
 use eyre::{Result, WrapErr, ensure, eyre};
-use mise_pkg::nix::{
+use jdix_lib::nix::{
     Client, Object,
     gc::{LeasedInstall, Registry},
 };
@@ -22,19 +22,29 @@ pub(crate) type Infos = BTreeMap<String, String>;
 /// their signatures, and cleanup treats the file as a sidecar.
 const MAX_INFOS: u64 = 32 << 20;
 
+/// Saves are not synced, so after a crash the file can be empty or cut
+/// short. Treat one that does not parse like a missing one: the install
+/// then fetches the narinfos, or fails offline as it would without a cache.
 pub(crate) fn load_infos(path: &Path) -> Result<Infos> {
-    match File::open(path) {
-        Ok(file) => Ok(serde_json::from_reader(file.take(MAX_INFOS))?),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Infos::new()),
-        Err(e) => Err(e.into()),
-    }
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Infos::new()),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(
+        serde_json::from_reader(file.take(MAX_INFOS)).unwrap_or_else(|err| {
+            debug!("ignoring unreadable narinfos at {}: {err}", path.display());
+            Infos::new()
+        }),
+    )
 }
 
 /// Each writer stages its own file, named like a sidecar (64 alphanumeric
 /// characters), so concurrent installs of one output never share it and
 /// one left by an interrupted save does not block cleanup. The rename is
-/// atomic, so the last complete save wins. Narinfos too large to load back
-/// are not saved.
+/// atomic, so the last complete save wins. It is not synced: a full sync
+/// on every install costs more than losing an optional cache in a crash.
+/// Narinfos too large to load back are not saved.
 pub(crate) fn save_infos(path: &Path, infos: &Infos) -> Result<()> {
     let parent = path
         .parent()
@@ -50,7 +60,6 @@ pub(crate) fn save_infos(path: &Path, infos: &Infos) -> Result<()> {
     }
     let mut pending = stage_infos(parent)?;
     io::Write::write_all(&mut pending, &data)?;
-    pending.as_file().sync_all()?;
     pending.persist(path)?;
     Ok(())
 }
@@ -146,11 +155,11 @@ pub(crate) fn install<'a, 'r, R: Read + 'r>(
     registry: &'a Registry,
     client: &Client,
     root: &str,
-    pin: Option<&mise_pkg::nix::catalog::InstallRecord>,
+    pin: Option<&jdix_lib::nix::catalog::InstallRecord>,
     infos: &mut Infos,
     mut fetch: impl FnMut(&str) -> io::Result<R>,
 ) -> Result<LeasedInstall<'a>> {
-    let root_key = mise_pkg::narinfo_path(root).ok_or_else(|| eyre!("invalid Nix root"))?;
+    let root_key = jdix_lib::narinfo_path(root).ok_or_else(|| eyre!("invalid Nix root"))?;
     registry
         .install(client, root, |key| -> io::Result<Box<dyn Read + 'r>> {
             if !key.ends_with(".narinfo") {
@@ -360,7 +369,7 @@ pub(crate) fn publish(
     };
     for install in installs {
         for entry in install.objects() {
-            let key = mise_pkg::narinfo_path(&entry.object.store_path)
+            let key = jdix_lib::narinfo_path(&entry.object.store_path)
                 .ok_or_else(|| eyre!("invalid Nix path"))?;
             let info = infos
                 .get(&key)
@@ -461,7 +470,7 @@ pub(crate) fn replay_group(
     prefix: &Path,
     roots: &[&str],
     client: &Client,
-) -> Result<mise_pkg_store::VerifiedGroup> {
+) -> Result<jdix_store::VerifiedGroup> {
     let record = Record::read(&prefix.join(RECORD))?
         .ok_or_else(|| eyre!("missing Nix package group registration"))?;
     ensure!(
@@ -748,6 +757,18 @@ impl GroupJournal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_narinfos_load_as_empty() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(format!("{}.json", "a".repeat(64)));
+        let infos = Infos::from([("k.narinfo".to_owned(), "v".to_owned())]);
+        save_infos(&path, &infos)?;
+        assert_eq!(load_infos(&path)?, infos);
+        fs::write(&path, b"{\"k.nar")?;
+        assert!(load_infos(&path)?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn atomic_publication_preserves_existing_names_and_rejects_extra_links() -> Result<()> {
