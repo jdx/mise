@@ -4,7 +4,7 @@ use super::flake;
 use crate::config::{Settings, SettingsExt};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use eyre::{Result, WrapErr, ensure, eyre};
-use mise_pkg::nix::nixpkgs::LargeSource;
+use jdix_lib::nix::nixpkgs::LargeSource;
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;

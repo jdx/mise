@@ -4,8 +4,8 @@ use super::{Settings, SettingsExt};
 use eyre::{Result, ensure, eyre};
 use futures_util::TryStreamExt;
 #[cfg(target_os = "linux")]
-use mise_pkg_nix_build::{FlakeClosure, GoVendorPackage};
-use mise_pkg_nix_build::{LocalFlake, PublicGoProxy};
+use jdix_nix_build::{FlakeClosure, GoVendorPackage};
+use jdix_nix_build::{LocalFlake, PublicGoProxy};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Cursor, Read};
 use std::sync::Arc;

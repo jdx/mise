@@ -78,7 +78,7 @@ fn parent_only_interrupt() -> Result<()> {
 #[cfg(target_os = "linux")]
 #[test]
 fn sandbox_parent_only_interrupt() -> Result<()> {
-    if let Err(err) = mise_pkg_nix_build::check_sandbox() {
+    if let Err(err) = jdix_nix_build::check_sandbox() {
         eprintln!("skipping sandbox interrupts because Bubblewrap is unavailable: {err}");
         return Ok(());
     }

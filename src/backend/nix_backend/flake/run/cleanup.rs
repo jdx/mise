@@ -141,7 +141,7 @@ fn reap() -> Result<()> {
         // The run leased the user's own /nix/store. Wait for its workers
         // and finish its cleanup only while that store is still set up for
         // this user, never in a /nix/store someone else controls.
-        mise_pkg_store::system::SystemStore::open().map_err(|refusal| eyre!("{refusal}"))?;
+        jdix_store::system::SystemStore::open().map_err(|refusal| eyre!("{refusal}"))?;
     }
     roots::private(&store)?;
     roots::private(&prefix)?;
@@ -176,7 +176,7 @@ fn reap() -> Result<()> {
 /// in that store, and the handoff binds its path.
 fn leased_store(root: &Path, marker: &Path) -> Result<(std::path::PathBuf, bool)> {
     let private = root.join("runtime/store");
-    let system = Path::new(mise_pkg_store::system::STORE);
+    let system = Path::new(jdix_store::system::STORE);
     match marker.parent() {
         Some(parent) if parent == private => Ok((private, false)),
         Some(parent) if parent == system => Ok((system.to_path_buf(), true)),

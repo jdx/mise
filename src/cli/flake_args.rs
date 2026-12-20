@@ -124,7 +124,7 @@ pub(crate) async fn run_with_hook(
     argv: Vec<std::ffi::OsString>,
     env: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
 ) -> Result<()> {
-    use mise_pkg_nix_build::{DevShellLaunch, DevShellProgram};
+    use jdix_nix_build::{DevShellLaunch, DevShellProgram};
     let cwd = crate::dirs::CWD.clone().unwrap_or_default();
     // The shell's own bash comes first on its PATH.
     let bash = which::which_in("bash", env.get(std::ffi::OsStr::new("PATH")), &cwd)

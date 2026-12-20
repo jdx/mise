@@ -8,7 +8,7 @@
 //! exclusive lock, so never while a command may use it. Beyond [KEEP]
 //! filled slots, idle ones are emptied, least recently filled first, so that
 //! a burst of concurrent shells does not keep its trees.
-use mise_pkg_nix_build::BuildError;
+use jdix_nix_build::BuildError;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io;

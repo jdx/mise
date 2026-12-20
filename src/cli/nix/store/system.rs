@@ -1,7 +1,7 @@
 use crate::config::{Settings, SettingsExt};
 use crate::ui::prompt;
 use eyre::{Result, bail};
-use mise_pkg_store::system::{self, Action, Plan, Sudo};
+use jdix_store::system::{self, Action, Plan, Sudo};
 
 const SETTING: &str = "nix.system_store";
 const REOPEN: &str = "  then: reopen /nix/store, which an unfinished teardown closed";
