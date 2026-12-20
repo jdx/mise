@@ -175,8 +175,20 @@ impl Local<'_> {
             }
             fetch(key).map_err(|e| output::cache_error(key, e))
         };
+        // The plan without vendored modules. It takes the cache, which the
+        // vendored plan uses too.
+        let local = |cache: &mut _| {
+            self.snapshot.plan_recorded(
+                closure,
+                name,
+                client,
+                BuildDirs::new(&store, &builds),
+                self.plan_options(),
+                cache,
+            )
+        };
         #[cfg(target_os = "linux")]
-        let trusted = match vendor.as_mut() {
+        let recorded = match vendor.as_mut() {
             Some(v) => {
                 // mise-pkg plans vendored Go modules without the sources
                 // evaluation fetched, so the build could not find them.
@@ -211,24 +223,13 @@ impl Local<'_> {
                     running.finish()?;
                     work.disable_cleanup(false);
                 }
-                Some(plan)
+                plan
             }
-            None => None,
+            None => local(&mut cache),
         };
         #[cfg(not(target_os = "linux"))]
-        let trusted = None;
-        let recorded = trusted
-            .unwrap_or_else(|| {
-                self.snapshot.plan_recorded(
-                    closure,
-                    name,
-                    client,
-                    BuildDirs::new(&store, &builds),
-                    self.plan_options(),
-                    &mut cache,
-                )
-            })
-            .wrap_err("planning a local build")?;
+        let recorded = local(&mut cache);
+        let recorded = recorded.wrap_err("planning a local build")?;
         // An uncached fixed output is downloaded rather than built.
         ensure!(
             recorded.plan().builds().contains(&closure.drv_path)
