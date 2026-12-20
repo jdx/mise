@@ -1198,11 +1198,13 @@ where
                     target.branch, target.base
                 );
             }
+            // A rebase closes only the pull request whose box was ticked.
             let pull = match close {
                 true => repo
                     .open_pull(&target.branch, &target.base)
                     .await?
-                    .filter(PullRequest::is_mise),
+                    .filter(PullRequest::is_mise)
+                    .filter(|pull| opts.rebase.is_none_or(|number| pull.number == number)),
                 false => None,
             };
             // A commit besides mise's and its fixups means the pull request
