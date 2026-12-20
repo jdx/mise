@@ -310,7 +310,7 @@ tar = { version = "0.4", optional = true }
 zipsign-api = { version = "0.3", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-jdix-index = { version = "0.0.3", git = "https://github.com/jdx/jdix", rev = "4f3775f7f47a1a8f96865d41e085950533b97bfd" }
+jdix-index = { version = "0.0.4", git = "https://github.com/jdx/jdix", rev = "fa7a8cd3bd7824ea51414bff4ff0a13ed859d498" }
 rustix = { version = "1", features = ["fs"] }
 tokio-util = { version = "0.7", features = ["io-util"] }
 
