@@ -785,13 +785,18 @@ fn select<'a>(
     names: impl Iterator<Item = &'a String> + Clone,
     patterns: &[String],
 ) -> Result<Vec<String>> {
-    let patterns = patterns
-        .iter()
-        .flat_map(|pattern| split_globs(pattern))
-        .collect_vec();
     if patterns.is_empty() {
         return Ok(names.cloned().collect());
     }
+    let mut globs = vec![];
+    for pattern in patterns {
+        let split = split_globs(pattern);
+        if split.is_empty() {
+            bail!("--group {pattern:?} names no group");
+        }
+        globs.extend(split);
+    }
+    let patterns = globs;
     let mut set = GlobSetBuilder::new();
     for pattern in &patterns {
         let glob = Glob::new(pattern).wrap_err_with(|| format!("--group {pattern:?}"))?;
@@ -808,14 +813,18 @@ fn select<'a>(
     Ok(names.filter(|name| set.is_match(name)).cloned().collect())
 }
 
-/// The globs of a comma-separated list, trimmed. A comma inside braces
-/// belongs to the glob's alternation (`cargo-{aube,usage}`).
+/// The globs of a comma-separated list, trimmed. A comma inside braces or a
+/// character class belongs to the glob (`cargo-{aube,usage}`, `cargo-[a,b]`).
 fn split_globs(list: &str) -> Vec<String> {
     let mut globs = vec![];
     let mut glob = String::new();
     let mut depth = 0usize;
+    let mut class = false;
     for c in list.chars() {
         match c {
+            '[' if !class => class = true,
+            ']' if class => class = false,
+            _ if class => {}
             '{' => depth += 1,
             '}' => depth = depth.saturating_sub(1),
             ',' if depth == 0 => {
@@ -2063,5 +2072,12 @@ mod tests {
         assert_eq!(picked, ["tools", "cargo-aube", "cargo-usage"]);
         assert!(select(names.iter(), &["tools,nope".into()]).is_err());
         assert_eq!(split_globs(" a ,, {b,c} ,"), ["a", "{b,c}"]);
+        // A value with no globs in it fails rather than select every group.
+        assert!(select(names.iter(), &[",".into()]).is_err());
+        assert!(select(names.iter(), &["tools".into(), " ".into()]).is_err());
+        // A comma inside a character class belongs to the glob.
+        assert_eq!(split_globs("cargo-[a,u]*,tools"), ["cargo-[a,u]*", "tools"]);
+        let picked = select(names.iter(), &["cargo-[a,u]*".into()]).unwrap();
+        assert_eq!(picked, ["cargo-aube", "cargo-usage"]);
     }
 }
