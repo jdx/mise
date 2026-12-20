@@ -5,8 +5,8 @@ use gix::objs::{
     Kind, Tree, WriteTo, compute_hash,
     tree::{Entry as GitEntry, EntryKind},
 };
-use mise_pkg_nix_build::LocalFlake;
-use mise_pkg_store::source::{Entry, LargeSource};
+use jdix_nix_build::LocalFlake;
+use jdix_store::source::{Entry, LargeSource};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 

@@ -1493,7 +1493,7 @@ impl TaskExecutor {
 async fn task_package_environment(
     config: &Config,
     task: &Task,
-) -> Result<Option<mise_pkg_core::PackageEnvironment>> {
+) -> Result<Option<jdix_core::PackageEnvironment>> {
     let view = crate::packages::task_config(config, task).await?;
     let owner_config = view.as_deref().unwrap_or(config);
     // parallel_script_task gives each script a scheduler identity. Its package

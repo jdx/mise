@@ -7,8 +7,8 @@ use crate::backend::conda::CondaBackend;
 use crate::config::{Settings, SettingsExt};
 use crate::{dirs, file, hash};
 use eyre::{Result, WrapErr, bail, ensure, eyre};
-use mise_pkg_conda::{LockedPackage, solve_group};
-use mise_pkg_core::{Availability, PackageRequest};
+use jdix_conda::{LockedPackage, solve_group};
+use jdix_core::{Availability, PackageRequest};
 use rattler_conda_types::{
     Channel, ChannelConfig, GenericVirtualPackage, MatchSpec, PackageNameMatcher, ParseStrictness,
     RepoDataRecord, Subdir, VersionSpec,
@@ -74,7 +74,7 @@ impl Target {
 
     // Host facts can change without changing any selected package. Replay the
     // exact locked archives against the actual host, keeping the pin immutable.
-    fn host_lock(&self, group: &Group) -> Result<mise_pkg_conda::GroupLock> {
+    fn host_lock(&self, group: &Group) -> Result<jdix_conda::GroupLock> {
         self.check(group)?;
         let mut lock = group.lock.clone();
         lock.virtual_packages.clone_from(&self.virtual_packages);

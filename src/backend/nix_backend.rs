@@ -327,7 +327,7 @@ impl Backend for NixBackend {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, nix_store))]
 mod tests {
     use super::*;
 

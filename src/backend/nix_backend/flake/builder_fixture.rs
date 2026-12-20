@@ -1,7 +1,7 @@
 //! A signed shell and setup script for isolated Linux builder tests.
 use eyre::Result;
-use mise_pkg::nix::Client;
-use mise_pkg_nix_build::FlakeClosure;
+use jdix_lib::nix::Client;
+use jdix_nix_build::FlakeClosure;
 use std::collections::BTreeMap;
 use std::fs;
 
@@ -23,7 +23,7 @@ pub(super) fn inputs_for_shell(
 ) -> Result<(Client, BTreeMap<String, Vec<u8>>)> {
     use base64::prelude::*;
     use ed25519_dalek::{Signer, SigningKey};
-    use mise_pkg_store::source::nar_from_files;
+    use jdix_store::source::nar_from_files;
     use sha2::{Digest, Sha256};
 
     fn nar_hash(nar: &[u8]) -> String {
@@ -72,7 +72,7 @@ pub(super) fn inputs_for_shell(
             BASE64_STANDARD.encode(sig.to_bytes())
         );
         files.insert(url, nar);
-        files.insert(mise_pkg::narinfo_path(path).unwrap(), info.into_bytes());
+        files.insert(jdix_lib::narinfo_path(path).unwrap(), info.into_bytes());
     }
     Ok((client, files))
 }

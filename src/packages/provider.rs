@@ -4,9 +4,9 @@
 use super::nix;
 use super::{NativeLock, Roots, package_name, spec};
 use eyre::{Result, bail, ensure};
+use jdix_core::{PackageRequest, Provider};
 #[cfg(nix_store)]
-use mise_pkg::nix::nixpkgs::Record;
-use mise_pkg_core::{PackageRequest, Provider};
+use jdix_lib::nix::nixpkgs::Record;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -41,7 +41,7 @@ pub enum Group {
 #[serde(deny_unknown_fields)]
 pub struct CondaGroup {
     pub(super) channel: String,
-    pub(super) lock: mise_pkg_conda::GroupLock,
+    pub(super) lock: jdix_conda::GroupLock,
 }
 
 /// An unqualified declaration can only participate in the default group.
@@ -199,12 +199,13 @@ impl NativeLock {
         }
     }
 
-    pub(super) fn environment(&self) -> Result<mise_pkg_core::PackageEnvironment> {
+    pub(super) fn environment(&self) -> Result<jdix_core::PackageEnvironment> {
         #[cfg(unix)]
         match &self.group {
-            Group::Conda(group) => Ok(mise_pkg_env::from_output_roots([
-                super::conda::installed_for(group, &self.requests()?)?,
-            ])?),
+            Group::Conda(group) => Ok(jdix_env::from_output_roots([super::conda::installed_for(
+                group,
+                &self.requests()?,
+            )?])?),
             #[cfg(nix_store)]
             Group::Nix(group) => nix::environment(group, &self.requests()?),
             #[cfg(not(nix_store))]
@@ -227,7 +228,7 @@ pub(super) struct Resolution {
 enum Inputs {
     Conda(Vec<rattler_conda_types::RepoDataRecord>),
     #[cfg(nix_store)]
-    Nix(Vec<mise_pkg::nix::nixpkgs::Output>),
+    Nix(Vec<jdix_lib::nix::nixpkgs::Output>),
 }
 
 #[cfg(unix)]

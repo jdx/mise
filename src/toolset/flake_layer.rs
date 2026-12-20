@@ -24,7 +24,7 @@ pub struct FlakeEnv {
     pub variables: EnvMap,
     /// Whether the command runs the shell's hook, approved. Only then does
     /// the layer apply variables that carry code (see
-    /// [mise_pkg_core::is_code_bearing]). Otherwise it is data only.
+    /// [jdix_core::is_code_bearing]). Otherwise it is data only.
     pub trusted: bool,
 }
 
@@ -59,15 +59,15 @@ impl FlakeEnv {
             env.iter()
                 .map(|(k, v)| (OsString::from(k), OsString::from(v))),
         );
-        let layer = mise_pkg_env::DevShellLayer {
+        let layer = jdix_env::DevShellLayer {
             variables: &self.variables,
             hook_variables: None,
             hook_path_prepend: None,
             hook_path_remove: None,
             hook_removed: &[],
-            policy: (!self.trusted).then_some(mise_pkg_core::EnvPolicy::Denylist),
+            policy: (!self.trusted).then_some(jdix_core::EnvPolicy::Denylist),
         };
-        for (key, value) in mise_pkg_env::dev_shell_layer(layer, &below)?.variables {
+        for (key, value) in jdix_env::dev_shell_layer(layer, &below)?.variables {
             if key == "PATH" {
                 continue;
             }
