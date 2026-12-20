@@ -68,7 +68,11 @@ impl MiseToml {
 
     pub fn from_file(path: &Path) -> eyre::Result<Self> {
         let body = file::read_config_to_string(path)?;
-        Self::from_str(&body, path)
+        let mut rf = Self::from_str(&body, path)?;
+        // Only disk-backed configs record loaded_hash; synthetic configs created via
+        // from_str (such as daemon provider_tool_config) do not match bytes on disk.
+        rf.loaded_hash = crate::install_layout::snapshots::bytes_hash_of(body.as_bytes());
+        Ok(rf)
     }
 
     /// Merge the remote `include` fragments (`(cache file, body)`, in the order
@@ -336,7 +340,6 @@ impl MiseToml {
             // the callback rejects a section it cannot read, naming the file it is in
             on_macos_move(bootstrap.move_macos_settings())?;
         }
-        rf.loaded_hash = crate::install_layout::snapshots::bytes_hash_of(body.as_bytes());
         rf.context = BASE_CONTEXT.clone();
         rf.context.insert(
             "config_root",

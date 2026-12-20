@@ -289,7 +289,10 @@ impl TaskExecutor {
                 && let Some(original) = env.get(&key)
             {
                 // The diff stores originals in plaintext. Keep a redacted
-                // task path out of __MISE_DIFF while still applying package paths.
+                // task path out of __MISE_DIFF while still applying package paths;
+                // a nested mise without packages intentionally retains the outer
+                // package directories for that redacted variable rather than
+                // persisting the redacted original in __MISE_DIFF.
                 if config.redact(original) == *original {
                     nested_mise_diff_exclude_keys.remove(&key);
                     pristine.to_mut().insert(key.clone(), original.clone());

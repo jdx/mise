@@ -141,7 +141,9 @@ fn supervise_with_ttou_blocked(
     let terminal = Terminal::open();
     // Registered before the command starts, so a signal in between is
     // queued for it rather than ending mise.
-    let mut signals = signal_hook::iterator::Signals::new([
+    let mut signals = signal_hook::iterator::SignalsInfo::<
+        signal_hook::iterator::exfiltrator::WithRawSiginfo,
+    >::new([
         SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGTSTP, SIGUSR1, SIGUSR2, SIGCONT,
     ])?;
     let handle = signals.handle();
@@ -186,7 +188,8 @@ fn supervise_with_ttou_blocked(
         let mut ttou = SigSet::empty();
         ttou.add(Signal::SIGTTOU);
         let _ = pthread_sigmask(SigmaskHow::SIG_BLOCK, Some(&ttou), None);
-        for signal in signals.forever() {
+        for info in signals.forever() {
+            let signal = info.si_signo;
             if signal == SIGCONT {
                 // A shell continuing mise's job, as `fg` or `bg` does,
                 // continues the command's group too, and in the foreground
@@ -206,10 +209,14 @@ fn supervise_with_ttou_blocked(
                     // The command runs in its own process group; forward to
                     // the whole group so worker processes receive termination.
                     let _ = rustix::process::kill_process_group(pid, sig);
-                } else if !matches!(signal, SIGINT | SIGQUIT | SIGTSTP) || !is_foreground_tty() {
+                } else if !matches!(signal, SIGINT | SIGQUIT | SIGTSTP)
+                    || !is_kernel_signal(&info)
+                    || !is_foreground_tty()
+                {
                     // In a shared process group on a foreground terminal,
-                    // terminal-generated SIGINT/SIGQUIT/SIGTSTP already hit
-                    // the command; only forward when mise alone received it.
+                    // terminal-generated SIGINT/SIGQUIT/SIGTSTP (kernel origin)
+                    // already hit the command; still forward PID-targeted
+                    // signals sent via `kill`.
                     let _ = rustix::process::kill_process(pid, sig);
                 }
             }
@@ -227,6 +234,25 @@ fn supervise_with_ttou_blocked(
     }
     waited?;
     Ok(Ok(status?))
+}
+
+/// Whether `info` came from the kernel (e.g. a controlling terminal's
+/// Ctrl+C / Ctrl+\ / Ctrl+Z) rather than a process-directed `kill`.
+#[cfg(nix_store)]
+fn is_kernel_signal(info: &nix::libc::siginfo_t) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        info.si_code == nix::libc::SI_KERNEL
+    }
+    #[cfg(target_os = "macos")]
+    {
+        info.si_pid == 0
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = info;
+        false
+    }
 }
 
 /// Whether mise's process group currently owns a controlling terminal, even
@@ -327,4 +353,29 @@ pub(super) fn exit_status(status: std::process::ExitStatus) -> Result<()> {
         return Err(crate::request_exit(code));
     }
     Ok(())
+}
+
+#[cfg(all(test, nix_store))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_kernel_signal_distinguishes_kill_from_kernel() {
+        // SAFETY: zeroed siginfo_t is valid for inspecting si_code / si_pid.
+        let mut info: nix::libc::siginfo_t = unsafe { std::mem::zeroed() };
+        #[cfg(target_os = "linux")]
+        {
+            info.si_code = nix::libc::SI_USER;
+            assert!(!is_kernel_signal(&info));
+            info.si_code = nix::libc::SI_KERNEL;
+            assert!(is_kernel_signal(&info));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            info.si_pid = 1234;
+            assert!(!is_kernel_signal(&info));
+            info.si_pid = 0;
+            assert!(is_kernel_signal(&info));
+        }
+    }
 }

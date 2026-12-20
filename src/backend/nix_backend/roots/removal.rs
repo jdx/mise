@@ -99,7 +99,7 @@ impl NixStoreRemoval {
             }
             Self::retire_in_data(&target, &data, data_lock.filter(|_| !dry_run))?
         } else {
-            Self::check_managed(&target, None)?
+            Self::check_managed(&target, None, !dry_run)?
         };
         Ok((lock, mounted))
     }
@@ -118,7 +118,7 @@ impl NixStoreRemoval {
         Self::protect_custom(directory)?;
         let directory = directory.canonicalize()?;
         let lock = Self::lock_tree(&directory)?;
-        let mounted = Self::check_managed(&directory, None)?;
+        let mounted = Self::check_managed(&directory, None, true)?;
         Ok((Some(lock), mounted))
     }
 
@@ -129,7 +129,11 @@ impl NixStoreRemoval {
         Ok(())
     }
 
-    fn check_managed(directory: &Path, authorized: Option<&Path>) -> Result<bool> {
+    fn check_managed(
+        directory: &Path,
+        authorized: Option<&Path>,
+        restore_permissions: bool,
+    ) -> Result<bool> {
         #[cfg(target_os = "linux")]
         let mounted = check_mounts(
             directory,
@@ -145,9 +149,10 @@ impl NixStoreRemoval {
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(err)
-                        if err
-                            .io_error()
-                            .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) =>
+                        if restore_permissions
+                            && err.io_error().is_some_and(|e| {
+                                e.kind() == std::io::ErrorKind::PermissionDenied
+                            }) =>
                     {
                         let target = err.path().unwrap_or(directory);
                         let candidate = if target != directory
@@ -225,7 +230,7 @@ impl NixStoreRemoval {
     }
 
     pub fn preview(&self) -> Result<()> {
-        Self::check_managed(&self.path, Some(&self.path))?;
+        Self::check_managed(&self.path, Some(&self.path), false)?;
         Ok(())
     }
 
@@ -246,13 +251,14 @@ impl NixStoreRemoval {
         if let Some(parent) = parent {
             check_locked_directory(parent, data)?;
         }
+        let restore_permissions = parent.is_some();
         let path = data.join("nix");
         // A link to the short store is never authority to delete it.
         match path.symlink_metadata() {
             Ok(meta) if meta.is_dir() => (),
-            Ok(_) => return Self::check_managed(target, None),
+            Ok(_) => return Self::check_managed(target, None, restore_permissions),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Self::check_managed(target, None);
+                return Self::check_managed(target, None, restore_permissions);
             }
             Err(err) => return Err(err.into()),
         }
@@ -261,7 +267,7 @@ impl NixStoreRemoval {
             "Move the unowned Nix directory at {} before running mise implode",
             path.display()
         );
-        let mounted = Self::check_managed(target, Some(&path))?;
+        let mounted = Self::check_managed(target, Some(&path), restore_permissions)?;
         if let Some(parent) = parent {
             let store = Self {
                 directory: open_directory(&path)?,
@@ -300,7 +306,7 @@ impl NixStoreRemoval {
             "the Nix store changed during confirmation, leaving {} untouched",
             self.path.display()
         );
-        self.preview()?;
+        Self::check_managed(&self.path, Some(&self.path), true)?;
         // A command started with a flake shell keeps its inputs, here, in
         // place for as long as it runs, even after mise has exited.
         let _slots = super::slots::lock_all(&self.path)?;

@@ -266,3 +266,23 @@ fn removal_fails_fast_when_another_command_holds_shared_locks() -> Result<()> {
     assert!(!root.exists());
     Ok(())
 }
+
+#[test]
+fn preview_does_not_mutate_directory_permissions() -> Result<()> {
+    let tmp = private_home()?;
+    let root = tmp.path().canonicalize()?;
+    let locked = root.join("locked");
+    let nested = locked.join("nested");
+    fs::create_dir_all(&nested)?;
+    fs::write(nested.join("file"), b"payload")?;
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o400))?;
+
+    // Dry-run / preview must fail without modifying directory permissions.
+    assert!(NixStoreRemoval::check_managed(&root, None, false).is_err());
+    assert_eq!(fs::metadata(&locked)?.permissions().mode() & 0o777, 0o400);
+
+    // Approved removal restores owner access so the scan can complete.
+    NixStoreRemoval::check_managed(&root, None, true)?;
+    assert_eq!(fs::metadata(&locked)?.permissions().mode() & 0o700, 0o700);
+    Ok(())
+}

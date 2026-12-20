@@ -570,7 +570,13 @@ impl TaskContextBuilder {
             )
             .await?
         };
-        Self::apply_env_results(&mut env, &mut env_remove, &config_env_results);
+        let flake_leading: Vec<PathBuf> = ts.flake.iter().flat_map(|layer| layer.path()).collect();
+        Self::apply_env_results_with_leading(
+            &mut env,
+            &mut env_remove,
+            &config_env_results,
+            &flake_leading,
+        );
         if let Some(ref base) = base {
             let path = if config_env_results.env.contains_key(&*env::PATH_KEY) {
                 // the hierarchy set PATH itself, usually around `{{ env.PATH }}`, which holds the
@@ -644,7 +650,12 @@ impl TaskContextBuilder {
         let task_env = self.extract_task_env(&task_env_results);
         mise_keys.extend(task_env.iter().map(|(k, _)| k.clone()));
         let rendered_defaults = task_env_results.rendered_defaults.clone();
-        Self::apply_env_results(&mut env, &mut env_remove, &task_env_results);
+        Self::apply_env_results_with_leading(
+            &mut env,
+            &mut env_remove,
+            &task_env_results,
+            &flake_leading,
+        );
 
         // Register task-specific redactions with the global redactor
         // Include both task-level redact=true keys and config-level redaction patterns
@@ -836,10 +847,20 @@ impl TaskContextBuilder {
 
     /// Apply EnvResults to an environment map
     /// Handles env vars, env_remove, and env_paths (PATH modifications)
+    #[cfg(test)]
     fn apply_env_results(
         env: &mut BTreeMap<String, String>,
         env_remove: &mut BTreeSet<String>,
         results: &EnvResults,
+    ) {
+        Self::apply_env_results_with_leading(env, env_remove, results, &[]);
+    }
+
+    fn apply_env_results_with_leading(
+        env: &mut BTreeMap<String, String>,
+        env_remove: &mut BTreeSet<String>,
+        results: &EnvResults,
+        leading: &[PathBuf],
     ) {
         // Apply environment variables
         for (k, (v, _)) in &results.env {
@@ -853,13 +874,14 @@ impl TaskContextBuilder {
         }
         env_remove.extend(results.env_remove.iter().cloned());
 
-        // Apply path additions. `env` holds the PATH the toolset built, whose command wrappers
-        // stay ahead of the directories added here.
+        // Apply path additions. `env` holds the PATH the toolset built, whose leading layer
+        // and command wrappers stay ahead of the directories added here.
         if !results.env_paths.is_empty() {
             use crate::path_env::PathEnv;
-            let mut path_env = PathEnv::from_child_path(env::split_paths(
-                &env.get(&*env::PATH_KEY).cloned().unwrap_or_default(),
-            ));
+            let mut path_env = PathEnv::from_child_path_with_leading(
+                env::split_paths(&env.get(&*env::PATH_KEY).cloned().unwrap_or_default()),
+                leading.iter().cloned(),
+            );
             for path in &results.env_paths {
                 path_env.add(path.clone());
             }

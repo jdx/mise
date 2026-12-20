@@ -374,9 +374,15 @@ impl Task {
         // Apply path additions from _.path directives. `env` holds the PATH the toolset built,
         // whose command wrappers stay ahead of the task's own directories.
         if !env_results.env_paths.is_empty() {
-            let mut path_env = PathEnv::from_child_path(env::split_paths(
-                &env.get(&*env::PATH_KEY).cloned().unwrap_or_default(),
-            ));
+            let leading = ts
+                .flake
+                .iter()
+                .flat_map(|layer| layer.path())
+                .collect::<Vec<_>>();
+            let mut path_env = PathEnv::from_child_path_with_leading(
+                env::split_paths(&env.get(&*env::PATH_KEY).cloned().unwrap_or_default()),
+                leading,
+            );
             for path in env_results.env_paths {
                 path_env.add(path);
             }

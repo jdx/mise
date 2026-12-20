@@ -316,6 +316,11 @@ impl Fixture {
         );
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         fs::write(path, "tampered")?;
+        // A modified retained prefix must fail closed rather than silently relocating.
+        assert!(self.offline(local).is_err());
+        // Removing the damaged retained prefix allows a fresh offline relocation from the store.
+        let retained_dir = path.parent().and_then(Path::parent).unwrap();
+        crate::file::remove_all(retained_dir)?;
         let fresh = self.offline(local)?;
         assert_ne!(fresh, path);
         assert_eq!(fs::read_to_string(fresh)?, self.expected);

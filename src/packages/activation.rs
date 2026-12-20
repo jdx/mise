@@ -51,7 +51,9 @@ fn discovery_paths(
     };
     // Both launchers inherit the live process env. Reversing __MISE_DIFF
     // only changes the pristine map, so explicitly undo outer discovery paths
-    // even if this child has no packages or contributes only some of them.
+    // even if this child has no packages or contributes only some of them
+    // (except when the outer task's original value was redacted and therefore
+    // intentionally omitted from __MISE_DIFF).
     for key in DISCOVERY_PATHS {
         if !paths.contains_key(key)
             && parent.new.contains_key(key)

@@ -43,24 +43,40 @@ impl PathEnv {
 
     /// A PATH mise built for a child process, to add more directories to. The command-wrapper
     /// directory keeps the lead it has there: what [`Self::add`] adds goes behind it, even when
-    /// that PATH has no shims directory to mark where mise's entries end, and even when an
-    /// explicit leading layer (such as a flake shell) precedes the command wrappers.
+    /// that PATH has no shims directory to mark where mise's entries end. A wrapper directory
+    /// that does not lead the PATH is treated as an inherited entry.
     pub fn from_child_path(paths: impl IntoIterator<Item = PathBuf>) -> Self {
-        let mut paths: Vec<PathBuf> = paths.into_iter().collect();
-        // Exact match: mise wrote this entry from the same value.
-        if let Some(pos) = paths
-            .iter()
-            .position(|path| *path == *dirs::COMMAND_WRAPPERS)
-        {
-            let rest = paths.split_off(pos + 1);
-            let wrapper = paths.pop().unwrap();
-            let mut path_env = Self::from_iter(rest);
-            path_env.lead = paths;
-            path_env.wrappers.push(wrapper);
-            path_env
-        } else {
-            Self::from_iter(paths)
+        Self::from_child_path_with_leading(paths, std::iter::empty())
+    }
+
+    /// Like [`Self::from_child_path`], when an explicit leading layer (such as a flake
+    /// development shell) was placed ahead of the command wrappers by [`Self::add_leading`].
+    /// Only entries matching `leading` at the front of `paths` are kept in the leading tier;
+    /// a non-leading wrapper directory is still treated as an inherited entry.
+    pub fn from_child_path_with_leading(
+        paths: impl IntoIterator<Item = PathBuf>,
+        leading: impl IntoIterator<Item = PathBuf>,
+    ) -> Self {
+        let mut seen = HashSet::new();
+        let expected_lead: Vec<PathBuf> = leading
+            .into_iter()
+            .filter(|p| seen.insert(p.clone()))
+            .collect();
+        let mut paths = paths.into_iter().peekable();
+        let mut lead = Vec::new();
+        for expected in &expected_lead {
+            if let Some(matched) = paths.next_if(|p| p == expected) {
+                lead.push(matched);
+            } else {
+                break;
+            }
         }
+        // Exact match: mise wrote this entry from the same value.
+        let wrappers = paths.next_if(|path| *path == *dirs::COMMAND_WRAPPERS);
+        let mut path_env = Self::from_iter(paths);
+        path_env.lead = lead;
+        path_env.wrappers.extend(wrappers);
+        path_env
     }
 
     /// Add a directory mise manages. It goes behind the inherited entries that precede the
@@ -433,13 +449,25 @@ mod tests {
         let task_dir = PathBuf::from("/task/bin");
         let system = PathBuf::from("/usr/bin");
 
-        let mut path_env =
-            PathEnv::from_child_path([flake.clone(), wrappers.clone(), system.clone()]);
+        let mut path_env = PathEnv::from_child_path_with_leading(
+            [flake.clone(), wrappers.clone(), system.clone()],
+            [flake.clone()],
+        );
         path_env.add(task_dir.clone());
         assert_eq!(
             path_env.to_vec(),
-            vec![flake, wrappers, task_dir, system],
+            vec![flake, wrappers.clone(), task_dir.clone(), system.clone()],
             "leading flake entries and wrappers must stay ahead of task _.path additions"
+        );
+
+        // Without an explicit leading layer, a non-leading wrapper directory is inherited.
+        let mut inherited =
+            PathEnv::from_child_path([system.clone(), wrappers.clone(), PathBuf::from("/bin")]);
+        inherited.add(task_dir.clone());
+        assert_eq!(
+            inherited.to_vec(),
+            vec![task_dir, system, wrappers, PathBuf::from("/bin")],
+            "inherited entries before a non-leading wrapper must not become a leading tier"
         );
     }
 }

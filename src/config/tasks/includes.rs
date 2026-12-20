@@ -421,9 +421,12 @@ fn list_task_include_files(
 
 /// Inspect only local files selected by discovery, without rendering any tasks.
 pub(crate) fn local_task_packages_for_dir(dir: &Path, files: &ConfigMap) -> Result<bool> {
-    let (mut roots, bounds) = task_includes_and_bounds_for_dir(dir, files)?;
+    let (mut roots, bounds, uses_defaults) = task_includes_bounds_and_defaults_for_dir(dir, files)?;
     let global_tasks = dirs::CONFIG.join("tasks");
-    if dir == env::MISE_GLOBAL_CONFIG_ROOT.as_path() && !roots.contains(&global_tasks) {
+    if uses_defaults
+        && dir == env::MISE_GLOBAL_CONFIG_ROOT.as_path()
+        && !roots.contains(&global_tasks)
+    {
         roots.push(global_tasks);
     }
     let excludes = task_excludes_for_dir(dir, files)?;
@@ -734,7 +737,16 @@ pub fn task_includes_and_bounds_for_dir(
     dir: &Path,
     config_files: &ConfigMap,
 ) -> Result<(Vec<PathBuf>, Option<Vec<PathBuf>>)> {
-    let (includes, resolve_dir, _, is_global) = task_include_patterns_for_dir(dir, config_files)?;
+    let (includes, bounds, _) = task_includes_bounds_and_defaults_for_dir(dir, config_files)?;
+    Ok((includes, bounds))
+}
+
+fn task_includes_bounds_and_defaults_for_dir(
+    dir: &Path,
+    config_files: &ConfigMap,
+) -> Result<(Vec<PathBuf>, Option<Vec<PathBuf>>, bool)> {
+    let (includes, resolve_dir, uses_defaults, is_global) =
+        task_include_patterns_for_dir(dir, config_files)?;
     let bounds = safe_mode_task_include_bounds(&resolve_dir, is_global, config_files);
     // An excluded include is dropped before anything walks it, and safe mode did not skip it:
     // it contributes no tasks either way, so it must not stop `mise prune` or `mise lock`. A
@@ -756,7 +768,7 @@ pub fn task_includes_and_bounds_for_dir(
         })
         .unique()
         .collect::<Vec<_>>();
-    Ok((includes, bounds))
+    Ok((includes, bounds, uses_defaults))
 }
 
 pub fn task_excludes_for_dir(dir: &Path, config_files: &ConfigMap) -> Result<Vec<PathBuf>> {

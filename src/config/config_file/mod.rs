@@ -2101,30 +2101,75 @@ fn write_trust_record(
     file::create_dir_all(hashed_path.parent().unwrap())?;
     // The record is written last, after the sidecars that say what it approves: a write that
     // fails part way leaves no new record, rather than one without its env file marker that
-    // would count as trust in the path as config.
+    // would count as trust in the path as config. Snapshot prior sidecar state so any partial
+    // update is rolled back on error instead of leaving an existing record out of sync.
     let trust_hash_path = with_appended_extension(&hashed_path, "hash");
     let env_file_path = with_appended_extension(&hashed_path, ENV_FILE_APPROVAL);
-    if let Some(hash) = hash {
-        write_trust_hash(&trust_hash_path, &hash)?;
-    } else if trust_hash_path.exists() {
-        // This is trust by path. A hash left by an approval of a file that was at this path
-        // would keep the record bound to that file's content.
-        file::remove_file(&trust_hash_path)?;
-    }
-    // An env file approval, which `is_trusted` never takes as trust in the path as config.
-    if env_file {
-        file::write(env_file_path, "")?;
-    } else if env_file_path.exists() {
-        file::remove_file(&env_file_path)?;
-    }
     let file_path = with_appended_extension(&hashed_path, FILE_APPROVAL);
-    if for_file {
-        file::write(file_path, "")?;
-    } else if file_path.exists() {
-        file::remove_file(&file_path)?;
-    }
-    if !record_points_at(&hashed_path, canonicalized_path) {
-        file::make_symlink_or_file(canonicalized_path, &hashed_path)?;
+    let prior_hash = std::fs::read(&trust_hash_path).ok();
+    let had_env_file = env_file_path.exists();
+    let had_file = file_path.exists();
+    let mut changed_hash = false;
+    let mut changed_env_file = false;
+    let mut changed_file = false;
+
+    let write_result: Result<()> = (|| {
+        if let Some(hash) = hash {
+            write_trust_hash(&trust_hash_path, &hash)?;
+            changed_hash = true;
+        } else if trust_hash_path.exists() {
+            // This is trust by path. A hash left by an approval of a file that was at this path
+            // would keep the record bound to that file's content.
+            file::remove_file(&trust_hash_path)?;
+            changed_hash = true;
+        }
+        // An env file approval, which `is_trusted` never takes as trust in the path as config.
+        if env_file {
+            file::write(&env_file_path, "")?;
+            changed_env_file = true;
+        } else if env_file_path.exists() {
+            file::remove_file(&env_file_path)?;
+            changed_env_file = true;
+        }
+        if for_file {
+            file::write(&file_path, "")?;
+            changed_file = true;
+        } else if file_path.exists() {
+            file::remove_file(&file_path)?;
+            changed_file = true;
+        }
+        if !record_points_at(&hashed_path, canonicalized_path) {
+            file::make_symlink_or_file(canonicalized_path, &hashed_path)?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        if changed_hash {
+            match prior_hash {
+                Some(bytes) => {
+                    let _ = file::write_atomic(&trust_hash_path, bytes);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&trust_hash_path);
+                }
+            }
+        }
+        if changed_env_file {
+            if had_env_file {
+                let _ = file::write(&env_file_path, "");
+            } else {
+                let _ = std::fs::remove_file(&env_file_path);
+            }
+        }
+        if changed_file {
+            if had_file {
+                let _ = file::write(&file_path, "");
+            } else {
+                let _ = std::fs::remove_file(&file_path);
+            }
+        }
+        return Err(err);
     }
     remove_by!("2027.11.0", "legacy-trust-record-names");
     for legacy in legacy_records(&dirs::TRUSTED_CONFIGS, canonicalized_path) {
