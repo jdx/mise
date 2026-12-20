@@ -55,15 +55,7 @@ fn explicit(key: &str) -> Result<Option<Provider>, &str> {
 }
 
 pub(super) fn unavailable_provider(key: &str) -> Option<&str> {
-    match explicit(key) {
-        // Without the evaluator, a `nix:` group can't be resolved here, so a
-        // removal leaves the rest of it unlocked, like any other provider
-        // this build lacks.
-        #[cfg(not(nix_store))]
-        Ok(Some(Provider::Nix)) => Some("nix"),
-        Ok(_) => None,
-        Err(name) => Some(name),
-    }
+    explicit(key).err()
 }
 
 /// An unqualified query addresses the default provider. Never discard an
