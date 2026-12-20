@@ -79,7 +79,7 @@ jobs:
           permission-workflows: write
       - run: |
           # One --group per name, so a name that matches no group fails the run.
-          GROUP=${GROUP// /}
+          GROUP=${GROUP//[[:space:]]/}
           if [ -n "$REBASE" ]; then
             set -- --pr-rebase "$REBASE"
           elif [ -n "$GROUP" ]; then
@@ -87,6 +87,10 @@ jobs:
             for group in "${groups[@]}"; do
               [ -z "$group" ] || set -- "$@" --group "$group"
             done
+            if [ "$#" -eq 0 ]; then
+              echo "the group input names no group: $GROUP" >&2
+              exit 1
+            fi
           elif [ "$SCHEDULE" = "21 13 * * 0,1,3-6" ]; then
             set -- --group aube --group cargo-usage --group cargo-jdx
           fi
