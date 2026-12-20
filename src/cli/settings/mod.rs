@@ -6,7 +6,10 @@ mod ls;
 mod set;
 mod unset;
 
+// For `mise nix store`, which only Linux and macOS have.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use set::set;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use unset::unset;
 
 /// Writes `contents` to config file `path` for `mise settings set` and `unset`, refusing a link
