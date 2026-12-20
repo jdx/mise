@@ -1591,14 +1591,15 @@ fn apply_ufw(ufw: &Path, files: &UfwFiles, request: &FirewallRequest) -> Result<
         // after each step, record what this apply has left, so that if it
         // stops, the next one can tell whether anyone has changed UFW's
         // rules since
-        add_ufw_rules(ufw, &transition)?;
-        files.record_left(&before.intended)?;
-        remove_ufw_rules(ufw, &existing)?;
-        files.record_left(&before.intended)?;
-        add_ufw_rules(ufw, &stable)?;
-        files.record_left(&before.intended)?;
-        remove_ufw_commands(ufw, &transition)?;
-        files.record_left(&before.intended)?;
+        // a step that fails partway has changed some rules too
+        let step = |result: Result<()>| {
+            let recorded = files.record_left(&before.intended);
+            result.and(recorded)
+        };
+        step(add_ufw_rules(ufw, &transition))?;
+        step(remove_ufw_rules(ufw, &existing))?;
+        step(add_ufw_rules(ufw, &stable))?;
+        step(remove_ufw_commands(ufw, &transition))?;
         if let Err(error) = reorder_ufw_rules(ufw, files, &before, request) {
             let _ = files.record_left(&before.intended);
             return Err(error);
@@ -1875,7 +1876,19 @@ impl UfwFiles {
                 self.pending.display()
             );
         }
-        Ok(saved.intended)
+        // A rule deleted since is gone from the order too, so that if it is
+        // added again, wherever that is, it counts as a rule added since
+        // rather than as the rule mise's rules were placed around.
+        let mut intended = saved.intended;
+        for (saved, current) in intended.families.iter_mut().zip(&current.families) {
+            saved.retain(|entry| {
+                !entry.unmanaged()
+                    || current
+                        .iter()
+                        .any(|other| other.unmanaged() && other.tuple == entry.tuple)
+            });
+        }
+        Ok(intended)
     }
 
     fn pending(&self) -> bool {
@@ -3854,7 +3867,19 @@ render
         // rule 25 deleted since, or a rule added: nothing moved
         let mut deleted = left.clone();
         let rule_25 = deleted.rules.remove(0);
-        assert_eq!(files.intended(&layout(&deleted)).unwrap(), saved);
+        // and it is gone from the order, so if it comes back after a retry
+        // recorded its absence, it is a rule added since
+        let without_25 = files.intended(&layout(&deleted)).unwrap();
+        let mut expected = saved.clone();
+        expected.families[0].retain(|entry| entry.tuple != rule_25.entry().tuple);
+        assert_eq!(without_25, expected);
+        files
+            .save_pending(&without_25, layout(&deleted), None)
+            .unwrap();
+        let mut back = deleted.clone();
+        back.rules.push(rule_25.clone());
+        assert_eq!(files.intended(&layout(&back)).unwrap(), without_25);
+        files.save_pending(&saved, current.clone(), None).unwrap();
         let mut added = left.clone();
         added.rules.insert(
             0,
