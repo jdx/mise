@@ -623,7 +623,7 @@ fn uncovered_sections(config: &Config, environments: &[String]) -> Vec<Uncovered
         (
             "bootstrap.apt.sources",
             apt_sources,
-            "delete /etc/apt/sources.list.d/mise-<name>.sources",
+            "declare state = \"absent\", then run mise -E <env> bootstrap packages apply --dry-run and, if it changes only what you expect, apply (it applies every package and source in the config)",
         ),
         (
             "bootstrap.dnf.repos",

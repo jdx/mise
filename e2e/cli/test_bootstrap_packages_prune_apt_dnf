@@ -23,10 +23,10 @@ case "$*" in
 	grep -q 'Package: stray' "$states" && ! grep -q 'Package: app' "$states" || exit 1
 	echo 'Remv stray [1.0]'
 	;;
-"-y "*" remove stray")
+"-y "*" remove -- stray")
 	touch "$PWD/removed"
 	;;
-"-s "*" remove stray")
+"-s "*" remove -- stray")
 	echo 'Remv stray [1.0]'
 	;;
 *)
