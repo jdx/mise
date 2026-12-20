@@ -643,10 +643,10 @@ pub fn apply_defaults(
     run_usermod: &dyn Fn(&[String]) -> Result<()>,
 ) -> Result<()> {
     let login_defs = std::fs::read_to_string("/etc/login.defs").unwrap_or_default();
-    // A `useradd` that failed updating the group files may have stopped
-    // before it wrote the account.
+    // Only a `useradd` that wrote the account queues this step, so a missing
+    // account is an error rather than nothing to do.
     let Some(account) = mise_util::unix_accounts::user_by_name(user)? else {
-        return Ok(());
+        bail!("user {user} does not exist after useradd created it");
     };
     if !uid_gets_defaults(account.uid.as_raw(), &login_defs) {
         return Ok(());
