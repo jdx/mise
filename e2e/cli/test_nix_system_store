@@ -14,7 +14,15 @@ config="$MISE_CONFIG_DIR/config.toml"
 assert_contains "mise nix store status" "nix.system_store = false"
 assert_contains "MISE_NIX_SYSTEM_STORE=1 mise nix store status" "nix.system_store = true"
 
-if [[ -e /nix ]]; then
+root=false
+[[ $(id -u) == 0 ]] && root=true
+
+if $root; then
+  # The store is for a regular user: root would own it and every object,
+  # so both refuse before anything else, as on the Linux CI runner.
+  assert_fail_contains "mise nix store setup --dry-run" "not root"
+  assert_fail_contains "mise nix store teardown --dry-run" "not root"
+elif [[ -e /nix ]]; then
   # A runner with Nix installed: mise must refuse to take over its store.
   if [[ -e /nix/var/nix/db ]]; then
     assert_fail_contains "mise nix store setup --dry-run" "Nix installation"
@@ -62,9 +70,11 @@ assert_fail "grep -q system_store '$config'"
 
 # Teardown unsets what the global config holds, even when the environment
 # turns it off, and does nothing to an absent config.
-printf '[settings]\nnix.system_store = true\n' >"$config"
-assert_contains "MISE_NIX_SYSTEM_STORE=0 mise nix store teardown --dry-run" "First: unset nix.system_store in $config"
-rm "$config"
+if ! $root; then
+  printf '[settings]\nnix.system_store = true\n' >"$config"
+  assert_contains "MISE_NIX_SYSTEM_STORE=0 mise nix store teardown --dry-run" "First: unset nix.system_store in $config"
+  rm "$config"
+fi
 
 # The commands that change the host are experimental.
 assert_fail_contains "MISE_EXPERIMENTAL=0 mise nix store setup --dry-run" "experimental"
