@@ -673,3 +673,26 @@ echo SUCCESS >"$REMOTE/../../clean"
 AUTOMERGE_RUN=2 mise upgrade --pr --group rebar >/dev/null
 assert_contains "grep mergePullRequest \"$API_LOG\"" '"head": "0123abc"'
 assert_contains "grep mergePullRequest \"$API_LOG\"" '"method": "MERGE"'
+
+# Turning automerge on later reaches a pull request that stays open with
+# nothing new to update.
+rm "$REMOTE/../../clean"
+sed -i 's/^automerge = true/automerge = false/' mise.toml
+git commit -qam "no automerge"
+git push -q -f "$REMOTE" HEAD:main
+AUTOMERGE_RUN=4 mise upgrade --pr --group rebar >/dev/null
+enabled=$(grep -c enablePullRequestAutoMerge "$API_LOG")
+sed -i 's/^automerge = false/automerge = true/' mise.toml
+git commit -qam "automerge again"
+git push -q -f "$REMOTE" HEAD:main
+out=$(AUTOMERGE_RUN=0 mise upgrade --pr --group rebar 2>&1)
+assert_contains "echo '$out'" "stays open"
+assert "grep -c enablePullRequestAutoMerge \"$API_LOG\"" "$((enabled + 1))"
+
+# A checkout ahead of the base puts its own commits in the pull request,
+# which is then left for review.
+echo work >work.txt
+git add work.txt
+git commit -qm "local work"
+AUTOMERGE_RUN=5 mise upgrade --pr --group rebar >../ahead.out 2>&1
+assert_contains "cat ../ahead.out" "left for review"

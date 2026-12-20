@@ -1162,6 +1162,15 @@ where
                     "{} still has updates that are not on {}, so its pull request stays open",
                     target.branch, target.base
                 );
+                // automerge may have been turned on since it was opened.
+                if opts.automerge
+                    && let Some(pull) = repo
+                        .open_pull(&target.branch, &target.base)
+                        .await?
+                        .filter(PullRequest::is_mise)
+                {
+                    auto_merge(repo, &pull).await;
+                }
             }
             let pull = match close {
                 true => repo
@@ -1432,11 +1441,31 @@ where
     let pull = repo
         .open_or_update(&target.branch, &target.base, &title, &body, opts.rebase)
         .await?;
-    // Someone else's pull request on the branch is theirs to merge.
-    if opts.automerge && pull.is_mise() {
-        repo.enable_auto_merge(&pull).await;
+    if opts.automerge {
+        auto_merge(repo, &pull).await;
     }
     Ok(Some(pull))
+}
+
+/// Turns on auto-merge for `pull` when it is mise's and carries only mise's
+/// commit. Someone else's pull request on the branch is theirs to merge, and
+/// more commits mean the checkout it was made in was ahead of the base: those
+/// commits are for review.
+async fn auto_merge(repo: &GithubRepo, pull: &PullRequest) {
+    if !pull.is_mise() {
+        return;
+    }
+    match repo.commit_count(pull.number).await {
+        Ok(1) => repo.enable_auto_merge(pull).await,
+        Ok(_) => info!(
+            "pull request #{} has commits besides mise's, so it is left for review rather than merged automatically",
+            pull.number
+        ),
+        Err(err) => warn!(
+            "could not turn on auto-merge for pull request #{}: {err:#}",
+            pull.number
+        ),
+    }
 }
 
 /// The branch the upgrade is pushed to and the one the pull request targets.
