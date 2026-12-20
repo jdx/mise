@@ -329,6 +329,21 @@ fn merge_resolved(
     if !same_options(&wanted, &existing.formula.selected_options) {
         state.formulae.remove(&existing_key);
         state.runtime_only.remove(&existing_key);
+        // The formula is resolved again under `canonical_key`: names that led
+        // to the removed entry lead there, and a request for it stays one.
+        for target in state.canonical.values_mut() {
+            if *target == existing_key {
+                *target = canonical_key.clone();
+            }
+        }
+        if existing_key != *canonical_key {
+            state
+                .canonical
+                .insert(existing_key.clone(), canonical_key.clone());
+        }
+        if state.on_request.remove(&existing_key) {
+            state.on_request.insert(canonical_key.clone());
+        }
         return Ok(Merge::Replaced(combined));
     }
     existing.moved_from = combined;
@@ -1629,6 +1644,33 @@ mod tests {
         assert_eq!(merge, Merge::Replaced(vec!["old/tools/widget".to_string()]));
         assert!(state.formulae.is_empty());
         assert!(state.runtime_only.is_empty());
+
+        // resolved again under another key: what led to the removed entry,
+        // and the request for it, follow
+        let alias = FormulaKey::new("gadget".into(), Some("new/tools".into()), None);
+        let elsewhere = FormulaKey::new("widget".into(), Some("new/tools".into()), None);
+        state.formulae.insert(
+            new.clone(),
+            resolved(serde_json::json!({
+                "name": "widget", "tap": "new/tools", "versions": {"stable": "1.0"},
+            })),
+        );
+        state.canonical.insert(alias.clone(), new.clone());
+        state.on_request.insert(new.clone());
+        let merge = merge_resolved(
+            &alias,
+            &elsewhere,
+            false,
+            vec!["old/tools/widget".to_string()],
+            &mut state,
+            &options,
+        )
+        .unwrap();
+        assert!(matches!(merge, Merge::Replaced(_)));
+        assert_eq!(state.canonical[&alias], elsewhere);
+        assert_eq!(state.canonical[&new], elsewhere);
+        assert!(state.on_request.contains(&elsewhere));
+        assert!(!state.on_request.contains(&new));
     }
 
     #[test]
