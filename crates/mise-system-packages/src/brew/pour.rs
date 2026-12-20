@@ -79,6 +79,61 @@ pub(super) fn linked_tap(name: &str) -> Option<String> {
     Some(receipt.get("source")?.get("tap")?.as_str()?.to_string())
 }
 
+/// The name a receipt gives a dependency: Homebrew's short name for a core
+/// formula and `user/repo/name` for a tap formula. When the resolved version
+/// of `name` is linked, that keg's own tap decides (none in its receipt means
+/// the short name, as prune reads it); otherwise `tap`, the resolved one.
+fn installed_identity(name: &str, pkg_version: &str, tap: Option<&str>) -> String {
+    let linked = keg_installed(name, pkg_version).then(|| linked_tap(name));
+    let tap = match &linked {
+        Some(linked) => linked.as_deref(),
+        None => tap,
+    };
+    match tap {
+        Some(tap) if tap != "homebrew/core" => format!("{tap}/{name}"),
+        _ => name.to_string(),
+    }
+}
+
+/// Name each runtime dependency in a staged keg's receipt after the keg that
+/// is linked now. The receipt was written while the bottle was prepared, and
+/// the same install can since have replaced a dependency's keg. The caller
+/// holds the commit lock.
+fn refresh_receipt_dependencies(keg: &Path) -> Result<()> {
+    let path = keg.join("INSTALL_RECEIPT.json");
+    let mut receipt: serde_json::Value =
+        serde_json::from_str(&mise_util::file::read_to_string(&path)?)
+            .wrap_err_with(|| format!("cannot parse {}", path.display()))?;
+    let Some(deps) = receipt
+        .get_mut("runtime_dependencies")
+        .and_then(|d| d.as_array_mut())
+    else {
+        return Ok(());
+    };
+    let mut changed = false;
+    for dep in deps {
+        let (Some(full_name), Some(pkg_version)) = (
+            dep.get("full_name").and_then(|v| v.as_str()),
+            dep.get("pkg_version").and_then(|v| v.as_str()),
+        ) else {
+            continue;
+        };
+        let (tap, name) = match full_name.rsplit_once('/') {
+            Some((tap, name)) => (Some(tap), name),
+            None => (None, full_name),
+        };
+        let refreshed = installed_identity(name, pkg_version, tap);
+        if refreshed != full_name {
+            dep["full_name"] = serde_json::Value::from(refreshed);
+            changed = true;
+        }
+    }
+    if changed {
+        write_keg_file(&path, serde_json::to_string(&receipt)?)?;
+    }
+    Ok(())
+}
+
 /// A keg moved out of its rack while it is rebuilt. Dropping it puts it back.
 /// The prefix's links keep naming the rack path, so they work again with it.
 pub(super) struct SetAsideKeg {
@@ -954,6 +1009,9 @@ pub(super) fn install_prepared(prepared: PreparedBottle, pr: &dyn SingleReport) 
     if prepared.keg.exists() {
         mise_util::file::remove_all(&prepared.keg)?;
     }
+    // dependencies commit first, and one may have replaced the keg the
+    // receipt was written against
+    refresh_receipt_dependencies(&prepared.staged_keg)?;
     // copy the bottle's etc/var files first so a failure here leaves nothing
     // linked and the next install retries; they are rolled back with the keg
     let config = super::post_install::install_bottle_config(&prepared.staged_keg)?;
@@ -1094,14 +1152,8 @@ pub(super) fn write_receipt(
             // the one linked now: an install keeps a keg of the resolved
             // version that another tap installed (one a tap has since moved),
             // and prune follows this name to the keg.
-            let linked_tap = keg_installed(&dep.formula.name, &pkg_version)
-                .then(|| linked_tap(&dep.formula.name))
-                .flatten();
-            let tap = linked_tap.as_deref().or(dep.formula.tap.as_deref());
-            let full_name = match tap {
-                Some(tap) if tap != "homebrew/core" => format!("{tap}/{}", dep.formula.name),
-                _ => dep.formula.name.clone(),
-            };
+            let full_name =
+                installed_identity(&dep.formula.name, &pkg_version, dep.formula.tap.as_deref());
             Some(json!({
                 "full_name": full_name,
                 "version": dep.formula.versions.stable,
@@ -1557,6 +1609,33 @@ mod tests {
         assert_eq!(
             receipt["runtime_dependencies"][0]["full_name"],
             "old/tools/helper"
+        );
+
+        // the same install replaced the dependency's keg after the receipt
+        // was written: committing names the keg linked then
+        mise_util::file::write(
+            helper_keg.join("INSTALL_RECEIPT.json"),
+            json!({"source": {"tap": "new/tools"}}).to_string(),
+        )?;
+        refresh_receipt_dependencies(&app_keg)?;
+        let receipt: serde_json::Value = serde_json::from_str(&mise_util::file::read_to_string(
+            app_keg.join("INSTALL_RECEIPT.json"),
+        )?)?;
+        assert_eq!(
+            receipt["runtime_dependencies"][0]["full_name"],
+            "new/tools/helper"
+        );
+
+        // a linked keg whose receipt names no tap is the short name
+        mise_util::file::write(helper_keg.join("INSTALL_RECEIPT.json"), "{}")?;
+        assert_eq!(
+            installed_identity("helper", "1.0", Some("new/tools")),
+            "helper"
+        );
+        // nothing linked: the resolved tap
+        assert_eq!(
+            installed_identity("other", "1.0", Some("new/tools")),
+            "new/tools/other"
         );
         Ok(())
     }

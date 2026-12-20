@@ -686,6 +686,7 @@ async fn resolve_closure(
         on_request: &'a HashSet<FormulaKey>,
         runtime_only: &'a HashSet<FormulaKey>,
         unplanned: &'a HashSet<FormulaKey>,
+        reached_unplanned: &'a mut HashSet<FormulaKey>,
         failed: &'a mut HashMap<FormulaKey, Report>,
         sorted: &'a mut Vec<ResolvedFormula>,
     }
@@ -702,6 +703,7 @@ async fn resolve_closure(
         let Some(resolved) = ctx.formulae.get(key) else {
             // reported, with the reason, as a formula the dry run could not plan
             if ctx.unplanned.contains(key) {
+                ctx.reached_unplanned.insert(key.clone());
                 return Ok(());
             }
             if let Some(err) = ctx.failed.remove(key) {
@@ -742,6 +744,7 @@ async fn resolve_closure(
             .then_with(|| a.tap_url.cmp(&b.tap_url))
             .then_with(|| a.name.cmp(&b.name))
     }); // deterministic order
+    let mut reached_unplanned: HashSet<FormulaKey> = HashSet::new();
     let mut visit_ctx = VisitContext {
         host_tag: &host_tag,
         tap_urls,
@@ -752,11 +755,23 @@ async fn resolve_closure(
         on_request: &on_request,
         runtime_only: &runtime_only_keys,
         unplanned: &unplanned_keys,
+        reached_unplanned: &mut reached_unplanned,
         failed: &mut failed_dependencies,
         sorted: &mut sorted,
     };
     for key in keys {
         visit(&key, &mut visit_ctx)?;
+    }
+    // After a replacement, a dependency set aside for want of a Ruby may no
+    // longer be in the plan: report only those the walk reached, and the
+    // requested ones.
+    if replaced {
+        let reported: HashSet<String> = unplanned_keys
+            .iter()
+            .filter(|key| reached_unplanned.contains(*key) || roots.contains(*key))
+            .map(FormulaKey::display_name)
+            .collect();
+        unplanned.retain(|(name, _)| reported.contains(name));
     }
     Ok(Closure {
         formulae: sorted,
@@ -860,7 +875,8 @@ async fn fetch_formula_with_fallback(
                 // a dependency named without a tap still has core to try
                 Err(lookup) if is_untapped_dependency_name(key) => {
                     debug!("brew: {lookup:#}");
-                    return core_fallback(key, err).await;
+                    // what the tap says about it beats core not having it
+                    return core_fallback(key, err).await.map_err(|_| lookup);
                 }
                 Err(lookup) => return Err(lookup),
             };
