@@ -6,7 +6,8 @@
 //! status check never runs plugin code that can change anything.
 //!
 //! `[bootstrap.settings.git]` is built in rather than a plugin: the same comparison runs over the
-//! global Git configuration (see `git_settings`).
+//! global Git configuration (see `git_settings`). So is `[bootstrap.settings.host]`, the machine's
+//! hostname and timezone (see `mise_system::host_settings`), which `mise bootstrap` applies first.
 
 use std::sync::Arc;
 
@@ -16,6 +17,7 @@ use serde_json::Value as Json;
 use vfox::{SettingChange, SettingsReadContext, SettingsWriteContext};
 
 use super::git_settings;
+use super::host_settings;
 use crate::config::Config;
 use crate::plugins::PluginType;
 use crate::plugins::mise_plugin_toml::MisePluginToml;
@@ -31,9 +33,9 @@ pub struct SettingsSection {
 
 impl SettingsSection {
     /// Whether applying this section needs `experimental = true`: a plugin's section does, the
-    /// built-in Git one does not.
+    /// built-in Git and host ones do not.
     pub fn is_experimental(&self) -> bool {
-        self.plugin != git_settings::NAME
+        self.plugin != git_settings::NAME && self.plugin != host_settings::NAME
     }
 }
 
@@ -45,10 +47,14 @@ type KeyedValues = IndexMap<String, (String, Json)>;
 /// plugin, so their sections merge under the kebab-case name. Independent `[bootstrap].config_roots` must
 /// not set the same key to different values.
 ///
+/// `[bootstrap.settings.host]` is read by `host_settings::from_config`, which renders its
+/// templates, and comes last. `include_host = false` leaves it out without rendering it, as for
+/// the settings step of `mise bootstrap`, which runs after the hostname may have changed.
+///
 /// Git keys merge by the key Git reads (see `git_settings::identity`), so `init.defaultBranch` in
 /// one file and `init.defaultbranch` in a more local one are one key, spelled as the local file
 /// spells it.
-pub fn sections_from_config(config: &Config) -> Result<Vec<SettingsSection>> {
+pub fn sections_from_config(config: &Config, include_host: bool) -> Result<Vec<SettingsSection>> {
     let mut sections: IndexMap<String, KeyedValues> = IndexMap::new();
     for config_files in config.bootstrap_config_maps() {
         let mut merged: IndexMap<String, toml::Table> = IndexMap::new();
@@ -59,6 +65,9 @@ pub fn sections_from_config(config: &Config) -> Result<Vec<SettingsSection>> {
             };
             for (plugin, table) in bootstrap.settings {
                 let plugin = system_plugins::identity(&plugin);
+                if plugin == host_settings::NAME {
+                    continue;
+                }
                 if plugin == git_settings::NAME {
                     // Checked here, before another root's value is compared with it: a date
                     // would otherwise reach Git as its string, and a float could match an
@@ -112,14 +121,30 @@ pub fn sections_from_config(config: &Config) -> Result<Vec<SettingsSection>> {
             }
         }
     }
-    Ok(sections
+    let mut sections: Vec<SettingsSection> = sections
         .into_iter()
         .filter(|(_, values)| !values.is_empty())
         .map(|(plugin, values)| SettingsSection {
             plugin,
             values: values.into_values().collect(),
         })
-        .collect())
+        .collect();
+    if !include_host {
+        return Ok(sections);
+    }
+    let host = host_settings::from_config(config)?;
+    // a section whose template leaves the hostname alone is still configured, with no keys
+    if !host.is_empty() || host_settings::is_declared(config) {
+        sections.push(SettingsSection {
+            plugin: host_settings::NAME.to_string(),
+            values: host
+                .entries()
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), Json::String(value.to_string())))
+                .collect(),
+        });
+    }
+    Ok(sections)
 }
 
 fn flatten(prefix: &str, table: toml::Table, out: &mut IndexMap<String, Json>) {
@@ -257,14 +282,28 @@ pub struct KeyStatus {
     pub current: Option<Json>,
     /// The value is likely a credential, so the display methods hide it.
     pub secret: bool,
+    /// Why mise cannot tell whether the key is set, or cannot set it: a zone that is not
+    /// installed, or a platform the built-in `host` section does not support.
+    pub unknown: Option<String>,
 }
 
 impl KeyStatus {
+    /// The key is not known to hold its declared value, so it counts as missing.
     pub fn differs(&self) -> bool {
-        !self
-            .current
-            .as_ref()
-            .is_some_and(|current| same_value(current, &self.declared))
+        self.unknown.is_some()
+            || !self
+                .current
+                .as_ref()
+                .is_some_and(|current| same_value(current, &self.declared))
+    }
+
+    /// `set`, `differs`, or `unknown (<reason>)`.
+    pub fn state(&self) -> String {
+        match &self.unknown {
+            Some(reason) => format!("unknown ({reason})"),
+            None if self.differs() => "differs".to_string(),
+            None => "set".to_string(),
+        }
     }
 
     pub fn current_display(&self) -> String {
@@ -326,11 +365,19 @@ enum Backend {
         env: IndexMap<String, String>,
     },
     Git(git_settings::GitConfig),
+    Host,
 }
 
 impl BootstrapSettingsPlugin {
     /// The plugin named `name`, or why it cannot run here.
     pub async fn load(name: &str) -> std::result::Result<Self, Unavailable> {
+        if name == host_settings::NAME {
+            // on a platform it does not support, each key reads as unknown and apply refuses
+            return Ok(Self {
+                name: name.to_string(),
+                backend: Backend::Host,
+            });
+        }
         if name == git_settings::NAME {
             // The PATH a plugin would get, so a git from global [tools] counts.
             let env = crate::system::package_plugin::bootstrap_plugin_env()
@@ -413,6 +460,18 @@ impl BootstrapSettingsPlugin {
                 Ok(response.values)
             }
             Backend::Git(git) => git.read(declared),
+            Backend::Host => Ok(host_settings::status(&host_settings_of(declared))
+                .into_iter()
+                .filter(|status| !matches!(status.state, host_settings::KeyState::Unknown(_)))
+                .map(|status| {
+                    let current = if status.is_set() {
+                        status.desired
+                    } else {
+                        status.current
+                    };
+                    (status.key.to_string(), Json::String(current))
+                })
+                .collect()),
         }
     }
 
@@ -445,11 +504,41 @@ impl BootstrapSettingsPlugin {
                 )?;
                 Ok(vec![])
             }
+            Backend::Host => {
+                let declared = changes
+                    .iter()
+                    .map(|status| (status.key.clone(), status.declared.clone()))
+                    .collect();
+                host_settings::write(&host_settings_of(&declared))?;
+                Ok(vec![])
+            }
         }
     }
 
     /// Each declared key with its current value.
     pub async fn status(&self, section: &SettingsSection) -> Result<Vec<KeyStatus>> {
+        if matches!(self.backend, Backend::Host) {
+            return Ok(host_settings::status(&host_settings_of(&section.values))
+                .into_iter()
+                .map(|status| {
+                    let current = match &status.state {
+                        host_settings::KeyState::Set => Some(status.desired.clone()),
+                        _ if status.current.is_empty() => None,
+                        _ => Some(status.current.clone()),
+                    };
+                    KeyStatus {
+                        key: status.key.to_string(),
+                        declared: Json::String(status.desired),
+                        current: current.map(Json::String),
+                        secret: false,
+                        unknown: match status.state {
+                            host_settings::KeyState::Unknown(reason) => Some(reason),
+                            _ => None,
+                        },
+                    }
+                })
+                .collect());
+        }
         let current = self.read(&section.values).await?;
         Ok(section
             .values
@@ -459,18 +548,32 @@ impl BootstrapSettingsPlugin {
                 declared: declared.clone(),
                 current: current.get(key).cloned(),
                 secret: matches!(self.backend, Backend::Git(_)) && git_settings::is_secret(key),
+                unknown: None,
             })
             .collect())
     }
 
     /// Writes the keys that differ, then reads them again to confirm the plugin wrote them.
     pub async fn apply(&self, section: &SettingsSection, dry_run: bool) -> Result<ApplyReport> {
-        let changed: Vec<KeyStatus> = self
+        let (unknown, changed): (Vec<KeyStatus>, Vec<KeyStatus>) = self
             .status(section)
             .await?
             .into_iter()
             .filter(KeyStatus::differs)
-            .collect();
+            .partition(|status| status.unknown.is_some());
+        // refuse before writing any key, so one that cannot be set leaves the rest as they were
+        for status in &unknown {
+            let reason = status.unknown.as_deref().unwrap_or_default();
+            if !dry_run {
+                bail!("{}: {}: {reason}", self.name, status.key);
+            }
+            warn!(
+                "{}: would not set {} to {}: {reason}",
+                self.name,
+                status.key,
+                status.declared_display()
+            );
+        }
         for status in &changed {
             info!(
                 "{}{}: {} {} -> {}",
@@ -540,6 +643,15 @@ impl BootstrapSettingsPlugin {
             changed,
             follow_up: follow_up_items,
         })
+    }
+}
+
+/// The `[bootstrap.settings.host]` values among `declared`.
+fn host_settings_of(declared: &IndexMap<String, Json>) -> host_settings::HostSettings {
+    let value = |key: &str| declared.get(key).and_then(Json::as_str).map(str::to_string);
+    host_settings::HostSettings {
+        hostname: value("hostname"),
+        timezone: value("timezone"),
     }
 }
 
@@ -626,8 +738,10 @@ mod tests {
             declared: json!(4),
             current: Some(json!("4")),
             secret: false,
+            unknown: None,
         };
         assert!(status.differs());
+        assert_eq!(status.state(), "differs");
         let unset = KeyStatus {
             current: None,
             ..status.clone()
@@ -645,6 +759,13 @@ mod tests {
             ..status
         };
         assert!(!same.differs());
+        assert_eq!(same.state(), "set");
+        let unknown = KeyStatus {
+            unknown: Some("no zone".into()),
+            ..same
+        };
+        assert!(unknown.differs());
+        assert_eq!(unknown.state(), "unknown (no zone)");
     }
 
     #[test]

@@ -94,9 +94,11 @@ experimental = true
 [upgrade_prs]
 minimum_release_age = "7d"
 
-# Every tool, within the version each one asks for.
+# Every tool, within the version each one asks for, merged once the checks
+# branch protection requires pass.
 [upgrade_prs.groups.tools]
 tools = ["*"]
+automerge = true
 
 # A new Node.js major, such as node = "24" becoming "26", on its own.
 [upgrade_prs.groups.node-major]
@@ -104,13 +106,14 @@ tools = ["node"]
 bump = true
 
 # Every crate: new releases its requirement allows, and new requirements,
-# each breaking one in a pull request of its own. With the 7-day age above,
-# this needs Cargo 1.97 or newer; with an older one, set
-# minimum_release_age = "0s" here.
+# each breaking one in a pull request of its own, which waits for review
+# while the rest merge automatically. With the 7-day age above, this needs
+# Cargo 1.97 or newer; with an older one, set minimum_release_age = "0s" here.
 [upgrade_prs.groups.cargo]
 cargo = ["*"]
 bump = true
 breaking = "separate"
+automerge = true
 
 [upgrade_prs.groups.actions]
 github-actions = ["*"]
@@ -174,6 +177,7 @@ commits pushed to its branch. See
 | `lockFileMaintenance`                    | A group without `bump` that takes a provider whole, such as `cargo = ["*"]`                                        |
 | `schedule`                               | The workflow's `cron`, and `--daily-group` for groups that run more often                                          |
 | `postUpgradeTasks`                       | `verify`, a task that must pass before the pull request is opened; it checks the update and cannot add files       |
+| `automerge`                              | `automerge = true`, which turns on GitHub auto-merge; a split-off breaking update is never merged automatically    |
 | The rebase checkbox                      | The rebase box in each pull request's description                                                                  |
 | Custom managers (`regexManagers`)        | A [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider, named in a group like any other                |
 
@@ -193,8 +197,13 @@ commits pushed to its branch. See
 
 - It opens pull requests on GitHub (github.com or GitHub Enterprise Server)
   only.
-- It does not merge them. Use branch protection and GitHub's auto-merge if you
-  want that.
+- A group with `automerge = true` turns on GitHub's auto-merge, which merges
+  the pull request once the checks your branch protection requires pass. The
+  repository needs "Allow auto-merge" on, and the token needs to be allowed to
+  merge. GitHub won't turn auto-merge on for a pull request that can already
+  merge; mise merges that one itself. In a repository whose branch protection
+  requires no checks, that is at once, so make the CI checks required for the
+  pull request to wait for them.
 - There is no dependency dashboard: `mise upgrade --pr --dry-run --json` lists
   what each group would open.
 - GitHub starts no workflow for a pull request with merge conflicts, so its

@@ -1927,6 +1927,19 @@ insteadOf = "https://github.com/"
 [bootstrap.settings.git.url."git@github.com:"]
 insteadOf = "https://github.com/"
 `,
+  "bootstrap.settings.host": toml`
+[bootstrap.settings.host]
+hostname = "{{ bootstrap.host.name }}"
+timezone = "Etc/UTC"
+`,
+  "bootstrap.settings.host.hostname": toml`
+[bootstrap.settings.host]
+hostname = "web-1"
+`,
+  "bootstrap.settings.host.timezone": toml`
+[bootstrap.settings.host]
+timezone = "America/Chicago"
+`,
   "bootstrap.settings.macos": toml`
 [bootstrap.settings.macos.dock]
 autohide = true

@@ -153,7 +153,7 @@ is `success` or `failure`.
 - `bootstrap.packages.<key>.channel` (`string`): snap only: channel to install from and track, e.g. latest/stable or 22/edge.
 - `bootstrap.packages.<key>.classic` (`boolean`): snap only: install with classic confinement.
 - `bootstrap.packages.<key>.options` (`string[]`): brew only: formula build options, as `brew install --with-*` takes them without the leading dashes, e.g. ["with-custom-kernel"]; an entry with options is built from source.
-- `bootstrap.packages.<key>.state` (`string`): desired package state; macports, pacman, scoop, snap, zypper, and dnf layering packages with rpm-ostree support absent. Choices: `"present"`, `"absent"`. Default: `"present"`.
+- `bootstrap.packages.<key>.state` (`string`): desired package state; apt, macports, pacman, scoop, snap, zypper, and dnf layering packages with rpm-ostree support absent. Choices: `"present"`, `"absent"`. Default: `"present"`.
 - `bootstrap.packages.<key>.names` (`table`): package names per manager for a key without a manager prefix, e.g. { apt = "libssl-dev", dnf = "openssl-devel" }; a manager not listed uses the key as the name.
 - `bootstrap.packages.<key>.names.<key>` (`string`)
 - `bootstrap.repeat` (`table`): entries declared once and applied once per item, such as one LaunchDaemon, directory and user per CI runner, keyed by a name for the block; the count can come from the host's inventory vars.
@@ -377,6 +377,7 @@ is `success` or `failure`.
 - `bootstrap.apt.sources.<key>.architectures` (`string`): architecture(s) to fetch, space-separated.
 - `bootstrap.apt.sources.<key>.key` (`string`): http(s) URL of the repository's signing key, armored or binary.
 - `bootstrap.apt.sources.<key>.fingerprint` (`string | string[]`): full primary key fingerprint(s) the signing key must have; required with key.
+- `bootstrap.apt.sources.<key>.state` (`string`): present (the default) or absent; absent removes the source file mise wrote for this entry, and a deleted entry leaves it in place. Choices: `"present"`, `"absent"`.
 - `bootstrap.dnf` (`table`): dnf-specific bootstrap package config.
 - `bootstrap.dnf.repos` (`table`): dnf repositories enabled before dnf packages are installed, keyed by a name for the entry.
 - `bootstrap.dnf.repos.<key>` (`table`): dnf repository to enable, given as a COPR project.
@@ -540,6 +541,12 @@ empty without `allow_empty`; fnox runs only when a template needs the value.
 - `bootstrap.users.<key>.move_home` (`boolean`): move the existing home directory to home. Default: `false`.
 - `bootstrap.users.<key>.remove_home` (`boolean`): remove the home directory when removing the user. Default: `false`.
 - `bootstrap.users.<key>.hidden` (`boolean`): hide the user from the macOS login window and user lists (IsHidden); macOS only.
+- `bootstrap.users.<key>.subuids` (`table`): the user's only sub-UID range in /etc/subuid, for rootless containers; Linux only.
+- `bootstrap.users.<key>.subuids.start` (`integer`): first ID of the range.
+- `bootstrap.users.<key>.subuids.count` (`integer`): number of IDs in the range.
+- `bootstrap.users.<key>.subgids` (`table`): the user's only sub-GID range in /etc/subgid, for rootless containers; Linux only.
+- `bootstrap.users.<key>.subgids.start` (`integer`): first ID of the range.
+- `bootstrap.users.<key>.subgids.count` (`integer`): number of IDs in the range.
 - `bootstrap.ssh` (`table`): SSH trust: the keys that may log in as each user, and the current user's client Host entries.
 - `bootstrap.ssh.authorized_keys` (`table`): the public keys that may log in as each user, keyed by user name; written to that user's ~/.ssh/authorized_keys.
 - `bootstrap.ssh.authorized_keys.<key>` (`table`): the public keys that may log in as one user.
@@ -563,7 +570,7 @@ empty without `allow_empty`; fnox runs only when a template needs the value.
 - `bootstrap.tools.<account>.env` (`table`): environment variables the install runs with, such as CARGO_HOME, RUSTUP_HOME or MISE_DATA_DIR; HOME, USER and LOGNAME come from the account and cannot be set, and SHELL (default /bin/sh) and PATH (default: a system path) can be.
 - `bootstrap.tools.<account>.env.<NAME>` (`string`)
 - `bootstrap.tools.<account>.mise` (`string`): absolute path of the mise executable the account runs, such as /usr/local/libexec/mise; defaults to the mise that runs bootstrap, which the account cannot run when it is under your home directory.
-- `bootstrap.settings` (`table`): settings that mise bootstrap applies: the built-in git and macos, and each bootstrap settings plugin's, keyed by plugin name; which keys a plugin accepts is up to the plugin.
+- `bootstrap.settings` (`table`): settings that mise bootstrap applies: the built-in git, host and macos, and each bootstrap settings plugin's, keyed by plugin name; which keys a plugin accepts is up to the plugin.
 - `bootstrap.settings.macos` (`table`): macOS preferences, written the way `defaults write` writes them; `macos` is built in, not a plugin.
 - `bootstrap.settings.macos.dock` (`table`): Dock preferences (com.apple.dock).
 - `bootstrap.settings.macos.dock.apps` (`string[]`): Pinned application paths in order; absolute or ~/ paths ending in .app. An empty array removes application tiles.
@@ -618,6 +625,9 @@ empty without `allow_empty`; fnox runs only when a template needs the value.
 - `bootstrap.settings.macos.expect.screen_lock` (`boolean`): whether the screen locks when the display sleeps or the screen saver starts, as `sysadminctl -screenLock status` reports it for the user running bootstrap (pull mode's `--user` account under `mise bootstrap pull`).
 - `bootstrap.settings.macos.spotlight` (`table`): Spotlight, the machine-wide search index; set with sudo.
 - `bootstrap.settings.macos.spotlight.indexing` (`boolean`): whether Spotlight indexes the mounted volumes, as `mdutil -a -i on|off` sets it; false stops `mds_stores` from indexing build output on a CI machine.
+- `bootstrap.settings.host` (`table`): the machine's hostname and timezone, which mise sets with sudo at the start of `mise bootstrap`; `host` is built in, not a plugin.
+- `bootstrap.settings.host.hostname` (`string`): the hostname, such as "elm" or "elm.example.com": set with hostnamectl on Linux, which also keeps the 127.0.1.1 line of /etc/hosts naming it, and as HostName and ComputerName with scutil on macOS, with its first label, such as "elm", as LocalHostName; a Tera template, so "{{ bootstrap.host.name }}" names a remote host after its inventory entry and leaves a local machine's hostname alone.
+- `bootstrap.settings.host.timezone` (`string`): the timezone, an IANA name such as "UTC" or "Europe/Berlin": set with timedatectl on Linux and systemsetup on macOS; a Tera template.
 - `bootstrap.settings.git` (`table`): global Git configuration that `git config --global` writes, by section, such as user.email or url."git@github.com:".insteadOf; `git` is built in, not a plugin.
 - `bootstrap.settings.git.<key>` (`table`): a Git section, such as user.
 - `bootstrap.settings.git.<key>.<key>` (`string | boolean | integer | string[] | boolean[] | integer[] | table`): a Git variable's value, such as user.email, or a subsection, such as url."git@github.com:".
@@ -1613,6 +1623,28 @@ value = []
 [bootstrap.settings.macos.login_items]
 apps = ["/Applications/Rectangle.app", "~/Applications/Raycast.app"]
 exclusive = false
+```
+
+### `bootstrap.settings.host`
+
+```toml
+[bootstrap.settings.host]
+hostname = "{{ bootstrap.host.name }}"
+timezone = "Etc/UTC"
+```
+
+### `bootstrap.settings.host.hostname`
+
+```toml
+[bootstrap.settings.host]
+hostname = "web-1"
+```
+
+### `bootstrap.settings.host.timezone`
+
+```toml
+[bootstrap.settings.host]
+timezone = "America/Chicago"
 ```
 
 ### `bootstrap.settings.git`

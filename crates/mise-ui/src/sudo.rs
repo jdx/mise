@@ -361,8 +361,17 @@ fn build_argv(
     envs: &[(String, String)],
     noninteractive: bool,
 ) -> Vec<String> {
-    let elevator = elevator();
-    let flag = noninteractive_flag(&elevator);
+    build_argv_with_elevator(&elevator(), program, args, envs, noninteractive)
+}
+
+fn build_argv_with_elevator(
+    elevator: &str,
+    program: &str,
+    args: &[String],
+    envs: &[(String, String)],
+    noninteractive: bool,
+) -> Vec<String> {
+    let flag = noninteractive_flag(elevator);
     let is_run0 = flag == Some("--no-ask-password");
     // sudo has been probed with `sudo -n true` when unattended; without
     // prompts the real command must not ask either, not even through askpass
@@ -370,12 +379,12 @@ fn build_argv(
     // gets `-n` unless askpass answers, so a command-specific password rule fails at once
     let no_prompt = prompts_disabled() || mise_util::env::prompts_disabled();
     let flag = flag.or_else(|| {
-        (is_sudo(&elevator) && no_prompt && !(askpass_configured() && !prompts_disabled()))
+        (is_sudo(elevator) && no_prompt && !(askpass_configured() && !prompts_disabled()))
             .then_some("-n")
     });
     let askpass =
-        noninteractive && is_sudo(&elevator) && !prompts_disabled() && askpass_configured();
-    let mut argv = vec![elevator];
+        noninteractive && is_sudo(elevator) && !prompts_disabled() && askpass_configured();
+    let mut argv = vec![elevator.to_string()];
     argv.extend(flag.filter(|_| noninteractive).map(str::to_string));
     if askpass {
         argv.push("-A".to_string());
@@ -559,6 +568,44 @@ pub fn output(program: &str, args: &[String], envs: &[(String, String)]) -> Resu
         output
             .stderr
             .extend_from_slice(format!("\n{hint}").as_bytes());
+    }
+    Ok(output)
+}
+
+/// Run an elevated command and capture its output, for a read-only check
+/// nobody asked for (such as looking for a leftover first-run sudo grant
+/// inside a root-only `/etc/sudoers.d`).
+///
+/// It never prompts, logs its argv at debug level, and returns
+/// [`PasswordRequired`] when the elevator refuses the command.
+pub fn output_quietly(program: &str, args: &[String], envs: &[(String, String)]) -> Result<Output> {
+    without_prompt(|| {
+        let argv = argv_with_env(program, args, envs);
+        let manual_cmd = manual_command(program, args, envs);
+        ensure_elevation_available(&manual_cmd)?;
+        log::debug!("$ {}", argv.join(" "));
+        run_output_quietly(&argv, envs, !runs_unelevated())
+    })
+}
+
+fn run_output_quietly(
+    argv: &[String],
+    envs: &[(String, String)],
+    elevated: bool,
+) -> Result<Output> {
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .envs(envs.iter().map(|(key, value)| (key, value)))
+        .stdin(Stdio::null());
+    if elevated {
+        cmd.env("LC_ALL", "C");
+    }
+    let output = cmd.output()?;
+    if !output.status.success()
+        && elevated
+        && is_password_refusal(&String::from_utf8_lossy(&output.stderr))
+    {
+        return Err(PasswordRequired.into());
     }
     Ok(output)
 }
@@ -804,6 +851,23 @@ pub fn ensure_sudo_available(manual_cmd: &str) -> Result<()> {
     )
 }
 
+/// Before anything changes, make sure mise's privileged helper will run, by
+/// running it, `program args...`, with `input`, which must be a payload that
+/// changes nothing (an empty plan). The elevator's policy for that very
+/// command then decides whether a password is needed and whether the helper
+/// is allowed. sudo caches the credentials for the real run; doas without
+/// `persist` and run0 ask again then.
+pub fn ensure_helper_elevation_available(
+    program: &str,
+    args: &[String],
+    input: &[u8],
+) -> Result<()> {
+    if runs_unelevated() {
+        return Ok(());
+    }
+    run_with_input(program, args, input)
+}
+
 /// Like [`ensure_elevation_available`] for helpers that read their payload
 /// from stdin. The helper cannot be run on its own, so the hint is to rerun
 /// the mise command that needs it as root instead of printing its argv.
@@ -837,9 +901,12 @@ fn check_elevation(
         let ok = if is_sudo(elevator) {
             // `-A` is added to the command itself; the helper answers there
             askpass_configured()
-                // with `prompt = false` the command itself runs under `-n` and says whether
-                // it needs a password; a rule may allow it without allowing `true`
-                || (command_runs_no_prompt && mise_util::env::prompts_disabled())
+                // with `prompt = false` or inside `without_prompt` the command itself runs
+                // under `-n` and says whether it needs a password; a rule may allow it
+                // without allowing `true`
+                || (command_runs_no_prompt
+                    && (mise_util::env::prompts_disabled()
+                        || NO_PROMPT_SCOPES.load(std::sync::atomic::Ordering::Relaxed) > 0))
                 || Command::new(elevator)
                     .args(["-n", "true"])
                     .stdin(Stdio::null())
@@ -1043,5 +1110,39 @@ mod tests {
 
         drop(outer);
         assert_eq!(report.progress_suspension_depth(), baseline);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_output_quietly_turns_password_refusal_into_password_required() {
+        let (dir, sudo) = fake_sudo(
+            "quiet-output",
+            "case \"$1\" in\n\
+               refuse) echo \"sudo: a password is required (LC_ALL=$LC_ALL)\" >&2; exit 1 ;;\n\
+               missing) exit 3 ;;\n\
+               ok) echo 'hello' ;;\n\
+             esac\n",
+        );
+        let err = run_output_quietly(&[sudo.clone(), "refuse".to_string()], &[], true).unwrap_err();
+        assert!(err.is::<PasswordRequired>(), "unexpected error: {err:#}");
+
+        let missing =
+            run_output_quietly(&[sudo.clone(), "missing".to_string()], &[], true).unwrap();
+        assert_eq!(missing.status.code(), Some(3));
+
+        let ok = run_output_quietly(&[sudo, "ok".to_string()], &[], true).unwrap();
+        assert!(ok.status.success());
+        assert_eq!(String::from_utf8_lossy(&ok.stdout), "hello\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn without_prompt_forces_noninteractive_flag_without_askpass() {
+        let args = ["-c", "true"].map(str::to_string);
+        let argv = without_prompt(|| {
+            assert!(prompts_disabled());
+            build_argv_with_elevator("sudo", "sh", &args, &[], !attended() || prompts_disabled())
+        });
+        assert_eq!(argv, ["sudo", "-n", "sh", "-c", "true"]);
     }
 }

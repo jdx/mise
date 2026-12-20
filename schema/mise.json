@@ -49,43 +49,58 @@
                 }
               }
             ]
+          },
+          "state": {
+            "type": "string",
+            "description": "present (the default) or absent; absent removes the source file mise wrote for this entry, and a deleted entry leaves it in place",
+            "enum": ["present", "absent"]
           }
         },
-        "oneOf": [
-          {
-            "required": ["ppa"],
-            "properties": {
-              "fingerprint": {
-                "type": "string"
-              }
-            },
-            "not": {
-              "anyOf": [
-                {
-                  "required": ["uris"]
-                },
-                {
-                  "required": ["suites"]
-                },
-                {
-                  "required": ["components"]
-                },
-                {
-                  "required": ["architectures"]
-                },
-                {
-                  "required": ["key"]
-                }
-              ]
-            }
-          },
-          {
-            "required": ["uris", "key", "fingerprint"],
-            "not": {
-              "required": ["ppa"]
+        "if": {
+          "required": ["state"],
+          "properties": {
+            "state": {
+              "const": "absent"
             }
           }
-        ]
+        },
+        "else": {
+          "oneOf": [
+            {
+              "required": ["ppa"],
+              "properties": {
+                "fingerprint": {
+                  "type": "string"
+                }
+              },
+              "not": {
+                "anyOf": [
+                  {
+                    "required": ["uris"]
+                  },
+                  {
+                    "required": ["suites"]
+                  },
+                  {
+                    "required": ["components"]
+                  },
+                  {
+                    "required": ["architectures"]
+                  },
+                  {
+                    "required": ["key"]
+                  }
+                ]
+              }
+            },
+            {
+              "required": ["uris", "key", "fingerprint"],
+              "not": {
+                "required": ["ppa"]
+              }
+            }
+          ]
+        }
       },
       "propertyNames": {
         "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"
@@ -10369,7 +10384,7 @@
                   },
                   "state": {
                     "type": "string",
-                    "description": "desired package state; macports, pacman, scoop, snap, zypper, and dnf layering packages with rpm-ostree support absent",
+                    "description": "desired package state; apt, macports, pacman, scoop, snap, zypper, and dnf layering packages with rpm-ostree support absent",
                     "enum": ["present", "absent"],
                     "default": "present"
                   },
@@ -12062,6 +12077,46 @@
               "hidden": {
                 "type": "boolean",
                 "description": "hide the user from the macOS login window and user lists (IsHidden); macOS only"
+              },
+              "subuids": {
+                "type": "object",
+                "description": "the user's only sub-UID range in /etc/subuid, for rootless containers; Linux only",
+                "additionalProperties": false,
+                "properties": {
+                  "start": {
+                    "type": "integer",
+                    "description": "first ID of the range",
+                    "maximum": 4294967294,
+                    "minimum": 0
+                  },
+                  "count": {
+                    "type": "integer",
+                    "description": "number of IDs in the range",
+                    "maximum": 4294967294,
+                    "minimum": 1
+                  }
+                },
+                "required": ["start", "count"]
+              },
+              "subgids": {
+                "type": "object",
+                "description": "the user's only sub-GID range in /etc/subgid, for rootless containers; Linux only",
+                "additionalProperties": false,
+                "properties": {
+                  "start": {
+                    "type": "integer",
+                    "description": "first ID of the range",
+                    "maximum": 4294967294,
+                    "minimum": 0
+                  },
+                  "count": {
+                    "type": "integer",
+                    "description": "number of IDs in the range",
+                    "maximum": 4294967294,
+                    "minimum": 1
+                  }
+                },
+                "required": ["start", "count"]
               }
             },
             "allOf": [
@@ -12085,6 +12140,8 @@
                     "comment": false,
                     "create_home": false,
                     "hidden": false,
+                    "subuids": false,
+                    "subgids": false,
                     "exclusive_groups": {
                       "const": false
                     },
@@ -12321,7 +12378,7 @@
         },
         "settings": {
           "type": "object",
-          "description": "settings that mise bootstrap applies: the built-in git and macos, and each bootstrap settings plugin's, keyed by plugin name; which keys a plugin accepts is up to the plugin",
+          "description": "settings that mise bootstrap applies: the built-in git, host and macos, and each bootstrap settings plugin's, keyed by plugin name; which keys a plugin accepts is up to the plugin",
           "propertyNames": {
             "pattern": "^[A-Za-z0-9_.-]+$"
           },
@@ -12482,6 +12539,23 @@
                     }
                   },
                   "additionalProperties": false
+                }
+              },
+              "additionalProperties": false
+            },
+            "host": {
+              "type": "object",
+              "description": "the machine's hostname and timezone, which mise sets with sudo at the start of `mise bootstrap`; `host` is built in, not a plugin",
+              "properties": {
+                "hostname": {
+                  "type": "string",
+                  "description": "the hostname, such as \"elm\" or \"elm.example.com\": set with hostnamectl on Linux, which also keeps the 127.0.1.1 line of /etc/hosts naming it, and as HostName and ComputerName with scutil on macOS, with its first label, such as \"elm\", as LocalHostName; a Tera template, so \"{{ bootstrap.host.name }}\" names a remote host after its inventory entry and leaves a local machine's hostname alone",
+                  "minLength": 1
+                },
+                "timezone": {
+                  "type": "string",
+                  "description": "the timezone, an IANA name such as \"UTC\" or \"Europe/Berlin\": set with timedatectl on Linux and systemsetup on macOS; a Tera template",
+                  "minLength": 1
                 }
               },
               "additionalProperties": false
@@ -13176,6 +13250,11 @@
               "verify": {
                 "type": "string",
                 "description": "a task to run after upgrading; the group opens no pull request if it fails"
+              },
+              "automerge": {
+                "type": "boolean",
+                "description": "turn on GitHub auto-merge for the group's pull request, so it merges once its required checks pass, by squash if the repository allows it, else a merge commit, else rebase; a breaking update that breaking = \"separate\" splits off waits for review",
+                "default": false
               }
             },
             "additionalProperties": {

@@ -99,6 +99,59 @@ loopback traffic, and ICMP and ICMPv6 before the declared rules, whatever
 `default_incoming` says. mise checks the generated ruleset before it loads it,
 and firewalld validates its permanent configuration before mise reloads it.
 
+### Boot units {#boot-units}
+
+Each backend has a systemd unit that loads its rules at boot:
+`mise-bootstrap-firewall.service` for nftables, which mise writes, and
+`firewalld.service` and `ufw.service`, which the packages ship. An apply that
+enables the firewall also enables and starts or reloads that unit, so
+`systemctl is-active` on it says whether the rules are loaded and they load
+again after a reboot. Starting it leaves no gap: the nftables unit loads the
+same ruleset again in one transaction, and the others do nothing while their
+rules are loaded. mise writes the nftables rules file and unit before it loads
+the rules, and before a switch removes another backend's rules, so a full disk
+fails the apply before anything changes, but puts them in place only after the
+rules load, so a reload never loads rules an apply did not
+finish loading; two applies at once take turns. `state = "disabled"` stops and
+disables the nftables unit; mise leaves `firewalld.service` and `ufw.service`
+running, and enabled or not as it found them. mise notes each of those two
+that an apply has to enable for boot, before it does so. A switch away from that
+backend disables its unit again once mise's rules are gone, a successful apply
+for another backend disables one that an apply which stopped early left
+enabled (status reports such a unit as drift),
+and `state = "absent"` disables every unit mise enabled.
+
+`mise bootstrap firewall status` shows the unit's state after the backend,
+for example `enabled via nftables; mise-bootstrap-firewall.service active,
+enabled`. A unit that is stopped or would not start at boot counts as drift,
+and the next apply fixes it. Only `enabled` counts as starting at boot:
+`enabled-runtime` ends at the next reboot, so an apply enables the unit for
+good. A masked unit also counts as drift, and the apply fails to enable it
+rather than skipping it; unmask it with `systemctl unmask`. So does a missing
+`ufw.service` or `firewalld.service`: without it nothing loads the rules at
+boot. A masked
+`mise-bootstrap-firewall.service`, or nftables rules that `nft -c` rejects,
+stops a switch to nftables before it removes the old backend's rules. With
+`state = "absent"`, a `mise-bootstrap-firewall.service`, rules file or table
+that an earlier apply left behind is disabled and deleted, whichever backend is
+in use now, so it cannot load the rules again at boot. When the old backend's
+rules are gone but its unit cannot be stopped, a switch to another backend
+still goes ahead once the unit and rules files are deleted, and warns;
+`state = "absent"` reports the failure instead, whichever backend it names,
+and the next apply stops the unit, which stays active after its file is
+deleted. If the
+table cannot be deleted, the apply stops before it touches the unit or its
+files, so the old rules stay in force now and at boot.
+
+The nftables backend neither needs nor starts the distribution's
+`nftables.service`, which is disabled by default on Ubuntu and Debian. If you
+use it, its `/etc/nftables.conf` usually starts with `flush ruleset`, so
+`mise-bootstrap-firewall.service` loads after it at boot, stops when it stops,
+and loads its table again when it restarts or reloads. Starting
+`nftables.service` while mise's unit is running is the exception: it removes
+mise's table and leaves the unit active. `status` reports that as drift, and
+an apply loads the table again.
+
 If you name a backend and its command is not installed, apply fails instead of
 falling back to another backend. `status` and `plan` show which backend is in
 use. When the backend changes, for example from UFW to nftables, mise removes
@@ -139,8 +192,48 @@ rule by its `name`, so keep names stable.
 | `destination` | IPv4 or IPv6 CIDR                          | Any          | Same address family as `source`                                |
 | `interface`   | Interface name, such as `"eth0"`           | Any          | nftables and UFW only                                          |
 
-With nftables and UFW, rules apply in the order you declare them; firewalld
-orders the rules in a policy itself. When a rule needs a feature the chosen
+With nftables and UFW, rules apply in the order you declare them, and the
+first rule that matches wins; after a successful apply, mise's rules are in
+that order. An apply moves existing rules when you reorder them. nftables
+replaces its whole table in one transaction.
+
+UFW checks incoming and outgoing rules separately, so mise orders each
+direction on its own. It moves its rules within UFW's rule files
+(`/etc/ufw/user.rules` for IPv4 and `user6.rules` for IPv6), each into a place
+one of its rules held, so rules it does not manage keep their places. A rule
+you edit goes back between the same rules as before. An apply adds all of
+mise's rules again at the end before it puts them back, so it first saves
+where they were in `/var/lib/mise/bootstrap/ufw-order.json`; if it fails in
+between, status reports drift and the next apply puts them back by that file.
+Rules you add or delete after the failed apply are fine; mise's rules stay on
+the side of an added rule that they were on when you added it. If you moved a
+rule instead, mise cannot tell where you meant it to go relative to its own, so
+it refuses until you put that rule back, or delete that file to keep mise's
+rules where they are. mise cannot always tell a change made while it applies
+from its own, so don't change UFW's rules during an apply.
+mise refuses to move one of its rules past a rule it does not manage that was
+added or changed in the meantime, as it cannot tell where that rule belongs;
+delete it, apply, and add it back. While it rewrites the
+files, mise holds UFW's own lock, so a `ufw` command run meanwhile waits rather
+than having its change overwritten; a hand edit of those files is not covered.
+mise loads each file with `iptables-restore -n`, which replaces that address
+family's UFW chains in one transaction, and writes the files only after every
+family has loaded. If a load or a file write fails, mise loads and writes back
+the previous order of every family it had changed, so once that succeeds the
+two families, and UFW's live rules and its files, agree again. A file it cannot
+write back keeps the new order live too. If loading a previous order back
+fails, or mise itself is killed in the middle, UFW's live rules can differ from
+its files: the error says so, and `ufw reload` loads the order in the files.
+Status reads the files, and reports drift until the next apply finishes. An
+order that would move one of mise's rules past a rule mise does not manage
+could change what either rule lets in, so the apply refuses it, before changing
+anything for a rule that was there before the apply, and `--dry-run` shows only
+that refusal. A switch from another backend to UFW
+checks this before it removes the other backend's rules. With `IPV6=no` in
+`/etc/default/ufw`, mise checks only the IPv4 rules.
+
+firewalld checks every deny and reject rule in a policy before
+any allow rule, whatever the order. When a rule needs a feature the chosen
 backend lacks, mise asks you to pick another backend instead of applying a
 weaker rule.
 
@@ -161,11 +254,18 @@ one file is an error.
 
 ## Remove rules or the firewall {#ownership-and-deletion}
 
-Deleting a rule, or the whole section, from your configuration changes nothing
-on the host. mise keeps the rules it applied until you remove them explicitly,
-so several config files can each add rules without removing each other's.
+Deleting a rule, or the whole section, from your configuration does not delete
+anything on the host. mise keeps the rules it applied until you remove them
+explicitly, so several config files can each add rules without removing each
+other's. The rule's place can still change: see the next list.
 
 - To remove one rule, keep its `name` and set `state = "absent"`.
+- A rule kept on record moves after every declared rule on the next
+  successful apply, and kept rules keep their order among themselves. With
+  nftables and UFW a rule that no config declares then never overrides one
+  that a config does. So if you remove the declaration of an allow rule that
+  came before an overlapping deny, the allow stays but moves behind the deny,
+  and stops letting that traffic in.
 - `state = "disabled"` removes mise's policy from the running firewall but
   keeps its rules on record. With UFW it disables UFW for the whole host.
 - `state = "absent"` deletes mise's rules and its record of them, and leaves
@@ -173,6 +273,22 @@ so several config files can each add rules without removing each other's.
 - `exclusive = true` drops any mise rule that the current configuration does
   not declare. With UFW it runs `ufw reset`, which also deletes rules that mise
   did not create.
+
+A rule that mise keeps on record but no config declares any more stays in
+force while the firewall is enabled, so `status` and `plan` list it with
+`not declared, kept on record` and the two ways to remove it. They list it with
+`state = "disabled"` too, although the firewall does not enforce it then. With
+`exclusive = true` they list it as a rule the next apply removes; a disabled
+firewall only drops it from the record, and disabled UFW keeps it among its
+own rules.
+
+Removing the whole `[bootstrap.linux.firewall]` section also keeps the
+firewall, but leaves mise nothing to compare it with, so status cannot list
+its rules. It says that an earlier run applied a firewall that no config
+declares; declare the section again to see the rules, or set
+`state = "absent"` in it to remove them. If status cannot look for that record,
+for example because root wrote it into a directory other users cannot enter,
+it reports the firewall as unknown; run status as root to check.
 
 Status shows `coexisting` or `exclusive` for the last choice. Disabling or
 deleting the firewall, removing a rule, and exclusive mode are flagged as
@@ -184,7 +300,7 @@ runs and the `ufw default` policy commands.
 ## Preview and apply
 
 ```sh
-mise bootstrap firewall status            # backend, policy, and each rule
+mise bootstrap firewall status            # backend, boot unit, policy, and each rule
 mise bootstrap firewall status --json     # the same, as JSON
 mise bootstrap firewall status --missing  # exit 1 if anything would change
 mise bootstrap firewall apply --dry-run   # print the backend commands

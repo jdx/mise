@@ -1,0 +1,13 @@
+backends = [
+  { full = "packslip:github.com/jdx/jdix", min_version = "1.0.0", options = { workflow = [
+    "release-plz.yml@refs/heads/main",
+    "release.yml@refs/heads/main",
+  ] } },
+  { full = "github:jdx/jdix", attestations_since = "1.0.0" },
+  "cargo:jdix",
+]
+bins = ["jdix"]
+description = "Clean-room MIT reimplementation of Nix in Rust — evaluator, store, and builder"
+os = ["linux", "macos"]
+test = { cmd = "jdix --version", expected = "jdix {{version}}" }
+version_order = "semver"

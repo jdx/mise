@@ -484,10 +484,16 @@ impl SystemPrune {
 #[cfg(unix)]
 async fn brew_plan(config: &BootstrapHostConfig) -> Result<brew::PrunePlan> {
     let mut declared = system::prune_declarations(config, "brew", &["brew", "brew-cask"]).await?;
-    let mut configured = declared.take("brew");
     let configured_casks = declared.take("brew-cask");
-    configured.extend(brew::cask_formula_dependencies(&configured_casks).await?);
-    match brew::prune_plan(&configured, &declared.brew_taps).await {
+    // A cask's formula dependencies belong to no config's formula options.
+    let cask_dependencies = brew::cask_formula_dependencies(&configured_casks).await?;
+    match brew::prune_plan(
+        &cask_dependencies,
+        &declared.brew_groups,
+        &declared.brew_taps,
+    )
+    .await
+    {
         Ok(plan) => Ok(plan),
         Err(err) => Err(with_declaring_config_files(config, err).await),
     }

@@ -76,6 +76,9 @@ pub struct UpgradePrGroup {
     pub source_urls: Vec<String>,
     /// a task to run after upgrading; the group opens no pull request if it fails
     pub verify: Option<String>,
+    /// turn on GitHub auto-merge for the group's pull request, so it merges once its required checks pass, by squash if the repository allows it, else a merge commit, else rebase; a breaking update that breaking = "separate" splits off waits for review
+    #[serde(default)]
+    pub automerge: bool,
     /// globs of package names, keyed by dependency provider
     #[serde(flatten)]
     pub providers: IndexMap<String, Vec<String>>,

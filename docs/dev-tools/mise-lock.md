@@ -667,6 +667,7 @@ Each group takes these keys:
 | `exclude_packages`       | Actions, reusable workflows or images (`name` or `name:tag`) the group leaves as they are, such as one pinned to a commit no release tag names; no group in the directory updates an excluded action                              |
 | `source_urls`            | Globs of the repositories the group's cargo packages come from, such as `["https://github.com/jdx/*"]`, read with `cargo metadata`                                                                                                |
 | `verify`                 | A task to run before opening the pull request, as `--pr-verify`, without the GitHub token                                                                                                                                         |
+| `automerge`              | Turn on GitHub auto-merge for the group's pull request, so it merges once its required checks pass: by squash if the repository allows it, else a merge commit, else rebase. A split-off breaking update waits for review         |
 
 A group's `verify` task is the project's choice, not the operator's, so it runs
 without the GitHub token variables. It still runs in the checkout, with the Git

@@ -1,11 +1,11 @@
 ---
-description: "Install Debian and Ubuntu packages with apt-get from mise.toml, including version pins."
+description: "Install and remove Debian and Ubuntu packages and apt sources with apt-get from mise.toml, including version pins."
 ---
 
 # Debian and Ubuntu packages (apt)
 
-The `apt` manager installs packages on Debian, Ubuntu, and other Debian-based
-distributions with `apt-get`. It checks installed state with `dpkg-query` and
+The `apt` manager installs and removes packages on Debian, Ubuntu, and other
+Debian-based distributions with `apt-get`. It checks installed state with `dpkg-query` and
 uses [sudo](/bootstrap/packages/#sudo) when mise is not running as root.
 
 ```toml
@@ -13,6 +13,7 @@ uses [sudo](/bootstrap/packages/#sudo) when mise is not running as root.
 "apt:libssl-dev" = "latest"
 "apt:curl" = "8.5.0-2ubuntu10" # version pin
 "apt:gcc:arm64" = "latest"     # architecture qualifier
+"apt:telnet" = { state = "absent" }
 ```
 
 ```sh
@@ -68,8 +69,8 @@ apt 2.4 or newer (Ubuntu 22.04, Debian 12). Names may contain letters, digits,
 `_`, `-`, and `.`, and cannot start with `.`.
 
 When it adds or changes a source, mise runs `apt-get update` once before
-installing. Without `--yes`, mise asks before it adds or changes any source, as
-it does before installing packages. If apt could not fetch a source's lists,
+installing. In an interactive terminal, mise asks before it adds or changes any
+source unless you pass `--yes`, as it does before installing packages. If apt could not fetch a source's lists,
 mise warns and runs `apt-get update` again on the next apply.
 
 When a tool's [system dependencies](/configuration/settings.html#system_deps)
@@ -129,8 +130,36 @@ no package lists for the source until it is added.
 
 ### Remove a source
 
-mise does not remove sources. Deleting an entry leaves its file in place; delete
-`/etc/apt/sources.list.d/mise-<name>.sources` yourself.
+Deleting an entry leaves its file in place, so a source another config still
+needs is never removed by accident. To remove one, keep its name and set
+`state = "absent"`:
+
+```toml
+[bootstrap.apt.sources]
+tailscale = { state = "absent" }
+
+[bootstrap.packages]
+"apt:tailscale" = { state = "absent" }
+```
+
+`apply` deletes `/etc/apt/sources.list.d/mise-<name>.sources`, which holds the
+signing key as well, and the separate `/etc/apt/keyrings/mise-<name>.gpg`
+keyring that early development builds wrote, if one is there. apt stops reading
+the source as soon as its file is gone; mise then runs `apt-get update` to clear
+the package lists apt kept for it. The entry's other fields may
+stay; mise ignores them. A file at that path that mise did not write, one whose
+first line is not the comment mise puts there, is left in place with a warning.
+`--dry-run` lists the files it would delete, and in an interactive terminal mise
+asks first unless you pass `--yes`, as it does for added sources. An absent source is removed even when the
+config declares no `apt:` packages. A run for named packages, such as
+`mise bootstrap packages apply apt:curl`, adds sources but removes none, and so
+do `mise bootstrap packages upgrade`, `mise bootstrap packages use` and a tool's
+[system dependencies](/configuration/settings.html#system_deps).
+
+Removing a source does not remove the packages installed from it. Declare them
+absent too, as above. mise removes sources before packages, so if it refuses to
+remove one of those packages because something else depends on it, the package
+stays installed without the source it updates from until you resolve that.
 
 ## Version pins
 
@@ -155,13 +184,15 @@ mise bootstrap packages apply --update
 
 ## What mise runs
 
-| Operation                       | Command                                                                  |
-| ------------------------------- | ------------------------------------------------------------------------ |
-| Check installed state (no sudo) | `dpkg-query -W <packages>`                                               |
-| Install                         | `apt-get install -y -- <packages>`, after `apt-get update` when needed   |
-| `apply --update`                | `apt-get update` first                                                   |
-| Add or change a source          | `install -m 0644 /dev/stdin <file>`, then `apt-get update`               |
-| Upgrade                         | `apt-get update`, then `apt-get install -y --only-upgrade -- <packages>` |
+| Operation                       | Command                                                                                       |
+| ------------------------------- | --------------------------------------------------------------------------------------------- |
+| Check installed state (no sudo) | `dpkg-query -W <packages>`                                                                    |
+| Install                         | `apt-get install -y -- <packages>`, after `apt-get update` when needed                        |
+| `apply --update`                | `apt-get update` first                                                                        |
+| Add or change a source          | `install -m 0644 /dev/stdin <file>`, then `apt-get update`                                    |
+| Upgrade                         | `apt-get update`, then `apt-get install -y --only-upgrade -- <packages>`                      |
+| Remove (`state = "absent"`)     | `apt-get -y -o APT::Get::AutomaticRemove=false -o APT::Get::Purge=false remove -- <packages>` |
+| Remove a source                 | `rm -f -- <file>`, then `apt-get update`                                                      |
 
 `upgrade` acts only on configured packages that are installed. apt still
 installs any new dependencies the upgrades need.
@@ -206,5 +237,26 @@ With no terminal to ask on, it fails unless you pass `--yes` or the
 
 ## Remove packages
 
-mise does not remove apt packages. Deleting an entry leaves the package
-installed; run `apt-get remove` yourself.
+Set `state = "absent"` to remove a package:
+
+```toml
+[bootstrap.packages]
+"apt:telnet" = { state = "absent" }
+```
+
+`status` and `plan` show an installed absent package as
+`unexpectedly installed`, and `apply` removes it with `apt-get remove`. This
+keeps the package's configuration files, as `prune` does; dpkg then lists the
+package as `rc`, which mise counts as absent. To delete those files as well,
+run `sudo apt-get purge <package>` yourself. mise also does not remove the
+dependencies the package pulled in; `apt-get autoremove` does.
+
+apt removes every package that depends on one it removes, and `-y` would let it
+do so without asking. mise simulates the removal first (`apt-get --simulate`,
+which needs no root). If apt would remove anything you did not declare absent,
+mise removes nothing for apt and names those packages, so you can declare them
+absent as well or remove them yourself. Essential packages are refused by apt
+itself. `--dry-run` runs the same simulation and prints the `apt-get remove`
+command.
+
+Deleting an entry leaves the package installed.

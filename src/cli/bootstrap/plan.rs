@@ -18,9 +18,9 @@ use crate::ui::table::MiseTable;
 
 /// Show what applying bootstrap resources would change
 ///
-/// Covers accounts, packages, files and directories, system and user services,
-/// the firewall, Compose projects, Git repositories, and macOS Spotlight
-/// indexing, in dependency order. Hooks are listed with the action `run`, since a command cannot be diffed;
+/// Covers the hostname and timezone, accounts, packages, files and
+/// directories, system and user services, the firewall, Compose projects, Git
+/// repositories, and macOS Spotlight indexing, in dependency order. Hooks are listed with the action `run`, since a command cannot be diffed;
 /// they do not count as changes for `--detailed-exitcode`. Dotfiles, shell
 /// activation, macOS defaults, LaunchAgents and LaunchDaemons, systemd user
 /// units, the login shell, tools, and the `bootstrap` task are not planned;
@@ -165,6 +165,7 @@ impl BootstrapPlan {
             &config,
             &secrets,
             true,
+            true,
             system::managed_files::PlannedPrincipals::MustExist,
         )
         .await?;
@@ -184,7 +185,7 @@ impl BootstrapPlan {
             );
             for resource in &output.resources {
                 table.add_row(vec![
-                    resource.action.to_string(),
+                    resource.action_label(),
                     resource.id.to_string(),
                     resource
                         .phase

@@ -945,6 +945,9 @@ state.
         cmd apply help="Create, update, or remove the configured Linux and macOS users and groups" effect=destructive {
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
+            flag --except-user help="Leave this user as it is: its `[bootstrap.users]` entry, and any group declared absent that it is in; repeat for more" var=#true {
+                arg <USER>
+            }
             flag "-h --help" help="Print help" action=help builtin=#true
         }
         cmd status help="Show the state of the configured Linux and macOS users and groups" effect=read {
@@ -1943,7 +1946,7 @@ Install or remove packages to match `[bootstrap.packages]`
 
 Installs each configured package that is missing or does not match its
 declared version, and removes packages declared `state = "absent"` on the
-managers that support removal (macports, pacman, scoop, snap, zypper, and dnf
+managers that support removal (apt, macports, pacman, scoop, snap, zypper, and dnf
 when it layers packages with rpm-ostree). On other
 managers, an installed package declared absent is left in place with a
 warning; `apply` fails for it only when you pass `--manager` or name the
@@ -2236,9 +2239,9 @@ fi
         long_help #"""
 Show what applying bootstrap resources would change
 
-Covers accounts, packages, files and directories, system and user services,
-the firewall, Compose projects, Git repositories, and macOS Spotlight
-indexing, in dependency order. Hooks are listed with the action `run`, since a command cannot be diffed;
+Covers the hostname and timezone, accounts, packages, files and
+directories, system and user services, the firewall, Compose projects, Git
+repositories, and macOS Spotlight indexing, in dependency order. Hooks are listed with the action `run`, since a command cannot be diffed;
 they do not count as changes for `--detailed-exitcode`. Dotfiles, shell
 activation, macOS defaults, LaunchAgents and LaunchDaemons, systemd user
 units, the login shell, tools, and the `bootstrap` task are not planned;
@@ -2539,6 +2542,15 @@ Show what would change on each target without changing it
 
 It still connects to each target, uploads the project, stages mise, and inspects the target.
 """#
+        }
+        flag --initial-user help="Account to create the host's inventory user with, on a host that has only root" {
+            long_help #"""
+Account to create the host's inventory user with, on a host that has only root
+
+For a host whose installer left only root (or an account with passwordless sudo). mise first connects as this account and applies only `[bootstrap.users]`, `[bootstrap.groups]` and `[bootstrap.ssh.authorized_keys]`. It then checks, over a new connection, that the host's own user can log in and sudo without a password, granting it sudo for the run in `/etc/sudoers.d/mise-first-run` if it cannot. Only then does it run the whole bootstrap as that user, and it removes the grant afterwards. If a check fails, the run stops and this account can still log in. When the host's own user can already log in and sudo, this does nothing. A grant a run could not remove is removed by the next `mise bootstrap` on the host. See https://mise.jdx.dev/bootstrap/remote.html#hosts-that-start-with-only-root.
+"""#
+            conflicts "--adopt" "--ask-sudo-password" "--sudo-askpass"
+            arg <USER>
         }
         flag --install-mise help="Install the provisioned mise on each host instead of only staging it" require_equals=#true value_optional=#true default_missing="~/.local/bin/mise" {
             long_help #"""
@@ -2853,6 +2865,7 @@ Output is not prefixed with host names, since a prompt needs the terminal as it 
         example "mise bootstrap remote --tag canary --yes" help="Bootstrap every inventory host tagged canary, without prompts"
         example "mise bootstrap remote --all --fail-fast" help="Bootstrap every inventory host and stop at the first failure"
         example "mise bootstrap remote --tag ci --ask-sudo-password --parallel 4 --max-failures 2" help="Ask each host's sudo password up front, then run four hosts at a time"
+        example "mise bootstrap remote web1 --initial-user root" help="First run on a host that has only root: create the inventory user, then run as it"
         example "mise bootstrap remote --host ubuntu@cache.example.com -i ~/.ssh/mise-cache --install-mise" help="Leave mise installed on the host after the run"
         example "mise bootstrap remote --host devbox --github-relay-read-only --github-relay-repo example/setup" help="Let the host read one private GitHub repository during the run"
         complete path type=path
@@ -2994,7 +3007,8 @@ also removes one that [bootstrap.linux.systemd.units] or
 A bootstrap settings plugin reads and writes the settings of one program or
 desktop, such as a Linux distro's appearance settings. mise compares the
 values in `[bootstrap.settings.<plugin>]` with the values the plugin reports
-and asks it to write only the ones that differ.
+and asks it to write only the ones that differ. The built-in `git` and
+`host` sections work the same way and are not experimental.
 See https://mise.jdx.dev/bootstrap/settings-plugins.html
 """#
         flag "-h --help" help="Print help" action=help builtin=#true
@@ -3036,6 +3050,10 @@ lock you out. `--force` applies it anyway.
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
             flag --force help="Apply an exact authorized_keys entry even when it could lock you out"
+            flag --authorized-keys help="Apply only `[bootstrap.ssh.authorized_keys]`, not the ~/.ssh/config Host entries"
+            flag --except-user help="Leave this user's authorized keys as they are; repeat for more" var=#true {
+                arg <USER>
+            }
             flag "-h --help" help="Print help" action=help builtin=#true
         }
         cmd status help="Show the state of the configured authorized keys and ~/.ssh/config Host entries" effect=read {
@@ -3052,13 +3070,14 @@ lock you out. `--force` applies it anyway.
         long_help #"""
 Show the state of every configured bootstrap part
 
-Lists secret inputs, packages, accounts, files and directories, services,
-the firewall, Compose projects, repositories, dotfiles, shell activation,
-macOS defaults, LaunchAgents and LaunchDaemons, systemd user units, the
-login shell, `[tools]`, and the system dependencies of those tools, without
-changing anything.
+Lists the hostname and timezone, secret inputs, packages, accounts, files
+and directories, services, the firewall, Compose projects, repositories,
+dotfiles, shell activation, macOS defaults, LaunchAgents and LaunchDaemons,
+systemd user units, the login shell, `[tools]`, and the system dependencies
+of those tools, without changing anything.
 Checking dotfiles can render trusted templates, which may run `exec()`.
-`[bootstrap.settings]` is not checked yet: use `mise bootstrap settings status`.
+The rest of `[bootstrap.settings]` is not checked yet: use
+`mise bootstrap settings status`.
 
 `--missing` exits with status 1 if anything differs from the config; it
 still lists every entry.
@@ -4944,7 +4963,7 @@ GitHub starts no workflows for pull requests opened with the workflow's own GITH
 """#
             arg <SECRET>
         }
-        flag --daily-group help="Also run the `[upgrade_prs]` groups whose names match this glob on the other days of the week (repeatable)" var=#true requires=--upgrade-pr {
+        flag --daily-group help="Also run the `[upgrade_prs]` groups whose names match this glob, or a comma-separated list of them, on the other days of the week (repeatable)" var=#true requires=--upgrade-pr {
             arg <GLOB>
         }
         flag "-h --help" help="Print help" action=help builtin=#true
@@ -10142,7 +10161,7 @@ Needs a clean working tree and a GitHub token (see https://mise.jdx.dev/dev-tool
 """#
         conflicts "--dry-run-code" "--global" "--local" "--inactive" "--prune"
     }
-    flag --group help="With --pr, run only the `[upgrade_prs]` groups whose names match this glob (repeatable)" var=#true requires=--pr {
+    flag --group help="With --pr, run only the `[upgrade_prs]` groups whose names match this glob, or a comma-separated list of them (repeatable)" var=#true requires=--pr {
         arg <GLOB>
     }
     flag --json help="With --pr --dry-run, print the `[upgrade_prs]` groups' pull requests as JSON" requires=--pr {

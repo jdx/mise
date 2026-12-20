@@ -271,10 +271,11 @@ linked_real="$PWD/linked-real"
 linked="$PWD/linked"
 mkdir "$linked_real"
 ln -s "$linked_real" "$linked"
+# An owner only root can give is changed as root.
 cat <<EOF >mise.toml
 [bootstrap.files."$linked/owned.conf"]
 content = "owned"
-owner = "$managed_owner"
+owner = "root"
 EOF
 assert_contains "mise bootstrap plan" "crosses symlink $linked"
 assert_contains "mise bootstrap files apply --dry-run --yes 2>&1" "manual action required"
