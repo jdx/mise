@@ -129,6 +129,10 @@ struct FirewallInspection {
     /// The systemd unit that loads the backend's rules at boot
     #[serde(default)]
     unit: Option<BootUnitState>,
+    /// Rules mise applied earlier and keeps on record that the request does
+    /// not name, from the root-only state file
+    #[serde(default)]
+    undeclared_rules: Vec<FirewallRule>,
 }
 
 /// The state of the systemd unit that loads a backend's rules at boot.
@@ -248,6 +252,38 @@ pub fn status_request_from_config(config: &Config) -> Result<Option<FirewallRequ
     request_from_config(config)
 }
 
+/// The status row for a firewall an earlier apply left on record, for when
+/// no config has a `[bootstrap.linux.firewall]` section: mise keeps that
+/// firewall and its rules but has no declaration to compare them with.
+pub fn recorded_without_config_plans() -> Vec<ResourcePlan> {
+    recorded_without_config_plans_at(Path::new(STATE_PATH))
+}
+
+/// A record mise cannot look for, such as one behind a directory only root
+/// can enter, is reported as unknown rather than as no record.
+fn recorded_without_config_plans_at(path: &Path) -> Vec<ResourcePlan> {
+    let (current, action) = match path.try_exists() {
+        Ok(false) => return vec![],
+        Ok(true) => (RECORDED_WITHOUT_CONFIG.to_string(), ResourceAction::Noop),
+        Err(error) => (
+            format!(
+                "unknown: cannot check {} for a firewall kept on record ({error}); run status as root",
+                path.display()
+            ),
+            ResourceAction::Unknown,
+        ),
+    };
+    vec![ResourcePlan::new(
+        ResourceId::new("firewall", "linux"),
+        current,
+        "not declared",
+        action,
+    )]
+}
+
+/// What status says about a firewall on record that no config declares.
+const RECORDED_WITHOUT_CONFIG: &str = "applied by an earlier run and kept on record, but no [bootstrap.linux.firewall] declares it; declare it again to see its rules, or set state = \"absent\" to remove it";
+
 /// Refuse a declaration that could lock out the SSH session running mise.
 pub fn validate_request(request: &FirewallRequest) -> Result<()> {
     request.validate_safety()
@@ -267,6 +303,7 @@ pub fn inspect_request(request: &mut FirewallRequest) -> Result<()> {
             current_rules: None,
             preview: None,
             unit: None,
+            undeclared_rules: vec![],
         });
         return Ok(());
     }
@@ -280,6 +317,7 @@ pub fn inspect_request(request: &mut FirewallRequest) -> Result<()> {
             current_rules: None,
             preview: None,
             unit: None,
+            undeclared_rules: vec![],
         });
         return Ok(());
     }
@@ -308,6 +346,7 @@ pub fn inspect_request(request: &mut FirewallRequest) -> Result<()> {
                 current_rules: None,
                 preview: None,
                 unit: None,
+                undeclared_rules: vec![],
             });
             return Ok(());
         }
@@ -592,6 +631,71 @@ impl FirewallRequest {
                 action,
             ));
         }
+        // A rule removed from the config stays on record, and in force while
+        // the firewall is enabled, until it is removed explicitly, so it is
+        // listed even though no config names it.
+        let removes_undeclared = self.exclusive || self.state == FirewallState::Absent;
+        let desired = |rule: &FirewallRule| match self.state {
+            // Disabling only drops rules from the record or keeps them there;
+            // removing one takes an enabled apply.
+            FirewallState::Disabled if !removes_undeclared => format!(
+                "kept on record, not enforced while the firewall is disabled; once it is enabled again, remove it with name = \"{}\" and state = \"absent\", or set exclusive = true",
+                rule.name
+            ),
+            _ if !removes_undeclared => format!(
+                "kept because the firewall is not exclusive; remove it with name = \"{}\" and state = \"absent\", or set exclusive = true",
+                rule.name
+            ),
+            // A disabled exclusive firewall only drops the rule from mise's
+            // record: disabling UFW keeps its rules, and the other backends
+            // already removed mise's rules when they were disabled.
+            FirewallState::Disabled if backend == FirewallBackend::Ufw => {
+                "dropped from mise's record; disabled UFW keeps it in its own rules".to_string()
+            }
+            FirewallState::Disabled => {
+                "dropped from mise's record; the disabled firewall does not enforce it".to_string()
+            }
+            FirewallState::Enabled | FirewallState::Absent => "absent".to_string(),
+        };
+        for rule in inspection
+            .map(|inspection| inspection.undeclared_rules.as_slice())
+            .unwrap_or_default()
+        {
+            // The rule comes from the record, so an apply acts on it even
+            // when the live firewall cannot be checked against the record:
+            // an enabled apply applies it again, and any apply that removes
+            // undeclared rules removes it. A disabled apply leaves it alone.
+            // An inspection that failed leaves it unknown, like the firewall,
+            // and one that found the whole policy in force verified it too.
+            let failed = inspection.is_some_and(|inspection| inspection.reason.is_some());
+            let converged = inspection.is_some_and(|inspection| inspection.exact);
+            let action = if failed {
+                ResourceAction::Unknown
+            } else if removes_undeclared {
+                ResourceAction::Remove
+            } else if unknown_rule_state.is_some()
+                && self.state == FirewallState::Enabled
+                && !converged
+            {
+                ResourceAction::Update
+            } else {
+                ResourceAction::Noop
+            };
+            let current = match unknown_rule_state {
+                Some(reason) => format!(
+                    "{}; not declared, live state unknown: {reason}",
+                    rule.describe()
+                ),
+                None if removes_undeclared => format!("{}; not declared", rule.describe()),
+                None => format!("{}; not declared, kept on record", rule.describe()),
+            };
+            plans.push(ResourcePlan::new(
+                ResourceId::new("firewall-rule", &rule.name),
+                current,
+                desired(rule),
+                action,
+            ));
+        }
         plans
     }
 }
@@ -746,7 +850,24 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
 }
 
 fn inspect_privileged(request: &FirewallRequest) -> FirewallInspection {
-    let state = read_state().ok().flatten();
+    // a record that cannot be read leaves both the firewall and the rules it
+    // keeps unknown, so an apply refuses before it changes anything
+    let state = match read_state() {
+        Ok(state) => state,
+        Err(error) => {
+            return FirewallInspection {
+                backend: None,
+                managed: true,
+                exact: false,
+                active: false,
+                reason: Some(format!("{error:#}")),
+                current_rules: None,
+                preview: None,
+                unit: None,
+                undeclared_rules: vec![],
+            };
+        }
+    };
     let backend = match resolve_backend(request.backend, state.as_ref()) {
         Ok(backend) => backend,
         Err(error) => {
@@ -759,6 +880,7 @@ fn inspect_privileged(request: &FirewallRequest) -> FirewallInspection {
                 current_rules: None,
                 preview: None,
                 unit: None,
+                undeclared_rules: undeclared_rules(request, state.as_ref()),
             };
         }
     };
@@ -772,6 +894,7 @@ fn inspect_privileged(request: &FirewallRequest) -> FirewallInspection {
             current_rules: None,
             preview: None,
             unit: None,
+            undeclared_rules: undeclared_rules(request, state.as_ref()),
         };
     }
     let effective = effective_request(request, state.as_ref());
@@ -785,6 +908,7 @@ fn inspect_privileged(request: &FirewallRequest) -> FirewallInspection {
             current_rules: None,
             preview: None,
             unit: None,
+            undeclared_rules: undeclared_rules(request, state.as_ref()),
         };
     }
     let expected_digest = request_digest(&effective, backend).unwrap_or_default();
@@ -869,7 +993,35 @@ fn inspect_privileged(request: &FirewallRequest) -> FirewallInspection {
                 .as_ref(),
         )),
         unit,
+        undeclared_rules: undeclared_rules(request, state.as_ref()),
     }
+}
+
+/// The rules on record that the request does not name. Without `exclusive`
+/// an apply keeps them; with it, or with `state = "absent"`, it removes them.
+fn undeclared_rules(
+    request: &FirewallRequest,
+    state: Option<&FirewallStateFile>,
+) -> Vec<FirewallRule> {
+    let declared = request
+        .rules
+        .iter()
+        .map(|rule| rule.name.as_str())
+        .collect::<HashSet<_>>();
+    state
+        .map(|state| {
+            state
+                .request
+                .rules
+                .iter()
+                .filter(|rule| {
+                    rule.state == FirewallRuleState::Present
+                        && !declared.contains(rule.name.as_str())
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn apply_privileged(request: &FirewallRequest) -> Result<()> {
@@ -3489,13 +3641,19 @@ fn ensure_firewalld_running() -> Result<PathBuf> {
 }
 
 fn read_state() -> Result<Option<FirewallStateFile>> {
-    let path = Path::new(STATE_PATH);
-    if !path.exists() {
+    read_state_at(Path::new(STATE_PATH))
+}
+
+fn read_state_at(path: &Path) -> Result<Option<FirewallStateFile>> {
+    let context = || format!("cannot read mise's firewall record {}", path.display());
+    if !path.try_exists().wrap_err_with(context)? {
         return Ok(None);
     }
     let mut body = vec![];
-    fs::File::open(path)?.read_to_end(&mut body)?;
-    Ok(Some(serde_json::from_slice(&body)?))
+    fs::File::open(path)
+        .and_then(|mut file| file.read_to_end(&mut body))
+        .wrap_err_with(context)?;
+    Ok(Some(serde_json::from_slice(&body).wrap_err_with(context)?))
 }
 
 fn write_state(state: &FirewallStateFile) -> Result<()> {
@@ -4922,6 +5080,7 @@ render
             current_rules: None,
             preview: None,
             unit,
+            undeclared_rules: vec![],
         };
         request.inspection = Some(inspection(Some(BootUnitState {
             name: NFT_UNIT.to_string(),
@@ -4949,6 +5108,7 @@ render
                 active: "inactive".to_string(),
                 enabled: "enabled".to_string(),
             }),
+            undeclared_rules: vec![],
         });
         let plan = &request.plans()[0];
         assert_eq!(
@@ -5308,6 +5468,7 @@ render
             current_rules: Some(vec![]),
             preview: None,
             unit: None,
+            undeclared_rules: vec![],
         });
         let plans = request.plans();
         assert!(plans.iter().all(|plan| plan.action == ResourceAction::Noop));
@@ -5327,6 +5488,7 @@ render
             current_rules: None,
             preview: None,
             unit: None,
+            undeclared_rules: vec![],
         });
 
         let plans = request.plans();
@@ -5348,6 +5510,7 @@ render
             current_rules: None,
             preview: None,
             unit: None,
+            undeclared_rules: vec![],
         });
 
         let plans = request.plans();
@@ -5372,6 +5535,7 @@ render
             current_rules: Some(current_rules),
             preview: None,
             unit: None,
+            undeclared_rules: vec![],
         });
 
         let plans = request.plans();
@@ -5485,6 +5649,233 @@ render
         ]));
     }
 
+    fn inspected(request: &mut FirewallRequest, undeclared: Vec<FirewallRule>) {
+        request.inspection = Some(FirewallInspection {
+            backend: Some(FirewallBackend::Nftables),
+            managed: true,
+            exact: true,
+            active: true,
+            reason: None,
+            current_rules: Some(request.rules.clone()),
+            preview: None,
+            unit: None,
+            undeclared_rules: undeclared,
+        });
+    }
+
+    fn tailscale_rule() -> FirewallRule {
+        FirewallRule {
+            name: "tailscale".to_string(),
+            state: FirewallRuleState::Present,
+            direction: FirewallDirection::Incoming,
+            action: FirewallAction::Allow,
+            port: Some(FirewallPort {
+                start: 41641,
+                end: 41641,
+            }),
+            protocol: Some(FirewallProtocol::Udp),
+            source: None,
+            destination: None,
+            interface: None,
+        }
+    }
+
+    #[test]
+    fn undeclared_rules_are_the_recorded_ones_the_config_no_longer_names() {
+        let mut recorded = request_with_ssh(None);
+        recorded.rules.push(tailscale_rule());
+        let mut gone = tailscale_rule();
+        gone.name = "old".to_string();
+        gone.state = FirewallRuleState::Absent;
+        recorded.rules.push(gone);
+        let state = FirewallStateFile {
+            backend: FirewallBackend::Nftables,
+            digest: "abc".to_string(),
+            live_fingerprint: None,
+            request: recorded,
+        };
+        let declared = request_with_ssh(None);
+        let names = undeclared_rules(&declared, Some(&state))
+            .into_iter()
+            .map(|rule| rule.name)
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["tailscale"]);
+        assert!(undeclared_rules(&declared, None).is_empty());
+    }
+
+    #[test]
+    fn status_lists_rules_kept_on_record_that_the_config_no_longer_declares() {
+        let mut request = request_with_ssh(None);
+        inspected(&mut request, vec![tailscale_rule()]);
+        let plans = request.plans();
+        let kept = plans
+            .iter()
+            .find(|plan| plan.id == ResourceId::new("firewall-rule", "tailscale"))
+            .expect("the undeclared rule is listed");
+        assert_eq!(kept.action, ResourceAction::Noop);
+        assert_eq!(
+            kept.current,
+            "incoming allow udp port 41641; not declared, kept on record"
+        );
+        assert!(kept.desired.contains("not exclusive"), "{}", kept.desired);
+        assert!(
+            kept.desired
+                .contains("name = \"tailscale\" and state = \"absent\""),
+            "{}",
+            kept.desired
+        );
+        assert!(
+            kept.desired.contains("exclusive = true"),
+            "{}",
+            kept.desired
+        );
+    }
+
+    #[test]
+    fn exclusive_status_shows_undeclared_rules_being_removed() {
+        let mut request = request_with_ssh(None);
+        request.exclusive = true;
+        inspected(&mut request, vec![tailscale_rule()]);
+        let plans = request.plans();
+        let removed = plans
+            .iter()
+            .find(|plan| plan.id == ResourceId::new("firewall-rule", "tailscale"))
+            .expect("the undeclared rule is listed");
+        assert_eq!(removed.action, ResourceAction::Remove);
+        assert_eq!(removed.desired, "absent");
+    }
+
+    #[test]
+    fn disabled_exclusive_status_says_undeclared_rules_are_only_forgotten() {
+        for (backend, desired) in [
+            (
+                FirewallBackend::Ufw,
+                "dropped from mise's record; disabled UFW keeps it in its own rules",
+            ),
+            (
+                FirewallBackend::Nftables,
+                "dropped from mise's record; the disabled firewall does not enforce it",
+            ),
+        ] {
+            let mut request = request_with_ssh(None);
+            request.exclusive = true;
+            request.state = FirewallState::Disabled;
+            inspected(&mut request, vec![tailscale_rule()]);
+            request.inspection.as_mut().unwrap().backend = Some(backend);
+            let plans = request.plans();
+            let row = plans
+                .iter()
+                .find(|plan| plan.id == ResourceId::new("firewall-rule", "tailscale"))
+                .unwrap();
+            assert_eq!(row.action, ResourceAction::Remove);
+            assert_eq!(row.desired, desired);
+        }
+    }
+
+    /// A kept rule the live firewall cannot be checked against is applied
+    /// again, so it must not turn a fixable plan into an unknown one.
+    #[test]
+    fn a_record_that_cannot_be_checked_is_unknown_not_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("bootstrap").join("firewall.json");
+        assert!(recorded_without_config_plans_at(&state).is_empty());
+        fs::create_dir(state.parent().unwrap()).unwrap();
+        fs::write(&state, "{}").unwrap();
+        let plans = recorded_without_config_plans_at(&state);
+        assert_eq!(plans[0].action, ResourceAction::Noop);
+        // a directory the caller cannot enter, as a non-root status sees a
+        // record root wrote with umask 077; root can enter it anyway
+        let parent = state.parent().unwrap();
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o000)).unwrap();
+        let blocked = state.try_exists().is_err();
+        let plans = recorded_without_config_plans_at(&state);
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o755)).unwrap();
+        if blocked {
+            assert_eq!(plans[0].action, ResourceAction::Unknown);
+            assert!(
+                plans[0].current.contains("run status as root"),
+                "{}",
+                plans[0].current
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreadable_record_is_an_error_not_no_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("firewall.json");
+        assert!(read_state_at(&path).unwrap().is_none());
+        fs::write(&path, "{ not json").unwrap();
+        let error = read_state_at(&path).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("cannot read mise's firewall record"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn a_failed_inspection_makes_the_firewall_unknown() {
+        let mut request = request_with_ssh(None);
+        request.inspection = Some(FirewallInspection {
+            backend: None,
+            managed: true,
+            exact: false,
+            active: false,
+            reason: Some("cannot read mise's firewall record".to_string()),
+            current_rules: None,
+            preview: None,
+            unit: None,
+            undeclared_rules: vec![],
+        });
+        let plans = request.plans();
+        assert_eq!(plans[0].action, ResourceAction::Unknown);
+        assert!(firewall_change_is_unsafe(&plans));
+    }
+
+    #[test]
+    fn unverified_kept_rules_stay_actionable() {
+        let mut request = request_with_ssh(None);
+        request.rules.clear();
+        inspected(&mut request, vec![tailscale_rule()]);
+        let inspection = request.inspection.as_mut().unwrap();
+        inspection.exact = false;
+        inspection.current_rules = None;
+        let plans = request.plans();
+        assert!(
+            plans
+                .iter()
+                .all(|plan| plan.action != ResourceAction::Unknown),
+            "{plans:?}"
+        );
+        assert_eq!(plans[1].action, ResourceAction::Update);
+        // a disabled apply leaves a kept rule alone
+        request.state = FirewallState::Disabled;
+        let row = request.plans().remove(1);
+        assert_eq!(row.action, ResourceAction::Noop);
+        assert!(
+            row.desired.starts_with("kept on record, not enforced"),
+            "{}",
+            row.desired
+        );
+        request.state = FirewallState::Enabled;
+        // a firewall found in force verified the kept rule with it
+        request.inspection.as_mut().unwrap().exact = true;
+        assert_eq!(request.plans()[1].action, ResourceAction::Noop);
+        request.inspection.as_mut().unwrap().exact = false;
+        // an inspection that failed shows the kept rule, as unknown
+        request.inspection.as_mut().unwrap().reason = Some("backend unavailable".to_string());
+        let row = request.plans().remove(1);
+        assert_eq!(row.action, ResourceAction::Unknown);
+        assert!(
+            row.current.contains("backend unavailable"),
+            "{}",
+            row.current
+        );
+        request.inspection.as_mut().unwrap().reason = None;
+        request.exclusive = true;
+        assert_eq!(request.plans()[1].action, ResourceAction::Remove);
+    }
+
     #[test]
     fn dry_run_preview_comes_from_the_elevated_inspection() {
         // A non-root dry run cannot read the 0600 state file, so the preview
@@ -5504,6 +5895,7 @@ render
             current_rules: None,
             preview: Some(preview.clone()),
             unit: None,
+            undeclared_rules: vec![],
         });
         assert_eq!(preview_commands(&request).unwrap(), preview.as_slice());
         apply(&request, true, true).unwrap();

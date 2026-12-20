@@ -274,6 +274,22 @@ other's. The rule's place can still change: see the next list.
   not declare. With UFW it runs `ufw reset`, which also deletes rules that mise
   did not create.
 
+A rule that mise keeps on record but no config declares any more stays in
+force while the firewall is enabled, so `status` and `plan` list it with
+`not declared, kept on record` and the two ways to remove it. They list it with
+`state = "disabled"` too, although the firewall does not enforce it then. With
+`exclusive = true` they list it as a rule the next apply removes; a disabled
+firewall only drops it from the record, and disabled UFW keeps it among its
+own rules.
+
+Removing the whole `[bootstrap.linux.firewall]` section also keeps the
+firewall, but leaves mise nothing to compare it with, so status cannot list
+its rules. It says that an earlier run applied a firewall that no config
+declares; declare the section again to see the rules, or set
+`state = "absent"` in it to remove them. If status cannot look for that record,
+for example because root wrote it into a directory other users cannot enter,
+it reports the firewall as unknown; run status as root to check.
+
 Status shows `coexisting` or `exclusive` for the last choice. Disabling or
 deleting the firewall, removing a rule, and exclusive mode are flagged as
 destructive changes in the confirmation prompt. `--yes` and non-interactive
