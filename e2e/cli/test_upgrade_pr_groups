@@ -141,6 +141,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 pull = PULLS[int(body["variables"]["id"].removeprefix("PR_")) - 1]
                 pull["auto_merge"] = {"merge_method": body["variables"]["method"].lower()}
                 return self.send(200, {"data": {"enablePullRequestAutoMerge": {"clientMutationId": None}}})
+            if "disablePullRequestAutoMerge" in body["query"]:
+                pull = PULLS[int(body["variables"]["id"].removeprefix("PR_")) - 1]
+                pull["auto_merge"] = None
+                return self.send(200, {"data": {"disablePullRequestAutoMerge": {"clientMutationId": None}}})
             if "mergePullRequest" in body["query"]:
                 pull = PULLS[int(body["variables"]["id"].removeprefix("PR_")) - 1]
                 pull["state"] = "closed"
@@ -148,7 +152,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if "pullRequest(number" in body["query"]:
                 return self.send(200, {"data": {"repository": {"pullRequest": {
                     "mergeStateStatus": "CLEAN" if clean else "BLOCKED",
-                    "headRefOid": "0123abc",
                 }}}})
             # Squash is off, so the first method mise may use is a merge commit.
             return self.send(200, {"data": {"repository": {
@@ -666,7 +669,7 @@ git push -q -f "$REMOTE" HEAD:main
 touch "$REMOTE/../../clean"
 AUTOMERGE_RUN=1 mise upgrade --pr --group rebar >../clean.out 2>&1
 assert_contains "cat ../clean.out" "merged pull request"
-assert_contains "grep mergePullRequest \"$API_LOG\"" '"head": "0123abc"'
+assert_contains "grep mergePullRequest \"$API_LOG\"" "\"head\": \"$(git -C "$REMOTE" rev-parse mise/upgrade-rebar)\""
 assert_contains "grep mergePullRequest \"$API_LOG\"" '"method": "MERGE"'
 
 # Turning automerge on later reaches a pull request that stays open with
@@ -685,9 +688,10 @@ assert_contains "echo '$out'" "stays open"
 assert "grep -c enablePullRequestAutoMerge \"$API_LOG\"" "$((enabled + 1))"
 
 # A checkout ahead of the base puts its own commits in the pull request,
-# which is then left for review.
+# which is then left for review: the auto-merge turned on above goes off.
 echo work >work.txt
 git add work.txt
 git commit -qm "local work"
 AUTOMERGE_RUN=5 mise upgrade --pr --group rebar >../ahead.out 2>&1
 assert_contains "cat ../ahead.out" "left for review"
+assert_contains "cat ../ahead.out" "turned off auto-merge for pull request #13"

@@ -1169,7 +1169,7 @@ where
                         .await?
                         .filter(PullRequest::is_mise)
                 {
-                    auto_merge(repo, &pull).await;
+                    auto_merge(repo, &pull, tip).await;
                 }
             }
             let pull = match close {
@@ -1442,25 +1442,29 @@ where
         .open_or_update(&target.branch, &target.base, &title, &body, opts.rebase)
         .await?;
     if opts.automerge {
-        auto_merge(repo, &pull).await;
+        auto_merge(repo, &pull, &commit).await;
     }
     Ok(Some(pull))
 }
 
-/// Turns on auto-merge for `pull` when it is mise's and carries only mise's
-/// commit. Someone else's pull request on the branch is theirs to merge, and
-/// more commits mean the checkout it was made in was ahead of the base: those
-/// commits are for review.
-async fn auto_merge(repo: &GithubRepo, pull: &PullRequest) {
+/// Turns on auto-merge for `pull`, at `head`, the commit mise pushed or
+/// checked, when it is mise's and carries only mise's commit. Someone else's
+/// pull request on the branch is theirs to merge, and more commits mean the
+/// checkout it was made in was ahead of the base: those commits are for
+/// review, so auto-merge an earlier run turned on is turned off.
+async fn auto_merge(repo: &GithubRepo, pull: &PullRequest, head: &str) {
     if !pull.is_mise() {
         return;
     }
     match repo.commit_count(pull.number).await {
-        Ok(1) => repo.enable_auto_merge(pull).await,
-        Ok(_) => info!(
-            "pull request #{} has commits besides mise's, so it is left for review rather than merged automatically",
-            pull.number
-        ),
+        Ok(1) => repo.enable_auto_merge(pull, head).await,
+        Ok(_) => {
+            info!(
+                "pull request #{} has commits besides mise's, so it is left for review rather than merged automatically",
+                pull.number
+            );
+            repo.disable_auto_merge(pull).await;
+        }
         Err(err) => warn!(
             "could not turn on auto-merge for pull request #{}: {err:#}",
             pull.number
@@ -2055,6 +2059,11 @@ struct PullRequest {
 }
 
 impl PullRequest {
+    /// Whether auto-merge is on.
+    fn merges_automatically(&self) -> bool {
+        self.auto_merge.as_ref().is_some_and(|a| !a.is_null())
+    }
+
     /// Whether mise wrote this pull request's description.
     fn is_mise(&self) -> bool {
         self.body
@@ -2346,8 +2355,8 @@ impl GithubRepo {
     /// GitHub refuses auto-merge for a pull request that can already merge,
     /// such as one in a repository whose branch protection requires no
     /// checks. mise merges that one itself, as auto-merge would have.
-    async fn enable_auto_merge(&self, pull: &PullRequest) {
-        if pull.auto_merge.as_ref().is_some_and(|a| !a.is_null()) {
+    async fn enable_auto_merge(&self, pull: &PullRequest, head: &str) {
+        if pull.merges_automatically() {
             debug!("pull request #{} already merges automatically", pull.number);
             return;
         }
@@ -2370,8 +2379,8 @@ impl GithubRepo {
         };
         let enabled = self
             .graphql(
-                "mutation($id: ID!, $method: PullRequestMergeMethod!) { enablePullRequestAutoMerge(input: { pullRequestId: $id, mergeMethod: $method }) { clientMutationId } }",
-                json!({ "id": id, "method": method.0 }),
+                "mutation($id: ID!, $method: PullRequestMergeMethod!, $head: GitObjectID!) { enablePullRequestAutoMerge(input: { pullRequestId: $id, mergeMethod: $method, expectedHeadOid: $head }) { clientMutationId } }",
+                json!({ "id": id, "method": method.0, "head": head }),
             )
             .await;
         let Err(err) = enabled else {
@@ -2381,7 +2390,7 @@ impl GithubRepo {
             );
             return;
         };
-        match self.merge_if_clean(pull.number, id, method.0).await {
+        match self.merge_if_clean(pull.number, id, method.0, head).await {
             Ok(true) => info!(
                 "merged pull request #{} ({}): nothing branch protection requires was left",
                 pull.number, method.1
@@ -2397,30 +2406,60 @@ impl GithubRepo {
         }
     }
 
-    /// Merges pull request `number` when GitHub calls it `CLEAN`: mergeable,
-    /// with everything branch protection requires done. Returns whether it
-    /// merged.
-    async fn merge_if_clean(&self, number: u64, id: &str, method: &str) -> Result<bool> {
+    /// Merges pull request `number` at `head` when GitHub calls it `CLEAN`:
+    /// mergeable, with everything branch protection requires done. Returns
+    /// whether it merged.
+    async fn merge_if_clean(
+        &self,
+        number: u64,
+        id: &str,
+        method: &str,
+        head: &str,
+    ) -> Result<bool> {
         let data = self
             .graphql(
-                "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { mergeStateStatus headRefOid } } }",
+                "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { mergeStateStatus } } }",
                 json!({ "owner": self.owner, "name": self.name, "number": number }),
             )
             .await?;
-        let pull = &data["repository"]["pullRequest"];
-        if pull["mergeStateStatus"] != "CLEAN" {
+        if data["repository"]["pullRequest"]["mergeStateStatus"] != "CLEAN" {
             return Ok(false);
         }
-        let head = pull["headRefOid"]
-            .as_str()
-            .ok_or_else(|| eyre!("GitHub named no head commit"))?;
-        // Only the commit GitHub judged: a push since then is not merged.
+        // GitHub refuses it when the branch has moved past `head`.
         self.graphql(
             "mutation($id: ID!, $method: PullRequestMergeMethod!, $head: GitObjectID!) { mergePullRequest(input: { pullRequestId: $id, mergeMethod: $method, expectedHeadOid: $head }) { clientMutationId } }",
             json!({ "id": id, "method": method, "head": head }),
         )
         .await?;
         Ok(true)
+    }
+
+    /// Turns off auto-merge for `pull`, if it is on. Only warns when it
+    /// cannot.
+    async fn disable_auto_merge(&self, pull: &PullRequest) {
+        if !pull.merges_automatically() {
+            return;
+        }
+        let Some(id) = pull.node_id.as_deref() else {
+            warn!(
+                "could not turn off auto-merge for pull request #{}: GitHub named no node id for it",
+                pull.number
+            );
+            return;
+        };
+        match self
+            .graphql(
+                "mutation($id: ID!) { disablePullRequestAutoMerge(input: { pullRequestId: $id }) { clientMutationId } }",
+                json!({ "id": id }),
+            )
+            .await
+        {
+            Ok(_) => info!("turned off auto-merge for pull request #{}", pull.number),
+            Err(err) => warn!(
+                "could not turn off auto-merge for pull request #{}: {err:#}",
+                pull.number
+            ),
+        }
     }
 
     /// The first of squash, merge commit and rebase that the repository
