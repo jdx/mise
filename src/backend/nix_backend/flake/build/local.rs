@@ -4,7 +4,9 @@ use super::super::super::{gc, roots};
 use super::{Local, output, runtime};
 use eyre::{Result, WrapErr, ensure, eyre};
 use mise_pkg::nix::{Client, Report};
-use mise_pkg_nix_build::{LocalBuildReceipt, ResolvedInstallable, SandboxCheck, check_sandbox};
+use mise_pkg_nix_build::{
+    BuildDirs, LocalBuildReceipt, PlanOptions, ResolvedInstallable, SandboxCheck, check_sandbox,
+};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -130,8 +132,8 @@ impl Local<'_> {
                     self.snapshot,
                     (closure, "out"),
                     client,
-                    &store,
-                    &builds,
+                    BuildDirs::new(&store, &builds),
+                    PlanOptions::new(),
                     (&prefix, &prefix),
                 )?
                 .relocation);
@@ -154,13 +156,20 @@ impl Local<'_> {
             .ok_or_else(|| eyre!("invalid output path"))?;
         let recorded = self
             .snapshot
-            .plan_recorded((closure, "out"), client, &store, &builds, |key| {
-                if key == missing {
-                    return Err(io::ErrorKind::NotFound.into());
-                }
-                // Even a dependency 404 must stop planning.
-                fetch(key).map_err(io::Error::other)
-            })
+            .plan_recorded(
+                closure,
+                "out",
+                client,
+                BuildDirs::new(&store, &builds),
+                PlanOptions::new(),
+                |key| {
+                    if key == missing {
+                        return Err(io::ErrorKind::NotFound.into());
+                    }
+                    // Even a dependency 404 must stop planning.
+                    fetch(key).map_err(io::Error::other)
+                },
+            )
             .wrap_err("planning a local build with signed dependencies")?;
         ensure!(
             recorded.plan().builds() == [closure.drv_path.as_str()]
