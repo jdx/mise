@@ -2242,14 +2242,14 @@ struct OwnCommit {
 /// Whether a commit with `message` by `author` (an email) is a fixup for
 /// `branch`: its trailers name the branch, or `authors` lists its author.
 fn is_fixup(message: &str, author: &str, branch: &str, authors: &[String]) -> bool {
-    let trailer = format!("{FIXUP_TRAILER}: {branch}");
-    trailer_block(message)
-        .into_iter()
-        .any(|line| line == trailer)
-        || authors
-            .iter()
-            .map(|listed| listed.trim())
-            .any(|listed| !listed.is_empty() && listed.eq_ignore_ascii_case(author.trim()))
+    trailer_block(message).into_iter().any(|line| {
+        line.split_once(':').is_some_and(|(key, value)| {
+            key.eq_ignore_ascii_case(FIXUP_TRAILER) && value.trim() == branch
+        })
+    }) || authors
+        .iter()
+        .map(|listed| listed.trim())
+        .any(|listed| !listed.is_empty() && listed.eq_ignore_ascii_case(author.trim()))
 }
 
 /// Whether `message` carries the trailers mise writes for `branch` and `tree`.
@@ -3858,6 +3858,8 @@ mod tests {
         let authors = vec!["Fixer[bot]@Users.noreply.github.com".to_string()];
         let marked = "Relock\n\nMise-Upgrade-Fixup: mise/upgrade-cargo\n";
         assert!(is_fixup(marked, "dev@example.com", branch, &[]));
+        let case_and_space = "Relock\n\nmise-upgrade-fixup:   mise/upgrade-cargo\n";
+        assert!(is_fixup(case_and_space, "dev@example.com", branch, &[]));
         let with_other_trailer = "Relock\n\nMise-Upgrade-Fixup: mise/upgrade-cargo\nSigned-off-by: Bot <bot@example.com>\n";
         assert!(is_fixup(with_other_trailer, "dev@example.com", branch, &[]));
         let with_empty_trailer = "Relock\n\nMise-Upgrade-Fixup: mise/upgrade-cargo\nRefs:\n";
