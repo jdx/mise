@@ -1203,6 +1203,19 @@ where
                 // and the tip's trailers don't show who pushed it. The next
                 // run that pushes mise's commit turns it on.
             }
+            if !close
+                && fixups > 0
+                && let Some(pull) = repo
+                    .open_pull(&target.branch, &target.base)
+                    .await?
+                    .filter(|pull| pull.is_mise() && pull.merges_automatically())
+            {
+                info!(
+                    "pull request #{} has fixup commits, so it is left for review rather than merged automatically",
+                    pull.number
+                );
+                repo.disable_auto_merge(&pull).await?;
+            }
             // A rebase closes only the pull request whose box was ticked.
             let pull = match close {
                 true => repo
@@ -1495,9 +1508,7 @@ where
                 "pull request #{} has fixup commits, so it is left for review rather than merged automatically",
                 pull.number
             );
-            if let Err(err) = repo.disable_auto_merge(&pull).await {
-                warn!("{err:#}");
-            }
+            repo.disable_auto_merge(&pull).await?;
         }
         // It publishes the update only while the fixups left mise's files as
         // they were: a group could otherwise retire another pull request for
