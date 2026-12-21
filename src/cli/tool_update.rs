@@ -545,27 +545,32 @@ pub(crate) async fn update_before_launch(config: &Arc<Config>, ts: &Toolset, bin
 mod without_cd_tests {
     use super::{value_shorts, without_cd_with};
 
-    fn run(args: &[&str]) -> Vec<String> {
-        without_cd_with(args.iter().map(|s| s.to_string()), &value_shorts())
+    fn run(args: &[&str], shorts: &[char]) -> Vec<String> {
+        without_cd_with(args.iter().map(|s| s.to_string()), shorts)
     }
 
     #[test]
     fn strips_cd_from_short_bundles() {
-        assert_eq!(run(&["-gCproj", "tool"]), ["-g", "tool"]);
-        assert_eq!(run(&["-gC", "proj", "tool"]), ["-g", "tool"]);
-        assert_eq!(run(&["-bC", "proj", "-g"]), ["-b", "-g"]);
-        assert_eq!(run(&["-C", "proj", "-g"]), ["-g"]);
-        assert_eq!(run(&["-Cproj", "-g"]), ["-g"]);
-        assert_eq!(run(&["-g", "--", "-gCx"]), ["-g", "--", "-gCx"]);
+        let shorts = value_shorts();
+        assert_eq!(run(&["-gCproj", "tool"], &shorts), ["-g", "tool"]);
+        assert_eq!(run(&["-gC", "proj", "tool"], &shorts), ["-g", "tool"]);
+        assert_eq!(run(&["-bC", "proj", "-g"], &shorts), ["-b", "-g"]);
+        assert_eq!(run(&["-C", "proj", "-g"], &shorts), ["-g"]);
+        assert_eq!(run(&["-Cproj", "-g"], &shorts), ["-g"]);
+        assert_eq!(run(&["-g", "--", "-gCx"], &shorts), ["-g", "--", "-gCx"]);
     }
 
     #[test]
     fn keeps_values_and_positionals() {
+        let shorts = value_shorts();
         assert_eq!(
-            run(&["-E", "stagingCI", "tool"]),
+            run(&["-E", "stagingCI", "tool"], &shorts),
             ["-E", "stagingCI", "tool"]
         );
-        assert_eq!(run(&["-EstagingCI", "tool"]), ["-EstagingCI", "tool"]);
-        assert_eq!(run(&["tool@Cx", "-g"]), ["tool@Cx", "-g"]);
+        assert_eq!(
+            run(&["-EstagingCI", "tool"], &shorts),
+            ["-EstagingCI", "tool"]
+        );
+        assert_eq!(run(&["tool@Cx", "-g"], &shorts), ["tool@Cx", "-g"]);
     }
 }

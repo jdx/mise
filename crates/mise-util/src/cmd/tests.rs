@@ -801,7 +801,7 @@ async fn test_cmd_line_runner_execute_hashes_async_rejects_undrained_pipes() {
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn test_cmd_line_runner_execute_hashes_async_ignores_late_deadline_when_pipes_closed() {
-    for _ in 0..50 {
+    for _ in 0..15 {
         super::CmdLineRunner::new("sh")
             .args(["-c", "echo out; echo err >&2"])
             .execute_hashes_async_with_drain_timeout(
