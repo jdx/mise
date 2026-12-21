@@ -16,13 +16,22 @@ pub use mise_bootstrap::{
 ///
 /// `include_firewall = false` leaves the firewall out of the graph entirely,
 /// so a run that skips it never inspects it (which needs elevation).
+/// `include_host = false` leaves out `[bootstrap.settings.host]`, which a run
+/// that skips settings never reads.
 pub async fn plan(
     config: &Config,
     secrets: &super::secrets::SecretValues,
     include_firewall: bool,
+    include_host: bool,
     principals: super::managed_files::PlannedPrincipals,
 ) -> Result<BootstrapPlan> {
     let mut plan = BootstrapPlan::default();
+    // `[bootstrap.settings.host]` runs first. A value mise cannot read or set plans as unknown.
+    if include_host {
+        for status in super::host_settings::status(&super::host_settings::from_config(config)?) {
+            plan.insert(status.plan())?;
+        }
+    }
     let accounts = super::accounts::prepare_requests_from_config(config)?;
     let group_states = accounts
         .groups

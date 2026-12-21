@@ -14,7 +14,8 @@ description: "[experimental] Apply `[bootstrap.settings]` through bootstrap sett
 A bootstrap settings plugin reads and writes the settings of one program or
 desktop, such as a Linux distro's appearance settings. mise compares the
 values in `[bootstrap.settings.<plugin>]` with the values the plugin reports
-and asks it to write only the ones that differ.
+and asks it to write only the ones that differ. The built-in `git` and
+`host` sections work the same way and are not experimental.
 See <https://mise.jdx.dev/bootstrap/settings-plugins.html>
 
 ## Flags

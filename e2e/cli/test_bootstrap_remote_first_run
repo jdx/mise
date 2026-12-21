@@ -62,7 +62,10 @@ EOF
 cat >fakebin/sudo <<'EOF'
 #!/bin/sh
 printf 'sudo %s\n' "$*" >>"$SUDO_LOG"
-test -e "$HOME/sudo-ok"
+test -e "$HOME/sudo-ok" || exit 1
+case "$*" in
+"-n sh -c "*"exit 3"*mise-first-run*) exit 3 ;;
+esac
 EOF
 
 cat >fakebin/mktemp <<'EOF'
@@ -158,7 +161,10 @@ assert_succeed "mise bootstrap remote box --initial-user starter --yes"
 assert_contains "cat $HOME/.ssh/authorized_keys" "$key"
 assert "cat $HOME/after-handover" "applied by the inventory user"
 assert_contains "cat $ssh_log" "ControlMaster=no -o ControlPath=none"
-assert_not_contains "cat $sudo_log" "sh -c"
+# no first-run grant was written or removed (bootstrap's own cleanup may still
+# probe /etc/sudoers.d/mise-first-run through sudo when /etc/sudoers.d is 0750)
+assert_not_contains "cat $sudo_log" "visudo"
+assert_not_contains "cat $sudo_log" "rm -f"
 # accounts and keys as the initial account, then the whole bootstrap as the user
 assert_contains "grep starter@box.test $ssh_log" "bootstrap accounts apply --except-user starter --yes"
 assert_contains "grep starter@box.test $ssh_log" "bootstrap ssh apply --authorized-keys --except-user starter --yes"

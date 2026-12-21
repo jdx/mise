@@ -86,6 +86,7 @@ pub mod history;
 pub mod hooks;
 pub mod host;
 pub mod host_context;
+pub mod host_settings;
 pub mod last_applied;
 pub mod launchd;
 pub mod launchd_daemons;
@@ -135,6 +136,8 @@ pub mod services_common;
 pub mod shell_activation;
 pub mod spotlight;
 pub mod ssh;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod subordinate_ids;
 pub use mise_ui::sudo;
 pub mod systemd;
 pub(crate) mod templating;

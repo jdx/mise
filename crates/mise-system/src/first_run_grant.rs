@@ -72,9 +72,13 @@ pub fn find(prompt: bool) -> Option<Found> {
     if !cfg!(unix) || std::env::var(IN_USE_ENV).is_ok_and(|value| value == "1") {
         return None;
     }
-    let content = match std::fs::symlink_metadata(PATH) {
+    find_at(PATH, prompt)
+}
+
+fn find_at(path: &str, prompt: bool) -> Option<Found> {
+    let content = match std::fs::symlink_metadata(path) {
         Ok(metadata) if !metadata.is_file() => return Some(Found::NotOurs),
-        Ok(_) => match read(prompt) {
+        Ok(_) => match read(path, prompt) {
             Ok(content) => content,
             Err(error) => return Some(Found::Unreadable(format!("{error:#}"))),
         },
@@ -83,15 +87,27 @@ pub fn find(prompt: bool) -> Option<Found> {
         // account lets it sudo without a password, so when sudo would ask
         // for one, no grant names it; otherwise look as root
         Err(error) if !mise_ui::sudo::elevates_without_prompt() => {
-            debug!("could not check for {PATH}: {error}");
+            debug!("could not check for {path}: {error}");
             return None;
         }
-        Err(_) => match inspect_as_root() {
-            Ok(Some(Some(content))) => content,
-            Ok(Some(None)) => return Some(Found::NotOurs),
-            Ok(None) => return None,
-            Err(error) => return Some(Found::Unreadable(format!("{error:#}"))),
-        },
+        Err(_) => return interpret_inspection(path, inspect_as_root(path)),
+    };
+    Some(match grantee(&content) {
+        Some(user) => Found::Leftover(user.to_string()),
+        None => Found::NotOurs,
+    })
+}
+
+fn interpret_inspection(path: &str, result: Result<Option<Option<String>>>) -> Option<Found> {
+    let content = match result {
+        Ok(Some(Some(content))) => content,
+        Ok(Some(None)) => return Some(Found::NotOurs),
+        Ok(None) => return None,
+        Err(error) if error.is::<mise_ui::sudo::PasswordRequired>() => {
+            debug!("could not check for {path}: {error}");
+            return None;
+        }
+        Err(error) => return Some(Found::Unreadable(format!("{error:#}"))),
     };
     Some(match grantee(&content) {
         Some(user) => Found::Leftover(user.to_string()),
@@ -103,33 +119,33 @@ pub fn find(prompt: bool) -> Option<Found> {
 /// file is, and otherwise prints the file.
 const INSPECT_SCRIPT: &str = r#"[ -e "$1" ] || [ -L "$1" ] || exit 3; { [ -f "$1" ] && [ ! -L "$1" ]; } || exit 4; cat -- "$1""#;
 
-/// What is at [`PATH`], looked at through sudo, which needs no password:
+/// What is at `path`, looked at through sudo, which needs no password:
 /// nothing, something other than a file (`Some(None)`), or a file's content.
-fn inspect_as_root() -> Result<Option<Option<String>>> {
-    let args = ["-c", INSPECT_SCRIPT, "sh", PATH].map(String::from);
-    let output = mise_ui::sudo::output("sh", &args, &[])?;
+fn inspect_as_root(path: &str) -> Result<Option<Option<String>>> {
+    let args = ["-c", INSPECT_SCRIPT, "sh", path].map(String::from);
+    let output = mise_ui::sudo::output_quietly("sh", &args, &[])?;
     match output.status.code() {
         Some(0) => Ok(Some(Some(String::from_utf8(output.stdout)?))),
         Some(3) => Ok(None),
         Some(4) => Ok(Some(None)),
         _ => eyre::bail!(
-            "sudo could not look at {PATH}: {}",
+            "sudo could not look at {path}: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ),
     }
 }
 
-fn read(prompt: bool) -> Result<String> {
-    if let Ok(content) = std::fs::read_to_string(PATH) {
+fn read(path: &str, prompt: bool) -> Result<String> {
+    if let Ok(content) = std::fs::read_to_string(path) {
         return Ok(content);
     }
     if !prompt && !mise_ui::sudo::elevates_without_prompt() {
         eyre::bail!("reading it needs sudo, which would ask for a password");
     }
-    let output = mise_ui::sudo::output("cat", &["--".to_string(), PATH.to_string()], &[])?;
+    let output = mise_ui::sudo::output("cat", &["--".to_string(), path.to_string()], &[])?;
     if !output.status.success() {
         eyre::bail!(
-            "sudo cat {PATH} failed: {}",
+            "sudo cat {path} failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
@@ -252,5 +268,30 @@ mod tests {
             assert!(!is_account_name(name), "{name}");
         }
         assert!(!is_account_name(&"a".repeat(33)));
+    }
+
+    #[test]
+    fn interpret_inspection_ignores_password_refusal() {
+        assert_eq!(
+            interpret_inspection(PATH, Err(mise_ui::sudo::PasswordRequired.into())),
+            None
+        );
+        assert_eq!(interpret_inspection(PATH, Ok(None)), None);
+        assert_eq!(
+            interpret_inspection(PATH, Ok(Some(None))),
+            Some(Found::NotOurs)
+        );
+        assert_eq!(
+            interpret_inspection(PATH, Ok(Some(Some(content("ops"))))),
+            Some(Found::Leftover("ops".to_string()))
+        );
+        assert_eq!(
+            interpret_inspection(PATH, Ok(Some(Some("ops ALL=(ALL) ALL\n".to_string())))),
+            Some(Found::NotOurs)
+        );
+        assert!(matches!(
+            interpret_inspection(PATH, Err(eyre::eyre!("boom"))),
+            Some(Found::Unreadable(msg)) if msg.contains("boom")
+        ));
     }
 }

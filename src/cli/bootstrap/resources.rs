@@ -927,11 +927,15 @@ impl BootstrapFirewallApply {
 impl BootstrapFirewallStatus {
     async fn run(self) -> Result<()> {
         let config = Config::get().await?;
-        let Some(request) = system::firewall::status_request_from_config(&config)? else {
+        // without a firewall section, a firewall still on record gets a row
+        let resources = match system::firewall::status_request_from_config(&config)? {
+            Some(request) => request.plans(),
+            None => system::firewall::recorded_without_config_plans(),
+        };
+        if resources.is_empty() {
             info!("no bootstrap firewall configured");
             return Ok(());
-        };
-        let resources = request.plans();
+        }
         let missing = resources
             .iter()
             .any(|resource| resource.action != system::resources::ResourceAction::Noop);

@@ -123,7 +123,7 @@ pub struct BootstrapTomlConfig {
         "description": "the name of an account on this machine"
     }))]
     pub tools: IndexMap<String, account_tools::AccountToolsTomlConfig>,
-    /// settings that mise bootstrap applies: the built-in git and macos, and each bootstrap settings plugin's, keyed by plugin name; which keys a plugin accepts is up to the plugin
+    /// settings that mise bootstrap applies: the built-in git, host and macos, and each bootstrap settings plugin's, keyed by plugin name; which keys a plugin accepts is up to the plugin
     // Raw tables: the plugin, not mise, knows their keys. mise flattens them to dotted keys.
     // `plugin_settings` labels only the plugins' entries experimental.
     #[serde(default)]
@@ -133,6 +133,7 @@ pub struct BootstrapTomlConfig {
 
 fn plugin_settings(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
     let macos = generator.subschema_for::<MacosSettingsTomlConfig>();
+    let host = generator.subschema_for::<HostSettingsTomlConfig>();
     // Each TOML level is one Git level: a section, then a name or a subsection, then a name.
     // Only a subsection may hold a dot, so a quoted "user.email" is not a section.
     let git_value = serde_json::json!({"$ref": "#/$defs/bootstrap_git_value"});
@@ -150,6 +151,7 @@ fn plugin_settings(generator: &mut schemars::SchemaGenerator) -> schemars::Schem
         "propertyNames": {"pattern": "^[A-Za-z0-9_.-]+$"},
         "properties": {
             "macos": macos,
+            "host": host,
             "git": {
                 "type": "object",
                 "description": "global Git configuration that `git config --global` writes, by section, such as user.email or url.\"git@github.com:\".insteadOf; `git` is built in, not a plugin",
@@ -172,6 +174,20 @@ fn plugin_settings(generator: &mut schemars::SchemaGenerator) -> schemars::Schem
             "description": plugin
         }
     })
+}
+
+/// the machine's hostname and timezone, which mise sets with sudo at the start of `mise bootstrap`; `host` is built in, not a plugin
+// Stays a raw table in `BootstrapTomlConfig::settings` so its strings can be rendered as Tera
+// templates against the declaring file's context; mise-system parses it into this type.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct HostSettingsTomlConfig {
+    /// the hostname, such as "elm" or "elm.example.com": set with hostnamectl on Linux, which also keeps the 127.0.1.1 line of /etc/hosts naming it, and as HostName and ComputerName with scutil on macOS, with its first label, such as "elm", as LocalHostName; a Tera template, so "{{ bootstrap.host.name }}" names a remote host after its inventory entry and leaves a local machine's hostname alone
+    #[schemars(length(min = 1))]
+    pub hostname: Option<String>,
+    /// the timezone, an IANA name such as "UTC" or "Europe/Berlin": set with timedatectl on Linux and systemsetup on macOS; a Tera template
+    #[schemars(length(min = 1))]
+    pub timezone: Option<String>,
 }
 
 /// `$defs/bootstrap_git_value`: the value of one Git key, under its section or subsection.

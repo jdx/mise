@@ -69,5 +69,8 @@ assert_not_contains "mise generate github-action --upgrade-pr" "SCHEDULE"
 assert_contains "mise generate github-action --upgrade-pr --daily-group 'cargo-*'" 'cron: "0 6 * * 0,2-6"'
 assert_contains "mise generate github-action --upgrade-pr --daily-group 'cargo-*'" "set -- --group 'cargo-*'"
 assert_contains "mise generate github-action --upgrade-pr --daily-group 'cargo-*'" 'SCHEDULE: ${{ github.event.schedule }}'
+# A list becomes one --group per glob, so the script has no line break in it.
+assert_contains "mise generate github-action --upgrade-pr --daily-group \"\$(printf 'tools,\ncargo-{a,b}')\"" "set -- --group tools --group 'cargo-{a,b}'"
+assert_fail_contains "mise generate github-action --upgrade-pr --daily-group ','" "names no group"
 assert_fail_contains "mise generate github-action --upgrade-pr --task test" "drop --deps and --task"
 assert_fail_contains "mise generate github-action --upgrade-pr --deps" "drop --deps and --task"

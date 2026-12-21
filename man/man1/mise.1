@@ -3039,9 +3039,9 @@ fi
 .SH "MISE BOOTSTRAP PLAN"
 Show what applying bootstrap resources would change
 
-Covers accounts, packages, files and directories, system and user services,
-the firewall, Compose projects, Git repositories, and macOS Spotlight
-indexing, in dependency order. Hooks are listed with the action `run`, since a command cannot be diffed;
+Covers the hostname and timezone, accounts, packages, files and
+directories, system and user services, the firewall, Compose projects, Git
+repositories, and macOS Spotlight indexing, in dependency order. Hooks are listed with the action `run`, since a command cannot be diffed;
 they do not count as changes for `\-\-detailed\-exitcode`. Dotfiles, shell
 activation, macOS defaults, LaunchAgents and LaunchDaemons, systemd user
 units, the login shell, tools, and the `bootstrap` task are not planned;
@@ -4088,7 +4088,8 @@ Print help
 A bootstrap settings plugin reads and writes the settings of one program or
 desktop, such as a Linux distro's appearance settings. mise compares the
 values in `[bootstrap.settings.<plugin>]` with the values the plugin reports
-and asks it to write only the ones that differ.
+and asks it to write only the ones that differ. The built\-in `git` and
+`host` sections work the same way and are not experimental.
 See https://mise.jdx.dev/bootstrap/settings\-plugins.html
 .PP
 \fBUsage:\fR mise bootstrap settings [OPTIONS] <COMMAND>
@@ -4224,13 +4225,14 @@ Print help
 .SH "MISE BOOTSTRAP STATUS"
 Show the state of every configured bootstrap part
 
-Lists secret inputs, packages, accounts, files and directories, services,
-the firewall, Compose projects, repositories, dotfiles, shell activation,
-macOS defaults, LaunchAgents and LaunchDaemons, systemd user units, the
-login shell, `[tools]`, and the system dependencies of those tools, without
-changing anything.
+Lists the hostname and timezone, secret inputs, packages, accounts, files
+and directories, services, the firewall, Compose projects, repositories,
+dotfiles, shell activation, macOS defaults, LaunchAgents and LaunchDaemons,
+systemd user units, the login shell, `[tools]`, and the system dependencies
+of those tools, without changing anything.
 Checking dotfiles can render trusted templates, which may run `exec()`.
-`[bootstrap.settings]` is not checked yet: use `mise bootstrap settings status`.
+The rest of `[bootstrap.settings]` is not checked yet: use
+`mise bootstrap settings status`.
 
 `\-\-missing` exits with status 1 if anything differs from the config; it
 still lists every entry.
@@ -7462,7 +7464,7 @@ The repository secret holding the token mise opens pull requests with [default: 
 GitHub starts no workflows for pull requests opened with the workflow's own GITHUB_TOKEN, so CI does not run on them. A GitHub App token or a fine\-grained personal access token with contents and pull request write access does start it.
 .TP
 \fB\-\-daily\-group\fR \fI<GLOB>\fR
-Also run the `[upgrade_prs]` groups whose names match this glob on the other days of the week (repeatable)
+Also run the `[upgrade_prs]` groups whose names match this glob, or a comma\-separated list of them, on the other days of the week (repeatable)
 .TP
 \fB\-h, \-\-help\fR
 Print help
@@ -13606,7 +13608,7 @@ With `[upgrade_prs]` in mise.toml, each group there gets a pull request of its o
 Needs a clean working tree and a GitHub token (see https://mise.jdx.dev/dev\-tools/github\-tokens.html). Experimental.
 .TP
 \fB\-\-group\fR \fI<GLOB>\fR
-With \-\-pr, run only the `[upgrade_prs]` groups whose names match this glob (repeatable)
+With \-\-pr, run only the `[upgrade_prs]` groups whose names match this glob, or a comma\-separated list of them (repeatable)
 .TP
 \fB\-\-json\fR
 With \-\-pr \-\-dry\-run, print the `[upgrade_prs]` groups' pull requests as JSON

@@ -132,6 +132,7 @@ pub(super) fn bootstrap_resource_is_skipped(
         "user" | "group" => BootstrapPart::Accounts,
         "repo" => BootstrapPart::Repos,
         "spotlight" => BootstrapPart::Defaults,
+        "host" => BootstrapPart::Settings,
         _ => return false,
     };
     skip.contains(&part)

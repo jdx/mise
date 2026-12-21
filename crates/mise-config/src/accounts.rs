@@ -52,6 +52,8 @@ pub struct GroupTomlConfig {
                 "comment": false,
                 "create_home": false,
                 "hidden": false,
+                "subuids": false,
+                "subgids": false,
                 "exclusive_groups": {"const": false},
                 "system": {"const": false},
                 "move_home": {"const": false}
@@ -124,6 +126,22 @@ pub struct UserTomlConfig {
     pub remove_home: bool,
     /// hide the user from the macOS login window and user lists (IsHidden); macOS only
     pub hidden: Option<bool>,
+    /// the user's only sub-UID range in /etc/subuid, for rootless containers; Linux only
+    pub subuids: Option<SubordinateIdRange>,
+    /// the user's only sub-GID range in /etc/subgid, for rootless containers; Linux only
+    pub subgids: Option<SubordinateIdRange>,
+}
+
+/// range of subordinate IDs: start through start + count - 1, ending at 4294967294 or below
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SubordinateIdRange {
+    /// first ID of the range
+    #[schemars(range(max = 4294967294u32))]
+    pub start: u32,
+    /// number of IDs in the range
+    #[schemars(range(min = 1, max = 4294967294u32))]
+    pub count: u32,
 }
 
 // `AccountState` lives in mise-bootstrap, which does not depend on schemars.
