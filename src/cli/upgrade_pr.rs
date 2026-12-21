@@ -1483,11 +1483,22 @@ where
     // Fixups stay while the update is the one mise's commit already makes,
     // and passed verification as one would be published: the same files,
     // with the same contents, from a base that has not changed any file a
-    // commit on the branch changed. A new update, or a base that changed one
-    // of those files, rebuilds the branch without them, and so does a ticked
-    // rebase box. So does a branch with no open pull request, which gets a
-    // new one; any open one keeps them, whoever wrote its description, as
-    // long as the branch is still where this run read it.
+    // commit on the branch changed (both the checkout and the remote base).
+    // A new update, or a base that changed one of those files, rebuilds the
+    // branch without them, and so does a ticked rebase box. So does a branch
+    // with no open pull request, which gets a new one; any open one keeps
+    // them, whoever wrote its description, as long as the branch is still
+    // where this run read it.
+    let remote_base_unchanged = |own: &OwnCommit| -> Result<bool> {
+        let Some(base) = git.remote_tip(repo, &target.base)? else {
+            return Ok(false);
+        };
+        if base == start.head.commit {
+            return Ok(true);
+        }
+        let base = git.fetch_tip(repo, &target.base, &base)?;
+        git.same_files(&tip_files, &format!("{}^", own.commit), &base)
+    };
     if let Some(own) = own.as_ref().filter(|own| !own.fixups.is_empty())
         && opts.rebase.is_none()
         && inputs_unchanged
@@ -1496,6 +1507,7 @@ where
         && git.same_files(&own_files, &commit, &own.commit)?
         && let Some(pull) = repo.open_pull(&target.branch, &target.base).await?
         && git.remote_tip(repo, &target.branch)? == tip
+        && remote_base_unchanged(own)?
     {
         info!(
             "{} already has this update, with {} fixup commit{} on top, so it was left as it is",
@@ -2231,7 +2243,9 @@ struct OwnCommit {
 /// `branch`: its trailers name the branch, or `authors` lists its author.
 fn is_fixup(message: &str, author: &str, branch: &str, authors: &[String]) -> bool {
     let trailer = format!("{FIXUP_TRAILER}: {branch}");
-    trailer_block(message).any(|line| line == trailer)
+    trailer_block(message)
+        .into_iter()
+        .any(|line| line == trailer)
         || authors
             .iter()
             .map(|listed| listed.trim())
@@ -2293,12 +2307,40 @@ fn group_updates(opts: &PrOptions) -> Vec<(String, bool)> {
         .collect()
 }
 
-/// The lines of `message`'s last paragraph, where git reads trailers: a line
-/// in the body that looks like one is not.
-fn trailer_block(message: &str) -> impl Iterator<Item = &str> {
-    let message = message.trim_end();
-    let start = message.rfind("\n\n").map_or(0, |i| i + 2);
-    message[start..].lines().map(str::trim_end)
+/// Whether `line` is a git trailer (`Token: value`), with a token of ASCII
+/// letters, digits and hyphens.
+fn is_trailer_line(line: &str) -> bool {
+    let Some((key, value)) = line.split_once(':') else {
+        return false;
+    };
+    !key.is_empty()
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !value.trim().is_empty()
+}
+
+/// The lines of `message`'s terminal trailer block, where git reads trailers:
+/// a paragraph after a blank line where every line is a `Token: value` trailer
+/// (or a folded continuation line starting with whitespace). A line in the body
+/// or a paragraph ending in prose is not a trailer block.
+fn trailer_block(message: &str) -> Vec<&str> {
+    let lines = message.lines().map(str::trim_end).collect_vec();
+    let end = lines
+        .iter()
+        .rposition(|line| !line.is_empty())
+        .map_or(0, |i| i + 1);
+    let lines = &lines[..end];
+    let Some(blank) = lines.iter().rposition(|line| line.is_empty()) else {
+        return vec![];
+    };
+    let block = &lines[blank + 1..];
+    let valid = block.first().is_some_and(|line| is_trailer_line(line))
+        && block
+            .iter()
+            .all(|line| is_trailer_line(line) || line.starts_with([' ', '\t']));
+    match valid {
+        true => block.to_vec(),
+        false => vec![],
+    }
 }
 
 /// Whether `carried` holds what mise's commit `message` is for: every
@@ -2307,6 +2349,7 @@ fn trailer_block(message: &str) -> impl Iterator<Item = &str> {
 /// the same package is not enough.
 fn carries_its_update(message: &str, carried: &[String]) -> bool {
     let named = trailer_block(message)
+        .into_iter()
         .filter_map(|line| line.strip_prefix(UPDATE_TRAILER)?.strip_prefix(": "))
         .map(|update| match update.strip_suffix(BREAKING_MARK) {
             Some(update) => (update, true),
@@ -2333,7 +2376,9 @@ fn carries_its_update(message: &str, carried: &[String]) -> bool {
 /// The group `message` names in mise's group trailer.
 fn group_trailer(message: &str) -> Option<&str> {
     let prefix = format!("{GROUP_TRAILER}: ");
-    trailer_block(message).find_map(|line| line.strip_prefix(&prefix))
+    trailer_block(message)
+        .into_iter()
+        .find_map(|line| line.strip_prefix(&prefix))
 }
 
 /// The message of the commit mise makes: the title and changes, then the
@@ -3804,7 +3849,14 @@ mod tests {
         let authors = vec!["Fixer[bot]@Users.noreply.github.com".to_string()];
         let marked = "Relock\n\nMise-Upgrade-Fixup: mise/upgrade-cargo\n";
         assert!(is_fixup(marked, "dev@example.com", branch, &[]));
-        // Only in the trailer block, and only for this branch.
+        let with_other_trailer = "Relock\n\nMise-Upgrade-Fixup: mise/upgrade-cargo\nSigned-off-by: Bot <bot@example.com>\n";
+        assert!(is_fixup(with_other_trailer, "dev@example.com", branch, &[]));
+        // Only in an actual terminal trailer block, and only for this branch.
+        let with_prose =
+            "Fix build\n\nMise-Upgrade-Fixup: mise/upgrade-cargo\nThis is explanatory prose.\n";
+        assert!(!is_fixup(with_prose, "dev@example.com", branch, &[]));
+        let subject_only = "Mise-Upgrade-Fixup: mise/upgrade-cargo\n";
+        assert!(!is_fixup(subject_only, "dev@example.com", branch, &[]));
         let in_body = "Relock\n\nMise-Upgrade-Fixup: mise/upgrade-cargo\n\nSigned-off-by: x\n";
         assert!(!is_fixup(in_body, "dev@example.com", branch, &[]));
         let other = "Relock\n\nMise-Upgrade-Fixup: mise/upgrade-npm\n";
