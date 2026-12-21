@@ -1328,7 +1328,10 @@ pub struct PushSummary {
 /// Blobs above this size stream through one `PATCH`, followed by a zero-length
 /// digest-finalizing `PUT`, instead of using a monolithic `PUT`. The body stays
 /// disk-streamed without loading the blob into memory.
+#[cfg(not(test))]
 const STREAMING_UPLOAD_THRESHOLD: u64 = 64 * 1024 * 1024;
+#[cfg(test)]
+const STREAMING_UPLOAD_THRESHOLD: u64 = 64 * 1024;
 
 /// The standard annotation naming the base image a manifest was built from
 /// (written by `mise oci build`). Push uses it to attempt cross-repository
@@ -2643,11 +2646,11 @@ mod tests {
         let config = br#"{}"#;
         let (config_digest, config_size) = layout.write_blob(config).unwrap();
 
-        // Keep this >64 MiB regression test cheap to create: a sparse file
-        // reads as zero bytes on every supported filesystem, so calculate its
-        // digest in small blocks instead of materializing it in memory.
+        // Create a sparse blob just above STREAMING_UPLOAD_THRESHOLD (64 KiB
+        // under cfg(test)) so the test exercises multi-chunk streaming without
+        // hashing and transferring 64 MiB in debug builds.
         let layer_size = STREAMING_UPLOAD_THRESHOLD + 1;
-        let zeros = vec![0u8; 1024 * 1024];
+        let zeros = vec![0u8; 64 * 1024];
         let mut hasher = Sha256::new();
         let mut remaining = layer_size;
         while remaining > 0 {
