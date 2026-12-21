@@ -335,11 +335,14 @@ impl NixStoreRemoval {
     }
 
     fn check_no_running_workloads(root: &Path) -> Result<Option<File>> {
+        #[cfg(nix_store)]
         let system = matches!(
             jdix_store::system::status(),
             jdix_store::system::Status::Healthy
         )
         .then(|| Path::new(jdix_store::system::STORE));
+        #[cfg(not(nix_store))]
+        let system = None;
         Self::check_no_running_workloads_in(root, system)
     }
 

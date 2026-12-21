@@ -11,8 +11,10 @@ use crate::tera::{contains_template_syntax, render_str};
 use crate::{dirs, env, file};
 use dashmap::DashMap;
 use eyre::{Result, bail, eyre};
+use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
 use path_absolutize::Absolutize;
+use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::LazyLock as Lazy;
@@ -21,7 +23,8 @@ use tokio::sync::OnceCell;
 use walkdir::WalkDir;
 
 use super::definitions::{
-    ResolvedTaskConfig, TaskDefinitions, cascaded_task_config_for_dir, resolve_task_template,
+    ResolvedTaskConfig, TaskConfigEntries, TaskDefinitions, cascade_through_root,
+    cascaded_task_config_for_dir, resolve_task_template,
 };
 use super::include_glob::{expand_bounded_task_include, expand_task_include, is_glob_pattern};
 use super::trust::{
@@ -29,8 +32,11 @@ use super::trust::{
     skip_task_file_outside, task_include_needs_trust, trust_check_task_include,
 };
 use super::{RenderedTaskCache, TaskFileLoad, load_task_file, rendered_task_cache_key};
+use crate::config::discovery::is_conf_d_folder_file;
 use crate::config::filenames::TOML_CONFIG_MATCHERS;
-use crate::config::global_config::{global_config_files, is_global_config, is_system_config};
+use crate::config::global_config::{
+    global_config_files, is_global_config, override_config_files, system_config_files,
+};
 use crate::config::trust::{skip_untrusted_path_because, untrusted_reason};
 use crate::config::{Config, ConfigMap, configs_at_root};
 
@@ -73,14 +79,25 @@ pub(crate) fn default_task_includes() -> Vec<String> {
 /// other directories at that root belong to the local walk, which applies the
 /// `task_config` of a config there such as `~/mise.toml`.
 pub(super) fn user_global_task_includes(has_config: bool) -> Vec<String> {
-    let global_tasks = dirs::CONFIG.join("tasks");
+    user_global_task_includes_in(
+        has_config,
+        env::MISE_GLOBAL_CONFIG_ROOT.as_path(),
+        &dirs::CONFIG.join("tasks"),
+    )
+}
+
+fn user_global_task_includes_in(
+    has_config: bool,
+    global_root: &Path,
+    global_tasks: &Path,
+) -> Vec<String> {
     // The path is a literal directory, so escape any glob metacharacters in it.
     let global_include = glob::Pattern::escape(&global_tasks.to_string_lossy());
     if !has_config {
         return vec![global_include];
     }
     let mut includes = default_task_includes();
-    if global_tasks != env::MISE_GLOBAL_CONFIG_ROOT.join(".config/mise/tasks") {
+    if global_tasks != global_root.join(".config/mise/tasks") {
         includes.push(global_include);
     }
     includes
@@ -433,36 +450,150 @@ pub(crate) fn local_task_packages_for_dir(dir: &Path, files: &ConfigMap) -> Resu
     local_task_packages_in_roots(&roots, &excludes, bounds.as_deref())
 }
 
-/// Inspect `$MISE_CONFIG_DIR/tasks` for global task package declarations, even
-/// when no global config file exists so `MISE_GLOBAL_CONFIG_ROOT` is not among
-/// the loaded project config roots. Respects explicit user-global
-/// `[task_config]` includes and excludes.
+/// Inspect global, system, and override task scopes for local package
+/// declarations, including `$MISE_CONFIG_DIR/tasks` when no global config file
+/// exists. Follows the same scope precedence, conf.d folder root splitting, and
+/// `task_config` cascade rules as global task loading.
 pub(crate) fn local_global_task_packages(files: &ConfigMap) -> Result<bool> {
-    local_global_task_packages_in(files, &dirs::CONFIG.join("tasks"))
+    local_global_task_packages_in(
+        files,
+        env::MISE_GLOBAL_CONFIG_ROOT.as_path(),
+        &global_config_files(),
+        &system_config_files(),
+        &override_config_files(),
+        &dirs::CONFIG.join("tasks"),
+    )
 }
 
-fn local_global_task_packages_in(files: &ConfigMap, global_tasks: &Path) -> Result<bool> {
-    let dir = env::MISE_GLOBAL_CONFIG_ROOT.as_path();
-    let user_global_configs: Vec<_> = files
-        .iter()
-        .filter(|(path, _)| is_global_config(path) && !is_system_config(path))
-        .map(|(_, cf)| cf)
-        .collect();
-    let has_explicit_includes = user_global_configs
-        .iter()
-        .find_map(|cf| cf.task_config_includes().transpose())
-        .transpose()?
-        .is_some();
-    if has_explicit_includes {
-        return Ok(false);
+fn local_global_task_packages_in(
+    files: &ConfigMap,
+    global_root: &Path,
+    user_global_paths: &IndexSet<PathBuf>,
+    system_paths: &IndexSet<PathBuf>,
+    override_paths: &IndexSet<PathBuf>,
+    global_tasks: &Path,
+) -> Result<bool> {
+    let tiers = [
+        (
+            vec![(true, user_global_paths), (false, system_paths)],
+            false,
+        ),
+        (vec![(false, override_paths)], true),
+    ];
+    for (scopes, no_default_includes) in tiers {
+        let mut seen_configs = BTreeSet::new();
+        for (user_scope, config_paths) in scopes {
+            let configs = config_paths
+                .iter()
+                .rev()
+                .filter_map(|path| {
+                    files.get(path).or_else(|| {
+                        let path = file::desymlink_path(path);
+                        files
+                            .iter()
+                            .find(|(loaded, _)| file::desymlink_path(loaded) == path)
+                            .map(|(_, cf)| cf)
+                    })
+                })
+                .filter(|cf| seen_configs.insert(file::desymlink_path(cf.get_path())))
+                .collect::<Vec<_>>();
+            let default_includes = if user_scope {
+                Some(user_global_task_includes_in(
+                    !configs.is_empty(),
+                    global_root,
+                    global_tasks,
+                ))
+            } else if configs.is_empty() {
+                continue;
+            } else {
+                no_default_includes.then(Vec::new)
+            };
+            if local_task_packages_for_scoped_configs(global_root, configs, default_includes)? {
+                return Ok(true);
+            }
+        }
     }
-    let excludes = user_global_configs
-        .iter()
-        .find_map(|cf| cf.task_config_excludes().transpose())
-        .transpose()?
-        .map(|patterns| resolve_task_excludes(dir, &patterns))
-        .unwrap_or_default();
-    local_task_packages_in_roots(&[global_tasks.to_path_buf()], &excludes, None)
+    Ok(false)
+}
+
+fn local_task_packages_for_scoped_configs(
+    dir: &Path,
+    configs: Vec<&Arc<dyn ConfigFile>>,
+    mut default_includes: Option<Vec<String>>,
+) -> Result<bool> {
+    let mut by_root: IndexMap<PathBuf, Vec<&Arc<dyn ConfigFile>>> = IndexMap::new();
+    by_root.insert(dir.to_path_buf(), vec![]);
+    for cf in configs {
+        let root = if is_conf_d_folder_file(cf.get_path()) {
+            cf.config_root()
+        } else {
+            dir.to_path_buf()
+        };
+        by_root.entry(root).or_default().push(cf);
+    }
+    let mut folder_cascaded_task_config = None;
+    cascade_through_root(
+        &mut folder_cascaded_task_config,
+        dir,
+        &by_root[dir],
+        TaskConfigEntries::Rendered,
+    )?;
+    if let Some(tc) = &mut folder_cascaded_task_config {
+        tc.task_config.includes = None;
+    }
+    for (i, (root, root_configs)) in by_root.into_iter().enumerate() {
+        let root_default_includes = default_includes.take();
+        let cascaded = if i == 0
+            || root_configs.iter().find_map(|cf| cf.task_config().cascade) == Some(false)
+        {
+            None
+        } else {
+            folder_cascaded_task_config.as_ref()
+        };
+        let (includes, resolve_dir) = root_configs
+            .iter()
+            .find_map(|cf| match cf.task_config_includes() {
+                Ok(Some(includes)) => Some(Ok((includes, cf.config_root()))),
+                Ok(None) => None,
+                Err(err) => Some(Err(err)),
+            })
+            .transpose()?
+            .unwrap_or_else(|| {
+                (
+                    root_default_includes.unwrap_or_else(default_task_includes),
+                    root.clone(),
+                )
+            });
+        let (excludes, excludes_root) = root_configs
+            .iter()
+            .find_map(|cf| match cf.task_config_excludes() {
+                Ok(Some(excludes)) => Some(Ok((excludes, cf.config_root()))),
+                Ok(None) => None,
+                Err(err) => Some(Err(err)),
+            })
+            .transpose()?
+            .or_else(|| {
+                cascaded.and_then(|tc| {
+                    tc.task_config
+                        .excludes
+                        .clone()
+                        .map(|excludes| (excludes, tc.excludes_root.clone()))
+                })
+            })
+            .unwrap_or_default();
+        let excludes = resolve_task_excludes(&excludes_root, &excludes);
+        let expanded: Vec<PathBuf> = includes
+            .into_iter()
+            .filter(|p| !is_remote_task_include(p))
+            .flat_map(|p| expand_bounded_task_include(&resolve_dir, &p, &excludes, None))
+            .filter(|p| !is_task_path_excluded(p, &excludes))
+            .unique()
+            .collect();
+        if local_task_packages_in_roots(&expanded, &excludes, None)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn local_task_packages_in_roots(
@@ -887,33 +1018,111 @@ mod remote_task_include_tests {
 
     #[cfg(unix)]
     #[test]
-    fn local_global_task_packages_scans_global_tasks_without_global_config_and_respects_explicit_includes()
+    fn local_global_task_packages_scans_global_tasks_without_global_config_and_respects_effective_precedence()
     -> Result<()> {
         use crate::config::config_file::mise_toml::MiseToml;
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = tempfile::tempdir()?;
-        let global_tasks = tmp.path().join("tasks");
-        std::fs::create_dir(&global_tasks)?;
+        let global_root = tmp.path();
+        let config_dir = global_root.join(".config/mise");
+        let global_tasks = config_dir.join("tasks");
+        std::fs::create_dir_all(&global_tasks)?;
         let script = global_tasks.join("check");
         std::fs::write(
             &script,
             "#!/bin/sh\n#MISE packages = { zlib = '*' }\necho ok\n",
         )?;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        let no_paths = IndexSet::new();
 
         // No global config file: global task script is still scanned.
         let empty = ConfigMap::new();
-        assert!(local_global_task_packages_in(&empty, &global_tasks)?);
+        assert!(local_global_task_packages_in(
+            &empty,
+            global_root,
+            &no_paths,
+            &no_paths,
+            &no_paths,
+            &global_tasks
+        )?);
 
-        // Explicit global `[task_config] includes = []` skips the default global task directory.
-        let global_cfg_path = dirs::CONFIG.join("config.toml");
+        // Explicit user-global `[task_config] includes = []` skips default global tasks.
+        let global_cfg_path = config_dir.join("config.toml");
         let global_cf: Arc<dyn ConfigFile> = Arc::new(
             MiseToml::from_str("[task_config]\nincludes = []\n", &global_cfg_path).unwrap(),
         );
-        let with_explicit_empty = ConfigMap::from([(global_cfg_path, global_cf)]);
+        let with_explicit_empty = ConfigMap::from([(global_cfg_path.clone(), global_cf)]);
+        let user_paths = IndexSet::from([global_cfg_path.clone()]);
         assert!(!local_global_task_packages_in(
             &with_explicit_empty,
+            global_root,
+            &user_paths,
+            &no_paths,
+            &no_paths,
+            &global_tasks
+        )?);
+
+        // A global conf.d folder fragment setting `includes = []` is its own root and
+        // must not suppress the enclosing user-global default task directory.
+        let folder_cfg_path = config_dir.join("conf.d/sub/mise.toml");
+        std::fs::create_dir_all(folder_cfg_path.parent().unwrap())?;
+        let folder_cf: Arc<dyn ConfigFile> = Arc::new(
+            MiseToml::from_str("[task_config]\nincludes = []\n", &folder_cfg_path).unwrap(),
+        );
+        let with_folder = ConfigMap::from([(folder_cfg_path.clone(), folder_cf)]);
+        let folder_paths = IndexSet::from([folder_cfg_path]);
+        assert!(local_global_task_packages_in(
+            &with_folder,
+            global_root,
+            &folder_paths,
+            &no_paths,
+            &no_paths,
+            &global_tasks
+        )?);
+
+        // An override file setting `includes = []` belongs to the override tier and
+        // must not suppress the user-global default task directory.
+        let override_cfg_path = config_dir.join("config.override.toml");
+        let override_cf: Arc<dyn ConfigFile> = Arc::new(
+            MiseToml::from_str("[task_config]\nincludes = []\n", &override_cfg_path).unwrap(),
+        );
+        let with_override = ConfigMap::from([(override_cfg_path.clone(), override_cf)]);
+        let override_paths = IndexSet::from([override_cfg_path]);
+        assert!(local_global_task_packages_in(
+            &with_override,
+            global_root,
+            &no_paths,
+            &no_paths,
+            &override_paths,
+            &global_tasks
+        )?);
+
+        // Higher-precedence `excludes = []` overrides lower-precedence `excludes`
+        // regardless of ConfigMap insertion order.
+        let low_cfg_path = config_dir.join("conf.d/01.toml");
+        let high_cfg_path = config_dir.join("config.local.toml");
+        let low_cf: Arc<dyn ConfigFile> = Arc::new(
+            MiseToml::from_str(
+                &format!("[task_config]\nexcludes = ['{}']\n", global_tasks.display()),
+                &low_cfg_path,
+            )
+            .unwrap(),
+        );
+        let high_cf: Arc<dyn ConfigFile> =
+            Arc::new(MiseToml::from_str("[task_config]\nexcludes = []\n", &high_cfg_path).unwrap());
+        // Insert lower-precedence first in ConfigMap; `user_paths` is lowest-to-highest.
+        let ordered_map = ConfigMap::from([
+            (low_cfg_path.clone(), low_cf),
+            (high_cfg_path.clone(), high_cf),
+        ]);
+        let precedence_paths = IndexSet::from([low_cfg_path, high_cfg_path]);
+        assert!(local_global_task_packages_in(
+            &ordered_map,
+            global_root,
+            &precedence_paths,
+            &no_paths,
+            &no_paths,
             &global_tasks
         )?);
         Ok(())
