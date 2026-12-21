@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# A hash-locked fetchTarball in the flake's own code is fetched once,
+# recorded, and replayed offline. Unlocked or mismatched fetches fail.
+
+detect_platform
+case "$MISE_PLATFORM" in
+  linux-x64 | linux-arm64 | macos-x64 | macos-arm64) ;;
+  *) exit 0 ;;
+esac
+require_cmd python3
+# Only debug builds serve https://fixture.invalid. Release runs skip.
+if [[ "$(mise --version)" != *-DEBUG* ]]; then
+  echo "skipping: the fetch fixture needs a debug build of mise"
+  exit 0
+fi
+export MISE_EXPERIMENTAL=1 MISE_CACHE_DIR="$PWD/cache"
+mkdir fixtures project
+fixtures="$PWD/fixtures"
+cd project
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+
+# The tarball has one top-level directory, which fetchTarball strips. Hash
+# the unpacked tree's NAR as Nix does, without needing Nix.
+tarball_hash() {
+  python3 - "$fixtures/$1" "$2" <<'PY'
+import base64, hashlib, io, sys, tarfile
+path, text = sys.argv[1], sys.argv[2].encode()
+buf = io.BytesIO()
+with tarfile.open(fileobj=buf, mode='w:gz') as tar:
+    info = tarfile.TarInfo('data/value.txt')
+    info.size, info.mode, info.mtime = len(text), 0o644, 1000000000
+    tar.addfile(info, io.BytesIO(text))
+open(path, 'wb').write(buf.getvalue())
+
+def field(value):
+    data = value if isinstance(value, bytes) else value.encode()
+    return len(data).to_bytes(8, 'little') + data + bytes(-len(data) % 8)
+
+nar = b''.join(map(field, [
+    'nix-archive-1', '(', 'type', 'directory',
+    'entry', '(', 'name', 'value.txt', 'node', '(', 'type', 'regular',
+    'contents', text, ')', ')', ')',
+]))
+print('sha256-' + base64.b64encode(hashlib.sha256(nar).digest()).decode())
+PY
+}
+
+# Debug builds serve https://fixture.invalid/<name> from this directory.
+# The name never resolves, so nothing here reaches the network.
+write_flake() {
+  cat >flake.nix <<'NIX'
+{
+  outputs = { self }: {
+    packages = builtins.listToAttrs (map (system: {
+      name = system;
+      value.default = let
+        data = builtins.fetchTarball @FETCH@;
+      in derivation {
+        inherit system;
+        name = "fetched-${builtins.readFile "${data}/value.txt"}";
+        builder = "/never-built";
+      };
+    }) [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ]);
+  };
+}
+NIX
+  sed -i.bak "s|@FETCH@|$1|" flake.nix && rm flake.nix.bak
+}
+printf '{"nodes":{"root":{}},"root":"root","version":7}' >flake.lock
+
+hash=$(tarball_hash data.tar.gz 42)
+write_flake "{ url = \"https://fixture.invalid/data.tar.gz\"; sha256 = \"$hash\"; }"
+
+# Nothing is recorded yet, so offline evaluation cannot fetch it. Neither
+# can evaluation with local builds and their downloads turned off.
+assert_fail_contains "MISE_OFFLINE=1 mise nix eval path:." "disabled in offline mode"
+assert_fail_contains "MISE_NIX_LOCAL_BUILDS=0 MISE_NIX_FETCH_FIXTURES=$fixtures mise nix eval path:." "--no-build"
+
+# Online, the locked fetch is downloaded, checked against its hash and recorded.
+assert_contains "MISE_NIX_FETCH_FIXTURES=$fixtures mise nix eval path:." "fetched-42"
+
+# Offline replay uses the recorded fetch, with the fixture gone.
+mv "$fixtures/data.tar.gz" ../served.tar.gz
+assert_contains "MISE_OFFLINE=1 mise nix eval path:." "fetched-42"
+assert_contains "MISE_NIX_LOCAL_BUILDS=0 mise nix eval path:." "fetched-42"
+
+# Served bytes that do not match the locked hash are refused.
+other=$(tarball_hash other.tar.gz 43)
+write_flake "{ url = \"https://fixture.invalid/other.tar.gz\"; sha256 = \"$hash\"; }"
+assert_fail_contains "MISE_NIX_FETCH_FIXTURES=$fixtures mise nix eval path:." "SHA-256 mismatch"
+
+# The right hash for those bytes is accepted.
+write_flake "{ url = \"https://fixture.invalid/other.tar.gz\"; sha256 = \"$other\"; }"
+assert_contains "MISE_NIX_FETCH_FIXTURES=$fixtures mise nix eval path:." "fetched-43"
+
+# A fetch without a hash is impure, and pure evaluation refuses it.
+write_flake '"https://fixture.invalid/other.tar.gz"'
+assert_fail_contains "MISE_NIX_FETCH_FIXTURES=$fixtures mise nix eval path:." "requires a 'sha256' argument"

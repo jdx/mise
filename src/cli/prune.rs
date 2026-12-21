@@ -125,10 +125,11 @@ impl Prune {
                 PruneScope::User
             };
             let PrunableTools {
-                to_delete,
+                mut to_delete,
                 needed,
                 running,
             } = scan_prunable(&config, tools, scope).await?;
+            keep_unremovable(&mut to_delete);
             explain_running(&running);
             let has_work = !to_delete.is_empty();
             if self.system && has_work {
@@ -199,6 +200,7 @@ pub(super) async fn prune_scoped(
     } = scan_prunable(config, scanned, PruneScope::User).await?;
     let selected = versions.iter().map(needed_key).collect::<BTreeSet<_>>();
     to_delete.retain(|(_, tv)| tools.contains(&tv.ba()) || selected.contains(&needed_key(tv)));
+    keep_unremovable(&mut to_delete);
     // A running process only matters for what this call could have removed.
     let running = running
         .into_iter()
@@ -241,6 +243,21 @@ async fn scan_prunable(
         Err(_) => pr.finish_with_icon(String::new(), ProgressIcon::Error),
     }
     result
+}
+
+/// Drop what this build can't remove, once the caller has narrowed the list
+/// to what it asked for and before the dry run, its exit code and the
+/// confirmations see it. Without the Nix backend that is every Nix install.
+fn keep_unremovable(to_delete: &mut Vec<(Arc<dyn Backend>, ToolVersion)>) {
+    #[cfg(all(nix_platform, not(nix_store)))]
+    for tv in crate::toolset::keep_nix_installs(to_delete) {
+        warn!(
+            "keeping {}: removing it requires mise's Nix backend (Linux or macOS, built with the `nix` feature)",
+            tv.style()
+        );
+    }
+    #[cfg(not(all(nix_platform, not(nix_store))))]
+    let _ = to_delete;
 }
 
 /// How a caller wants to handle a confirmation prompt that nobody can answer.
@@ -299,6 +316,9 @@ async fn delete(
         }
     }
 
+    for (backend, tv) in &confirmed {
+        backend.check_install_resources(tv)?;
+    }
     let uninstalling = confirmed
         .iter()
         .map(|(_, tv)| UninstalledToolInfo::from(tv))

@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+
+# Exercise the real signed cache and an incomplete install with a short root.
+detect_platform
+if [[ $MISE_PLATFORM != linux-x64 ]]; then
+  exit 0
+fi
+export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1 MISE_NIX_INDEX=hosted
+MISE_NIX_ROOT=$(mktemp -d "$(dirname "$HOME")/n.XXXXXXXX")
+export MISE_NIX_ROOT
+# The test harness removes its sandbox. Restore write access to the
+# read-only store directories first.
+trap 'if [[ -d $MISE_NIX_ROOT ]]; then find "$MISE_NIX_ROOT" -type d -exec chmod u+w {} +; fi' EXIT
+
+cat >mise.toml <<'TOML'
+[tools]
+"nix:jq" = { version = "1.8.2", postinstall = "exit 1" }
+TOML
+mise lock --platform linux-x64
+assert_fail "MISE_OFFLINE=1 mise install --locked"
+assert "find '$MISE_NIX_ROOT' -maxdepth 1 -type d -name '??' | wc -l" "0"
+assert_fail "mise install --locked"
+assert_contains "ls '$MISE_NIX_ROOT/store'" "jq-1.8.2-bin"
+
+export MISE_OFFLINE=1
+cat >mise.toml <<'TOML'
+[tools]
+"nix:jq" = "1.8.2"
+TOML
+mise install --locked
+assert_contains "mise x -- jq --version" "jq-1.8.2"
+assert "find '$MISE_NIX_ROOT' -maxdepth 1 -type d -name '??' | wc -l" "1"
+# A detached version slot can survive the store it points to.
+slot=$(mise where nix:jq@1.8.2)
+mv "$slot/bin" "$slot/old-bin"
+mise install --locked
+assert_contains "mise x -- jq --version" "jq-1.8.2"
+assert "find '$MISE_NIX_ROOT' -maxdepth 1 -type d -name '??' | wc -l" "1"
+assert_fail_contains "MISE_NIX_ROOT=/wrong mise install --force --locked" "original private directory"
+assert_contains "mise x -- jq --version" "jq-1.8.2"
+assert_fail_contains "MISE_NIX_ROOT=/wrong mise uninstall nix:jq@1.8.2" "original private directory"
+assert_contains "mise x -- jq --version" "jq-1.8.2"
+mise uninstall nix:jq@1.8.2
+assert "find '$MISE_NIX_ROOT' -maxdepth 1 -type d -name '??' | wc -l" "0"
+assert_contains "ls '$MISE_NIX_ROOT/store'" "jq-1.8.2-bin"
+mise install --locked
+assert "mise x -- jq -n '6 * 7'" "42"
+assert_contains "mise implode --dry-run 2>&1" "Leaving the custom Nix store"
+
+# After removal a postuninstall hook can reinstall this exact version.
+cat >mise.toml <<'TOML'
+[tools]
+"nix:jq" = { version = "1.8.2", postuninstall = 'mise install --locked >reinstalled.log 2>&1 && touch reinstalled' }
+TOML
+mise install --force --locked
+mise uninstall nix:jq@1.8.2
+assert_succeed "test -f reinstalled"
+assert_contains "mise x -- jq --version" "jq-1.8.2"
+assert "find '$MISE_NIX_ROOT' -maxdepth 1 -type d -name '??' | wc -l" "1"

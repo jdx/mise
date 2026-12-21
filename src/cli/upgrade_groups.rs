@@ -1299,6 +1299,7 @@ async fn publish_job(
         updates,
         group: Some(name.to_string()),
         rebase,
+        fixup_authors: ctx.config.fixup_authors.clone(),
         // Only the requested pull request answers the request.
         published: match rebase {
             Some(_) => ctx.rebased.clone(),

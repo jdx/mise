@@ -1,0 +1,290 @@
+#!/usr/bin/env bash
+# shellcheck source=e2e/cli/package_channel
+source "${TEST_ROOT}/cli/package_channel"
+
+fixtures=$PWD
+mkdir project
+# A template supplies effective requirements without a task packages table.
+mkdir templated
+cat >templated/mise.toml <<'TOML'
+[task_templates.libs]
+packages = { test-lib = "*" }
+[tasks.build]
+extends = "libs"
+run = "echo ok"
+TOML
+assert_contains "mise --cd templated pkg why --task build test-lib" "effective requirements of task build"
+assert_not_contains "mise --cd templated pkg ls --task build" "[tasks.build.packages]"
+
+# Bare names never select a different provider.
+mkdir qualified
+printf '[packages]\n"nix:example" = "*"\n' >qualified/mise.toml
+assert_fail_contains "mise --cd qualified pkg why example" "not in the selected package group"
+assert_contains "mise --cd qualified pkg why nix:example" "[packages]"
+assert_fail_contains "mise --cd qualified pkg rm example" "not declared"
+assert_succeed "mise --cd qualified pkg rm nix:example"
+
+# Reading an include does not grant permission to edit a linked file.
+mkdir included
+printf '[task_config]\nincludes = ["tasks.toml"]\n' >included/mise.toml
+printf '[external]\npackages = { test-lib = "*" }\nrun = "true"\n' >outside.toml
+cp outside.toml outside-before.toml
+ln -s ../outside.toml included/tasks.toml
+assert_contains "mise --cd included pkg ls --task external" "test-lib"
+assert_fail "mise --cd included pkg rm --task external test-lib"
+assert_succeed "cmp outside.toml outside-before.toml"
+assert_fail "test -f included/mise.lock"
+
+cd project
+cat >mise.toml <<'TOML'
+# keep this comment
+[tasks.test]
+alias = "quick"
+run = 'test -f "$PKG_CONFIG_PATH/test-lib.pc" && test -f "$PKG_CONFIG_PATH/example.pc" && echo visible'
+TOML
+
+cp mise.toml original.toml
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise pkg ls" "experimental"
+assert_contains "mise packages add conda:example --dry-run" "base-lib"
+assert_succeed "cmp mise.toml original.toml"
+assert_succeed "test ! -f mise.lock"
+assert_succeed "test ! -d '$MISE_DATA_DIR/packages'"
+mise pkg add conda:example
+assert_contains "cat mise.toml" "keep this comment"
+assert_contains "cat mise.toml" '"conda:example" = "*"'
+assert_contains "cat mise.lock" "native-packages"
+assert_not_contains "cat mise.lock" "$PWD"
+assert_contains "mise pkg ls" "conda:example@1.0"
+assert_contains "mise pkg why base-lib" "transitive"
+assert_contains "mise pkg why conda:base-lib" "transitive"
+assert_contains "mise pkg why conda:BASE-lib" "transitive"
+assert_contains "mise pkg why EXAMPLE" "[packages]"
+assert_fail_contains "mise pkg why brew:base-lib" "not in the selected package group"
+assert_succeed "mise lock --check"
+assert_succeed "mise install --dry-run-code"
+# A stricter cutoff must preserve existing pins with fresh and cached metadata.
+cp mise.lock pinned.lock
+assert_succeed "mise lock --minimum-release-age 2020-01-01"
+assert_succeed "mise install --locked --minimum-release-age 2020-01-01"
+assert_succeed "mise lock --minimum-release-age 2020-01-01"
+assert_succeed "cmp pinned.lock mise.lock"
+assert_succeed "mise install --dry-run-code"
+assert_succeed "env MISE_SAFE=1 mise x -- true"
+prefix=$(mise x -- printenv CMAKE_PREFIX_PATH)
+records="$(dirname "$(dirname "$prefix")")/records.json"
+assert_succeed "test -f '$records'"
+unlink "$records"
+assert_contains "mise lock --check 2>&1" "checked only native package roots"
+assert_fail "mise install --dry-run-code"
+assert_fail "test -e '$records'"
+assert_succeed "mise install --locked"
+assert_succeed "mise install --dry-run-code"
+echo '[]' >"$records"
+assert_fail "mise lock --check"
+assert_fail "mise install --dry-run-code"
+assert_succeed "mise install --locked"
+assert_succeed "mise x -- true"
+echo '{' >"$records"
+assert_fail "mise install --dry-run-code"
+assert_succeed "mise install --locked"
+assert_succeed "mise install --dry-run-code"
+assert_succeed "mise x -- true"
+echo damaged >"$prefix/include/example.h"
+assert_fail "mise install --dry-run-code"
+assert_fail_contains "mise x -- true" "does not match its receipt"
+assert_succeed "mise install --locked"
+assert_contains "cat '$prefix/include/example.h'" "damaged"
+if command -v pkg-config >/dev/null && command -v cc >/dev/null; then
+  cat >check.c <<'EOF'
+#include <example.h>
+_Static_assert(FIXTURE_VALUE == 42, "fixture header");
+EOF
+  cat >compile.sh <<'SH'
+pkg-config --cflags example | xargs cc -fsyntax-only check.c
+SH
+  assert_succeed "mise x -- sh compile.sh"
+fi
+# Read-only inspection sees project libraries. A task upgrade must never
+# re-solve the project when the task has no requirements of its own.
+cp mise.lock before-task.lock
+assert_contains "mise pkg ls --task quick" "conda:example"
+assert_fail_contains "mise pkg upgrade --task quick" "no task-specific packages"
+assert_succeed "cmp mise.lock before-task.lock"
+# Aliases select the canonical task and its lock, even for edits.
+mise pkg add --task quick test-lib
+assert_contains "mise pkg ls --task quick" "[tasks.test.packages]"
+assert_contains "mise pkg why --task quick conda:test-lib" "[tasks.test.packages]"
+assert_fail_contains "mise pkg why --task quick nix:test-lib" "not in the selected package group"
+assert_succeed "mise pkg upgrade --task quick test-lib --dry-run"
+assert_not_contains "cat mise.lock" "task:quick"
+assert_contains "mise pkg ls --task test" "[tasks.test.packages]"
+assert_not_contains "mise pkg ls" "test-lib"
+assert_contains "mise run test" "visible"
+cat >check-paths.sh <<'SH'
+set -eu
+test -f "$PKG_CONFIG_PATH/example.pc"
+test ! -f "$PKG_CONFIG_PATH/test-lib.pc"
+test -f "$CMAKE_PREFIX_PATH/lib/cmake/base-lib.cmake"
+SH
+assert_succeed "mise x -- sh check-paths.sh"
+
+# The shim forwards the outer package paths, but a nested explicit exec
+# in a project without packages must not inherit them.
+mkdir ../empty
+cat >forward.sh <<'SH'
+set -eu
+sh check-paths.sh
+unset __MISE_SHIM_PATH
+mise --cd ../empty x -- sh -c 'test -z "$PKG_CONFIG_PATH" && test -z "$CMAKE_PREFIX_PATH"'
+SH
+assert_succeed "mise x -- env '__MISE_SHIM_PATH=$PWD/fake/sh' mise x -- sh forward.sh"
+
+# A newly shared lock sees the same legacy child group when planning
+# and publishing an unlocked installation.
+mkdir -p ../legacy/packages/api
+cat >../legacy/packages/api/mise.toml <<'TOML'
+[packages]
+test-lib = "*"
+TOML
+assert_succeed "mise --cd ../legacy/packages/api lock"
+assert_contains "cat ../legacy/packages/api/mise.lock" "native-packages"
+cat >../legacy/mise.toml <<'TOML'
+monorepo_root = true
+[monorepo]
+lockfile = true
+config_roots = ["packages/*"]
+TOML
+assert_succeed "mise --cd ../legacy install --monorepo"
+assert_contains "cat ../legacy/mise.lock" "packages/api/project"
+assert_succeed "mise --cd ../legacy lock --check"
+
+# Adding a group in a child cannot delete the inherited parent lock.
+mkdir child
+: >child/mise.toml
+cp mise.lock parent.lock
+assert_succeed "cd child && mise pkg add test-lib"
+assert_succeed "cmp parent.lock mise.lock"
+assert_succeed "mise lock --check"
+assert_succeed "cd child && mise pkg rm conda:TEST-lib"
+assert_succeed "cmp parent.lock mise.lock"
+
+# Removing the last child requirement must also retire its inherited environment lock.
+mkdir -p ../env-parent/child
+(
+  cd ../env-parent
+  export MISE_ENV=dev
+  printf '[packages]\nbase-lib = "*"\n' >mise.dev.toml
+  printf '[packages]\nexample = "*"\n' >child/mise.toml
+  assert_succeed "mise lock"
+  cp mise.dev.lock parent.lock
+  assert_succeed "mise --cd child lock"
+  assert_contains "cat child/mise.dev.lock" "example"
+  assert_succeed "mise --cd child pkg rm example"
+  assert_succeed "cmp mise.dev.lock parent.lock"
+  assert_succeed "mise --cd child lock --check"
+  if [[ -f child/mise.dev.lock ]]; then
+    assert_not_contains "cat child/mise.dev.lock" "example"
+  fi
+)
+
+# Shared edits update the base lock even when a local overlay is active.
+mkdir ../overlay
+: >../overlay/mise.toml
+printf '[packages]\ntest-lib = "*"\n' >../overlay/mise.local.toml
+assert_succeed "cd ../overlay && mise pkg add base-lib"
+assert_contains "cat ../overlay/mise.lock" "base-lib"
+assert_not_contains "cat ../overlay/mise.lock" "test-lib"
+assert_contains "cat ../overlay/mise.local.lock" "test-lib"
+assert_succeed "cd ../overlay && mise lock --check"
+assert_succeed "cd ../overlay && mise lock --local --check"
+
+# A local overlay inherited from the parent also produces a child local lock.
+mkdir ../overlay/sub
+: >../overlay/sub/mise.toml
+cp ../overlay/mise.local.lock parent.local.lock
+assert_succeed "cd ../overlay/sub && mise pkg add example"
+assert_contains "cat ../overlay/sub/mise.local.lock" "example"
+assert_contains "cat ../overlay/sub/mise.lock" "example"
+assert_succeed "cd ../overlay/sub && mise pkg rm example"
+assert_succeed "cmp parent.local.lock ../overlay/mise.local.lock"
+for lock in ../overlay/sub/mise{,.local}.lock; do
+  if [[ -f $lock ]]; then
+    assert_not_contains "cat $lock" "example"
+  fi
+done
+
+cp mise.toml before.toml
+cp mise.lock before.lock
+assert_fail "mise pkg add missing-lib"
+assert_fail "mise pkg add brew:missing-lib"
+assert_succeed "mise pkg upgrade example --dry-run"
+assert_succeed "mise install --locked"
+assert_succeed "cmp mise.lock before.lock"
+assert_succeed "cmp mise.toml before.toml"
+mise pkg add --task test 'example@>=1'
+assert_contains "mise pkg rm --task test example" "remains available"
+assert_contains "mise run test" "visible"
+mise pkg rm --task quick test-lib
+assert_not_contains "mise pkg ls --task test" "test-lib"
+assert_not_contains "cat mise.lock" "test-lib"
+# A Conda replacement supersedes both case-sensitive Nix attributes.
+mise tasks add replaced --packages nix:Example --packages nix:example --packages conda:example -- echo ok
+assert_not_contains "cat mise.toml" "nix:Example"
+assert_not_contains "cat mise.toml" "nix:example"
+assert_contains "mise pkg ls --task replaced" "conda:example"
+mise tasks rm --yes replaced
+mise tasks add another --packages test-lib -- echo ok
+assert_contains "cat mise.toml" "test-lib"
+assert_succeed "mise tasks set another --packages TEST-lib@1.0"
+assert_contains "mise pkg ls --task another" "TEST-lib@1.0"
+assert_succeed "mise tasks set another --packages test-lib"
+assert_fail_contains "mise install --locked" "missing or stale"
+mise lock
+mise install --locked
+assert_contains "mise pkg why --task another test-lib" "[tasks.another.packages]"
+mise pkg remove example
+assert_succeed "mise lock --check"
+assert_succeed "mise install --locked"
+assert_not_contains "cat mise.lock" "base-lib"
+assert_not_contains "cat mise.toml" "conda:example"
+
+cd "$fixtures"
+# A partial removal can leave an unsupported provider. Retire stale locks,
+# keep remaining declarations, and keep installs fail-closed.
+mkdir partial
+mise --cd partial pkg add example
+cat >>partial/mise.toml <<'TOML'
+"nix:other" = "*"
+"brew:another" = "*"
+TOML
+cp partial/mise.toml partial/before.toml
+cp partial/mise.lock partial/before.lock
+assert_contains "mise --cd partial pkg rm example --dry-run" "unavailable"
+assert_succeed "cmp partial/mise.toml partial/before.toml"
+assert_succeed "cmp partial/mise.lock partial/before.lock"
+assert_contains "mise --cd partial pkg rm example" "unavailable"
+assert_not_contains "cat partial/mise.toml" "example"
+if [[ -f partial/mise.lock ]]; then
+  assert_not_contains "cat partial/mise.lock" "example"
+fi
+assert_fail_contains "mise --cd partial install" "not available"
+assert_succeed "mise --cd partial pkg rm nix:other"
+assert_contains "cat partial/mise.toml" "brew:another"
+assert_succeed "mise --cd partial pkg rm brew:another"
+
+cd "$fixtures/project"
+# The config file determines global scope, even with a project overlay.
+cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[packages]
+example = "*"
+TOML
+mise lock
+assert_succeed "test ! -f '$MISE_CONFIG_DIR/mise.lock'"
+cat >>mise.toml <<'TOML'
+[packages]
+test-lib = "*"
+TOML
+mise lock --global
+assert_contains "cat '$MISE_CONFIG_DIR/mise.lock'" "base-lib"
+assert_not_contains "cat '$MISE_CONFIG_DIR/mise.lock'" "test-lib"
+assert_succeed "mise lock --global --check"

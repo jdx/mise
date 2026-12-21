@@ -69,6 +69,10 @@ pub struct TaskDecl {
     #[serde(default)]
     #[schemars(schema_with = "super::schema::task_props_tools")]
     pub tools: IndexMap<String, TaskToolValue>,
+    /// native packages needed by this task, keyed by name or `provider:name` with provider-specific version requirements
+    #[serde(default)]
+    #[schemars(transform = crate::experimental::PACKAGES.labels())]
+    pub packages: IndexMap<String, String>,
     /// run the task with only these of the project's tools, on its `PATH` and in its cache key; the task's own `tools` are always included
     #[serde(default)]
     pub enable_tools: Option<Vec<String>>,
@@ -276,6 +280,8 @@ pub struct TaskTemplate {
     pub silent: Option<Silent>,
     #[serde(default)]
     pub tools: IndexMap<String, TaskToolValue>,
+    #[serde(default)]
+    pub packages: IndexMap<String, String>,
     #[serde(default)]
     pub enable_tools: Option<Vec<String>>,
     #[serde(default)]

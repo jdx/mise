@@ -237,8 +237,73 @@ impl Install {
             // install them before the tool requests are built.
             config = Toolset::install_config_plugins_and_reload(config, self.is_dry_run()).await?;
         }
+        let mut packages_pending = false;
+        if self.tool.is_none() && !self.system && self.shared.is_none() {
+            let locked = Settings::get().locked;
+            let mut inputs = std::collections::BTreeMap::new();
+            let scopes = crate::packages::install_scopes(&config, self.monorepo, |tasks| {
+                if !locked && !self.is_dry_run() {
+                    super::lock::snapshot_task_declarations(tasks.values(), &mut inputs)?;
+                }
+                Ok(())
+            })
+            .await?;
+            if !scopes.is_empty() {
+                eyre::ensure!(
+                    Settings::get().lockfile_enabled(),
+                    "native packages require lockfile = true"
+                );
+                if !locked && !config.lockfile_creation_enabled() {
+                    for scope in &scopes {
+                        eyre::ensure!(
+                            crate::lockfile::generate::has_previous_file(&config, &scope.path),
+                            "missing native package lockfile {}. Run `mise lock` or set lockfile = true in config",
+                            scope.path.display()
+                        );
+                    }
+                }
+                let mode = if locked {
+                    crate::packages::Mode::Locked
+                } else {
+                    crate::packages::Mode::Sync
+                };
+                // The install may spend minutes resolving and materializing
+                // packages. Recheck all contributing inputs before committing.
+                if !locked && !self.is_dry_run() {
+                    let union = if self.monorepo {
+                        Some(config.monorepo_union().await?)
+                    } else {
+                        None
+                    };
+                    let files = union
+                        .as_ref()
+                        .map_or(&config.config_files, |u| &u.config_files);
+                    super::lock::snapshot_config_files(files, &mut inputs)?;
+                }
+                let plan = crate::packages::Plan::prepare_before(
+                    &config,
+                    scopes,
+                    mode,
+                    self.get_before_date()?,
+                )
+                .await?;
+                if self.is_dry_run() {
+                    super::packages::preview(&plan, true)?;
+                    packages_pending = self.dry_run_code && plan.pending_install()?;
+                } else {
+                    plan.install().await?;
+                    if !locked {
+                        plan.publish(&config, || {
+                            super::lock::verify_generation_snapshots(inputs.iter())
+                        })?;
+                    }
+                }
+            }
+        }
         if !self.is_dry_run() && !Settings::get().generate_lockfiles() {
-            crate::lockfile::migrate_monorepo_lockfiles(&config, false)?;
+            // Native migrations belong to Plan::publish. A locked or
+            // tool-only install may read those pins but must leave them in place.
+            crate::lockfile::migrate_tool_lockfiles(&config)?;
         }
         let task_requests = self.collect_task_tool_requests(&config).await?;
         crate::plugins::warn_plugin_drift(&config);
@@ -249,7 +314,10 @@ impl Install {
                 self.install_runtimes(config, runtime, original_tool_args, task_requests)
                     .await?
             }
-            None => self.install_missing_runtimes(config, task_requests).await?,
+            None => {
+                self.install_missing_runtimes(config, task_requests, packages_pending)
+                    .await?
+            }
         };
         crate::install_tree::report();
         self.hint_missing_system_packages().await;
@@ -718,6 +786,7 @@ impl Install {
         &self,
         config: Arc<Config>,
         task_requests: Vec<ToolRequest>,
+        packages_pending: bool,
     ) -> eyre::Result<()> {
         let monorepo_union = if self.monorepo {
             Some(config.monorepo_install_union().await?)
@@ -892,7 +961,8 @@ impl Install {
         }
         if self.is_dry_run() {
             if self.dry_run_code
-                && (skills.pending
+                && (packages_pending
+                    || skills.pending
                     || has_work && versions.iter().any(|tv| tv.install_satisfied != Some(true)))
             {
                 return Err(exit::request(1));

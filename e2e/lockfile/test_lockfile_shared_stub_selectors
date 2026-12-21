@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+
+export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1 MISE_OFFLINE=1
+
+mkdir bin
+cat >bin/tool <<'EOF_STUB'
+#!/usr/bin/env -S mise tool-stub
+tool = "dummy"
+version = "2"
+EOF_STUB
+chmod +x bin/tool
+printf '[tools]\ndummy = "2.0.0"\n' >mise.toml
+cat >mise.lock <<'TOML'
+lockfile_version = 5
+tool-stubs = ["bin/tool"]
+
+[[tools.dummy]]
+version = "2.0.0"
+backend = "asdf:dummy"
+specifiers = ["2", "2.0.0"]
+TOML
+assert_succeed "mise lock --check"
+assert_succeed "mise install"
+assert_contains "cat mise.lock" '"2",'
+assert_succeed "mise lock --check"
+
+# An absent stub no longer owns its selector.
+mv bin/tool bin/retired
+assert_succeed "mise install"
+assert_contains "cat mise.lock" 'specifiers = ["2.0.0"]'

@@ -306,7 +306,7 @@ impl Lock {
         }
         for task in setup.tasks.values() {
             let Some(config_path) =
-                self.task_config_path(task, config, config_paths, setup.effective_config_files)
+                task.tool_lock_config_path(config, setup.effective_config_files, config_paths)
             else {
                 continue;
             };
@@ -338,7 +338,7 @@ impl Lock {
         }
         // Tool stubs that read their entries from this lockfile, as `mise
         // lock` locks them: no config file declares them.
-        for (path, stub) in super::live_tool_stubs(lockfile_path, config_paths)? {
+        for (path, stub) in super::live_tool_stubs(lockfile_path, config_paths, None)? {
             let skip = |err: eyre::Report| {
                 warn!(
                     "skipping tool stub {}: not a valid tool stub",

@@ -436,6 +436,13 @@ impl TaskExecutor {
         } else {
             Box::pin(self.build_sandbox_and_output_dirs(task, &config, SandboxUse::Run)).await?
         };
+        // The sandbox does not grant the flake shell's inputs yet, so the
+        // task could not run what the shell puts on its PATH.
+        eyre::ensure!(
+            self.context_builder.flake.is_none() || !sandbox.is_active(),
+            "task {} has sandbox restrictions, which --flake cannot be combined with yet",
+            task.name
+        );
         let _created_output_dirs = task_cache_sandbox::CreatedDirs::create(&output_dirs)?;
         // Under `cache.sandbox` the shared temp directory is closed and the task
         // writes to its own. A `#!` run script is a file mise wrote to the

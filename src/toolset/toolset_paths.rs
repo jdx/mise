@@ -141,6 +141,7 @@ impl Toolset {
         // 7. env_results.env_paths (from load_post_env like _.path directives) - these go at the front
         let mut paths = env_results.env_paths.into_iter().chain(paths).collect();
         self.apply_command_wrapper_paths(config, &mut paths)?;
+        self.put_flake_paths_first(&mut paths);
         Ok(paths)
     }
 
@@ -160,6 +161,8 @@ impl Toolset {
         let mut user_paths = env_results.env_paths;
         user_paths.extend(config.path_dirs().await?.clone());
         self.apply_command_wrapper_paths(config, &mut user_paths)?;
+        // An explicit flake shell's entries come first, never filtered.
+        self.put_flake_paths_first(&mut user_paths);
 
         // Tool paths start empty
         let mut tool_paths = Vec::new();
@@ -183,6 +186,16 @@ impl Toolset {
 
         Ok((user_paths, tool_paths))
     }
+    /// An explicit flake shell is the top layer: its `PATH` entries go ahead
+    /// of every other directory mise adds.
+    fn put_flake_paths_first(&self, paths: &mut Vec<PathBuf>) {
+        if let Some(layer) = &self.flake {
+            let ours = layer.path();
+            paths.retain(|path| !ours.contains(path));
+            paths.splice(0..0, ours);
+        }
+    }
+
     /// Select wrappers after tool templates and runtime options have been resolved.
     fn apply_command_wrapper_paths(&self, config: &Config, paths: &mut Vec<PathBuf>) -> Result<()> {
         paths.retain(|path| path != &*crate::dirs::COMMAND_WRAPPERS);

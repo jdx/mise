@@ -1,4 +1,11 @@
-backends = ["aqua:jqlang/jq", "asdf:mise-plugins/asdf-jq"]
+backends = [
+  "aqua:jqlang/jq",
+  "asdf:mise-plugins/asdf-jq",
+  { full = "nix:jq", platforms = [
+    "linux-x64",
+    "macos-arm64",
+  ] },
+]
 description = "Command-line JSON processor"
 test = { cmd = "jq --version", expected = "jq-{{version}}" }
 version_order = "source"

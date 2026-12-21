@@ -559,6 +559,33 @@ run = 'echo deploy'
 }
 
 #[test]
+fn native_packages_are_inert_and_scoped() {
+    let config: MiseToml = toml::from_str(
+        r#"
+        [packages]
+        "conda:openssl" = ">=3,<4"
+        [tasks.test.packages]
+        sqlite = "*"
+    "#,
+    )
+    .unwrap();
+    assert_eq!(
+        config.clone().packages(),
+        IndexMap::from([("conda:openssl".to_owned(), ">=3,<4".to_owned())])
+    );
+    assert_eq!(config.tasks.0["test"].packages["sqlite"], "*");
+    assert!(config.tasks.0["test"].tools.is_empty());
+    assert!(MiseToml::default().packages().is_empty());
+    for table in [
+        "packages",
+        "tasks.test.packages",
+        "task_templates.base.packages",
+    ] {
+        assert!(toml::from_str::<MiseToml>(&format!("[{table}]\nsqlite = 3")).is_err());
+    }
+}
+
+#[test]
 fn test_task_templates_confirm_parses() {
     let body = r#"
 [task_templates.deploy]

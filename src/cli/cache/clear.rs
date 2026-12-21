@@ -94,14 +94,16 @@ impl CacheClear {
             for p in cache_dirs {
                 if p.exists() {
                     debug!("clearing cache from {}", display_path(&p));
-                    handle_remove_result(&p, remove_all_with_retry(&p))?;
+                    clear_directory(&p, || remove_all_with_retry(&p))?;
                 }
             }
             // Also clear env cache when clearing all caches
             if self.tool.is_none() {
-                CachedEnv::clear()?;
+                clear_directory(&CachedEnv::cache_dir(), CachedEnv::clear)?;
                 let task_cache_state = crate::dirs::STATE.join("task-artifacts");
-                handle_remove_result(&task_cache_state, remove_all_with_retry(&task_cache_state))?;
+                clear_directory(&task_cache_state, || {
+                    remove_all_with_retry(&task_cache_state)
+                })?;
             }
             match &self.tool {
                 Some(tools) => info!("cache cleared for {}", tools.join(", ")),
@@ -110,6 +112,16 @@ impl CacheClear {
         }
         Ok(())
     }
+}
+
+fn clear_directory(path: &std::path::Path, remove: impl FnOnce() -> Result<()>) -> Result<()> {
+    #[cfg(nix_platform)]
+    let (_tree, mounted) = crate::backend::NixStoreRemoval::protect_cache(path)?;
+    #[cfg(nix_platform)]
+    if mounted {
+        return handle_remove_result(path, crate::backend::NixStoreRemoval::clear_contents(path));
+    }
+    handle_remove_result(path, remove())
 }
 
 fn handle_remove_result(path: &std::path::Path, result: Result<()>) -> Result<()> {

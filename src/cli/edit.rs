@@ -151,6 +151,7 @@ impl BackendProvider for MiseBackendProvider {
                 BackendType::Github => ("github", Some("Install from GitHub releases")),
                 BackendType::Gitlab => ("gitlab", Some("Install from GitLab releases")),
                 BackendType::Go => ("go", Some("Install Go modules")),
+                BackendType::Nix => ("nix", Some("Install verified Nix binary cache outputs")),
                 BackendType::Npm => ("npm", Some("Install npm packages globally")),
                 BackendType::Packslip => {
                     ("packslip", Some("Install from a vendor's signed packslip"))

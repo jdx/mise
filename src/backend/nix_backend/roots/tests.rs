@@ -1,0 +1,193 @@
+use super::*;
+
+#[test]
+fn data_path_fits_exactly_or_links_to_an_owned_short_store() -> Result<()> {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let data = tmp.path().canonicalize()?;
+    let path = data.join("nix");
+    let limit = path.as_os_str().len();
+    assert!(prefer_data_path(&data, limit));
+    assert!(!prefer_data_path(&data, limit - 1));
+    let root = data.join(".mpkg");
+    create_root(&root, &data, false)?;
+    link_short_root(&data, &root)?;
+    link_short_root(&data, &root)?;
+    assert_eq!(path.read_link()?, root);
+    assert!(!prefer_data_path(&data, limit));
+    let alias = data.join("alias");
+    symlink(&data, &alias)?;
+    check_existing(&root, &alias, false)?;
+    assert!(check_existing(&root, &root, true).is_err());
+    fs::remove_file(&path)?;
+    fs::write(&path, "other")?;
+    link_short_root(&data, &root)?;
+    assert_eq!(fs::read(&path)?, b"other");
+    Ok(())
+}
+
+#[test]
+fn evaluated_root_preserves_the_catalog_path_in_either_order() -> Result<()> {
+    for evaluated_first in [true, false] {
+        let tmp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let data = tmp.path().canonicalize()?;
+        let catalog = data.join("nix");
+        let limit = catalog.as_os_str().len();
+        let evaluated = data.join(".mpkg");
+        assert!(evaluated.as_os_str().len() > limit);
+        if evaluated_first {
+            drop(open_root(&evaluated, &data, true)?);
+        }
+        assert!(prefer_data_path(&data, limit));
+        let store = open_root(&catalog, &data, true)?;
+        if !evaluated_first {
+            drop(open_root(&evaluated, &data, true)?);
+        }
+        check_locked_directory(&store, &catalog)?;
+        assert!(prefer_data_path(&data, limit));
+    }
+    Ok(())
+}
+
+#[test]
+fn evaluated_root_does_not_replace_or_authorize_a_foreign_link() -> Result<()> {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let data = tmp.path().canonicalize()?;
+    let foreign = data.join("foreign");
+    fs::create_dir(&foreign)?;
+    symlink(&foreign, data.join("nix"))?;
+    let _guard = open_root(&data.join(".mpkg"), &data, true)?;
+    assert!(!prefer_data_path(&data, usize::MAX));
+    assert_eq!(data.join("nix").read_link()?, foreign);
+    assert!(foreign.read_dir()?.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn only_a_marked_private_store_belongs_to_this_data_directory() -> Result<()> {
+    let root = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let data = root.path();
+    assert!(!owned_by_mise(root.path(), data));
+    let marker = root.path().join(".mise-data");
+    fs::write(&marker, data.canonicalize()?.as_os_str().as_bytes())?;
+    assert!(owned_by_mise(root.path(), data));
+    assert!(!owned_by_mise(root.path(), Path::new("/home/test/else")));
+    fs::rename(&marker, root.path().join("other"))?;
+    symlink("other", &marker)?;
+    assert!(!owned_by_mise(root.path(), data));
+    Ok(())
+}
+
+#[test]
+fn root_must_be_absolute_and_outside_nix() -> Result<()> {
+    for bad in [
+        "",
+        ".",
+        "/",
+        "relative",
+        "/nix",
+        "/nix/store",
+        "/mise/../nix",
+        "/with space",
+    ] {
+        assert!(validate_root(Path::new(bad)).is_err(), "{bad}");
+    }
+    validate_root(Path::new("/mise"))?;
+    Ok(())
+}
+
+#[test]
+fn publication_excludes_removal_but_allows_parallel_installs() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let data = tmp.path().canonicalize()?;
+    let first = lock_publication(&data)?;
+    let second = open_directory(&data)?;
+    second.try_lock_shared()?;
+    let removal = open_directory(&data)?;
+    drop(second);
+    assert!(matches!(
+        removal.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(first);
+    removal.try_lock()?;
+    Ok(())
+}
+
+#[test]
+fn custom_parent_aliases_must_be_trusted_throughout() -> Result<()> {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let base = tmp.path().canonicalize()?;
+    let alias = base.join("alias");
+    let real = base.join("real");
+    fs::create_dir(&real)?;
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o700))?;
+    symlink("real", &alias)?;
+    let path = alias.join("root");
+    assert_eq!(resolve_root(&path)?, real.join("root"));
+    assert!(validate_root(&path).is_err());
+    assert!(resolve_root(&base.join("missing/root")).is_err());
+    symlink("/nix", base.join("forbidden"))?;
+    assert!(resolve_root(&base.join("forbidden/root")).is_err());
+    symlink("loop", base.join("loop"))?;
+    assert!(resolve_root(&base.join("loop/root")).is_err());
+    symlink(&base, real.join("back"))?;
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o777))?;
+    assert!(resolve_root(&alias.join("back/root")).is_err());
+    Ok(())
+}
+
+#[test]
+fn preview_checks_the_resolved_parent_without_creating_data() -> Result<()> {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let base = tmp.path().canonicalize()?;
+    let real = base.join("real");
+    fs::create_dir(&real)?;
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o700))?;
+    symlink("real", base.join("alias"))?;
+    let data = base.join("alias/a/b");
+    let path = real.join("a/b/nix");
+    let limit = path.as_os_str().len();
+    assert_eq!(planned_data_root(&data, limit)?, Some(path));
+    assert_eq!(planned_data_root(&data, limit - 1)?, None);
+    assert_eq!(planned_data_root(&real.join("bad name"), usize::MAX)?, None);
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o777))?;
+    assert_eq!(planned_data_root(&data, limit)?, None);
+    assert!(!real.join("a").try_exists()?);
+    symlink("missing", base.join("dangling"))?;
+    assert!(planned_data_root(&base.join("dangling/d"), limit).is_err());
+    Ok(())
+}
+
+#[test]
+fn parent_components_must_resolve_before_creating_external_storage() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let project = root.join("project");
+    fs::create_dir_all(project.join("sub"))?;
+    symlink(project.join("sub"), root.join("alias"))?;
+
+    assert!(outside_project(&project, &project.join("../new/cache"))?);
+    assert!(outside_project(
+        &project,
+        &root.join("alias/../../external")
+    )?);
+    assert!(!outside_project(&project, &root.join("alias/../cache"))?);
+    assert!(!outside_project(
+        &project,
+        &project.join("missing/../../external")
+    )?);
+    assert!(!project.join("missing").exists());
+    Ok(())
+}

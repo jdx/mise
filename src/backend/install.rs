@@ -462,15 +462,17 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         })?);
     }
 
-    // If the install path resolved to a shared dir (but wasn't explicitly set via
-    // --system/--shared), redirect forced or incompatible installs to the primary dir
-    // to avoid modifying shared installs.
-    if (force || !install_satisfied)
-        && tv.install_path.is_none()
-        && env::install_path_category(&tv.install_path()) != env::InstallPathCategory::Local
-    {
-        tv.install_path = Some(tv.ba().installs_path().join(tv.tv_pathname()));
-        install_satisfied = false;
+    // Only an explicit --system/--shared request may replace a shared install.
+    if (force || !install_satisfied || rolling_reinstall) && tv.install_path.is_none() {
+        let destination = tv.install_path();
+        if env::install_path_category(&destination) != env::InstallPathCategory::Local {
+            tv.install_path = Some(tv.ba().installs_path().join(tv.tv_pathname()));
+            install_satisfied = false;
+        } else if tv.ba().install_short() != tv.ba().short {
+            // Routed shorthands bypass the path cache. Removing the local slot
+            // must not redirect a later lookup to a shared copy of that version.
+            tv.install_path = Some(destination);
+        }
     }
 
     let will_uninstall = (force
@@ -490,7 +492,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         if install_tree::enabled(ctx.verify) {
             tv.install_satisfied = Some(true);
         }
-        if let Some((script, true)) = tv.request.options().postinstall() {
+        let message = if let Some((script, true)) = tv.request.options().postinstall() {
             tv.install_satisfied = Some(true);
             ctx.pr
                 .set_message("running custom postinstall hook".to_string());
@@ -499,16 +501,20 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
             if install_tree::generated_bins_marked(&tv.install_path()) {
                 keep_receipt_off_path(&ctx, backend, &tv).await?;
             }
-            ctx.pr.finish_with_icon(
-                "postinstall complete".to_string(),
-                crate::ui::progress_report::ProgressIcon::Skipped,
-            );
+            "postinstall complete"
         } else {
-            ctx.pr.finish_with_icon(
-                "already installed".into(),
-                crate::ui::progress_report::ProgressIcon::Skipped,
-            );
+            "already installed"
+        };
+        // The store can disappear after the initial health check, including
+        // during an always-run hook. Recheck under the same lock as a fresh install.
+        let completion = block_on_lock(|| backend.lock_install_publication())?;
+        if completion.is_some() {
+            backend.verify_install(&ctx, &tv).await?;
         }
+        ctx.pr.finish_with_icon(
+            message.into(),
+            crate::ui::progress_report::ProgressIcon::Skipped,
+        );
         return Ok(tv);
     }
     // The scheduler has released this tool only after its in-batch dependencies
@@ -549,6 +555,11 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
     }
     ctx.pr.start_operations_weighted(&weights);
 
+    // A Nix uninstall authorizes a specific private copy before its hook.
+    // Do not replace it while that claim is held. Never wait for a hook
+    // while holding the slot lock, as the hook may itself invoke mise.
+    let replacement = crate::tool_uninstall_hooks::claim_nix_slot(backend, &tv)?;
+
     if will_uninstall {
         // A reinstall runs no uninstall commands, and the old record goes with
         // the old files, so that a failed replacement is not left holding it.
@@ -587,6 +598,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         }
         restored.is_ok()
     };
+    let publication = block_on_lock(|| backend.lock_install_publication())?;
     if let Err(e) = backend.create_install_dirs(&tv) {
         if restore_kept_symlink(&tv) {
             backend.settle_restored_install(&ctx, &tv).await;
@@ -650,10 +662,21 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         return Err(err);
     }
 
+    // A postinstall command may itself need the exclusive data lock.
+    drop(publication);
+    drop(replacement);
     backend.cleanup_install_dirs(&tv);
+    // Reacquire after the hook and hold through verification, hook recording
+    // and acknowledgment. An implode during the hook may have removed DATA.
+    let _completion;
     let mut postinstalled = false;
-    let finished = match backend.finish_install_changes(&ctx, &tv).await {
-        Ok(()) => {
+    let finished = match backend
+        .finish_install_changes(&ctx, &tv)
+        .await
+        .and_then(|()| block_on_lock(|| backend.lock_install_publication()))
+    {
+        Ok(guard) => {
+            _completion = guard;
             postinstalled = true;
             // After the postinstall hook, so a command it adds is linked too.
             if allocated.is_some()
@@ -680,7 +703,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
         // complete, and the next install repairs it.
         if allocated.is_some() {
             crate::install_layout::resolver::unpublish(&install_path);
-        } else if postinstalled {
+        } else if postinstalled && backend.is_install_path_healthy(&install_path) {
             // Only verification failed, and the version stays in use.
             crate::tool_uninstall_hooks::record_installed(&ctx.config, &tv).await;
         }

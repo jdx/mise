@@ -351,6 +351,39 @@ pub(crate) fn discard(install_path: &Path) {
     }
 }
 
+// The record belongs in STATE, but a Nix copy can be replaced by another
+// invocation with a different STATE. Keep its claim beside the physical
+// slot so removing the slot cannot release the claim during a replacement.
+pub(crate) fn claim_nix_slot<B: Backend + ?Sized>(
+    backend: &B,
+    tv: &ToolVersion,
+) -> Result<Option<std::fs::File>> {
+    if backend.get_type() != crate::backend::backend_type::BackendType::Nix {
+        return Ok(None);
+    }
+    let path = identity(&tv.install_path());
+    let parent = path.parent().wrap_err("missing Nix slot parent")?;
+    file::create_dir_all(parent)?;
+    let key = hash::hash_to_str(&path.file_name().wrap_err("missing Nix slot name")?);
+    let mut options = std::fs::File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NOFOLLOW);
+    }
+    let claim = options
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(parent.join(format!(".mise-nix-{key}.claim")))?;
+    match claim.try_lock() {
+        Ok(()) => Ok(Some(claim)),
+        Err(std::fs::TryLockError::WouldBlock) => bail!("{tv} is already being uninstalled"),
+        Err(std::fs::TryLockError::Error(err)) => Err(err.into()),
+    }
+}
+
 fn claim_path(record: &Path) -> PathBuf {
     record.with_extension("claim")
 }
@@ -358,7 +391,7 @@ fn claim_path(record: &Path) -> PathBuf {
 /// Held by the one removal of an installation that is under way: not waited for, so that
 /// a command which removes the same version again cannot deadlock or rerun them.
 /// A claim that cannot be taken at all does not keep the version from being removed.
-fn claim(record: &Path) -> Result<Option<fslock::LockFile>, ()> {
+pub(crate) fn claim(record: &Path) -> Result<Option<fslock::LockFile>, ()> {
     match LockFile::at(&claim_path(record)).try_lock() {
         Ok(Some(claim)) => Ok(Some(claim)),
         Ok(None) => Err(()),
@@ -393,11 +426,17 @@ pub async fn uninstall_version(
         return backend.uninstall_version(config, tv, pr, true).await;
     }
     let install_path = tv.install_path();
+    // Fix the destination once so routed requests (which bypass INSTALL_PATH_CACHE)
+    // cannot resolve to a different copy (e.g. shared installs) mid-removal.
+    let mut tv = tv.clone();
+    tv.install_path = Some(install_path.clone());
+    let tv = &tv;
     // Named while the installation is there, and forgotten even if nothing runs.
     let record = record_of(&install_path);
     let commands = find(config, tv).await;
     // One removal at a time, with or without commands of its own, so that the version
     // stays in place while another's `preuninstall` runs.
+    let slot_claim = claim_nix_slot(backend.as_ref(), tv)?;
     let Ok(_claim) = claim(&record) else {
         bail!("{tv} is already being uninstalled");
     };
@@ -417,20 +456,21 @@ pub async fn uninstall_version(
         }
     };
     let preuninstall = prepared.as_ref().and_then(|p| p.preuninstall.clone());
+    if preuninstall.is_some() {
+        // A failed ownership check must not leave a working tool dismantled
+        // by its hook. Removal rechecks under the slot lock after the hook.
+        backend.check_install_resources(tv)?;
+    }
     run("preuninstall", &preuninstall);
     let result = backend.uninstall_version(config, tv, pr, false).await;
     let gone = is_gone(&install_path);
-    // Before `postuninstall`, which may run for long enough for the version to be
-    // installed again, with a record of its own.
+    // Cleanup can fail after removal. Run the hook whenever the install
+    // actually disappeared, even if there is a cleanup error to return.
     if gone {
-        // Before `postuninstall`, which may run for long enough for the version to be
-        // installed again, with a record of its own.
+        // Retire the old hook record before allowing a replacement. Keep
+        // the removal claim, but let postuninstall reinstall the same slot.
         forget_removed(&record, &install_path);
-    }
-    // An uninstall can fail after removing the installation, while cleaning up the
-    // download or cache, and a retry would find nothing to uninstall. It can also
-    // succeed without removing anything it could not look at.
-    if gone {
+        drop(slot_claim);
         let postuninstall = prepared.as_ref().and_then(|p| p.postuninstall.clone());
         run("postuninstall", &postuninstall);
     }

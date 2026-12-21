@@ -68,6 +68,9 @@ pub mod install_context;
 pub mod install_layout;
 pub mod install_tree;
 pub mod jobs;
+#[cfg(target_os = "linux")]
+#[cfg_attr(not(nix_store), allow(dead_code))]
+mod linux_mounts;
 pub mod lock_file;
 pub mod lockfile;
 pub mod logger;
@@ -75,6 +78,7 @@ pub(crate) mod maplit;
 pub mod migrate;
 pub mod minisign;
 pub mod oci;
+pub mod packages;
 pub mod packslip;
 mod packslip_forge;
 pub mod packslip_pins;

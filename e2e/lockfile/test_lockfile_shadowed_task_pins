@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+
+export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1 MISE_OFFLINE=1
+mkdir -p .mise/conf.d
+cat >.mise/config.toml <<'TOML'
+[tools]
+dummy = "1.0.0"
+TOML
+cat >.mise/conf.d/tasks.toml <<'TOML'
+[tasks.check]
+tools = { dummy = "2.0.0" }
+run = "touch ran"
+TOML
+
+assert_succeed "mise lock"
+assert_contains "cat .mise/mise.lock" 'version = "2.0.0"'
+
+# A command in config.toml replaces the command in conf.d.
+cat >>.mise/config.toml <<'TOML'
+[tasks.check]
+run = "touch ran"
+TOML
+assert_succeed "mise install"
+assert_not_contains "cat .mise/mise.lock" 'version = "2.0.0"'
+assert_succeed "mise lock --check"
+assert_fail "test -e ran"
+
+# A metadata-only definition still inherits its command's tools.
+cat >.mise/config.toml <<'TOML'
+[tools]
+dummy = "1.0.0"
+[tasks.check]
+description = "overlay"
+TOML
+assert_succeed "mise lock"
+assert_contains "cat .mise/mise.lock" 'version = "2.0.0"'
+assert_succeed "mise install"
+assert_contains "cat .mise/mise.lock" 'version = "2.0.0"'
+assert_succeed "mise lock --check"
+assert_fail "test -e ran"

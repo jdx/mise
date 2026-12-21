@@ -1816,6 +1816,7 @@ impl Bootstrap {
             matrix_json: false,
             output_handler: None,
             context_builder: Default::default(),
+            flake: Default::default(),
             executor: None,
             telemetry: None,
             task_history: None,

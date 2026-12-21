@@ -56,6 +56,11 @@ pub(crate) async fn path_without_tools(config: &Arc<Config>) -> Result<String> {
 }
 
 impl Toolset {
+    /// A flake layer depends on a capture the env cache does not key on.
+    fn env_cache_enabled(&self) -> bool {
+        CachedEnv::is_enabled() && self.flake.is_none()
+    }
+
     /// PATH for an environment mise hands to a child process or prints (`mise x`,
     /// `mise run`, `mise env`): the pristine PATH with the given mise-managed paths
     /// ahead of it.
@@ -114,6 +119,11 @@ impl Toolset {
         let mut path_env = PathEnv::from_iter(pristine.iter().cloned());
         for farm in inserted_farms {
             path_env.mark_managed(farm);
+        }
+        // An explicit flake shell is the top layer: its entries lead, ahead
+        // of the command wrappers and the inherited entries.
+        for path in self.flake.iter().flat_map(|layer| layer.path()) {
+            path_env.add_leading(path);
         }
         for p in paths {
             // mise lists the wrapper directory as an entry of its own when the config has
@@ -386,7 +396,7 @@ impl Toolset {
         config: &Arc<Config>,
     ) -> Result<(EnvMap, BTreeSet<String>, Vec<PathBuf>)> {
         // Try to load from cache if enabled
-        if CachedEnv::is_enabled()
+        if self.env_cache_enabled()
             && let Some(cached) = self.try_load_env_cache_full(config).await?
         {
             trace!("env_cache: using cached environment");
@@ -413,7 +423,7 @@ impl Toolset {
 
         // Save to cache if enabled and no uncacheable directives
         // Use save_env_cache_split to ensure cache is compatible with env_with_path_and_split
-        if CachedEnv::is_enabled() {
+        if self.env_cache_enabled() {
             if env_results.has_uncacheable {
                 debug!(
                     "env_cache: not caching the environment: it has decrypted or redacted values \
@@ -443,7 +453,7 @@ impl Toolset {
     /// for proper handling in hook_env.
     pub async fn env_with_path_and_split(&self, config: &Arc<Config>) -> Result<SplitEnv> {
         // Try to load from cache if enabled
-        if CachedEnv::is_enabled()
+        if self.env_cache_enabled()
             && let Some(cached) = self.try_load_env_cache_full(config).await?
         {
             trace!("env_cache: using cached environment with split paths");
@@ -479,7 +489,7 @@ impl Toolset {
         env.insert(PATH_KEY.to_string(), path_env.to_string());
 
         // Save to cache if enabled and no uncacheable directives
-        if CachedEnv::is_enabled() {
+        if self.env_cache_enabled() {
             if env_results.has_uncacheable {
                 debug!(
                     "env_cache: not caching the environment: it has decrypted or redacted values \
@@ -867,6 +877,12 @@ impl Toolset {
         // continuing to honor an explicit unset from either environment pass.
         if !env_results.env_remove.contains("MANPATH") {
             self.prepend_packslip_manpaths(config, &mut env)?;
+        }
+
+        // An explicit flake shell is the top layer: its variables win over
+        // every layer above, and list_final_paths puts its PATH entries first.
+        if let Some(layer) = &self.flake {
+            layer.apply_variables(&mut env, &mut env_results.env_remove)?;
         }
 
         // Apply redactions from tools-only env vars (e.g. redact=true + tools=true)

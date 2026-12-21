@@ -305,10 +305,25 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("ls", Read),
     ("ls-remote", Read),
     ("lsp", Read),
+    ("nix", Read),
+    ("nix store", Read),
+    // Forgets one cached flake receipt so the next run substitutes a fresh one.
+    ("nix store forget-receipt", Write),
+    // Deletes unreferenced store objects; reinstalling downloads them again.
+    ("nix store gc", Destructive),
+    // Moves a damaged object out of the store; the installs that link it
+    // need a reinstall.
+    ("nix store repair", Destructive),
     ("oci", Read),
     ("oci build", Write),
     ("oci push", Write),
     ("outdated", Read),
+    ("packages", Read),
+    ("packages add", Write),
+    ("packages ls", Read),
+    ("packages remove", Destructive),
+    ("packages upgrade", Write),
+    ("packages why", Read),
     ("packslip", Read),
     ("packslip forget", Write),
     ("packslip pins", Read),
@@ -408,7 +423,8 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
 /// where they exist — otherwise the stale-entry test below fails there.
 ///
 /// `bootstrap packages brew` is `#[cfg(unix)]`; `render-help` is
-/// `#[cfg(debug_assertions)]`.
+/// `#[cfg(debug_assertions)]`; the `nix store` system store commands exist
+/// on Linux and macOS.
 pub(super) const PLATFORM_EFFECTS: &[(&str, SpecCommandEffect)] = &[
     #[cfg(unix)]
     ("bootstrap packages brew", Read),
@@ -418,6 +434,12 @@ pub(super) const PLATFORM_EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("bootstrap packages brew untap", Write),
     #[cfg(debug_assertions)]
     ("render-help", Write),
+    #[cfg(nix_platform)]
+    ("nix store setup", Write),
+    #[cfg(nix_platform)]
+    ("nix store status", Read),
+    #[cfg(nix_platform)]
+    ("nix store teardown", Destructive),
 ];
 
 /// Commands with no fixed effect, and why.
@@ -475,6 +497,19 @@ pub(crate) const UNCLASSIFIED: &[(&str, &str)] = &[
     ("doctor project", "runs project-defined diagnostic commands"),
     ("en", "starts an interactive shell"),
     ("exec", "runs an arbitrary command"),
+    (
+        "nix eval",
+        "can run approved generator derivations with --build-import on Linux",
+    ),
+    (
+        "nix dev",
+        "runs an arbitrary command in a flake development shell",
+    ),
+    (
+        "nix build",
+        "can build missing packages in a sandbox unless --no-build",
+    ),
+    ("nix run", "runs an application selected by a flake"),
     ("mcp", "serves tools that run tasks on request"),
     ("oci run", "runs an arbitrary command in a container"),
     ("run", "runs project tasks"),
@@ -552,6 +587,7 @@ mod tests {
         assert_eq!(cmd("uninstall").effect, Some(Destructive));
         assert_eq!(cmd("ls").effect, Some(Read));
         assert_eq!(cmd("use").effect, Some(Write));
+        assert_eq!(cmd("nix").subcommands["build"].effect, None);
         // Nested commands are reached too.
         assert_eq!(
             cmd("plugins").subcommands["uninstall"].effect,
@@ -564,6 +600,8 @@ mod tests {
         // Anything in UNCLASSIFIED must be left unset, not defaulted.
         assert_eq!(cmd("run").effect, None);
         assert_eq!(cmd("exec").effect, None);
+        assert_eq!(cmd("nix").subcommands["dev"].effect, None);
+        assert_eq!(cmd("nix").subcommands["run"].effect, None);
     }
 
     /// A flag can raise what its command does, and these tables cannot say so: `annotate` walks

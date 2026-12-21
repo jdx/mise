@@ -72,6 +72,23 @@ such as `/usr/bin/env node` or a `-c` command, finds those entries first. Set
 - **`--raw`** — Connect install commands directly to the terminal; implies --jobs=1
 - **`--secrets <SECRET>`** — [experimental] Give the command these secrets (comma-separated); by default it gets none
 - **`--secrets-all`** — [experimental] Give the command every secret the project can inject, except file secrets
+- **`--flake[=FLAKE]`** — [experimental] Add a local flake's development shell to the environment
+
+  FLAKE is a local directory with an optional #name, as for `mise nix
+  dev`. Without a value, the nearest flake's default shell. Its
+  stdenv setup runs once in a sandbox, and what it exports becomes the
+  top layer of the environment: its variables win over every tool,
+  [env] and task variable, and its PATH entries come first. The shell
+  hook does not run unless `mise x` is given --hook.
+- **`--no-flake`** — Run without a flake development shell
+- **`--hook`** — [experimental] Run the flake shell's hook on the host before the command
+
+  Only `mise x` runs the hook. For tasks, use
+  `mise x --flake --hook -- mise run TASK`, which runs them
+  inside the shell, below the project's tools and [env]. The hook is
+  project code. It runs with your permissions, files and network, in
+  bash, after you approve its exact text, and what it exports
+  reaches the command.
 - **`-h --help`** — Print help
 
 ## Examples

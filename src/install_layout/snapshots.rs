@@ -89,7 +89,7 @@ fn path_for(catalog: &Catalog, config: &Path) -> std::path::PathBuf {
 
 /// Hash of file contents, the same way for the bytes of a file on disk and for the
 /// text a config was parsed from.
-pub(crate) fn bytes_hash_of(bytes: &[u8]) -> String {
+pub fn bytes_hash_of(bytes: &[u8]) -> String {
     hash::hash_to_str(&bytes)
 }
 

@@ -699,6 +699,7 @@ impl Upgrade {
                 unplanned: false,
                 group: None,
                 rebase: request.map(|request| request.number),
+                fixup_authors: vec![],
                 published: published.clone(),
                 automerge: false,
             };
@@ -832,7 +833,7 @@ impl Upgrade {
             });
         }
         if !self.is_dry_run() && !self.for_auto_update && !Settings::get().generate_lockfiles() {
-            crate::lockfile::migrate_monorepo_lockfiles(&config, false)?;
+            crate::lockfile::migrate_tool_lockfiles(&config)?;
         }
         let skills = self.upgrade_skills(&mut config).await?;
         let ts = self
@@ -2074,6 +2075,13 @@ impl Upgrade {
                 );
             }
 
+            immediate.retain(|tv| {
+                if let Err(err) = tv.backend().and_then(|backend| backend.check_install_resources(tv)) {
+                    warn!("Failed to uninstall old version of {tv}: {err:#}");
+                    return false;
+                }
+                true
+            });
             if !immediate.is_empty() {
                 let mut progress = removal_progress(
                     &mpr,

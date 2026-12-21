@@ -1,0 +1,470 @@
+use super::CACHE;
+use crate::lockfile::PlatformInfo;
+#[cfg(nix_store)]
+use eyre::WrapErr;
+use eyre::{Result, ensure, eyre};
+use jdix_lib::nix::catalog::{self, InstallRecord, Shard};
+use sha2::{Digest, Sha256};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Automatic,
+    Hosted,
+    #[cfg(nix_store)]
+    Nixpkgs,
+}
+
+impl Source {
+    fn configured() -> Result<Self> {
+        Self::from_index(std::env::var_os("MISE_NIX_INDEX").as_deref())
+    }
+
+    fn from_index(index: Option<&std::ffi::OsStr>) -> Result<Self> {
+        match index {
+            None => Ok(Self::Automatic),
+            Some(name) if name == "hosted" => Ok(Self::Hosted),
+            #[cfg(nix_store)]
+            Some(name) if name == "nixpkgs" => Ok(Self::Nixpkgs),
+            #[cfg(not(nix_store))]
+            Some(name) if name == "nixpkgs" => {
+                eyre::bail!(
+                    "MISE_NIX_INDEX=nixpkgs requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
+                )
+            }
+            _ => eyre::bail!("MISE_NIX_INDEX must be hosted or nixpkgs"),
+        }
+    }
+
+    // Only automatic, unlocked lookups can change sources.
+    fn allows_fallback(self, locked: Option<&PlatformInfo>) -> bool {
+        self == Self::Automatic && locked.is_none()
+    }
+}
+
+#[cfg(nix_store)]
+mod native;
+
+enum Record {
+    Indexed(Box<InstallRecord>),
+    #[cfg(nix_store)]
+    Native(std::sync::Arc<jdix_lib::nix::nixpkgs::Tool>),
+}
+
+#[cfg(nix_store)]
+pub(super) enum Pin<'a> {
+    Indexed(catalog::Output<'a>),
+    Native(&'a jdix_lib::nix::nixpkgs::Tool),
+}
+
+pub(super) struct Output {
+    record: Record,
+    url: Option<String>,
+    platform: &'static str,
+    identity: String,
+}
+
+pub(super) struct CatalogVersions {
+    pub(super) versions: Vec<String>,
+    pub(super) preferred: Option<String>,
+}
+
+fn target(name: &str, platform: &str) -> Result<(&'static str, &'static str)> {
+    match platform {
+        "linux-x64" | "linux-x64-musl" => Ok(("linux-x64", "x86_64-linux")),
+        "macos-arm64" => Ok(("macos-arm64", "aarch64-darwin")),
+        _ => Err(unsupported(name, platform)),
+    }
+}
+
+pub(super) fn unsupported(name: &str, platform: &str) -> eyre::Report {
+    crate::errors::Error::UnsupportedTarget(format!(
+        "no indexed Nix output for nix:{name} on {platform}"
+    ))
+    .into()
+}
+
+// Latest is a publisher decision. A concrete version must select the same
+// output on replay, including when a newer version has become preferred.
+fn preferred<'a>(name: &str, record: Option<&'a InstallRecord>) -> Result<(&'a str, &'a str)> {
+    let r = &record
+        .ok_or_else(|| eyre!("ambiguous Nix version preference for {name}"))?
+        .resolution;
+    ensure!(
+        r.tool == name && r.attr == name && matches!(r.output.as_str(), "bin" | "out"),
+        "invalid preferred Nix output for {name}"
+    );
+    ensure!(
+        r.version != "latest",
+        "expected a concrete Nix version for {name}"
+    );
+    Ok((&r.version, &r.output))
+}
+
+fn identity(record: &InstallRecord) -> Result<String> {
+    // Hash the v2 catalog row, including the flake, output and prefix budget.
+    // Keep the narinfo checksum available for normal artifact verification.
+    Ok(format!(
+        "v1-sha256:{}",
+        hex::encode(Sha256::digest(serde_json::to_vec(record)?))
+    ))
+}
+
+/// `mise lock --check` runs offline, including on a fresh checkout. The
+/// hosted catalog is authenticated during install preparation and the
+/// selected record is checked again under the publication lock.
+pub(super) fn check_entry(name: &str, platform: &str, info: Option<&PlatformInfo>) -> Result<()> {
+    let source = Source::configured()?;
+    #[cfg(nix_store)]
+    if info.is_some() && native::replay(source, info)? {
+        target(name, platform)?;
+        return Ok(());
+    }
+    match source {
+        #[cfg(nix_store)]
+        Source::Nixpkgs => eyre::bail!("missing nixpkgs lock"),
+        Source::Automatic | Source::Hosted => {
+            target(name, platform)?;
+            check_hosted_pin(info)
+        }
+    }
+}
+
+// The record digest covers the evaluated selection. Keep its independently
+// checked source checksum alongside it, so switching both the configured
+// source and the lock checksum cannot reuse an earlier installation.
+pub(super) fn receipt(info: &PlatformInfo) -> Result<String> {
+    let identity = info
+        .nix_record
+        .as_deref()
+        .ok_or_else(|| eyre!("missing Nix record"))?;
+    #[cfg(nix_store)]
+    if identity.starts_with(native::PREFIX) {
+        let checksum = info
+            .checksum
+            .as_deref()
+            .ok_or_else(|| eyre!("missing nixpkgs checksum"))?;
+        return Ok(format!("{identity}\n{checksum}"));
+    }
+    Ok(identity.to_owned())
+}
+
+fn check_hosted_pin(info: Option<&PlatformInfo>) -> Result<()> {
+    check_pin(info, "v1-sha256:")?;
+    if let Some(url) = info.and_then(|i| i.url.as_ref()) {
+        let hash = url
+            .strip_prefix(CACHE)
+            .and_then(|s| s.strip_prefix('/'))
+            .and_then(|s| s.strip_suffix(".narinfo"));
+        ensure!(
+            hash.is_some_and(|h| h.len() == 32
+                && h.bytes()
+                    .all(|b| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&b))),
+            "invalid Nix cache URL in mise.lock"
+        );
+    }
+    Ok(())
+}
+
+fn check_pin(info: Option<&PlatformInfo>, record_prefix: &str) -> Result<()> {
+    fn digest(value: Option<&str>, prefix: &str) -> bool {
+        value.and_then(|s| s.strip_prefix(prefix)).is_some_and(|s| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+    }
+    let info = info.ok_or_else(|| eyre::eyre!("missing Nix lock entry"))?;
+    ensure!(
+        digest(info.nix_record.as_deref(), record_prefix),
+        "missing or invalid Nix record in mise.lock"
+    );
+    ensure!(
+        digest(info.checksum.as_deref(), "sha256:"),
+        "missing or invalid Nix catalog checksum in mise.lock"
+    );
+    Ok(())
+}
+
+impl Output {
+    pub(super) async fn fetch(
+        name: &str,
+        platform: &str,
+        version: &str,
+        locked: Option<&PlatformInfo>,
+    ) -> Result<Self> {
+        let source = Source::configured()?;
+        #[cfg(nix_store)]
+        if native::replay(source, locked)? {
+            return native::evaluate(name, platform, Some(version), locked).await;
+        }
+        let automatic = source.allows_fallback(locked);
+        let exact = version.to_owned();
+        let result = Self::fetch_with(name, platform, automatic, move |name, platform, shard| {
+            #[cfg(nix_store)]
+            if automatic && Self::missing_version(name, platform, &exact, shard)? {
+                return Err(native::MissingVersion.into());
+            }
+            Self::select(name, platform, Some(&exact), shard)
+        })
+        .await;
+        #[cfg(nix_store)]
+        if automatic && native::fallback(&result) {
+            return native::evaluate(name, platform, Some(version), None)
+                .await
+                .wrap_err(
+                    "no hosted Nix index entry available and pinned nixpkgs selection failed",
+                );
+        }
+        result
+    }
+
+    pub(super) async fn versions(name: &str, platform: &str) -> Result<CatalogVersions> {
+        let source = Source::configured()?;
+        #[cfg(nix_store)]
+        if source == Source::Nixpkgs {
+            return native::versions(name, platform).await;
+        }
+        let automatic = source.allows_fallback(None);
+        let result = Self::fetch_with(name, platform, automatic, Self::listing).await;
+        #[cfg(nix_store)]
+        if automatic && native::fallback(&result) {
+            return native::versions(name, platform).await.wrap_err(
+                "no hosted Nix index entry available and pinned nixpkgs selection failed",
+            );
+        }
+        result
+    }
+
+    // Refresh and read once so all candidates and the preference come from
+    // the same authenticated shard, even if another process updates it.
+    async fn fetch_with<T: Send + 'static>(
+        name: &str,
+        platform: &str,
+        _automatic: bool,
+        read: impl FnOnce(&str, &'static str, &Shard) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (platform, system) = target(name, platform)?;
+        #[cfg(nix_store)]
+        {
+            let name = name.to_owned();
+            tokio::task::spawn_blocking(move || {
+                super::hosted::lookup(&name, system, _automatic, |shard| {
+                    read(&name, platform, shard)
+                })
+            })
+            .await?
+        }
+        #[cfg(not(nix_store))]
+        {
+            let _ = (platform, system, read);
+            eyre::bail!(
+                "the hosted Nix index requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
+            )
+        }
+    }
+
+    // A verified shard can establish absence only for a tool it actually
+    // serves. A version with unsupported outputs is not absent. Keep exact
+    // hits independent of the preference and avoid scanning on that path.
+    #[cfg(nix_store)]
+    fn missing_version(
+        name: &str,
+        platform: &'static str,
+        version: &str,
+        shard: &Shard,
+    ) -> Result<bool> {
+        if version == "latest"
+            || shard.lookup(name, version, "bin").is_some()
+            || shard.lookup(name, version, "out").is_some()
+            || shard.versions(name).any(|v| v == version)
+        {
+            return Ok(false);
+        }
+        let listing = Self::listing(name, platform, shard)?;
+        Ok(!listing.versions.is_empty())
+    }
+
+    // A shard can serve exact versions without authorizing a preference.
+    // Keep the signed preference separate from the listing order.
+    fn listing(name: &str, platform: &'static str, shard: &Shard) -> Result<CatalogVersions> {
+        let preferred = if shard.preferred_install().is_some() {
+            Some(
+                Self::select(name, platform, None, shard)?
+                    .version()
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        let versions = shard
+            .versions(name)
+            .filter(|&version| version != "latest" && Some(version) != preferred.as_deref())
+            .filter(|version| {
+                ["bin", "out"]
+                    .iter()
+                    .any(|output| shard.lookup(name, version, output).is_some())
+            })
+            .chain(preferred.as_deref())
+            .map(str::to_owned)
+            .collect();
+        Ok(CatalogVersions {
+            versions,
+            preferred,
+        })
+    }
+
+    #[cfg(nix_store)]
+    pub(super) async fn cached(
+        name: &str,
+        platform: &str,
+        version: &str,
+        locked: Option<&PlatformInfo>,
+    ) -> Result<Self> {
+        let output = if native::replay(Source::configured()?, locked)? {
+            native::evaluate(name, platform, Some(version), locked).await?
+        } else {
+            let (platform, system) = target(name, platform)?;
+            super::hosted::with_cached(name, system, |shard| {
+                Self::select(name, platform, Some(version), shard)
+            })?
+        };
+        output.check_lock(locked)?;
+        Ok(output)
+    }
+
+    fn select(
+        name: &str,
+        platform: &'static str,
+        version: Option<&str>,
+        shard: &Shard,
+    ) -> Result<Self> {
+        let (_, system) = target(name, platform)?;
+        let (version, expected) = if let Some(version) = version {
+            (version, None)
+        } else {
+            let (version, output) = preferred(name, shard.preferred_install())?;
+            (version, Some(output))
+        };
+        let output = if shard.lookup(name, version, "bin").is_some() {
+            "bin"
+        } else {
+            "out"
+        };
+        ensure!(
+            expected.is_none_or(|expected| expected == output),
+            "preferred Nix output for {name} disagrees with its concrete selection"
+        );
+        let pin =
+            catalog::select(shard, name, system, name, [version], output).map_err(|e| match e {
+                catalog::SelectError::NoMatch => unsupported(name, platform),
+                _ => e.into(),
+            })?;
+        let record = pin.record().clone();
+        let key = jdix_lib::narinfo_path(&record.resolution.store_path)
+            .ok_or_else(|| eyre!("invalid Nix output path for {name}"))?;
+        Ok(Self {
+            identity: identity(&record)?,
+            record: Record::Indexed(Box::new(record)),
+            url: Some(format!("{CACHE}/{key}")),
+            platform,
+        })
+    }
+
+    #[cfg(nix_store)]
+    pub(super) fn with_pin<T>(&self, consume: impl FnOnce(Pin<'_>) -> Result<T>) -> Result<T> {
+        let record = match &self.record {
+            Record::Indexed(record) => record,
+            Record::Native(tool) => return consume(Pin::Native(tool)),
+        };
+        let r = &record.resolution;
+        super::hosted::with_cached(&r.tool, &r.system, |shard| {
+            consume(Pin::Indexed(catalog::select_locked(
+                shard, &r.tool, &r.system, &r.attr, &r.version, &r.output, record,
+            )?))
+        })
+    }
+
+    pub(super) fn version(&self) -> &str {
+        match &self.record {
+            Record::Indexed(record) => &record.resolution.version,
+            #[cfg(nix_store)]
+            Record::Native(tool) => &tool.output().record().version,
+        }
+    }
+
+    pub(super) fn name(&self) -> &str {
+        match &self.record {
+            Record::Indexed(record) => &record.resolution.tool,
+            #[cfg(nix_store)]
+            Record::Native(tool) => &tool.output().record().attr,
+        }
+    }
+
+    #[cfg(nix_store)]
+    pub(super) fn max_prefix_bytes(&self) -> usize {
+        match &self.record {
+            Record::Indexed(record) => record.max_prefix_bytes,
+            // Shortest store path minus room for '/' and a one-byte alias.
+            // The relocator checks the actual closure before publication.
+            Record::Native(_) => "/nix/store/".len() + 32 + "-x".len() - 2,
+        }
+    }
+
+    #[cfg(nix_store)]
+    pub(super) fn metadata_key(&self) -> &str {
+        match &self.record {
+            Record::Indexed(record) => &record.narinfo_sha256,
+            Record::Native(_) => self.identity.strip_prefix(native::PREFIX).unwrap(),
+        }
+    }
+
+    pub(super) fn ensure_native(&self) -> Result<()> {
+        ensure!(
+            (self.platform == "linux-x64"
+                && cfg!(all(target_os = "linux", target_arch = "x86_64")))
+                || (self.platform == "macos-arm64"
+                    && cfg!(all(target_os = "macos", target_arch = "aarch64"))),
+            "Nix installation for {} requires a matching native host",
+            self.platform
+        );
+        Ok(())
+    }
+
+    pub(super) fn lock(&self) -> PlatformInfo {
+        PlatformInfo {
+            url: self.url.clone(),
+            checksum: Some(match &self.record {
+                Record::Indexed(record) => format!("sha256:{}", record.narinfo_sha256),
+                #[cfg(nix_store)]
+                Record::Native(tool) => {
+                    native::checksum(&tool.output().record().source_nar_hash).expect("verified SRI")
+                }
+            }),
+            nix_record: Some(self.identity.clone()),
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn check_lock(&self, info: Option<&PlatformInfo>) -> Result<()> {
+        let expected = self.lock();
+        ensure!(
+            info.is_some_and(
+                |p| p.checksum == expected.checksum && (p.url.is_none() || p.url == expected.url)
+            ),
+            "mise.lock must match the Nix catalog checksum and any supplied cache URL for nix:{}@{} on {}",
+            self.name(),
+            self.version(),
+            self.platform
+        );
+        ensure!(
+            info.and_then(|p| p.nix_record.as_deref()) == Some(self.identity.as_str()),
+            "mise.lock Nix record is missing or differs from the verified selection"
+        );
+        Ok(())
+    }
+}
+
+// The fixtures sign rows with jdix-index, a dependency only where the
+// hosted Nix catalog is used.
+#[cfg(all(test, nix_store))]
+mod tests;

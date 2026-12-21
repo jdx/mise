@@ -22,6 +22,13 @@ fn main() -> Result<()> {
         macos: { target_os = "macos" },
         linux: { target_os = "linux" },
         vfox: { any(feature = "vfox", target_os = "windows") },
+        // The Nix backend (mise-pkg's store, builder and evaluator). It only
+        // runs on Linux and macOS, and builds can drop it with
+        // `--no-default-features` to save compile time and memory.
+        // Store safety checks (mounts, ownership, locks) that need no mise-pkg
+        // crates, so a build without `nix` still refuses to delete a store.
+        nix_platform: { any(target_os = "linux", target_os = "macos") },
+        nix_store: { all(feature = "nix", any(target_os = "linux", target_os = "macos")) },
     }
     built::write_built_file()?;
     link_without_pie();

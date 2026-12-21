@@ -581,7 +581,33 @@ impl TaskExecutor {
         else {
             return Ok(TaskRunOutcome::default());
         };
-        let sliced = shard_slice.is_some();
+        // A remote task resolves its packages on the host that runs it.
+        let package_environment = if self.dry_run || self.remote.is_some() {
+            Ok(None)
+        } else {
+            Box::pin(task_package_environment(config, task)).await
+        };
+        // Give skip_if the installed libraries when available. A missing or stale
+        // group only prevents execution if the condition decides to run the task.
+        let (package_environment, package_error) = match package_environment {
+            Ok(environment) => (environment, None),
+            Err(err) if task.skip_if.is_some() && !self.force => (None, Some(err)),
+            Err(err) => return Err(err),
+        };
+        // Neither source freshness nor artifact keys account for a native
+        // group or the local prefix a build can embed in its outputs.
+        let remote_packages = self.remote.is_some()
+            && (!task.packages.is_empty()
+                || config
+                    .config_files
+                    .values()
+                    .any(|cf| !cf.packages().is_empty())
+                || (config.monorepo_root().is_some()
+                    && Settings::get().experimental_enabled(&mise_config::experimental::PACKAGES)));
+        let unkeyed_run = shard_slice.is_some()
+            || package_environment.is_some()
+            || package_error.is_some()
+            || remote_packages;
         // The dependency state this run builds on, taken before anything runs so a dependency
         // that finishes in another invocation meanwhile is not recorded as consumed.
         // Only a task with `sources` is judged by freshness or the artifact cache, so only it
@@ -617,11 +643,15 @@ impl TaskExecutor {
             && task.cache.as_ref().is_some_and(|cache| cache.enabled)
             && grant.is_empty()
             && !parallel_script;
+        // Source freshness knows nothing of tools. An explicit flake shell
+        // can change every tool a task runs, so with one the task runs; the
+        // artifact cache keys the shell instead.
         if !artifact_cache_enabled
             && !parallel_script
             && !self.force
-            && !sliced
+            && !unkeyed_run
             && !dependency_did_work
+            && self.context_builder.flake.is_none()
             && sources_are_fresh(task, config, dependency_snapshot.as_deref()).await?
         {
             if !self.quiet(Some(task)) {
@@ -640,7 +670,12 @@ impl TaskExecutor {
             mise_env_keys,
             rendered_defaults,
         } = self
-            .prepare_task_context(config, task, otel_span_cx.as_ref())
+            .prepare_task_context(
+                config,
+                task,
+                package_environment.as_ref(),
+                otel_span_cx.as_ref(),
+            )
             .await?;
         set_shard_env(&mut env, &mut env_remove, shard_slice.as_deref());
         // A granted secret registers its redaction only once fnox returns it, below, so a
@@ -685,6 +720,10 @@ impl TaskExecutor {
             }
         }
 
+        if let Some(err) = package_error {
+            return Err(err);
+        }
+
         // Confirmation must happen before a cache restore because restoring
         // outputs mutates the working tree just like executing the task.
         // A task without `interactive` holds the terminal shared with other tasks, so an
@@ -719,7 +758,8 @@ impl TaskExecutor {
         } else {
             Some(Vec::new())
         };
-        let artifact_cache = if artifact_cache_enabled && (sliced || unkeyed_inputs.is_none()) {
+        let artifact_cache = if artifact_cache_enabled && (unkeyed_run || unkeyed_inputs.is_none())
+        {
             // No key can describe this run, or it runs only one shard's slice, so nothing is
             // looked up, stored or published.
             // An earlier key must not keep approving the outputs this run may leave partial.
@@ -1169,10 +1209,10 @@ impl TaskExecutor {
             retry: false,
         };
 
-        // The slice's outputs must not make a later full run look up to date, so the sources
+        // Unkeyed outputs must not make a later full run look up to date, so the sources
         // are marked stale until one completes. Only now, once the task is about to run: a dry
         // run, a met `skip_if` or a declined confirmation changes no output.
-        if sliced && !parallel_script && !self.dry_run {
+        if unkeyed_run && !parallel_script && !self.dry_run {
             Box::pin(crate::task::task_source_checker::mark_sources_stale(
                 task, config,
             ))
@@ -1256,24 +1296,29 @@ impl TaskExecutor {
                     if !parallel_script {
                         remove_auto_output(task, config).await?;
                     }
-                    self.exec_task_run_entries(
-                        rendered_run_scripts,
-                        TaskRunEntriesContext {
-                            config,
-                            exec: exec_ctx,
-                            task_env: &task_env,
-                            sched_tx: sched_tx.clone(),
-                            guard: &mut confirm_guard,
-                            completion_state: &completion_state,
-                            semaphore: semaphore.clone(),
-                            permit: &mut *permit,
-                            holds_locks: task_locks.as_ref().is_some_and(|held| !held.is_empty()),
-                            template_extras: &template_extras,
-                            cli_grant: self
-                                .cli_secrets
-                                .as_ref()
-                                .and_then(|cli| cli.for_task(task, injected)),
-                        },
+                    // Keep the nested task execution future off the worker stack.
+                    Box::pin(
+                        self.exec_task_run_entries(
+                            rendered_run_scripts,
+                            TaskRunEntriesContext {
+                                config,
+                                exec: exec_ctx,
+                                task_env: &task_env,
+                                sched_tx: sched_tx.clone(),
+                                guard: &mut confirm_guard,
+                                completion_state: &completion_state,
+                                semaphore: semaphore.clone(),
+                                permit: &mut *permit,
+                                holds_locks: task_locks
+                                    .as_ref()
+                                    .is_some_and(|held| !held.is_empty()),
+                                template_extras: &template_extras,
+                                cli_grant: self
+                                    .cli_secrets
+                                    .as_ref()
+                                    .and_then(|cli| cli.for_task(task, injected)),
+                            },
+                        ),
                     )
                     .await?;
                     trace!(
@@ -1356,7 +1401,7 @@ impl TaskExecutor {
 
         // A dry run ran nothing, so it must not record that the task caught up with its
         // dependencies.
-        if !parallel_script && !self.dry_run && !sliced {
+        if !parallel_script && !self.dry_run && !unkeyed_run {
             save_checksum(task, config, dependency_snapshot.as_deref()).await?;
         }
         // A raw or interactive run stores no artifact, but its key still identifies the
@@ -1443,6 +1488,25 @@ impl TaskExecutor {
             },
         })
     }
+}
+
+async fn task_package_environment(
+    config: &Config,
+    task: &Task,
+) -> Result<Option<jdix_core::PackageEnvironment>> {
+    let view = crate::packages::task_config(config, task).await?;
+    let owner_config = view.as_deref().unwrap_or(config);
+    // parallel_script_task gives each script a scheduler identity. Its package
+    // declaration and lock still belong to the task that contains the script.
+    if task.run_phase == TaskRunPhase::Script
+        && !task.packages.is_empty()
+        && let Some((name, _)) = task.name.rsplit_once('#')
+    {
+        let mut owner = task.clone();
+        owner.name.truncate(name.len());
+        return crate::packages::environment(owner_config, Some((&owner, config)));
+    }
+    crate::packages::environment(owner_config, Some((task, config)))
 }
 
 #[cfg(test)]

@@ -14,6 +14,7 @@ use crate::{backend, parallel};
 pub use builder::{ConfigScope, ToolsetBuilder};
 use console::truncate_str;
 use eyre::{Result, WrapErr, bail};
+pub use flake_layer::FlakeEnv;
 use helpers::TVTuple;
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
@@ -57,6 +58,7 @@ pub(crate) use toolset_env::path_without_tools;
 
 mod builder;
 pub mod env_cache;
+mod flake_layer;
 mod helpers;
 mod install_options;
 pub mod install_state;
@@ -98,6 +100,8 @@ pub struct Toolset {
     /// Original declarations for tools whose active requests were replaced by an environment override.
     pre_env_requests: tool_request_set::RuntimeOptionCandidates,
     tera_ctx: OnceCell<tera::Context>,
+    /// An explicitly selected flake development shell, the top layer.
+    pub flake: Option<Arc<FlakeEnv>>,
 }
 
 impl Debug for Toolset {
@@ -107,6 +111,7 @@ impl Debug for Toolset {
             .field("versions", &self.versions)
             .field("source", &self.source)
             .field("tera_ctx", &self.tera_ctx)
+            .field("flake", &self.flake.as_ref().map(|layer| layer.root()))
             .finish()
     }
 }
@@ -501,7 +506,25 @@ impl Toolset {
         self.list_cached_and_current_backends()
             .into_iter()
             .chain(backend::list())
-            .unique_by(|backend| backend.ba().short.clone())
+            // A preference may point a shorthand at another installation
+            // (jq -> nix:jq). Still enumerate the directory jq owned before
+            // that choice, without changing normal backend resolution.
+            .flat_map(|current| {
+                let ba = current.ba();
+                let recorded = if ba.install_short() != ba.short {
+                    install_state::get_tool(&ba.short)
+                        .filter(|tool| tool.full.is_some())
+                        .and_then(|mut tool| {
+                            tool.explicit_backend = true;
+                            backend::arg_to_backend(tool.into())
+                        })
+                        .filter(|b| !backend::is_disabled_backend_type(&b.get_type()))
+                } else {
+                    None
+                };
+                std::iter::once(current).chain(recorded)
+            })
+            .unique_by(|backend| backend.ba().install_short().to_owned())
             .collect()
     }
 
@@ -1114,14 +1137,14 @@ pub type NeededVersions = HashMap<(String, String), BTreeSet<PathBuf>>;
 
 /// The key a tool version is retained or pruned by.
 ///
-/// A legacy install is `(short, version)`. An identity-layout installation is
+/// A legacy install is `(install_short, version)`. An identity-layout installation is
 /// keyed by its directory alone, with an empty tool name, so that a request
 /// spelled `age` and one spelled `aqua:FiloSottile/age` protect the same
 /// installation, and two variants of one version are two keys.
 pub fn needed_key(tv: &ToolVersion) -> (String, String) {
     match crate::install_layout::resolver::dir_name_of(&tv.install_path()) {
         Some(dir) => (String::new(), dir),
-        None => (tv.ba().short.to_string(), tv.tv_pathname()),
+        None => (tv.ba().install_short().to_owned(), tv.tv_pathname()),
     }
 }
 
@@ -1275,6 +1298,11 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
         // A tool version that no longer parses is skipped like a config that no
         // longer parses, so one broken project does not stop the whole prune.
         let project = projects.around(&cf);
+        let keep_templated = |short: &str, needed: &mut NeededVersions| {
+            for ba in crate::config::templated_backends(config, &project, &cf, short) {
+                keep_every_installation(&ba, &path, needed);
+            }
+        };
         let mut requests = match requests {
             Ok(requests) => {
                 crate::config::route_project_tool_aliases(config, &project, &cf, requests)
@@ -1286,7 +1314,7 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
                 Ok(requests) => {
                     crate::config::report_tracked_config_error(&path, &err);
                     for short in cf.templated_tool_backends() {
-                        keep_every_installation(&short, &path, &mut needed);
+                        keep_templated(&short, &mut needed);
                     }
                     crate::config::route_project_tool_aliases(config, &project, &cf, requests)
                 }
@@ -1303,11 +1331,11 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
             }
             if current.keep_all {
                 for short in cf.templated_tool_backends() {
-                    keep_every_installation(&short, &path, &mut needed);
+                    keep_templated(&short, &mut needed);
                 }
             }
             for short in &current.keep_tools {
-                keep_every_installation(short, &path, &mut needed);
+                keep_templated(short, &mut needed);
             }
         }
         let files = [(path.clone(), cf.clone())].into_iter().collect();
@@ -1325,7 +1353,7 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
             requests.add_version(tvr, &cf.source());
         }
         for short in &task_templated {
-            keep_every_installation(short, &path, &mut needed);
+            keep_templated(short, &mut needed);
         }
         let mut ts = Toolset::from(requests);
         ts.resolve_with_opts(config, &opts).await?;
@@ -1448,9 +1476,30 @@ pub async fn prunable_tools(
     tools: Vec<&BackendArg>,
     scope: PruneScope,
 ) -> Result<Vec<(Arc<dyn Backend>, ToolVersion)>> {
-    Ok(prunable_tools_with_sources(config, tools, scope, None)
+    #[allow(unused_mut)]
+    let mut to_delete = prunable_tools_with_sources(config, tools, scope, None)
         .await?
-        .to_delete)
+        .to_delete;
+    #[cfg(all(nix_platform, not(nix_store)))]
+    keep_nix_installs(&mut to_delete);
+    Ok(to_delete)
+}
+
+/// A build without the Nix backend can't retire a Nix install's private
+/// prefix, so pruning keeps those installs and removes the rest. Removing
+/// one by name, as `mise uninstall` does, still refuses. Returns the kept
+/// versions.
+#[cfg(all(nix_platform, not(nix_store)))]
+pub fn keep_nix_installs(to_delete: &mut Vec<(Arc<dyn Backend>, ToolVersion)>) -> Vec<ToolVersion> {
+    let mut kept = vec![];
+    to_delete.retain(|(backend, tv)| {
+        let nix = backend.get_type() == crate::backend::backend_type::BackendType::Nix;
+        if nix {
+            kept.push(tv.clone());
+        }
+        !nix
+    });
+    kept
 }
 
 /// Which install directories pruning may remove versions from.
@@ -1724,17 +1773,16 @@ async fn is_version_satisfied(
 
 /// Keep every installed version of a tool for `source`, for a config whose
 /// templated versions of it cannot be told apart.
-fn keep_every_installation(short: &str, source: &Path, needed: &mut NeededVersions) {
-    let ba = crate::args::BackendArg::from(short);
-    if let Some(backend) = backend::get(&ba) {
+fn keep_every_installation(ba: &BackendArg, source: &Path, needed: &mut NeededVersions) {
+    if let Some(backend) = backend::get(ba) {
         for v in backend.list_installed_versions() {
             needed
-                .entry((ba.short.clone(), v))
+                .entry((backend.ba().install_short().to_owned(), v))
                 .or_default()
                 .insert(source.to_path_buf());
         }
     }
-    for (_, dir) in crate::install_layout::resolver::installs_of(&ba) {
+    for (_, dir) in crate::install_layout::resolver::installs_of(ba) {
         if let Some(dir) = crate::install_layout::resolver::dir_name_of(&dir) {
             needed
                 .entry((String::new(), dir))
@@ -1743,12 +1791,12 @@ fn keep_every_installation(short: &str, source: &Path, needed: &mut NeededVersio
         }
     }
     if ba.backend_type() == crate::backend::backend_type::BackendType::Pipx
-        && let Err(err) = keep_environment_pythons(&ba, source, needed)
+        && let Err(err) = keep_environment_pythons(ba, source, needed)
     {
         // The environments stay, but which Python they run on is unknown, so
         // keep every Python rather than risk removing the one in use.
         warn!("{err:#}; keeping every Python installation");
-        keep_every_installation("python", source, needed);
+        keep_every_installation(&BackendArg::from("python"), source, needed);
     }
 }
 
@@ -2283,7 +2331,7 @@ async fn collect_needed_versions(
                     .or_default()
                     .insert(source.to_path_buf());
             } else {
-                keep_every_installation(&tv.ba().short, source, needed);
+                keep_every_installation(tv.ba(), source, needed);
             }
         }
         // Offline can't resolve `sub-N:latest` to a concrete version
@@ -2295,7 +2343,7 @@ async fn collect_needed_versions(
             && orig_version == "latest"
             && let Ok(backend) = tv.backend()
         {
-            let short = tv.ba().short.to_string();
+            let short = tv.ba().install_short().to_owned();
             for v in backend.list_installed_versions() {
                 needed
                     .entry((short.clone(), v))

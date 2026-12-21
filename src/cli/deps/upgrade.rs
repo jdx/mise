@@ -219,6 +219,7 @@ impl DepsUpgrade {
             unplanned: false,
             group: None,
             rebase: None,
+            fixup_authors: vec![],
             published: Default::default(),
             automerge: false,
         };

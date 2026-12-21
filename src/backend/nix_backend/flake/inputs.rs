@@ -1,0 +1,321 @@
+use super::super::install;
+use super::cache::Cache;
+use eyre::Result;
+use jdix_nix_build::{FetchedSources, LocalFlake, Request};
+use std::io::{self, Read};
+
+pub(super) fn fetch_pinned(lock: &str, cache: &Cache, offline: bool) -> Result<FetchedSources> {
+    use sha2::{Digest, Sha256};
+    Ok(FetchedSources::fetch_with(
+        lock,
+        Sha256::digest(lock).into(),
+        cache,
+        transport(offline),
+    )?)
+}
+
+pub(super) fn fetch(project: &LocalFlake, cache: &Cache, offline: bool) -> Result<FetchedSources> {
+    Ok(project.fetch_with(cache, transport(offline))?)
+}
+
+fn transport(offline: bool) -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>> {
+    // A warm cache needs no client. Keep Git independent of ambient proxies.
+    let mut archives = None;
+    let mut git = None;
+    move |request| {
+        if offline {
+            return Err(io::Error::other(
+                "missing locked flake input in offline mode",
+            ));
+        }
+        if request.headers.is_empty() && request.body.is_none() {
+            let (origin, key) = archive_location(request.url)?;
+            let client = match archives.as_ref() {
+                Some(client) => client,
+                None => archives.insert(install::client().map_err(io::Error::other)?),
+            };
+            return install::download(client, origin, &key);
+        }
+        let client = match git.as_ref() {
+            Some(client) => client,
+            None => git.insert(
+                mise_tls::build_client(|| install::client_builder().no_proxy())
+                    .map_err(io::Error::other)?,
+            ),
+        };
+        install::send(git_request(
+            client,
+            request.url,
+            request.headers,
+            request.body,
+        )?)
+    }
+}
+
+// Only the two read-only Git protocol v2 endpoints. The fetcher supplies
+// protocol headers and a packet-line body, never arbitrary lock headers.
+fn git_request(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> io::Result<reqwest::RequestBuilder> {
+    let invalid = || io::Error::other("expected a public GitHub upload-pack request");
+    let suffix = if body.is_some() {
+        "/git-upload-pack"
+    } else {
+        "/info/refs?service=git-upload-pack"
+    };
+    let (owner, repo) = url
+        .strip_prefix("https://github.com/")
+        .and_then(|s| s.strip_suffix(suffix))
+        .and_then(|s| s.split_once('/'))
+        .ok_or_else(invalid)?;
+    if !github_component(owner)
+        || owner.len() > 39
+        || owner.starts_with('-')
+        || owner.ends_with('-')
+        || owner.contains(['.', '_'])
+        || !github_component(repo.strip_suffix(".git").unwrap_or(repo))
+    {
+        return Err(invalid());
+    }
+    upload_pack(client, url, headers, body)
+}
+
+// Call only after the exact endpoint has been authorized for this fetcher.
+pub(super) fn upload_pack(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> io::Result<reqwest::RequestBuilder> {
+    let mut request = match body {
+        None => client.get(url),
+        Some(bytes) => client.post(url).body(bytes.to_vec()),
+    };
+    for &(name, value) in headers {
+        if !matches!(
+            (name, value),
+            ("Git-Protocol", "version=2")
+                | ("Content-Type", "application/x-git-upload-pack-request")
+                | ("Accept", "application/x-git-upload-pack-result")
+        ) {
+            return Err(io::Error::other("invalid Git upload-pack headers"));
+        }
+        request = request.header(name, value);
+    }
+    Ok(request)
+}
+
+fn github_component(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+        && name.len() <= 100
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+// Fetch the locked release directly. Never resolve a moving channel or
+// use a lock-supplied origin. The evaluator checks the revision and pin.
+fn archive_location(url: &str) -> io::Result<(&'static str, String)> {
+    const RELEASES: &str = "https://releases.nixos.org";
+    if let Some(key) = jdix_nix_build::nixos_release_path(url) {
+        return Ok((RELEASES, key.to_owned()));
+    }
+    Ok(("https://codeload.github.com", github_archive(url)?))
+}
+
+// Avoid following redirects and never pass a lock-supplied host, query,
+// credentials, ref name or encoded path to the HTTP transport.
+fn github_archive(url: &str) -> io::Result<String> {
+    let invalid = || io::Error::other("expected a pinned public GitHub flake input");
+    let path = url
+        .strip_prefix("https://github.com/")
+        .ok_or_else(invalid)?;
+    let mut fields = path.split('/');
+    let (Some(owner), Some(repo), Some("archive"), Some(file), None) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) else {
+        return Err(invalid());
+    };
+    let revision = file.strip_suffix(".tar.gz").ok_or_else(invalid)?;
+    if !github_component(owner)
+        || !github_component(repo)
+        || revision.len() != 40
+        || !revision.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(invalid());
+    }
+    Ok(format!("{owner}/{repo}/tar.gz/{revision}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locked_channel_archives_use_only_release_paths() {
+        let origin = "https://releases.nixos.org";
+        for key in [
+            "nixos/25.05/nixos-25.05.813814.ac62194c3917/nixexprs.tar.xz",
+            "nixos/26.05/nixos-26.05.16066.5d67bbb77f88/nixexprs.tar.zst",
+        ] {
+            let url = format!("{origin}/{key}");
+            assert_eq!(archive_location(&url).unwrap(), (origin, key.to_owned()));
+            assert!(archive_location(&url.replace("/nixos-", "/nixos-24.11.")).is_err());
+            assert!(archive_location(&url.replace("/nixos/", "/nixos/unstable/")).is_err());
+        }
+        let mismatched =
+            format!("{origin}/nixos/25.11/nixos-25.05.813814.ac62194c3917/nixexprs.tar.xz");
+        assert!(archive_location(&mismatched).is_err());
+        let release = "26.11pre1118975.2074cc672349";
+        for path in ["nixpkgs/nixpkgs-", "nixos/unstable/nixos-"] {
+            for ext in ["xz", "zst"] {
+                let key = format!("{path}{release}/nixexprs.tar.{ext}");
+                let url = format!("{origin}/{key}");
+                assert_eq!(archive_location(&url).unwrap(), (origin, key));
+                for bad in [
+                    url.replace(origin, "https://channels.nixos.org"),
+                    url.replace(origin, "https://releases.nixos.org@other.invalid"),
+                    url.replace(origin, "https://releases.nixos.org.example"),
+                    url.replace(release, "latest"),
+                    url.replace(release, "26.11pre1.123456789abc/%2e%2e"),
+                    url.replace(release, "26.11pre1.123456789abc/.."),
+                    url.replace("nixexprs", "other"),
+                    format!("{url}?token=ignored"),
+                    format!("{url}#fragment"),
+                ] {
+                    assert!(archive_location(&bad).is_err(), "{bad}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_pinned_public_github_inputs_use_the_transport() {
+        let rev = "42f17a57f4f6e33b3de3dca0a2a5ea5233169d02";
+        let url = format!("https://github.com/NixOS/nixpkgs/archive/{rev}.tar.gz");
+        assert_eq!(
+            github_archive(&url).unwrap(),
+            format!("NixOS/nixpkgs/tar.gz/{rev}")
+        );
+        for bad in [
+            url.replace("github.com", "github.com.evil.invalid"),
+            url.replace("github.com", "github.com@127.0.0.1"),
+            url.replace("NixOS", ".."),
+            url.replace("NixOS", "%2E%2E"),
+            url.replace("nixpkgs", "nested/repo"),
+            url.replace("nixpkgs", "repo?key=something"),
+            url.replace(rev, "main"),
+            format!("{url}#fragment"),
+        ] {
+            assert!(github_archive(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn github_smart_http_preserves_git_packets_and_restricts_endpoints() -> Result<()> {
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let base = "https://github.com/sample-org/tool.git";
+        let refs = format!("{base}/info/refs?service=git-upload-pack");
+        let upload = format!("{base}/git-upload-pack");
+        let protocol = ("Git-Protocol", "version=2");
+        let get = git_request(&client, &refs, &[protocol], None)?.build()?;
+        assert_eq!(get.method(), reqwest::Method::GET);
+        assert_eq!(get.url().as_str(), refs);
+        assert_eq!(get.headers()["Git-Protocol"], "version=2");
+        let headers = [
+            ("Content-Type", "application/x-git-upload-pack-request"),
+            ("Accept", "application/x-git-upload-pack-result"),
+            protocol,
+        ];
+        let packet = b"0012command=fetch\n0000";
+        let post = git_request(&client, &upload, &headers, Some(packet))?.build()?;
+        assert_eq!(post.method(), reqwest::Method::POST);
+        assert_eq!(post.url().as_str(), upload);
+        assert_eq!(post.body().unwrap().as_bytes().unwrap(), packet);
+        assert_eq!(post.headers().len(), headers.len());
+        for (name, value) in headers {
+            assert_eq!(post.headers()[name], value);
+        }
+        assert!(git_request(&client, &refs.replace(".git/", "/"), &[protocol], None).is_ok());
+        assert!(git_request(&client, &refs, &[protocol], Some(packet)).is_err());
+        assert!(git_request(&client, &upload, &[protocol], None).is_err());
+        assert!(git_request(&client, &refs, &[("Authorization", "bad")], None).is_err());
+        for bad in [
+            refs.replace("https:", "http:"),
+            refs.replace("github.com", "github.com.evil.invalid"),
+            refs.replace("github.com", "github.com@127.0.0.1"),
+            refs.replace("github.com", "user@github.com"),
+            refs.replace("github.com", "github.com:443"),
+            refs.replace("sample-org", ".."),
+            refs.replace("tool.git", "nested/tool.git"),
+            refs.replace("tool.git", "%2E%2E"),
+            refs.replace("tool.git", "tool?query"),
+            refs.replace("git-upload-pack", "git-receive-pack"),
+            format!("{refs}&other=true"),
+        ] {
+            assert!(
+                git_request(&client, &bad, &[protocol], None).is_err(),
+                "{bad}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn offline_git_inputs_require_an_authenticated_cached_tree() -> Result<()> {
+        use jdix_nix_build::SourceCache;
+        use jdix_store::source::{nar_from_files, nar_hash};
+        let dir = tempfile::tempdir()?;
+        let cache = Cache::new(dir.path().join("inputs"))?;
+        let nar = nar_from_files([("file", b"content".as_slice(), false)])?;
+        let hash = nar_hash(&nar);
+        let url = "https://github.com/sample-org/tool.git";
+        let rev = "42f17a57f4f6e33b3de3dca0a2a5ea5233169d02";
+        let lock = serde_json::json!({
+            "version":7, "root":"root", "nodes":{
+                "root":{"inputs":{"tool":"tool"}},
+                "tool":{"flake":false,"original":{"type":"git","url":url},
+                    "locked":{"type":"git","url":url,"rev":rev,"narHash":hash}}
+            }
+        })
+        .to_string();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root)?;
+        std::fs::write(root.join("flake.lock"), &lock)?;
+        std::fs::write(
+            root.join("flake.nix"),
+            r#"{
+            inputs.tool.url = "git+https://github.com/sample-org/tool.git";
+            inputs.tool.flake = false;
+            outputs = { self, tool }: {};
+        }"#,
+        )?;
+        let project = LocalFlake::snapshot(&root, |_| true)?;
+        let miss = fetch(&project, &cache, true).err().unwrap();
+        assert!(format!("{miss:#}").contains("offline mode"));
+        assert!(fetch_pinned(&lock, &cache, true).is_err());
+        cache.store(&hash, &nar)?;
+        for sources in [
+            fetch_pinned(&lock, &cache, true)?,
+            fetch(&project, &cache, true)?,
+        ] {
+            assert_eq!(sources.downloads(), 0);
+            assert_eq!(*sources.archives()?["tool"], *nar);
+            assert_eq!(sources.git_source_info("tool").unwrap().rev, rev);
+        }
+        cache.store(
+            &hash,
+            &nar_from_files([("file", b"changed".as_slice(), false)])?,
+        )?;
+        assert!(fetch_pinned(&lock, &cache, true).is_err());
+        assert!(fetch(&project, &cache, true).is_err());
+        Ok(())
+    }
+}

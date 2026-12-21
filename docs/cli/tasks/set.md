@@ -11,7 +11,7 @@ description: "Change fields of an existing TOML task"
 
 Change fields of an existing TOML task
 
-Updates only the fields given and leaves the rest of the task, and the rest of the file, as they are. A list field such as `--depends` replaces the whole list; `--env-var` and `--tools` add or replace single entries of the task's `env` and `tools` tables. `--unset` removes a field, which is also how a flag such as `hide` goes back to false. A command given after `--` replaces the task's `run`.
+Updates only the fields given and leaves the rest of the task, and the rest of the file, as they are. A list field such as `--depends` replaces the whole list. `--env-var`, `--tools` and `--packages` add or replace individual entries in their respective tables. `--unset` removes a field, which is also how a flag such as `hide` goes back to false. A command given after `--` replaces the task's `run`.
 
 Without `--env`, `--global` or `--path`, edits the one config file that defines the task, and fails when several do. Like `mise tasks add`, it trusts the file's config root so mise loads it, except in safe mode (`MISE_SAFE=1`). File tasks are scripts: use `mise tasks edit` for them.
 
@@ -46,6 +46,9 @@ Without `--env`, `--global` or `--path`, edits the one config file that defines 
 - **`--run-windows <COMMAND>`** — Command to run on Windows (TOML tasks only; ignored with `--file`)
 - **`--shell <SHELL>`** — Run the task in a specific shell
 - **`--silent`** — Do not print the command or its output
+- **`--packages <PACKAGE@VERSION>`** — Native package for a TOML task, such as sqlite or 'conda:openssl@>=3'
+
+  Repeat for several packages. Without a version, writes `*`.
 - **`--tools <TOOL@VERSION>`** — Tool the task needs, such as node@24 or npm:prettier@3; repeat for several
 
   Written to the task's `tools` table. Without a version, writes `latest`.

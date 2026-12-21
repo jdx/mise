@@ -1,6 +1,10 @@
 mod bounded;
 #[cfg(windows)]
 pub mod ctrl_c_group;
+#[cfg(unix)]
+mod foreground;
+#[cfg(target_os = "macos")]
+pub use foreground::ForegroundWatch;
 mod resource_usage;
 
 pub use resource_usage::{ResourceUsage, UsageRecorder};
@@ -479,6 +483,11 @@ fn in_terminal_foreground_pgrp() -> bool {
 static SIGINT_FROM_PROCESS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+// Unlike the dispatch flag, this survives a sweep between spawn and
+// registration. Each foreground child tracks delivery in RunningPid.
+#[cfg(target_os = "linux")]
+static FOREGROUND_TERMINAL_INT: AtomicBool = AtomicBool::new(false);
+
 /// Watch SIGINT from the signal handler itself: note it for
 /// [`crate::cancel::is_cancelled`], and on Linux record where it came from, so
 /// `kill_all` still passes on a SIGINT that was sent to mise alone. Call this
@@ -494,6 +503,8 @@ pub fn track_sigint() {
             signal_hook_registry::register_sigaction(nix::libc::SIGINT, |info| {
                 // The terminal sends SI_KERNEL. `kill` sends SI_USER (0),
                 // and `sigqueue`, `tgkill` and the like send negative codes.
+                FOREGROUND_TERMINAL_INT
+                    .store(info.si_code == nix::libc::SI_KERNEL, Ordering::Relaxed);
                 if info.si_code <= 0 {
                     SIGINT_FROM_PROCESS.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -516,12 +527,7 @@ pub fn track_sigint() {
 /// Whether the SIGINT `kill_all` is about to pass on has already reached the
 /// children that share mise's process group.
 #[cfg(unix)]
-fn sigint_reached_own_pgrp() -> bool {
-    // Take the flag even when it isn't needed, so it never outlives its SIGINT.
-    #[cfg(target_os = "linux")]
-    let from_process = SIGINT_FROM_PROCESS.swap(false, std::sync::atomic::Ordering::Relaxed);
-    #[cfg(not(target_os = "linux"))]
-    let from_process = false;
+fn sigint_reached_own_pgrp(consume: bool) -> bool {
     // An outer mise that owns our process group signals all of it with
     // `killpg`, so the children we share it with got that SIGINT directly,
     // however it looks to us. Without this, a nested mise would pass it on a
@@ -532,7 +538,21 @@ fn sigint_reached_own_pgrp() -> bool {
     if std::env::var_os(TASK_PGID_MANAGED_ENV).is_some() {
         return true;
     }
-    !from_process && in_terminal_foreground_pgrp()
+    #[cfg(target_os = "linux")]
+    {
+        // A controlling terminal broadcasts to its foreground group even
+        // when all three standard streams are redirected. The waiter may
+        // also register after the global sweep consumed its signal origin.
+        if !consume {
+            return FOREGROUND_TERMINAL_INT.load(Ordering::Relaxed);
+        }
+        if SIGINT_FROM_PROCESS.swap(false, Ordering::Relaxed) {
+            return false;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = consume;
+    in_terminal_foreground_pgrp()
 }
 
 /// A started command: its PID, and how many mise had started under that PID by
@@ -600,6 +620,13 @@ fn signal_descendants(pid: u32, signal: nix::sys::signal::Signal) -> bool {
     if !matches!(signal, SIGTERM | SIGKILL) {
         return true;
     }
+    remember_descendants(pid, Some(signal))
+}
+
+// A terminal interrupt already reached the whole group. Remember those
+// descendants for escalation too, without delivering SIGINT twice.
+#[cfg(unix)]
+fn remember_descendants(pid: u32, signal: Option<nix::sys::signal::Signal>) -> bool {
     // Held from before the processes are listed until they are recorded, so that
     // a command cannot exit and be waited for in between.
     let mut stopping = STOPPING_DESCENDANTS.lock().unwrap();
@@ -629,7 +656,7 @@ fn signal_descendants(pid: u32, signal: nix::sys::signal::Signal) -> bool {
             }
         }
     }
-    if signal == SIGKILL {
+    if signal == Some(nix::sys::signal::SIGKILL) {
         // Also what an earlier command under this PID left behind, which only
         // this can reach while `terminate_all` is running.
         for (_, record) in stopping.iter().filter(|((of, _), _)| *of == pid) {
@@ -655,9 +682,11 @@ fn signal_descendants(pid: u32, signal: nix::sys::signal::Signal) -> bool {
         })
         .descendants
         .extend(targets.clone());
-    for target in targets.into_keys() {
-        trace!("{signal}: {target}, started by {pid}");
-        let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(target as i32), signal);
+    if let Some(signal) = signal {
+        for target in targets.into_keys() {
+            trace!("{signal}: {target}, started by {pid}");
+            let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(target as i32), signal);
+        }
     }
     !exited
 }
@@ -1278,21 +1307,43 @@ impl Drop for TimeoutGuard {
 static OUTPUT_LOCK: Mutex<()> = Mutex::new(());
 static RAW_LOCK: Lazy<tokio::sync::RwLock<()>> = Lazy::new(|| tokio::sync::RwLock::new(()));
 
-/// Every running command, and whether [`CmdLineRunner::kill_unspared`] leaves it
-/// alone (see [`CmdLineRunner::spare_from_failure_kill`]). The two are kept in one
-/// entry so a kill never sees a command without knowing whether it is spared.
-static RUNNING_PIDS: Lazy<Mutex<HashMap<u32, bool>>> = Lazy::new(Default::default);
+// Keep the signalling policy under the same lock as the PID. In particular,
+// the Ctrl-C handler and a foreground waiter can race to forward SIGINT.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunningPid {
+    Normal,
+    Spared,
+    #[cfg(unix)]
+    Foreground,
+    #[cfg(unix)]
+    Supervised,
+    #[cfg(unix)]
+    Interrupted,
+}
+
+static RUNNING_PIDS: Lazy<Mutex<HashMap<u32, RunningPid>>> = Lazy::new(Default::default);
 /// Set by [`CmdLineRunner::terminate_all`]; nothing started afterwards may keep running.
 static TERMINATING: AtomicBool = AtomicBool::new(false);
 
 /// Track a started command for `kill_all`. One that started after
 /// `terminate_all` began missed its signals, so it is killed here instead.
 fn register_running_pid(pid: u32, spared: bool) -> CommandId {
+    register_pid(
+        pid,
+        if spared {
+            RunningPid::Spared
+        } else {
+            RunningPid::Normal
+        },
+    )
+}
+
+fn register_pid(pid: u32, policy: RunningPid) -> CommandId {
     let command = {
         // Claimed and listed together, so that `kill_unspared` never pairs the
         // new command with the flag of an earlier one.
         let mut pids = RUNNING_PIDS.lock().unwrap();
-        pids.insert(pid, spared);
+        pids.insert(pid, policy);
         claim_pid(pid)
     };
     if TERMINATING.load(Ordering::SeqCst) {
@@ -1305,7 +1356,7 @@ fn register_running_pid(pid: u32, spared: bool) -> CommandId {
 }
 
 #[cfg(all(panic = "abort", unix))]
-fn kill_pids_immediately(pids: &HashMap<u32, bool>) {
+fn kill_pids_immediately(pids: &HashMap<u32, RunningPid>) {
     let use_pgroup = should_use_pgroup();
     for pid in pids.keys() {
         let pid = nix::unistd::Pid::from_raw(*pid as i32);
@@ -1320,7 +1371,7 @@ fn kill_pids_immediately(pids: &HashMap<u32, bool>) {
 }
 
 #[cfg(all(panic = "abort", windows))]
-fn kill_pids_immediately(pids: &HashMap<u32, bool>) {
+fn kill_pids_immediately(pids: &HashMap<u32, RunningPid>) {
     for pid in pids.keys() {
         // Not blocking on the registry, for the reason `kill_all_on_panic` gives.
         if let Ok(jobs) = RUNNING_JOBS.try_lock()
@@ -1732,10 +1783,43 @@ impl<'a> CmdLineRunner<'a> {
     #[cfg(unix)]
     fn kill_where(signal: nix::sys::signal::Signal, kill_spared: bool) {
         let use_pgroup = should_use_pgroup();
-        let already_delivered = signal == nix::sys::signal::SIGINT && sigint_reached_own_pgrp();
         let own_pgid = nix::unistd::getpgrp();
-        let pids = RUNNING_PIDS.lock().unwrap();
-        for (pid, _) in pids.iter().filter(|(_, spared)| kill_spared || !**spared) {
+        let mut pids = RUNNING_PIDS.lock().unwrap();
+        let already_delivered = signal == nix::sys::signal::SIGINT && sigint_reached_own_pgrp(true);
+        for (pid, policy) in pids.iter_mut() {
+            if !kill_spared && *policy == RunningPid::Spared {
+                continue;
+            }
+            // A foreground waiter escalates its own interrupt. In particular
+            // exit::kill_all sends SIGTERM immediately after the first SIGINT.
+            match (*policy, signal) {
+                // Registration may fall between the two global dispatches.
+                // The waiter forwards to the payload. Signalling its
+                // monitor here would immediately tear down the sandbox.
+                (RunningPid::Supervised, nix::sys::signal::SIGINT) => continue,
+                (RunningPid::Foreground | RunningPid::Supervised, nix::sys::signal::SIGTERM)
+                    if crate::cancel::is_cancelled() =>
+                {
+                    continue;
+                }
+                // Only the waiter knows if Darwin delivered SIGINT to
+                // the group. Never wait for its observer under this lock.
+                #[cfg(target_os = "macos")]
+                (RunningPid::Foreground, nix::sys::signal::SIGINT)
+                    if crate::cancel::is_cancelled() =>
+                {
+                    continue;
+                }
+                (RunningPid::Foreground, nix::sys::signal::SIGINT) => {
+                    *policy = RunningPid::Interrupted;
+                    foreground::interrupt_foreground(*pid, sigint_reached_own_pgrp(false));
+                    continue;
+                }
+                (RunningPid::Interrupted, nix::sys::signal::SIGINT | nix::sys::signal::SIGTERM) => {
+                    continue;
+                }
+                _ => {}
+            }
             let pid = *pid as i32;
             let nix_pid = nix::unistd::Pid::from_raw(pid);
             // A terminal Ctrl-C, or an outer mise's `killpg`, already reached
@@ -1786,7 +1870,7 @@ impl<'a> CmdLineRunner<'a> {
         let killers: Vec<_> = {
             let pids = RUNNING_PIDS.lock().unwrap();
             pids.iter()
-                .filter(|(_, spared)| kill_spared || !**spared)
+                .filter(|(_, policy)| kill_spared || **policy != RunningPid::Spared)
                 .map(|(pid, _)| pid)
                 .filter(|pid| !kill_job(**pid))
                 .filter_map(|pid| {

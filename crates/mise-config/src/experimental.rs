@@ -58,12 +58,16 @@ experimental! {
     DAEMONS = "mise daemons", revisit "2027.12.0";
     /// `[deps]`.
     DEPS = "deps", revisit "2027.3.0";
+    /// `[packages]` and a task's `packages`.
+    PACKAGES = "native packages", revisit "2027.12.0";
     /// `[oci]`.
     OCI = "mise oci build", revisit "2027.6.0";
     /// `[secrets]` and a task's `secrets`.
     SECRETS = "mise secrets", revisit "2027.12.0";
     /// `[skills]`.
     SKILLS = "declared skills", revisit "2027.12.0";
+    /// Tools of the `nix:` backend.
+    NIX = "the nix backend", revisit "2027.12.0";
     /// Tools of the `spinel:` backend.
     SPINEL = "the spinel backend", revisit "2027.12.0";
     /// A task's `cache` and `[task_config].cache`.

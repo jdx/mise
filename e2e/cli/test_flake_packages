@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+
+detect_platform
+case "$MISE_PLATFORM" in
+  linux-x64) system=x86_64-linux ;;
+  linux-arm64) system=aarch64-linux ;;
+  macos-x64) system=x86_64-darwin ;;
+  macos-arm64) system=aarch64-darwin ;;
+  *) exit 0 ;;
+esac
+export MISE_EXPERIMENTAL=1 MISE_OFFLINE=1 MISE_LOCKFILE=1
+mkdir project
+cd project
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+cat >flake.nix <<NIX
+{
+  outputs = { self }: let
+    d = name: derivation { inherit name; system = "$system"; builder = "/never-built"; };
+  in {
+    defaultPackage.$system = d "implicit";
+    legacyPackages.$system.default = d "explicit";
+    packages.$system.tools.demo = d "nested";
+    packages.$system."tools.demo" = d "quoted";
+    tools.demo = d "top-level";
+    packages.$system.fail = throw "selected failure";
+    fail = d "must-not-fallback";
+  };
+}
+NIX
+cp flake.nix ../original
+assert_contains "mise nix eval" "implicit"
+assert_contains "mise nix eval .#default" "explicit"
+assert_contains "mise nix eval .#tools.demo" "nested"
+assert_contains "mise nix eval '.#\"tools.demo\"'" "quoted"
+assert_contains "mise nix eval .#.tools.demo" "top-level"
+assert_fail "mise nix eval .#fail"
+assert_fail "mise nix eval .#.outputs.tools.demo"
+assert_fail_contains "mise nix build --output missing" "defaultPackage.$system"
+assert_fail_contains "mise nix build .#default --output missing" "legacyPackages.$system.default"
+assert_succeed "cmp ../original flake.nix"
+assert_fail "test -e mise.lock || test -e flake.lock || test -e mise.toml"

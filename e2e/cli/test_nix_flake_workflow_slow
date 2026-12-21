@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+
+# A flake-only project: no mise.toml. Develop, run and build its default and
+# named outputs from the real signed cache, then again offline. Nothing is
+# written to the checkout and nothing runs on entering it.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64 | macos-arm64) ;;
+  *) exit 0 ;;
+esac
+# mise nix dev runs in Bubblewrap. CI containers usually cannot create
+# its namespaces, so check that a sandbox starts, not only that it exists.
+if [[ $MISE_PLATFORM_OS == linux ]] && ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: mise nix dev needs a working Bubblewrap sandbox"
+  exit 0
+fi
+export MISE_EXPERIMENTAL=1
+# Libraries relocate into the root, so it must be shorter than glibc's store
+# path. The harness directory is too long.
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+export MISE_NIX_ROOT
+trap 'chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+# Local build pins need a private data directory, even under a
+# group-writable umask.
+chmod 700 "$MISE_DATA_DIR"
+mkdir project empty
+cd project
+# shellcheck source=e2e/fixtures/nix_flake_workflow.sh
+source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+
+use_flake() {
+  assert_contains "mise nix dev -- jq --version" "jq-"
+  assert_contains "mise nix dev '.#ci' -- hello" "Hello, world!"
+  assert_contains "mise nix run -- --version" "hello"
+  assert_contains "mise nix run '.#jq' -- --version" "jq-"
+  assert_succeed 'test -x "$(mise nix build)/bin/hello"'
+  assert_succeed "test -x \"\$(mise nix build '.#tool')/bin/jq\""
+}
+
+use_flake
+# A shell input that only a local build can provide is built in the
+# sandbox by default: Bubblewrap on Linux, Seatbelt on macOS. With
+# --no-build it is named in the error instead.
+assert_fail_contains "mise nix dev --no-build '.#local' -- proj" "proj"
+assert_fail_contains "mise nix dev --no-build '.#local' -- proj" "missing from the signed cache"
+assert_contains "mise nix dev '.#local' -- proj" "proj"
+
+# The checkout is untouched: no config, lock, result link, cache or hook.
+assert_empty "git status --porcelain --ignored --untracked-files=all"
+assert_fail "test -e mise.toml"
+assert_fail "test -e mise.lock"
+assert_fail "test -e hook-ran"
+# Entering the directory changes nothing compared with an empty one.
+# Compare files: assert skips the check when the expected output is empty.
+mise hook-env -s bash --force | { grep -v __MISE_ || true; } >../here.env
+(cd ../empty && mise hook-env -s bash --force) | { grep -v __MISE_ || true; } >../empty.env
+assert_succeed "diff ../empty.env ../here.env"
+
+# Warm runs need no network. Any connection attempt fails at the proxy.
+# Set both spellings: the harness forwards the caller's lowercase ones.
+for v in HTTPS_PROXY HTTP_PROXY ALL_PROXY https_proxy http_proxy all_proxy; do
+  export "$v=http://127.0.0.1:1"
+done
+export NO_PROXY='' no_proxy=''
+# Online too: the local build is restored without asking the signed cache.
+assert_contains "mise nix dev '.#local' -- proj" "proj"
+export MISE_OFFLINE=1
+use_flake
+# The local build is reused offline.
+assert_contains "mise nix dev '.#local' -- proj" "proj"
+# A result link is made only with -o, and only where it names.
+assert_succeed "mise nix build -o ../result"
+assert_succeed "test -L ../result && test -x ../result/bin/hello"
+assert_empty "git status --porcelain --ignored --untracked-files=all"

@@ -57,6 +57,8 @@ pub(crate) mod tool_versions;
 mod typed_consent;
 mod unknown_key;
 
+#[cfg(nix_store)]
+pub(crate) use typed_consent::metadata_owned_by_user;
 pub use typed_consent::{CommandOrigin, set_command_origin, shell_path_argument};
 
 #[derive(Debug, PartialEq)]
@@ -462,6 +464,10 @@ pub trait ConfigFile: Debug + Send + Sync {
 
     fn hooks(&self) -> Result<Vec<Hook>> {
         Ok(Default::default())
+    }
+
+    fn packages(&self) -> IndexMap<String, String> {
+        IndexMap::new()
     }
 
     fn deps_config(&self) -> Result<Option<DepsConfig>> {
@@ -2095,30 +2101,79 @@ fn write_trust_record(
     file::create_dir_all(hashed_path.parent().unwrap())?;
     // The record is written last, after the sidecars that say what it approves: a write that
     // fails part way leaves no new record, rather than one without its env file marker that
-    // would count as trust in the path as config.
+    // would count as trust in the path as config. Snapshot prior sidecar state so any partial
+    // update is rolled back on error instead of leaving an existing record out of sync.
     let trust_hash_path = with_appended_extension(&hashed_path, "hash");
     let env_file_path = with_appended_extension(&hashed_path, ENV_FILE_APPROVAL);
-    if let Some(hash) = hash {
-        write_trust_hash(&trust_hash_path, &hash)?;
-    } else if trust_hash_path.exists() {
-        // This is trust by path. A hash left by an approval of a file that was at this path
-        // would keep the record bound to that file's content.
-        file::remove_file(&trust_hash_path)?;
-    }
-    // An env file approval, which `is_trusted` never takes as trust in the path as config.
-    if env_file {
-        file::write(env_file_path, "")?;
-    } else if env_file_path.exists() {
-        file::remove_file(&env_file_path)?;
-    }
     let file_path = with_appended_extension(&hashed_path, FILE_APPROVAL);
-    if for_file {
-        file::write(file_path, "")?;
-    } else if file_path.exists() {
-        file::remove_file(&file_path)?;
-    }
-    if !record_points_at(&hashed_path, canonicalized_path) {
-        file::make_symlink_or_file(canonicalized_path, &hashed_path)?;
+    let prior_hash = match std::fs::read(&trust_hash_path) {
+        Ok(bytes) => Some(bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
+    let had_env_file = env_file_path.exists();
+    let had_file = file_path.exists();
+    let mut changed_hash = false;
+    let mut changed_env_file = false;
+    let mut changed_file = false;
+
+    let write_result: Result<()> = (|| {
+        if let Some(hash) = hash {
+            write_trust_hash(&trust_hash_path, &hash)?;
+            changed_hash = true;
+        } else if trust_hash_path.exists() {
+            // This is trust by path. A hash left by an approval of a file that was at this path
+            // would keep the record bound to that file's content.
+            file::remove_file(&trust_hash_path)?;
+            changed_hash = true;
+        }
+        // An env file approval, which `is_trusted` never takes as trust in the path as config.
+        if env_file {
+            file::write(&env_file_path, "")?;
+            changed_env_file = true;
+        } else if env_file_path.exists() {
+            file::remove_file(&env_file_path)?;
+            changed_env_file = true;
+        }
+        if for_file {
+            file::write(&file_path, "")?;
+            changed_file = true;
+        } else if file_path.exists() {
+            file::remove_file(&file_path)?;
+            changed_file = true;
+        }
+        if !record_points_at(&hashed_path, canonicalized_path) {
+            file::make_symlink_or_file(canonicalized_path, &hashed_path)?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        if changed_hash {
+            match prior_hash {
+                Some(bytes) => {
+                    let _ = file::write_atomic(&trust_hash_path, bytes);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&trust_hash_path);
+                }
+            }
+        }
+        if changed_env_file {
+            if had_env_file {
+                let _ = file::write(&env_file_path, "");
+            } else {
+                let _ = std::fs::remove_file(&env_file_path);
+            }
+        }
+        if changed_file {
+            if had_file {
+                let _ = file::write(&file_path, "");
+            } else {
+                let _ = std::fs::remove_file(&file_path);
+            }
+        }
+        return Err(err);
     }
     remove_by!("2027.11.0", "legacy-trust-record-names");
     for legacy in legacy_records(&dirs::TRUSTED_CONFIGS, canonicalized_path) {
@@ -4724,6 +4779,39 @@ mod env_file_trust_tests {
 
         untrust(&path).unwrap();
         Settings::reset(None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_trust_record_propagates_unreadable_prior_hash_without_deleting_it() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::Uid::effective().is_root() {
+            return; // root reads mode-000 files anyway
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("mise.toml");
+        std::fs::write(&path, "").unwrap();
+        let canonical = path.canonicalize().unwrap();
+        let record = TrustRecord::find(&canonical);
+        let hash_path = record.sidecar("hash");
+        let env_file_path = record.sidecar(ENV_FILE_APPROVAL);
+        std::fs::create_dir_all(hash_path.parent().unwrap()).unwrap();
+        std::fs::write(&hash_path, "existing-hash").unwrap();
+        std::fs::set_permissions(&hash_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Force a later sidecar write to fail if write_trust_record didn't stop at snapshot.
+        std::fs::create_dir(&env_file_path).unwrap();
+
+        let result = write_trust_record(&canonical, Some("new-hash".into()), true, true);
+        std::fs::set_permissions(&hash_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let _ = std::fs::remove_dir(&env_file_path);
+
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&hash_path).unwrap(),
+            "existing-hash"
+        );
+        let _ = std::fs::remove_file(&hash_path);
+        let _ = untrust(&path);
     }
 
     /// A stub with no content-bound approval has nothing to renew, so the renewal does not

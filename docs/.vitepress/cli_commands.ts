@@ -849,6 +849,46 @@ export const commands: { [key: string]: Command } = {
   mcp: {
     hide: false,
   },
+  nix: {
+    hide: false,
+    subcommands: {
+      build: {
+        hide: false,
+      },
+      dev: {
+        hide: false,
+      },
+      eval: {
+        hide: false,
+      },
+      run: {
+        hide: false,
+      },
+      store: {
+        hide: false,
+        subcommands: {
+          "forget-receipt": {
+            hide: false,
+          },
+          gc: {
+            hide: false,
+          },
+          repair: {
+            hide: false,
+          },
+          setup: {
+            hide: false,
+          },
+          status: {
+            hide: false,
+          },
+          teardown: {
+            hide: false,
+          },
+        },
+      },
+    },
+  },
   oci: {
     hide: false,
     subcommands: {
@@ -865,6 +905,26 @@ export const commands: { [key: string]: Command } = {
   },
   outdated: {
     hide: false,
+  },
+  packages: {
+    hide: false,
+    subcommands: {
+      add: {
+        hide: false,
+      },
+      ls: {
+        hide: false,
+      },
+      remove: {
+        hide: false,
+      },
+      upgrade: {
+        hide: false,
+      },
+      why: {
+        hide: false,
+      },
+    },
   },
   packslip: {
     hide: false,

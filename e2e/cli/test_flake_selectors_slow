@@ -1,0 +1,262 @@
+#!/usr/bin/env bash
+
+# `--flake` adds a flake's development shell to one command's environment,
+# as its top layer: above the inherited environment, every tool, [env] and a
+# task's own variables. Setup runs in a sandbox and only its exports reach
+# the command. The hook runs only with --hook, after its exact text is
+# approved on a terminal, and then it is the top layer. Variables that run
+# code apply only with --hook. An untrusted flake named on the command line
+# asks on a terminal and fails without one.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64 | macos-arm64) ;;
+  *) exit 0 ;;
+esac
+# Setup runs in Bubblewrap. CI containers usually cannot create its
+# namespaces, so check that a sandbox starts, not only that it exists.
+if [[ $MISE_PLATFORM_OS == linux ]] && ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: --flake needs a working Bubblewrap sandbox"
+  exit 0
+fi
+export MISE_EXPERIMENTAL=1 MISE_NIX_INDEX=hosted
+# Inputs relocate into the root, so it must be short. The harness directory
+# is too long.
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+export MISE_NIX_ROOT
+# Where the root really is: macOS's /tmp is a symlink to /private/tmp.
+nix_root_real=$(cd "$MISE_NIX_ROOT" && pwd -P)
+trap 'chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+chmod 700 "$MISE_DATA_DIR"
+mkdir project
+cd project
+# shellcheck source=e2e/fixtures/nix_flake_workflow.sh
+source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
+# The default shell also sets a variable that runs code (PAGER), and its
+# hook calls a stdenv function and exports over the shell's MIXED.
+perl -0pi -e 's/shellHook = "touch hook-ran";/PAGER = "flake-pager";\n          shellHook = "touch hook-ran; mkdir -p from-hook; addToSearchPath HOOK_SEARCH \$PWD\/from-hook; export HOOK_SEARCH MIXED=hook";/' flake.nix
+grep -q flake-pager flake.nix
+git -c user.name=e2e -c user.email=e2e@example.invalid commit -qam hook
+
+# The harness trusts its whole directory and answers every prompt yes.
+export MISE_TRUSTED_CONFIG_PATHS=/nonexistent MISE_YES=0
+# Untrusted: no terminal, no layer, and the hint.
+assert_fail_contains "mise x --flake -- printenv MIXED </dev/null" "untrusted flake project"
+assert_fail_contains "mise x --flake -- printenv MIXED </dev/null" "mise trust"
+# On a terminal mise asks, and yes trusts the project as `mise trust` does.
+# Only a person can answer: not in CI, nor under an AI agent, so `attended`
+# keeps only what a person's terminal would have. The assertions run in a
+# new shell, so the command is spelled out.
+attended="$PWD/../attended"
+cat >"$attended" <<'SH'
+#!/usr/bin/env bash
+while IFS= read -r name; do
+  case $name in
+  HOME | PATH | USER | LOGNAME | SHELL | TERM | TMPDIR | LANG | LC_* | XDG_* | MISE_* | __MISE_*) ;;
+  *) unset "$name" ;;
+  esac
+done < <(compgen -e)
+exec "$@"
+SH
+chmod +x "$attended"
+yes_on_tty() {
+  if [[ $MISE_PLATFORM_OS == linux ]]; then
+    printf '%s\n' "printf 'y\n' | $attended script -qec '$1' /dev/null"
+  else
+    printf '%s\n' "printf 'y\n' | $attended script -q /dev/null $1"
+  fi
+}
+# With stderr on a terminal but stdin piped, as the command's input, the
+# piped lines answer nothing.
+piped_yes_on_tty() {
+  if [[ $MISE_PLATFORM_OS == linux ]]; then
+    printf '%s\n' "script -qec 'yes | $1' /dev/null"
+  else
+    printf '%s\n' "script -q /dev/null sh -c 'yes | $1'"
+  fi
+}
+assert_fail_contains "$(piped_yes_on_tty "mise x --flake -- printenv MIXED")" "untrusted flake project"
+# Paranoid mode never asks, and records nothing.
+assert_fail_contains "$(yes_on_tty "env MISE_PARANOID=config mise x --flake -- printenv MIXED")" "untrusted flake project"
+assert_fail_contains "mise x --flake -- printenv MIXED </dev/null" "untrusted flake project"
+assert_contains "$(yes_on_tty "mise x --flake -- printenv MIXED")" "flake"
+assert "mise x --flake -- printenv MIXED </dev/null" "flake"
+export MISE_YES=1
+
+# Flake only, no mise.toml: the shell's variables and PATH, from inputs kept
+# under the Nix root. Without --flake, or with --no-flake, nothing changes.
+assert_contains "mise x --flake -- sh -c 'command -v jq'" "$MISE_NIX_ROOT/"
+assert_contains "mise x --flake -- jq --version" "jq-"
+assert "mise x --flake=.#ci -- hello" "Hello, world!"
+assert_fail "mise x -- printenv MIXED"
+assert_fail "mise x --flake --no-flake -- printenv MIXED"
+assert "mise env --flake --json | jq -r .MIXED" "flake"
+# Setup's sandbox paths never reach the host.
+assert_not_contains "mise env --flake --json" '"/build'
+assert_not_contains "mise env --flake --json" "NIX_BUILD_TOP"
+
+# Variables that run code are left out, and said so, without --hook.
+assert_fail "mise x --flake -- printenv PAGER"
+assert_contains "mise x --flake -- true 2>&1" "applied only with --hook:"
+assert_contains "mise x --flake -- true 2>&1" "PAGER"
+
+# The hook never runs without --hook. Trusting the project does not approve
+# it, and neither does the yes setting: that is asked on a terminal, and
+# fails without one.
+assert_fail "test -e hook-ran"
+assert_fail_contains "mise x --flake --hook -- true </dev/null" "shellHook"
+assert_fail "test -e hook-ran"
+# Nor does a piped stdin, even with stderr on a terminal.
+assert_fail_contains "$(piped_yes_on_tty "mise x --flake --hook -- true")" "is not approved"
+assert_fail "test -e hook-ran"
+# Nor does a CI step with a terminal. (In CI, mise trusts the project's
+# config without asking, so only the hook is asked about there.)
+assert_fail_contains "$(yes_on_tty "env CI=1 mise x --flake --hook -- true")" "is not approved"
+assert_fail "test -e hook-ran"
+# --hook never gets the command's secrets.
+assert_fail_contains "mise x --flake --hook --secrets=TOKEN -- true" "--hook cannot be combined with --secrets"
+# Approved, it runs on the host after stdenv's functions are defined, and
+# what it exports and the shell's PAGER reach the command.
+assert_succeed "$(yes_on_tty "mise x --flake --hook -- true")"
+assert_succeed "test -e hook-ran"
+assert "mise x --flake --hook -- printenv MIXED" "hook"
+assert_succeed "test -e hook-ran"
+assert "mise x --flake --hook -- printenv HOOK_SEARCH" "$PWD/from-hook"
+assert "mise x --flake --hook -- printenv PAGER" "flake-pager"
+# The approval is recorded.
+assert "MISE_YES=0 mise x --flake --hook -- printenv MIXED </dev/null" "hook"
+# A mise run inside the hook refuses task secrets, as in mise's own hooks;
+# the command after it is not marked.
+assert "mise x --flake --hook -- printenv __MISE_SECRETS_DENIED" ""
+rm hook-ran
+assert_fail_contains "mise env --flake --hook" "--hook needs a command"
+# Nothing keeps the inputs a printed environment names once mise exits.
+assert_contains "mise env --flake 2>&1 >/dev/null" "until other flake shells need their slot"
+
+# A global tool is below the flake: the flake's jq wins.
+cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[tools]
+"nix:jq" = "1.8.2"
+TOML
+mise install
+assert_contains "mise x -- sh -c 'command -v jq'" "$MISE_DATA_DIR/"
+assert_contains "mise x --flake -- sh -c 'command -v jq'" "$MISE_NIX_ROOT/"
+rm "$MISE_CONFIG_DIR/config.toml"
+
+# The explicit shell is above the project's tools, [env] and a task's own
+# variables too, in commands and tasks. Without --flake they are as before.
+cat >mise.toml <<'TOML'
+[tools]
+"nix:jq" = "1.8.2"
+
+[env]
+MIXED = "mise"
+
+[tasks.show]
+env = { MIXED = "task", TASK_ONLY = "task" }
+run = 'echo "MIXED=$MIXED jq=$(command -v jq) cc=${NIX_CC:+set} task=$TASK_ONLY"'
+
+[tasks.template]
+env = { CC_COPY = "{{ env.NIX_CC }}" }
+run = 'echo "copy=${CC_COPY:+set}"'
+
+[tasks.cached]
+run = 'command -v jq > cached-out/jq; echo ran >> cached-runs'
+sources = ["mise.toml"]
+outputs = ["cached-out/jq"]
+cache = { enabled = true }
+TOML
+mkdir -p cached-out
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+mise install
+assert_contains "mise x -- sh -c 'command -v jq'" "$MISE_DATA_DIR/"
+assert "mise x -- printenv MIXED" "mise"
+assert_contains "mise x --flake -- sh -c 'command -v jq'" "$MISE_NIX_ROOT/"
+assert "mise x --flake -- printenv MIXED" "flake"
+assert "mise env --flake --json | jq -r .MIXED" "flake"
+assert "mise env --flake --json-extended | jq -r .MIXED.value" "flake"
+# The live hook is the top layer.
+assert "mise x --flake --hook -- printenv MIXED" "hook"
+rm hook-ran
+assert_contains "mise x --flake -- printenv NIX_CC" "$MISE_NIX_ROOT/"
+assert_contains "mise run show" "MIXED=task jq=$MISE_DATA_DIR/"
+assert_not_contains "mise run show" "cc=set"
+assert_contains "mise run --flake show" "MIXED=flake jq=$nix_root_real/"
+assert_contains "mise run --flake show" "cc=set task=task"
+assert_fail_contains "mise run --flake --hook show" "--hook is not supported by mise run yet"
+# A dry run prepares no shell, so even one that does not exist is fine.
+assert_succeed "mise run --dry-run --flake=.#nonexistent show"
+assert_fail_contains "mise run --on=somewhere --flake show" "--flake"
+assert_fail_contains "mise run --flake --deny-net show" "sandbox restrictions"
+assert_fail_contains "mise x --flake --deny-net -- true" "sandbox restrictions"
+# The artifact cache keeps runs with and without the shell apart.
+MISE_EXPERIMENTAL=1 mise run cached
+MISE_EXPERIMENTAL=1 mise run --flake cached
+MISE_EXPERIMENTAL=1 mise run --flake cached
+assert "wc -l < cached-runs | tr -d ' '" "2"
+assert_contains "cat cached-out/jq" "$nix_root_real/"
+MISE_EXPERIMENTAL=1 mise run cached
+assert "wc -l < cached-runs | tr -d ' '" "2"
+assert_contains "cat cached-out/jq" "$MISE_DATA_DIR/"
+rm -r cached-out cached-runs
+# Without the artifact cache, fresh sources skip a task, but never one run
+# with an explicit shell.
+cat >>mise.toml <<'TOML'
+
+[tasks.fresh]
+run = 'echo ran >> fresh-runs; touch fresh-out'
+sources = ["mise.toml"]
+outputs = ["fresh-out"]
+TOML
+mise run fresh
+mise run fresh
+assert "wc -l < fresh-runs | tr -d ' '" "1"
+mise run --flake fresh
+assert "wc -l < fresh-runs | tr -d ' '" "2"
+rm fresh-runs fresh-out
+# A task's env templates read the shell's variables.
+assert_contains "mise run --flake template" "copy=set"
+# A nested mise run keeps the shell's variables, below the project's layers.
+assert_contains "mise x --flake -- mise run show" "MIXED=task jq=$MISE_DATA_DIR/"
+assert_contains "mise x --flake -- mise run show" "cc=set task=task"
+assert_contains "mise x --flake --hook -- mise run show" "cc=set task=task"
+rm hook-ran
+# Under fish too, what the hook exports wins.
+if command -v fish >/dev/null; then
+  assert "mise x --flake --hook -- fish --no-config -c 'echo \$MIXED'" "hook"
+  rm hook-ran
+fi
+# A termination signal sent to mise alone reaches the command it waits for.
+mise x --flake -- sh -c 'trap "echo stopped > term-seen; exit 0" TERM; touch started; while :; do sleep 1; done' &
+pid=$!
+for _ in $(seq 300); do
+  [ -e started ] && break
+  sleep 0.1
+done
+kill -TERM "$pid"
+wait "$pid" || true
+assert "cat term-seen" "stopped"
+rm started term-seen
+# The command has its own process group: a signal sent to mise's whole
+# group reaches it once, and an interrupt sent to mise alone reaches it too.
+# setsid gives mise a group of its own, and SIGINT its default action, which
+# a background job of this script would otherwise ignore.
+perl -MPOSIX -e '$SIG{INT} = "DEFAULT"; POSIX::setsid() >= 0 or die "setsid: $!"; exec @ARGV or die "exec: $!"' \
+  mise x --flake -- sh -c 'trap "echo usr1 >> seen" USR1; trap "echo int >> seen; exit 0" INT; touch started; while :; do sleep 0.1; done' </dev/null &
+pid=$!
+for _ in $(seq 300); do
+  [ -e started ] && break
+  sleep 0.1
+done
+kill -USR1 -- "-$pid"
+for _ in $(seq 50); do
+  [ -s seen ] && break
+  sleep 0.1
+done
+kill -INT "$pid"
+wait "$pid" || true
+assert "cat seen" "usr1
+int"
+rm started seen
+
+# Nothing was written to the checkout but the config.
+assert_empty "git status --porcelain --ignored --untracked-files=all -- . ':!mise.toml'"

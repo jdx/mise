@@ -8,6 +8,19 @@ slow-timeout = { period = "250ms", terminate-after = 4 }
 status-level = "all"
 retries = { backoff = "exponential", count = 4, delay = "1s", max-delay = "10s" }
 
+# These integration tests launch multiple processes in sequence. The
+# escalation and delayed-delivery cases alone need more than one second.
+[[profile.default.overrides]]
+filter = 'test(backend::nix_backend::flake::run::tests::interrupt::)'
+slow-timeout = { period = "2s", terminate-after = 5 }
+
+# Exercise both snapshot profiles on a manifest with over a million
+# tokens. Parsing the same input under both limits takes over a second
+# on an idle Apple Silicon runner.
+[[profile.default.overrides]]
+filter = 'test(=backend::nix_backend::flake::project::tests::snapshots::both_git_snapshots_use_the_selected_manifest_budget)'
+slow-timeout = { period = "1s", terminate-after = 4 }
+
 # This test checks that the remote cache client waits as long as `Retry-After`
 # asks, and one second is the shortest wait that header can express, so the
 # test sleeps for the whole ordinary ceiling by design.
@@ -186,6 +199,20 @@ slow-timeout = { period = "500ms", terminate-after = 4 }
 # a second one. A test whose own work is over budget still fails every attempt,
 # and a test that passes only on retry is still listed as FLAKY.
 retries = { backoff = "fixed", count = 2, delay = "3s" }
+
+# Configuring CMake after replaying signed package groups exceeded all
+# three 2s attempts on a shared Mac mini in run 50201243333.
+[[profile.ci-self-hosted-mac.overrides]]
+filter = 'test(=packages::nix::tests::private_discovery_checks_every_output_and_task_paths)'
+slow-timeout = { period = "2s", terminate-after = 5 }
+
+# Each Nix package recovery case installs the signed fixture group, then
+# interrupts, repairs or reinstalls it, with every write made durable (a full
+# F_FULLFSYNC flush on macOS). They take 1.5-2s on a shared Mac mini, and three
+# exceeded all three 2s attempts in run 50549002374.
+[[profile.ci-self-hosted-mac.overrides]]
+filter = 'test(/^packages::nix::tests::recovery::/)'
+slow-timeout = { period = "2s", terminate-after = 5 }
 
 # These two are pure CPU work (one reads every Rust source file, the other
 # parses lists a few megabytes long) and take 0.8-0.9s on the Namespace runner.

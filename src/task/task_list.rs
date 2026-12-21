@@ -651,10 +651,6 @@ pub async fn get_task_lists(
 
     let mut tasks = vec![];
     for (t, args) in args {
-        // Expand :task pattern to match tasks in current directory's config root
-        let original_name = t.clone();
-        let t = crate::task::expand_colon_task_syntax(&t, config)?;
-
         // `mise mcp` passes a client's task name here, which must not become a script to run,
         // even if a file by that path appears after the server checked the name.
         if !*crate::env::MISE_TASK_NAMES_ONLY
@@ -672,8 +668,72 @@ pub async fn get_task_lists(
             let mut task =
                 Task::from_path(config, &abs_path, &PathBuf::new(), &config_root).await?;
             task.name = name_from_path(PathBuf::new(), &path)?;
+            // Keep the requested script, but use the package declarations
+            // and identity that discovery locked, including TOML overlays.
+            if !task.packages.is_empty()
+                || config::Settings::get()
+                    .experimental_enabled(&mise_config::experimental::PACKAGES)
+            {
+                let mut context = TaskLoadContext {
+                    globals,
+                    ..Default::default()
+                };
+                if let Some(root) = config.monorepo_root()
+                    && let Ok(relative) = abs_path.strip_prefix(root)
+                {
+                    context
+                        .path_hints
+                        .push(relative.to_string_lossy().into_owned());
+                }
+                let tasks = match config.tasks_with_context(Some(&context)).await {
+                    Ok(tasks) => Some(tasks),
+                    Err(err)
+                        if task.packages.is_empty()
+                            && !err.is::<crate::config::TaskPackagesDiscovered>()
+                            && !crate::packages::declares_task_packages(config)
+                            && !child_config_may_declare_packages(config, &abs_path) =>
+                    {
+                        warn!("cannot check unrelated task includes for package overlays: {err:#}");
+                        None
+                    }
+                    Err(err) => return Err(err),
+                };
+                let mut scripts = tasks
+                    .iter()
+                    .flat_map(|tasks| tasks.values())
+                    .filter(|t| t.is_file_task());
+                // Prefer the named path. A symlink alias can otherwise
+                // identify a script outside the task include directory.
+                let owner = scripts
+                    .clone()
+                    .find(|t| t.file.as_deref() == Some(abs_path.as_ref()))
+                    .or_else(|| {
+                        let target = abs_path.canonicalize().ok()?;
+                        scripts.find(|t| {
+                            t.file.as_ref().is_some_and(|path| {
+                                path.canonicalize().as_ref().ok() == Some(&target)
+                            })
+                        })
+                    });
+                if let Some(owner) = owner
+                    && !owner.packages.is_empty()
+                {
+                    task.name.clone_from(&owner.name);
+                    task.config_root.clone_from(&owner.config_root);
+                    task.global = owner.global;
+                    task.packages.clone_from(&owner.packages);
+                    task.package_environment
+                        .clone_from(&owner.package_environment);
+                    task.package_overlay_path
+                        .clone_from(&owner.package_overlay_path);
+                }
+            }
             return Ok(vec![task.with_args(args)]);
         }
+        // Expand :task pattern to match tasks in current directory's config root
+        let original_name = t.clone();
+        let t = crate::task::expand_colon_task_syntax(&t, config)?;
+
         // Load tasks with the appropriate context
         // If the task was expanded to monorepo syntax (e.g., bare "build" -> "//packages/foo:build"),
         // we need to create a context from the expanded name to load tasks from that location
@@ -832,6 +892,37 @@ pub async fn resolve_depends(config: &Arc<Config>, tasks: Vec<Task>) -> Result<V
         })
         .flatten_ok()
         .collect()
+}
+
+/// Check whether any config file between `script` and the monorepo root (not
+/// already loaded into `config.config_files`) may declare task packages.
+/// Fails closed (returns `true`) if a candidate config cannot be read.
+fn child_config_may_declare_packages(config: &Config, script: &std::path::Path) -> bool {
+    let Some(root) = config.monorepo_root() else {
+        return false;
+    };
+    let Some(start) = script.parent() else {
+        return false;
+    };
+    if !start.starts_with(&root) {
+        return false;
+    }
+    for dir in start.ancestors().take_while(|d| d.starts_with(&root)) {
+        for cfg in crate::config::config_paths_in_dir(dir) {
+            if config.config_files.contains_key(&cfg) {
+                continue;
+            }
+            match crate::file::read_config_to_string(&cfg) {
+                Ok(content) => {
+                    if crate::task::file_may_declare_packages(&cfg, &content) {
+                        return true;
+                    }
+                }
+                Err(_) => return true,
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

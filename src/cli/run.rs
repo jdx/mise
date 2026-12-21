@@ -556,6 +556,9 @@ pub(crate) struct Run {
     #[usage(skip)]
     pub context_builder: crate::task::task_context_builder::TaskContextBuilder,
 
+    #[usage(flatten)]
+    pub flake: crate::cli::flake_args::FlakeArgs,
+
     #[usage(skip)]
     pub executor: Option<crate::task::task_executor::TaskExecutor>,
 
@@ -1439,13 +1442,9 @@ impl Run {
         })
     }
 
-    /// `--on` runs every task on the host or none: refuse what it cannot carry there.
-    fn check_on_flags(&self) -> Result<()> {
-        Settings::get().ensure_experimental("remote task execution")?;
-        if cfg!(windows) {
-            bail!("mise run --on is not supported from Windows yet");
-        }
-        let sandbox_flags = self.deny_all
+    /// Whether any `--allow-*` or `--deny-*` flag is given.
+    fn sandbox_flags(&self) -> bool {
+        self.deny_all
             || self.deny_read
             || self.deny_write
             || self.deny_net
@@ -1455,7 +1454,16 @@ impl Run {
             || !self.allow_write.is_empty()
             || !self.allow_net.is_empty()
             || !self.allow_unix.is_empty()
-            || !self.allow_env.is_empty();
+            || !self.allow_env.is_empty()
+    }
+
+    /// `--on` runs every task on the host or none: refuse what it cannot carry there.
+    fn check_on_flags(&self) -> Result<()> {
+        Settings::get().ensure_experimental("remote task execution")?;
+        if cfg!(windows) {
+            bail!("mise run --on is not supported from Windows yet");
+        }
+        let sandbox_flags = self.sandbox_flags();
         let unsupported = [
             (
                 self.raw || Settings::get().raw,
@@ -1473,6 +1481,10 @@ impl Run {
             (self.shell.is_some(), "--shell"),
             (self.outputs_archive.is_some(), "--outputs-archive"),
             (self.remote_worker, "--remote-worker"),
+            (
+                self.flake.selected().is_some(),
+                "--flake: a flake shell's inputs stay on this machine",
+            ),
         ];
         if let Some((_, what)) = unsupported.iter().find(|(given, _)| *given) {
             bail!("--on cannot be combined with {what}");
@@ -1914,6 +1926,34 @@ impl Run {
         } else {
             Vec::new()
         };
+
+        // Every task gets the flake shell as the top layer of its
+        // environment. Its inputs stay in place until the run ends, and
+        // every task inherits their lock in case mise exits first. A dry run
+        // builds and captures nothing.
+        eyre::ensure!(
+            !self.flake.hook,
+            "--hook is not supported by mise run yet: use mise x --flake --hook -- mise run"
+        );
+        // The sandbox does not grant the flake shell's inputs yet.
+        eyre::ensure!(
+            self.flake.selected().is_none() || !self.sandbox_flags(),
+            "--flake cannot be combined with sandbox restrictions yet"
+        );
+        let _flake = if self.dry_run {
+            None
+        } else {
+            self.flake.prepare(&config).await?
+        };
+        if let Some(layer) = &_flake {
+            // Tasks inherit the inputs' lock too, so the inputs stay in
+            // place for any task that outlives mise.
+            layer.share_with_children()?;
+            crate::cli::flake_args::apply(layer, &mut ts);
+            self.context_builder.flake = Some(crate::cli::flake_args::env(layer));
+            #[cfg(nix_store)]
+            layer.share_with_children()?;
+        }
 
         // Run auto-enabled deps steps (unless --no-deps)
         if let Some(engine) = deps_engine {

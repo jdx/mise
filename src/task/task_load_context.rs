@@ -66,6 +66,9 @@ pub struct TaskLoadContext {
     /// The scope to load from. It applies before tasks of the same name are merged, so
     /// [`GlobalTasks::Only`] finds a global task that a project task shadows.
     pub globals: GlobalTasks,
+
+    /// Resolve the shared task definitions before any .local.toml overrides.
+    pub shared_only: bool,
 }
 
 impl TaskLoadContext {
@@ -74,7 +77,7 @@ impl TaskLoadContext {
         Self {
             path_hints: vec![],
             load_all: true,
-            globals: GlobalTasks::Include,
+            ..Default::default()
         }
     }
 
@@ -84,13 +87,13 @@ impl TaskLoadContext {
             Self {
                 path_hints: vec![hint],
                 load_all: false,
-                globals: GlobalTasks::Include,
+                ..Default::default()
             }
         } else {
             Self {
                 path_hints: vec![],
                 load_all: true,
-                globals: GlobalTasks::Include,
+                ..Default::default()
             }
         }
     }
@@ -114,7 +117,7 @@ impl TaskLoadContext {
         Self {
             path_hints: path_hints_set.into_iter().collect(),
             load_all,
-            globals: GlobalTasks::Include,
+            ..Default::default()
         }
     }
 

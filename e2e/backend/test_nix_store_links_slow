@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Tool prefixes hard-link the files relocation leaves unchanged from mise's
+# own Nix store. Editing one through an install damages the store object:
+# the next install names `mise nix store repair`, which moves it aside.
+detect_platform
+if [[ $MISE_PLATFORM != linux-x64 ]]; then
+  exit 0
+fi
+export MISE_EXPERIMENTAL=1 MISE_NIX_INDEX=hosted
+# Links need mise's own root, not a custom one. Relocated paths must be
+# shorter than glibc's store path, and the harness directory is too long.
+unset MISE_NIX_ROOT
+MISE_DATA_DIR=$(mktemp -d /tmp/md.XXXXXX)
+export MISE_DATA_DIR
+# The store and prefixes are read-only. Restore write access to remove them,
+# but keep them after a failure to inspect.
+trap 'if [[ $? == 0 ]]; then chmod -R u+w "$MISE_DATA_DIR" && rm -rf "$MISE_DATA_DIR"; else echo "kept $MISE_DATA_DIR"; fi' EXIT
+
+assert_succeed "mise install nix:jq@1.8.2"
+slot=$(mise where nix:jq@1.8.2)
+prefix=$(readlink "$slot/.mise-nix")
+store="$MISE_DATA_DIR/nix/store"
+if [[ -z $(find "$prefix/r" -type f -links +1 -print -quit) ]]; then
+  echo "skipping: this filesystem clones store files, so none are linked"
+  exit 0
+fi
+
+# Edit a linked file through the install, as a tool or a person might, and
+# return the store object that shares it.
+damage() {
+  local file object
+  file=$(find "$(readlink "$slot/.mise-nix")/r" -type f -links +1 -name '*.mo' -print -quit)
+  object=$(find "$store" -inum "$(stat -c %i "$file")" -print -quit)
+  object=${object#"$store"/}
+  chmod u+w "$file"
+  printf x >>"$file"
+  chmod u-w "$file"
+  echo "/nix/store/${object%%/*}"
+}
+
+# A reinstall finds the damaged object and names the repair.
+object=$(damage)
+assert_fail_contains "mise install --force nix:jq@1.8.2" "mise nix store repair $MISE_DATA_DIR/nix/store/${object#/nix/store/}"
+assert_contains "mise nix store repair $object 2>&1" "moved the damaged"
+# A retry, say after an interrupted repair, shows what it recorded.
+assert_contains "mise nix store repair $object 2>&1" "an earlier repair moved"
+assert_succeed "mise install nix:jq@1.8.2"
+assert_contains "mise x nix:jq@1.8.2 -- jq --version" "jq-1.8.2"
+# Restored by one reinstall, the store still names what else linked it.
+assert_contains "mise nix store repair $object 2>&1" "an earlier repair of it recorded"
+rm "$MISE_DATA_DIR/nix/runtime/repairs/${object#/nix/store/}"
+assert_contains "mise nix store repair $object 2>&1" "matches its signed hash"
+
+# Repaired while an install still links it, the install is named.
+object=$(damage)
+assert_contains "mise nix store repair $object 2>&1" "$slot"
+assert_succeed "mise install --force nix:jq@1.8.2"
+assert_contains "mise x nix:jq@1.8.2 -- jq --version" "jq-1.8.2"
+assert_contains "mise nix store repair $object 2>&1" "matches its signed hash"
