@@ -2307,22 +2307,20 @@ fn group_updates(opts: &PrOptions) -> Vec<(String, bool)> {
         .collect()
 }
 
-/// Whether `line` is a git trailer (`Token: value`), with a token of ASCII
-/// letters, digits and hyphens.
+/// Whether `line` is a git trailer (`Token: value` or `Token:`), with a token
+/// of ASCII letters, digits and hyphens.
 fn is_trailer_line(line: &str) -> bool {
-    let Some((key, value)) = line.split_once(':') else {
+    let Some((key, _)) = line.split_once(':') else {
         return false;
     };
-    !key.is_empty()
-        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        && !value.trim().is_empty()
+    !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-/// The lines of `message`'s terminal trailer block, where git reads trailers:
-/// a paragraph after a blank line where every line is a `Token: value` trailer
-/// (or a folded continuation line starting with whitespace). A line in the body
-/// or a paragraph ending in prose is not a trailer block.
-fn trailer_block(message: &str) -> Vec<&str> {
+/// The unfolded trailers of `message`'s terminal trailer block, where git reads
+/// trailers: a paragraph after a blank line where every line is a `Token: ...`
+/// trailer or a folded continuation line starting with whitespace. A line in
+/// the body or a paragraph ending in prose is not a trailer block.
+fn trailer_block(message: &str) -> Vec<String> {
     let lines = message.lines().map(str::trim_end).collect_vec();
     let end = lines
         .iter()
@@ -2332,15 +2330,25 @@ fn trailer_block(message: &str) -> Vec<&str> {
     let Some(blank) = lines.iter().rposition(|line| line.is_empty()) else {
         return vec![];
     };
-    let block = &lines[blank + 1..];
-    let valid = block.first().is_some_and(|line| is_trailer_line(line))
-        && block
-            .iter()
-            .all(|line| is_trailer_line(line) || line.starts_with([' ', '\t']));
-    match valid {
-        true => block.to_vec(),
-        false => vec![],
+    let mut unfolded: Vec<String> = Vec::new();
+    for line in &lines[blank + 1..] {
+        if is_trailer_line(line) {
+            unfolded.push((*line).to_string());
+        } else if line.starts_with([' ', '\t'])
+            && let Some(prev) = unfolded.last_mut()
+        {
+            let cont = line.trim_start();
+            if !cont.is_empty() {
+                if !prev.ends_with(' ') {
+                    prev.push(' ');
+                }
+                prev.push_str(cont);
+            }
+        } else {
+            return vec![];
+        }
     }
+    unfolded
 }
 
 /// Whether `carried` holds what mise's commit `message` is for: every
@@ -2348,8 +2356,9 @@ fn trailer_block(message: &str) -> Vec<&str> {
 /// update they name, each as many times as it names it. A companion update of
 /// the same package is not enough.
 fn carries_its_update(message: &str, carried: &[String]) -> bool {
-    let named = trailer_block(message)
-        .into_iter()
+    let trailers = trailer_block(message);
+    let named = trailers
+        .iter()
         .filter_map(|line| line.strip_prefix(UPDATE_TRAILER)?.strip_prefix(": "))
         .map(|update| match update.strip_suffix(BREAKING_MARK) {
             Some(update) => (update, true),
@@ -2374,11 +2383,11 @@ fn carries_its_update(message: &str, carried: &[String]) -> bool {
 }
 
 /// The group `message` names in mise's group trailer.
-fn group_trailer(message: &str) -> Option<&str> {
+fn group_trailer(message: &str) -> Option<String> {
     let prefix = format!("{GROUP_TRAILER}: ");
     trailer_block(message)
         .into_iter()
-        .find_map(|line| line.strip_prefix(&prefix))
+        .find_map(|line| line.strip_prefix(&prefix).map(str::to_string))
 }
 
 /// The message of the commit mise makes: the title and changes, then the
@@ -3223,7 +3232,7 @@ impl GitRepo {
 
     /// The `[upgrade_prs]` group mise's commit `tip` names, if any.
     fn group_of(&self, tip: &str) -> Result<Option<String>> {
-        Ok(group_trailer(&self.message(tip)?).map(str::to_string))
+        Ok(group_trailer(&self.message(tip)?))
     }
 
     /// The commit mise made for `branch` at `tip`, which the remote has at
@@ -3786,7 +3795,7 @@ mod tests {
             "Update plug\n\n- plug: 1 -> 2\n\nMise-Upgrade-Update: plug 1 -> 2 (breaking)\nMise-Upgrade-Update: plug 1 -> 1.5\nMise-Upgrade-Group: mix\nMise-Upgrade-Branch: mise/upgrade-mix--mix/plug\nMise-Upgrade-Tree: abc\n"
         );
         assert!(has_trailers(&message, "mise/upgrade-mix--mix/plug", "abc"));
-        assert_eq!(group_trailer(&message), Some("mix"));
+        assert_eq!(group_trailer(&message).as_deref(), Some("mix"));
         assert_eq!(group_trailer("Update plug\n"), None);
         // A line in the body is not a trailer.
         assert_eq!(
@@ -3851,7 +3860,12 @@ mod tests {
         assert!(is_fixup(marked, "dev@example.com", branch, &[]));
         let with_other_trailer = "Relock\n\nMise-Upgrade-Fixup: mise/upgrade-cargo\nSigned-off-by: Bot <bot@example.com>\n";
         assert!(is_fixup(with_other_trailer, "dev@example.com", branch, &[]));
+        let with_empty_trailer = "Relock\n\nMise-Upgrade-Fixup: mise/upgrade-cargo\nRefs:\n";
+        assert!(is_fixup(with_empty_trailer, "dev@example.com", branch, &[]));
         // Only in an actual terminal trailer block, and only for this branch.
+        let with_continuation =
+            "Fix build\n\nMise-Upgrade-Fixup: mise/upgrade-cargo\n continuation\n";
+        assert!(!is_fixup(with_continuation, "dev@example.com", branch, &[]));
         let with_prose =
             "Fix build\n\nMise-Upgrade-Fixup: mise/upgrade-cargo\nThis is explanatory prose.\n";
         assert!(!is_fixup(with_prose, "dev@example.com", branch, &[]));
