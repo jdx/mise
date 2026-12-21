@@ -1,3 +1,4 @@
+use super::super::runtime;
 use eyre::{Result, WrapErr};
 use jdix_nix_build::{BuildError, DevShellPlan};
 use jdix_store::source::LargeSource;
@@ -12,20 +13,38 @@ pub(super) fn run(
     root: &Path,
     args: &[String],
     snapshot: Option<(&LargeSource<'_>, &Path)>,
-    in_system_store: bool,
+    system_store_lease: Option<&runtime::Lease>,
 ) -> Result<ExitStatus> {
     let output = with_scratch(root, |scratch| {
         // In the user's /nix/store the inputs are already at their original
-        // paths: nothing to relocate, re-sign or reuse.
-        let result = if in_system_store {
-            match snapshot {
+        // paths: nothing to relocate, re-sign or reuse. Publish the running
+        // marker only after scratch setup succeeds so setup failures never
+        // leave a stale blocker behind.
+        if let Some(lease) = system_store_lease {
+            let running = lease.before_launch()?;
+            let result = match snapshot {
                 Some((source, cwd)) => {
                     plan.run_in_system_store_trusted_in_snapshot(scratch, args, source, cwd)
                 }
                 None => plan.run_in_system_store_trusted(scratch, args),
-            }
+            };
+            let output = match result {
+                Ok(output) => output,
+                Err(BuildError::DevShellCleanup(cleanup)) => {
+                    // The command may already have finished. Deliver its result
+                    // even if the private inputs need manual cleanup.
+                    warn!("{cleanup}");
+                    cleanup.outcome?
+                }
+                Err(err) => {
+                    running.finish_if_never_launched(&err);
+                    return Err(err.into());
+                }
+            };
+            running.finish()?;
+            Ok(output)
         } else {
-            super::reuse::reusing(root, |inputs| match (inputs, snapshot) {
+            let result = super::reuse::reusing(root, |inputs| match (inputs, snapshot) {
                 (Some(inputs), Some((source, cwd))) => {
                     plan.run_reused_trusted_in_snapshot(inputs, scratch, args, source, cwd)
                 }
@@ -34,17 +53,17 @@ pub(super) fn run(
                     plan.run_relocated_trusted_in_snapshot(scratch, args, source, cwd)
                 }
                 (None, None) => plan.run_relocated_trusted(scratch, args),
-            })
-        };
-        match result {
-            Ok(output) => Ok(output),
-            Err(BuildError::DevShellCleanup(cleanup)) => {
-                // The command may already have finished. Deliver its result
-                // even if the private inputs need manual cleanup.
-                warn!("{cleanup}");
-                Ok(cleanup.outcome?)
+            });
+            match result {
+                Ok(output) => Ok(output),
+                Err(BuildError::DevShellCleanup(cleanup)) => {
+                    // The command may already have finished. Deliver its result
+                    // even if the private inputs need manual cleanup.
+                    warn!("{cleanup}");
+                    Ok(cleanup.outcome?)
+                }
+                Err(err) => Err(err.into()),
             }
-            Err(err) => Err(err.into()),
         }
     })?;
     Ok(forward(output, io::stdout().lock(), io::stderr().lock()))

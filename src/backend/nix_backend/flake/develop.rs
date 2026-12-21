@@ -244,77 +244,65 @@ impl Session<'_> {
         // Darwin runs from its own relocated scratch tree, keeping only the
         // shared lease, except in the user's own /nix/store, where it runs in
         // place: a killed launcher would release the lease while its command
-        // still runs there, so it leaves the marker too.
+        // still runs there, so it leaves the marker too (published only after
+        // scratch setup succeeds).
         #[cfg(target_os = "linux")]
-        let running = lease.before_launch()?;
-        #[cfg(target_os = "macos")]
-        let running = in_system_store.then(|| lease.before_launch()).transpose()?;
-        #[cfg(target_os = "linux")]
-        let result = match (&workspace, self.options.shell_hook) {
-            (Some(source), true) => {
-                plan.status_trusted_in_snapshot_with_hook(args, source, relative)
-            }
-            (Some(source), false) => plan.status_trusted_in_snapshot(args, source, relative),
-            (None, true) => plan.status_trusted_in_with_hook(args, &self.project.root, relative),
-            (None, false) => match self.libraries {
-                Some(group) => {
-                    plan.status_trusted_in_with_libraries(args, &self.project.root, relative, group)
+        let status = {
+            let running = lease.before_launch()?;
+            let result = match (&workspace, self.options.shell_hook) {
+                (Some(source), true) => {
+                    plan.status_trusted_in_snapshot_with_hook(args, source, relative)
                 }
-                None => plan.status_trusted_in(args, &self.project.root, relative),
-            },
+                (Some(source), false) => plan.status_trusted_in_snapshot(args, source, relative),
+                (None, true) => {
+                    plan.status_trusted_in_with_hook(args, &self.project.root, relative)
+                }
+                (None, false) => match self.libraries {
+                    Some(group) => plan.status_trusted_in_with_libraries(
+                        args,
+                        &self.project.root,
+                        relative,
+                        group,
+                    ),
+                    None => plan.status_trusted_in(args, &self.project.root, relative),
+                },
+            };
+            let result = result.or_else(|err| {
+                if let Some(cleanup) = err.snapshot_cleanup()
+                    && let Ok(status) = cleanup.outcome
+                {
+                    warn!(
+                        "Could not remove development snapshot {} after command exit: {}",
+                        cleanup.directory.display(),
+                        cleanup.source
+                    );
+                    Ok(status)
+                } else {
+                    Err(err)
+                }
+            });
+            // A command that never started cannot be using the store, so its
+            // marker would only block teardown until removed by hand. One that
+            // may have started keeps it: it may still run.
+            let status = match result {
+                Ok(status) => status,
+                Err(err) => {
+                    running.finish_if_never_launched(&err);
+                    return Err(err).wrap_err("running the trusted development command");
+                }
+            };
+            running.finish()?;
+            status
         };
         #[cfg(target_os = "macos")]
-        let result = darwin::run(
+        let status = darwin::run(
             &plan,
             self.root,
             args,
             workspace.as_ref().map(|source| (source, relative)),
-            in_system_store,
-        );
-        #[cfg(target_os = "linux")]
-        let result = result.or_else(|err| {
-            if let Some(cleanup) = err.snapshot_cleanup()
-                && let Ok(status) = cleanup.outcome
-            {
-                warn!(
-                    "Could not remove development snapshot {} after command exit: {}",
-                    cleanup.directory.display(),
-                    cleanup.source
-                );
-                Ok(status)
-            } else {
-                Err(err)
-            }
-        });
-        // A command that never started cannot be using the store, so its
-        // marker would only block teardown until removed by hand. One that
-        // may have started keeps it: it may still run.
-        let status = match result {
-            Ok(status) => status,
-            Err(err) => {
-                #[cfg(target_os = "linux")]
-                let (started, running) = (err.may_have_launched(), Some(running));
-                #[cfg(target_os = "macos")]
-                let started = err
-                    .downcast_ref::<jdix_nix_build::BuildError>()
-                    .is_none_or(|err| err.may_have_launched());
-                if !started
-                    && let Some(running) = running
-                    && let Err(cleanup) = running.finish()
-                {
-                    warn!(
-                        "could not remove the running marker of a command that never started: {cleanup}"
-                    );
-                }
-                return Err(err).wrap_err("running the trusted development command");
-            }
-        };
-        #[cfg(target_os = "linux")]
-        running.finish()?;
-        #[cfg(target_os = "macos")]
-        if let Some(running) = running {
-            running.finish()?;
-        }
+            in_system_store.then_some(lease.as_ref()),
+        )
+        .wrap_err("running the trusted development command")?;
         #[cfg(target_os = "macos")]
         drop(lease);
         Ok(status)
@@ -544,7 +532,7 @@ impl Session<'_> {
             check_sandbox()? == SandboxCheck::Verified,
             "could not verify the build sandbox"
         );
-        let (work, store, builds) = entry.stage()?;
+        let (mut work, store, builds) = entry.stage()?;
         let recorded = self
             .snapshot
             .plan_dev_shell_recorded(
@@ -558,15 +546,18 @@ impl Session<'_> {
         runtime::announce(recorded.plan());
         let running = lease.before_launch()?;
         // Keep the inputs and blocker on an ambiguous execution failure.
-        let work = work.keep();
+        work.disable_cleanup(true);
         let realized = recorded.realize_dev_shell_trusted_with_downloads(
             closure,
             // Only reviewed public modules reach the Go proxy. Every
             // other fixed output is downloaded by its pinned hash.
             go::upstream(self.go, go::get, runtime::download),
         );
-        running.finish_if_stopped(&realized)?;
+        if running.finish_if_stopped(&realized)? {
+            work.disable_cleanup(false);
+        }
         let (shell, receipt) = realized.wrap_err("building development shell inputs locally")?;
+        let work = work.keep();
         entry.publish(&work, &receipt)?;
         Ok(shell)
     }

@@ -44,6 +44,37 @@ fn read_pin(path: &Path) -> Result<Option<(String, [u8; 32])>> {
     Ok(Some((String::from_utf8(generation.to_vec())?, pin)))
 }
 
+// TempDir alone may leave read-only Nix store trees behind on failure.
+pub(super) struct Staged {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl Staged {
+    pub(super) fn disable_cleanup(&mut self, disable: bool) {
+        self.keep = disable;
+    }
+
+    pub(super) fn keep(mut self) -> PathBuf {
+        self.keep = true;
+        std::mem::take(&mut self.path)
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if self.keep || self.path.as_os_str().is_empty() {
+            return;
+        }
+        if let Err(err) = crate::file::remove_all(&self.path) {
+            warn!(
+                "failed to remove staged local Nix generation {}: {err}",
+                self.path.display()
+            );
+        }
+    }
+}
+
 pub(super) struct Entry {
     _lock: File,
     generations: PathBuf,
@@ -133,14 +164,18 @@ impl Entry {
         Ok(Some((receipt, store, builds)))
     }
 
-    pub(super) fn stage(&self) -> Result<(tempfile::TempDir, PathBuf, PathBuf)> {
-        let work = tempfile::Builder::new()
+    pub(super) fn stage(&self) -> Result<(Staged, PathBuf, PathBuf)> {
+        let dir = tempfile::Builder::new()
             .prefix("")
             .rand_bytes(ID)
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(&self.generations)?;
-        let store = work.path().join("store");
-        let builds = work.path().join("builds");
+        let work = Staged {
+            path: dir.keep(),
+            keep: false,
+        };
+        let store = work.path.join("store");
+        let builds = work.path.join("builds");
         runtime::private_dir(&store)?;
         runtime::private_dir(&builds)?;
 
@@ -339,6 +374,46 @@ mod tests {
         fs::write(r.join("pkg/bin/hello"), b"v2")?;
         let d3 = hash_prefix_tree(&r)?;
         assert_ne!(d1, d3);
+        Ok(())
+    }
+
+    #[test]
+    fn staged_generation_cleans_up_readonly_trees_unless_kept() -> Result<()> {
+        let tmp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let data = tmp.path().join("data");
+        let project = tmp.path().join("project");
+        let root = tmp.path().join("root");
+        for dir in [&data, &project, &root, &root.join("runtime")] {
+            fs::create_dir_all(dir)?;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        let entry = Entry::lock(&data, &project, &root, [9; 32], None)?;
+
+        // Confirmed-stopped failure re-enables cleanup and removes read-only store objects.
+        let (mut work, store, _builds) = entry.stage()?;
+        let staged_dir = work.path.clone();
+        let pkg = store.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-pkg");
+        fs::create_dir(&pkg)?;
+        fs::write(pkg.join("bin"), b"payload")?;
+        fs::set_permissions(&pkg, fs::Permissions::from_mode(0o555))?;
+        work.disable_cleanup(true);
+        work.disable_cleanup(false);
+        drop(work);
+        assert!(!staged_dir.exists());
+
+        // Ambiguous failure keeps cleanup disabled and leaves the generation intact.
+        let (mut work, _store, _builds) = entry.stage()?;
+        let ambiguous_dir = work.path.clone();
+        work.disable_cleanup(true);
+        drop(work);
+        assert!(ambiguous_dir.is_dir());
+
+        // Published generation is kept explicitly via `keep()`.
+        let (work, _store, _builds) = entry.stage()?;
+        let published_dir = work.keep();
+        assert!(published_dir.is_dir());
         Ok(())
     }
 }

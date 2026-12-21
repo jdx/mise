@@ -261,7 +261,6 @@ impl Local<'_> {
             "could not verify the build sandbox"
         );
 
-        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let (mut work, store, builds) = entry.stage()?;
         let missing = jdix_lib::narinfo_path(&closure.outputs()[name])
             .ok_or_else(|| eyre!("invalid output path"))?;
@@ -327,7 +326,7 @@ impl Local<'_> {
         super::super::runtime::announce(recorded.plan());
         let running = lease.before_launch()?;
         // Keep the inputs and blocker on an ambiguous execution failure.
-        let work = work.keep();
+        work.disable_cleanup(true);
         // Vendoring fetched its modules while planning. Otherwise only the
         // reviewed public modules may reach the Go proxy, and every other
         // fixed output is downloaded by its pinned hash.
@@ -340,9 +339,12 @@ impl Local<'_> {
             &mut modules,
             super::super::runtime::download,
         ));
-        running.finish_if_stopped(&realized)?;
+        if running.finish_if_stopped(&realized)? {
+            work.disable_cleanup(false);
+        }
         let (package, receipt) = realized?;
         let result = select(&entry, package)?;
+        let work = work.keep();
         entry.publish(&work, &receipt)?;
         Ok(result)
     }

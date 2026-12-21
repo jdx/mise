@@ -208,6 +208,16 @@ impl Running<'_> {
         }
     }
 
+    /// Clear the marker when a development command failed before launch.
+    /// Errors that may have started the command keep the marker in place.
+    pub(in super::super) fn finish_if_never_launched(self, err: &jdix_nix_build::BuildError) {
+        if !err.may_have_launched()
+            && let Err(cleanup) = self.finish()
+        {
+            warn!("could not remove the running marker of a command that never started: {cleanup}");
+        }
+    }
+
     fn check(&self) -> Result<()> {
         let held = self.file.metadata()?;
         let current = self.path.symlink_metadata()?;
@@ -336,6 +346,38 @@ mod tests {
         assert!(marker.exists());
         drop(lease);
         // Ambiguous wait/IO error kept its marker, blocking store cleanup.
+        let error = close(&store).unwrap_err().to_string();
+        assert!(error.contains("unfinished Nix workload"), "{error}");
+        fs::remove_file(marker)?;
+        close(&store)?;
+        Ok(())
+    }
+
+    #[test]
+    fn finish_if_never_launched_clears_prelaunch_errors_and_keeps_started_ones() -> Result<()> {
+        use jdix_nix_build::{BuildError, SandboxError};
+
+        let tmp = tempfile::tempdir()?;
+        let store = tmp.path().join("store");
+        fs::create_dir(&store)?;
+
+        let lease = Lease::acquire(&store)?;
+        let running = lease.before_launch()?;
+        let marker = running.path.clone();
+        running.finish_if_never_launched(&BuildError::Invalid("setup failed".into()));
+        assert!(!marker.exists());
+        drop(lease);
+        close(&store)?;
+        reopen(&store)?;
+
+        let lease = Lease::acquire(&store)?;
+        let running = lease.before_launch()?;
+        let marker = running.path.clone();
+        running.finish_if_never_launched(&BuildError::Sandbox(SandboxError::Command(
+            std::io::Error::other("wait failed"),
+        )));
+        assert!(marker.exists());
+        drop(lease);
         let error = close(&store).unwrap_err().to_string();
         assert!(error.contains("unfinished Nix workload"), "{error}");
         fs::remove_file(marker)?;

@@ -125,7 +125,7 @@ impl<'a> Generator<'a> {
             return Ok((logical.to_owned(), source));
         }
         ensure!(!offline, "{missing}");
-        let (work, store, builds) = entry.stage()?;
+        let (mut work, store, builds) = entry.stage()?;
         let key = jdix_lib::narinfo_path(logical).ok_or_else(|| eyre!("invalid producer path"))?;
         let cache = |k: &str| {
             fetch(k).map_err(|e| {
@@ -161,12 +161,17 @@ impl<'a> Generator<'a> {
             Some(lease.before_launch()?)
         };
         // Leave the input generation intact if builder completion is uncertain.
-        let work = work.keep();
+        if running.is_some() {
+            work.disable_cleanup(true);
+        }
         let executed = recorded.execute_source_trusted();
-        if let Some(running) = running {
-            running.finish_if_stopped(&executed)?;
+        if let Some(running) = running
+            && running.finish_if_stopped(&executed)?
+        {
+            work.disable_cleanup(false);
         }
         let (source, receipt) = executed?;
+        let work = work.keep();
         entry.publish(&work, &receipt)?;
         Ok((logical.to_owned(), source))
     }
