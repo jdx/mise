@@ -1,5 +1,134 @@
 # Changelog
 
+## [2026.12.15](https://github.com/jdx/mise/releases/tag/v2026.12.15) - 2026-12-21
+
+### 🚀 Features
+
+- **(bootstrap)** hand a root-only host over to its inventory user with --initial-user by @jdx in [#17201](https://github.com/jdx/mise/pull/17201)
+- **(bootstrap)** declare sub-UID and sub-GID ranges for users by @jdx in [#17229](https://github.com/jdx/mise/pull/17229)
+- **(bootstrap)** set the hostname and timezone from [bootstrap.settings.host] by @jdx in [#17203](https://github.com/jdx/mise/pull/17203)
+- **(nix)** native Nix backend, local dev/store, flake layer, and mise nix CLI by @jdx in [#17267](https://github.com/jdx/mise/pull/17267)
+- **(upgrade)** let upgrade PR groups turn on GitHub auto-merge by @jdx in [#17237](https://github.com/jdx/mise/pull/17237)
+- **(upgrade)** let CI fixup commits on upgrade PR branches keep them updating by @jdx in [#17242](https://github.com/jdx/mise/pull/17242)
+
+### 🐛 Bug Fixes
+
+- **(bootstrap)** evaluate build.with? in a tap formula's class body by @jdx in [#17193](https://github.com/jdx/mise/pull/17193)
+- **(bootstrap)** evaluate tap formulae with the options the config selects by @jdx in [#17196](https://github.com/jdx/mise/pull/17196)
+- **(bootstrap)** write files the user already owns without sudo by @jdx in [#17231](https://github.com/jdx/mise/pull/17231)
+- **(bootstrap)** keep a file's service reload when the run stops before the services step by @jdx in [#17235](https://github.com/jdx/mise/pull/17235)
+- **(bootstrap)** remove apt packages and apt sources declared absent by @jdx in [#17232](https://github.com/jdx/mise/pull/17232)
+- **(bootstrap)** don't report a service its own condition skipped as drift by @jdx in [#17230](https://github.com/jdx/mise/pull/17230)
+- **(bootstrap)** keep declared firewall rules ahead of rules kept on record by @jdx in [#17200](https://github.com/jdx/mise/pull/17200)
+- **(bootstrap)** list firewall rules kept on record that no config declares by @jdx in [#17199](https://github.com/jdx/mise/pull/17199)
+- **(bootstrap)** keep the firewall's boot unit active after an apply by @jdx in [#17198](https://github.com/jdx/mise/pull/17198)
+- **(bootstrap)** check for leftover first-run sudo grants quietly without prompting by @jdx in [#17260](https://github.com/jdx/mise/pull/17260)
+- **(brew)** follow tap migrations, and plan tap formulae without Ruby on PATH by @jdx in [#17228](https://github.com/jdx/mise/pull/17228)
+- **(registry)** mention mise packslip forget in jactionlint deprecation by @jdx in [#17261](https://github.com/jdx/mise/pull/17261)
+- **(upgrade)** don't move a locked tool back to an older release under minimum_release_age by @jdx in [#17227](https://github.com/jdx/mise/pull/17227)
+- **(upgrade)** let --group take a comma-separated list, as generated workflows pass it by @jdx in [#17240](https://github.com/jdx/mise/pull/17240)
+
+### 🧪 Testing
+
+- **(aqua)** stop hard-coding aqua registry data that moves upstream by @jdx in [#17274](https://github.com/jdx/mise/pull/17274)
+- **(dotfiles)** let the watcher e2e tests wait out late FSEvents by @jdx in [#17270](https://github.com/jdx/mise/pull/17270)
+- **(dotfiles)** harden test_dotfiles_watch_throttle timing against macOS FSEvents load by @jdx in [#17271](https://github.com/jdx/mise/pull/17271)
+- **(oci)** lower streaming upload threshold under cfg(test) by @jdx in [#17282](https://github.com/jdx/mise/pull/17282)
+- stop CLI spec and cmd drain unit tests from timing out on macOS CI by @jdx in [#17273](https://github.com/jdx/mise/pull/17273)
+
+### 📦️ Dependency Updates
+
+- update aube to 2.13.0, so npm updates keep versions a release age would roll back by @jdx in [#17241](https://github.com/jdx/mise/pull/17241)
+- update pgp to 0.23 so mise no longer ships rsa 0.9 or crypto-bigint 0.5 by @jdx in [#17276](https://github.com/jdx/mise/pull/17276)
+
+### 📦 Registry
+
+- add jdix by @jdx in [#17268](https://github.com/jdx/mise/pull/17268)
+
+### Chore
+
+- **(release)** disable LTO during PGO phase 1 instrumentation by @jdx in [#17281](https://github.com/jdx/mise/pull/17281)
+
+### Ci
+
+- **(deps)** require mise 2026.12.14 in dependency-updates by @jdx in [#17206](https://github.com/jdx/mise/pull/17206)
+- **(deps)** let a manual dependency-updates run pick its groups, and fix the daily run by @jdx in [#17238](https://github.com/jdx/mise/pull/17238)
+- **(deps)** fold the upgrade groups into fewer pull requests by @jdx in [#17234](https://github.com/jdx/mise/pull/17234)
+- pull the bootstrap smoke test's busybox from the ECR mirror by @jdx in [#17202](https://github.com/jdx/mise/pull/17202)
+
+### New Contributors
+
+- @jdx-aube-lock[bot] made their first contribution in [#17224](https://github.com/jdx/mise/pull/17224)
+
+### 📦 Aqua Registry Updates
+
+#### New Packages (5)
+
+- [`docker/docker-agent`](https://github.com/docker/docker-agent)
+- [`glossia/glossia`](https://github.com/glossia/glossia)
+- [`jdx/arbitre`](https://github.com/jdx/arbitre)
+- [`nika-open/nika`](https://github.com/nika-open/nika)
+- [`samvallad33/vestige`](https://github.com/samvallad33/vestige)
+
+#### Updated Packages (56)
+
+- [`AlexNabokikh/tfsort`](https://github.com/AlexNabokikh/tfsort)
+- [`Boeing/config-file-validator`](https://github.com/Boeing/config-file-validator)
+- [`EmbarkStudios/cargo-deny`](https://github.com/EmbarkStudios/cargo-deny)
+- [`FairwindsOps/gonogo`](https://github.com/FairwindsOps/gonogo)
+- [`FairwindsOps/pluto`](https://github.com/FairwindsOps/pluto)
+- [`FairwindsOps/rbac-lookup`](https://github.com/FairwindsOps/rbac-lookup)
+- [`KeisukeYamashita/commitlint-rs`](https://github.com/KeisukeYamashita/commitlint-rs)
+- [`Nukesor/pueue/pueue`](https://github.com/Nukesor/pueue)
+- [`Nukesor/pueue/pueued`](https://github.com/Nukesor/pueue)
+- [`OpenRouterLabs/ori-releases`](https://github.com/OpenRouterLabs/ori-releases)
+- [`PSU3D0/agent-spreadsheet`](https://github.com/PSU3D0/agent-spreadsheet)
+- [`ProtonDriveApps/sdk/cli`](https://github.com/ProtonDriveApps/sdk)
+- [`WebAssembly/wabt`](https://github.com/WebAssembly/wabt)
+- [`andreybleme/lazycontainer`](https://github.com/andreybleme/lazycontainer)
+- [`asciidoctor/asciidoctor-reveal.js`](https://github.com/asciidoctor/asciidoctor-reveal.js)
+- [`babarot/gist`](https://github.com/babarot/gist)
+- [`cdxgen/cdxgen`](https://github.com/cdxgen/cdxgen)
+- [`crate-ci/committed`](https://github.com/crate-ci/committed)
+- [`fastfetch-cli/fastfetch`](https://github.com/fastfetch-cli/fastfetch)
+- [`folbricht/desync`](https://github.com/folbricht/desync)
+- [`go-delve/delve`](https://github.com/go-delve/delve)
+- [`gohugoio/hugo/hugo-extended`](https://github.com/gohugoio/hugo)
+- [`gohugoio/hugo/hugo-extended-withdeploy`](https://github.com/gohugoio/hugo)
+- [`helm/chart-releaser`](https://github.com/helm/chart-releaser)
+- [`helm/chart-testing`](https://github.com/helm/chart-testing)
+- [`ipinfo/cli`](https://github.com/ipinfo/cli)
+- [`ipinfo/cli/cidr2ip`](https://github.com/ipinfo/cli)
+- [`ipinfo/cli/cidr2range`](https://github.com/ipinfo/cli)
+- [`ipinfo/cli/grepip`](https://github.com/ipinfo/cli)
+- [`ipinfo/cli/prips`](https://github.com/ipinfo/cli)
+- [`ipinfo/cli/randip`](https://github.com/ipinfo/cli)
+- [`ipinfo/cli/range2cidr`](https://github.com/ipinfo/cli)
+- [`ipinfo/cli/range2ip`](https://github.com/ipinfo/cli)
+- [`ipinfo/cli/splitcidr`](https://github.com/ipinfo/cli)
+- [`jreleaser/jreleaser`](https://github.com/jreleaser/jreleaser)
+- [`kcl-lang/kcl`](https://github.com/kcl-lang/kcl)
+- [`ko-build/ko`](https://github.com/ko-build/ko)
+- [`loft-sh/vcluster`](https://github.com/loft-sh/vcluster)
+- [`muquit/mailsend-go`](https://github.com/muquit/mailsend-go)
+- [`muvon/octomind`](https://github.com/muvon/octomind)
+- [`mxschmitt/playwright-go`](https://github.com/mxschmitt/playwright-go)
+- [`open-policy-agent/regal`](https://github.com/open-policy-agent/regal)
+- [`opengrep/opengrep`](https://github.com/opengrep/opengrep)
+- [`openshift/rosa`](https://github.com/openshift/rosa)
+- [`ouch-org/ouch`](https://github.com/ouch-org/ouch)
+- [`pluveto/upgit`](https://github.com/pluveto/upgit)
+- [`redhat-et/ripwire`](https://github.com/redhat-et/ripwire)
+- [`tailscale/tailscale`](https://github.com/tailscale/tailscale)
+- [`tamasfe/taplo/full`](https://github.com/tamasfe/taplo)
+- [`timmo001/kestrel`](https://github.com/timmo001/kestrel)
+- [`trailbaseio/trailbase`](https://github.com/trailbaseio/trailbase)
+- [`ubugeeei-prod/vize`](https://github.com/ubugeeei-prod/vize)
+- [`veeso/termscp`](https://github.com/veeso/termscp)
+- [`wakatara/harsh`](https://github.com/wakatara/harsh)
+- [`xo/dbtpl`](https://github.com/xo/dbtpl)
+- [`yashikota/exiftool-go`](https://github.com/yashikota/exiftool-go)
+
 ## [2026.12.14](https://github.com/jdx/mise/releases/tag/v2026.12.14) - 2026-12-19
 
 ### 🚀 Features
