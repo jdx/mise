@@ -1348,18 +1348,18 @@ mod shell_name_tests {
 mod task_scope_tests {
     use super::*;
 
-    fn scope(line: &[&str]) -> Option<&'static str> {
-        let spec = crate::cli::usage::spec();
+    fn scope(spec: &usage::Spec, line: &[&str]) -> Option<&'static str> {
         let words: Vec<String> = line.iter().map(|s| s.to_string()).collect();
-        task_scope_flag(&spec, &words)
+        task_scope_flag(spec, &words)
     }
 
     #[test]
     fn short_global_is_found_alone_and_bundled() {
-        assert_eq!(scope(&["run", "-g", ""]), Some("--global"));
-        assert_eq!(scope(&["tasks", "run", "-g", ""]), Some("--global"));
-        assert_eq!(scope(&["run", "-qg", ""]), Some("--global"));
-        assert_eq!(scope(&["run", "-q", ""]), None);
-        assert_eq!(scope(&["run", "-gZ", ""]), None);
+        let spec = crate::cli::usage::spec();
+        assert_eq!(scope(&spec, &["run", "-g", ""]), Some("--global"));
+        assert_eq!(scope(&spec, &["tasks", "run", "-g", ""]), Some("--global"));
+        assert_eq!(scope(&spec, &["run", "-qg", ""]), Some("--global"));
+        assert_eq!(scope(&spec, &["run", "-q", ""]), None);
+        assert_eq!(scope(&spec, &["run", "-gZ", ""]), None);
     }
 }
