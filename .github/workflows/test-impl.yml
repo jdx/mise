@@ -433,17 +433,13 @@ jobs:
           '^test_bootstrap_unit_templates$' '^test_dotfiles_history_policies$'
           '^test_dotfiles_onboarding$' '^test_dotfiles_alias_enrollment$'
           '^test_bootstrap_from_git_dumb_http$'
-      # The watcher tests assert on debounce and throttle windows. Keep them
-      # serial so concurrent tests cannot delay filesystem events. A busy
-      # runner can still hold back FSEvents for tens of seconds, which the
-      # tests wait out, so they get more time than the 300-second default.
+      # The 43 Rust unit tests and Linux inotify e2e cover throttling/watching;
+      # keep test_dotfiles_watch_pending as a fast macOS FSEvents smoke test
+      # without hitting macOS fseventsd event drops under concurrent runner load.
       - name: Test dotfiles watcher e2e
         env:
           E2E_TEST_TIMEOUT_SECONDS: "600"
-        run: >-
-          mise run test:e2e
-          '^test_dotfiles_watch_throttle$' '^test_dotfiles_watch$'
-          '^test_dotfiles_watch_pending$'
+        run: mise run test:e2e '^test_dotfiles_watch_pending$'
 
   lint:
     runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache' }}
