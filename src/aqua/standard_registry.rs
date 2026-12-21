@@ -275,6 +275,11 @@ mod tests {
     fn test_baked_registry_numeric_replacement_keys() {
         let package = package("ko-build/ko").unwrap().unwrap();
 
-        assert_eq!(package.replacements.get("386"), Some(&"i386".to_string()));
+        // Upstream moves replacements between the package and its version
+        // overrides, so look in both for the numeric YAML key.
+        let replacement = std::iter::once(&package)
+            .chain(&package.version_overrides)
+            .find_map(|p| p.replacements.get("386"));
+        assert_eq!(replacement, Some(&"i386".to_string()));
     }
 }
