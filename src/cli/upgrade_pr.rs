@@ -1203,28 +1203,18 @@ where
                 // and the tip's trailers don't show who pushed it. The next
                 // run that pushes mise's commit turns it on.
             }
-            if !close
-                && fixups > 0
-                && let Some(pull) = repo
-                    .open_pull(&target.branch, &target.base)
-                    .await?
-                    .filter(|pull| pull.is_mise() && pull.merges_automatically())
-            {
-                info!(
-                    "pull request #{} has fixup commits, so it is left for review rather than merged automatically",
-                    pull.number
-                );
-                repo.disable_auto_merge(&pull).await?;
-            }
-            // A rebase closes only the pull request whose box was ticked.
-            let pull = match close {
+            let open = match close || fixups > 0 {
                 true => repo
                     .open_pull(&target.branch, &target.base)
                     .await?
-                    .filter(PullRequest::is_mise)
-                    .filter(|pull| opts.rebase.is_none_or(|number| pull.number == number)),
+                    .filter(PullRequest::is_mise),
                 false => None,
             };
+            // A rebase closes only the pull request whose box was ticked.
+            let pull = open
+                .as_ref()
+                .filter(|_| close)
+                .filter(|pull| opts.rebase.is_none_or(|number| pull.number == number));
             // A commit besides mise's and its fixups means the pull request
             // also carries commits from the checkout it was made in that the
             // base lacks. GitHub lists the ones the base lacks, which a
@@ -1256,6 +1246,7 @@ where
                 Ok(git.remote_tip(repo, &target.branch)?.as_ref() == Some(tip)
                     && git.remote_tip(repo, &target.base)?.as_deref() == Some(base.as_str()))
             };
+            let mut closed = false;
             if let Some(pull) = pull
                 && unchanged(git)?
             {
@@ -1269,6 +1260,7 @@ where
                 // failed look, since a later run only finds open ones.
                 match unchanged(git) {
                     Ok(true) => {
+                        closed = true;
                         let body = match landed {
                             true => CLOSE_COMMENT
                                 .replace("{base}", &target.base)
@@ -1292,6 +1284,16 @@ where
                         )));
                     }
                 }
+            }
+            if !closed
+                && fixups > 0
+                && let Some(pull) = open.filter(PullRequest::merges_automatically)
+            {
+                info!(
+                    "pull request #{} has fixup commits, so it is left for review rather than merged automatically",
+                    pull.number
+                );
+                repo.disable_auto_merge(&pull).await?;
             }
         }
         if !opts.tools {
