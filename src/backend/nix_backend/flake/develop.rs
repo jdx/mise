@@ -559,15 +559,14 @@ impl Session<'_> {
         let running = lease.before_launch()?;
         // Keep the inputs and blocker on an ambiguous execution failure.
         let work = work.keep();
-        let (shell, receipt) = recorded
-            .realize_dev_shell_trusted_with_downloads(
-                closure,
-                // Only reviewed public modules reach the Go proxy. Every
-                // other fixed output is downloaded by its pinned hash.
-                go::upstream(self.go, go::get, runtime::download),
-            )
-            .wrap_err("building development shell inputs locally")?;
-        running.finish()?;
+        let realized = recorded.realize_dev_shell_trusted_with_downloads(
+            closure,
+            // Only reviewed public modules reach the Go proxy. Every
+            // other fixed output is downloaded by its pinned hash.
+            go::upstream(self.go, go::get, runtime::download),
+        );
+        running.finish_if_stopped(&realized)?;
+        let (shell, receipt) = realized.wrap_err("building development shell inputs locally")?;
         entry.publish(&work, &receipt)?;
         Ok(shell)
     }

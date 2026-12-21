@@ -1476,10 +1476,11 @@ impl Cli {
     async fn get_command(self) -> Result<Commands> {
         if let Some(mut cmd) = self.command {
             // The root and subcommand parsers accept -n on opposite sides
-            // of "prune" and "nix store gc". Either form must prevent removal.
+            // of "prune", "nix", and "packages". Either form must prevent writes.
             match &mut cmd {
                 Commands::Prune(prune) => prune.dry_run |= self.dry_run,
                 Commands::Nix(nix) => nix.inherit_dry_run(self.dry_run),
+                Commands::Packages(packages) => packages.inherit_dry_run(self.dry_run),
                 _ => {}
             }
             Ok(cmd)
@@ -2328,6 +2329,29 @@ mod tests {
             ] {
                 let cmd = parse_cli(&args).unwrap().get_command().await.unwrap();
                 assert!(cmd.is_dry_run(), "{args:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn packages_inherits_root_preview() {
+        for subcommand in ["add", "remove", "rm", "upgrade"] {
+            let cmd = parse_cli(&["mise", "packages", subcommand, "zlib"])
+                .unwrap()
+                .get_command()
+                .await
+                .unwrap();
+            assert!(!cmd.is_dry_run(), "{subcommand} without dry-run");
+            for flag in ["--dry-run", "-n"] {
+                for args in [
+                    vec!["mise", flag, "packages", subcommand, "zlib"],
+                    vec!["mise", flag, "pkg", subcommand, "zlib"],
+                    vec!["mise", "packages", subcommand, flag, "zlib"],
+                    vec!["mise", "pkg", subcommand, "zlib", flag],
+                ] {
+                    let cmd = parse_cli(&args).unwrap().get_command().await.unwrap();
+                    assert!(cmd.is_dry_run(), "{args:?}");
+                }
             }
         }
     }

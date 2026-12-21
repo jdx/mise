@@ -162,10 +162,11 @@ impl<'a> Generator<'a> {
         };
         // Leave the input generation intact if builder completion is uncertain.
         let work = work.keep();
-        let (source, receipt) = recorded.execute_source_trusted()?;
+        let executed = recorded.execute_source_trusted();
         if let Some(running) = running {
-            running.finish()?;
+            running.finish_if_stopped(&executed)?;
         }
+        let (source, receipt) = executed?;
         entry.publish(&work, &receipt)?;
         Ok((logical.to_owned(), source))
     }

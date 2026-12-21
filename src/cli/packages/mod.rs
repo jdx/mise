@@ -116,6 +116,15 @@ impl Packages {
         }
     }
 
+    pub(super) fn inherit_dry_run(&mut self, dry_run: bool) {
+        match &mut self.command {
+            Some(Command::Add(args)) => args.options.dry_run |= dry_run,
+            Some(Command::Remove(args)) => args.options.dry_run |= dry_run,
+            Some(Command::Upgrade(args)) => args.options.dry_run |= dry_run,
+            _ => {}
+        }
+    }
+
     pub(super) async fn run(self) -> Result<()> {
         let config = Config::get().await?;
         packages::ensure_enabled()?;

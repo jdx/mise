@@ -193,6 +193,21 @@ impl Running<'_> {
         Ok(())
     }
 
+    /// Clear the marker when a build succeeded or failed with an error that
+    /// confirms execution has ended. Wait/IO failures remain ambiguous and keep
+    /// the marker in place. Returns `true` when the marker was cleared.
+    pub(in super::super) fn finish_if_stopped<T>(
+        self,
+        result: &std::result::Result<T, jdix_nix_build::BuildError>,
+    ) -> Result<bool> {
+        if result.is_ok() || result.as_ref().is_err_and(super::confirms_stopped) {
+            self.finish()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     fn check(&self) -> Result<()> {
         let held = self.file.metadata()?;
         let current = self.path.symlink_metadata()?;
@@ -288,6 +303,43 @@ mod tests {
         assert!(second.finish().is_err());
         assert!(moved.exists());
         assert_eq!(moved.metadata()?.permissions().mode() & 0o077, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn finish_if_stopped_clears_confirmed_failures_and_keeps_ambiguous_ones() -> Result<()> {
+        use jdix_nix_build::BuildError;
+
+        let tmp = tempfile::tempdir()?;
+        let store = tmp.path().join("store");
+        fs::create_dir(&store)?;
+
+        let lease = Lease::acquire(&store)?;
+        let running = lease.before_launch()?;
+        let marker = running.path.clone();
+        let failed: std::result::Result<(), BuildError> = Err(BuildError::Failed(
+            std::os::unix::process::ExitStatusExt::from_raw(1 << 8),
+        ));
+        assert!(running.finish_if_stopped(&failed)?);
+        assert!(!marker.exists());
+        drop(lease);
+        // Confirmed build failure cleared its marker, so store cleanup proceeds.
+        close(&store)?;
+        reopen(&store)?;
+
+        let lease = Lease::acquire(&store)?;
+        let running = lease.before_launch()?;
+        let marker = running.path.clone();
+        let ambiguous: std::result::Result<(), BuildError> =
+            Err(BuildError::Io(std::io::Error::other("waitpid failed")));
+        assert!(!running.finish_if_stopped(&ambiguous)?);
+        assert!(marker.exists());
+        drop(lease);
+        // Ambiguous wait/IO error kept its marker, blocking store cleanup.
+        let error = close(&store).unwrap_err().to_string();
+        assert!(error.contains("unfinished Nix workload"), "{error}");
+        fs::remove_file(marker)?;
+        close(&store)?;
         Ok(())
     }
 }

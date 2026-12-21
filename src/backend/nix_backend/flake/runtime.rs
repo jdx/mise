@@ -97,6 +97,21 @@ pub(super) fn announce(plan: &jdix_nix_build::ClosurePlan) {
     }
 }
 
+/// Failures that confirm execution has stopped, so the running marker can be
+/// cleared. Wait/IO failures remain ambiguous and keep the marker.
+pub(super) fn confirms_stopped(err: &jdix_nix_build::BuildError) -> bool {
+    use jdix_nix_build::BuildError;
+    matches!(
+        err,
+        BuildError::Fetch { .. }
+            | BuildError::Cache(_)
+            | BuildError::Invalid(_)
+            | BuildError::Unsupported(_)
+            | BuildError::Failed(_)
+            | BuildError::Fixed { .. }
+    )
+}
+
 pub(super) fn private_dir(path: &Path) -> Result<()> {
     match fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => (),

@@ -5,8 +5,7 @@ use super::{Local, output};
 use eyre::{Result, WrapErr, ensure, eyre};
 use jdix_lib::nix::{Client, Report};
 use jdix_nix_build::{
-    BuildDirs, BuildError, LocalPackage, PlanOptions, ResolvedInstallable, SandboxCheck,
-    check_sandbox,
+    BuildDirs, LocalPackage, PlanOptions, ResolvedInstallable, SandboxCheck, check_sandbox,
 };
 use sha2::{Digest, Sha256};
 use std::io::{self, Read};
@@ -309,8 +308,7 @@ impl Local<'_> {
                 );
                 // Cache/proxy work is synchronous and outside the child lifetime.
                 // A wait I/O failure, on the other hand, is ambiguous.
-                if plan.is_ok() || plan.as_ref().is_err_and(confirms_stopped) {
-                    running.finish()?;
+                if running.finish_if_stopped(&plan)? {
                     work.disable_cleanup(false);
                 }
                 plan
@@ -342,26 +340,10 @@ impl Local<'_> {
             &mut modules,
             super::super::runtime::download,
         ));
-        if realized.is_ok() || realized.as_ref().is_err_and(confirms_stopped) {
-            running.finish()?;
-        }
+        running.finish_if_stopped(&realized)?;
         let (package, receipt) = realized?;
         let result = select(&entry, package)?;
         entry.publish(&work, &receipt)?;
         Ok(result)
     }
-}
-
-/// Failures that confirm execution has stopped, so the running marker can be
-/// cleared. Wait/IO failures remain ambiguous and keep the marker.
-fn confirms_stopped(err: &BuildError) -> bool {
-    matches!(
-        err,
-        BuildError::Fetch { .. }
-            | BuildError::Cache(_)
-            | BuildError::Invalid(_)
-            | BuildError::Unsupported(_)
-            | BuildError::Failed(_)
-            | BuildError::Fixed { .. }
-    )
 }
