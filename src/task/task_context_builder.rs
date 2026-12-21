@@ -65,6 +65,9 @@ pub struct TaskContextBuilder {
     hierarchy_env_cache: RwLock<IndexMap<String, Arc<tokio::sync::OnceCell<EnvResults>>>>,
     /// [`Self::toolset_backend_aliases`], by the directory the hierarchy is loaded from.
     backend_aliases_cache: RwLock<IndexMap<PathBuf, Arc<IndexMap<String, String>>>>,
+    /// The flake development shell `--flake` selected for every task. It goes
+    /// above the task's own environment (see [crate::toolset::FlakeEnv]).
+    pub flake: Option<Arc<crate::toolset::FlakeEnv>>,
 }
 
 impl Clone for TaskContextBuilder {
@@ -78,6 +81,7 @@ impl Clone for TaskContextBuilder {
             env_resolution_cache: RwLock::new(self.env_resolution_cache.read().unwrap().clone()),
             hierarchy_env_cache: RwLock::new(self.hierarchy_env_cache.read().unwrap().clone()),
             backend_aliases_cache: RwLock::new(self.backend_aliases_cache.read().unwrap().clone()),
+            flake: self.flake.clone(),
         }
     }
 }
@@ -90,6 +94,7 @@ impl TaskContextBuilder {
             env_resolution_cache: RwLock::new(IndexMap::new()),
             hierarchy_env_cache: RwLock::new(IndexMap::new()),
             backend_aliases_cache: RwLock::new(IndexMap::new()),
+            flake: None,
         }
     }
 
@@ -565,7 +570,13 @@ impl TaskContextBuilder {
             )
             .await?
         };
-        Self::apply_env_results(&mut env, &mut env_remove, &config_env_results);
+        let flake_leading: Vec<PathBuf> = ts.flake.iter().flat_map(|layer| layer.path()).collect();
+        Self::apply_env_results_with_leading(
+            &mut env,
+            &mut env_remove,
+            &config_env_results,
+            &flake_leading,
+        );
         if let Some(ref base) = base {
             let path = if config_env_results.env.contains_key(&*env::PATH_KEY) {
                 // the hierarchy set PATH itself, usually around `{{ env.PATH }}`, which holds the
@@ -619,6 +630,12 @@ impl TaskContextBuilder {
             );
         }
 
+        // An explicit flake shell is the top layer, over the hierarchy's env too, so the
+        // task's templates read its values here, as they do for a task in this project.
+        if let Some(layer) = &ts.flake {
+            layer.apply_variables(&mut env, &mut env_remove)?;
+        }
+
         // The task's own vars apply to its env, not to the config-level env above.
         // Its vars read `{{ env.X }}` from the env the config above resolved for the task's
         // own hierarchy, as they do when `run` is rendered.
@@ -633,7 +650,12 @@ impl TaskContextBuilder {
         let task_env = self.extract_task_env(&task_env_results);
         mise_keys.extend(task_env.iter().map(|(k, _)| k.clone()));
         let rendered_defaults = task_env_results.rendered_defaults.clone();
-        Self::apply_env_results(&mut env, &mut env_remove, &task_env_results);
+        Self::apply_env_results_with_leading(
+            &mut env,
+            &mut env_remove,
+            &task_env_results,
+            &flake_leading,
+        );
 
         // Register task-specific redactions with the global redactor
         // Include both task-level redact=true keys and config-level redaction patterns
@@ -825,10 +847,20 @@ impl TaskContextBuilder {
 
     /// Apply EnvResults to an environment map
     /// Handles env vars, env_remove, and env_paths (PATH modifications)
+    #[cfg(test)]
     fn apply_env_results(
         env: &mut BTreeMap<String, String>,
         env_remove: &mut BTreeSet<String>,
         results: &EnvResults,
+    ) {
+        Self::apply_env_results_with_leading(env, env_remove, results, &[]);
+    }
+
+    fn apply_env_results_with_leading(
+        env: &mut BTreeMap<String, String>,
+        env_remove: &mut BTreeSet<String>,
+        results: &EnvResults,
+        leading: &[PathBuf],
     ) {
         // Apply environment variables
         for (k, (v, _)) in &results.env {
@@ -842,13 +874,14 @@ impl TaskContextBuilder {
         }
         env_remove.extend(results.env_remove.iter().cloned());
 
-        // Apply path additions. `env` holds the PATH the toolset built, whose command wrappers
-        // stay ahead of the directories added here.
+        // Apply path additions. `env` holds the PATH the toolset built, whose leading layer
+        // and command wrappers stay ahead of the directories added here.
         if !results.env_paths.is_empty() {
             use crate::path_env::PathEnv;
-            let mut path_env = PathEnv::from_child_path(env::split_paths(
-                &env.get(&*env::PATH_KEY).cloned().unwrap_or_default(),
-            ));
+            let mut path_env = PathEnv::from_child_path_with_leading(
+                env::split_paths(&env.get(&*env::PATH_KEY).cloned().unwrap_or_default()),
+                leading.iter().cloned(),
+            );
             for path in &results.env_paths {
                 path_env.add(path.clone());
             }

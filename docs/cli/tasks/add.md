@@ -49,6 +49,9 @@ With `--file`, creates an executable script in the project's task directory (for
 - **`--run-windows <COMMAND>`** — Command to run on Windows (TOML tasks only; ignored with `--file`)
 - **`--shell <SHELL>`** — Run the task in a specific shell
 - **`--silent`** — Do not print the command or its output
+- **`--packages <PACKAGE@VERSION>`** — Native package for a TOML task, such as sqlite or 'conda:openssl@>=3'
+
+  Repeat for several packages. Without a version, writes `*`.
 - **`--tools <TOOL@VERSION>`** — Tool the task needs, such as node@24 or npm:prettier@3; repeat for several
 
   Written to the task's `tools` table. Without a version, writes `latest`.

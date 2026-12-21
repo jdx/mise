@@ -1,0 +1,472 @@
+//! Verified apps and development environments share immutable store objects.
+//! Execution stays separate from cache publication and holds no writer lock.
+use super::super::{gc, install::NixCache, roots};
+use eyre::{Result, ensure};
+use serde::{Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+mod lease;
+
+pub(super) use lease::Lease;
+#[cfg(target_os = "linux")]
+pub(super) use lease::Running;
+pub use lease::{close_system_store, reopen_system_store, system_store_closed};
+
+pub(super) fn transport() -> impl FnMut(&str) -> io::Result<Box<dyn Read>> {
+    let mut cache = None;
+    move |key| {
+        let client = match cache.as_ref() {
+            Some(client) => client,
+            None => cache.insert(NixCache::new().map_err(io::Error::other)?),
+        };
+        client.fetch(key)
+    }
+}
+
+/// The host that only reviewed public Go module approvals may reach.
+pub(super) const GO_PROXY_HOST: &str = "proxy.golang.org";
+
+/// Whether `url` names the public Go module proxy, however its host is
+/// spelled (case, default port, trailing dot).
+pub(super) fn is_go_proxy(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        host.trim_end_matches('.')
+            .eq_ignore_ascii_case(GO_PROXY_HOST)
+    })
+}
+
+/// Whether a generic download may follow a redirect to `url` after `hops`
+/// earlier ones. A redirect never reaches the Go proxy, whose requests
+/// disclose module names and need an approval.
+pub(super) fn redirect(url: &reqwest::Url, hops: usize) -> Result<(), &'static str> {
+    if hops >= 5 {
+        Err("too many redirects")
+    } else if is_go_proxy(url) {
+        Err("redirect to the Go module proxy needs a reviewed public Go module approval")
+    } else {
+        Ok(())
+    }
+}
+
+/// HTTPS downloads for uncached fixed outputs, such as source tarballs.
+/// mise-pkg checks every body against the derivation's pinned hash before a
+/// builder can use it. No credentials are sent. Refused offline, and never
+/// sent to the Go module proxy or a private network address, directly or by
+/// redirect.
+pub(super) fn download(url: &str) -> io::Result<Box<dyn Read>> {
+    use crate::config::{Settings, SettingsExt};
+    let parsed = reqwest::Url::parse(url).map_err(io::Error::other)?;
+    if is_go_proxy(&parsed) {
+        return Err(io::Error::other(format!(
+            "{url} needs a reviewed public Go module approval"
+        )));
+    }
+    if Settings::get().offline() {
+        return Err(io::Error::other(format!(
+            "downloading {url} for a local Nix build is disabled in offline mode"
+        )));
+    }
+    super::fetches::guarded_get(parsed)
+}
+
+/// Say what a local plan downloads and builds before anything runs, so a
+/// long build is no surprise.
+pub(super) fn announce(plan: &jdix_nix_build::ClosurePlan) {
+    let (fetches, builds) = (plan.fetches(), plan.builds());
+    if fetches.is_empty() && builds.is_empty() {
+        return;
+    }
+    let mut work = Vec::new();
+    if !fetches.is_empty() {
+        work.push(format!("downloading {} by pinned hash", fetches.len()));
+    }
+    if !builds.is_empty() {
+        work.push(format!("building {} in the sandbox", builds.len()));
+    }
+    info!("not in the signed Nix cache: {}", work.join(" and "));
+    for drv in fetches {
+        info!("  download {drv}");
+    }
+    for drv in builds {
+        info!("  build {drv}");
+    }
+}
+
+/// Failures that confirm execution has stopped, so the running marker can be
+/// cleared. Wait/IO failures remain ambiguous and keep the marker.
+pub(super) fn confirms_stopped(err: &jdix_nix_build::BuildError) -> bool {
+    use jdix_nix_build::BuildError;
+    matches!(
+        err,
+        BuildError::Fetch { .. }
+            | BuildError::Cache(_)
+            | BuildError::Invalid(_)
+            | BuildError::Unsupported(_)
+            | BuildError::Failed(_)
+            | BuildError::Fixed { .. }
+    )
+}
+
+pub(super) fn private_dir(path: &Path) -> Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => (),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(err) => return Err(err.into()),
+    }
+    roots::private(path)
+}
+
+const MAX_RECEIPT_BYTES: u64 = 32 << 20;
+
+/// Whether to use the user's own /nix/store: `nix.system_store` is on and
+/// the store is set up for this user. On but unusable is an error, never a
+/// silent fallback to the private store.
+pub(crate) fn system_store() -> Result<bool> {
+    use jdix_store::system::{self, Status};
+    if !crate::config::Settings::get().nix.system_store {
+        return Ok(false);
+    }
+    match system::status() {
+        Status::Healthy => Ok(true),
+        status => eyre::bail!(
+            "nix.system_store is on, but {status}. Run `mise nix store setup`, or `mise settings unset nix.system_store`"
+        ),
+    }
+}
+
+impl Runtime {
+    /// Whether this runtime's store is the user's own /nix/store.
+    pub(super) fn in_system_store(&self) -> bool {
+        jdix_store::system::is_system_store(&self.store)
+    }
+}
+
+pub(super) struct Runtime {
+    _guard: File,
+    pub(super) lease: Arc<Lease>,
+    pub(super) store: PathBuf,
+    metadata: PathBuf,
+}
+
+impl Runtime {
+    pub(super) fn open(root: &Path, identity: &str) -> Result<Self> {
+        let cache = root.join("runtime");
+        private_dir(&cache)?;
+        let guard = File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+            .open(&cache)?;
+        guard.lock()?;
+        // The private store always exists, so cleanup finds the layout it
+        // expects whichever store is in use.
+        let private = cache.join("store");
+        private_dir(&private)?;
+        // With nix.system_store, shared objects live verbatim at their
+        // original paths in the user's own /nix/store instead. Receipts are
+        // kept per store: one recorded for the other store would replay
+        // objects this one lacks.
+        let (store, key) = if system_store()? {
+            let key = format!("system-store:{identity}");
+            (PathBuf::from(jdix_store::system::STORE), key)
+        } else {
+            (private, identity.to_owned())
+        };
+        Ok(Self {
+            _guard: guard,
+            lease: Arc::new(Lease::acquire(&store)?),
+            store,
+            metadata: receipt_file(&cache, &key),
+        })
+    }
+
+    /// Release the writer lock and keep only the shared store lease.
+    pub(super) fn into_lease(self) -> Arc<Lease> {
+        self.lease
+    }
+
+    pub(super) fn read<T: DeserializeOwned>(&self) -> Result<Option<T>> {
+        let file = match File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(&self.metadata)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file() && meta.len() <= MAX_RECEIPT_BYTES,
+            "invalid Nix runtime receipt"
+        );
+        Ok(Some(serde_json::from_reader(file.take(MAX_RECEIPT_BYTES))?))
+    }
+
+    pub(super) fn publish(&self, receipt: &impl Serialize) -> Result<()> {
+        let temp = tempfile::NamedTempFile::new_in(self.metadata.parent().unwrap())?;
+        serde_json::to_writer(&temp, receipt)?;
+        ensure!(
+            temp.as_file().metadata()?.len() <= MAX_RECEIPT_BYTES,
+            "Nix runtime receipt is too large"
+        );
+        temp.as_file().sync_all()?;
+        temp.persist(&self.metadata)?;
+        gc::sync_dir(self.metadata.parent().unwrap())
+    }
+}
+
+fn receipt_file(cache: &Path, key: &str) -> PathBuf {
+    let digest = hex::encode(Sha256::digest(key));
+    cache.join(format!("{digest}.json"))
+}
+
+fn receipt_keys(selection: &str) -> Result<Vec<String>> {
+    ensure!(
+        !selection.is_empty(),
+        "Nix receipt selection cannot be empty; expected `shell:/nix/store/...drv`, `output:/nix/store/...`, or `/nix/store/...`"
+    );
+    let (system_only, rest) = match selection.strip_prefix("system-store:") {
+        Some(rest) => (true, rest),
+        None => (false, selection),
+    };
+    let identity = if let Some(drv) = rest.strip_prefix("shell:") {
+        ensure!(
+            jdix_lib::narinfo_path(drv).is_some() && drv.ends_with(".drv"),
+            "invalid Nix shell receipt selection `{selection}`; expected `shell:/nix/store/...drv`"
+        );
+        format!("shell:{drv}")
+    } else if let Some(path) = rest.strip_prefix("output:") {
+        ensure!(
+            jdix_lib::narinfo_path(path).is_some(),
+            "invalid Nix output receipt selection `{selection}`; expected `output:/nix/store/...`"
+        );
+        format!("output:{path}")
+    } else if rest.starts_with("/nix/store/") {
+        ensure!(
+            jdix_lib::narinfo_path(rest).is_some(),
+            "invalid Nix store path `{selection}`"
+        );
+        if rest.ends_with(".drv") {
+            format!("shell:{rest}")
+        } else {
+            format!("output:{rest}")
+        }
+    } else {
+        eyre::bail!(
+            "invalid Nix receipt selection `{selection}`; expected `shell:/nix/store/...drv`, `output:/nix/store/...`, or `/nix/store/...`"
+        );
+    };
+    if system_only {
+        Ok(vec![format!("system-store:{identity}")])
+    } else {
+        Ok(vec![identity.clone(), format!("system-store:{identity}")])
+    }
+}
+
+fn forget_receipt_keys(root: &Path, keys: &[String]) -> Result<bool> {
+    let cache = root.join("runtime");
+    let guard = match File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(&cache)
+    {
+        Ok(guard) => guard,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    roots::private(&cache)?;
+    guard.lock()?;
+    let mut removed = false;
+    for key in keys {
+        let path = receipt_file(&cache, key);
+        match fs::remove_file(&path) {
+            Ok(()) => removed = true,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    if removed {
+        gc::sync_dir(&cache)?;
+    }
+    Ok(removed)
+}
+
+#[cfg(test)]
+pub(super) fn forget_receipt_in(root: &Path, selection: &str) -> Result<bool> {
+    let keys = receipt_keys(selection)?;
+    forget_receipt_keys(root, &keys)
+}
+
+/// Remove a cached flake runtime receipt from the existing Nix root, if present.
+pub fn forget_receipt(selection: &str) -> Result<bool> {
+    crate::config::Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
+    let keys = receipt_keys(selection)?;
+    let Some(root) = roots::NixRoot::existing()? else {
+        return Ok(false);
+    };
+    forget_receipt_keys(root.path(), &keys)
+}
+
+/// Wrap a failed receipt replay so the user learns which selection failed,
+/// that its receipt was left unchanged, and how to forget it explicitly.
+pub(super) fn replay_error(err: impl Into<eyre::Report>, selection: &str) -> eyre::Report {
+    err.into().wrap_err(format!(
+        "replaying cached Nix receipt for {selection} failed; the receipt was left unchanged. \
+         If you want to substitute and record a fresh receipt, run `mise nix store forget-receipt {selection}`"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{forget_receipt_in, is_go_proxy, receipt_file, redirect, replay_error};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    const SHELL_DRV: &str = "/nix/store/00000000000000000000000000000000-dev.drv";
+    const OUTPUT_A: &str = "/nix/store/11111111111111111111111111111111-pkg-a";
+    const OUTPUT_B: &str = "/nix/store/22222222222222222222222222222222-pkg-b";
+
+    #[test]
+    fn the_go_proxy_is_matched_by_host() {
+        for url in [
+            "https://proxy.golang.org/x/@v/list",
+            "https://PROXY.golang.org/x/@v/list",
+            "https://proxy.golang.org:443/x/@v/list",
+            "https://proxy.golang.org./x/@v/list",
+            "http://proxy.golang.org/x",
+        ] {
+            let url = reqwest::Url::parse(url).unwrap();
+            assert!(is_go_proxy(&url), "{url}");
+            assert!(redirect(&url, 0).is_err(), "{url}");
+        }
+        for url in [
+            "https://proxy.golang.org.example.com/x",
+            "https://example.com/proxy.golang.org/x",
+        ] {
+            let url = reqwest::Url::parse(url).unwrap();
+            assert!(!is_go_proxy(&url), "{url}");
+            assert!(redirect(&url, 4).is_ok(), "{url}");
+            assert!(redirect(&url, 5).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn forget_receipt_removes_only_targeted_receipt() {
+        let root = tempfile::tempdir().unwrap();
+        let shell_sel = format!("shell:{SHELL_DRV}");
+        let out_a_sel = format!("output:{OUTPUT_A}");
+        let out_b_sel = format!("output:{OUTPUT_B}");
+
+        // Absent runtime/ returns Ok(false) without creating it.
+        assert!(!forget_receipt_in(root.path(), &shell_sel).unwrap());
+        assert!(!root.path().join("runtime").exists());
+
+        let runtime = root.path().join("runtime");
+        fs::create_dir(&runtime).unwrap();
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let shell_priv = receipt_file(&runtime, &shell_sel);
+        let shell_sys = receipt_file(&runtime, &format!("system-store:{shell_sel}"));
+        let out_a_priv = receipt_file(&runtime, &out_a_sel);
+        let out_a_sys = receipt_file(&runtime, &format!("system-store:{out_a_sel}"));
+        let out_b_priv = receipt_file(&runtime, &out_b_sel);
+
+        for file in [
+            &shell_priv,
+            &shell_sys,
+            &out_a_priv,
+            &out_a_sys,
+            &out_b_priv,
+        ] {
+            fs::write(file, b"{}").unwrap();
+        }
+
+        // Removing a shell selection removes both private and system-store receipts for it only.
+        assert!(forget_receipt_in(root.path(), &shell_sel).unwrap());
+        assert!(!shell_priv.exists());
+        assert!(!shell_sys.exists());
+        assert!(out_a_priv.exists());
+        assert!(out_a_sys.exists());
+        assert!(out_b_priv.exists());
+        assert!(!forget_receipt_in(root.path(), &shell_sel).unwrap());
+
+        // Explicit system-store: prefix removes only the system-store receipt.
+        assert!(forget_receipt_in(root.path(), &format!("system-store:{out_a_sel}")).unwrap());
+        assert!(out_a_priv.exists());
+        assert!(!out_a_sys.exists());
+        assert!(out_b_priv.exists());
+
+        // Bare /nix/store/... output path removes the matching output receipt.
+        assert!(forget_receipt_in(root.path(), OUTPUT_A).unwrap());
+        assert!(!out_a_priv.exists());
+        assert!(out_b_priv.exists());
+
+        // Bare /nix/store/...drv path removes the matching shell receipt.
+        fs::write(&shell_priv, b"{}").unwrap();
+        assert!(forget_receipt_in(root.path(), SHELL_DRV).unwrap());
+        assert!(!shell_priv.exists());
+        assert!(out_b_priv.exists());
+    }
+
+    #[test]
+    fn forget_receipt_rejects_invalid_selections() {
+        let root = tempfile::tempdir().unwrap();
+        for invalid in [
+            "",
+            "   ",
+            "shell:",
+            "output:",
+            "shell:/tmp/foo.drv",
+            "shell:/nix/store/not-a-hash-foo.drv",
+            &format!("shell:{OUTPUT_A}"),
+            "output:/nix/store/not-a-hash-pkg",
+            "/tmp/not-nix",
+            "/nix/store/not-a-hash-pkg",
+            "system-store:",
+            "system-store:invalid",
+        ] {
+            assert!(
+                forget_receipt_in(root.path(), invalid).is_err(),
+                "expected `{invalid}` to be rejected"
+            );
+        }
+        assert!(!root.path().join("runtime").exists());
+    }
+
+    #[test]
+    fn replay_error_names_selection_and_forget_command() {
+        let selection = format!("output:{OUTPUT_A}");
+        let err = replay_error(eyre::eyre!("hash mismatch"), &selection);
+        let msg = format!("{err:#}");
+        assert!(msg.contains(&selection), "{msg}");
+        assert!(msg.contains("left unchanged"), "{msg}");
+        assert!(
+            msg.contains(&format!("mise nix store forget-receipt {selection}")),
+            "{msg}"
+        );
+        assert!(msg.contains("hash mismatch"), "{msg}");
+    }
+
+    #[test]
+    fn damaged_receipt_read_reports_forget_receipt_hint() {
+        let root = tempfile::tempdir().unwrap();
+        let selection = format!("output:{OUTPUT_A}");
+        let cache = super::Runtime::open(root.path(), &selection).unwrap();
+        std::fs::write(&cache.metadata, b"{truncated json").unwrap();
+        let err = cache
+            .read::<serde_json::Value>()
+            .map_err(|err| replay_error(err, &selection))
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains(&selection), "{msg}");
+        assert!(
+            msg.contains(&format!("mise nix store forget-receipt {selection}")),
+            "{msg}"
+        );
+    }
+}

@@ -53,7 +53,7 @@ pub(crate) enum SelectedPython {
 }
 
 impl SelectedPython {
-    fn parse(value: &str) -> Result<Self> {
+    pub(crate) fn parse(value: &str) -> Result<Self> {
         let parts = value.split('.').collect::<Vec<_>>();
         let numeric = |part: &str| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit());
         match parts.as_slice() {
@@ -67,6 +67,14 @@ impl SelectedPython {
                 "python must be a numeric CPython minor (for example 3.12) or exact patch (for example 3.12.12)"
             ),
         }
+    }
+
+    pub(crate) fn request(&self, source: crate::toolset::ToolSource) -> Result<ToolRequest> {
+        ToolRequest::new(
+            Arc::new(BackendArg::from("python")),
+            self.request_version(),
+            source,
+        )
     }
 
     pub(crate) fn request_version(&self) -> &str {
@@ -556,11 +564,7 @@ pub fn selected_python_dependency(request: &ToolRequest) -> Result<Option<ToolRe
     let Some(selector) = options.selected_python()? else {
         return Ok(None);
     };
-    let mut dependency = ToolRequest::new(
-        Arc::new(BackendArg::from("python")),
-        selector.request_version(),
-        request.source().clone(),
-    )?;
+    let mut dependency = selector.request(request.source().clone())?;
     dependency.set_lockfile_scope(request.lockfile_scope().clone());
     Ok(Some(dependency))
 }

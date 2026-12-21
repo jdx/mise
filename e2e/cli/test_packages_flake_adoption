@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# shellcheck source=e2e/cli/package_channel
+source "${TEST_ROOT}/cli/package_channel"
+
+# A project can adopt mise gradually without importing its flake into mise.lock.
+mkdir project
+cd project
+cat >flake.nix <<'NIX'
+{
+  outputs = { self }: {
+    devShells = builtins.listToAttrs (map (system: {
+      name = system;
+      value.default = derivation {
+        inherit system;
+        name = "flake-only-shell";
+        builder = "/never-built";
+        MIXED_LAYER = "flake";
+        shellHook = "touch hook-ran";
+      };
+    }) [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ]);
+  };
+}
+NIX
+echo '{"nodes":{"root":{"inputs":{}}},"root":"root","version":7}' >flake.lock
+cp flake.nix ../source
+cp flake.lock ../pins
+
+assert_succeed "mise nix eval --dev-shell --json >../before"
+assert_contains "cat ../before" "flake-only-shell"
+assert_succeed "mise x -- true"
+assert_fail "test -e mise.toml"
+assert_fail "test -e mise.lock"
+
+printf '[tasks.smoke]\nrun = "echo checked"\n' >mise.toml
+assert_contains "mise run smoke" "checked"
+assert_fail "test -e mise.lock"
+
+# Override the same tool and variable in a task, then return to the
+# project's environment in its dependent within the same mise run.
+cat >>mise.toml <<'TOML'
+[tools]
+dummy = "1.0.0"
+[env]
+MIXED_LAYER = "project"
+[tasks.check]
+tools = { dummy = "2.0.0" }
+env.MIXED_LAYER = "task"
+run = '''
+set -e
+test "$MIXED_LAYER" = task
+test -f "$PKG_CONFIG_PATH/example.pc"
+test -f "$PKG_CONFIG_PATH/test-lib.pc"
+dummy
+'''
+[tasks.verify]
+depends = ["check"]
+run = '''
+set -e
+test "$MIXED_LAYER" = project
+test -f "$PKG_CONFIG_PATH/example.pc"
+test ! -e "$PKG_CONFIG_PATH/test-lib.pc"
+dummy
+'''
+TOML
+assert_succeed "mise pkg add example"
+assert_contains "cat mise.lock" "example"
+assert_succeed "mise pkg add --task check test-lib"
+assert_contains "cat mise.lock" "test-lib"
+assert_not_contains "cat mise.lock" "flake-only-shell"
+assert_not_contains "cat mise.lock" "flake.lock"
+assert_succeed "cmp flake.nix ../source"
+assert_succeed "cmp flake.lock ../pins"
+assert_succeed "mise lock"
+cp mise.lock ../mise-pins
+assert_succeed "mise nix eval --dev-shell --json >../after"
+assert_succeed "cmp ../before ../after"
+assert_succeed "cmp mise.lock ../mise-pins"
+assert_succeed "cmp flake.lock ../pins"
+
+# An independent change to the flake lock doesn't invalidate mise's pins.
+echo '{"nodes":{"project":{"inputs":{}}},"root":"project","version":7}' >flake.lock
+cp flake.lock ../updated-pins
+assert_succeed "mise lock --check"
+assert_succeed "mise install --locked"
+assert "mise run verify" "This is Dummy 2.0.0!
+This is Dummy 1.0.0!"
+assert_succeed "mise lock --check"
+assert "mise x -- printenv MIXED_LAYER" "project"
+assert_succeed "mise x -- sh -c 'test -f \"\$PKG_CONFIG_PATH/example.pc\"'"
+assert_succeed "mise x -- sh -c 'test ! -e \"\$PKG_CONFIG_PATH/test-lib.pc\"'"
+assert_succeed "cmp mise.lock ../mise-pins"
+assert_succeed "cmp flake.nix ../source"
+assert_succeed "cmp flake.lock ../updated-pins"
+assert_fail "test -e hook-ran"

@@ -1,0 +1,149 @@
+//! Shared, immutable flake inputs. Never save project sources or a second lock.
+use super::super::roots;
+use eyre::Result;
+use jdix_nix_build::SourceCache;
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+pub(super) struct Cache(PathBuf);
+
+impl Cache {
+    pub(super) fn new(root: PathBuf) -> Result<Self> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root)?;
+        roots::private(&root)?;
+        Ok(Self(root))
+    }
+
+    /// A cache that holds nothing and is never created, for tests.
+    // Only the build and import tests use it, which run on x86_64 Linux.
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn missing() -> Self {
+        Self(PathBuf::from("/nonexistent/mise-test-nix-inputs"))
+    }
+
+    fn path(&self, hash: &str) -> PathBuf {
+        // SRI contains slashes and is never a path component.
+        self.0.join(hex::encode(Sha256::digest(hash.as_bytes())))
+    }
+
+    // Records share the directory under a prefix no NAR name has.
+    fn record_path(&self, key: &str) -> PathBuf {
+        self.0
+            .join(format!("r-{}", hex::encode(Sha256::digest(key.as_bytes()))))
+    }
+
+    fn open_regular(path: &Path) -> io::Result<Option<File>> {
+        let file = match File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("expected a regular Nix input archive"));
+        }
+        Ok(Some(file))
+    }
+}
+
+/// A record holds a NAR hash and a time, far below this.
+const MAX_RECORD_BYTES: u64 = 64 << 10;
+
+impl SourceCache for Cache {
+    fn open(&self, hash: &str) -> io::Result<Option<Box<dyn Read + '_>>> {
+        Ok(Self::open_regular(&self.path(hash))?.map(|file| Box::new(file) as _))
+    }
+
+    fn store(&self, hash: &str, bytes: &[u8]) -> io::Result<()> {
+        let mut temp = tempfile::NamedTempFile::new_in(&self.0)?;
+        temp.write_all(bytes)?;
+        temp.persist(self.path(hash))?;
+        Ok(())
+    }
+
+    // Records of fetches the evaluated code locks itself. mise-pkg needs
+    // both the record and the NAR it names for a hit, so these make offline
+    // replay possible.
+    fn open_record(&self, key: &str) -> io::Result<Option<String>> {
+        let Some(file) = Self::open_regular(&self.record_path(key))? else {
+            return Ok(None);
+        };
+        let mut record = String::new();
+        file.take(MAX_RECORD_BYTES + 1)
+            .read_to_string(&mut record)?;
+        if record.len() as u64 > MAX_RECORD_BYTES {
+            return Err(io::Error::other("oversized Nix fetch record"));
+        }
+        Ok(Some(record))
+    }
+
+    // The first record published wins. A concurrent writer's is kept.
+    fn store_record(&self, key: &str, record: &str) -> io::Result<()> {
+        let mut temp = tempfile::NamedTempFile::new_in(&self.0)?;
+        temp.write_all(record.as_bytes())?;
+        match temp.persist_noclobber(self.record_path(key)) {
+            Ok(_) => Ok(()),
+            Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(err) => Err(err.error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn cache_is_private_and_preserves_a_readers_snapshot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = Cache::new(dir.path().join("inputs"))?;
+        let hash = "sha256-ab/c+de=";
+        assert!(cache.open(hash)?.is_none());
+        cache.store(hash, b"first")?;
+        let mut first = cache.open(hash)?.unwrap();
+        cache.store(hash, b"second")?;
+        let mut bytes = Vec::new();
+        first.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"first");
+        assert_eq!(fs::read(cache.path(hash))?, b"second");
+        assert_eq!(fs::read_dir(&cache.0)?.count(), 1);
+        symlink(cache.path(hash), cache.path("other"))?;
+        assert!(cache.open("other").is_err());
+        symlink(&cache.0, dir.path().join("link"))?;
+        assert!(Cache::new(dir.path().join("link")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_first_fetch_record_wins_and_records_never_shadow_archives() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = Cache::new(dir.path().join("inputs"))?;
+        let key = "github:owner/repo/0123";
+        assert!(cache.open_record(key)?.is_none());
+        cache.store_record(key, "first")?;
+        cache.store_record(key, "second")?;
+        assert_eq!(cache.open_record(key)?.as_deref(), Some("first"));
+        // A record and an archive under the same key stay apart.
+        assert!(cache.open(key)?.is_none());
+        cache.store(key, b"nar")?;
+        assert_eq!(cache.open_record(key)?.as_deref(), Some("first"));
+        fs::write(
+            cache.record_path("big"),
+            vec![b'x'; MAX_RECORD_BYTES as usize + 1],
+        )?;
+        assert!(cache.open_record("big").is_err());
+        symlink(cache.record_path(key), cache.record_path("linked"))?;
+        assert!(cache.open_record("linked").is_err());
+        Ok(())
+    }
+}

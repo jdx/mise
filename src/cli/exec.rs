@@ -10,6 +10,7 @@ use eyre::{Result, eyre};
 use itertools::Itertools;
 
 use crate::args::ToolArg;
+use crate::cli::flake_args::{self, FlakeArgs, FlakeLayer};
 #[cfg(test)]
 use crate::cmd;
 use crate::config::{Config, Settings};
@@ -163,6 +164,9 @@ pub(crate) struct Exec {
     #[usage(long, conflicts = "secrets", verbatim_doc_comment)]
     pub secrets_all: bool,
 
+    #[usage(flatten)]
+    pub flake: FlakeArgs,
+
     /// A native shim is completing a word, which installs nothing. Set before a
     /// command wrapper rewrites `command`, which moves the completion arguments.
     #[usage(skip)]
@@ -246,6 +250,25 @@ impl Exec {
             ts = build(&config).await?;
         }
 
+        // The hook would run before the command with everything the command
+        // gets, so it would receive the secrets granted to the command alone.
+        eyre::ensure!(
+            !(self.flake.hook && (self.secrets_all || !self.secrets.is_empty())),
+            "--hook cannot be combined with --secrets or --secrets-all: the flake shell's hook \
+             would receive the command's secrets"
+        );
+        // The sandbox does not grant the flake shell's inputs yet. Refused
+        // before the flake asks for trust or approval, or stages anything.
+        eyre::ensure!(
+            self.flake.selected().is_none() || !self.sandbox_config().is_active(),
+            "--flake cannot be combined with sandbox restrictions yet"
+        );
+        // An explicit flake shell is the top layer of the environment.
+        let layer = self.flake.prepare(&config).await?;
+        if let Some(layer) = &layer {
+            flake_args::apply(layer, &mut ts);
+        }
+
         self.native_shim_completion = self
             .command
             .as_deref()
@@ -275,6 +298,7 @@ impl Exec {
             resolve_options,
             has_explicit_latest,
             BTreeMap::new(),
+            layer,
         )
         .await
     }
@@ -324,8 +348,37 @@ impl Exec {
             ResolveOptions::default(),
             false,
             BTreeMap::new(),
+            None,
         )
         .await
+    }
+
+    /// The sandbox from settings and CLI flags, before the environment.
+    fn sandbox_config(&self) -> SandboxConfig {
+        SandboxConfig::from_settings_and_cli(
+            &Settings::get().sandbox,
+            self.deny_all,
+            SandboxConfig {
+                deny_read: self.deny_read,
+                deny_write: self.deny_write,
+                deny_net: self.deny_net,
+                deny_unix: self.deny_unix,
+                deny_env: self.deny_env,
+                deny_process: false,
+                deny_temp_write: false,
+                deny_temp_read: false,
+                allow_read: self.allow_read.clone(),
+                allow_write: self.allow_write.clone(),
+                allow_list_dirs: vec![],
+                allow_net: self.allow_net.clone(),
+                allow_connect_port: self.allow_connect_port.clone(),
+                allow_unix: self.allow_unix.clone(),
+                allow_env: self.allow_env.clone(),
+                pass_through_env: vec![],
+                cache_env: vec![],
+                symlinked_allow_paths: vec![],
+            },
+        )
     }
 
     pub(crate) async fn run_with_command_wrapper(
@@ -334,8 +387,15 @@ impl Exec {
         ts: Toolset,
         wrapper_env: BTreeMap<String, String>,
     ) -> eyre::Result<()> {
-        self.run_with_context(config, ts, ResolveOptions::default(), false, wrapper_env)
-            .await
+        self.run_with_context(
+            config,
+            ts,
+            ResolveOptions::default(),
+            false,
+            wrapper_env,
+            None,
+        )
+        .await
     }
 
     async fn run_with_context(
@@ -345,6 +405,7 @@ impl Exec {
         resolve_options: ResolveOptions,
         has_explicit_latest: bool,
         wrapper_env: BTreeMap<String, String>,
+        layer: Option<FlakeLayer>,
     ) -> eyre::Result<()> {
         let opts = InstallOptions {
             force: false,
@@ -478,6 +539,19 @@ impl Exec {
                 .await?;
         }
 
+        // A shim forwards a command in its caller's scope. Reapplying the
+        // project group there would replace a task's own package selection.
+        if !*env::IS_RUNNING_AS_SHIM && env::MISE_SHIM_PATH.read().unwrap().is_none() {
+            crate::packages::activation::exec(&config, &mut env, &mut env_remove)?;
+        } else {
+            crate::packages::activation::forward(&mut env, &env_remove);
+        }
+        // An explicit flake shell is the top layer, above the package
+        // discovery paths composed just now too.
+        if let Some(layer) = &ts.flake {
+            layer.apply_variables(&mut env, &mut env_remove)?;
+        }
+
         // Ensure MISE_ENV is set in the spawned shell if it was specified via -E flag
         let child_mise_env = env::mise_env_for_child();
         for (key, value) in &child_mise_env {
@@ -508,7 +582,13 @@ impl Exec {
         let active_wrappers_marker = env.remove(crate::shims::ACTIVE_WRAPPERS_ENV);
         #[cfg(unix)]
         super::shim::replay::note_child_env(&env, &env_remove);
-        let serialized = child_env_diff(&env::PRISTINE_ENV, &env_remove, &env);
+        // A nested mise cannot compose an explicit flake shell again, so it
+        // inherits the shell's values rather than undoing them.
+        let pristine = match &ts.flake {
+            Some(layer) => std::borrow::Cow::Owned(layer.over(&env::PRISTINE_ENV)?),
+            None => std::borrow::Cow::Borrowed(&*env::PRISTINE_ENV),
+        };
+        let serialized = child_env_diff(&pristine, &env_remove, &env);
         env.extend(removed_mise_env);
         if let Some(marker) = active_wrappers_marker {
             env.insert(crate::shims::ACTIVE_WRAPPERS_ENV.to_string(), marker);
@@ -518,29 +598,11 @@ impl Exec {
         }
 
         // Build sandbox config from settings and CLI flags.
-        let mut sandbox = SandboxConfig::from_settings_and_cli(
-            &Settings::get().sandbox,
-            self.deny_all,
-            SandboxConfig {
-                deny_read: self.deny_read,
-                deny_write: self.deny_write,
-                deny_net: self.deny_net,
-                deny_unix: self.deny_unix,
-                deny_env: self.deny_env,
-                deny_process: false,
-                deny_temp_write: false,
-                deny_temp_read: false,
-                allow_read: self.allow_read,
-                allow_write: self.allow_write,
-                allow_list_dirs: vec![],
-                allow_net: self.allow_net,
-                allow_connect_port: self.allow_connect_port,
-                allow_unix: self.allow_unix,
-                allow_env: self.allow_env,
-                pass_through_env: vec![],
-                cache_env: vec![],
-                symlinked_allow_paths: vec![],
-            },
+        let mut sandbox = self.sandbox_config();
+        // The sandbox does not grant the flake shell's inputs yet.
+        eyre::ensure!(
+            layer.is_none() || !sandbox.is_active(),
+            "--flake cannot be combined with sandbox restrictions yet"
         );
         let project_roots: Vec<&std::path::Path> =
             config.project_root.as_deref().into_iter().collect();
@@ -596,6 +658,14 @@ impl Exec {
             scrub_on_failure = secrets.scrub_keys();
         }
 
+        // With --hook, fish starts after the hook, which may set what is
+        // re-applied below: each value it leaves is copied into the
+        // temporary variable after it runs, see [fish_after_hook].
+        #[cfg(nix_store)]
+        let hook_mode = self.flake.hook && layer.as_ref().is_some_and(|layer| layer.hook.is_some());
+        #[cfg(not(nix_store))]
+        let hook_mode = false;
+        let mut fish_copies: Vec<(String, String)> = vec![];
         // After sandbox filtering, so a variable the sandbox removed is not put back.
         if program.rsplit('/').next() == Some("fish") {
             let mut cmd = vec![];
@@ -614,15 +684,38 @@ impl Exec {
                 if tmp.starts_with(mise_util::env::FISH_SECRET_PREFIX) {
                     scrub_on_failure.push(tmp.clone());
                 }
-                cmd.push(format!(
-                    "set -gx {} \"${tmp}\"; set -e {tmp}",
-                    crate::shell::fish_escape(k.as_str().into()),
-                ));
+                let name = crate::shell::fish_escape(k.as_str().into());
+                if hook_mode && is_shell_identifier(&k) {
+                    // The hook can set or unset it, so fish gets what it leaves.
+                    cmd.push(format!(
+                        "if set -q {tmp}; set -gx {name} \"${tmp}\"; else; set -e {name}; end; set -e {tmp}"
+                    ));
+                    fish_copies.push((k.clone(), tmp.clone()));
+                } else {
+                    cmd.push(format!("set -gx {name} \"${tmp}\"; set -e {tmp}"));
+                }
                 env.insert(tmp, v);
+            }
+            if hook_mode {
+                // The PATH the hook leaves, which starts with the shell's
+                // entries and mise's, goes ahead of what fish's config adds.
+                fish_copies.push(("PATH".into(), FISH_HOOK_PATH.into()));
+                cmd.push(format!(
+                    "fish_add_path -gm (string split : -- \"${FISH_HOOK_PATH}\"); set -e {FISH_HOOK_PATH}"
+                ));
+                // Also restore variables newly exported by the hook so
+                // config.fish cannot overwrite them.
+                cmd.push(format!(
+                    "if set -q {FISH_HOOK_NEW_KEYS}; for __mise_k in (string split ' ' -- \"${FISH_HOOK_NEW_KEYS}\"); set -l __mise_tmp \"{FISH_HOOK_NEW_PREFIX}$__mise_k\"; if set -q $__mise_tmp; set -gx $__mise_k \"$$__mise_tmp\"; set -e $__mise_tmp; end; end; set -e {FISH_HOOK_NEW_KEYS}; end"
+                ));
             }
             // TODO: env is being calculated twice with final_env and env_with_path
             let (_, env_results) = ts.final_env(&config).await?;
-            let paths = ts.list_final_paths(&config, env_results).await?;
+            let paths = if hook_mode {
+                vec![]
+            } else {
+                ts.list_final_paths(&config, env_results).await?
+            };
             if !paths.is_empty() {
                 // One call with every path, not one call per path. fish's own
                 // config.fish installs an `--on-variable fish_user_paths` handler
@@ -655,7 +748,42 @@ impl Exec {
             )
         });
         let skip_wrapper_dirs = is_running || !config_wraps_command(&config, &ts, &program)?;
+        #[cfg(nix_store)]
+        if let Some(layer) = &layer {
+            if self.flake.hook
+                && let Some(hook) = layer.hook.as_deref()
+            {
+                // mise waits for the command instead of becoming it, and
+                // removes the hook's file after. The hook is the top layer:
+                // Bash looks the command up after it, on the PATH it leaves.
+                let mut full: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+                for key in &env_remove {
+                    full.remove(std::ffi::OsStr::new(key));
+                }
+                full.extend(env.iter().map(|(k, v)| (k.into(), v.into())));
+                // `__MISE_DIFF` was computed before the hook ran; drop it so a
+                // nested mise treats the post-hook environment as pristine
+                // instead of undoing variables or PATH changes the hook made.
+                full.remove(std::ffi::OsStr::new("__MISE_DIFF"));
+                let argv = fish_after_hook(&fish_copies)
+                    .into_iter()
+                    .chain(std::iter::once(program.into()))
+                    .chain(env::args_as_given(
+                        args.into_iter().map(Into::into).collect(),
+                    ))
+                    .collect();
+                return flake_args::run_with_hook(layer, hook, argv, full, skip_wrapper_dirs).await;
+            }
+            // mise supervises the command, keeping the inputs for as long as
+            // it runs, and the command inherits their lock in case mise
+            // exits first.
+            layer.share_with_children()?;
+        }
         time!("exec");
+        let flake_paths = layer
+            .as_ref()
+            .map(|layer| flake_args::env(layer).path())
+            .unwrap_or_default();
         // shell_body_mode: true only for the `-c`/`--command` path, where
         // parse_command synthesized `shell + [flags.., body]`. A positional
         // command must not be reinterpreted as a shell body.
@@ -670,6 +798,8 @@ impl Exec {
                 scrub_on_failure: &scrub_on_failure,
                 configured_paths: &configured_paths,
                 skip_wrapper_dirs,
+                supervise: layer.is_some(),
+                flake_paths: &flake_paths,
             },
         )
         .await
@@ -694,6 +824,69 @@ pub(crate) fn child_env_diff(
 /// The temporary variable that carries `key`'s value to fish. A key that is granted now, or was
 /// already marked secret by a parent mise (a sandbox may restore it from the live environment),
 /// gets the name a nested mise treats as a secret; plain values get the ordinary name.
+/// Where the PATH a flake shell's hook leaves travels to fish.
+const FISH_HOOK_PATH: &str = "__MISE_FISH_HOOK_PATH";
+/// Space-separated names of variables newly exported by a flake shell's hook.
+const FISH_HOOK_NEW_KEYS: &str = "__MISE_FISH_HOOK_NEW_KEYS";
+/// Prefix for temporary variables carrying newly exported hook values to fish.
+const FISH_HOOK_NEW_PREFIX: &str = "__MISE_FISH_HOOK_NEW_";
+
+/// Whether `name` can be a POSIX shell variable, as every variable a hook
+/// can export is.
+fn is_shell_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The start of the command a flake shell's hook runs before fish: a
+/// `/bin/sh` step that copies each `(name, temporary)` value the hook left
+/// into its temporary variable, or removes the temporary one when the hook
+/// unset the name, then becomes fish. Empty when nothing is copied.
+#[cfg(nix_store)]
+fn fish_after_hook(copies: &[(String, String)]) -> Vec<OsString> {
+    if copies.is_empty() {
+        return vec![];
+    }
+    let mut script = String::new();
+    let mut known_keys = String::new();
+    for (name, tmp) in copies {
+        script.push_str(&format!(
+            "if [ -n \"${{{name}+x}}\" ]; then {tmp}=${name}; export {tmp}; else unset {tmp}; fi\n"
+        ));
+        if !known_keys.is_empty() {
+            known_keys.push(' ');
+        }
+        known_keys.push_str(name);
+    }
+    script.push_str(&format!(
+        "__mise_new=\"\"\n\
+         for __mise_k in $(awk 'BEGIN {{ for (k in ENVIRON) print k }}' 2>/dev/null); do\n\
+           case \"$__mise_k\" in\n\
+             ''|*[!A-Za-z0-9_]*|[0-9]*|PATH|PWD|OLDPWD|SHLVL|_|__MISE_FISH_*|__MISE_SECRET_*) continue ;;\n\
+           esac\n\
+           case \" {known_keys} \" in\n\
+             *\" $__mise_k \"*) continue ;;\n\
+           esac\n\
+           eval \"{FISH_HOOK_NEW_PREFIX}${{__mise_k}}=\\$${{__mise_k}}\"\n\
+           eval \"export {FISH_HOOK_NEW_PREFIX}${{__mise_k}}\"\n\
+           __mise_new=\"${{__mise_new:+$__mise_new }}$__mise_k\"\n\
+         done\n\
+         if [ -n \"$__mise_new\" ]; then\n\
+           {FISH_HOOK_NEW_KEYS}=\"$__mise_new\"\n\
+           export {FISH_HOOK_NEW_KEYS}\n\
+         fi\n\
+         unset __mise_k __mise_new\n\
+         exec \"$@\""
+    ));
+    ["/bin/sh", "-c", &script, "mise-fish"]
+        .into_iter()
+        .map(OsString::from)
+        .collect()
+}
+
 fn fish_copy_name(
     i: usize,
     key: &str,
@@ -884,6 +1077,14 @@ pub(crate) struct ExecExtras<'a> {
     /// Leave the command-wrapper directories out of the program lookup: the config has no
     /// wrapper for the program, so a shim there was left by another project.
     pub skip_wrapper_dirs: bool,
+    /// Wait for the program instead of becoming it, and exit with its status: mise holds
+    /// something the program needs for as long as it runs, such as a flake shell's inputs,
+    /// which a program that closes its inherited descriptors would otherwise let go.
+    pub supervise: bool,
+    /// An explicit flake shell's `PATH` entries, the top layer: the program is looked up in
+    /// them first, ahead of command wrappers, as the child's `PATH` has them.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub flake_paths: &'a [std::path::PathBuf],
 }
 
 #[cfg(all(not(test), unix))]
@@ -905,6 +1106,8 @@ where
         scrub_on_failure,
         configured_paths,
         skip_wrapper_dirs,
+        supervise,
+        flake_paths,
     } = *extras;
     // Capture the marker before deny-env removes variables from the process.
     // The lazy state must retain the dispatching shim for candidate filtering.
@@ -963,6 +1166,8 @@ where
             // Each entry is sorted once: telling a wrapper or shims directory apart resolves
             // the entry, and asking again for each of the three lists did that five times.
             let shims = crate::file::ShimsDirs::current();
+            // An explicit flake shell's entries first, as the child's PATH has them.
+            let mut flake = vec![];
             let mut wrappers = vec![];
             // Mise-added paths first (preserving relative order)
             let mut mise_added = vec![];
@@ -970,7 +1175,9 @@ where
             let mut original = vec![];
             let all_paths: Vec<_> = std::env::split_paths(&OsString::from(path_val)).collect();
             for p in &all_paths {
-                if crate::file::is_command_wrapper_dir(p) {
+                if flake_paths.contains(p) {
+                    flake.push(p);
+                } else if crate::file::is_command_wrapper_dir(p) {
                     if !skip_wrapper_dirs {
                         wrappers.push(p);
                     }
@@ -983,8 +1190,9 @@ where
                 }
             }
             std::env::join_paths(
-                wrappers
+                flake
                     .iter()
+                    .chain(wrappers.iter())
                     .chain(mise_added.iter())
                     .chain(original.iter()),
             )
@@ -1064,7 +1272,17 @@ where
     if !resolution_failed {
         super::shim::replay::save(&program);
     }
-    let err = exec::Command::new(program.clone()).args(&args).exec();
+    let err = if supervise {
+        match supervised(&program, &args)? {
+            None => return Ok(()),
+            Some(err) => err,
+        }
+    } else {
+        exec::Command::new(program.clone())
+            .args(&args)
+            .exec()
+            .to_string()
+    };
     scrub_env(scrub_on_failure);
     let mut msg = format!("{:?} {err}", program.to_string_lossy());
     // The bin never resolved on PATH. If an installed-but-unconfigured tool
@@ -1088,6 +1306,25 @@ async fn err_cannot_find_binary_path(program_name: &str) -> eyre::Report {
     match crate::shims::exec_resolution_hint(program_name).await {
         Some(hint) => eyre!("{base}\n\n{hint}"),
         None => base,
+    }
+}
+
+/// Run `program` as a child and wait for it, as [super::nix::supervise]
+/// does. A failure exits mise with the program's status. Returns the error
+/// if the program cannot be started.
+#[cfg(all(not(test), unix))]
+fn supervised(program: &OsString, args: &[OsString]) -> Result<Option<String>> {
+    #[cfg(nix_store)]
+    {
+        match super::nix::supervise(std::process::Command::new(program).args(args))? {
+            Ok(status) => super::nix::exit_status(status).map(|()| None),
+            Err(err) => Ok(Some(err.to_string())),
+        }
+    }
+    #[cfg(not(nix_store))]
+    {
+        let _ = (program, args);
+        unreachable!("only a flake shell's inputs are supervised")
     }
 }
 
@@ -1115,7 +1352,11 @@ where
         scrub_on_failure,
         configured_paths,
         skip_wrapper_dirs,
+        supervise,
+        flake_paths: _,
     } = *extras;
+    // No flake shell runs on Windows, so nothing is supervised.
+    debug_assert!(!supervise);
     // Capture the marker before deny-env removes variables from the process.
     // The lazy state must retain the dispatching shim for candidate filtering.
     drop(env::MISE_SHIM_PATH.read().unwrap());
@@ -1382,9 +1623,11 @@ where
         scrub_on_failure,
         configured_paths,
         skip_wrapper_dirs,
+        supervise,
+        flake_paths,
     } = *extras;
     trace!(
-        "exec extras: scrub {scrub_on_failure:?}, configured paths {configured_paths:?}, skip wrapper dirs {skip_wrapper_dirs}"
+        "exec extras: scrub {scrub_on_failure:?}, configured paths {configured_paths:?}, skip wrapper dirs {skip_wrapper_dirs}, supervise {supervise}, flake paths {flake_paths:?}"
     );
     let mut cmd = cmd::cmd(program, args);
     for (k, v) in env.iter() {
@@ -1449,6 +1692,36 @@ fn parse_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(nix_store)]
+    #[test]
+    fn fish_gets_the_values_a_hook_leaves() {
+        let copies = [
+            ("SET".to_string(), "__MISE_FISH_ENV_0".to_string()),
+            ("GONE".to_string(), "__MISE_FISH_ENV_1".to_string()),
+        ];
+        let mut argv = fish_after_hook(&copies);
+        argv.extend(
+            [
+                "/bin/sh",
+                "-c",
+                "echo \"${__MISE_FISH_ENV_0}|${__MISE_FISH_ENV_1-unset}\"",
+            ]
+            .map(OsString::from),
+        );
+        let output = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .env_clear()
+            .env("SET", "from hook")
+            .env("__MISE_FISH_ENV_0", "before")
+            .env("__MISE_FISH_ENV_1", "before")
+            .output()
+            .unwrap();
+        assert_eq!(output.stdout, b"from hook|unset\n", "{output:?}");
+        assert!(is_shell_identifier("_A1"));
+        assert!(!is_shell_identifier("1A"));
+        assert!(!is_shell_identifier("A-B"));
+    }
 
     #[test]
     fn fish_copies_of_granted_or_inherited_secrets_get_the_secret_name() {

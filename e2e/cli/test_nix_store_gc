@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+
+detect_platform
+case "$MISE_PLATFORM" in
+  linux-* | macos-*) ;;
+  *) exit 0 ;;
+esac
+
+export MISE_EXPERIMENTAL=1 MISE_OFFLINE=1
+unset MISE_NIX_ROOT
+mkdir -m 700 private-data foreign
+export MISE_DATA_DIR="$PWD/private-data"
+printf 'keep\n' >foreign/sentinel
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise nix store gc --dry-run" "experimental"
+assert_fail_contains "MISE_NIX_ROOT=$PWD/foreign mise nix store gc" "custom MISE_NIX_ROOT"
+assert_fail "mise nix store gc jq"
+assert_fail "mise prune --nix-store"
+assert_succeed "mise nix store gc --dry-run"
+assert_succeed "mise nix store gc"
+assert_fail "test -e private-data/nix || test -e '$HOME/.mpkg'"
+ln -s "$PWD/foreign" private-data/nix
+assert_fail_contains "mise nix store gc" "unexpected Nix store link"
+assert_succeed "test -L private-data/nix"
+assert "cat foreign/sentinel" "keep"

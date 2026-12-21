@@ -1,0 +1,567 @@
+//! Explicit, trusted development commands on Linux and macOS. Discovery and resolution
+//! only evaluate the selected derivation and never invoke stdenv.
+use super::super::roots::NixRoot;
+use super::build::go;
+use super::project::Project;
+use super::runtime::{self, Runtime};
+use super::{Config, Settings, SettingsExt, Target, evaluate_with_trees};
+use eyre::{Result, WrapErr, ensure};
+use jdix_lib::nix::Client;
+use jdix_nix_build::{
+    BuildDirs, DevShellReceipt, LocalFlake, PlanOptions, ResolvedInstallable, check_sandbox,
+};
+use std::io::{self, Read};
+use std::path::Path;
+use std::process::ExitStatus;
+use std::sync::Arc;
+
+#[cfg(target_os = "macos")]
+mod darwin;
+mod layer;
+#[cfg(any(target_os = "macos", test))]
+mod reuse;
+pub(crate) mod slots;
+
+pub use layer::{FlakeLayer, prepare_layer};
+
+/// Per-invocation opt-ins. None are persisted in the shell receipt.
+#[derive(Clone, Copy, Default)]
+pub struct DevelopOptions {
+    /// Build inputs the signed cache lacks in the sandbox and download
+    /// uncached fixed outputs, checked against their pinned hashes. The CLI
+    /// enables this unless --no-build or nix.local_builds = false.
+    pub build_local: bool,
+    pub shell_hook: bool,
+    pub snapshot: bool,
+    pub with_packages: bool,
+}
+
+/// Explicit public Go module approvals for the shell's inputs, as
+/// `mise nix build` takes them. A missing input that Nix fetches from
+/// proxy.golang.org, such as a gomod2nix module, is only downloaded with one.
+/// Like the other options, they are never persisted: repeat them offline.
+#[derive(Clone, Debug, Default)]
+pub struct GoApprovals {
+    /// Exact `module@version` pairs that may be sent to the proxy.
+    pub public_go_module: Vec<String>,
+    /// The reviewed SHA-256 of the snapshot's root go.sum, approving every
+    /// module version it lists.
+    pub public_go_sum: Option<String>,
+}
+
+impl GoApprovals {
+    fn validate(&self, build_local: bool) -> Result<()> {
+        ensure!(
+            build_local || (self.public_go_module.is_empty() && self.public_go_sum.is_none()),
+            "--public-go-module and --public-go-sum require local builds, without --no-build"
+        );
+        if let Some(digest) = &self.public_go_sum {
+            ensure!(
+                self.public_go_module.is_empty(),
+                "--public-go-sum cannot be combined with --public-go-module"
+            );
+            ensure!(
+                digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+                "--public-go-sum requires a reviewed SHA-256 digest (64 hex digits)"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Run argv in the selected pure shell. Only Linux mounts the checkout.
+pub async fn develop(
+    config: Arc<Config>,
+    request: super::Request,
+    args: Vec<String>,
+    options: DevelopOptions,
+    go: GoApprovals,
+) -> Result<ExitStatus> {
+    go.validate(options.build_local)?;
+    ensure!(
+        !options.shell_hook || cfg!(target_os = "linux"),
+        "--shell-hook requires Linux"
+    );
+    ensure!(
+        args.first()
+            .is_some_and(|cmd| !cmd.is_empty() && !cmd.starts_with('-')),
+        "expected a development command after --"
+    );
+    #[cfg(target_os = "macos")]
+    ensure!(
+        !args[0].contains('/'),
+        "use an executable name on the development shell PATH on macOS"
+    );
+    ensure!(
+        !options.with_packages
+            || (cfg!(target_os = "linux") && !options.shell_hook && !options.snapshot),
+        "--with-packages requires Linux and cannot be combined with --shell-hook or --snapshot"
+    );
+    evaluate_with_trees(
+        config.clone(),
+        request,
+        Target::DevShell,
+        Vec::new(),
+        // Check the approvals against the snapshot before any fetch or
+        // evaluation, as builds do.
+        move |root| go::Approvals::for_develop(root, &go),
+        move |selection, _, project, snapshot, fetched, go| {
+            let resolved = selection.into_resolved();
+            let cwd = if cfg!(target_os = "linux") || options.snapshot {
+                std::env::current_dir()?.canonicalize()?
+            } else {
+                // A detached macOS command has no dependency on the host cwd.
+                project.root.clone()
+            };
+            let root = NixRoot::for_project(&project.root)?;
+            let client = Client::default();
+            #[cfg(target_os = "linux")]
+            let libraries = if options.with_packages {
+                ensure!(
+                    project.flake_dir.as_os_str().is_empty(),
+                    "--with-packages requires a top-level flake"
+                );
+                Some(crate::packages::develop_libraries(
+                    &config,
+                    &project.root,
+                    root.path(),
+                    &client,
+                )?)
+            } else {
+                None
+            };
+            Session {
+                #[cfg(target_os = "linux")]
+                libraries: libraries.as_ref(),
+                resolved: &resolved,
+                fetched,
+                go: go.as_ref(),
+                data: &crate::dirs::DATA,
+                project,
+                snapshot,
+                root: root.path(),
+                cwd: &cwd,
+                options,
+            }
+            .run(
+                &args,
+                &client,
+                Settings::get().offline(),
+                signed_transport(&resolved.closure, options.build_local),
+            )
+        },
+    )
+    .await
+}
+
+/// The binary cache transport for a shell's inputs. Without local builds, a
+/// shell needs every input signed: name the one that is not. A local plan
+/// keeps the miss.
+fn signed_transport(
+    closure: &jdix_nix_build::FlakeClosure,
+    build_local: bool,
+) -> impl FnMut(&str) -> io::Result<Box<dyn Read>> + '_ {
+    let mut transport = runtime::transport();
+    move |key: &str| {
+        transport(key).map_err(|err| {
+            if build_local {
+                return super::output::cache_error(key, err);
+            }
+            match super::output::is_miss(key, &err)
+                .then(|| super::output::describe_miss(closure, key))
+                .flatten()
+            {
+                Some(what) => io::Error::other(format!(
+                    "{what} is missing from the signed cache, and {}",
+                    super::build::no_local_builds_reason()
+                )),
+                None => err,
+            }
+        })
+    }
+}
+
+struct Session<'a> {
+    #[cfg(target_os = "linux")]
+    libraries: Option<&'a jdix_nix_build::DevShellLibraries>,
+    resolved: &'a ResolvedInstallable,
+    /// Trees the evaluated code fetched. Their store paths are planned
+    /// from these NARs, not from the binary cache.
+    fetched: &'a super::fetches::Fetches<'a>,
+    /// The host's public Go module approvals for local builds.
+    go: Option<&'a go::Approvals>,
+    /// Where local shell pins live, normally the mise data directory.
+    data: &'a Path,
+    project: &'a Project,
+    snapshot: &'a LocalFlake,
+    root: &'a Path,
+    cwd: &'a Path,
+    options: DevelopOptions,
+}
+
+fn check_snapshot_size(source: &jdix_store::source::LargeSource<'_>) -> Result<()> {
+    let limit = jdix_nix_build::DevShellPlan::MAX_SNAPSHOT_ENTRIES;
+    // The archive starts with the root directory. Only its contents are copied.
+    let mut copied = source.entries().skip(1);
+    ensure!(
+        copied.nth(limit).is_none(),
+        "--snapshot supports at most {limit} files, directories and links combined"
+    );
+    Ok(())
+}
+
+impl Session<'_> {
+    fn run<R: Read>(
+        &self,
+        args: &[String],
+        client: &Client,
+        offline: bool,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<ExitStatus> {
+        let relative = self
+            .cwd
+            .strip_prefix(&self.project.root)
+            .unwrap_or(&self.project.flake_dir);
+        let workspace = if self.options.snapshot {
+            // Reuse exactly the evaluated files. Reject predictable errors before
+            // staging inputs or publishing a persistent running marker.
+            let source = self.snapshot.source()?;
+            check_snapshot_size(&source)?;
+            ensure!(
+                source.entries().any(|(path, entry)| {
+                    path == relative.as_os_str().as_encoded_bytes()
+                        && matches!(entry, jdix_store::source::Entry::Directory)
+                }),
+                "working directory is missing from the flake snapshot. Run from a directory included in the flake source"
+            );
+            Some(source)
+        } else {
+            None
+        };
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+        let (plan, lease, in_system_store) = self.plan(client, offline, fetch)?;
+        // Linux children mount the verbatim store and can outlive mise.
+        // Darwin runs from its own relocated scratch tree, keeping only the
+        // shared lease, except in the user's own /nix/store, where it runs in
+        // place: a killed launcher would release the lease while its command
+        // still runs there, so it leaves the marker too (published only after
+        // scratch setup succeeds).
+        #[cfg(target_os = "linux")]
+        let status = {
+            let running = lease.before_launch()?;
+            let result = match (&workspace, self.options.shell_hook) {
+                (Some(source), true) => {
+                    plan.status_trusted_in_snapshot_with_hook(args, source, relative)
+                }
+                (Some(source), false) => plan.status_trusted_in_snapshot(args, source, relative),
+                (None, true) => {
+                    plan.status_trusted_in_with_hook(args, &self.project.root, relative)
+                }
+                (None, false) => match self.libraries {
+                    Some(group) => plan.status_trusted_in_with_libraries(
+                        args,
+                        &self.project.root,
+                        relative,
+                        group,
+                    ),
+                    None => plan.status_trusted_in(args, &self.project.root, relative),
+                },
+            };
+            let result = result.or_else(|err| {
+                if let Some(cleanup) = err.snapshot_cleanup()
+                    && let Ok(status) = cleanup.outcome
+                {
+                    warn!(
+                        "Could not remove development snapshot {} after command exit: {}",
+                        cleanup.directory.display(),
+                        cleanup.source
+                    );
+                    Ok(status)
+                } else {
+                    Err(err)
+                }
+            });
+            // A command that never started cannot be using the store, so its
+            // marker would only block teardown until removed by hand. One that
+            // may have started keeps it: it may still run.
+            let status = match result {
+                Ok(status) => status,
+                Err(err) => {
+                    running.finish_if_never_launched(&err);
+                    return Err(err).wrap_err("running the trusted development command");
+                }
+            };
+            running.finish()?;
+            status
+        };
+        #[cfg(target_os = "macos")]
+        let status = darwin::run(
+            &plan,
+            self.root,
+            args,
+            workspace.as_ref().map(|source| (source, relative)),
+            in_system_store.then_some(lease.as_ref()),
+        )
+        .wrap_err("running the trusted development command")?;
+        #[cfg(target_os = "macos")]
+        drop(lease);
+        Ok(status)
+    }
+}
+
+impl Session<'_> {
+    /// Replay the shell's recorded inputs, or substitute them, falling back
+    /// to local builds where allowed. Returns the plan, the store lease that
+    /// keeps its inputs, and whether the plan is over the user's /nix/store.
+    /// Only plans over the runtime store can run in place in the user's
+    /// /nix/store. Local builds keep their own generation stores.
+    fn plan<R: Read>(
+        &self,
+        client: &Client,
+        offline: bool,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<(jdix_nix_build::DevShellPlan, Arc<runtime::Lease>, bool)> {
+        let closure = &self.resolved.closure;
+        let key = format!("shell:{}", closure.drv_path);
+        let cache = Runtime::open(self.root, &key)?;
+        let system = cache.in_system_store();
+        // Local plans keep the shared lease but release the runtime
+        // writer lock: their per-selection pin lock serializes them, and
+        // other flake commands need not wait for downloads and builds.
+        Ok(
+            if let Some(receipt) = cache
+                .read::<DevShellReceipt>()
+                .map_err(|err| runtime::replay_error(err, &key))?
+            {
+                let plan = receipt
+                    .replay(self.snapshot, closure, client, &cache.store)
+                    .map_err(|err| runtime::replay_error(err, &key))?;
+                (plan, cache.lease, system)
+            } else if self.options.build_local && offline {
+                // Offline, only an earlier local build can supply the shell.
+                let lease = cache.into_lease();
+                (
+                    self.local_plan(client, offline, &lease, fetch)?,
+                    lease,
+                    false,
+                )
+            } else {
+                ensure!(
+                    !offline,
+                    "missing signed development shell receipt in offline mode"
+                );
+                // Online, an earlier local build is restored without asking
+                // the signed cache again: that cache lacked an input before.
+                // A damaged pin or generation only loses that shortcut.
+                let cache = if self.options.build_local && self.local_pinned() {
+                    let lease = cache.into_lease();
+                    match self.restore_local(client) {
+                        Ok(Some(plan)) => return Ok((plan, lease, false)),
+                        Ok(None) => {}
+                        Err(err) => warn!(
+                            "could not restore the local build of this development shell, \
+                         trying the signed cache: {err:#}"
+                        ),
+                    }
+                    drop(lease);
+                    let cache = Runtime::open(self.root, &key)?;
+                    // Another run may have published the signed shell while
+                    // the writer lock was released.
+                    if let Some(receipt) = cache
+                        .read::<DevShellReceipt>()
+                        .map_err(|err| runtime::replay_error(err, &key))?
+                    {
+                        let plan = receipt
+                            .replay(self.snapshot, closure, client, &cache.store)
+                            .map_err(|err| runtime::replay_error(err, &key))?;
+                        return Ok((plan, cache.lease, system));
+                    }
+                    cache
+                } else {
+                    cache
+                };
+                check_sandbox().wrap_err("checking development shell sandbox")?;
+                // Substitute first, as Nix does: a fully signed shell needs
+                // no local pin. Fall back to local builds only after the
+                // signed cache definitely lacks an input.
+                let mut fetch = fetch;
+                let signed =
+                    self.snapshot
+                        .dev_shell_recorded(closure, client, &cache.store, &mut fetch);
+                match signed {
+                    Ok((plan, receipt)) => {
+                        cache.publish(&receipt)?;
+                        (plan, cache.lease, system)
+                    }
+                    Err(err) if is_signed_cache_miss(&err) && self.options.build_local => {
+                        let lease = cache.into_lease();
+                        (
+                            self.local_plan(client, offline, &lease, fetch)?,
+                            lease,
+                            false,
+                        )
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            },
+        )
+    }
+}
+
+fn is_signed_cache_miss(err: &jdix_nix_build::BuildError) -> bool {
+    match err {
+        jdix_nix_build::BuildError::Cache(jdix_store::Error::Fetch { key, source }) => {
+            key.ends_with(".narinfo") && source.kind() == io::ErrorKind::NotFound
+        }
+        jdix_nix_build::BuildError::Unsupported(msg) => {
+            msg.ends_with(" is not in the binary cache")
+        }
+        _ => false,
+    }
+}
+
+const OFFLINE_LOCAL_MISS: &str =
+    "missing local development shell receipt and no independent local build pin in offline mode";
+
+impl Session<'_> {
+    /// Names this shell's local build pin.
+    fn local_key(&self) -> Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let closure = &self.resolved.closure;
+        Ok(Sha256::digest(serde_json::to_vec(&(
+            "local-dev-shell-v2",
+            self.root.as_os_str().as_encoded_bytes(),
+            self.project.root.as_os_str().as_encoded_bytes(),
+            self.snapshot.nar_hash(),
+            &closure.attribute,
+            &closure.drv_path,
+            // Bind replay to the independent host approvals, as packages do.
+            self.go.map(go::Approvals::key),
+        ))?)
+        .into())
+    }
+
+    /// Whether an earlier local build of this shell is pinned. An unreadable
+    /// pin counts as none here: the signed cache can still supply the shell.
+    fn local_pinned(&self) -> bool {
+        match self
+            .local_key()
+            .and_then(|key| super::generation::Entry::pinned(self.data, key))
+        {
+            Ok(pinned) => pinned,
+            Err(err) => {
+                warn!("ignoring the local build pin of this development shell: {err:#}");
+                false
+            }
+        }
+    }
+
+    /// Restore the pinned local build of this shell, if there is one,
+    /// without fetching or building anything.
+    fn restore_local(&self, client: &Client) -> Result<Option<jdix_nix_build::DevShellPlan>> {
+        let entry = super::generation::Entry::lock(
+            self.data,
+            &self.project.root,
+            self.root,
+            self.local_key()?,
+            None,
+        )?;
+        let Some((receipt, store, builds)) = entry.existing()? else {
+            return Ok(None);
+        };
+        self.restore_receipt(&receipt, client, (&store, &builds))
+            .map(Some)
+    }
+
+    /// The planning options of this shell's local build: the evaluation's
+    /// locked fetches and, when approved, the public Go module proxy.
+    fn plan_options(&self) -> PlanOptions<'_> {
+        let options = PlanOptions::new().with_fetches(self.fetched);
+        match self.go {
+            Some(go) => options.with_public_go_proxy(&go.policy),
+            None => options,
+        }
+    }
+
+    /// Recheck a pinned local build offline under the current approvals and
+    /// evaluation fetches, as it was planned.
+    fn restore_receipt(
+        &self,
+        receipt: &jdix_nix_build::LocalBuildReceipt,
+        client: &Client,
+        (store, builds): (&Path, &Path),
+    ) -> Result<jdix_nix_build::DevShellPlan> {
+        receipt
+            .restore_dev_shell(
+                self.snapshot,
+                &self.resolved.closure,
+                client,
+                BuildDirs::new(store, builds),
+                self.plan_options(),
+            )
+            .wrap_err("verifying the locally built development shell inputs")
+    }
+
+    /// Substitute what the signed cache has, then fetch and build the rest of
+    /// the shell's inputs in the sandbox (Bubblewrap on Linux, Seatbelt on
+    /// macOS), once. Later runs restore the pinned
+    /// receipt and recheck every object offline without running a builder.
+    fn local_plan<R: Read>(
+        &self,
+        client: &Client,
+        offline: bool,
+        lease: &runtime::Lease,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<jdix_nix_build::DevShellPlan> {
+        use super::generation::Entry;
+        use jdix_nix_build::SandboxCheck;
+
+        let closure = &self.resolved.closure;
+        let entry = Entry::lock(
+            self.data,
+            &self.project.root,
+            self.root,
+            self.local_key()?,
+            offline.then_some(OFFLINE_LOCAL_MISS),
+        )?;
+        if let Some((receipt, store, builds)) = entry.existing()? {
+            return self.restore_receipt(&receipt, client, (&store, &builds));
+        }
+        ensure!(!offline, OFFLINE_LOCAL_MISS);
+        ensure!(
+            check_sandbox()? == SandboxCheck::Verified,
+            "could not verify the build sandbox"
+        );
+        let (mut work, store, builds) = entry.stage()?;
+        let recorded = self
+            .snapshot
+            .plan_dev_shell_recorded(
+                closure,
+                client,
+                BuildDirs::new(&store, &builds),
+                self.plan_options(),
+                fetch,
+            )
+            .wrap_err("planning local builds for the development shell inputs")?;
+        runtime::announce(recorded.plan());
+        let running = lease.before_launch()?;
+        // Keep the inputs and blocker on an ambiguous execution failure.
+        work.disable_cleanup(true);
+        let realized = recorded.realize_dev_shell_trusted_with_downloads(
+            closure,
+            // Only reviewed public modules reach the Go proxy. Every
+            // other fixed output is downloaded by its pinned hash.
+            go::upstream(self.go, go::get, runtime::download),
+        );
+        if running.finish_if_stopped(&realized)? {
+            work.disable_cleanup(false);
+        }
+        let (shell, receipt) = realized.wrap_err("building development shell inputs locally")?;
+        let work = work.keep();
+        entry.publish(&work, &receipt)?;
+        Ok(shell)
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+mod tests;

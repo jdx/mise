@@ -87,6 +87,24 @@ pub fn confirm_with_default<S: Into<String>>(
     confirm_with_labels(message, default_yes, None, None)
 }
 
+/// Like [`confirm_with_default`], but only a person at a terminal can answer:
+/// with stdin or stderr not a terminal, in CI or under an AI agent it returns
+/// [`Confirmation::Unavailable`] without reading stdin. For approvals of code
+/// that runs on the host, which must not be granted by a line piped in as
+/// some command's input, nor by a CI step or an agent given a terminal. Like
+/// every confirmation, the `yes` setting never answers it. This is the rule
+/// jdix-ui's prompts follow.
+pub fn confirm_on_terminal<S: Into<String>>(
+    message: S,
+    default_yes: bool,
+) -> eyre::Result<Confirmation> {
+    if prompts_disabled() || !can_prompt_dialog() || *env::IS_CI || *env::AI_AGENT {
+        DECLINED.store(true, std::sync::atomic::Ordering::Relaxed);
+        return Ok(Confirmation::Unavailable);
+    }
+    confirm_with_default(message, default_yes)
+}
+
 /// Like [`confirm_with_default`], with optional custom labels for the two
 /// answers. Typed answers (`y`/`n`) are accepted regardless of the labels, so
 /// relabeling a prompt never breaks scripts that pipe an answer in.

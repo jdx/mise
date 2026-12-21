@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+require_cmd python3
+export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1 MISE_OFFLINE=1
+export MISE_NIXPKGS_NAR="$PWD/source.nar"
+# The harness creates a private test directory but its home can be group writable.
+MISE_NIX_ROOT="$(cd "$HOME/.." && pwd -P)/private"
+export MISE_NIX_ROOT
+python3 - <<'PY'
+import base64
+import hashlib
+from pathlib import Path
+
+module = """{ system, ... }:
+let lib = name: derivation {
+  inherit system name;
+  builder = "/never-run";
+  outputs = if name == "second" then [ "out" ] else [ "out" "dev" ];
+} // { version = "rolling"; };
+in { demo = lib "demo"; Demo = lib "second"; }
+"""
+nar = bytearray()
+for value in ["nix-archive-1", "(", "type", "directory", "entry", "(", "name",
+              "default.nix", "node", "(", "type", "regular", "contents", module, ")", ")", ")"]:
+    data = value.encode()
+    nar += len(data).to_bytes(8, "little") + data + bytes(-len(data) % 8)
+changed = nar.replace(b'"second"', b'"newlib"')
+Path("updated.nar").write_bytes(changed)
+Path("updated-pin").write_text("sha256-" + base64.b64encode(hashlib.sha256(changed).digest()).decode())
+Path("source.nar").write_bytes(nar)
+Path("pin").write_text("sha256-" + base64.b64encode(hashlib.sha256(nar).digest()).decode())
+PY
+MISE_NIXPKGS_NAR_HASH=$(cat pin)
+export MISE_NIXPKGS_NAR_HASH
+# Adopt mise in an existing flake without importing its development shell.
+cat >flake.nix <<'NIX'
+{
+  outputs = { self }: {
+    devShells = builtins.listToAttrs (map (system: {
+      name = system;
+      value.default = derivation {
+        inherit system;
+        name = "flake-only-shell";
+        builder = "/never-built";
+        shellHook = "touch hook-ran";
+      };
+    }) [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ]);
+  };
+}
+NIX
+echo '{"nodes":{"root":{}},"root":"root","version":7}' >flake.lock
+cp flake.nix saved.nix
+cp flake.lock saved-flake.lock
+assert_contains "mise nix eval --dev-shell" "flake-only-shell"
+assert_fail "test -e mise.lock"
+cat >mise.toml <<'TOML'
+[packages]
+"nix:demo" = "rolling"
+[tasks.build]
+packages = { "nix:Demo" = "*" }
+run = 'echo never'
+TOML
+
+# The tools phase drives the same user-level installer as mise install.
+# Preview both groups without changing locks, installing or entering the shell.
+assert_fail_contains "mise bootstrap --only tools --dry-run --yes" "set lockfile = true in config"
+printf '\n[settings]\nlockfile = true\n' >>mise.toml
+assert_contains "mise bootstrap --only tools --dry-run --yes" "nix:demo@rolling"
+assert_contains "mise bootstrap --only tools --dry-run --yes" "nix:Demo@*"
+assert_fail "test -e mise.lock"
+assert_fail "test -e hook-ran"
+assert_directory_not_exists "$MISE_NIX_ROOT"
+assert_succeed "cmp saved-flake.lock flake.lock"
+
+assert_fail_contains "env -u MISE_NIXPKGS_NAR_HASH mise lock" "MISE_NIXPKGS_NAR_HASH"
+assert_succeed "mise lock"
+assert_succeed "mise lock --check"
+# The project has a split library. The task adds an out-only library before it.
+assert "grep '^output = ' mise.lock | cut -d '\"' -f 2 | paste -sd ' ' -" "dev out out dev out"
+assert_contains "mise pkg ls" "nix:demo@rolling"
+assert_not_contains "mise pkg ls" "nix:Demo"
+assert_contains "mise pkg why --task build nix:Demo" "nix:Demo@rolling"
+assert_contains "mise pkg why --task build nix:demo" "[packages]"
+assert_not_contains "cat mise.lock" "$PWD"
+assert_not_contains "cat mise.lock" "[tools."
+assert_not_contains "mise ls --current" "nix:demo"
+cp mise.lock saved.lock
+cp mise.toml saved.toml
+# A newly configured source is eligible only when writing a fresh lock.
+updated="MISE_NIXPKGS_NAR=$PWD/updated.nar MISE_NIXPKGS_NAR_HASH=$(cat updated-pin)"
+assert_fail_contains "$updated mise lock --check" "differs from the configured"
+assert_fail_contains "$updated mise install --locked --dry-run" "differs from the configured"
+assert_fail_contains "$updated mise exec -- true" "differs from the configured"
+assert_fail_contains "MISE_NIXPKGS_NAR_HASH=bogus mise lock" "invalid pinned"
+assert_succeed "cmp saved.lock mise.lock"
+assert_succeed "$updated mise lock"
+assert_succeed "$updated mise lock --check"
+assert_contains "cat mise.lock" "$(cat updated-pin)"
+assert_not_contains "cat mise.lock" "$MISE_NIXPKGS_NAR_HASH"
+assert_succeed "mise lock"
+assert_succeed "cmp saved.lock mise.lock"
+assert_succeed "cmp saved-flake.lock flake.lock"
+echo '{"nodes":{"updated":{}},"root":"updated","version":7}' >flake.lock
+cp flake.lock saved-flake.lock
+assert_succeed "mise lock"
+assert_succeed "mise lock --check"
+assert_contains "mise nix eval --dev-shell" "flake-only-shell"
+assert_fail_contains "mise pkg add --task build nix:Demo@wrong" "exact version"
+assert_succeed "cmp saved.toml mise.toml"
+assert_succeed "cmp saved.lock mise.lock"
+assert_succeed "cmp saved-flake.lock flake.lock"
+assert_succeed "cmp saved.nix flake.nix"
+assert_fail "test -e hook-ran"
+# Lock inspection and activation must never fetch or re-evaluate nixpkgs.
+# A missing receipt still fails locally, even when network access is enabled.
+mv source.nar saved.nar
+python3 - <<'PY'
+import os
+import socketserver
+import subprocess
+import threading
+
+traffic = []
+
+
+class Trap(socketserver.BaseRequestHandler):
+    def handle(self):
+        traffic.append(self.client_address)
+
+
+with socketserver.TCPServer(("127.0.0.1", 0), Trap) as server:
+    proxy = f"http://127.0.0.1:{server.server_address[1]}"
+    env = dict(os.environ, MISE_OFFLINE="0", RUST_BACKTRACE="0", HTTP_PROXY=proxy, HTTPS_PROXY=proxy,
+               http_proxy=proxy, https_proxy=proxy, NO_PROXY="", no_proxy="")
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    for args in [["pkg", "ls"], ["exec", "--", "true"], ["run", "build"]]:
+        result = subprocess.run(["mise", *args], env=env, capture_output=True, text=True, timeout=20)
+        if args[0] == "pkg":
+            assert result.returncode == 0 and "nix:demo@rolling" in result.stdout, result
+        else:
+            assert result.returncode and "native Nix packages are not installed" in result.stderr, result
+    server.shutdown()
+    assert not traffic, traffic
+PY
+assert_fail "mise lock --check"
+assert_fail "mise install --locked"
+mv saved.nar source.nar
+assert_succeed "mise install --locked --dry-run"
+assert_directory_not_exists "$MISE_NIX_ROOT"
+assert_fail_contains "MISE_NIX_ROOT=/nix mise install --locked" "outside /nix"
+assert_fail_contains "MISE_LOCKED=1 mise bootstrap --only tools --yes" "offline"
+assert_succeed "cmp saved.lock mise.lock"
+assert_succeed "cmp saved-flake.lock flake.lock"
+assert_fail "test -e hook-ran"
+assert_fail_contains "mise install --locked" "offline"
+assert_succeed "test -d '$MISE_NIX_ROOT'"
+assert_succeed "test ! -e '$MISE_NIX_ROOT/.mise-data'"
+# Evaluated packages own the short root without reserving the catalog path.
+managed=$(mktemp -d "$(dirname "$HOME")/managed.XXXXXX")
+default="env -u MISE_NIX_ROOT HOME=$managed MISE_DATA_DIR=$managed/data"
+assert_fail_contains "$default mise install --locked" "offline"
+assert_succeed "test ! -e '$managed/data/nix' && test ! -L '$managed/data/nix'"
+assert "cat '$managed/.mpkg/.mise-data'" "$(cd "$managed" && pwd -P)/data"
+assert_fail_contains "env -u MISE_NIX_ROOT HOME=$managed MISE_DATA_DIR=$managed/other mise install --locked" "not owned by this mise installation"
+assert_fail_contains "mise exec -- true" "native Nix packages are not installed"
+assert_fail_contains "mise run build" "native Nix packages are not installed"
+assert_succeed "cmp saved.lock mise.lock"
+sed 's|/nix/store/|/nix/store/changed-|g' saved.lock >mise.lock
+assert_fail "mise lock --check"
+assert_fail "mise install --locked"
+cp saved.lock mise.lock
+assert_fail_contains "MISE_NIXPKGS_NAR_HASH=bogus mise lock --check" "invalid pinned nixpkgs source"
+printf '\n[tasks.other]\npackages = { "conda:demo2" = "*" }\nrun = "true"\n' >>mise.toml
+assert_fail_contains "mise lock" "conflicting native package providers"
+printf '[packages]\n"nix:demo" = "other"\n' >mise.toml
+assert_fail_contains "mise lock" "exact version"
+assert_succeed "cmp saved.lock mise.lock"

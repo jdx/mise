@@ -7,6 +7,14 @@ use crate::env;
 mise_util::run_before_main!(init);
 
 fn init() {
+    #[cfg(all(nix_store, target_os = "linux"))]
+    if let Some(code) = crate::backend::nix_flake::maybe_reap_workers() {
+        // This disposable child has no main of its own. All handoff
+        // scopes have unwound. Do not start libtest or flush its output
+        // into the inherited marker.
+        // SAFETY: terminate the helper before initializing test fixtures.
+        unsafe { nix::libc::_exit(i32::from(code)) }
+    }
     // The library's tests have no `cli` to register the real frontend. Stand in for it so a
     // missing-task error or a post-install lockfile update does not panic on an unset hook.
     crate::frontend::register(crate::frontend::Frontend {

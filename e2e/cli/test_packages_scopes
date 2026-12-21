@@ -1,0 +1,491 @@
+#!/usr/bin/env bash
+# shellcheck source=e2e/cli/package_channel
+source "${TEST_ROOT}/cli/package_channel"
+
+fixtures=$PWD
+mkdir -p scripts-only/.mise/tasks workspace/app workspace/other
+# A script header can be the only package declaration in a project.
+cd "$fixtures/scripts-only"
+: >mise.toml
+cat >.mise/tasks/check-lib <<'SH'
+#!/usr/bin/env bash
+#MISE packages={"conda:test-lib"="*"}
+test -f "$PKG_CONFIG_PATH/test-lib.pc" && echo file-task-visible
+SH
+chmod +x .mise/tasks/check-lib
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise lock" "experimental"
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise install" "experimental"
+assert_fail_contains "mise install --locked" "missing or stale"
+assert_succeed "mise lock"
+assert_contains "cat mise.lock" "task:check-lib"
+assert_succeed "test ! -f .mise/tasks/mise.lock"
+assert_succeed "mise lock --check"
+assert_succeed "mise install --locked"
+assert_contains "mise pkg ls --task check-lib" "test-lib"
+assert_contains "mise run check-lib" "file-task-visible"
+assert_contains "mise run '$PWD/.mise/tasks/check-lib'" "file-task-visible"
+
+# Tasks inherit only the roots of their declaring project.
+mkdir nested
+printf '[packages]\nexample = "*"\n' >nested/mise.toml
+assert_succeed "cd nested && mise lock"
+assert_not_contains "cat mise.lock" "example"
+assert_succeed "cd nested && mise install --locked"
+assert_contains "cd nested && mise run check-lib" "file-task-visible"
+
+cat >>mise.toml <<'TOML'
+[tasks.optional]
+packages = { test-lib = "*" }
+skip_if = "true"
+run = "echo should-not-run"
+TOML
+assert_not_contains "mise run optional" "should-not-run"
+assert_fail_contains "mise run --force optional" "missing or stale"
+
+# A local project overlay cannot leak into a base task lock.
+printf '[packages]\nexample = "*"\n' >mise.local.toml
+assert_succeed "mise lock"
+assert_succeed "mise lock --local"
+assert_not_contains "cat mise.lock" "example"
+assert_contains "cat mise.local.lock" "example"
+assert_succeed "mise install --locked"
+assert_contains "mise run check-lib" "file-task-visible"
+
+# Lock each child with its own inherited roots, independently of the caller.
+cd "$fixtures/workspace"
+cat >mise.toml <<'TOML'
+monorepo_root = true
+[monorepo]
+config_roots = ["app", "other"]
+lockfile = true
+TOML
+cat >app/mise.toml <<'TOML'
+[packages]
+example = "*"
+[tasks.check]
+packages = { test-lib = "*" }
+run = 'test -f "$PKG_CONFIG_PATH/test-lib.pc" && test -f "$PKG_CONFIG_PATH/example.pc" && echo child-visible'
+TOML
+# Loading this file task from the workspace root must use the same base
+# lockfile as loading it within app, even with a higher-priority local config.
+echo '[env]' >app/mise.local.toml
+mkdir -p app/.mise/tasks
+cp ../scripts-only/.mise/tasks/check-lib app/.mise/tasks/check-lib
+cat >other/mise.toml <<'TOML'
+[packages]
+test-lib = "*"
+TOML
+assert_succeed "mise lock"
+assert_contains "cat mise.lock" "app/project"
+assert_contains "cat mise.lock" "app/task://app:check-lib"
+assert_contains "cat mise.lock" "other/project"
+assert_succeed "mise lock --check"
+assert_succeed "mise install --monorepo --locked"
+assert_contains "cd app && mise pkg ls" "example"
+assert_not_contains "cd other && mise pkg ls" "example"
+assert_contains "mise run //app:check" "child-visible"
+assert_contains "cd app && mise run check-lib" "file-task-visible"
+assert_contains "mise run //app:check-lib" "file-task-visible"
+assert_contains "cd app && mise run '$PWD/app/.mise/tasks/check-lib'" "file-task-visible"
+assert_contains "mise run '$PWD/app/.mise/tasks/check-lib'" "file-task-visible"
+
+# Included TOML tasks use the same base lock when loaded from root or child.
+cat >>app/mise.toml <<'TOML'
+[task_config]
+includes = [".mise/tasks", "tasks.toml"]
+TOML
+cat >app/tasks.toml <<'TOML'
+[extra]
+alias = "extra-alias"
+packages = { test-lib = "*" }
+run = 'test -f "$PKG_CONFIG_PATH/test-lib.pc" && echo included-visible'
+TOML
+assert_succeed "mise lock"
+assert_contains "cat mise.lock" "app/task://app:extra"
+assert_succeed "mise install --monorepo --locked"
+assert_contains "cd app && mise run extra" "included-visible"
+assert_contains "mise run //app:extra" "included-visible"
+
+# Edit top-level task tables in the include. Keep the project config and
+# the workspace lock location intact, including when resolving an alias.
+cp app/mise.toml before-app.toml
+cp app/tasks.toml before-tasks.toml
+cp mise.lock before-include.lock
+assert_succeed "mise pkg add --task //app:extra-alias base-lib --dry-run"
+assert_fail "mise pkg add --task //app:extra missing-lib"
+assert_succeed "cmp app/tasks.toml before-tasks.toml"
+assert_succeed "cmp mise.lock before-include.lock"
+assert_succeed "mise pkg add --task //app:extra-alias base-lib"
+assert_contains "cat app/tasks.toml" "base-lib"
+assert_succeed "cmp app/mise.toml before-app.toml"
+assert_succeed "mise lock --check"
+assert_succeed "cd app && mise pkg rm --task extra base-lib"
+assert_not_contains "cat app/tasks.toml" "base-lib"
+assert_succeed "mise lock --check"
+
+# Address a child task from the root without editing the root config.
+cp mise.toml before-root.toml
+assert_contains "mise pkg ls --task //app:check" "test-lib"
+assert_contains "mise pkg why --task //app:check test-lib" "[tasks.//app:check.packages]"
+assert_succeed "mise pkg add --task //app:check base-lib"
+assert_contains "cat app/mise.toml" "base-lib"
+assert_contains "cd app && mise pkg ls --task check" "base-lib"
+assert_succeed "mise lock --check"
+assert_succeed "mise pkg rm --task //app:check base-lib"
+assert_succeed "cmp before-root.toml mise.toml"
+assert_succeed "mise lock --check"
+
+# Editing a parent task from a child must not merge in child-only requirements.
+cat >>mise.toml <<'TOML'
+[tasks.rootcheck]
+run = 'test -f "$PKG_CONFIG_PATH/test-lib.pc" && test ! -f "$PKG_CONFIG_PATH/example.pc" && echo root-visible'
+TOML
+assert_succeed "cd app && mise pkg add --task //:rootcheck test-lib"
+assert_contains "mise run //:rootcheck" "root-visible"
+assert_succeed "mise lock --check"
+
+# Project edits must update both child project and task packages in place.
+assert_succeed "mise pkg add base-lib"
+assert_succeed "mise lock --check"
+assert_contains "cd app && mise pkg ls --task //app:check" "base-lib"
+assert_succeed "mise pkg rm base-lib"
+assert_succeed "mise lock --check"
+assert_succeed "mise install --monorepo --locked"
+
+# A direct script uses the same package overlay as the named task, even
+# when the only package requirement is in TOML.
+cd "$fixtures/scripts-only"
+cat >.mise/tasks/overlay-only <<'SH'
+#!/usr/bin/env bash
+test -f "$PKG_CONFIG_PATH/base-lib.pc" && echo overlay-visible
+SH
+chmod +x .mise/tasks/overlay-only
+cat >>mise.toml <<'TOML'
+[tasks.check-lib]
+packages = { base-lib = "*" }
+[tasks.overlay-only]
+packages = { base-lib = "*" }
+TOML
+assert_succeed "mise lock"
+assert_succeed "mise install --locked"
+assert_contains "mise run check-lib" "file-task-visible"
+assert_contains "mise run '$PWD/.mise/tasks/check-lib'" "file-task-visible"
+assert_contains "mise run overlay-only" "overlay-visible"
+assert_contains "mise run '$PWD/.mise/tasks/overlay-only'" "overlay-visible"
+ln -s .mise/tasks/overlay-only alias-script
+assert_contains "mise run ./alias-script" "overlay-visible"
+
+# Shared task locks must be valid for a teammate without local overrides.
+cd "$fixtures/workspace"
+cat >>app/mise.local.toml <<'TOML'
+[tasks.check]
+packages = { base-lib = "*" }
+run = 'echo local-check'
+TOML
+cat >>app/mise.toml <<'TOML'
+[tasks.shared]
+packages = { test-lib = "*" }
+run = 'echo shared-check'
+TOML
+cat >>app/mise.local.toml <<'TOML'
+[tasks.shared]
+packages = { base-lib = "*" }
+run = 'echo local-shared'
+TOML
+assert_succeed "mise lock"
+assert_contains "cat mise.lock" "app/task://app:shared"
+assert_succeed "mise lock --local"
+assert_contains "cat mise.local.lock" "app/task://app:shared"
+assert_succeed "cd app && mise lock --check"
+assert_succeed "mise install --monorepo --locked"
+assert_contains "mise run //app:shared" "local-shared"
+# The local task hides the shared task during ordinary discovery.
+assert_succeed "mise pkg add base-lib"
+assert_succeed "mise lock --check"
+assert_succeed "mise lock --local --check"
+# The local child config cannot authorize a link at the root.
+mv mise.local.lock held.local.lock
+ln -s held.local.lock mise.local.lock
+assert_fail_contains "mise install --monorepo --locked" "missing or stale"
+unlink mise.local.lock
+mv held.local.lock mise.local.lock
+mv app/mise.local.toml app/disabled.toml
+assert_succeed "mise lock --check"
+assert_succeed "mise install --monorepo --locked"
+assert_contains "mise run //app:shared" "shared-check"
+
+# A trusted template between the registered child and workspace owns a
+# local task lock even when the child has no local config.
+mkdir -p "$fixtures/intermediate/area/app"
+(
+  cd "$fixtures/intermediate"
+  cat >mise.toml <<'TOML'
+monorepo_root = true
+[monorepo]
+config_roots = ["area/app"]
+lockfile = true
+TOML
+  printf '[task_templates.lib]\npackages = { test-lib = "*" }\n' >area/mise.local.toml
+  printf '[tasks.check]\nextends = "lib"\nrun = "echo intermediate"\n' >area/app/mise.toml
+  assert_succeed "mise lock --local"
+  assert_contains "cat mise.local.lock" "area/app/task:"
+  assert_succeed "mise install --monorepo --locked"
+)
+
+# A local TOML overlay on a shared script belongs only in the local lock.
+cd "$fixtures/scripts-only"
+printf '[tasks.check-lib]\npackages = { example = "*" }\n' >mise.local.toml
+assert_succeed "mise lock"
+assert_not_contains "cat mise.lock" "example"
+assert_succeed "mise lock --local"
+assert_contains "cat mise.local.lock" "example"
+assert_succeed "mise install --locked"
+assert_contains "mise run '$PWD/.mise/tasks/check-lib'" "file-task-visible"
+mv mise.local.toml disabled.toml
+assert_succeed "mise lock --check"
+assert_succeed "mise install --locked"
+
+# A teammate's global package cannot enter the shared task lock.
+mkdir -p "$fixtures/global-only"
+printf '[packages]\nexample = "*"\n' >"$fixtures/global-only/config.toml"
+assert_succeed "env MISE_CONFIG_DIR='$fixtures/global-only' mise lock"
+assert_not_contains "cat mise.lock" "example"
+
+# A plain task declared in a parent uses the parent's package group.
+# Exercise a fresh install so other tests cannot supply its prefix.
+cd "$fixtures"
+mkdir -p inherited/child
+cat >inherited/mise.toml <<'TOML'
+[packages]
+test-lib = "*"
+[tasks.parent]
+run = 'test -f "$PKG_CONFIG_PATH/test-lib.pc" && test ! -f "$PKG_CONFIG_PATH/example.pc" && echo parent-only'
+TOML
+printf '[packages]\nexample = "*"\n' >inherited/child/mise.toml
+(
+  export MISE_DATA_DIR="$fixtures/inherited-data"
+  cd inherited/child
+  assert_succeed "mise lock"
+  assert_contains "cat ../mise.lock" "test-lib"
+  assert_succeed "mise install --locked"
+  assert_contains "mise run parent" "parent-only"
+)
+
+# A task inherits the effective template's packages, except for explicit overrides.
+mkdir -p "$fixtures/templates" "$fixtures/inferred/app"
+(
+  cd "$fixtures/templates"
+  cat >mise.toml <<'TOML'
+[task_templates.lib]
+packages = { base-lib = "*" }
+[tasks.check]
+extends = "lib"
+run = 'test -f "$PKG_CONFIG_PATH/test-lib.pc" && echo local-template'
+[tasks.explicit]
+extends = "lib"
+packages = { base-lib = "*", test-lib = "*" }
+run = "echo explicit"
+[tasks.personal]
+extends = "personal"
+packages = { example = "*" }
+run = "echo personal"
+TOML
+  cat >mise.local.toml <<'TOML'
+[task_templates.lib]
+packages = { test-lib = "*" }
+[task_templates.personal]
+description = "Local template"
+TOML
+  assert_succeed "mise lock"
+  assert_contains "cat mise.lock" "task:check"
+  assert_contains "cat mise.lock" "task:explicit"
+  assert_not_contains "cat mise.lock" "task:personal"
+  assert_succeed "mise lock --local"
+  assert_contains "cat mise.local.lock" "task:check"
+  assert_contains "cat mise.local.lock" "task:personal"
+  assert_not_contains "cat mise.local.lock" "task:explicit"
+  assert_succeed "mise install --locked"
+  assert_contains "mise run check" "local-template"
+  # A shared edit must refresh both versions of the task. A task with
+  # only a local template still has no shared group.
+  assert_succeed "mise pkg add --task check example"
+  assert_succeed "mise lock --check"
+  assert_succeed "mise lock --local --check"
+  assert_succeed "mise pkg rm --task check example"
+  assert_succeed "mise pkg add --task personal base-lib"
+  assert_not_contains "cat mise.lock" "task:personal"
+  assert_succeed "mise lock --check"
+  assert_succeed "mise lock --local --check"
+  mv mise.local.toml disabled.toml
+  assert_fail_contains "mise run personal" "extends template 'personal' which was not found"
+)
+
+# A metadata-only overlay cannot move an explicit script requirement
+# to the lock for the workspace default it overrode.
+mkdir -p "$fixtures/defaults/app/.mise/tasks"
+(
+  cd "$fixtures/defaults"
+  cat >mise.toml <<'TOML'
+monorepo_root = true
+[monorepo]
+config_roots = ["app"]
+lockfile = true
+TOML
+  printf '[monorepo.task_defaults.check]\npackages = { test-lib = "*" }\n' >mise.local.toml
+  printf '[tasks.check]\ndescription = "metadata"\n' >app/mise.toml
+  cat >app/.mise/tasks/check <<'SH'
+#!/usr/bin/env bash
+#MISE packages = { test-lib = ">=1" }
+echo shared-script
+SH
+  chmod +x app/.mise/tasks/check
+  assert_succeed "mise lock"
+  assert_contains "cat mise.lock" "app/task://app:check"
+  assert_succeed "mise install --monorepo --locked"
+  assert_contains "mise run //app:check" "shared-script"
+
+  # A broken include must not silently skip a default-only package group.
+  printf '[task_config]\nincludes = ["tasks.toml"]\n' >>mise.toml
+  echo '[invalid' >tasks.toml
+  assert_fail_contains "mise install --monorepo --locked" "Error parsing task file"
+)
+
+# A local rendering config must not redirect the inferred task's shared lock.
+(
+  cd "$fixtures/inferred"
+  cat >mise.toml <<'TOML'
+monorepo_root = true
+[monorepo]
+config_roots = ["app"]
+lockfile = true
+[monorepo.task_defaults.test]
+packages = { test-lib = "*" }
+[settings]
+task.auto_infer = ["node"]
+TOML
+  echo '{"name":"root","private":true,"workspaces":["app"]}' >package.json
+  echo '{"name":"app","scripts":{"test":"echo test"}}' >app/package.json
+  touch app/mise.toml app/mise.local.toml
+  assert_succeed "mise lock"
+  assert_contains "cat mise.lock" "app/task:node:app#test"
+  assert_succeed "mise install --monorepo --locked"
+)
+
+# A shadowed global task still runs using its own locked group.
+mkdir -p "$fixtures/shadow" "$fixtures/global-task"
+(
+  cd "$fixtures/shadow"
+  export MISE_CONFIG_DIR="$fixtures/global-task" MISE_DATA_DIR="$fixtures/shadow-data"
+  cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[tasks.shadow]
+packages = { test-lib = "*" }
+run = 'test -f "$PKG_CONFIG_PATH/test-lib.pc" && echo global-group'
+TOML
+  printf '[tasks.shadow]\nrun = "echo local"\n' >mise.toml
+  assert_succeed "mise lock --global"
+  assert_succeed "mise install --locked"
+  assert_contains "mise run --global shadow" "global-group"
+)
+
+# A directly invoked script with no package metadata should keep working
+# if an unrelated task include is unavailable.
+mkdir -p "$fixtures/plain"
+(
+  cd "$fixtures/plain"
+  printf '[task_config]\nincludes = ["git::file:///nonexistent/tasks?ref=1111111111111111111111111111111111111111"]\n' >mise.toml
+  printf '#!/usr/bin/env bash\necho plain\n' >plain.sh
+  chmod +x plain.sh
+  assert_succeed "mise install --locked"
+  assert_succeed "MISE_EXPERIMENTAL=0 mise install --locked"
+  assert_contains "mise run ./plain.sh" "plain"
+)
+
+# A broken sibling include cannot hide package requirements outside mise.toml.
+mkdir -p "$fixtures/broken/.mise/tasks"
+(
+  cd "$fixtures/broken"
+  echo '[invalid' >broken.toml
+  printf '[task_config]\nincludes = [".mise/tasks", "broken.toml"]\n' >mise.toml
+  printf '#!/usr/bin/env bash\necho packages\n' >.mise/tasks/check
+  chmod +x .mise/tasks/check
+  assert_succeed "MISE_EXPERIMENTAL=0 mise install --locked"
+  assert_succeed "mise install --locked"
+  printf '#!/usr/bin/env bash\n#MISE packages = { test-lib = "*" }\necho check\n' >.mise/tasks/check
+  assert_fail_contains "mise install --locked" "Error parsing task file"
+  printf '[task_config]\nincludes = ["tasks.toml", "broken.toml"]\n' >mise.toml
+  printf '[check]\npackages = { test-lib = "*" }\nrun = "echo check"\n' >tasks.toml
+  assert_fail_contains "mise install --locked" "Error parsing task file"
+  printf '[check]\npackages = {\n' >tasks.toml
+  assert_fail_contains "MISE_EXPERIMENTAL=0 mise install --locked" "Error parsing task file"
+)
+
+# A broken root task include cannot hide a package script in a child
+# that inherits its whole config from the workspace.
+mkdir -p "$fixtures/broken-monorepo/"{.mise/tasks,app/.mise/tasks,worker}
+(
+  cd "$fixtures/broken-monorepo"
+  cat >mise.toml <<'TOML'
+monorepo_root = true
+[monorepo]
+config_roots = ["app", "worker"]
+TOML
+  echo '[invalid' >.mise/tasks/broken.toml
+  printf '#!/usr/bin/env bash\necho check\n' >app/.mise/tasks/check
+  chmod +x app/.mise/tasks/check
+  assert_succeed "mise install --monorepo --locked"
+  printf '#!/usr/bin/env bash\n#MISE packages = { test-lib = "*" }\necho check\n' >app/.mise/tasks/check
+  assert_fail_contains "mise install --monorepo --locked" "Error parsing task file"
+)
+
+# A local template selects a lock beside the child declaring the task.
+mkdir -p "$fixtures/inherited-template/child"
+(
+  cd "$fixtures/inherited-template"
+  printf '[task_templates.lib]\npackages = { test-lib = "*" }\n' >mise.local.toml
+  printf '[tasks.check]\nextends="lib"\nrun="echo inherited"\n' >child/mise.toml
+  cd child
+  assert_succeed "mise lock --local"
+  assert_contains "cat mise.local.lock" "task:check"
+  assert_succeed "mise install --locked"
+  assert_contains "mise run check" "inherited"
+  assert_fail "test -e ../mise.local.lock"
+  mkdir scripts
+  printf '[task_config]\nincludes = ["scripts", "included.toml"]\n' >>mise.toml
+  printf '[included]\nextends="lib"\nrun="echo from-include"\n' >included.toml
+  printf '#!/bin/sh\n#MISE extends="lib"\necho file-task\n' >scripts/script
+  chmod +x scripts/script
+  assert_succeed "mise lock --local"
+  assert_contains "cat mise.local.lock" "task:included"
+  assert_contains "cat mise.local.lock" "task:script"
+  assert_succeed "mise install --locked"
+  assert_contains "mise run included" "from-include"
+  assert_contains "mise run script" "file-task"
+  mkdir nested
+  touch nested/mise.toml
+  assert_contains "mise -C nested run script" "file-task"
+  # An unrelated task group cannot inherit trust from this template.
+  sed -n '/^\[tools\]/q; /^\[native-packages/,$ { s/task:/task:other-/g; p; }' mise.local.lock >extra
+  cat extra >>mise.local.lock
+  assert_fail_contains "mise install --locked" "missing or stale"
+)
+
+# A successfully loaded remote include may declare packages before a
+# sibling fails. Redirect Git to a local fixture and disallow networking.
+mkdir -p "$fixtures/mixed-includes"
+(
+  cd "$fixtures/mixed-includes"
+  export GIT_ALLOW_PROTOCOL=file
+  git init -q upstream.git
+  printf '[included]\npackages = { test-lib = "*" }\nrun="echo unused"\n' >upstream.git/tasks.toml
+  git -C upstream.git add tasks.toml
+  git -C upstream.git -c user.email=a@invalid -c user.name=a commit -qm init
+  rev=$(git -C upstream.git rev-parse HEAD)
+  export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file://$PWD/upstream.git.insteadOf" GIT_CONFIG_VALUE_0="https://example.invalid/upstream.git"
+  url="git::https://example.invalid/upstream.git//tasks.toml?ref=$rev"
+  printf '[task_config]\nincludes=["%s"]\n' "$url" >mise.toml
+  assert_fail_contains "mise install --locked" "task:included"
+  echo '[invalid' >broken.toml
+  printf '[task_config]\nincludes=["%s","broken.toml"]\n' "$url" >mise.toml
+  assert_fail_contains "mise install --locked" "Error parsing task file"
+  assert_succeed "MISE_EXPERIMENTAL=0 mise install --locked"
+)

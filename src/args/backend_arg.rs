@@ -130,6 +130,11 @@ pub struct BackendArg {
     opts_source: Option<ToolOptionSource>,
     resolution: BackendResolution,
     registry_version: Option<String>,
+    install_short: Option<&'static str>,
+    // Prune resolves other projects in one process. Their aliases need
+    // the registry name from the declaring project, even after routing
+    // has replaced the target with a concrete backend.
+    tracked_registry_short: Option<String>,
     // TODO: make this not a hash key anymore to use this
     // backend: OnceCell<ABackend>,
 }
@@ -436,8 +441,39 @@ impl BackendArg {
             opts_source,
             resolution,
             registry_version: None,
+            install_short: None,
+            tracked_registry_short: None,
             // backend: Default::default(),
         }
+    }
+
+    /// A preferred Nix tool must not replace the same version of the
+    /// shorthand's regular backend, or be mistaken for it when the
+    /// preference is disabled. Share the explicit Nix installation instead.
+    /// Keep the spelling of the request for config and lockfile lookups.
+    pub(crate) fn with_registry_install(&self) -> Option<Self> {
+        if self.install_short.is_some() || self.short.contains(':') {
+            return None;
+        }
+        let registry = self.registry_tool()?;
+        let candidate = registry
+            .backends
+            .iter()
+            .find(|entry| entry.full.strip_prefix("nix:") == Some(registry.short))?;
+        if candidate.full != self.full_without_opts() {
+            return None;
+        }
+        let mut ba = self.clone();
+        let dir = backend::tool_directory_name(candidate.full);
+        ba.install_short = Some(candidate.full);
+        ba.installs_path = dirs::INSTALLS.join(&dir);
+        ba.cache_path = dirs::CACHE.join(&dir);
+        ba.downloads_path = dirs::DOWNLOADS.join(&dir);
+        Some(ba)
+    }
+
+    pub(crate) fn install_short(&self) -> &str {
+        self.install_short.unwrap_or(&self.short)
     }
 
     /// `installs/<tool dir>`: where this tool's versions are installed.
@@ -766,9 +802,21 @@ impl BackendArg {
         REGISTRY.contains_key(name).then(|| name.to_string())
     }
 
+    pub(crate) fn set_tracked_alias(&mut self, target: &str) {
+        let short = if target.contains(':') || self.has_env_backend_override() {
+            &self.short
+        } else {
+            target
+        };
+        self.tracked_registry_short = Some(short.to_owned());
+    }
+
     /// The registry key this arg's metadata should be read from: the tool a
     /// bare alias points at, or the short itself.
     fn registry_short(&self) -> String {
+        if let Some(short) = &self.tracked_registry_short {
+            return short.clone();
+        }
         self.aliased_registry_short()
             .unwrap_or_else(|| self.short.to_string())
     }

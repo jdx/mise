@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+# shellcheck source=e2e/cli/package_channel
+source "${TEST_ROOT}/cli/package_channel"
+
+# A base edit must update each lock independently, including the roots
+# inherited by tasks that do not declare any environment overrides.
+mkdir project task
+(
+  cd project
+  printf '[packages]\nbase-lib = "*"\n[tasks.check]\nrun="echo check"\npackages = { base-lib = "*" }\n' >mise.toml
+  printf '[packages]\ntest-lib = "*"\n' >mise.dev.toml
+  assert_succeed "mise lock"
+  assert_succeed "MISE_ENV=dev mise pkg add example"
+  assert_contains "cat mise.lock" "example"
+  assert_not_contains "cat mise.lock" "test-lib"
+  assert_contains "cat mise.dev.lock" "test-lib"
+  assert_succeed "mise install --locked"
+  assert_succeed "MISE_ENV=dev mise install --locked"
+  assert_succeed "MISE_ENV=dev mise pkg rm example"
+  assert_not_contains "cat mise.lock mise.dev.lock" "example"
+  assert_succeed "mise install --locked"
+  assert_succeed "MISE_ENV=dev mise install --locked"
+)
+
+# An environment metadata block keeps the base task's command.
+(
+  cd task
+  printf '[tasks.check]\nrun="echo check"\npackages = { base-lib = "*" }\n' >mise.toml
+  printf '[tasks.check]\npackages = { test-lib = "*" }\n' >mise.dev.toml
+  assert_succeed "mise lock"
+  assert_succeed "MISE_ENV=dev mise pkg add --task check example"
+  assert_contains "cat mise.lock" "example"
+  assert_not_contains "cat mise.lock" "test-lib"
+  assert_contains "cat mise.dev.lock" "test-lib"
+  assert_succeed "mise install --locked"
+  assert_succeed "MISE_ENV=dev mise install --locked"
+  assert_contains "MISE_ENV=dev mise run check" "check"
+  assert_succeed "MISE_ENV=dev mise pkg rm --task check example"
+  assert_not_contains "cat mise.lock mise.dev.lock" "example"
+  assert_succeed "mise install --locked"
+  assert_succeed "MISE_ENV=dev mise install --locked"
+)
+
+# A local overlay combines with the selected environment. Removing either
+# overlay must leave an independently usable lock.
+for kind in project task; do
+  mkdir "local-$kind"
+  (
+    cd "local-$kind"
+    if [[ $kind == project ]]; then
+      printf '[packages]\nbase-lib = "*"\n' >mise.toml
+      printf '[packages]\ntest-lib = "*"\n' >mise.dev.toml
+      printf '[packages]\nbase-lib = ">=1"\n' >mise.local.toml
+      assert_succeed "MISE_ENV=dev mise pkg add example"
+    else
+      printf '[tasks.check]\nrun="echo check"\npackages = { base-lib = "*" }\n' >mise.toml
+      printf '[tasks.check]\npackages = { test-lib = "*" }\n' >mise.dev.toml
+      printf '[tasks.check]\npackages = { base-lib = ">=1" }\n' >mise.local.toml
+      assert_succeed "MISE_ENV=dev mise pkg add --task check example"
+    fi
+    assert_not_contains "cat mise.lock mise.local.lock" "test-lib"
+    assert_contains "cat mise.dev.local.lock" "test-lib"
+    assert_contains "cat mise.dev.lock" "test-lib"
+    assert_succeed "mise install --locked"
+    assert_succeed "MISE_ENV=dev mise install --locked"
+    assert_succeed "MISE_ENV=dev mise lock --local --check"
+    mv mise.local.toml saved.toml
+    assert_succeed "mise install --locked"
+    assert_succeed "MISE_ENV=dev mise install --locked"
+  )
+done
+
+# A local task can itself own the command.
+mkdir local-command
+(
+  cd local-command
+  printf '[packages]\nbase-lib = "*"\n' >mise.toml
+  printf '[packages]\ntest-lib = "*"\n' >mise.dev.toml
+  printf '[tasks.check]\nrun="echo local-command"\npackages={example="*"}\n' >mise.local.toml
+  assert_succeed "MISE_ENV=dev mise pkg add example"
+  assert_succeed "mise install --locked"
+  assert_succeed "MISE_ENV=dev mise install --locked"
+  assert_contains "MISE_ENV=dev mise run check" "local-command"
+)
+
+# A task overlay cannot redirect the environment lock through a link.
+mkdir redirected
+(
+  cd redirected
+  printf '[tasks.check]\nrun="echo check"\npackages={base-lib="*"}\n' >mise.toml
+  printf '[tasks.check]\npackages={test-lib="*"}\n' >mise.dev.toml
+  cp mise.toml before.toml
+  touch target.lock
+  ln -s target.lock mise.dev.lock
+  assert_fail_contains "MISE_ENV=dev mise pkg add --task check example" "must be a regular file"
+  assert_succeed "cmp before.toml mise.toml"
+  assert_succeed "test ! -s target.lock"
+)
+
+# A standalone task file is shared by the base and active environment,
+# but lives outside the map of mise configs.
+mkdir included
+(
+  cd included
+  cat >mise.toml <<'TOML'
+[task_config]
+includes = ["tasks.toml"]
+[packages]
+example = "*"
+TOML
+  printf '[packages]\ntest-lib = "*"\n' >mise.dev.toml
+  printf '[check]\nrun = "echo included-ok"\n' >tasks.toml
+  assert_succeed "MISE_ENV=dev mise pkg add --task check base-lib"
+  assert_contains "cat mise.lock" "task:check"
+  assert_not_contains "cat mise.lock" "test-lib"
+  assert_contains "cat mise.dev.lock" "task:check"
+  assert_contains "mise run check" "included-ok"
+  assert_contains "MISE_ENV=dev mise run check" "included-ok"
+  assert_succeed "MISE_ENV=dev mise pkg rm --task check base-lib"
+  assert_not_contains "cat mise.lock mise.dev.lock" "task:check"
+  assert_succeed "mise install --locked"
+  assert_succeed "MISE_ENV=dev mise install --locked"
+)
+
+# Only the dev environment includes this task. Do not create a task group
+# in the base lock when editing through the active view.
+mkdir only-dev
+(
+  cd only-dev
+  printf '[packages]\nbase-lib = "*"\n' >mise.toml
+  printf '[task_config]\nincludes = ["tasks.toml"]\n[packages]\ntest-lib = "*"\n' >mise.dev.toml
+  printf '[check]\nrun = "echo dev-only"\n' >tasks.toml
+  assert_succeed "mise lock"
+  cp mise.lock base.lock
+  assert_succeed "MISE_ENV=dev mise pkg add --task check example"
+  assert_succeed "cmp base.lock mise.lock"
+  assert_contains "MISE_ENV=dev mise run check" "dev-only"
+)
+
+# Only the active view supplies the template. Editing either task should
+# refresh its own locks without requiring that template in the base pass.
+mkdir template-sibling
+(
+  cd template-sibling
+  cat >mise.toml <<'TOML'
+[tasks.check]
+run = "echo check"
+packages = { base-lib = "*" }
+[tasks.other]
+extends = "libs"
+run = "echo other"
+TOML
+  printf '[task_templates.libs]\npackages = { test-lib = "*" }\n' >mise.dev.toml
+  export MISE_ENV=dev
+  assert_succeed "mise lock"
+  assert_succeed "mise pkg add --task check example"
+  assert_contains "cat mise.lock" "example"
+  assert_not_contains "cat mise.lock" "task:other"
+  assert_succeed "mise pkg rm --task check example"
+  assert_not_contains "cat mise.lock" "example"
+  cp mise.lock original.lock
+  assert_succeed "mise pkg add --task other example"
+  assert_contains "cat mise.dev.lock" "example"
+  assert_succeed "mise install --locked"
+  assert_succeed "mise pkg rm --task other example"
+  assert_not_contains "cat mise.dev.lock" "example"
+  assert_contains "cat mise.dev.lock" "test-lib"
+  assert_succeed "cmp original.lock mise.lock"
+  assert_succeed "mise install --locked"
+  assert_fail "env -u MISE_ENV mise run other"
+)

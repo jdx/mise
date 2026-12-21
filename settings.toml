@@ -2600,6 +2600,64 @@ env = "MISE_NETRC_FILE"
 optional = true
 type = "Path"
 
+[nix.local_builds]
+default = true
+description = "Build Nix flake outputs and dev shell inputs that the signed cache lacks."
+docs = """
+Requires `experimental = true`. Like Nix, `mise nix build`, `mise nix run`
+and `mise nix dev` install what the signed Nix cache has and build the
+rest locally. Builds run with no network, credentials or home directory, in
+Bubblewrap on Linux and under Seatbelt on macOS. Uncached fixed outputs, such
+as source tarballs, are downloaded over HTTPS and checked against their
+pinned hashes first.
+
+Set this to `false`, or pass `--no-build`, to only substitute, as Nix's
+`--max-jobs 0` does. Anything missing from the cache then fails and is named.
+Offline, mise reuses earlier local builds but cannot plan new ones, since
+planning needs the signed cache's metadata.
+"""
+env = "MISE_NIX_LOCAL_BUILDS"
+type = "Bool"
+
+[nix.prefer]
+description = "Prefer the experimental Nix backend for registry tools that offer it on this platform."
+docs = """
+Requires `experimental = true`. For example, with `nix.prefer = true`,
+`mise use jq` selects `nix:jq` on Linux x64 and Apple Silicon macOS.
+Run `mise registry jq` to see the order for your platform.
+
+An explicit backend, an override or a backend pinned in `mise.lock` still
+takes precedence. The selected backend must provide the requested version.
+To use a release missing from nixpkgs, choose another backend explicitly.
+"""
+env = "MISE_NIX_PREFER"
+type = "Bool"
+
+[nix.system_store]
+default = false
+description = "Use a /nix/store set up for you with `mise nix store setup` for flake commands, with no relocation."
+docs = """
+Requires `experimental = true`. By default mise relocates Nix objects into
+its own private store and needs no root. With this on, once
+`mise nix store status` reports the store as set up for you, flake commands
+keep Nix inputs at their original paths in a `/nix/store` that you own and run
+macOS development shells there without copying or re-signing their inputs.
+Installed `nix:` tools (`mise install nix:<tool>`) still use mise's private
+store, and flake builds and runs still relocate their published outputs.
+
+`mise nix store setup` sets this after the store is set up, and
+`mise nix store teardown` unsets it before removing the store. If it is on but
+the store is not set up, mise refuses rather than falling back.
+
+Receipts are kept per store, so an offline build, app or development shell
+that ran from the private store needs one online run in `/nix/store` first.
+A mise release from before this setting rejects the `[settings]` section of
+a global config that holds it, so unset it before downgrading.
+"""
+env = "MISE_NIX_SYSTEM_STORE"
+global_only = true
+type = "Bool"
+
 [no_env]
 description = "Do not load environment variables from config files."
 docs = """

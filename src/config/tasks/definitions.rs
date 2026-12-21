@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::config::config_roots::expand_config_root_dirs;
 use crate::config::global_config::is_global_config;
@@ -22,6 +23,38 @@ use crate::config::{Config, ConfigMap, configs_at_root};
 pub(crate) struct TaskDefinitions {
     pub(crate) templates: IndexMap<String, SourcedTaskTemplate>,
     pub(crate) workspace_defaults: Option<WorkspaceTaskDefaults>,
+    // Keep even empty definitions so a local-only template is distinguishable
+    // from a local override of an existing shared template.
+    pub(crate) shared_packages: IndexMap<String, IndexMap<String, String>>,
+    pub(crate) shared_only: bool,
+    // Child discovery reads additional configs from disk during base package edits.
+    pub(crate) base_edit: bool,
+    // Shared only within this load, including its concurrent project views.
+    pub(crate) saw_task_packages: Arc<AtomicBool>,
+}
+
+impl TaskDefinitions {
+    pub(super) fn includes_config(&self, path: &Path) -> bool {
+        (!self.shared_only || !crate::lockfile::is_local_config(path))
+            && (!self.base_edit || crate::lockfile::extract_env_from_config_path(path).is_none())
+    }
+
+    pub(super) fn extend_templates(&mut self, other: Self) {
+        self.templates.extend(other.templates);
+        self.shared_packages.extend(other.shared_packages);
+    }
+
+    // A shared lock excludes local templates. Refreshing the base lock also
+    // excludes environment templates, including in monorepo children. Skip
+    // dependent tasks only in these filtered views. Ordinary discovery still
+    // reports a missing template in the active configuration.
+    pub(super) fn skip_filtered_task(&self, task: &Task) -> bool {
+        (self.shared_only || self.base_edit)
+            && task
+                .extends
+                .as_ref()
+                .is_some_and(|name| !self.templates.contains_key(name))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -48,6 +81,11 @@ pub(super) fn collect_task_definitions(
     // Iterate in reverse order (global -> local) so child directories override parent configs
     for cf in config_files.values().rev() {
         for (name, template) in cf.task_templates() {
+            if !crate::lockfile::is_local_config(cf.get_path()) {
+                definitions
+                    .shared_packages
+                    .insert(name.clone(), template.packages.clone());
+            }
             definitions.templates.insert(
                 name,
                 SourcedTaskTemplate {
@@ -109,6 +147,11 @@ pub(crate) fn workspace_task_defaults(
 /// assembled.
 /// Returns an error if the named template is not found.
 pub(super) fn resolve_task_template(task: &mut Task, definitions: &TaskDefinitions) -> Result<()> {
+    // A later include may fail and discard the entire map. Remember
+    // requirements we already saw, including those in pinned remote tasks.
+    if !task.packages.is_empty() {
+        definitions.saw_task_packages.store(true, Ordering::Relaxed);
+    }
     apply_named_template(task, definitions)?;
     apply_workspace_task_default(task, definitions);
     Ok(())
@@ -133,6 +176,29 @@ pub(crate) fn apply_named_template(task: &mut Task, definitions: &TaskDefinition
             )
         })?;
 
+        if crate::lockfile::is_local_config(&template.source) {
+            // A task without a shared template only exists locally. Otherwise
+            // compare what survives the task's own provider/version overrides.
+            let shared = definitions.shared_packages.get(template_name);
+            if shared.is_none_or(|packages| {
+                packages
+                    .keys()
+                    .chain(template.template.packages.keys())
+                    .any(|key| {
+                        packages.get(key) != template.template.packages.get(key)
+                            && !task
+                                .packages
+                                .keys()
+                                .any(|own| crate::packages::same_declaration(own, key))
+                    })
+            }) {
+                task.package_overlay_path = Some(template.source.clone());
+            }
+        }
+        if !template.template.packages.is_empty() && task.package_environment.is_none() {
+            task.package_environment =
+                crate::lockfile::extract_env_from_config_path(&template.source);
+        }
         task.merge_extended_template(&template.template);
         task.add_config_source(&template.source);
     }
@@ -156,6 +222,14 @@ pub(crate) fn apply_workspace_task_default(task: &mut Task, definitions: &TaskDe
             .map_or(task.name.as_str(), |(_, name)| name);
         if let Some(default) = defaults.tasks.get(task_name) {
             task.merge_template(&default.template);
+            if task.default_package_count > 0 && task.package_environment.is_none() {
+                task.package_environment =
+                    crate::lockfile::extract_env_from_config_path(&default.source);
+            }
+            if task.default_package_count > 0 && crate::lockfile::is_local_config(&default.source) {
+                task.package_overlay_path
+                    .get_or_insert_with(|| default.source.clone());
+            }
             task.add_config_source(&default.source);
         }
     }
@@ -581,6 +655,7 @@ pub(super) struct CascadedTaskConfig {
     pub(super) task_config: TaskConfig,
     pub(super) inputs: ResolvedTaskInputs,
     pub(super) includes_root: PathBuf,
+    pub(super) includes_source: Option<PathBuf>,
     pub(super) excludes_root: PathBuf,
 }
 
@@ -619,13 +694,14 @@ fn merge_cascaded_task_config(
     }) {
         cascaded.task_config.global_pass_through_env = global_pass_through_env;
     }
-    if let Some((includes, root)) = first_task_config_list(configs, |cf| entries.includes(cf))? {
+    if let Some((includes, cf)) = first_task_config_list(configs, |cf| entries.includes(cf))? {
         cascaded.task_config.includes = Some(includes);
-        cascaded.includes_root = root;
+        cascaded.includes_root = cf.config_root();
+        cascaded.includes_source = Some(cf.get_path().to_owned());
     }
-    if let Some((excludes, root)) = first_task_config_list(configs, |cf| entries.excludes(cf))? {
+    if let Some((excludes, cf)) = first_task_config_list(configs, |cf| entries.excludes(cf))? {
         cascaded.task_config.excludes = Some(excludes);
-        cascaded.excludes_root = root;
+        cascaded.excludes_root = cf.config_root();
     }
     Ok(())
 }
@@ -676,16 +752,15 @@ impl TaskConfigEntries {
     }
 }
 
-/// The first list that `list` finds among `configs`, highest precedence first, with the root
-/// of the config that sets it.
-pub(super) fn first_task_config_list(
-    configs: &[&Arc<dyn ConfigFile>],
+/// The highest-precedence list and the exact config that declared it.
+pub(super) fn first_task_config_list<'a>(
+    configs: &'a [&Arc<dyn ConfigFile>],
     list: impl Fn(&Arc<dyn ConfigFile>) -> Result<Option<Vec<String>>>,
-) -> Result<Option<(Vec<String>, PathBuf)>> {
+) -> Result<Option<(Vec<String>, &'a dyn ConfigFile)>> {
     configs
         .iter()
         .find_map(|cf| match list(cf) {
-            Ok(Some(entries)) => Some(Ok((entries, cf.config_root()))),
+            Ok(Some(entries)) => Some(Ok((entries, cf.as_ref()))),
             Ok(None) => None,
             Err(err) => Some(Err(err)),
         })
@@ -753,6 +828,7 @@ pub(super) fn cascade_through_root(
                 task_config: TaskConfig::default(),
                 inputs: ResolvedTaskInputs::default(),
                 includes_root: root.to_path_buf(),
+                includes_source: None,
                 excludes_root: root.to_path_buf(),
             });
         }

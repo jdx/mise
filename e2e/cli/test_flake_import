@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+
+detect_platform
+case "$MISE_PLATFORM" in
+  linux-x64) system=x86_64-linux ;;
+  linux-arm64) system=aarch64-linux ;;
+  *) exit 0 ;;
+esac
+require_cmd git
+require_cmd jq
+export MISE_EXPERIMENTAL=1 MISE_OFFLINE=1 MISE_LOCKFILE=1
+chmod 700 "$HOME"
+export MISE_CACHE_DIR="$PWD/cache" MISE_DATA_DIR="$PWD/data"
+mkdir -m 700 data repo
+cd repo
+git init -q
+sed "s/HOST_SYSTEM/$system/g" >flake.nix <<'NIX'
+{
+  outputs = { self }:
+    let
+      generator = derivation {
+        name = "generated";
+        system = "HOST_SYSTEM";
+        builder = "/never-run";
+        outputs = [ "out" "dev" ];
+      };
+      pkg = derivation {
+        name = import generator.dev;
+        system = "HOST_SYSTEM";
+        builder = "/never-run";
+      };
+    in {
+      packages.HOST_SYSTEM.generator = generator;
+      packages.HOST_SYSTEM.default = pkg;
+      devShells.HOST_SYSTEM.default = pkg;
+      apps.HOST_SYSTEM.default = {
+        type = "app";
+        program = "${pkg}/bin/demo";
+      };
+    };
+}
+NIX
+git add flake.nix
+export MISE_TRUSTED_CONFIG_PATHS="" MISE_YES=0
+unset CI GITHUB_ACTIONS GITHUB_ACTION
+assert_fail_contains "mise nix eval --build-import /nix/store/00000000000000000000000000000000-example.drv^dev" "untrusted flake project"
+assert_fail_contains "mise nix run --large-eval --no-build" "untrusted flake project"
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+assert_succeed "mise nix eval .#generator --json >../generator"
+drv=$(jq -er .drv_path ../generator)
+assert_fail_contains "mise nix eval --build-import anything" "exact /nix/store/"
+for invalid in /nix/store/example.drv^dev "$drv^" "$drv^dev/out" "$drv^out^dev" "$drv^*"; do
+  assert_fail_contains "mise nix eval --build-import '$invalid'" "exact /nix/store/"
+done
+assert_fail_contains "mise nix eval" "--build-import '$drv^dev'"
+assert_fail_contains "mise nix build" "--build-import '$drv^dev'"
+assert_fail_contains "mise nix dev -- true" "--build-import '$drv^dev'"
+assert_fail_contains "mise nix run" "--build-import '$drv^dev'"
+assert_fail_contains "mise nix eval --build-import '$drv^out'" "--build-import '$drv^dev'"
+# A generator is a local build, so the opt-out covers it too.
+assert_fail_contains "mise nix build --no-build --build-import '$drv^dev'" "nix.local_builds = false disallow"
+assert_fail_contains "MISE_NIX_LOCAL_BUILDS=0 mise nix eval --build-import '$drv^dev'" "nix.local_builds = false disallow"
+assert_fail "test -e ../data/nix-local-pins"
+assert_fail_contains "mise nix eval --build-import '$drv^out' --build-import '$drv^dev'" "missing pinned generated input for $drv^dev in offline mode"
+assert_fail "test -e ../data/nix-local-pins"
+# A larger evaluation budget grants no additional execution permissions.
+assert_fail_contains "mise nix build --large-eval" "--build-import '$drv^dev'"
+assert_fail_contains "mise nix dev --large-eval -- true" "--build-import '$drv^dev'"
+assert_fail_contains "mise nix run --large-eval -- --build-import '$drv^dev'" "--build-import '$drv^dev'"
+assert_fail_contains "mise nix run --large-eval --build-import '$drv^dev'" "missing pinned generated input for $drv^dev in offline mode"
+assert_succeed "mise nix eval --large-eval .#generator --json >../large"
+assert_succeed "cmp ../generator ../large"
+assert_fail "test -e ../data/nix-local-pins"
+assert_empty "git status --porcelain --untracked-files=all | grep -v '^A  flake.nix$' || true"

@@ -65,6 +65,7 @@ mod en;
 mod env;
 pub(crate) mod exec;
 mod external;
+pub(crate) mod flake_args;
 mod fmt;
 mod generate;
 mod github;
@@ -90,8 +91,10 @@ mod ls;
 mod ls_remote;
 mod lsp;
 mod mcp;
+mod nix;
 mod oci;
 mod outdated;
+mod packages;
 mod packslip;
 mod patrons;
 mod plugins;
@@ -381,7 +384,9 @@ pub(crate) enum Commands {
     LsRemote(ls_remote::LsRemote),
     Lsp(lsp::Lsp),
     Mcp(mcp::Mcp),
+    Nix(nix::Nix),
     Oci(oci::Oci),
+    Packages(packages::Packages),
     Packslip(packslip::Packslip),
     Outdated(outdated::Outdated),
     Patrons(patrons::Patrons),
@@ -436,6 +441,8 @@ impl Commands {
             Self::Implode(cmd) => cmd.is_dry_run(),
             Self::Install(cmd) => cmd.is_dry_run(),
             Self::Lock(cmd) => cmd.dry_run,
+            Self::Nix(cmd) => cmd.is_dry_run(),
+            Self::Packages(cmd) => cmd.is_dry_run(),
             Self::Prune(cmd) => cmd.is_dry_run(),
             Self::Run(cmd) => cmd.dry_run,
             Self::Uninstall(cmd) => cmd.is_dry_run(),
@@ -523,6 +530,7 @@ impl Commands {
                 | Self::Trust(_)
                 | Self::Untrust(_)
         ) && !matches!(self, Self::Lock(cmd) if cmd.check)
+            && !matches!(self, Self::Nix(cmd) if cmd.is_store_gc())
     }
 
     /// Whether running this command is the user's decision to run the project's code. Asking for
@@ -595,7 +603,9 @@ impl Commands {
             Self::LsRemote(cmd) => Box::pin(cmd.run()),
             Self::Lsp(cmd) => Box::pin(cmd.run()),
             Self::Mcp(cmd) => Box::pin(cmd.run()),
+            Self::Nix(cmd) => Box::pin(cmd.run()),
             Self::Oci(cmd) => Box::pin(cmd.run()),
+            Self::Packages(cmd) => Box::pin(cmd.run()),
             Self::Packslip(cmd) => Box::pin(cmd.run()),
             Self::Outdated(cmd) => Box::pin(cmd.run()),
             Self::Patrons(cmd) => Box::pin(cmd.run()),
@@ -646,7 +656,9 @@ impl Commands {
 // Explicit cache commands choose their own scope, and previews and `status`, which only
 // reads, must not run the opportunistic all-cache sweep before the command.
 fn allows_cache_auto_prune(command: Option<&Commands>, dry_run_requested: bool) -> bool {
-    !dry_run_requested && !matches!(command, Some(Commands::Cache(_) | Commands::Status(_)))
+    !dry_run_requested
+        && !matches!(command, Some(Commands::Cache(_) | Commands::Status(_)))
+        && !matches!(command, Some(Commands::Nix(cmd)) if cmd.is_store_gc())
 }
 
 fn has_dry_run_flag(args: &[String], allow_short: bool) -> bool {
@@ -1462,7 +1474,15 @@ impl Cli {
     }
 
     async fn get_command(self) -> Result<Commands> {
-        if let Some(cmd) = self.command {
+        if let Some(mut cmd) = self.command {
+            // The root and subcommand parsers accept -n on opposite sides
+            // of "prune", "nix", and "packages". Either form must prevent writes.
+            match &mut cmd {
+                Commands::Prune(prune) => prune.dry_run |= self.dry_run,
+                Commands::Nix(nix) => nix.inherit_dry_run(self.dry_run),
+                Commands::Packages(packages) => packages.inherit_dry_run(self.dry_run),
+                _ => {}
+            }
             Ok(cmd)
         } else {
             if let Some(task) = self.task {
@@ -1526,6 +1546,7 @@ impl Cli {
                         matrix_json: false,
                         output_handler: None,
                         context_builder: Default::default(),
+                        flake: Default::default(),
                         executor: None,
                         telemetry: None,
                         task_history: None,
@@ -2291,6 +2312,67 @@ mod tests {
         let cli = parse_cli(&["mise", "exec", "--", "jq"]).unwrap();
         let origin = cli.command.as_ref().map(Commands::command_origin);
         assert_eq!(origin, Some(CommandOrigin::Typed));
+    }
+
+    #[tokio::test]
+    async fn prune_inherits_root_preview() {
+        for flag in ["--dry-run", "-n"] {
+            let cmd = parse_cli(&["mise", flag, "prune"])
+                .unwrap()
+                .get_command()
+                .await
+                .unwrap();
+            assert!(matches!(cmd, Commands::Prune(prune) if prune.dry_run));
+            for args in [
+                vec!["mise", flag, "nix", "store", "gc"],
+                vec!["mise", "nix", "store", "gc", flag],
+            ] {
+                let cmd = parse_cli(&args).unwrap().get_command().await.unwrap();
+                assert!(cmd.is_dry_run(), "{args:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn packages_inherits_root_preview() {
+        for subcommand in ["add", "remove", "rm", "upgrade"] {
+            let cmd = parse_cli(&["mise", "packages", subcommand, "zlib"])
+                .unwrap()
+                .get_command()
+                .await
+                .unwrap();
+            assert!(!cmd.is_dry_run(), "{subcommand} without dry-run");
+            for flag in ["--dry-run", "-n"] {
+                for args in [
+                    vec!["mise", flag, "packages", subcommand, "zlib"],
+                    vec!["mise", flag, "pkg", subcommand, "zlib"],
+                    vec!["mise", "packages", subcommand, flag, "zlib"],
+                    vec!["mise", "pkg", subcommand, "zlib", flag],
+                ] {
+                    let cmd = parse_cli(&args).unwrap().get_command().await.unwrap();
+                    assert!(cmd.is_dry_run(), "{args:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nix_store_cleanup_is_explicit_and_skips_unrelated_pruning() {
+        let cli = parse_cli(&["mise", "prune"]).unwrap();
+        assert!(cli.command.unwrap().allows_tool_purgatory_auto_prune());
+        assert!(parse_cli(&["mise", "prune", "--nix-store"]).is_err());
+        for dry in [false, true] {
+            let mut args = vec!["mise", "nix", "store", "gc"];
+            if dry {
+                args.push("--dry-run");
+            }
+            let command = parse_cli(&args).unwrap().command.unwrap();
+            assert_eq!(command.is_dry_run(), dry);
+            assert!(!command.implicitly_trusts_active_config());
+            assert!(!command.allows_tool_purgatory_auto_prune());
+            assert!(!allows_cache_auto_prune(Some(&command), false));
+        }
+        assert!(parse_cli(&["mise", "nix", "store", "gc", "jq"]).is_err());
     }
 
     #[test]

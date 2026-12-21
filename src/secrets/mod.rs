@@ -25,11 +25,12 @@ pub(crate) mod template;
 
 pub use broker::is_resolve_failure;
 pub(crate) use broker::{Grantee, Pending, SecretBroker, SpawnRequest, TerminalAccess};
-pub use grant::{CliSecretGrant, G7_TEXT, Problem, ProblemKind, SecretsDenied, TaskSecrets};
+pub use grant::{
+    CliSecretGrant, DENIED_MARKER, G7_TEXT, Problem, ProblemKind, SecretsDenied, TaskSecrets,
+};
 pub(crate) use grant::{
-    DENIED_MARKER, EnvView, SecretGrant, Subject, age_read_problems, aggregate_error,
-    denied_from_env, effective_grant, grant_for_task, sandbox_and_collision_problems,
-    static_problems,
+    EnvView, SecretGrant, Subject, age_read_problems, aggregate_error, denied_from_env,
+    effective_grant, grant_for_task, sandbox_and_collision_problems, static_problems,
 };
 pub use name::SecretName;
 pub use source::{Catalog, CatalogEntry, InjectMode, KeyKind};

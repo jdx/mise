@@ -65,7 +65,7 @@ impl SettingsSet {
     }
 }
 
-pub(super) fn set(
+pub(crate) fn set(
     mut key: &str,
     value: &str,
     add: bool,
@@ -165,69 +165,68 @@ pub(super) fn set(
         settings.set_implicit(true);
         config["settings"] = toml_edit::Item::Table(settings);
     }
-    if let Some(settings) = config["settings"].as_table_like_mut() {
-        super::remove_legacy_pypi_setting(settings, key);
-        let settings: &mut dyn toml_edit::TableLike =
-            if let Some((parent_key, child_key)) = key.split_once('.') {
-                key = child_key;
-                settings
-                    .entry(parent_key)
-                    .or_insert({
-                        let mut t = toml_edit::Table::new();
-                        t.set_implicit(true);
-                        toml_edit::Item::Table(t)
-                    })
-                    .as_table_like_mut()
-                    .ok_or_else(|| eyre!("Setting [{parent_key}] is not a table"))?
-            } else {
-                settings
-            };
-
-        let value = match settings.get(key) {
-            // `true` already selects every category, so adding some must not narrow it.
-            Some(current)
-                if add
-                    && matches!(meta.type_, SettingsType::BoolOrList)
-                    && current.as_bool() == Some(true)
-                    && value.as_array().is_some() =>
-            {
-                current.as_value().cloned().unwrap_or(value)
-            }
-            Some(current) if add && current.as_array().is_some() && value.as_array().is_none() => {
-                bail!(
-                    "{key} is a list of categories here, so `add` needs category names, not {value}"
-                )
-            }
-            Some(current) if add && current.as_array().is_some() => {
-                let array = current.as_array().unwrap();
-                let mut new_array = array.clone();
-                new_array.extend(value.as_array().unwrap().iter().cloned());
-                match meta.type_ {
-                    SettingsType::SetString => dedup_toml_array(&new_array).into(),
-                    _ => new_array.into(),
-                }
-            }
-            _ => value,
-        };
-        if let Some(entry) = entry {
-            // Keep the map's other entries: write into it, creating it when absent.
-            let map = settings
-                .entry(key)
-                .or_insert(toml_edit::Item::Value(toml_edit::Value::InlineTable(
-                    toml_edit::InlineTable::new(),
-                )))
+    let Some(settings) = config["settings"].as_table_like_mut() else {
+        bail!("[settings] in {} is not a table", file::display_path(&path));
+    };
+    super::remove_legacy_pypi_setting(settings, key);
+    let settings: &mut dyn toml_edit::TableLike =
+        if let Some((parent_key, child_key)) = key.split_once('.') {
+            key = child_key;
+            settings
+                .entry(parent_key)
+                .or_insert({
+                    let mut t = toml_edit::Table::new();
+                    t.set_implicit(true);
+                    toml_edit::Item::Table(t)
+                })
                 .as_table_like_mut()
-                .ok_or_else(|| eyre!("Setting {key} is not a table"))?;
-            map.insert(entry, value.into());
+                .ok_or_else(|| eyre!("Setting [{parent_key}] is not a table"))?
         } else {
-            settings.insert(key, value.into());
+            settings
+        };
+
+    let value = match settings.get(key) {
+        // `true` already selects every category, so adding some must not narrow it.
+        Some(current)
+            if add
+                && matches!(meta.type_, SettingsType::BoolOrList)
+                && current.as_bool() == Some(true)
+                && value.as_array().is_some() =>
+        {
+            current.as_value().cloned().unwrap_or(value)
         }
-
-        // validate
-        let _: SettingsFile = toml::from_str(&config.to_string())?;
-
-        super::write_settings_file(&path, &config.to_string())?;
+        Some(current) if add && current.as_array().is_some() && value.as_array().is_none() => {
+            bail!("{key} is a list of categories here, so `add` needs category names, not {value}")
+        }
+        Some(current) if add && current.as_array().is_some() => {
+            let array = current.as_array().unwrap();
+            let mut new_array = array.clone();
+            new_array.extend(value.as_array().unwrap().iter().cloned());
+            match meta.type_ {
+                SettingsType::SetString => dedup_toml_array(&new_array).into(),
+                _ => new_array.into(),
+            }
+        }
+        _ => value,
+    };
+    if let Some(entry) = entry {
+        // Keep the map's other entries: write into it, creating it when absent.
+        let map = settings
+            .entry(key)
+            .or_insert(toml_edit::Item::Value(toml_edit::Value::InlineTable(
+                toml_edit::InlineTable::new(),
+            )))
+            .as_table_like_mut()
+            .ok_or_else(|| eyre!("Setting {key} is not a table"))?;
+        map.insert(entry, value.into());
+    } else {
+        settings.insert(key, value.into());
     }
+
+    // validate
+    let _: SettingsFile = toml::from_str(&config.to_string())?;
+
+    super::write_settings_file(&path, &config.to_string())?;
     Ok(())
 }
 

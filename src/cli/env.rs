@@ -79,6 +79,9 @@ pub(crate) struct Env {
     /// Print the PATH entries mise manages, in PATH order, one per line
     #[usage(long)]
     paths: bool,
+
+    #[usage(flatten)]
+    flake: crate::cli::flake_args::FlakeArgs,
 }
 
 impl Env {
@@ -103,6 +106,21 @@ impl Env {
         }
         ts.notify_missing_versions(missing);
 
+        eyre::ensure!(
+            !self.flake.hook,
+            "--hook needs a command: use mise x --flake --hook -- COMMAND"
+        );
+        let layer = self.flake.prepare(&config).await?;
+        if let Some(layer) = &layer {
+            crate::cli::flake_args::apply(layer, &mut ts);
+            // Nothing holds the printed paths once mise exits.
+            warn!(
+                "the printed environment names flake shell inputs that stay in place only \
+                 until other flake shells need their slot: to keep them for a command, use \
+                 mise x --flake -- COMMAND"
+            );
+        }
+
         if self.paths {
             for path in ts.managed_path_entries(&config).await? {
                 miseprintln!("{}", path.display());
@@ -113,7 +131,7 @@ impl Env {
         // Pre-compute final_env when needed by --redacted or --dotenv to
         // avoid calling it twice. final_env includes the tools-only pass
         // whose redactions are not in config.env_results().
-        let final_env = if self.redacted || self.dotenv {
+        let final_env = if self.redacted || (self.dotenv && ts.flake.is_none()) {
             Some(ts.final_env(&config).await?)
         } else {
             None
@@ -149,7 +167,12 @@ impl Env {
         } else if self.json_extended {
             self.output_extended_json(&config, ts, &redacted_keys).await
         } else if self.dotenv {
-            self.output_dotenv(final_env.unwrap().0, &redacted_keys)
+            let env = if ts.flake.is_some() {
+                ts.env_with_path(&config).await?
+            } else {
+                final_env.unwrap().0
+            };
+            self.output_dotenv(env, &redacted_keys)
         } else if self.values {
             self.output_values(&config, ts, &redacted_keys).await
         } else {
@@ -181,20 +204,29 @@ impl Env {
     ) -> Result<()> {
         let mut res = BTreeMap::new();
 
+        let layered = ts.flake.is_some();
         let env = ts.env_with_path(config).await?;
         env.iter().for_each(|(k, v)| {
             res.insert(k.to_string(), BTreeMap::from([("value", v.to_string())]));
         });
 
-        config.env_with_sources().await?.iter().for_each(|(k, v)| {
-            res.insert(
-                k.to_string(),
-                BTreeMap::from([
-                    ("value", v.0.to_string()),
-                    ("source", v.1.to_string_lossy().into_owned()),
-                ]),
-            );
-        });
+        // Only a source whose value won: an explicit flake shell, above every
+        // config and tool, can replace a value without being a source here.
+        let wins = |name: &str, value: &str| !layered || env.get(name).is_some_and(|v| v == value);
+        config
+            .env_with_sources()
+            .await?
+            .iter()
+            .filter(|(k, v)| wins(k, &v.0))
+            .for_each(|(k, v)| {
+                res.insert(
+                    k.to_string(),
+                    BTreeMap::from([
+                        ("value", v.0.to_string()),
+                        ("source", v.1.to_string_lossy().into_owned()),
+                    ]),
+                );
+            });
 
         let tool_map: BTreeMap<String, String> = ts
             .list_all_versions(config)
@@ -215,6 +247,7 @@ impl Env {
         ts.env_from_tools(config)
             .await
             .iter()
+            .filter(|(name, value, _)| wins(name, value))
             .for_each(|(name, value, tool_id)| {
                 res.insert(
                     name.to_string(),

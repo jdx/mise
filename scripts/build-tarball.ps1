@@ -13,6 +13,9 @@ $BaseName = "mise-v$Version-$Env:OS-$Env:ARCH"
 # There is no `openssl/vendored`: it was needed when mise linked git2/libgit2
 # (removed in 3463ef185, which moved to the pure-Rust gix), and the release
 # feature set uses rustls, so OpenSSL is not in the dependency graph at all.
+#
+# `nix` is left out on purpose: the Nix backend only runs on Linux and macOS,
+# and the feature would only compile mise-pkg's evaluator for nothing here.
 $Features = "rustls-native-roots,self_update,vfox/vendored-lua"
 
 # The serious profile sets `panic = "abort"`, which Windows cannot use. Lua

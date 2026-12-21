@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# shellcheck source=e2e/cli/package_channel
+source "${TEST_ROOT}/cli/package_channel"
+
+# The shared project stays lockable even with an extra local package.
+cp -R channel alternate
+mkdir layered
+(
+  cd layered
+  cat >mise.toml <<'TOML'
+[packages]
+example = "*"
+TOML
+  cat >mise.local.toml <<'TOML'
+[packages]
+test-lib = "*"
+TOML
+  assert_fail_contains "env MISE_LOCKFILE=0 mise install" "native packages require lockfile"
+  assert_fail "test -f mise.lock"
+  assert_fail_contains "mise install" "set lockfile = true in config"
+  assert_fail "test -f mise.local.lock"
+  printf '\n[settings]\nlockfile = true\n' >>mise.toml
+  assert_fail "mise lock --minimum-release-age 2020-01-01"
+  assert_fail "mise install --minimum-release-age 2020-01-01"
+  assert_fail "mise lock --check"
+  assert_succeed "mise lock"
+  assert_contains "cat mise.lock" "example"
+  assert_not_contains "cat mise.lock" "test-lib"
+  assert_succeed "mise lock --check"
+  assert_succeed "mise lock --local"
+  assert_contains "cat mise.local.lock" "example"
+  assert_contains "cat mise.local.lock" "test-lib"
+  assert_succeed "mise lock --local --check"
+  assert_fail_contains "env MISE_CONDA_CHANNEL=file:///different-channel mise lock --check" "locked Conda channel differs"
+  assert_fail_contains "env 'MISE_CONDA_CHANNEL=file://$PWD/../alternate' mise install --locked" "locked Conda channel differs"
+  assert_succeed "env 'MISE_CONDA_CHANNEL=file://$PWD/../alternate' mise lock"
+  assert_succeed "env 'MISE_CONDA_CHANNEL=file://$PWD/../alternate' mise lock --check"
+  : >mise.toml
+  assert_fail_contains "mise lock --check" "stale native package"
+  assert_succeed "mise lock"
+  if [[ -f mise.lock ]]; then
+    assert_not_contains "cat mise.lock" "native-packages"
+  fi
+  assert_contains "cat mise.local.lock" "test-lib"
+  assert_succeed "mise lock --check"
+)
+
+# Global packages stay out of the project's portable pins. Explicit
+# cross-platform requests still lock native packages for this host alone.
+mkdir -p separate global
+printf '[packages]\ntest-lib = "*"\n' >global/config.toml
+printf '[packages]\nexample = ">=1"\n' >separate/mise.toml
+assert_succeed "env MISE_CONFIG_DIR='$PWD/global' mise --cd separate lock --platform linux-x64,linux-arm64,macos-x64,macos-arm64"
+assert_not_contains "cat separate/mise.lock" "test-lib"
+assert_succeed "mise --cd separate lock --check"
+cp separate/mise.lock original.lock
+sed 's/lockfile_version = 7/lockfile_version = 5/' original.lock >separate/mise.lock
+assert_fail_contains "mise --cd separate lock --check" "native packages require lockfile revision 7"
+sed 's/version = "1.0"/version = "0.5"/g' original.lock >separate/mise.lock
+assert_fail_contains "mise --cd separate lock --check" "locked Conda version"
+assert_succeed "mise --cd separate lock --check --platform windows-x64"
+
+# A local overlay in the same project must not collapse environments.
+mkdir variants
+cp layered/mise.local.toml variants/
+printf '[packages]\nexample = "*"\n' >variants/mise.dev.toml
+printf '[packages]\nbase-lib = "*"\n' >variants/mise.prod.toml
+assert_succeed "env MISE_ENV=dev mise --cd variants lock --local"
+assert_succeed "env MISE_ENV=prod mise --cd variants lock --local"
+assert_contains "cat variants/mise.dev.local.lock" "example"
+assert_not_contains "cat variants/mise.prod.local.lock" "example"
+assert_succeed "env MISE_ENV=dev mise --cd variants lock --local --check"
+
+# The child environment also distinguishes locks for an inherited overlay.
+mkdir -p envs/app
+printf '[packages]\ntest-lib = "*"\n' >envs/mise.local.toml
+printf '[packages]\nexample = "*"\n' >envs/app/mise.dev.toml
+printf '[packages]\nbase-lib = "*"\n' >envs/app/mise.prod.toml
+touch envs/app/held.lock
+ln -s held.lock envs/app/mise.dev.local.lock
+assert_fail_contains "env MISE_ENV=dev mise --cd envs/app lock --local" "must be a regular file"
+assert_fail "test -s envs/app/held.lock"
+unlink envs/app/mise.dev.local.lock
+assert_succeed "env MISE_ENV=dev mise --cd envs/app lock --local"
+assert_succeed "env MISE_ENV=prod mise --cd envs/app lock --local"
+assert_contains "cat envs/app/mise.dev.local.lock" "example"
+assert_not_contains "cat envs/app/mise.prod.local.lock" "example"
+assert_succeed "env MISE_ENV=dev mise --cd envs/app lock --local --check"
+cat >envs/mise.toml <<'TOML'
+monorepo_root = true
+[monorepo]
+lockfile = true
+config_roots = ["app"]
+TOML
+cp envs/app/mise.dev.local.lock before-migration.lock
+assert_succeed "env MISE_ENV=dev MISE_LOCKFILE_MODE=merge mise --cd envs/app install --locked"
+assert_succeed "cmp before-migration.lock envs/app/mise.dev.local.lock"
+assert_fail "test -e envs/mise.dev.local.lock"
+assert_succeed "env MISE_ENV=dev mise --cd envs lock --local"
+assert_succeed "env MISE_ENV=dev mise --cd envs lock --local --check"
+assert_contains "cat envs/mise.dev.local.lock" "app/project"
+assert_succeed "test -f envs/app/mise.prod.local.lock"
+assert_succeed "env MISE_ENV=prod mise --cd envs lock --local"
+assert_contains "cat envs/mise.prod.local.lock" "app/project"
+assert_not_contains "cat envs/mise.prod.local.lock" "example"
+
+# Drop removed project groups when the shared lock is first written.
+mkdir -p migration/removed migration/retained
+printf '[packages]\ntest-lib = "*"\n' >migration/removed/mise.toml
+printf '[packages]\nexample = "*"\n' >migration/retained/mise.toml
+assert_succeed "mise --cd migration/removed lock"
+assert_succeed "mise --cd migration/retained lock"
+assert_contains "cat migration/removed/mise.lock" "lockfile_version = 7"
+assert_contains "cat migration/removed/mise.lock" "test-lib"
+: >migration/removed/mise.toml
+cat >migration/mise.toml <<'TOML'
+monorepo_root = true
+[monorepo]
+lockfile = true
+config_roots = ["removed", "retained"]
+TOML
+assert_fail "test -f migration/mise.lock"
+assert_succeed "mise --cd migration lock"
+assert_contains "cat migration/mise.lock" "retained/project"
+assert_not_contains "cat migration/mise.lock" "removed/project"
+assert_succeed "mise --cd migration lock --check"
+
+mkdir -p mono/.mise/conf.d mono/packages/api
+: >mono/packages/api/mise.toml
+cat >mono/mise.toml <<'TOML'
+monorepo_root = true
+[monorepo]
+lockfile = true
+config_roots = ["packages/*"]
+[packages]
+example = "*"
+TOML
+cat >mono/.mise/conf.d/libs.toml <<'TOML'
+[packages]
+test-lib = "*"
+TOML
+assert_succeed "mise --cd mono lock"
+assert_contains "cat mono/mise.lock" "test-lib"
+assert_not_contains "cat mono/mise.lock" "conf.d/project"
+
+# An inherited local package must not collapse siblings into the root group.
+mkdir -p layered/api layered/web mono/packages/web
+printf '[packages]\nexample = "*"\n' >layered/api/mise.toml
+printf '[packages]\nbase-lib = "*"\n' >layered/web/mise.toml
+assert_succeed "mise --cd layered/api lock --local"
+assert_succeed "mise --cd layered/web lock --local"
+assert_contains "cat layered/api/mise.local.lock" "example"
+assert_contains "cat layered/api/mise.local.lock" "test-lib"
+assert_contains "cat layered/web/mise.local.lock" "base-lib"
+assert_not_contains "cat layered/web/mise.local.lock" "example"
+assert_succeed "env MISE_DATA_DIR=$PWD/layered-data mise --cd layered/api install --locked"
+assert_succeed "env MISE_DATA_DIR=$PWD/layered-data mise --cd layered/web install --locked"
+
+cp layered/api/mise.toml mono/packages/api/mise.toml
+cp layered/web/mise.toml mono/packages/web/mise.toml
+cp layered/mise.local.toml mono/mise.local.toml
+assert_succeed "mise --cd mono lock --local"
+assert_contains "cat mono/mise.local.lock" "packages/api/project"
+assert_contains "cat mono/mise.local.lock" "packages/web/project"
+assert_succeed "mise --cd mono lock --local --check"

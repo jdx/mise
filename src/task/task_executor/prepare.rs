@@ -42,6 +42,7 @@ impl TaskExecutor {
         &self,
         config: &Arc<Config>,
         task: &Task,
+        package_environment: Option<&jdix_core::PackageEnvironment>,
         otel_span_cx: Option<&opentelemetry::trace::SpanContext>,
     ) -> Result<PreparedTaskContext> {
         let mut tools = self.tool.clone();
@@ -72,6 +73,9 @@ impl TaskExecutor {
             .await?;
             task_tool_scope::apply(config, task, &task_aliases, &tools, &mut toolset);
         }
+        // An explicit flake shell's variables are there for the task's env
+        // templates to read, and its PATH entries lead the task's PATH.
+        toolset.flake = self.context_builder.flake.clone();
         trace!(
             "task {} ToolsetBuilder::build took {}ms",
             task.name,
@@ -96,7 +100,6 @@ impl TaskExecutor {
             task.name,
             env_render_start.elapsed().as_millis()
         );
-
         let mut nested_mise_diff_exclude_keys: HashSet<String> = task_env
             .iter()
             .map(|(key, _)| key.clone())
@@ -270,10 +273,43 @@ impl TaskExecutor {
         let mut mise_env_keys = env_keys.mise;
         mise_env_keys.extend(nested_mise_diff_exclude_keys.iter().cloned());
         let rendered_defaults = env_keys.rendered_defaults;
+
+        // Overlay the private child copy after both env resolution paths.
+        // A nested mise inherits task env, including any search paths the
+        // task set itself, but must undo our additions to those paths.
+        // A nested mise cannot compose an explicit flake shell again, so it
+        // inherits the shell's values rather than undoing them.
+        let mut pristine = std::borrow::Cow::Borrowed(&*crate::env::PRISTINE_ENV);
+        for (key, value) in crate::packages::activation::paths_for_child(
+            package_environment,
+            &mut env,
+            &mut env_remove,
+        )? {
+            if nested_mise_diff_exclude_keys.contains(&key)
+                && let Some(original) = env.get(&key)
+            {
+                // The diff stores originals in plaintext. Keep a redacted
+                // task path out of __MISE_DIFF while still applying package paths;
+                // a nested mise without packages intentionally retains the outer
+                // package directories for that redacted variable rather than
+                // persisting the redacted original in __MISE_DIFF.
+                if config.redact(original) == *original {
+                    nested_mise_diff_exclude_keys.remove(&key);
+                    pristine.to_mut().insert(key.clone(), original.clone());
+                }
+            }
+            mise_env_keys.insert(key.clone());
+            env.insert(key, value);
+        }
+        // An explicit flake shell goes above the task's own environment and
+        // the package paths composed for it. Apply the same precedence to the
+        // diff baseline so nested mise inherits explicit flake values.
+        if let Some(layer) = &self.context_builder.flake {
+            layer.apply(&mut env, &mut env_remove)?;
+            pristine = std::borrow::Cow::Owned(layer.over(&pristine)?);
+        }
         let env_for_diff = self.env_for_nested_mise_diff(&env, &nested_mise_diff_exclude_keys);
-        if let Ok(serialized) =
-            EnvDiff::from_final_env(&crate::env::PRISTINE_ENV, &env_for_diff).serialize()
-        {
+        if let Ok(serialized) = EnvDiff::from_final_env(&pristine, &env_for_diff).serialize() {
             env.insert("__MISE_DIFF".into(), serialized);
         }
 

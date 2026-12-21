@@ -1,0 +1,521 @@
+//! Flake substitution and development use the *verbatim* store, including
+//! local source trees. The regular store registry cannot verify this layout.
+//! Keep a shared lock on the same directory as the mise-pkg installer. Any
+//! future collector must take it exclusively and reject unfinished workloads.
+use super::super::super::gc;
+use eyre::{Result, bail, ensure};
+use std::fs::{self, File};
+use std::io;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+/// Left in the user's own /nix/store by `mise nix store teardown`, under the
+/// store's exclusive lock, once no workload holds or marks it. Every later
+/// lease there refuses, so nothing starts on a store being deleted.
+/// `mise nix store setup` removes it.
+const TEARDOWN: &str = ".mise-teardown";
+
+const TEARDOWN_PENDING: &str = "/nix/store is being removed by `mise nix store teardown`. \
+     Run it again to finish, or run `mise nix store setup` to keep the store";
+
+/// Before `mise nix store teardown` deletes the user's own /nix/store: fail
+/// while any Nix command holds its lease or an unfinished workload marks it,
+/// then leave [TEARDOWN] so that no later command starts there. The lock is
+/// released before the store goes, as removing it on macOS unmounts the
+/// volume, which an open descriptor would keep busy.
+pub fn close_system_store() -> Result<()> {
+    close(Path::new(jdix_store::system::STORE))
+}
+
+fn close(store: &Path) -> Result<()> {
+    let directory = match File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(store)
+    {
+        Ok(directory) => directory,
+        // No store directory, so no command can be using one.
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound
+                || matches!(
+                    err.raw_os_error(),
+                    Some(nix::libc::ENOTDIR | nix::libc::ELOOP)
+                ) =>
+        {
+            return Ok(());
+        }
+        Err(err) => return Err(err.into()),
+    };
+    match directory.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => bail!(
+            "a Nix command is using /nix/store. Let it finish, then run `mise nix store teardown` again"
+        ),
+        Err(fs::TryLockError::Error(err)) => return Err(err.into()),
+    }
+    for entry in fs::read_dir(store)? {
+        let name = entry?.file_name();
+        // Liveness is not provable here, so only a person can clear a
+        // marker that an interrupted launcher left behind.
+        ensure!(
+            !name.as_encoded_bytes().starts_with(b".mise-running-"),
+            "unfinished Nix workload in /nix/store. If no `mise flake` command or process \
+             it started is still running, remove {} and retry",
+            store.join(&name).display()
+        );
+    }
+    File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(store.join(TEARDOWN))?
+        .sync_all()?;
+    gc::sync_dir(store)?;
+    Ok(())
+}
+
+/// After `mise nix store setup`: let commands use the user's own /nix/store
+/// again, if an unfinished teardown closed it.
+pub fn reopen_system_store() -> Result<()> {
+    reopen(Path::new(jdix_store::system::STORE))
+}
+
+fn reopen(store: &Path) -> Result<()> {
+    match fs::remove_file(store.join(TEARDOWN)) {
+        Ok(()) => gc::sync_dir(store),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Whether an unfinished teardown closed the user's own /nix/store, so
+/// that setup would reopen it.
+pub fn system_store_closed() -> Result<bool> {
+    closed(Path::new(jdix_store::system::STORE))
+}
+
+fn closed(store: &Path) -> Result<bool> {
+    match store.join(TEARDOWN).symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn check_open(store: &Path) -> Result<()> {
+    if closed(store)? {
+        bail!(TEARDOWN_PENDING);
+    }
+    Ok(())
+}
+
+/// Held from before receipt lookup through publication or command completion.
+/// Each reader has its own descriptor. The runtime writer lock stays separate.
+pub(in super::super) struct Lease {
+    store: PathBuf,
+    directory: File,
+}
+
+impl Lease {
+    pub(in super::super) fn acquire(store: &Path) -> Result<Self> {
+        let directory = File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+            .open(store)?;
+        directory.lock_shared()?;
+        let current = store.symlink_metadata()?;
+        let held = directory.metadata()?;
+        ensure!(
+            current.is_dir() && current.dev() == held.dev() && current.ino() == held.ino(),
+            "Nix runtime store changed during lease acquisition"
+        );
+        // Teardown leaves its marker under the exclusive lock, so a lease
+        // taken after it sees the marker.
+        if jdix_store::system::is_system_store(store) {
+            check_open(store)?;
+        }
+        Ok(Self {
+            store: store.to_owned(),
+            directory,
+        })
+    }
+
+    // A supervisor can die while its child still has live mounts. Publish a
+    // blocker before spawn. Never clear it on Drop, PID reuse or elapsed time.
+    // This is deliberately outside the installer's stage namespace.
+    pub(in super::super) fn before_launch(&self) -> Result<Running<'_>> {
+        let pending = tempfile::Builder::new()
+            .prefix(".mise-running-")
+            .rand_bytes(16)
+            .tempfile_in(&self.store)?;
+        pending.as_file().sync_all()?;
+        gc::sync_dir(&self.store)?;
+        let (file, path) = pending.keep()?;
+        Ok(Running {
+            lease: self,
+            file,
+            path,
+        })
+    }
+}
+
+#[must_use]
+pub(in super::super) struct Running<'a> {
+    lease: &'a Lease,
+    file: File,
+    path: PathBuf,
+}
+
+impl Running<'_> {
+    #[cfg(target_os = "linux")]
+    pub(in super::super) fn handoff(&self) -> std::io::Result<(&Path, File)> {
+        Ok((&self.path, self.file.try_clone()?))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in super::super) fn resume(
+        lease: &Lease,
+        file: File,
+        path: PathBuf,
+    ) -> Result<Running<'_>> {
+        let running = Running { lease, file, path };
+        running.check()?;
+        Ok(running)
+    }
+
+    // Only after confirmed exit or a definite spawn failure. Refuse to
+    // remove a different invocation's marker after a path substitution.
+    pub(in super::super) fn finish(self) -> Result<()> {
+        self.check()?;
+        fs::remove_file(self.path)?;
+        self.lease.directory.sync_all()?;
+        Ok(())
+    }
+
+    /// Clear the marker when a build succeeded or failed with an error that
+    /// confirms execution has ended. Wait/IO failures remain ambiguous and keep
+    /// the marker in place. Returns `true` when the marker was cleared.
+    pub(in super::super) fn finish_if_stopped<T>(
+        self,
+        result: &std::result::Result<T, jdix_nix_build::BuildError>,
+    ) -> Result<bool> {
+        if result.is_ok() || result.as_ref().is_err_and(super::confirms_stopped) {
+            self.finish()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Clear the marker when a development command failed before launch or a
+    /// cleanup error confirms the command already exited. Errors that may have
+    /// started the command without confirming exit keep the marker in place.
+    pub(in super::super) fn finish_if_never_launched(self, err: &jdix_nix_build::BuildError) {
+        if (!err.may_have_launched() || cleanup_confirms_exit(err))
+            && let Err(cleanup) = self.finish()
+        {
+            warn!(
+                "could not remove the running marker of a command that is not running: {cleanup}"
+            );
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        let held = self.file.metadata()?;
+        let current = self.path.symlink_metadata()?;
+        ensure!(
+            current.is_file()
+                && current.nlink() == 1
+                && current.dev() == held.dev()
+                && current.ino() == held.ino(),
+            "Nix runtime lease marker changed"
+        );
+        Ok(())
+    }
+}
+
+fn cleanup_confirms_exit(err: &jdix_nix_build::BuildError) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(
+            err,
+            jdix_nix_build::BuildError::DevShellCleanup(cleanup) if cleanup.outcome.is_ok()
+        )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        err.snapshot_cleanup()
+            .is_some_and(|cleanup| cleanup.outcome.is_ok())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::nix_backend::flake::runtime::Runtime;
+    use std::fs::TryLockError;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn teardown_waits_for_every_workload_then_closes_the_store() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = tmp.path().join("store");
+        fs::create_dir(&store)?;
+        // A command holding the lease keeps teardown out.
+        let lease = Lease::acquire(&store)?;
+        let error = close(&store).unwrap_err().to_string();
+        assert!(error.contains("is using /nix/store"), "{error}");
+        // So does a workload a killed launcher left running.
+        let running = lease.before_launch()?;
+        let path = running.path.clone();
+        std::mem::forget(running);
+        drop(lease);
+        let error = close(&store).unwrap_err().to_string();
+        assert!(error.contains("unfinished Nix workload"), "{error}");
+        assert!(!store.join(TEARDOWN).exists());
+        fs::remove_file(path)?;
+        assert!(!closed(&store)?);
+        // Then it closes the store, and no later lease starts there.
+        close(&store)?;
+        assert!(closed(&store)?);
+        let error = check_open(&store).unwrap_err().to_string();
+        assert!(error.contains("being removed"), "{error}");
+        // An interrupted teardown runs again, and setup reopens the store.
+        close(&store)?;
+        reopen(&store)?;
+        assert!(!closed(&store)?);
+        check_open(&store)?;
+        // With no store directory, nothing can be using it.
+        close(&tmp.path().join("missing"))
+    }
+
+    #[test]
+    fn running_workloads_release_the_writer_but_exclude_collection() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let runtime = Runtime::open(root.path(), "shell:test")?;
+        let store = File::open(&runtime.store)?;
+        assert!(matches!(store.try_lock(), Err(TryLockError::WouldBlock)));
+        let cache = File::open(root.path().join("runtime"))?;
+        let lease = runtime.lease.clone();
+        drop(runtime);
+        cache.try_lock()?;
+        drop(cache);
+        let first = lease.before_launch()?;
+        let second = lease.before_launch()?;
+        assert_ne!(first.path, second.path);
+        first.finish()?;
+        assert!(second.path.exists());
+        assert!(matches!(store.try_lock(), Err(TryLockError::WouldBlock)));
+        let other = Runtime::open(root.path(), "output:test")?;
+        second.finish()?;
+        drop(lease);
+        assert!(matches!(store.try_lock(), Err(TryLockError::WouldBlock)));
+        drop(other);
+        store.try_lock()?;
+        Ok(())
+    }
+
+    #[test]
+    fn uncertain_exit_and_swapped_markers_keep_their_protection() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let runtime = Runtime::open(root.path(), "shell:test")?;
+        let first = runtime.lease.before_launch()?;
+        let abandoned = first.path.clone();
+        drop(first);
+        drop(runtime);
+        let next = Runtime::open(root.path(), "shell:test")?;
+        let second = next.lease.before_launch()?;
+        let moved = second.path.clone();
+        fs::rename(&abandoned, &moved)?;
+        assert!(second.finish().is_err());
+        assert!(moved.exists());
+        assert_eq!(moved.metadata()?.permissions().mode() & 0o077, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn finish_if_stopped_clears_confirmed_failures_and_keeps_ambiguous_ones() -> Result<()> {
+        use jdix_nix_build::BuildError;
+
+        let tmp = tempfile::tempdir()?;
+        let store = tmp.path().join("store");
+        fs::create_dir(&store)?;
+
+        let lease = Lease::acquire(&store)?;
+        let running = lease.before_launch()?;
+        let marker = running.path.clone();
+        let failed: std::result::Result<(), BuildError> = Err(BuildError::Failed(
+            std::os::unix::process::ExitStatusExt::from_raw(1 << 8),
+        ));
+        assert!(running.finish_if_stopped(&failed)?);
+        assert!(!marker.exists());
+        drop(lease);
+        // Confirmed build failure cleared its marker, so store cleanup proceeds.
+        close(&store)?;
+        reopen(&store)?;
+
+        let lease = Lease::acquire(&store)?;
+        let running = lease.before_launch()?;
+        let marker = running.path.clone();
+        let ambiguous: std::result::Result<(), BuildError> =
+            Err(BuildError::Io(std::io::Error::other("waitpid failed")));
+        assert!(!running.finish_if_stopped(&ambiguous)?);
+        assert!(marker.exists());
+        drop(lease);
+        // Ambiguous wait/IO error kept its marker, blocking store cleanup.
+        let error = close(&store).unwrap_err().to_string();
+        assert!(error.contains("unfinished Nix workload"), "{error}");
+        fs::remove_file(marker)?;
+        close(&store)?;
+        Ok(())
+    }
+
+    #[test]
+    fn finish_if_never_launched_clears_prelaunch_errors_and_keeps_started_ones() -> Result<()> {
+        use jdix_nix_build::{BuildError, SandboxError};
+
+        let tmp = tempfile::tempdir()?;
+        let store = tmp.path().join("store");
+        fs::create_dir(&store)?;
+
+        let lease = Lease::acquire(&store)?;
+        let running = lease.before_launch()?;
+        let marker = running.path.clone();
+        running.finish_if_never_launched(&BuildError::Invalid("setup failed".into()));
+        assert!(!marker.exists());
+        drop(lease);
+        close(&store)?;
+        reopen(&store)?;
+
+        let lease = Lease::acquire(&store)?;
+        let running = lease.before_launch()?;
+        let marker = running.path.clone();
+        running.finish_if_never_launched(&BuildError::Sandbox(SandboxError::Command(
+            std::io::Error::other("wait failed"),
+        )));
+        assert!(marker.exists());
+        drop(lease);
+        let error = close(&store).unwrap_err().to_string();
+        assert!(error.contains("unfinished Nix workload"), "{error}");
+        fs::remove_file(marker)?;
+        close(&store)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn finish_if_never_launched_handles_snapshot_cleanup_outcomes() -> Result<()> {
+        use jdix_nix_build::{BuildError, SnapshotCleanup};
+        use std::os::unix::process::ExitStatusExt;
+
+        let tmp = tempfile::tempdir()?;
+        let store = tmp.path().join("store");
+        fs::create_dir(&store)?;
+
+        // Never-launched snapshot cleanup failure clears the marker.
+        let lease = Lease::acquire(&store)?;
+        let running = lease.before_launch()?;
+        let marker = running.path.clone();
+        let err = BuildError::from(SnapshotCleanup {
+            directory: tmp.path().join("snap"),
+            started: false,
+            outcome: Err(io::Error::other("spawn failed")),
+            source: io::Error::other("rmdir failed"),
+        });
+        running.finish_if_never_launched(&err);
+        assert!(!marker.exists());
+        drop(lease);
+        close(&store)?;
+        reopen(&store)?;
+
+        // Started snapshot cleanup failure with confirmed exit status clears the marker.
+        let lease = Lease::acquire(&store)?;
+        let running = lease.before_launch()?;
+        let marker = running.path.clone();
+        let err = BuildError::from(SnapshotCleanup {
+            directory: tmp.path().join("snap"),
+            started: true,
+            outcome: Ok(std::process::ExitStatus::from_raw(0)),
+            source: io::Error::other("rmdir failed"),
+        });
+        running.finish_if_never_launched(&err);
+        assert!(!marker.exists());
+        drop(lease);
+        close(&store)?;
+        reopen(&store)?;
+
+        // Started snapshot cleanup failure with ambiguous outcome keeps the marker.
+        let lease = Lease::acquire(&store)?;
+        let running = lease.before_launch()?;
+        let marker = running.path.clone();
+        let err = BuildError::from(SnapshotCleanup {
+            directory: tmp.path().join("snap"),
+            started: true,
+            outcome: Err(io::Error::other("wait failed")),
+            source: io::Error::other("rmdir failed"),
+        });
+        running.finish_if_never_launched(&err);
+        assert!(marker.exists());
+        drop(lease);
+        let error = close(&store).unwrap_err().to_string();
+        assert!(error.contains("unfinished Nix workload"), "{error}");
+        fs::remove_file(marker)?;
+        close(&store)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn finish_if_never_launched_handles_dev_shell_cleanup_outcomes() -> Result<()> {
+        use jdix_nix_build::{BuildError, DevShellCleanup};
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{ExitStatus, Output};
+
+        let tmp = tempfile::tempdir()?;
+        let store = tmp.path().join("store");
+        fs::create_dir(&store)?;
+
+        // DevShellCleanup with Ok(Output) confirms the child exited and clears the marker.
+        let lease = Lease::acquire(&store)?;
+        let running = lease.before_launch()?;
+        let marker = running.path.clone();
+        let err = BuildError::DevShellCleanup(Box::new(DevShellCleanup {
+            directory: tmp.path().join("scratch"),
+            outcome: Ok(Output {
+                status: ExitStatus::from_raw(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            }),
+            source: io::Error::other("rmdir failed"),
+        }));
+        running.finish_if_never_launched(&err);
+        assert!(!marker.exists());
+        drop(lease);
+        close(&store)?;
+        reopen(&store)?;
+
+        // DevShellCleanup with Err outcome is ambiguous and keeps the marker.
+        let lease = Lease::acquire(&store)?;
+        let running = lease.before_launch()?;
+        let marker = running.path.clone();
+        let err = BuildError::DevShellCleanup(Box::new(DevShellCleanup {
+            directory: tmp.path().join("scratch"),
+            outcome: Err(io::Error::other("wait failed")),
+            source: io::Error::other("rmdir failed"),
+        }));
+        running.finish_if_never_launched(&err);
+        assert!(marker.exists());
+        drop(lease);
+        let error = close(&store).unwrap_err().to_string();
+        assert!(error.contains("unfinished Nix workload"), "{error}");
+        fs::remove_file(marker)?;
+        close(&store)?;
+        Ok(())
+    }
+}

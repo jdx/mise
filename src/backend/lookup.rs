@@ -10,7 +10,8 @@ use super::{
     enablement::is_disabled_backend_type, postinstall::invalidate_postinstall_env,
 };
 use super::{
-    aqua, asdf, cargo, conda, dotnet, gem, github, go, http, npm, packslip, pipx, spinel, spm, vfox,
+    aqua, asdf, cargo, conda, dotnet, gem, github, go, http, nix_backend, npm, packslip, pipx,
+    spinel, spm, vfox,
 };
 use crate::args::BackendArg;
 use crate::config::Settings;
@@ -313,6 +314,7 @@ pub fn arg_to_backend(ba: BackendArg) -> Option<ABackend> {
         BackendType::Github => Some(Arc::new(github::UnifiedGitBackend::from_arg(ba))),
         BackendType::Gitlab => Some(Arc::new(github::UnifiedGitBackend::from_arg(ba))),
         BackendType::Go => Some(Arc::new(go::GoBackend::from_arg(ba))),
+        BackendType::Nix => Some(Arc::new(nix_backend::NixBackend::from_arg(ba))),
         BackendType::Npm => Some(Arc::new(npm::NPMBackend::from_arg(ba))),
         BackendType::Packslip => Some(Arc::new(packslip::PackslipBackend::from_arg(ba))),
         BackendType::Pipx => Some(Arc::new(pipx::PIPXBackend::from_arg(ba))),

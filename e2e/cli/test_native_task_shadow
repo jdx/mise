@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# A child overriding one task must still see the parent's other locked tasks.
+require_cmd python3
+export MISE_EXPERIMENTAL=1 MISE_OFFLINE=1 MISE_LOCKFILE=1
+export MISE_CONDA_CHANNEL="file://$PWD/channel"
+python3 - <<'PY'
+import hashlib
+import io
+import json
+import tarfile
+from pathlib import Path
+
+for platform in ("linux-64", "linux-aarch64", "osx-64", "osx-arm64", "noarch"):
+    directory = Path("channel", platform)
+    directory.mkdir(parents=True)
+    (directory / "repodata.json").write_text('{"packages":{}}')
+archive = Path("channel/noarch/example-1.0-0.tar.bz2")
+index = dict(name="example", version="1.0", build="0", build_number=0, subdir="noarch", depends=[])
+with tarfile.open(archive, "w:bz2") as tar:
+    for name, doc in [("index", index), ("paths", dict(paths_version=1, paths=[]))]:
+        entry = tarfile.TarInfo(f"info/{name}.json")
+        data = json.dumps(doc).encode()
+        entry.size = len(data)
+        tar.addfile(entry, io.BytesIO(data))
+record = dict(index, sha256=hashlib.sha256(archive.read_bytes()).hexdigest(), size=archive.stat().st_size)
+(archive.parent / "repodata.json").write_text(json.dumps({"packages": {archive.name: record}}))
+PY
+
+mkdir -p parent/child
+printf '[task_templates.lib]\npackages = { example = "*" }\n' >mise.local.toml
+cd parent
+cat >mise.toml <<'TOML'
+[tasks.a]
+extends = "lib"
+run = "echo inherited-a"
+[tasks.b]
+extends = "lib"
+run = "echo inherited-b"
+TOML
+assert_succeed "mise lock --local"
+assert_contains "cat mise.local.lock" "task:b"
+assert_succeed "mise install --locked"
+cp mise.local.lock before.lock
+cd child
+printf '[tasks.b]\nrun = "echo child-b"\n' >mise.toml
+assert_succeed "mise install --locked"
+assert_contains "mise run a" "inherited-a"
+assert_contains "mise run b" "child-b"
+assert_succeed "cmp ../before.lock ../mise.local.lock"
+
+# The child's task alone cannot vouch for a group removed from the parent.
+printf '[tasks.a]\nextends = "lib"\nrun = "echo inherited-a"\n' >../mise.toml
+assert_fail_contains "mise install --locked" "missing or stale"
+
+# Only an explicitly pinned include using the exact local requirements can
+# share the owner's inherited lock. Git can only access this local fixture.
+cd ../..
+mkdir remote
+cd remote
+printf '[tasks.a]\nextends = "lib"\nrun = "echo inherited-a"\n' >base.toml
+cp base.toml mise.toml
+export GIT_ALLOW_PROTOCOL=file
+git init -q upstream.git
+printf '[included]\nextends = "lib"\nrun="echo unused"\n' >upstream.git/tasks.toml
+git -C upstream.git add tasks.toml
+git -C upstream.git -c user.email=a@invalid -c user.name=a commit -qm init
+rev=$(git -C upstream.git rev-parse HEAD)
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file://$PWD/upstream.git.insteadOf" GIT_CONFIG_VALUE_0="https://example.invalid/upstream.git"
+url="git::https://example.invalid/upstream.git//tasks.toml?ref=$rev"
+printf '[task_config]\nincludes=["%s"]\n' "$url" >>mise.toml
+assert_succeed "mise lock --local"
+assert_contains "cat mise.local.lock" "task:included"
+assert_succeed "mise install --locked"
+assert_contains "mise run a" "inherited-a"
+
+# The effective config must declare the literal pin. A shadowed base
+# declaration cannot vouch for the same URL rendered by an override.
+export FIXTURE_INCLUDE="$url"
+printf '[task_config]\nincludes=["{{ env.FIXTURE_INCLUDE }}"]\n' >mise.dev.toml
+assert_fail_contains "MISE_ENV=dev mise install --locked" "missing or stale"
+
+# An environment override or cascading ancestor can supply the include
+# while the base file still owns the local task lock.
+cp base.toml mise.toml
+printf '[task_config]\nincludes=["%s"]\n' "$url" >mise.dev.toml
+assert_succeed "MISE_ENV=dev mise install --locked"
+assert_contains "MISE_ENV=dev mise run a" "inherited-a"
+printf '[task_config]\ncascade=true\nincludes=["%s"]\n' "$url" >../mise.toml
+assert_succeed "mise install --locked"
+assert_contains "mise run a" "inherited-a"
+: >../mise.toml
+
+# A moving ref, even if currently resolving to the same revision, cannot vouch.
+git -C upstream.git tag moving
+cp base.toml mise.toml
+printf '[task_config]\nincludes=["%s"]\n' "${url%"$rev"}moving" >>mise.toml
+assert_fail_contains "mise install --locked" "missing or stale"
+
+# Even a pinned source cannot change the package requirement.
+printf 'packages = { example = "1.0" }\n' >>upstream.git/tasks.toml
+git -C upstream.git -c user.email=a@invalid -c user.name=a commit -qam override
+updated=$(git -C upstream.git rev-parse HEAD)
+cp base.toml mise.toml
+printf '[task_config]\nincludes=["%s"]\n' "${url%"$rev"}$updated" >>mise.toml
+assert_fail_contains "mise install --locked" "missing or stale native package lock for task:a"

@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# `mise nix store status` and the setup and teardown dry runs. Nothing here
+# runs sudo or changes the host, and the config is the test's own.
+
+detect_platform
+case "$MISE_PLATFORM" in
+  linux-* | macos-*) ;;
+  *) exit 0 ;;
+esac
+
+export MISE_EXPERIMENTAL=1
+config="$MISE_CONFIG_DIR/config.toml"
+
+assert_contains "mise nix store status" "nix.system_store = false"
+assert_contains "MISE_NIX_SYSTEM_STORE=1 mise nix store status" "nix.system_store = true"
+
+root=false
+[[ $(id -u) == 0 ]] && root=true
+
+if $root; then
+  # The store is for a regular user: root would own it and every object,
+  # so both refuse before anything else, as on the Linux CI runner.
+  assert_fail_contains "mise nix store setup --dry-run" "not root"
+  assert_fail_contains "mise nix store teardown --dry-run" "not root"
+elif [[ -e /nix ]]; then
+  # A runner with Nix installed: mise must refuse to take over its store.
+  if [[ -e /nix/var/nix/db ]]; then
+    assert_fail_contains "mise nix store setup --dry-run" "Nix installation"
+  fi
+elif [[ $MISE_PLATFORM == macos-* ]] && [[ "$(fdesetup isactive 2>/dev/null)" != false ]]; then
+  # This mise-pkg refuses to create the volume while FileVault is on, or
+  # when it cannot tell.
+  assert_fail_contains "mise nix store setup --dry-run" "FileVault"
+else
+  assert_contains "mise nix store setup --dry-run" "Dry run: nothing was changed."
+  assert_contains "mise nix store setup --dry-run" "then: set nix.system_store = true in $config"
+  # The environment does not stand in for the global config.
+  assert_contains "MISE_NIX_SYSTEM_STORE=1 mise nix store setup --dry-run" "then: set nix.system_store = true"
+  assert_contains "mise nix store teardown --dry-run" "Nothing to remove"
+  # Setup names a source above the global config that keeps the store
+  # off, and an empty environment variable is no such source.
+  override="$MISE_CONFIG_DIR/config.override.toml"
+  printf '[settings]\nnix.system_store = false\n' >"$override"
+  assert_contains "mise nix store setup --dry-run 2>&1" "config.override.toml turns nix.system_store off"
+  rm "$override"
+  assert_contains "MISE_NIX_SYSTEM_STORE=0 mise nix store setup --dry-run 2>&1" "MISE_NIX_SYSTEM_STORE environment variable turns nix.system_store off"
+  assert_not_contains "MISE_NIX_SYSTEM_STORE= mise nix store setup --dry-run 2>&1" "turns nix.system_store off"
+  # A project config cannot set this global-only setting, and one that
+  # cannot be parsed blocks nothing.
+  printf '[settings]\nnix.system_store = false\njobs = "not-a-number"\n' >mise.toml
+  assert_contains "mise nix store setup --dry-run 2>&1" "Dry run: nothing was changed."
+  assert_not_contains "mise nix store setup --dry-run 2>&1" "turns nix.system_store off"
+  assert_contains "mise nix store teardown --dry-run 2>&1" "Nothing to remove"
+  rm mise.toml
+  # A quoted dotted key is no setting, so setup still writes it.
+  printf '[settings]\n"nix.system_store" = true\n' >"$config"
+  assert_contains "mise nix store setup --dry-run" "then: set nix.system_store = true in $config"
+  rm "$config"
+  # Setup never ran, so the setting is unchanged and nothing exists.
+  assert_fail "test -e /nix"
+  # With no store, a confirmed teardown runs no root step, so this checks
+  # its real first action: unsetting the setting in the global config.
+  printf '[settings]\nnix.system_store = true\n' >"$config"
+  assert_contains "MISE_YES=1 mise nix store teardown" "removed"
+  assert_fail "grep -q system_store '$config'"
+  assert_contains "mise nix store status" "nix.system_store = false"
+  rm "$config"
+fi
+assert_fail "grep -q system_store '$config'"
+
+# Teardown unsets what the global config holds, even when the environment
+# turns it off, and does nothing to an absent config.
+if ! $root; then
+  printf '[settings]\nnix.system_store = true\n' >"$config"
+  assert_contains "MISE_NIX_SYSTEM_STORE=0 mise nix store teardown --dry-run" "First: unset nix.system_store in $config"
+  rm "$config"
+fi
+
+# The commands that change the host are experimental.
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise nix store setup --dry-run" "experimental"
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise nix store teardown --dry-run" "experimental"

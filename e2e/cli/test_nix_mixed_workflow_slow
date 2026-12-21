@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+
+# A flake extended with mise tools, packages, tasks and env. mise commands
+# use mise.toml and ignore the flake. `mise nix dev` uses only the
+# flake shell. mise.lock and flake.lock never change each other.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64 | macos-arm64) ;;
+  *) exit 0 ;;
+esac
+# mise nix dev runs in Bubblewrap. CI containers usually cannot create
+# its namespaces, so check that a sandbox starts, not only that it exists.
+if [[ $MISE_PLATFORM_OS == linux ]] && ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: mise nix dev needs a working Bubblewrap sandbox"
+  exit 0
+fi
+export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1 MISE_NIX_INDEX=hosted
+# Libraries relocate into the root, so it must be shorter than glibc's store
+# path. The harness directory is too long.
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+export MISE_NIX_ROOT
+trap 'chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+mkdir project
+cd project
+# shellcheck source=e2e/fixtures/nix_flake_workflow.sh
+source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+cp flake.nix ../flake.nix
+cp flake.lock ../flake.lock
+
+# The flake shell and mise.toml both define jq and MIXED.
+cat >mise.toml <<'TOML'
+[settings]
+lockfile = true
+
+[tools]
+"nix:jq" = "1.8.2"
+
+[env]
+MIXED = "mise"
+MISE_ONLY = "yes"
+
+[packages]
+"nix:zlib" = "*"
+
+[tasks.ssl]
+packages = { "nix:openssl" = "*" }
+run = 'test -e "${PKG_CONFIG_PATH%%:*}/openssl.pc" && echo ssl-ok'
+
+[tasks.plain]
+depends = ["ssl"]
+run = '''
+for dir in $(echo "$PKG_CONFIG_PATH" | tr : " "); do
+  test ! -e "$dir/openssl.pc" || echo "leaked openssl"
+done
+test -e "${PKG_CONFIG_PATH%%:*}/zlib.pc" && echo plain-ok
+'''
+
+[tasks.extra]
+run = "true"
+TOML
+mise install
+mise lock
+cp mise.lock ../mise.lock
+
+# mise commands: mise.toml wins and the flake shell is never imported.
+assert "mise x -- printenv MIXED" "mise"
+assert_contains "mise x -- sh -c 'command -v jq'" "$MISE_DATA_DIR"
+assert_contains "mise run plain 2>&1" "ssl-ok"
+assert_not_contains "mise run plain 2>&1" "leaked"
+assert_contains "mise run plain 2>&1" "plain-ok"
+assert_not_contains "cat mise.lock" "devShells"
+assert_not_contains "cat mise.lock" "dd3cfcafd3168dacca0c76edcb40f60247041ade"
+
+# mise nix dev: only the flake shell, without mise tools or env, even
+# when started from mise's environment.
+assert "mise nix dev -- printenv MIXED" "flake"
+if [[ $MISE_PLATFORM_OS == linux ]]; then
+  assert_contains "mise nix dev -- sh -c 'command -v jq'" "/nix/store/"
+else
+  # No mount namespace on macOS: the shell runs from a relocated scratch store.
+  assert_contains "mise nix dev -- sh -c 'command -v jq'" "$MISE_NIX_ROOT"
+fi
+assert_fail "mise nix dev -- printenv MISE_ONLY"
+assert "mise x -- mise nix dev -- printenv MIXED" "flake"
+# Locked project libraries are added only on request.
+assert "mise nix dev -- sh -c 'echo \${PKG_CONFIG_PATH:-none}'" "none"
+# --with-packages is Linux-only: macOS shells get no library group.
+if [[ $MISE_PLATFORM_OS == linux ]]; then
+  assert_contains "mise nix dev --with-packages -- sh -c 'echo \$PKG_CONFIG_PATH'" "zlib"
+fi
+assert_fail "test -e hook-ran"
+
+# Changing either lock leaves the other alone.
+python3 -c 'import json; d = json.load(open("flake.lock")); open("flake.lock", "w").write(json.dumps(d, indent=4))'
+assert_succeed "mise lock --check"
+mise lock
+assert_succeed "cmp mise.lock ../mise.lock"
+cp ../flake.lock flake.lock
+mise pkg add --task extra nix:sqlite
+assert_contains "cat mise.lock" "task:extra"
+assert_succeed "cmp flake.lock ../flake.lock"
+assert_succeed "cmp flake.nix ../flake.nix"
+assert "mise nix dev -- printenv MIXED" "flake"
+assert_succeed "cmp flake.lock ../flake.lock"
+assert_empty "git status --porcelain flake.nix flake.lock"

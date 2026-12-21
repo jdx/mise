@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+
+detect_platform
+case "$MISE_PLATFORM" in
+  linux-x64) system=x86_64-linux ;;
+  linux-arm64) system=aarch64-linux ;;
+  macos-x64) system=x86_64-darwin ;;
+  macos-arm64) system=aarch64-darwin ;;
+  *) exit 0 ;;
+esac
+require_cmd git
+export MISE_EXPERIMENTAL=1 MISE_OFFLINE=1 MISE_CACHE_DIR="$PWD/cache"
+mkdir repo
+cd repo || exit
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+git init -q --object-format=sha1
+git config user.name "Test"
+git config user.email "test@example.invalid"
+mkdir -p sub lib
+printf 'tracked\n' >lib/input
+printf 'sibling\n' >lib-file
+ln -s lib/input current
+cat >sub/flake.nix <<'NIX'
+{
+  outputs = { self }: {
+    packages.HOST_SYSTEM.default = derivation {
+      name = if self ? rev
+        then "clean-${self.rev}-${self.sourceInfo.shortRev}-${toString self.revCount}"
+        else if self ? dirtyRev
+        then "modified-${self.sourceInfo.dirtyShortRev}"
+        else "local-source";
+      system = "HOST_SYSTEM";
+      builder = "/never-built";
+    };
+  };
+}
+NIX
+sed "s/HOST_SYSTEM/$system/g" sub/flake.nix >../fixture
+cp ../fixture sub/flake.nix
+git add .
+git commit -qm 'initial tree'
+rev=$(git rev-parse HEAD)
+short=${rev:0:7}
+assert_contains "mise nix eval ./sub" "clean-$rev-$short-1"
+assert_contains "mise nix eval path:./sub" "local-source"
+echo unrelated >untracked
+assert_contains "mise nix eval ./sub" "clean-$rev-$short-1"
+
+# Neither a same-length worktree edit nor a staged edit may inherit HEAD's rev.
+printf 'changed\n' >lib/input
+assert_contains "mise nix eval ./sub" "modified-$short-dirty"
+git add lib/input
+assert_contains "mise nix eval ./sub" "modified-$short-dirty"
+git commit -qm 'updated tree'
+rev=$(git rev-parse HEAD)
+short=${rev:0:7}
+assert_contains "mise nix eval ./sub" "clean-$rev-$short-2"
+ln -snf lib-file current
+assert_contains "mise nix eval ./sub" "modified-$short-dirty"
+
+# Nix excludes submodule contents by default. Changes elsewhere still count.
+git restore current
+mkdir -p vendor/lib
+# Check the snapshot independently of the dirty revision marker.
+cat >flake.nix <<'NIX'
+{
+  outputs = { self }: {
+    packages.HOST_SYSTEM.default =
+      assert (builtins.readDir ./vendor).lib == "directory";
+      assert builtins.readDir ./vendor/lib == {};
+      derivation {
+        name = "empty-gitlink";
+        system = "HOST_SYSTEM";
+        builder = "/never-built";
+      };
+  };
+}
+NIX
+sed "s/HOST_SYSTEM/$system/g" flake.nix >../root-fixture
+cp ../root-fixture flake.nix
+git add flake.nix
+git update-index --add --cacheinfo "160000,$rev,vendor/lib"
+git commit -qm "add submodule"
+rev=$(git rev-parse HEAD)
+short=${rev:0:7}
+echo ignored >vendor/lib/README
+assert_contains "mise nix eval ." "empty-gitlink"
+assert_contains "mise nix eval ./sub" "clean-$rev-$short-3"
+git update-index --cacheinfo "160000,$rev,vendor/lib"
+assert_contains "mise nix eval ./sub" "clean-$rev-$short-3"
+mv vendor ../unchecked-out
+assert_contains "mise nix eval ./sub" "clean-$rev-$short-3"
+mkdir vendor
+echo replacement >vendor/lib
+assert_contains "mise nix eval ." "empty-gitlink"
+assert_contains "mise nix eval ./sub" "modified-$short-dirty"
+mv vendor/lib ../replacement
+ln -s ../lib/input vendor/lib
+assert_contains "mise nix eval ." "empty-gitlink"
+assert_contains "mise nix eval ./sub" "modified-$short-dirty"
+mv vendor ../replaced
+printf 'another\n' >lib/input
+assert_contains "mise nix eval ./sub" "modified-$short-dirty"
+
+# A former submodule may have become a directory with a nested gitlink.
+# Its previous commit is absent from the parent repository.
+git restore lib/input
+git update-index --force-remove vendor/lib
+git update-index --add --cacheinfo "160000,1111111111111111111111111111111111111111,vendor"
+git commit -qm "track vendor itself as a submodule"
+short=$(git rev-parse --short=7 HEAD)
+git update-index --force-remove vendor
+git update-index --add --cacheinfo "160000,$rev,vendor/lib"
+mkdir -p vendor/lib
+assert_contains "mise nix eval ./sub" "modified-$short-dirty"
+
+# A source without representable revision metadata is still usable.
+cd .. || exit
+git init -q --object-format=sha256 sha256
+cp fixture sha256/flake.nix
+git -C sha256 add flake.nix
+git -C sha256 -c user.name=Test -c user.email=test@example.invalid commit -qm fixture
+assert_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD/sha256 mise nix eval ./sha256" "local-source"

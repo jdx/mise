@@ -363,7 +363,28 @@ impl TaskFetcher {
                 if let Some(upstream) = &original.upstream_sources {
                     overlay.restore_unexpanded_sources(upstream);
                 }
+                // Fetched scripts missed the workspace-default pass. Apply
+                // defaults underneath the script, then explicit TOML on top.
+                if overlay.default_package_count != 0 {
+                    let header = std::mem::take(&mut remote.packages);
+                    remote.packages.extend(
+                        overlay
+                            .packages
+                            .iter()
+                            .take(overlay.default_package_count)
+                            .map(|(key, value)| (key.clone(), value.clone())),
+                    );
+                    remote.merge_packages(header);
+                }
                 remote.merge_toml_overlay(overlay);
+                // Fetched headers are unavailable during lock discovery.
+                // Never activate a different group than the one we planned.
+                if remote.packages != original.packages {
+                    eyre::bail!(
+                        "declare packages for remote task '{}' in its TOML configuration so mise can lock them",
+                        original.name
+                    );
+                }
                 remote.upstream_sources = original.upstream_sources.clone();
                 if let Some(upstream) = &mut remote.upstream_sources {
                     upstream.set_unexpanded(remote.sources.clone());
@@ -375,6 +396,15 @@ impl TaskFetcher {
                 // intentionally not handled by merge_toml_overlay().
                 remote.global = original.global;
                 remote.matrix_cell = original.matrix_cell.clone();
+                if !original.packages.is_empty() {
+                    // Included tasks, like the fetched script, select their base lock
+                    // in the owning project's view. The caller may only see the root.
+                    if original.is_toml_include {
+                        remote.package_overlay_path = original.package_overlay_path;
+                    } else {
+                        remote.remote_package_owner = original.package_lock_config_path(config);
+                    }
+                }
                 remote.remote_file_source = Some(source);
                 *t = remote;
             }
@@ -426,6 +456,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn included_remote_task_uses_the_child_package_owner() -> Result<()> {
+        use crate::config::config_file::mise_toml::MiseToml;
+        let _test_lock = REMOTE_TASK_ARTIFACT_TEST_LOCK.lock().await;
+        let _artifacts = RemoteTaskArtifactsGuard::new();
+        let mut server = mockito::Server::new_async().await;
+        let remote = server
+            .mock("GET", "/check")
+            .with_body("#!/bin/sh\necho ok\n")
+            .create_async()
+            .await;
+        let config = Config::get().await?;
+        let dir = tempfile::tempdir()?;
+        let owner = dir.path().join("mise.dev.toml");
+        let mut files = crate::config::ConfigMap::new();
+        files.insert(owner.clone(), Arc::new(MiseToml::init(&owner)));
+        let child = config.with_config_files(files);
+        let mut tasks = vec![Task {
+            name: "check".into(),
+            config_source: dir.path().join("tasks.toml"),
+            is_toml_include: true,
+            config_root: Some(dir.path().to_owned()),
+            file: Some(format!("{}/check", server.url()).into()),
+            packages: [("sqlite".into(), "*".into())].into_iter().collect(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            tasks[0].package_lock_config_path(&child),
+            Some(owner.clone())
+        );
+        TaskFetcher::new(true)
+            .fetch_tasks(&config, &mut tasks)
+            .await?;
+        remote.assert_async().await;
+        assert_eq!(tasks[0].package_lock_config_path(&child), Some(owner));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_fetch_remote_task_parses_headers_and_applies_toml_overlay() {
         let _test_lock = REMOTE_TASK_ARTIFACT_TEST_LOCK.lock().await;
         let _artifacts = RemoteTaskArtifactsGuard::new();
@@ -454,7 +522,13 @@ echo ok
             name: "lint".into(),
             display_name: "lint".into(),
             description: "toml description".into(),
-            config_source: config_root.path().join("mise.toml"),
+            config_source: config_root.path().join("mise.dev.toml"),
+            cf: Some(Arc::new(
+                crate::config::config_file::mise_toml::MiseToml::init(
+                    &config_root.path().join("mise.dev.toml"),
+                ),
+            )),
+            packages: [("sqlite".into(), "*".into())].into_iter().collect(),
             config_root: Some(config_root.path().to_path_buf()),
             file: Some(PathBuf::from(&source)),
             args: vec!["--fix".into()],
@@ -465,6 +539,8 @@ echo ok
             ..Default::default()
         };
 
+        let owner = task.package_lock_config_path(&config).unwrap();
+        assert_eq!(owner, config_root.path().join("mise.dev.toml"));
         let mut tasks = vec![task];
         TaskFetcher::new(true)
             .fetch_tasks(&config, &mut tasks)
@@ -484,6 +560,7 @@ echo ok
         assert_eq!(task.config_root.as_deref(), Some(config_root.path()));
         assert_eq!(task.remote_file_source.as_deref(), Some(source.as_str()));
         assert!(task.is_remote());
+        assert_eq!(task.package_lock_config_path(&config), Some(owner));
         assert_eq!(
             task.tools.get("node"),
             Some(&TaskToolValue::String("24".into()))

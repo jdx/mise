@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+
+detect_platform
+case "$MISE_PLATFORM" in
+  linux-x64) system=x86_64-linux ;;
+  linux-arm64) system=aarch64-linux ;;
+  macos-x64) system=x86_64-darwin ;;
+  macos-arm64) system=aarch64-darwin ;;
+  *) exit 0 ;;
+esac
+require_cmd git
+export MISE_EXPERIMENTAL=1 MISE_OFFLINE=1 MISE_CACHE_DIR="$PWD/cache"
+mkdir repo
+cd repo || exit
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+git init -q --object-format=sha1
+git config user.name "Test"
+git config user.email "test@example.invalid"
+mkdir example
+printf 'tracked-parent' >message
+echo '{ outputs = { self }: {}; }' >flake.nix
+cat >example/flake.nix <<NIX
+{
+  inputs.parent.url = "path:..";
+  outputs = { self, parent }: {
+    packages.$system.default = derivation {
+      name = builtins.readFile (parent + "/message");
+      system = "$system";
+      builder = "/never-built";
+    };
+  };
+}
+NIX
+cat >example/flake.lock <<'JSON'
+{"version":7,"root":"root","nodes":{"root":{"inputs":{"parent":"p"}},"p":{"original":{"type":"path","path":".."},"locked":{"type":"path","path":".."},"parent":[]}}}
+JSON
+git add .
+git commit -qm 'nested example'
+assert_contains "mise nix eval ./example" "tracked-parent"
+assert_fail "mise nix eval path:./example"
+assert_empty "git status --porcelain"
+git rm -q --cached message
+assert_fail "mise nix eval ./example"
+git restore --staged message
+
+# A submodule must already be checked out at the pinned Git commit.
+mkdir -p lib .git/modules
+git -C lib init -q --object-format=sha1 --separate-git-dir=../.git/modules/lib
+printf 'pinned-library' >lib/name
+git -C lib add name
+git -C lib -c user.name=Test -c user.email=test@example.invalid commit -qm 'initial library'
+printf '[submodule "lib"]\npath = lib\nurl = https://invalid.example/lib\n' >.gitmodules
+cat >flake.nix <<NIX
+{
+  inputs.self.submodules = true;
+  outputs = { self }: {
+    packages.$system.default = derivation {
+      name = builtins.readFile ./lib/name;
+      system = "$system";
+      builder = "/never-built";
+    };
+  };
+}
+NIX
+git add flake.nix .gitmodules
+git update-index --add --cacheinfo "160000,$(git -C lib rev-parse HEAD),lib"
+git commit -qm 'include submodule'
+assert_contains "mise nix eval ." "pinned-library"
+assert_empty "git status --porcelain"
+printf 'edited-library' >lib/name
+assert_fail_contains "mise nix eval ." "verifying local Git submodules"
+assert "cat lib/name" "edited-library"
+mv lib ../absent
+assert_fail_contains "mise nix eval ." "verifying local Git submodules"
+assert_succeed "test ! -e lib && test ! -e mise.lock && test ! -e example/mise.lock"

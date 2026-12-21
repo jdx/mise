@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# shellcheck source=e2e/cli/package_channel
+source "${TEST_ROOT}/cli/package_channel"
+
+# A parent supplies both the local project packages and the task template.
+# The child owns the combined lock without a local config of its own.
+mkdir -p parent/app
+cd parent
+cat >mise.local.toml <<'TOML'
+[packages]
+example = "*"
+[task_templates.libs]
+packages = { test-lib = "*" }
+TOML
+cd app
+cat >mise.toml <<'TOML'
+[packages]
+base-lib = "*"
+[tasks.check]
+extends = "libs"
+run = 'test -f "$PKG_CONFIG_PATH/test-lib.pc" && echo inherited-check'
+TOML
+assert_succeed "mise lock --local"
+assert_contains "cat mise.local.lock" ".project."
+assert_contains "cat mise.local.lock" "task:check"
+assert_succeed "mise install --locked"
+assert_contains "mise x -- env" "PKG_CONFIG_PATH="
+assert_contains "mise run check" "inherited-check"
+
+# A project declaration does not vouch for extra task groups.
+cp mise.local.lock valid.lock
+awk '/^\[/ { copy = /task:check/ } copy { sub(/task:check/, "task:foreign"); print }' valid.lock >>mise.local.lock
+assert_contains "cat mise.local.lock" "task:foreign"
+assert_fail_contains "mise install --locked" "missing or stale"
+
+# Rebuilding this local lock can retire stale task groups.
+cp mise.local.lock stale.lock
+assert_succeed "mise lock --local --dry-run"
+assert_succeed "cmp stale.lock mise.local.lock"
+assert_succeed "MISE_LOCKFILE_AUTO_PRUNE=0 mise lock --local"
+assert_succeed "cmp stale.lock mise.local.lock"
+assert_succeed "mise lock --local"
+assert_not_contains "cat mise.local.lock" "task:foreign"
+assert_succeed "mise install --locked"
+sed -i.bak 's/tasks.check/tasks.renamed/' mise.toml
+assert_succeed "mise lock --local"
+assert_not_contains "cat mise.local.lock" "task:check"
+assert_contains "cat mise.local.lock" "task:renamed"
+assert_succeed "mise install --locked"
+# A second platform still carries the previous task. Relocking after a
+# project edit must preserve it without trusting it on this host.
+other=macos-arm64
+if grep -q 'native-packages.macos-arm64' mise.local.lock; then
+  other=linux-x64
+fi
+awk -v other="$other" '/^\[/ { copy = /task:renamed/ } copy { sub(/native-packages\.[^.]+\./, "native-packages." other "."); print }' mise.local.lock >other.lock
+assert_contains "cat other.lock" "task:renamed"
+cat other.lock >>mise.local.lock
+sed -i.bak '/^\[tasks.renamed\]/,$d' mise.toml
+echo 'test-lib = "*"' >>mise.toml
+assert_succeed "mise lock --local"
+assert_not_contains "grep -v 'native-packages.$other' mise.local.lock" "task:renamed"
+assert_contains "cat mise.local.lock" ".project."
+assert_contains "cat mise.local.lock" "native-packages.$other."
+assert_succeed "mise install --locked"
+assert_succeed "mise lock --local --check"

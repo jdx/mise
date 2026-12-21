@@ -74,6 +74,10 @@ linux-arm*)
 esac
 
 features="rustls-native-roots,self_update,vfox/vendored-lua"
+if [[ $os == "linux" || $os == "macos" ]]; then
+	# The Nix backend only runs on Linux and macOS.
+	features="$features,nix"
+fi
 if [[ $os == "linux" ]] && [[ $arch == "armv7" ]]; then
 	features="$features,aws-lc-rs"
 fi

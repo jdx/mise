@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+
+# A mise project with a Nix tool and a Nix library for one task, from the real
+# signed cache: install, compile against the library, lock, and reinstall
+# offline from the lock.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64 | macos-arm64) ;;
+  *) exit 0 ;;
+esac
+# macOS runners have no pkg-config. Linux CI images do, so fail there.
+if [[ $MISE_PLATFORM_OS == macos ]] && ! type -p pkg-config >/dev/null; then
+  echo "skipping: the project workflow needs pkg-config"
+  exit 0
+fi
+require_cmd cc
+require_cmd pkg-config
+export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1 MISE_NIX_INDEX=hosted
+# The harness forwards the caller's linker variables. Clear them so the
+# linker task sees only what mise sets.
+unset LD_LIBRARY_PATH LIBRARY_PATH LDFLAGS
+# Libraries relocate into the root, so it must be shorter than glibc's store
+# path. The harness directory is too long.
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+export MISE_NIX_ROOT
+# The harness removes its sandbox. Restore write access to the store first.
+trap 'chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+
+cat >mise.toml <<'TOML'
+[settings]
+lockfile = true
+
+[tools]
+"nix:jq" = "1.8.2"
+
+[tasks.cc]
+packages = { "nix:zlib" = "*" }
+run = '''
+set -eu
+cat >z.c <<'C'
+#include <zlib.h>
+#include <stdio.h>
+int main(void) { printf("%s %s\n", ZLIB_VERSION, zlibVersion()); return 0; }
+C
+# pkg-config adds no run path. Name the library directory the compiler used.
+cc z.c $(pkg-config --cflags --libs zlib) -Wl,-rpath,"$(pkg-config --variable=sharedlibdir zlib)" -o z
+./z
+'''
+
+[tasks.linker]
+packages = { "nix:zlib" = "*" }
+run = 'echo "ld=${LD_LIBRARY_PATH:-none} lib=${LIBRARY_PATH:-none} flags=${LDFLAGS:-none}"'
+
+[tasks.plain]
+run = 'echo "pc=${PKG_CONFIG_PATH:-none} cmake=${CMAKE_PREFIX_PATH:-none}"'
+TOML
+
+mise install
+version=$(mise run cc 2>/dev/null)
+nix_zlib=$(cut -d' ' -f1 <<<"$version")
+# Headers and the loaded library both come from the locked Nix output.
+assert "echo '$version'" "$nix_zlib $nix_zlib"
+assert_contains "mise x -- jq --version" "jq-1.8.2"
+
+# Tools and libraries stay separate: no library paths outside the task, and
+# no global linker override inside it.
+assert "mise run plain 2>/dev/null" "pc=none cmake=none"
+assert "mise x -- sh -c 'echo \${PKG_CONFIG_PATH:-none}'" "none"
+assert "mise run linker 2>/dev/null" "ld=none lib=none flags=none"
+assert_not_contains "mise pkg ls --task cc" "jq"
+assert_not_contains "mise ls --current" "zlib"
+
+# The lock is reproducible and keeps both kinds apart.
+mise lock
+assert_contains "cat mise.lock" '[tools."nix:jq"]'
+assert_contains "cat mise.lock" "[native-packages.$MISE_PLATFORM.\"task:cc\".group]"
+cp mise.lock saved.lock
+rm mise.lock
+mise lock
+assert_succeed "cmp saved.lock mise.lock"
+assert_succeed "mise lock --check"
+
+# Remove the tool and the library group but keep the store. Both come back
+# from the lock without any network access.
+group=$(mise x -- jq -r .root "$MISE_NIX_ROOT"/package-*.json)
+chmod -R u+w "$group"
+rm -rf "$group"
+mise uninstall --all
+export MISE_OFFLINE=1
+mise install --locked
+assert "mise run cc 2>/dev/null" "$nix_zlib $nix_zlib"
+assert_contains "mise x -- jq --version" "jq-1.8.2"
+assert_succeed "cmp saved.lock mise.lock"

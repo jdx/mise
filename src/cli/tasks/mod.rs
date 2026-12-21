@@ -16,6 +16,7 @@ mod rm;
 mod set;
 mod validate;
 mod write;
+pub(super) use write::write_config;
 
 /// Manage tasks
 ///

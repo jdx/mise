@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# shellcheck source=e2e/cli/package_channel
+source "${TEST_ROOT}/cli/package_channel"
+export MISE_ENV=dev
+mkdir -p parent/app parent/web
+cd parent
+cat >mise.dev.toml <<'TOML'
+[task_templates.libs]
+packages = { test-lib = "*" }
+TOML
+cat >app/mise.toml <<'TOML'
+[tasks.check]
+extends = "libs"
+run = 'test -f "$PKG_CONFIG_PATH/test-lib.pc" && echo inherited-check'
+[tasks.sibling]
+extends = "libs"
+run = 'echo inherited-sibling'
+[tasks.base]
+packages = { example = "*" }
+run = 'echo base-only'
+TOML
+printf '[tasks.foreign]\nextends="libs"\nrun="echo foreign"\n' >web/mise.toml
+cd app
+mkdir scripts
+printf '[task_config]\nincludes = ["scripts", "included.toml"]\n' >>mise.toml
+printf '[included]\nextends="libs"\nrun="echo from-include"\n' >included.toml
+printf '#!/bin/sh\n#MISE extends="libs"\necho file-task\n' >scripts/script
+chmod +x scripts/script
+assert_succeed "mise lock"
+assert_contains "cat mise.dev.lock" "task:check"
+assert_contains "cat mise.dev.lock" "task:sibling"
+assert_contains "cat mise.dev.lock" "task:included"
+assert_contains "cat mise.dev.lock" "task:script"
+assert_not_contains "cat mise.dev.lock" "task:base"
+assert_succeed "mise lock --check"
+assert_succeed "mise install --locked"
+assert_contains "mise run check" "inherited-check"
+assert_contains "mise run sibling" "inherited-sibling"
+
+# The child also owns a project group selected by its parent's environment.
+printf '\n[packages]\nexample = "*"\n' >>../mise.dev.toml
+printf '\n[packages]\nbase-lib = "*"\n' >>mise.toml
+assert_succeed "mise lock"
+assert_contains "cat mise.dev.lock" ".project."
+assert_succeed "mise lock --check"
+assert_succeed "mise install --locked"
+assert_contains "mise x -- env" "PKG_CONFIG_PATH="
+assert_contains "mise run check" "inherited-check"
+
+# Inspecting an inherited task from a different project must use the
+# declaring project's lock, even when the child has its own packages.
+mkdir nested
+printf '[packages]\ntest-lib = "*"\n' >nested/mise.toml
+assert_contains "mise --cd nested pkg ls --task check" "conda:test-lib@1.0"
+assert_contains "mise --cd nested pkg why --task check test-lib" "Locked in"
+
+# A real task from another project cannot borrow this owner's trust.
+cp mise.dev.lock valid.lock
+awk '/^\[/ { copy = /task:sibling/ } copy { sub(/task:sibling/, "task:foreign"); print }' valid.lock >>mise.dev.lock
+assert_contains "cat mise.dev.lock" "task:foreign"
+assert_fail_contains "mise install --locked" "missing or stale"
+mv valid.lock mise.dev.lock
+mv mise.dev.lock target.lock
+ln -s target.lock mise.dev.lock
+assert_fail_contains "mise install --locked" "must be a regular file"

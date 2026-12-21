@@ -2787,6 +2787,26 @@
           "description": "Path of the netrc file to use instead of `~/.netrc` (`%USERPROFILE%\\_netrc` on Windows).",
           "type": "string"
         },
+        "nix": {
+          "type": "object",
+          "unevaluatedProperties": false,
+          "properties": {
+            "local_builds": {
+              "default": true,
+              "description": "Build Nix flake outputs and dev shell inputs that the signed cache lacks.",
+              "type": "boolean"
+            },
+            "prefer": {
+              "description": "Prefer the experimental Nix backend for registry tools that offer it on this platform.",
+              "type": "boolean"
+            },
+            "system_store": {
+              "default": false,
+              "description": "Use a /nix/store set up for you with `mise nix store setup` for flake commands, with no relocation.",
+              "type": "boolean"
+            }
+          }
+        },
         "no_env": {
           "description": "Do not load environment variables from config files.",
           "type": "boolean"
@@ -4519,6 +4539,9 @@
             "^cargo:": {
               "$ref": "#/$defs/tool_cargo"
             },
+            "^nix:": {
+              "$ref": "#/$defs/tool_nix"
+            },
             "^npm:": {
               "$ref": "#/$defs/tool_npm"
             },
@@ -4555,6 +4578,13 @@
             "^(core:dotnet|dotnet|dotnet-core)(\\[.*\\])?$": {
               "$ref": "#/$defs/tool_core_dotnet"
             }
+          }
+        },
+        "packages": {
+          "type": "object",
+          "description": "[experimental] native packages needed by this task, keyed by name or `provider:name` with provider-specific version requirements",
+          "additionalProperties": {
+            "type": "string"
           }
         },
         "enable_tools": {
@@ -6316,6 +6346,23 @@
         }
       }
     },
+    "tool_nix": {
+      "description": "[experimental] a tool installed from the Nix binary cache",
+      "oneOf": [
+        {
+          "description": "version of the tool to install",
+          "type": "string"
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/tool"
+            }
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "tool_npm": {
       "description": "a tool installed with the npm backend",
       "oneOf": [
@@ -7627,6 +7674,13 @@
       "additionalProperties": {
         "type": "string",
         "description": "url to plugin repository"
+      }
+    },
+    "packages": {
+      "type": "object",
+      "description": "[experimental] native packages for this project, keyed by name or `provider:name` with provider-specific version requirements",
+      "additionalProperties": {
+        "type": "string"
       }
     },
     "deps": {
@@ -12881,6 +12935,20 @@
             },
             {
               "$ref": "#/$defs/tool_cargo"
+            }
+          ]
+        },
+        "^nix:": {
+          "description": "[experimental] a tool installed from the Nix binary cache",
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/tool_nix"
+              }
+            },
+            {
+              "$ref": "#/$defs/tool_nix"
             }
           ]
         },

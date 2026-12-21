@@ -1,0 +1,647 @@
+use super::*;
+use base64::prelude::*;
+use ed25519_dalek::{Signer, SigningKey};
+use jdix_nix_build::Installable;
+use jdix_store::source::nar_from_files;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::process::Command;
+
+#[test]
+fn go_approvals_need_local_builds_and_one_reviewed_form() {
+    let none = GoApprovals::default();
+    none.validate(false).unwrap();
+    none.validate(true).unwrap();
+    let modules = GoApprovals {
+        public_go_module: vec!["example.org/demo@v1.0.0".into()],
+        public_go_sum: None,
+    };
+    modules.validate(true).unwrap();
+    let error = modules.validate(false).unwrap_err().to_string();
+    assert!(error.contains("require local builds"), "{error}");
+    let sum = GoApprovals {
+        public_go_module: Vec::new(),
+        public_go_sum: Some("ab".repeat(32)),
+    };
+    sum.validate(true).unwrap();
+    assert!(sum.validate(false).is_err());
+    for digest in ["ab".repeat(31), "zz".repeat(32), String::new()] {
+        let invalid = GoApprovals {
+            public_go_sum: Some(digest),
+            ..Default::default()
+        };
+        assert!(invalid.validate(true).is_err());
+    }
+    let both = GoApprovals {
+        public_go_sum: sum.public_go_sum.clone(),
+        ..modules
+    };
+    let error = both.validate(true).unwrap_err().to_string();
+    assert!(error.contains("cannot be combined"), "{error}");
+}
+
+#[test]
+fn snapshot_limit_excludes_only_the_root() -> Result<()> {
+    use jdix_store::source::{LargeSource, nar_hash};
+
+    let limit = jdix_nix_build::DevShellPlan::MAX_SNAPSHOT_ENTRIES;
+    let files: Vec<_> = (0..limit).map(|i| format!("dir/{i}")).collect();
+    // The nested directory counts as one entry.
+    for count in [limit - 1, limit] {
+        let nar = nar_from_files(
+            files[..count]
+                .iter()
+                .map(|name| (name.as_str(), b"".as_slice(), false)),
+        )?;
+        let source = LargeSource::verify(&nar, &nar_hash(&nar))?;
+        assert_eq!(source.entries().count(), count + 2);
+        assert_eq!(check_snapshot_size(&source).is_ok(), count < limit);
+    }
+    Ok(())
+}
+
+fn no_fetch(key: &str) -> io::Result<io::Empty> {
+    panic!("unexpected download of {key}")
+}
+
+fn nar_hash(nar: &[u8]) -> String {
+    let hash = Sha256::digest(nar);
+    let alphabet = b"0123456789abcdfghijklmnpqrsvwxyz";
+    let mut encoded = String::from("sha256:");
+    for digit in (0..52).rev() {
+        let mut value = 0;
+        for bit in (digit * 5..digit * 5 + 5).rev() {
+            let byte = hash.get(bit / 8).copied().unwrap_or(0);
+            value = (value << 1) | ((byte >> (bit % 8)) & 1);
+        }
+        encoded.push(alphabet[value as usize] as char);
+    }
+    encoded
+}
+
+fn sign(
+    files: &mut BTreeMap<String, Vec<u8>>,
+    key: &SigningKey,
+    path: &str,
+    nar: Vec<u8>,
+    reference: &str,
+) {
+    let hash = nar_hash(&nar);
+    let size = nar.len();
+    let signature = key.sign(format!("1;{path};{hash};{size};{reference}").as_bytes());
+    let sig = BASE64_STANDARD.encode(signature.to_bytes());
+    let url = format!("nar/{}.nar", &hash[7..]);
+    let name = reference.strip_prefix("/nix/store/").unwrap();
+    let info = format!(
+        "StorePath: {path}\nURL: {url}\nCompression: none\nFileHash: {hash}\nFileSize: {size}\nNarHash: {hash}\nNarSize: {size}\nReferences: {name}\nSig: fixture:{sig}\n"
+    );
+    files.insert(jdix_lib::narinfo_path(path).unwrap(), info.into_bytes());
+    files.insert(url, nar);
+}
+
+// Pack only the system Bash, its loader and shared libraries. The kernel
+// invokes the loader directly for this wrapper, so no /usr or /lib mount
+// or host Nix installation is needed inside the sandbox.
+fn bash(path: &str) -> Result<Vec<u8>> {
+    let wrapper = format!("#!{path}/ld {path}/bash\nexec {path}/ld {path}/bash \"$@\"\n");
+    let libs = Command::new("/usr/bin/ldd")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .arg("/bin/bash")
+        .output()?;
+    ensure!(libs.status.success(), "cannot inspect system Bash");
+    let mut files = BTreeMap::from([
+        ("bash", fs::read("/bin/bash")?),
+        ("bin/sh", wrapper.into_bytes()),
+    ]);
+    let lines = std::str::from_utf8(&libs.stdout)?;
+    for lib in lines.split_whitespace().filter(|s| s.starts_with('/')) {
+        let name = lib.rsplit('/').next().unwrap();
+        files.insert(
+            if name.starts_with("ld-") { "ld" } else { name },
+            fs::read(lib)?,
+        );
+    }
+    ensure!(files.contains_key("ld"), "expected glibc loader");
+    Ok(nar_from_files(
+        files
+            .iter()
+            .map(|(&name, data)| (name, data.as_slice(), true)),
+    )?)
+}
+
+#[test]
+fn signed_develop_runs_replays_offline_and_rejects_tampering() -> Result<()> {
+    if let Err(err) = check_sandbox() {
+        eprintln!("skipping development command because Bubblewrap is unavailable: {err}");
+        return Ok(());
+    }
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let checkout = root.join("project");
+    let cwd = checkout.join("sub dir");
+    fs::create_dir_all(&cwd)?;
+    fs::write(cwd.join("message"), "project data\n")?;
+    let system = super::super::system()?;
+    fs::write(
+        checkout.join("flake.nix"),
+        r#"{
+      outputs = { self }:
+        let
+          system = "SYSTEM";
+          boot = derivation { name = "boot"; inherit system; builder = "/never"; };
+          shell = "${boot}/bin/sh";
+          stdenv = derivation { name = "stdenv"; inherit system shell; builder = shell; };
+        in {
+          devShells.SYSTEM.default = derivation {
+            name = "dev"; inherit system stdenv; builder = shell;
+            LD_LIBRARY_PATH = boot;
+            shellHook = ''
+              [[ $READY == yes && $(<message) == 'project data' ]] || exit 80
+              [[ ! -e stop ]] || exit 81
+              if [[ -w . ]]; then
+                printf hooked > generated || exit 82
+              fi
+              export FROM_HOOK='two words; $(exit 88)'
+            '';
+          };
+        };
+    }"#
+        .replace("SYSTEM", system),
+    )?;
+    let flake_lock = r#"{"nodes":{"root":{}},"root":"root","version":7}"#;
+    fs::write(checkout.join("flake.lock"), flake_lock)?;
+    let project = Project::discover(&checkout, true, |_| Ok(()))?;
+    let snapshot = LocalFlake::snapshot(&checkout, |_| true)?;
+    let inputs = snapshot.fetch(no_fetch)?;
+    let resolved = snapshot.resolve_installable(&inputs, system, Installable::DevShell(None))?;
+    let closure = &resolved.closure;
+    let env = &closure.derivations[&closure.drv_path].json["env"];
+    let boot = env["LD_LIBRARY_PATH"].as_str().unwrap();
+    let stdenv = env["stdenv"].as_str().unwrap();
+    let key = SigningKey::from_bytes(&[42; 32]);
+    let client = Client::new(&format!(
+        "fixture:{}",
+        BASE64_STANDARD.encode(key.verifying_key().to_bytes())
+    ))?;
+    let mut files = BTreeMap::new();
+    sign(&mut files, &key, boot, bash(boot)?, boot);
+    let setup = nar_from_files([("setup", b"export READY=yes\n".as_slice(), false)])?;
+    sign(&mut files, &key, stdenv, setup, boot);
+
+    let cache = super::super::cache::Cache::new(root.join("inputs"))?;
+    let fetched =
+        super::super::fetches::locked(&cache, super::super::fetches::Mode::new(true, true));
+    let session = Session {
+        libraries: None,
+        resolved: &resolved,
+        fetched: &fetched,
+        go: None,
+        data: &root.join("data"),
+        project: &project,
+        snapshot: &snapshot,
+        root: &root,
+        cwd: &cwd,
+        options: DevelopOptions::default(),
+    };
+    let script = r#"
+[[ $READY == yes && ! -v shellHook && ! -v FROM_HOOK && $PWD == '/workspace/sub dir' && ! -w . ]]
+[[ $(<message) == 'project data' && $# == 4 && $1 == '--flag' && $2 == 'two words; $(exit 88)' && -z $3 ]]
+exit "$4"
+"#;
+    let mut argv = [
+        "/bin/sh",
+        "-ec",
+        script,
+        "bash",
+        "--flag",
+        "two words; $(exit 88)",
+        "",
+        "0",
+    ]
+    .map(str::to_owned);
+    assert!(session.run(&argv, &client, true, no_fetch).is_err());
+    let first = session.run(&argv, &client, false, |k| Ok(files[k].as_slice()))?;
+    assert!(first.success(), "{first}");
+    drop(files);
+    check_project_packages(&session, &client)?;
+    assert_eq!(fs::read_to_string(checkout.join("flake.lock"))?, flake_lock);
+    assert!(
+        session
+            .run(&argv, &Client::default(), true, no_fetch)
+            .is_err()
+    );
+    argv[7] = "23".into();
+    assert_eq!(
+        session.run(&argv, &client, true, no_fetch)?.code(),
+        Some(23)
+    );
+    // Reuse the same signed receipt. Hook consent belongs to this call only.
+    let hooked = Session {
+        options: DevelopOptions {
+            shell_hook: true,
+            ..Default::default()
+        },
+        ..session
+    };
+    let mut opted_in = argv.clone();
+    opted_in[2] = r#"[[ -n $shellHook && $FROM_HOOK == "$2" && $# == 4 && -z $3 ]]"#.into();
+    assert!(hooked.run(&opted_in, &client, true, no_fetch)?.success());
+    fs::write(cwd.join("stop"), "")?;
+    assert_eq!(hooked.run(&argv, &client, true, no_fetch)?.code(), Some(81));
+    assert_eq!(
+        session.run(&argv, &client, true, no_fetch)?.code(),
+        Some(23)
+    );
+    // The live checkout now has a stop file. Each snapshot must start
+    // from the original evaluated source and discard the command's edits.
+    let copy = Session {
+        options: DevelopOptions {
+            snapshot: true,
+            ..Default::default()
+        },
+        ..session
+    };
+    let copy_hooked = Session {
+        options: DevelopOptions {
+            snapshot: true,
+            shell_hook: true,
+            ..Default::default()
+        },
+        ..session
+    };
+    let mut writable = argv.clone();
+    writable[2] = r#"
+[[ $PWD == '/workspace/sub dir' && ! -e stop && ! -e generated && ! -v FROM_HOOK ]]
+[[ $(<message) == 'project data' && $2 == 'two words; $(exit 88)' && -z $3 ]]
+printf edited > message
+printf temporary > generated
+exit "$4"
+"#
+    .into();
+    assert_eq!(
+        copy.run(&writable, &client, true, no_fetch)?.code(),
+        Some(23)
+    );
+    opted_in[2] = r#"[[ $(<generated) == hooked && $FROM_HOOK == "$2" ]]"#.into();
+    assert!(
+        copy_hooked
+            .run(&opted_in, &client, true, no_fetch)?
+            .success()
+    );
+    assert_eq!(
+        copy.run(&writable, &client, true, no_fetch)?.code(),
+        Some(23)
+    );
+    assert_eq!(
+        session.run(&argv, &client, true, no_fetch)?.code(),
+        Some(23)
+    );
+    assert_eq!(fs::read_to_string(cwd.join("message"))?, "project data\n");
+    assert!(!cwd.join("generated").exists());
+    let missing = checkout.join("new");
+    fs::create_dir(&missing)?;
+    let excluded = Session {
+        cwd: &missing,
+        ..copy
+    };
+    let error = excluded
+        .run(&writable, &client, true, no_fetch)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("missing from the flake snapshot")
+    );
+    let limit = jdix_nix_build::DevShellPlan::MAX_SNAPSHOT_ENTRIES;
+    for i in 0..=limit {
+        fs::write(missing.join(i.to_string()), "")?;
+    }
+    let large = LocalFlake::snapshot(&checkout, |_| true)?;
+    let oversized = Session {
+        snapshot: &large,
+        ..copy_hooked
+    };
+    let error = oversized.run(&argv, &client, true, no_fetch).unwrap_err();
+    assert!(error.to_string().contains(&format!("at most {limit}")));
+    assert!(!fs::read_dir(root.join("runtime/store"))?.any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b".mise-running-")
+    }));
+    let file = root
+        .join("runtime/store")
+        .join(stdenv.strip_prefix("/nix/store/").unwrap())
+        .join("setup");
+    let mode = fs::metadata(&file)?.permissions();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+    fs::write(&file, "export READY=bad\n")?;
+    fs::set_permissions(&file, mode)?;
+    assert!(session.run(&argv, &client, true, no_fetch).is_err());
+    assert!(session.run(&argv, &client, false, no_fetch).is_err());
+    assert!(hooked.run(&argv, &client, true, no_fetch).is_err());
+    assert!(copy_hooked.run(&opted_in, &client, true, no_fetch).is_err());
+    crate::file::remove_all(root.join("runtime"))?;
+    Ok(())
+}
+
+fn check_project_packages(session: &Session<'_>, client: &Client) -> Result<()> {
+    use crate::config::config_file::{self, ConfigFile, mise_toml::MiseToml};
+    use crate::packages;
+    use crate::platform::Platform;
+    use confique::Layer;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let config = runtime.block_on(Config::get())?;
+    let _guard = crate::test::SettingsGuard::lock();
+    let mut settings = crate::config::settings::SettingsPartial::empty();
+    settings.experimental = Some(true);
+    Settings::reset(Some(settings));
+    let project = &session.project.root;
+    let path = project.join("mise.toml");
+    let view = |text: &str| -> Result<_> {
+        fs::write(&path, text)?;
+        config_file::trust(project)?;
+        let file: Arc<dyn ConfigFile> = Arc::new(MiseToml::from_str(text, &path)?);
+        Ok(config.with_config_files([(path.clone(), file)].into()))
+    };
+    let private = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let parent = private.path().canonicalize()?;
+    let mut env = crate::test::EnvVarGuard::new();
+    env.set("MISE_NIX_ROOT", &parent);
+    let (pin, sri, group_client) = packages::install_shell_group(&parent)?;
+    let libraries = |view: &Config| {
+        let root = NixRoot::for_project(project)?;
+        assert_eq!(root.path(), parent);
+        packages::develop_libraries(view, project, root.path(), &group_client)
+    };
+    let task = "[tasks.test]\npackages = { 'nix:task' = '*' }\nrun = 'exit 99'";
+    let task_only = view(task)?;
+    assert!(libraries(&task_only).is_err());
+    let active = view(&format!("[packages]\n'nix:demo' = 'edge'\n{task}"))?;
+    assert!(libraries(&active).is_err());
+
+    let source = parent.join("source.nar");
+    env.set("MISE_NIXPKGS_NAR", &source)
+        .set("MISE_NIXPKGS_NAR_HASH", &sri)
+        .set("LD_LIBRARY_PATH", "/ambient")
+        .set("PKG_CONFIG_PATH", "/ambient");
+    let mut lock = crate::lockfile::Lockfile::default();
+    let platform = Platform::current().to_key();
+    let lock_path = project.join("mise.lock");
+    let groups = lock
+        .native_packages_mut()
+        .entry(platform.clone())
+        .or_default();
+    groups.insert("task:test".into(), pin.clone());
+    lock.write(&lock_path)?;
+    assert!(libraries(&active).is_err());
+    lock.native_packages_mut()
+        .get_mut(&platform)
+        .unwrap()
+        .insert("project".into(), pin);
+    lock.write(&lock_path)?;
+    let prior = fs::read(&lock_path)?;
+    // Exercise the install planner against this exact declaration and pin.
+    // The signed fixture is warm. Remove the NAR before consuming the group.
+    let scope = packages::Scope::project(&active)?.unwrap();
+    let plan = runtime.block_on(packages::Plan::prepare(
+        &active,
+        vec![scope],
+        packages::Mode::Locked,
+    ))?;
+    assert!(!plan.pending_install()?);
+    runtime.block_on(plan.install())?;
+    fs::remove_file(&source)?;
+    let stale = view("[packages]\n'nix:demo' = 'other'")?;
+    assert!(libraries(&stale).is_err());
+    let active = view(&format!("[packages]\n'nix:demo' = 'edge'\n{task}"))?;
+    let group = libraries(&active)?;
+    let mixed = Session {
+        libraries: Some(&group),
+        ..*session
+    };
+    let script = r#"
+[[ ! -v FROM_HOOK && ! -v shellHook && $LD_LIBRARY_PATH != /ambient ]]
+[[ $(<"$PKG_CONFIG_PATH/demo.pc") == fixture ]]
+dev=${CMAKE_PREFIX_PATH%%:*}
+out=${CMAKE_PREFIX_PATH#*:}
+[[ $dev == /nix/store/* && $out == /nix/store/* ]]
+[[ -f $dev/include/zlib.h && -f $out/lib/libz.a && ! -w $dev && ! -e $1/task-secret ]]
+"#;
+    fs::write(parent.join("task-secret"), "hidden")?;
+    let mut argv = ["/bin/sh", "-ec", script, "sh", parent.to_str().unwrap()].map(str::to_owned);
+    assert!(mixed.run(&argv, client, true, no_fetch)?.success());
+    argv[2] = "[[ ! -v PKG_CONFIG_PATH && ! -v CMAKE_PREFIX_PATH ]]".into();
+    assert!(session.run(&argv, client, true, no_fetch)?.success());
+    assert_eq!(prior, fs::read(lock_path)?);
+    let prefix = fs::read_dir(&parent)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.join(".mise-package").is_file())
+        .unwrap();
+    assert!(fs::File::open(&prefix)?.try_lock().is_err());
+    drop(group);
+    fs::File::open(&prefix)?.try_lock()?;
+    fs::write(prefix.join("changed"), "tampered")?;
+    assert!(libraries(&active).is_err());
+    Ok(())
+}
+
+// A gomod2nix-style module the shell uses, with the reviewed fetcher's
+// script identities as plain strings. Nothing ever runs them.
+const GO_FLAKE: &str = r#"{
+  outputs = { self }:
+    let
+      system = "SYSTEM";
+      boot = derivation { name = "boot"; inherit system; builder = "/never"; };
+      shell = "${boot}/bin/sh";
+      stdenv = derivation { name = "stdenv"; inherit system shell; builder = shell; };
+      module = derivation {
+        inherit system;
+        name = "Lib_v1.2.3";
+        goPackagePath = "example.org/Lib";
+        version = "v1.2.3";
+        outputHash = "GO_SHA256";
+        outputHashMode = "recursive";
+        builder = "${boot}/bin/bash";
+        args = [ "-e" "/nix/store/44444444444444444444444444444444-source-stdenv.sh"
+                      "/nix/store/q76cvp13zqrwsa3mg29zxf3171f15w2s-fetch.sh" ];
+      };
+    in {
+      devShells.SYSTEM.default = derivation {
+        name = "dev"; inherit system stdenv module; builder = shell;
+        LD_LIBRARY_PATH = boot;
+      };
+    };
+}"#;
+const GO_MOD: &[u8] = b"module example.org/Lib\n";
+static GO_DOWNLOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn go_module_zip(url: &str) -> io::Result<Vec<u8>> {
+    use std::io::Write;
+    assert_eq!(
+        url,
+        "https://proxy.golang.org/example.org/!lib/@v/v1.2.3.zip"
+    );
+    GO_DOWNLOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    zip.start_file(
+        "example.org/Lib@v1.2.3/go.mod",
+        zip::write::SimpleFileOptions::default(),
+    )?;
+    zip.write_all(GO_MOD)?;
+    Ok(zip.finish()?.into_inner())
+}
+
+#[test]
+fn local_shell_downloads_an_approved_go_module_and_replays_offline() -> Result<()> {
+    if let Err(err) = check_sandbox() {
+        eprintln!("skipping development command because Bubblewrap is unavailable: {err}");
+        return Ok(());
+    }
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let checkout = root.join("project");
+    fs::create_dir_all(&checkout)?;
+    let system = super::super::system()?;
+    let nar = nar_from_files([("go.mod", GO_MOD, false)])?;
+    fs::write(
+        checkout.join("flake.nix"),
+        GO_FLAKE
+            .replace("SYSTEM", system)
+            .replace("GO_SHA256", &jdix_store::source::nar_hash(&nar)),
+    )?;
+    fs::write(
+        checkout.join("flake.lock"),
+        r#"{"nodes":{"root":{}},"root":"root","version":7}"#,
+    )?;
+    let project = Project::discover(&checkout, true, |_| Ok(()))?;
+    let snapshot = LocalFlake::snapshot(&checkout, |_| true)?;
+    let inputs = snapshot.fetch(no_fetch)?;
+    let mut resolved =
+        snapshot.resolve_installable(&inputs, system, Installable::DevShell(None))?;
+    // Declare the fetcher's scripts as sources, as the evaluated gomod2nix
+    // derivation does. Plain string literals carry no Nix context.
+    for module in resolved
+        .closure
+        .derivations
+        .values_mut()
+        .filter(|d| d.json["name"] == "Lib_v1.2.3")
+    {
+        let scripts: Vec<_> = module.json["args"].as_array().unwrap()[1..]
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .unwrap()
+                    .strip_prefix("/nix/store/")
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        module.json["inputs"]["srcs"] = serde_json::json!(scripts);
+    }
+    let closure = &resolved.closure;
+    let env = &closure.derivations[&closure.drv_path].json["env"];
+    let boot = env["LD_LIBRARY_PATH"].as_str().unwrap();
+    let stdenv = env["stdenv"].as_str().unwrap();
+    let key = SigningKey::from_bytes(&[42; 32]);
+    let client = Client::new(&format!(
+        "fixture:{}",
+        BASE64_STANDARD.encode(key.verifying_key().to_bytes())
+    ))?;
+    // The signed cache has everything but the module.
+    let mut files = BTreeMap::new();
+    sign(&mut files, &key, boot, bash(boot)?, boot);
+    let setup = nar_from_files([("setup", b"export READY=yes\n".as_slice(), false)])?;
+    sign(&mut files, &key, stdenv, setup, boot);
+    let cache = |k: &str| -> io::Result<&[u8]> {
+        files
+            .get(k)
+            .map(Vec::as_slice)
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
+    };
+
+    // Local pins live outside the project and the Nix root.
+    let pins = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let data = pins.path().canonicalize()?;
+    let input_cache = super::super::cache::Cache::new(root.join("inputs"))?;
+    let fetched =
+        super::super::fetches::locked(&input_cache, super::super::fetches::Mode::new(true, true));
+    let mut approved = go::Approvals::new(&["example.org/Lib@v1.2.3".into()], None)?.unwrap();
+    approved.fixture = Some(go_module_zip);
+    let mut revoked = go::Approvals::new(&["example.org/Lib@v1.2.4".into()], None)?.unwrap();
+    revoked.fixture = Some(go_module_zip);
+    let unapproved = Session {
+        libraries: None,
+        resolved: &resolved,
+        fetched: &fetched,
+        go: None,
+        data: &data,
+        project: &project,
+        snapshot: &snapshot,
+        root: &root,
+        cwd: &checkout,
+        options: DevelopOptions {
+            build_local: true,
+            ..Default::default()
+        },
+    };
+    let session = Session {
+        go: Some(&approved),
+        ..unapproved
+    };
+    let argv = [
+        "/bin/sh",
+        "-ec",
+        r#"[[ $READY == yes && $(<"$module/go.mod") == 'module example.org/Lib' ]]"#,
+    ]
+    .map(str::to_owned);
+
+    // Without an approval the module is neither planned nor requested.
+    let error = unapproved.run(&argv, &client, false, cache).unwrap_err();
+    assert!(
+        format!("{error:?}").contains("requires host approval"),
+        "{error:?}"
+    );
+    let wrong = Session {
+        go: Some(&revoked),
+        ..unapproved
+    };
+    assert!(wrong.run(&argv, &client, false, cache).is_err());
+    assert_eq!(GO_DOWNLOADS.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Approved: download the module once, then run in the shell.
+    assert!(session.run(&argv, &client, false, cache)?.success());
+    assert_eq!(GO_DOWNLOADS.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // Offline replay with the same approval needs no transport at all.
+    assert!(session.run(&argv, &client, true, no_fetch)?.success());
+    // Online, the pinned build is restored under the same approval
+    // without asking the signed cache again.
+    let unasked = |k: &str| -> io::Result<&[u8]> {
+        Err(io::Error::other(format!("asked the signed cache for {k}")))
+    };
+    assert!(session.run(&argv, &client, false, unasked)?.success());
+    // Offline without it, or with another one, fails closed.
+    for other in [&unapproved, &wrong] {
+        let error = other.run(&argv, &client, true, no_fetch).unwrap_err();
+        assert!(format!("{error:?}").contains("offline"), "{error:?}");
+    }
+    assert_eq!(GO_DOWNLOADS.load(std::sync::atomic::Ordering::SeqCst), 1);
+    Ok(())
+}

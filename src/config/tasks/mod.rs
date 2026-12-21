@@ -1,3 +1,4 @@
+use super::CachedTasks;
 use super::settings::{Settings, SettingsExt};
 use crate::config::config_file::ConfigFile;
 use crate::config::config_file::mise_toml::Tasks;
@@ -52,7 +53,80 @@ pub(super) mod includes;
 mod merge;
 pub(super) mod trust;
 
+#[derive(Debug, thiserror::Error)]
+#[error("failed to load tasks after discovering task package requirements")]
+pub(crate) struct TaskPackagesDiscovered;
+
 impl Config {
+    /// Apply only declaration layers to inline tasks of this lockfile's writers.
+    /// Full task discovery would load includes and render unrelated templates.
+    pub(crate) fn inline_task_tools_for_lock(
+        &self,
+        writers: &[PathBuf],
+    ) -> Vec<(String, crate::task::TaskToolValue)> {
+        let definitions = std::cell::LazyCell::new(|| {
+            let graph = find_monorepo_config(&self.config_files)
+                .filter(|config| !config.task_defaults.is_empty())
+                .and_then(|_| self.workspace_project_graph_for_task_loading().ok());
+            collect_task_definitions(&self.config_files, graph.as_deref())
+        });
+        // Writers arrive lowest precedence first. Use the same command and
+        // metadata overlay rules as discovery, separately for each project.
+        let mut roots = BTreeMap::<_, Vec<Task>>::new();
+        for file in writers
+            .iter()
+            .rev()
+            .filter_map(|path| self.config_files.get(path))
+        {
+            let root = file.config_root();
+            // A conf.d folder has its own root for templates and defaults,
+            // but its tasks compete with the enclosing project's commands.
+            let project = config_file::config_root::project_by_name(file.get_path());
+            for task in file.tasks() {
+                let mut task = task.clone();
+                task.config_root.get_or_insert_with(|| root.clone());
+                // A missing named template must not hide the task's own tools.
+                let _ = definitions::apply_named_template(&mut task, &definitions);
+                definitions::apply_workspace_task_default(&mut task, &definitions);
+                roots.entry(project.clone()).or_default().push(task);
+            }
+        }
+        roots
+            .into_values()
+            .flat_map(|tasks| merge_file_and_config_tasks(Vec::new(), tasks))
+            .flat_map(|task| task.tools)
+            .collect()
+    }
+
+    /// An install merge cannot distinguish obsolete selectors from live file
+    /// task selectors on a shared row. Inspect literal declarations and default
+    /// directory names only. Never expand includes or read script bodies.
+    pub(crate) fn may_have_file_tasks_for_lock(&self, writers: &[PathBuf]) -> bool {
+        let defaults = default_task_includes();
+        writers.is_empty()
+            || writers.iter().any(|path| {
+                let Some(file) = self.config_files.get(path) else {
+                    return true;
+                };
+                let root = file.config_root();
+                let global = is_global_config(path);
+                // Includes can cascade from an ancestor writing a different lock.
+                // Global task includes never supply project tasks.
+                self.config_files.values().any(|source| {
+                    source
+                        .task_config()
+                        .includes
+                        .as_ref()
+                        .is_some_and(|paths| !paths.is_empty())
+                        && global == is_global_config(source.get_path())
+                        && (global || root.starts_with(source.config_root()))
+                }) || defaults
+                    .iter()
+                    .any(|dir| root.join(dir).try_exists().unwrap_or(true))
+                    || (global && dirs::CONFIG.join("tasks").try_exists().unwrap_or(true))
+            })
+    }
+
     pub async fn tasks(&self) -> Result<Arc<BTreeMap<String, Task>>> {
         self.tasks_with_context(None).await
     }
@@ -75,20 +149,51 @@ impl Config {
 
         // Check if already cached
         if let Some(cached) = self.tasks_cache.get(&cache_key) {
-            return Ok(cached.value().clone());
+            return Ok(cached.visible.clone());
         }
 
         // Not cached, load tasks
         let tasks = measure!("config::load_all_tasks_with_context", {
-            self.load_all_tasks_with_context(expanded_ctx.as_ref())
+            self.load_all_tasks_with_context(Config::get().await?, expanded_ctx.as_ref(), false)
                 .await?
         });
-        let tasks_arc = Arc::new(tasks);
+        let visible = tasks.visible.clone();
+        self.tasks_cache.insert(cache_key, Arc::new(tasks));
+        Ok(visible)
+    }
 
-        // Insert into cache
-        self.tasks_cache.insert(cache_key, tasks_arc.clone());
+    /// Snapshot the completed task maps without holding a cache guard across trust checks.
+    pub(crate) fn loaded_task_maps(&self, include_shared: bool) -> Vec<Arc<CachedTasks>> {
+        self.tasks_cache
+            .iter()
+            .filter(|entry| include_shared || !entry.key().shared_only)
+            .map(|entry| entry.value().clone())
+            .collect()
+    }
 
-        Ok(tasks_arc)
+    /// A remote include cannot vouch for its cache file. The trusted config
+    /// must name the immutable source literally, and the local template must
+    /// supply the entire package declaration without remote overrides.
+    pub(crate) fn pins_included_task_packages(
+        &self,
+        task: &Task,
+        declaring_config: &Path,
+        overlay: &Path,
+    ) -> bool {
+        let (Some(source), Some(name)) = (&task.remote_include, &task.extends) else {
+            return false;
+        };
+        super::remote_include::is_pinned(source)
+            && self
+                .config_files
+                .get(declaring_config)
+                .and_then(|cf| cf.task_config().includes.as_ref())
+                .is_some_and(|includes| includes.contains(source))
+            && self.config_files.get(overlay).is_some_and(|cf| {
+                cf.task_templates()
+                    .get(name)
+                    .is_some_and(|template| template.packages == task.packages)
+            })
     }
 
     pub(crate) async fn reload_tasks_with_context(
@@ -139,18 +244,73 @@ impl Config {
         Ok(map)
     }
 
+    fn shared_task_config(&self) -> Arc<Config> {
+        let mut files = self.config_files.clone();
+        files.retain(|path, _| !crate::lockfile::is_local_config(path));
+        self.with_config_files(files)
+    }
+
+    /// Reload a shared task whose effective packages use a local overlay.
+    /// Task discovery reads from disk, so use the proposed config directly.
+    pub async fn shared_package_task(&self, task: &Task) -> Result<Option<Task>> {
+        if task.package_overlay_path.is_none()
+            || crate::lockfile::is_local_config(&task.config_source)
+        {
+            return Ok(None);
+        }
+        let shared = self.shared_task_config();
+        let root = shared
+            .config_files
+            .get(&task.config_source)
+            .ok_or_else(|| eyre::eyre!("missing shared config for task {}", task.name))?
+            .config_root();
+        let tasks =
+            load_tasks_in_dir_inner(&shared, &root, &shared.config_files, DirectoryView::Shared)
+                .await?;
+        Ok(tasks
+            .into_iter()
+            .find(|t| t.name == task.name && t.config_source == task.config_source))
+    }
+
+    /// Resolve an individual task in the proposal without environment
+    /// overlays, using the same filtered view as a project package edit.
+    pub(crate) async fn base_package_tasks_in_dir(
+        self: &Arc<Self>,
+        dir: &Path,
+    ) -> Result<Vec<Task>> {
+        load_tasks_in_dir_inner(self, dir, &self.config_files, DirectoryView::BaseEdit).await
+    }
+
+    pub(crate) async fn package_edit_tasks(
+        &self,
+        ctx: &crate::task::TaskLoadContext,
+    ) -> Result<Arc<BTreeMap<String, Task>>> {
+        let config = self.with_config_files(self.config_files.clone());
+        Ok(self
+            .load_all_tasks_with_context(config, Some(ctx), true)
+            .await?
+            .visible)
+    }
+
     async fn load_all_tasks_with_context(
         &self,
+        mut config: Arc<Config>,
         ctx: Option<&crate::task::TaskLoadContext>,
-    ) -> Result<BTreeMap<String, Task>> {
-        let config = Config::get().await?;
+        base_edit: bool,
+    ) -> Result<CachedTasks> {
+        // Filtering tasks after the name map is built would lose any shared
+        // definition shadowed by a local task or template of the same name.
+        let shared_only = ctx.is_some_and(|ctx| ctx.shared_only);
+        if shared_only {
+            config = config.shared_task_config();
+        }
         time!("load_all_tasks");
 
         let workspace_graph = config
             .monorepo_root()
             .is_some()
             .then(|| config.workspace_project_graph_for_task_loading());
-        let task_definitions = collect_task_definitions(
+        let mut task_definitions = collect_task_definitions(
             &config.config_files,
             workspace_graph
                 .as_ref()
@@ -158,13 +318,25 @@ impl Config {
                 .map(Arc::as_ref),
         );
 
+        task_definitions.shared_only = shared_only;
+        task_definitions.base_edit = base_edit;
+
         // Highest precedence first; the reversed collect lets the last insert win.
         let globals = ctx.map(|c| c.globals).unwrap_or_default();
         // Loaded tasks are cached and shared, so they load alike for every command, also one
         // that runs no command of its own (`mise tasks plan`).
         let loading = load_scoped_tasks(&config, ctx, &task_definitions);
-        let mut tasks: BTreeMap<String, Task> = Box::pin(crate::tera::with_exec(loading))
-            .await?
+        let mut tasks = BTreeMap::new();
+        let mut shadowed_package_tasks = Vec::new();
+        for task in Box::pin(crate::tera::with_exec(loading))
+            .await
+            .map_err(|err| {
+                if task_definitions.saw_task_packages.load(Ordering::Relaxed) {
+                    err.wrap_err(TaskPackagesDiscovered)
+                } else {
+                    err
+                }
+            })?
             .into_iter()
             .filter(|t| globals.allows(t.global))
             .rev()
@@ -175,8 +347,15 @@ impl Config {
                     display_path(&t.config_source)
                 )
             })
-            .map(|t| (t.name.clone(), t))
-            .collect();
+        {
+            if let Some(previous) = tasks.insert(task.name.clone(), task)
+                && !previous.packages.is_empty()
+                && previous.package_overlay_path.is_some()
+                && !previous.global
+            {
+                shadowed_package_tasks.push(previous);
+            }
+        }
         let settings = Settings::get();
         if !settings.task.auto_infer.is_empty() && globals.allows(false) {
             let inferred_tasks = match workspace_graph.as_ref() {
@@ -330,7 +509,10 @@ impl Config {
             task.display_name = task.display_name(&all_tasks);
         }
         time!("load_all_tasks {count}", count = tasks.len(),);
-        Ok(tasks)
+        Ok(CachedTasks {
+            visible: Arc::new(tasks),
+            shadowed_package_tasks,
+        })
     }
 }
 
@@ -365,11 +547,10 @@ async fn inferred_workspace_tasks(
         })
         .map(|project| (project, monorepo_root.join(&project.root)))
         .collect::<Vec<_>>();
-    let project_cfs =
-        futures_util::future::join_all(projects.iter().map(|(_, project_root)| {
-            inferred_project_config(config, &monorepo_root, project_root)
-        }))
-        .await;
+    let project_cfs = futures_util::future::join_all(projects.iter().map(|(_, project_root)| {
+        inferred_project_config(config, &monorepo_root, project_root, task_definitions)
+    }))
+    .await;
 
     for ((project, project_root), project_cf) in projects.into_iter().zip(project_cfs) {
         let path_scope = monorepo_scope(&monorepo_root, &project_root);
@@ -472,14 +653,15 @@ async fn inferred_project_config(
     config: &Config,
     monorepo_root: &Path,
     project_root: &Path,
+    definitions: &TaskDefinitions,
 ) -> Option<Arc<dyn ConfigFile>> {
     let path = project_root
         .ancestors()
         .take_while(|dir| file::path_starts_with_resolved(dir, monorepo_root))
         .find_map(|dir| {
-            config_paths_in_dir(dir)
-                .into_iter()
-                .find(|path| !config_path_is_ignored(path, false))
+            config_paths_in_dir(dir).into_iter().find(|path| {
+                definitions.includes_config(path) && !config_path_is_ignored(path, false)
+            })
         })?;
     let cf = match config.config_files.get(&path) {
         Some(cf) => cf.clone(),
@@ -573,8 +755,9 @@ async fn load_local_tasks_with_context(
                 let monorepo_root = monorepo_root.clone();
                 let templates = templates.clone();
                 async move {
-                    let exact_config_paths = config_paths_in_dir(&subdir);
-                    let found_config = !exact_config_paths.is_empty();
+                    let found_config = config_paths_in_dir(&subdir)
+                        .iter()
+                        .any(|path| templates.includes_config(path));
                     let mut seen_config_paths = std::collections::HashSet::new();
                     let mut hierarchy_configs = config
                         .config_files
@@ -602,7 +785,7 @@ async fn load_local_tasks_with_context(
                             // an ignored subproject is left out, as config discovery leaves it
                             // out. This runs first so an ignored link does not mark its target as
                             // seen and hide the config of the project it points into.
-                            if config_path_is_ignored(&config_path, false) {
+                            if !templates.includes_config(&config_path) || config_path_is_ignored(&config_path, false) {
                                 continue;
                             }
                             if !seen_config_paths.insert(file::desymlink_path(&config_path)) {
@@ -707,18 +890,14 @@ fn with_project_templates(
         }
     }
     let mut definitions = base.clone();
-    definitions
-        .templates
-        .extend(collect_task_definitions(&ordered, None).templates);
+    definitions.extend_templates(collect_task_definitions(&ordered, None));
     // Global override files outrank all project config, so they keep the final say.
     let overrides = loaded_configs
         .iter()
         .filter(|(path, _)| is_override_config(path))
         .map(|(path, cf)| (path.clone(), cf.clone()))
         .collect::<ConfigMap>();
-    definitions
-        .templates
-        .extend(collect_task_definitions(&overrides, None).templates);
+    definitions.extend_templates(collect_task_definitions(&overrides, None));
     definitions
 }
 
@@ -865,6 +1044,9 @@ async fn load_config_tasks(
             t.cf = Some(monorepo_cf.clone());
         }
         // Resolve template if the task extends one
+        if templates.skip_filtered_task(&t) {
+            continue;
+        }
         resolve_task_template(&mut t, templates)?;
         let task_config = if task_has_command(&t) {
             task_config
@@ -906,17 +1088,34 @@ pub async fn load_tasks_in_dir(
     dir: &Path,
     config_files: &ConfigMap,
 ) -> Result<Vec<Task>> {
+    load_tasks_in_dir_inner(config, dir, config_files, DirectoryView::Active).await
+}
+
+enum DirectoryView {
+    Active,
+    Shared,
+    BaseEdit,
+}
+
+async fn load_tasks_in_dir_inner(
+    config: &Arc<Config>,
+    dir: &Path,
+    config_files: &ConfigMap,
+    view: DirectoryView,
+) -> Result<Vec<Task>> {
     let workspace_graph = config
         .monorepo_root()
         .is_some()
         .then(|| config.workspace_project_graph_for_task_loading());
-    let definitions = collect_task_definitions(
+    let mut definitions = collect_task_definitions(
         config_files,
         workspace_graph
             .as_ref()
             .and_then(|graph| graph.as_ref().ok())
             .map(Arc::as_ref),
     );
+    definitions.shared_only = matches!(view, DirectoryView::Shared);
+    definitions.base_edit = matches!(view, DirectoryView::BaseEdit);
     load_tasks_in_dir_with_definitions(config, dir, config_files, &definitions).await
 }
 
@@ -1132,7 +1331,9 @@ async fn load_tasks_from_configs_and_folders(
         } else {
             folder_cascaded_task_config.as_ref()
         };
-        let sources = load_task_sources_from_configs(
+        // A nested task can reload its dependencies on the scheduler's
+        // worker stack. Keep the source loader out of each enclosing future.
+        let sources = Box::pin(load_task_sources_from_configs(
             config,
             &root,
             configs,
@@ -1144,7 +1345,7 @@ async fn load_tasks_from_configs_and_folders(
                 // `dir` is the first root, so only it takes these.
                 default_includes: default_includes.take(),
             },
-        )
+        ))
         .await?;
         let global_precedence = |task: &Task| {
             precedences
@@ -1284,6 +1485,7 @@ fn resolve_task_include_plan(
     let require_local_task_include_trust = require_task_include_trust
         || (!is_global && Settings::try_get().is_ok_and(|settings| settings.paranoid.config()));
     let (excludes, excludes_root) = first_task_config_list(configs, |cf| entries.excludes(cf))?
+        .map(|(excludes, cf)| (excludes, cf.config_root()))
         .or_else(|| {
             cascaded_task_config.and_then(|tc| {
                 tc.task_config
@@ -1452,6 +1654,14 @@ async fn load_task_sources_from_configs(
                 .collect()
         };
         let remote = is_remote_task_include(include).then(|| include.clone());
+        // For a cascaded list precedence is below every config at this root.
+        // Its original config, not the task's lock owner, supplied the pin.
+        let remote_config = remote.as_ref().and_then(|_| {
+            configs
+                .get(include_config_precedence)
+                .map(|cf| cf.get_path())
+                .or_else(|| cascaded_task_config?.includes_source.as_deref())
+        });
         let require_trust = if remote.is_some() {
             require_task_include_trust
         } else {
@@ -1477,6 +1687,7 @@ async fn load_task_sources_from_configs(
             .await?;
             for task in &mut loaded {
                 task.remote_include = remote.clone();
+                task.remote_include_config = remote_config.map(Path::to_owned);
                 // Both task kinds are reachable only because some config's
                 // `task_config.includes` named this path, so both answer to that
                 // config's precedence when an inline block claims their name.
@@ -1524,6 +1735,7 @@ async fn load_task_file(
     {
         crate::secrets::check_toml_locations(crate::secrets::TomlShape::TaskInclude, &table, path)?;
     }
+    let declaration_hash = blake3::hash(raw.as_bytes());
     let mut tasks = toml::from_str::<Tasks>(&raw)
         .map_err(|err| {
             config_file::diagnostic::hide_linked_source_below(err, &raw, path, config_root)
@@ -1536,6 +1748,7 @@ async fn load_task_file(
         task.config_source = path.to_path_buf();
         task.config_root = Some(config_root.to_path_buf());
         task.is_toml_include = true;
+        task.declaration_hash = Some(declaration_hash);
         task.global = global;
         if let Some(monorepo_cf) = monorepo_cf {
             task.cf = Some(monorepo_cf.clone());
@@ -1544,6 +1757,9 @@ async fn load_task_file(
     let mut out = vec![];
     for (_, mut task) in tasks {
         let config_root = config_root.to_path_buf();
+        if templates.skip_filtered_task(&task) {
+            continue;
+        }
         resolve_task_template(&mut task, templates)?;
         let cache_key = rendered_task_cache_key(&task);
         if let Some(cached) = rendered_file_tasks

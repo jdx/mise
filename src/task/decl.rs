@@ -3,9 +3,12 @@
 
 use super::Task;
 use super::task_env::literal_directive_values;
+use crate::config::{Config, ConfigMap};
+use crate::lockfile;
 use indexmap::IndexMap;
 use mise_config::task::{Silent, TaskDecl};
 use std::fmt::Debug;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Boolean fields present in a structured TOML task definition.
@@ -23,6 +26,116 @@ pub(crate) struct TaskTomlBoolPresence {
 }
 
 impl Task {
+    pub fn is_toml_include(&self) -> bool {
+        self.is_toml_include
+    }
+
+    /// Only a standalone task in a local project's include has a single
+    /// package table that can be edited without rewriting inherited values.
+    pub fn package_include_root(&self, config: &Config) -> Option<&Path> {
+        if !self.is_toml_include
+            || self.global
+            || self.remote_include.is_some()
+            || !self.additional_config_sources.is_empty()
+            || self.extends.is_some()
+            || self.package_overlay_path.is_some()
+            || self.package_lock_config_path(config).is_none()
+            || config.config_files.contains_key(&self.config_source)
+        {
+            return None;
+        }
+        self.config_root.as_deref()
+    }
+
+    /// Match the task tool resolver's config, including a monorepo script's
+    /// stored config. Only look for a config at the root when it has none.
+    pub fn tool_lock_config_path(
+        &self,
+        config: &Config,
+        files: &ConfigMap,
+        config_paths: &[PathBuf],
+    ) -> Option<PathBuf> {
+        let include = |path: &Path| config_paths.iter().any(|p| p == path);
+        if let Some(cf) = self.cf(config) {
+            let path = cf.get_path();
+            return include(path).then(|| path.to_path_buf());
+        }
+        self.lock_config_at_root(config, files, include)
+    }
+
+    /// Scripts, includes and inferred tasks use the declaring project's base
+    /// config, even when a local config was used to render them.
+    pub(crate) fn package_lock_config_path(&self, config: &Config) -> Option<PathBuf> {
+        if let Some(owner) = &self.remote_package_owner {
+            return Some(owner.clone());
+        }
+        let owner = self.package_lock_owner(config)?;
+        // An ancestor's template can select a local lock, but the task
+        // still belongs to its own project in a shared monorepo lockfile.
+        if let Some(local) = &self.package_overlay_path
+            && !lockfile::is_local_config(&owner)
+        {
+            let name = crate::packages::inherited_local_name(&owner, local);
+            return Some(owner.with_file_name(name).with_extension("toml"));
+        }
+        Some(owner)
+    }
+
+    pub(crate) fn package_lock_owner(&self, config: &Config) -> Option<PathBuf> {
+        if !self.is_file_task()
+            && !self.is_toml_include
+            && self.package_root.is_none()
+            && let Some(cf) = self.cf(config)
+        {
+            Some(cf.get_path().to_path_buf())
+        } else {
+            self.lock_config_at_root(config, &config.config_files, |path| {
+                !lockfile::is_local_config(path)
+            })
+            .or_else(|| self.config_root.as_ref().map(|root| root.join("mise.toml")))
+        }
+    }
+
+    fn lock_config_at_root(
+        &self,
+        config: &Config,
+        effective_config_files: &ConfigMap,
+        include: impl Fn(&Path) -> bool,
+    ) -> Option<PathBuf> {
+        let config_root = self.config_root.as_ref()?;
+        effective_config_files
+            .iter()
+            .filter(|(path, cf)| {
+                include(path)
+                    && cf.source().is_mise_toml()
+                    && cf
+                        .project_root()
+                        .unwrap_or_else(|| cf.config_root())
+                        .as_path()
+                        == config_root
+            })
+            .max_by_key(|(path, _)| {
+                let (lockfile_path, _) = lockfile::lockfile_path_for_config(
+                    path,
+                    config.monorepo_lockfile_root().as_deref(),
+                );
+                let is_base = lockfile_path
+                    .file_name()
+                    .is_some_and(|name| name == "mise.lock");
+                (is_base, path.components().count())
+            })
+            .map(|(path, _)| path.clone())
+    }
+
+    // A local requirement can change the provider of an inherited package.
+    // Keep duplicates within a single scope visible to the resolver.
+    pub(super) fn merge_packages(&mut self, local: IndexMap<String, String>) {
+        use crate::packages::same_declaration;
+        self.packages
+            .retain(|key, _| !local.keys().any(|name| same_declaration(name, key)));
+        self.packages.extend(local);
+    }
+
     /// Overlay metadata from a `[tasks.<name>]` TOML block onto this task.
     ///
     /// Used when a file task (auto-discovered executable script) and a TOML
@@ -222,6 +335,27 @@ impl Task {
         for (k, v) in other.tools {
             self.tools.insert(k, v);
         }
+        if other.packages.len() > other.default_package_count {
+            if let Some(env) = lockfile::extract_env_from_config_path(&other.config_source)
+                .or(other.package_environment)
+            {
+                self.package_environment = Some(env);
+            }
+            if lockfile::is_local_config(&other.config_source) {
+                self.package_overlay_path = Some(other.config_source.clone());
+            } else if other.package_overlay_path.is_some() {
+                self.package_overlay_path = other.package_overlay_path;
+            }
+        }
+        // Both sides already inherited workspace defaults. A metadata-only
+        // overlay must not reapply them on top of explicit script requirements.
+        self.merge_packages(
+            other
+                .packages
+                .into_iter()
+                .skip(other.default_package_count)
+                .collect(),
+        );
         if other.enable_tools.is_some() {
             self.enable_tools = other.enable_tools;
         }
@@ -306,6 +440,7 @@ impl Task {
             silent: decl.silent.unwrap_or_default(),
             output: decl.output,
             tools: decl.tools,
+            packages: decl.packages,
             enable_tools: decl.enable_tools,
             matrix: decl.matrix,
             usage: decl.usage,

@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+detect_platform
+if [[ $MISE_PLATFORM != linux-x64 && $MISE_PLATFORM != macos-arm64 ]]; then
+  exit 0
+fi
+
+export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1 MISE_OFFLINE=1
+# shellcheck source=e2e/fixtures/nixpkgs.sh
+source "$ROOT/e2e/fixtures/nixpkgs.sh"
+# The sandbox name plus /home/.mpkg exceeds the native budget on macOS.
+MISE_NIX_ROOT=$(dirname "$HOME")/n
+export MISE_NIX_ROOT
+cat >mise.toml <<'TOML'
+[tools]
+"nix:sample" = "latest"
+TOML
+
+# Automatic mode may evaluate the verified local source on first use,
+# without creating index state. An orphaned lock is a different case.
+mkdir -m 700 clean
+cold="env -u MISE_NIX_INDEX MISE_STATE_DIR=$PWD/clean"
+assert "$cold mise ls-remote nix:sample" "2.3"
+assert_succeed "test ! -e clean/nix-index.initialized"
+assert_succeed "test ! -e clean/nix-index.lock"
+assert_fail_contains "$cold MISE_NIXPKGS_NAR_HASH=bogus mise ls-remote nix:sample" "invalid pinned nixpkgs source"
+touch clean/nix-index.lock
+chmod 600 clean/nix-index.lock
+assert_fail_contains "$cold mise ls-remote nix:sample" "hosted Nix index"
+
+# An explicit hosted request still requires a trusted index.
+export MISE_NIX_INDEX=hosted
+assert_fail_contains "mise ls-remote nix:sample" "hosted Nix index"
+export MISE_NIX_INDEX=nixpkgs
+assert "mise ls-remote nix:sample" "2.3"
+assert_fail_contains "env -u MISE_NIXPKGS_NAR_HASH mise latest nix:sample" "MISE_NIXPKGS_NAR_HASH"
+assert_succeed "mise lock --platform linux-x64,macos-arm64"
+assert_contains "cat mise.lock" "nixpkgs-v1-sha256:"
+assert_not_contains "cat mise.lock" "$PWD"
+cp mise.lock saved.lock
+
+# Replay must choose the recorded source before touching the hosted index.
+unset MISE_NIX_INDEX
+assert_succeed "mise lock --check"
+assert_succeed "mise install --locked --dry-run"
+assert_succeed "test ! -e '$MISE_STATE_DIR/nix-index.initialized'"
+assert_fail_contains "MISE_NIX_INDEX=embedded mise install --locked --dry-run" "MISE_NIX_INDEX"
+sed 's/nixpkgs-v1-sha256:[a-f0-9]*/nixpkgs-v1-sha256:0000000000000000000000000000000000000000000000000000000000000000/g' saved.lock >mise.lock
+assert_fail_contains "mise install --locked --dry-run" "Nix record"
+cp saved.lock mise.lock
+printf x >>source.nar
+assert_fail_contains "mise install --locked --dry-run" "invalid pinned nixpkgs source"
+
+# Simulate a completed slot. A receipt is no substitute for checking the
+# supplied origin. No archive is needed to accept the unchanged receipt.
+export MISE_INSTALLS_DIR="$HOME/slots"
+slot="$MISE_INSTALLS_DIR/nix-sample/2.3"
+mkdir -p "$slot/bin" "$slot/.mise-nix"
+nix_fixture_receipt saved.lock >"$slot/.mise-nix-record"
+assert_succeed "mise install --locked --dry-run"
+sed 's|^nix_record = |url = "https://other.invalid/nixpkgs"\
+nix_record = |' saved.lock >mise.lock
+assert_fail_contains "mise install --locked --dry-run" "pinned nixpkgs revision or origin"
