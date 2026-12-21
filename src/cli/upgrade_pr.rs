@@ -1489,7 +1489,7 @@ where
     // with no open pull request, which gets a new one; any open one keeps
     // them, whoever wrote its description, as long as the branch is still
     // where this run read it.
-    let remote_base_unchanged = |own: &OwnCommit| -> Result<bool> {
+    let remote_base_unchanged = || -> Result<bool> {
         let Some(base) = git.remote_tip(repo, &target.base)? else {
             return Ok(false);
         };
@@ -1497,7 +1497,7 @@ where
             return Ok(true);
         }
         let base = git.fetch_tip(repo, &target.base, &base)?;
-        git.same_files(&tip_files, &format!("{}^", own.commit), &base)
+        git.same_files(&tip_files, &start.head.commit, &base)
     };
     if let Some(own) = own.as_ref().filter(|own| !own.fixups.is_empty())
         && opts.rebase.is_none()
@@ -1507,7 +1507,7 @@ where
         && git.same_files(&own_files, &commit, &own.commit)?
         && let Some(pull) = repo.open_pull(&target.branch, &target.base).await?
         && git.remote_tip(repo, &target.branch)? == tip
-        && remote_base_unchanged(own)?
+        && remote_base_unchanged()?
     {
         info!(
             "{} already has this update, with {} fixup commit{} on top, so it was left as it is",
