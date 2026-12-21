@@ -350,8 +350,10 @@ impl NixStoreRemoval {
         Self::check_no_running_workloads_in(root, system.as_deref())
     }
 
-    /// Mirrors `jdix_store::system::SystemStore::open_for` without requiring
-    /// `jdix_store` in non-`nix_store` builds.
+    /// Identifies this user's mise-pkg `/nix/store` without requiring
+    /// `jdix_store` in non-`nix_store` builds. Mode checks are intentionally
+    /// omitted so drifted permissions on `/nix`, `.mise-pkg-store`, or
+    /// `/nix/store` do not skip `.mise-running-*` marker detection.
     #[cfg(any(not(nix_store), test))]
     fn owned_system_store_in(fs_root: &Path, user: u32) -> Option<PathBuf> {
         let nix = fs_root.join("nix");
@@ -359,7 +361,6 @@ impl NixStoreRemoval {
         if nix_meta.file_type().is_symlink()
             || !nix_meta.is_dir()
             || (nix_meta.uid() != 0 && nix_meta.uid() != user)
-            || nix_meta.mode() & 0o022 != 0
         {
             return None;
         }
@@ -367,7 +368,6 @@ impl NixStoreRemoval {
         let marker_meta = marker.symlink_metadata().ok()?;
         if !marker_meta.is_file()
             || (marker_meta.uid() != 0 && marker_meta.uid() != user)
-            || marker_meta.mode() & 0o022 != 0
             || marker_meta.len() > 64
         {
             return None;
@@ -382,11 +382,7 @@ impl NixStoreRemoval {
         }
         let store = nix.join("store");
         let store_meta = store.symlink_metadata().ok()?;
-        if store_meta.file_type().is_symlink()
-            || !store_meta.is_dir()
-            || store_meta.uid() != user
-            || store_meta.mode() & 0o777 != 0o700
-        {
+        if store_meta.file_type().is_symlink() || !store_meta.is_dir() || store_meta.uid() != user {
             return None;
         }
         Some(store)

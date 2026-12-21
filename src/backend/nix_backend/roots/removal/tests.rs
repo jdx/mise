@@ -346,7 +346,7 @@ fn owned_system_store_ignores_foreign_and_unreadable_stores() -> Result<()> {
     assert!(system.is_none());
     assert!(NixStoreRemoval::check_no_running_workloads_in(&root, system.as_deref())?.is_some());
 
-    // A marker belonging to a different uid or a store with non-0700 mode is ignored.
+    // A marker belonging to a different uid is ignored.
     fs::set_permissions(&store, fs::Permissions::from_mode(0o700))?;
     let marker = nix_dir.join(".mise-pkg-store");
     fs::write(
@@ -356,12 +356,12 @@ fn owned_system_store_ignores_foreign_and_unreadable_stores() -> Result<()> {
     fs::set_permissions(&marker, fs::Permissions::from_mode(0o644))?;
     assert!(NixStoreRemoval::owned_system_store_in(&fs_root, user).is_none());
 
+    // A mise-managed system store is still detected (and its running marker blocks
+    // removal) even if permissions on /nix, the marker, or /nix/store drifted.
     fs::write(&marker, format!("mise-pkg-store v1\nuid {user}\n"))?;
+    fs::set_permissions(&nix_dir, fs::Permissions::from_mode(0o775))?;
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o664))?;
     fs::set_permissions(&store, fs::Permissions::from_mode(0o755))?;
-    assert!(NixStoreRemoval::owned_system_store_in(&fs_root, user).is_none());
-
-    // A valid mise-managed system store is detected and its running marker blocks removal.
-    fs::set_permissions(&store, fs::Permissions::from_mode(0o700))?;
     let system = NixStoreRemoval::owned_system_store_in(&fs_root, user);
     assert_eq!(system.as_deref(), Some(store.as_path()));
     let running = store.join(".mise-running-test");
@@ -372,6 +372,12 @@ fn owned_system_store_ignores_foreign_and_unreadable_stores() -> Result<()> {
     assert!(err.contains("unfinished Nix workload"), "{err}");
     assert!(err.contains(&running.display().to_string()), "{err}");
 
+    // Standard 0700 permissions also succeed once the running marker is removed.
+    fs::set_permissions(&nix_dir, fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o644))?;
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o700))?;
+    let system = NixStoreRemoval::owned_system_store_in(&fs_root, user);
+    assert_eq!(system.as_deref(), Some(store.as_path()));
     fs::remove_file(&running)?;
     assert!(NixStoreRemoval::check_no_running_workloads_in(&root, system.as_deref())?.is_some());
     Ok(())
