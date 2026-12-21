@@ -698,6 +698,7 @@ impl Upgrade {
                 unplanned: false,
                 group: None,
                 rebase: request.map(|request| request.number),
+                fixup_authors: vec![],
                 published: published.clone(),
                 automerge: false,
             };

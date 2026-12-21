@@ -314,6 +314,8 @@ the upgrade lives on the branch, and the versions upgraded from stay installed.
   closes the pull request it opened and comments why. A narrower run, such as one
   that names a single tool, leaves a pull request with other updates open, and
   so does one whose pull request also carries commits the base does not have.
+  With [fixups](/dev-tools/upgrade-prs.html#let-a-ci-job-fix-a-pull-request) on
+  the branch, the files they changed have to be on the base too.
 - **Your commits stay.** mise marks its commit with `Mise-Upgrade-Branch` and
   `Mise-Upgrade-Tree` trailers. If the branch tip is not that commit, for
   example a fix you pushed or an amended commit with changed files, mise warns
@@ -321,7 +323,11 @@ the upgrade lives on the branch, and the versions upgraded from stay installed.
   the message keeps mise's files, so the next run replaces it. Closing the pull request is not enough:
   keep what you need from the branch, then delete it to let mise update it
   again. The push itself is leased on the tip mise checked, so a commit pushed
-  during the run is not overwritten either.
+  during the run is not overwritten either. Commits marked as
+  [fixups](/dev-tools/upgrade-prs.html#let-a-ci-job-fix-a-pull-request), with a
+  `Mise-Upgrade-Fixup: <branch>` trailer or by an author `fixup_authors` lists,
+  do not freeze the branch: mise keeps them while it has nothing new and
+  replaces them with its next update.
 - **Which versions.** Only tools from the project's config are upgraded, as with
   `--no-global`. If the upgrade changes a config file outside the repository,
   such as a parent directory's, no pull request is opened; name the tools to
@@ -621,10 +627,13 @@ mise upgrade --pr --dry-run --json
   pull requests on its `--` branches that its plan no longer has: the update
   landed, stopped being breaking, went to another group, or the group no longer
   separates them. Either way, a pull request that holds anything besides
-  mise's commit for the group stays open. One whose update landed closes. Before
+  mise's commit for the group and its fixups stays open. One whose update landed closes. Before
   that, one closes only when another of the group's pull requests published its
   breaking update (or, for a split with none, every update it makes) in the
-  same run, from and to the same versions; its files need not match the base. An
+  same run, from and to the same versions; its files need not match the base.
+  [Fixups](/dev-tools/upgrade-prs.html#let-a-ci-job-fix-a-pull-request) on top
+  of mise's commit keep it open until their files are on the base, since the
+  other pull request does not carry them. An
   update the release age holds back, or that went to another group, stays open
   until it lands, even next to a smaller update of the same package. A branch
   whose commit mise made for another group is left alone, and a group takes

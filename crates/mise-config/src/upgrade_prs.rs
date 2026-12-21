@@ -24,6 +24,9 @@ pub struct UpgradePrsConfig {
     /// what each group's branch name starts with; the group's name follows it
     #[schemars(extend("default" = DEFAULT_BRANCH_PREFIX))]
     pub branch_prefix: Option<String>,
+    /// author emails, such as a CI bot's, whose commits on top of mise's commit are fixups: mise keeps them while it has nothing new for the pull request and replaces them with its next update, instead of leaving the branch alone as it does for other commits. Matched without regard to case. A commit whose message ends with a `Mise-Upgrade-Fixup: <branch>` trailer is a fixup whoever made it
+    #[serde(default)]
+    pub fixup_authors: Vec<String>,
     /// the groups, each opening its own pull request on the branch named after it
     #[serde(default)]
     #[schemars(extend("propertyNames" = {"pattern": GROUP_NAME_PATTERN}))]
