@@ -434,8 +434,12 @@ jobs:
           '^test_dotfiles_onboarding$' '^test_dotfiles_alias_enrollment$'
           '^test_bootstrap_from_git_dumb_http$'
       # The watcher tests assert on debounce and throttle windows. Keep them
-      # serial so concurrent tests cannot delay filesystem events.
+      # serial so concurrent tests cannot delay filesystem events. A busy
+      # runner can still hold back FSEvents for tens of seconds, which the
+      # tests wait out, so they get more time than the 300-second default.
       - name: Test dotfiles watcher e2e
+        env:
+          E2E_TEST_TIMEOUT_SECONDS: "600"
         run: >-
           mise run test:e2e
           '^test_dotfiles_watch_throttle$' '^test_dotfiles_watch$'
