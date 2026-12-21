@@ -353,6 +353,16 @@ packages:
     description: A CLI utility to sort Terraform variables and outputs
     version_constraint: "false"
     version_overrides:
+      - version_constraint: semver("<= 0.7.1")
+        asset: tfsort_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        overrides:
+          - goos: darwin
+            asset: tfsort_{{trimV .Version}}_{{.OS}}_all.{{.Format}}
       - version_constraint: "true"
         asset: tfsort_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
         format: tar.gz
@@ -363,6 +373,8 @@ packages:
         overrides:
           - goos: darwin
             asset: tfsort_{{trimV .Version}}_{{.OS}}_all.{{.Format}}
+          - goos: windows
+            format: zip
   - type: github_release
     repo_owner: AlexanderGrooff
     repo_name: mermaid-ascii
@@ -1272,10 +1284,26 @@ packages:
         overrides:
           - goos: windows
             format: zip
-      - version_constraint: "true"
+      - version_constraint: semver("<= 2.3.0")
         asset: validator-v{{(semver .Version).Major}}.{{(semver .Version).Minor}}-{{.OS}}-{{.Arch}}.{{.Format}}
         format: tar.gz
         windows_arm_emulation: true
+        checksum:
+          type: github_release
+          asset: SHA256SUMS
+          algorithm: sha256
+        slsa_provenance:
+          type: github_release
+          asset: multiple.intoto.jsonl
+        overrides:
+          - goos: windows
+            format: zip
+      - version_constraint: "true"
+        asset: cfv-{{trimV .Version}}-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        windows_arm_emulation: true
+        files:
+          - name: cfv
         checksum:
           type: github_release
           asset: SHA256SUMS
@@ -3195,6 +3223,23 @@ packages:
           - darwin
           - windows
           - amd64
+      - version_constraint: semver("<= 0.20.2")
+        asset: cargo-deny-{{.Version}}-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        windows_arm_emulation: true
+        files:
+          - name: cargo-deny
+            src: "{{.AssetWithoutExt}}/cargo-deny"
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-musl
+          windows: pc-windows-msvc
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
       - version_constraint: "true"
         asset: cargo-deny-{{.Version}}-{{.Arch}}-{{.OS}}.{{.Format}}
         format: tar.gz
@@ -3212,6 +3257,10 @@ packages:
           type: github_release
           asset: "{{.Asset}}.sha256"
           algorithm: sha256
+        supported_envs:
+          - linux
+          - darwin/arm64
+          - windows
   - type: github_release
     repo_owner: EnvCLI
     repo_name: EnvCLI
@@ -3484,6 +3533,9 @@ packages:
             opts:
               - --key
               - https://artifacts.fairwinds.com/cosign.pub
+              # cosign v3 hashes with SHA-512 for P-521 keys, but these signatures were made over a SHA-256 digest
+              - --signature-digest-algorithm
+              - sha256
               - --signature
               - https://github.com/FairwindsOps/gonogo/releases/download/{{.Version}}/checksums.txt.sig
               - --insecure-ignore-tlog
@@ -3635,6 +3687,9 @@ packages:
             opts:
               - --key
               - https://artifacts.fairwinds.com/cosign.pub
+              # cosign v3 hashes with SHA-512 for P-521 keys, but these signatures were made over a SHA-256 digest
+              - --signature-digest-algorithm
+              - sha256
               - --signature
               - https://github.com/FairwindsOps/pluto/releases/download/{{.Version}}/checksums.txt.sig
       - version_constraint: semver("<=5.23.5")
@@ -3788,6 +3843,9 @@ packages:
             opts:
               - --key
               - https://artifacts.fairwinds.com/cosign.pub
+              # cosign v3 hashes with SHA-512 for P-521 keys, but these signatures were made over a SHA-256 digest
+              - --signature-digest-algorithm
+              - sha256
               - --signature
               - https://github.com/FairwindsOps/rbac-lookup/releases/download/{{.Version}}/checksums.txt.sig
               - --insecure-ignore-tlog
@@ -5364,10 +5422,7 @@ packages:
           - windows
       - version_constraint: semver("<= 0.2.1")
         no_asset: true
-      - version_constraint: Version in ["v0.2.3", "v0.2.4"]
-        type: cargo
-        crate: commitlint-rs
-      - version_constraint: "true"
+      - version_constraint: semver("<= 0.2.2")
         asset: commitlint-{{.Version}}-{{.Arch}}-{{.OS}}.{{.Format}}
         format: tar.gz
         replacements:
@@ -5380,6 +5435,9 @@ packages:
           - linux/amd64
           - darwin
           - windows
+      - version_constraint: "true"
+        type: cargo
+        crate: commitlint-rs
   - type: github_release
     repo_owner: KhronosGroup
     repo_name: KTX-Software
@@ -7778,6 +7836,20 @@ packages:
               darwin: macos
           - goos: windows
             replacements: {}
+      - version_constraint: Version == "v4.0.5"
+        asset: pueue-{{.Arch}}-{{.OS}}
+        format: raw
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-musl
+          windows: pc-windows-msvc
+        supported_envs:
+          - darwin/arm64
+          - linux
+          - windows
       - version_constraint: "true"
         asset: pueue-{{.Arch}}-{{.OS}}
         format: raw
@@ -7882,6 +7954,20 @@ packages:
               darwin: macos
           - goos: windows
             replacements: {}
+      - version_constraint: Version == "v4.0.5"
+        asset: pueued-{{.Arch}}-{{.OS}}
+        format: raw
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-musl
+          windows: pc-windows-msvc
+        supported_envs:
+          - darwin/arm64
+          - linux
+          - windows
       - version_constraint: "true"
         asset: pueued-{{.Arch}}-{{.OS}}
         format: raw
@@ -7915,18 +8001,6 @@ packages:
     version_overrides:
       - version_constraint: Version in ["cli-0.0.0-02e9757", "cli-0.0.0-1b829d5", "cli-0.0.0-1c71b5b", "cli-0.0.0-1f610f5", "cli-0.0.0-2f0a249", "cli-0.0.0-34641b1", "cli-0.0.0-3d9c01d", "cli-0.0.0-47f0103", "cli-0.0.0-50b0d25", "cli-0.0.0-5302a93", "cli-0.0.0-592965f", "cli-0.0.0-944fc7a", "cli-0.0.0-9645986", "cli-0.0.0-b5fd984", "cli-0.0.0-b98cd74", "cli-0.0.0-cebea8b", "cli-0.0.0-d68ced1", "cli-0.0.0-d9bbd76", "cli-0.0.0-e701796", "cli-0.0.0-faa36d3"]
         no_asset: true
-      # ori-windows-x64.exe exists in this release but not in cli-0.11.0-fe98906,
-      # which sorts after it, so it can't be expressed as a range.
-      - version_constraint: Version == "cli-0.11.0-alpha-c8f51ad"
-        asset: ori-{{.OS}}-{{.Arch}}
-        format: raw
-        windows_arm_emulation: true
-        replacements:
-          amd64: x64
-        checksum:
-          type: github_release
-          asset: SHA256SUMS
-          algorithm: sha256
       - version_constraint: semver("<= 0.11.0-fe98906")
         asset: ori-{{.OS}}-{{.Arch}}
         format: raw
@@ -8220,7 +8294,7 @@ packages:
           - darwin
           - windows
           - amd64
-      - version_constraint: "true"
+      - version_constraint: semver("<= 0.15.0")
         asset: agent-spreadsheet-{{.OS}}-{{.Arch}}.{{.Format}}
         format: tar.gz
         windows_arm_emulation: true
@@ -8239,6 +8313,23 @@ packages:
           - goos: windows
             format: zip
             replacements: {}
+      - version_constraint: "true"
+        asset: agent-spreadsheet-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        files:
+          - name: agent-spreadsheet
+          - name: asp
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: macos
+        checksum:
+          type: github_release
+          asset: SHA256SUMS
+          algorithm: sha256
+        supported_envs:
+          - darwin
+          - linux
   - type: github_release
     repo_owner: PaddiM8
     repo_name: kalker
@@ -8520,6 +8611,16 @@ packages:
           - name: proton-drive
         replacements:
           amd64: x64
+        overrides:
+          - goos: linux
+            variants:
+              - key: libc
+                value: glibc
+          - goos: linux
+            url: https://proton.me/download/drive/cli/{{trimV .SemVer}}/{{.OS}}-{{.Arch}}-musl/proton-drive
+            variants:
+              - key: libc
+                value: musl
   - type: github_release
     repo_owner: Qovery
     repo_name: Replibyte
@@ -11020,6 +11121,45 @@ packages:
         src: wabt-{{.Version}}/bin/wat2wasm
     version_constraint: "false"
     version_overrides:
+      - version_constraint: semver(">= 1.0.42")
+        asset: wabt-{{.Version}}-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        rosetta2: false
+        windows_arm_emulation: true
+        replacements:
+          darwin: macos
+          amd64: x64
+        supported_envs:
+          - linux
+          - darwin/arm64
+          - windows/amd64
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
+        files:
+          - name: spectest-interp
+            src: wabt-{{.Version}}/bin/spectest-interp
+          - name: wasm-interp
+            src: wabt-{{.Version}}/bin/wasm-interp
+          - name: wasm-objdump
+            src: wabt-{{.Version}}/bin/wasm-objdump
+          - name: wasm-stats
+            src: wabt-{{.Version}}/bin/wasm-stats
+          - name: wasm-strip
+            src: wabt-{{.Version}}/bin/wasm-strip
+          - name: wasm-validate
+            src: wabt-{{.Version}}/bin/wasm-validate
+          - name: wasm2c
+            src: wabt-{{.Version}}/bin/wasm2c
+          - name: wasm2wat
+            src: wabt-{{.Version}}/bin/wasm2wat
+          - name: wast2json
+            src: wabt-{{.Version}}/bin/wast2json
+          - name: wat-desugar
+            src: wabt-{{.Version}}/bin/wat-desugar
+          - name: wat2wasm
+            src: wabt-{{.Version}}/bin/wat2wasm
       - version_constraint: semver(">= 1.0.39")
         asset: wabt-{{.Version}}-{{.OS}}-{{.Arch}}.{{.Format}}
         format: tar.gz
@@ -16141,8 +16281,13 @@ packages:
     description: Fancy terminal UI for Apple Containers
     version_constraint: "false"
     version_overrides:
-      - version_constraint: "true"
+      - version_constraint: semver("<= 0.0.2")
         asset: lazycontainer_{{.OS}}_{{.Arch}}
+        format: raw
+        supported_envs:
+          - darwin
+      - version_constraint: "true"
+        asset: lazycontainer-{{.OS}}-{{.Arch}}
         format: raw
         supported_envs:
           - darwin
@@ -19455,14 +19600,14 @@ packages:
   - type: github_release
     repo_owner: asciidoctor
     repo_name: asciidoctor-reveal.js
-    description: "A reveal.js converter for Asciidoctor and Asciidoctor.js. Write your slides in AsciiDoc"
+    description: A reveal.js converter for Asciidoctor and Asciidoctor.js. Write your slides in AsciiDoc
     files:
       - name: asciidoctor-revealjs
     version_constraint: "false"
     version_overrides:
       - version_constraint: semver("<= 3.0.0")
         no_asset: true
-      - version_constraint: "true"
+      - version_constraint: semver("<= 5.2.0")
         asset: asciidoctor-revealjs-{{.OS}}
         format: raw
         files:
@@ -19475,6 +19620,17 @@ packages:
           - darwin
           - windows
           - amd64
+      - version_constraint: "true"
+        asset: asciidoctor-revealjs-{{.OS}}-{{.Arch}}
+        format: raw
+        windows_arm_emulation: true
+        replacements:
+          darwin: macos
+          windows: win
+        supported_envs:
+          - linux
+          - darwin/arm64
+          - windows/amd64
   - type: github_release
     repo_owner: asciimoo
     repo_name: wuzz
@@ -21899,29 +22055,51 @@ packages:
     repo_name: gist
     aliases:
       - name: b4b4r07/gist
-    asset: gist_{{.OS}}_{{.Arch}}.{{.Format}}
     description: A simple gist editor for CLI
-    format: tar.gz
-    overrides:
-      - goos: windows
-        format: zip
-    replacements:
-      386: i386
-      amd64: x86_64
-    version_constraint: semver(">= 1.2.6")
-    supported_envs:
-      - darwin
-      - linux
+    version_constraint: "false"
     version_overrides:
-      - version_constraint: "true"
+      - version_constraint: semver("<= 1.2.4")
+        asset: gist_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
         rosetta2: true
+        replacements:
+          386: i386
+          amd64: x86_64
+        checksum:
+          type: github_release
+          asset: gist_{{trimV .Version}}_checksums.txt
+          algorithm: sha256
         supported_envs:
           - darwin
           - linux/amd64
-    checksum:
-      type: github_release
-      asset: gist_{{trimV .Version}}_checksums.txt
-      algorithm: sha256
+      - version_constraint: semver("<= 1.2.6")
+        asset: gist_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          386: i386
+          amd64: x86_64
+        checksum:
+          type: github_release
+          asset: gist_{{trimV .Version}}_checksums.txt
+          algorithm: sha256
+        supported_envs:
+          - darwin
+          - linux
+      - version_constraint: "true"
+        asset: gist_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          darwin: Darwin
+          linux: Linux
+          windows: Windows
+        checksum:
+          type: github_release
+          asset: gist_{{trimV .Version}}_checksums.txt
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
   - type: github_release
     repo_owner: babarot
     repo_name: git-bump
@@ -28422,6 +28600,16 @@ packages:
           - linux
           - darwin/arm64
           - windows
+      - version_constraint: semver("<= 13.9.0")
+        asset: cdxgen-{{.OS}}-{{.Arch}}
+        format: raw
+        overrides:
+          - goos: linux
+            asset: cdxgen-{{.OS}}-{{.Arch}}-musl
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
       - version_constraint: "true"
         asset: cdxgen-{{.OS}}-{{.Arch}}
         format: raw
@@ -28432,6 +28620,10 @@ packages:
           type: github_release
           asset: "{{.Asset}}.sha256"
           algorithm: sha256
+        supported_envs:
+          - linux
+          - darwin/arm64
+          - windows
   - type: github_release
     repo_owner: cea-hpc
     repo_name: sshproxy
@@ -34417,7 +34609,7 @@ packages:
           - darwin
           - windows
           - amd64
-      - version_constraint: "true"
+      - version_constraint: semver("<= 1.1.5")
         asset: committed-{{.Version}}-{{.Arch}}-{{.OS}}.{{.Format}}
         format: tar.gz
         rosetta2: true
@@ -34434,6 +34626,38 @@ packages:
           - darwin
           - windows
           - amd64
+      - version_constraint: semver("<= 1.1.10")
+        asset: committed-{{.Version}}-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+          darwin: apple-darwin
+          linux: unknown-linux-musl
+          windows: pc-windows-msvc
+        overrides:
+          - goos: darwin
+            replacements:
+              arm64: aarch64
+          - goos: windows
+            format: zip
+        supported_envs:
+          - darwin
+          - windows
+          - amd64
+      - version_constraint: "true"
+        asset: committed-{{.Version}}-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-musl
+          windows: pc-windows-msvc
+        overrides:
+          - goos: windows
+            format: zip
   - type: github_release
     repo_owner: crate-ci
     repo_name: typos
@@ -39096,19 +39320,6 @@ packages:
           - goos: windows
             cosign:
               enabled: false # binaries are code-signed instead from v0.36.0
-  - type: github_release
-    repo_owner: docker
-    repo_name: cagent
-    description: Agent Builder and Runtime by Docker Engineering
-    version_constraint: "false"
-    version_overrides:
-      - version_constraint: semver("<= 1.3.4")
-        asset: cagent-{{.OS}}-{{.Arch}}
-        format: raw
-        windows_arm_emulation: true
-      - version_constraint: "true"
-        asset: cagent-{{.OS}}-{{.Arch}}
-        format: raw
   - type: http
     repo_owner: docker
     repo_name: cli
@@ -39356,6 +39567,28 @@ packages:
             - docker/compose
             - --certificate-github-workflow-ref
             - refs/tags/{{.Version}}
+  - type: github_release
+    repo_owner: docker
+    repo_name: docker-agent
+    aliases:
+      - name: docker/cagent
+    description: Agent Builder and Runtime by Docker Engineering
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 1.3.4")
+        asset: cagent-{{.OS}}-{{.Arch}}
+        format: raw
+        windows_arm_emulation: true
+        files:
+          - name: cagent
+      - version_constraint: semver("<= 1.36.0")
+        asset: cagent-{{.OS}}-{{.Arch}}
+        format: raw
+        files:
+          - name: cagent
+      - version_constraint: "true"
+        asset: docker-agent-{{.OS}}-{{.Arch}}
+        format: raw
   - type: github_release
     repo_owner: docker
     repo_name: hub-tool
@@ -43841,13 +44074,71 @@ packages:
               - name: fastfetch
         replacements:
           darwin: macos
-      - version_constraint: "true"
+      - version_constraint: semver("<= 2.69.0")
         asset: fastfetch-{{.OS}}-{{.Arch}}.{{.Format}}
         format: tar.gz
         files:
           - name: fastfetch
             src: "{{.AssetWithoutExt}}/usr/bin/fastfetch"
         overrides:
+          - goos: windows
+            format: zip
+            files:
+              - name: fastfetch
+          - goos: linux
+            goarch: amd64
+            variants:
+              - key: libc
+                value: glibc
+          - goos: linux
+            goarch: amd64
+            variants:
+              - key: libc
+                value: musl
+            asset: fastfetch-musl-{{.Arch}}.{{.Format}}
+        replacements:
+          arm64: aarch64
+          darwin: macos
+      - version_constraint: semver("<= 2.71.0")
+        asset: fastfetch-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        files:
+          - name: fastfetch
+            src: "{{.AssetWithoutExt}}/usr/bin/fastfetch"
+        overrides:
+          - goos: darwin
+            asset: fastfetch-{{.OS}}-universal.{{.Format}}
+          - goos: windows
+            format: zip
+            files:
+              - name: fastfetch
+          - goos: linux
+            goarch: amd64
+            variants:
+              - key: libc
+                value: glibc
+          - goos: linux
+            goarch: amd64
+            variants:
+              - key: libc
+                value: musl
+            asset: fastfetch-musl-{{.Arch}}.{{.Format}}
+        replacements:
+          arm64: aarch64
+          darwin: macos
+      - version_constraint: "true"
+        asset: fastfetch-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: SHA256SUMS.txt
+          algorithm: sha256
+        files:
+          - name: fastfetch
+            src: "{{.AssetWithoutExt}}/usr/bin/fastfetch"
+        overrides:
+          - goos: darwin
+            asset: fastfetch-{{.OS}}-universal.{{.Format}}
           - goos: windows
             format: zip
             files:
@@ -44879,7 +45170,7 @@ packages:
     version_overrides:
       - version_constraint: Version == "v1.0.0"
         no_asset: true
-      - version_constraint: "true"
+      - version_constraint: semver("<= 1.1.1")
         asset: desync_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
         format: tar.gz
         rosetta2: true
@@ -44888,6 +45179,16 @@ packages:
           type: github_release
           asset: checksums.txt
           algorithm: sha256
+      - version_constraint: "true"
+        asset: desync_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
   - type: github_release
     repo_owner: fontego-ai
     repo_name: fontego-cli
@@ -48818,35 +49119,36 @@ packages:
         github_artifact_attestations:
           predicate_type: https://spdx.dev/Document/v2.3
           signer_workflow: gleam-lang/gleam/.github/workflows/release.yaml
-  - type: http
-    name: glossia.ai/cli
+  - type: github_release
+    repo_owner: glossia
+    repo_name: glossia
     aliases:
       - name: glossia/cli
-    link: https://glossia.ai/en/docs/reference/cli/
+      - name: glossia.ai/cli
     description: Localize like you ship software
+    version_prefix: cli-v
+    version_constraint: "false"
     files:
       - name: glossia
-    version_constraint: "false"
     version_overrides:
-      - version_constraint: Version startsWith "cli-v" or Version startsWith "v"
-        error_message: Remove the prefix "cli-v" from the version
-      - version_constraint: Version startsWith "v"
-        error_message: Remove the prefix "v" from the version
-      - version_constraint: semver("<= 0.14.0")
-        error_message: The version is too old. Please upgrade to 0.16.0 or later.
+      # The CLI moved from releases.glossia.ai to GitHub Releases of glossia/glossia, and its versions restarted from cli-v0.1.0.
+      # version_prefix is cleared so that versions without the prefix cli-v reach this override.
+      - version_constraint: not (Version startsWith "cli-v")
+        version_prefix: ""
+        error_message: The glossia CLI is now distributed on GitHub Releases of glossia/glossia. Specify cli-v0.1.0 or later with the prefix "cli-v"
       - version_constraint: "true"
+        asset: glossia-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
         windows_arm_emulation: true
-        url: https://releases.glossia.ai/cli/{{.Version}}/glossia-{{.OS}}-{{.Arch}}.{{.Format}}
         replacements:
           amd64: x64
-        format: tar.gz
+        checksum:
+          type: github_release
+          asset: SHA256SUMS
+          algorithm: sha256
         overrides:
           - goos: windows
             format: zip
-        checksum:
-          type: http
-          url: https://releases.glossia.ai/cli/{{.Version}}/SHA256SUMS
-          algorithm: sha256
   - type: github_release
     repo_owner: glsec
     repo_name: glsec
@@ -49045,6 +49347,12 @@ packages:
               - --certificate-github-workflow-ref
               - refs/tags/{{.Version}}
         overrides:
+          - goos: windows
+            goarch: arm64
+            type: go_install
+            path: github.com/go-delve/delve/cmd/dlv
+            checksum:
+              enabled: false
           - goos: windows
             format: zip
   - type: github_release
@@ -50565,7 +50873,7 @@ packages:
             asset: hugo_extended_{{trimV .Version}}_{{.OS}}-universal.{{.Format}}
           - goos: windows
             format: zip
-      - version_constraint: "true"
+      - version_constraint: semver("<= 0.169.0")
         asset: hugo_extended_{{trimV .Version}}_{{.OS}}-{{.Arch}}.{{.Format}}
         format: tar.gz
         windows_arm_emulation: true
@@ -50577,6 +50885,23 @@ packages:
           - goos: darwin
             format: pkg
             asset: hugo_extended_{{trimV .Version}}_{{.OS}}-universal.{{.Format}}
+            files:
+              - name: hugo
+                src: Payload/hugo
+          - goos: windows
+            format: zip
+      - version_constraint: "true"
+        asset: hugo_extended_{{trimV .Version}}_{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        windows_arm_emulation: true
+        checksum:
+          type: github_release
+          asset: hugo_{{trimV .Version}}_checksums.txt
+          algorithm: sha256
+        overrides:
+          - goos: darwin
+            format: pkg
+            asset: hugo_{{trimV .Version}}_{{.OS}}-universal.{{.Format}}
             files:
               - name: hugo
                 src: Payload/hugo
@@ -50638,7 +50963,7 @@ packages:
             asset: hugo_extended_withdeploy_{{trimV .Version}}_{{.OS}}-universal.{{.Format}}
           - goos: windows
             format: zip
-      - version_constraint: "true"
+      - version_constraint: semver("<= 0.169.0")
         asset: hugo_extended_withdeploy_{{trimV .Version}}_{{.OS}}-{{.Arch}}.{{.Format}}
         format: tar.gz
         windows_arm_emulation: true
@@ -50650,6 +50975,26 @@ packages:
           - goos: darwin
             format: pkg
             asset: hugo_extended_withdeploy_{{trimV .Version}}_{{.OS}}-universal.{{.Format}}
+            files:
+              - name: hugo
+                src: Payload/hugo
+          - goos: windows
+            format: zip
+      # The extended edition was removed in v0.170.0, so hugo_extended_withdeploy_* assets are no longer published.
+      # The standard withdeploy build has all the features of the extended one except LibSass.
+      # https://github.com/gohugoio/hugo/releases/tag/v0.170.0
+      - version_constraint: "true"
+        asset: hugo_withdeploy_{{trimV .Version}}_{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        windows_arm_emulation: true
+        checksum:
+          type: github_release
+          asset: hugo_{{trimV .Version}}_checksums.txt
+          algorithm: sha256
+        overrides:
+          - goos: darwin
+            format: pkg
+            asset: hugo_withdeploy_{{trimV .Version}}_{{.OS}}-universal.{{.Format}}
             files:
               - name: hugo
                 src: Payload/hugo
@@ -55042,7 +55387,7 @@ packages:
           - darwin
           - windows
           - amd64
-      - version_constraint: "true"
+      - version_constraint: semver("<= 1.8.1")
         asset: chart-releaser_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
         format: tar.gz
         checksum:
@@ -55063,6 +55408,25 @@ packages:
               - helm/chart-releaser
               - --certificate-github-workflow-ref
               - refs/tags/{{.Version}}
+        overrides:
+          - goos: windows
+            format: zip
+      - version_constraint: "true"
+        asset: chart-releaser_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+          cosign:
+            bundle:
+              type: github_release
+              asset: checksums.txt.sigstore.json
+            opts:
+              - --certificate-identity
+              - https://github.com/helm/chart-releaser/.github/workflows/release.yaml@refs/tags/{{.Version}}
+              - --certificate-oidc-issuer
+              - https://token.actions.githubusercontent.com
         overrides:
           - goos: windows
             format: zip
@@ -55135,7 +55499,7 @@ packages:
         overrides:
           - goos: windows
             format: zip
-      - version_constraint: "true"
+      - version_constraint: semver("<= 3.14.0")
         asset: chart-testing_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
         format: tar.gz
         checksum:
@@ -55154,6 +55518,25 @@ packages:
               - https://github.com/helm/chart-testing/releases/download/{{.Version}}/checksums.txt.sig
               - --certificate-github-workflow-repository
               - helm/chart-testing
+        overrides:
+          - goos: windows
+            format: zip
+      - version_constraint: "true"
+        asset: chart-testing_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+          cosign:
+            bundle:
+              type: github_release
+              asset: checksums.txt.sigstore.json
+            opts:
+              - --certificate-identity
+              - https://github.com/helm/chart-testing/.github/workflows/release.yaml@refs/heads/main
+              - --certificate-oidc-issuer
+              - https://token.actions.githubusercontent.com
         overrides:
           - goos: windows
             format: zip
@@ -57899,190 +58282,289 @@ packages:
     repo_owner: ipinfo
     repo_name: cli
     description: Official Command Line Interface for the IPinfo API (IP geolocation and other types of IP data)
-    version_filter: Version startsWith "ipinfo-"
-    supported_envs:
-      - darwin
-      - linux
-      - amd64
-    asset: ipinfo_{{trimPrefix "ipinfo-" .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+    version_prefix: ipinfo-
+    asset: ipinfo_{{.SemVer}}_{{.OS}}_{{.Arch}}.{{.Format}}
     format: tar.gz
-    overrides:
-      - goos: windows
-        format: zip
-        files:
-          - name: ipinfo
-            src: ipinfo_{{trimPrefix "ipinfo-" .Version}}_{{.OS}}_{{.Arch}}.exe
     files:
       - name: ipinfo
-        src: ipinfo_{{trimPrefix "ipinfo-" .Version}}_{{.OS}}_{{.Arch}}
+        src: ipinfo_{{.SemVer}}_{{.OS}}_{{.Arch}}
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 3.3.1")
+        files:
+          - name: ipinfo
+            # .exe is appended in the template on purpose. argd fix removes a trailing .exe from files[].src,
+            # but aqua doesn't complete it because src contains dots (the version without the tag prefix).
+            src: ipinfo_{{.SemVer}}_{{.OS}}_{{.Arch}}{{if eq .GOOS "windows"}}.exe{{end}}
+        overrides:
+          - goos: windows
+            format: zip
+        supported_envs:
+          - darwin
+          - linux
+          - amd64
+      - version_constraint: "true"
+        overrides:
+          - goos: windows
+            format: zip
+            files:
+              - name: ipinfo
   - type: github_release
     name: ipinfo/cli/cidr2ip
     repo_owner: ipinfo
     repo_name: cli
     description: Official Command Line Interface for the IPinfo API (IP geolocation and other types of IP data)
-    version_filter: Version startsWith "cidr2ip-"
-    supported_envs:
-      - darwin
-      - linux
-      - amd64
-    asset: cidr2ip_{{trimPrefix "cidr2ip-" .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+    version_prefix: cidr2ip-
+    asset: cidr2ip_{{.SemVer}}_{{.OS}}_{{.Arch}}.{{.Format}}
     format: tar.gz
-    overrides:
-      - goos: windows
-        format: zip
-        files:
-          - name: cidr2ip
-            src: cidr2ip_{{trimPrefix "cidr2ip-" .Version}}_{{.OS}}_{{.Arch}}.exe
     files:
       - name: cidr2ip
-        src: cidr2ip_{{trimPrefix "cidr2ip-" .Version}}_{{.OS}}_{{.Arch}}
+        src: cidr2ip_{{.SemVer}}_{{.OS}}_{{.Arch}}
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 1.0.0")
+        files:
+          - name: cidr2ip
+            # .exe is appended in the template on purpose. argd fix removes a trailing .exe from files[].src,
+            # but aqua doesn't complete it because src contains dots (the version without the tag prefix).
+            src: cidr2ip_{{.SemVer}}_{{.OS}}_{{.Arch}}{{if eq .GOOS "windows"}}.exe{{end}}
+        overrides:
+          - goos: windows
+            format: zip
+        supported_envs:
+          - darwin
+          - linux
+          - amd64
+      - version_constraint: "true"
+        overrides:
+          - goos: windows
+            format: zip
+            files:
+              - name: cidr2ip
   - type: github_release
     name: ipinfo/cli/cidr2range
     repo_owner: ipinfo
     repo_name: cli
     description: Official Command Line Interface for the IPinfo API (IP geolocation and other types of IP data)
-    version_filter: Version startsWith "cidr2range-"
-    supported_envs:
-      - darwin
-      - linux
-      - amd64
-    asset: cidr2range_{{trimPrefix "cidr2range-" .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+    version_prefix: cidr2range-
+    asset: cidr2range_{{.SemVer}}_{{.OS}}_{{.Arch}}.{{.Format}}
     format: tar.gz
-    overrides:
-      - goos: windows
-        format: zip
-        files:
-          - name: cidr2range
-            src: cidr2range_{{trimPrefix "cidr2range-" .Version}}_{{.OS}}_{{.Arch}}.exe
     files:
       - name: cidr2range
-        src: cidr2range_{{trimPrefix "cidr2range-" .Version}}_{{.OS}}_{{.Arch}}
+        src: cidr2range_{{.SemVer}}_{{.OS}}_{{.Arch}}
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 1.2.0")
+        files:
+          - name: cidr2range
+            # .exe is appended in the template on purpose. argd fix removes a trailing .exe from files[].src,
+            # but aqua doesn't complete it because src contains dots (the version without the tag prefix).
+            src: cidr2range_{{.SemVer}}_{{.OS}}_{{.Arch}}{{if eq .GOOS "windows"}}.exe{{end}}
+        overrides:
+          - goos: windows
+            format: zip
+        supported_envs:
+          - darwin
+          - linux
+          - amd64
+      - version_constraint: "true"
+        overrides:
+          - goos: windows
+            format: zip
+            files:
+              - name: cidr2range
   - type: github_release
     name: ipinfo/cli/grepip
     repo_owner: ipinfo
     repo_name: cli
     description: Official Command Line Interface for the IPinfo API (IP geolocation and other types of IP data)
-    version_filter: Version startsWith "grepip-"
-    supported_envs:
-      - darwin
-      - linux
-      - amd64
-    asset: grepip_{{trimPrefix "grepip-" .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+    version_prefix: grepip-
+    asset: grepip_{{.SemVer}}_{{.OS}}_{{.Arch}}.{{.Format}}
     format: tar.gz
-    overrides:
-      - goos: windows
-        format: zip
-        files:
-          - name: grepip
-            src: grepip_{{trimPrefix "grepip-" .Version}}_{{.OS}}_{{.Arch}}.exe
     files:
       - name: grepip
-        src: grepip_{{trimPrefix "grepip-" .Version}}_{{.OS}}_{{.Arch}}
+        src: grepip_{{.SemVer}}_{{.OS}}_{{.Arch}}
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 1.2.2")
+        files:
+          - name: grepip
+            # .exe is appended in the template on purpose. argd fix removes a trailing .exe from files[].src,
+            # but aqua doesn't complete it because src contains dots (the version without the tag prefix).
+            src: grepip_{{.SemVer}}_{{.OS}}_{{.Arch}}{{if eq .GOOS "windows"}}.exe{{end}}
+        overrides:
+          - goos: windows
+            format: zip
+        supported_envs:
+          - darwin
+          - linux
+          - amd64
+      - version_constraint: "true"
+        overrides:
+          - goos: windows
+            format: zip
+            files:
+              - name: grepip
   - type: github_release
     name: ipinfo/cli/prips
     repo_owner: ipinfo
     repo_name: cli
     description: Official Command Line Interface for the IPinfo API (IP geolocation and other types of IP data)
-    version_filter: Version startsWith "prips-"
-    supported_envs:
-      - darwin
-      - linux
-      - amd64
-    asset: prips_{{trimPrefix "prips-" .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+    version_prefix: prips-
+    asset: prips_{{.SemVer}}_{{.OS}}_{{.Arch}}.{{.Format}}
     format: tar.gz
-    overrides:
-      - goos: windows
-        format: zip
-        files:
-          - name: prips
-            src: prips_{{trimPrefix "prips-" .Version}}_{{.OS}}_{{.Arch}}.exe
     files:
       - name: prips
-        src: prips_{{trimPrefix "prips-" .Version}}_{{.OS}}_{{.Arch}}
+        src: prips_{{.SemVer}}_{{.OS}}_{{.Arch}}
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 1.0.0")
+        files:
+          - name: prips
+            # .exe is appended in the template on purpose. argd fix removes a trailing .exe from files[].src,
+            # but aqua doesn't complete it because src contains dots (the version without the tag prefix).
+            src: prips_{{.SemVer}}_{{.OS}}_{{.Arch}}{{if eq .GOOS "windows"}}.exe{{end}}
+        overrides:
+          - goos: windows
+            format: zip
+        supported_envs:
+          - darwin
+          - linux
+          - amd64
+      - version_constraint: "true"
+        overrides:
+          - goos: windows
+            format: zip
+            files:
+              - name: prips
   - type: github_release
     name: ipinfo/cli/randip
     repo_owner: ipinfo
     repo_name: cli
     description: Official Command Line Interface for the IPinfo API (IP geolocation and other types of IP data)
-    version_filter: Version startsWith "randip-"
-    supported_envs:
-      - darwin
-      - linux
-      - amd64
-    asset: randip_{{trimPrefix "randip-" .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+    version_prefix: randip-
+    asset: randip_{{.SemVer}}_{{.OS}}_{{.Arch}}.{{.Format}}
     format: tar.gz
-    overrides:
-      - goos: windows
-        format: zip
-        files:
-          - name: randip
-            src: randip_{{trimPrefix "randip-" .Version}}_{{.OS}}_{{.Arch}}.exe
     files:
       - name: randip
-        src: randip_{{trimPrefix "randip-" .Version}}_{{.OS}}_{{.Arch}}
+        src: randip_{{.SemVer}}_{{.OS}}_{{.Arch}}
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 1.1.0")
+        files:
+          - name: randip
+            # .exe is appended in the template on purpose. argd fix removes a trailing .exe from files[].src,
+            # but aqua doesn't complete it because src contains dots (the version without the tag prefix).
+            src: randip_{{.SemVer}}_{{.OS}}_{{.Arch}}{{if eq .GOOS "windows"}}.exe{{end}}
+        overrides:
+          - goos: windows
+            format: zip
+        supported_envs:
+          - darwin
+          - linux
+          - amd64
+      - version_constraint: "true"
+        overrides:
+          - goos: windows
+            format: zip
+            files:
+              - name: randip
   - type: github_release
     name: ipinfo/cli/range2cidr
     repo_owner: ipinfo
     repo_name: cli
     description: Official Command Line Interface for the IPinfo API (IP geolocation and other types of IP data)
-    version_filter: Version startsWith "range2cidr-"
-    supported_envs:
-      - darwin
-      - linux
-      - amd64
-    asset: range2cidr_{{trimPrefix "range2cidr-" .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+    version_prefix: range2cidr-
+    asset: range2cidr_{{.SemVer}}_{{.OS}}_{{.Arch}}.{{.Format}}
     format: tar.gz
-    overrides:
-      - goos: windows
-        format: zip
-        files:
-          - name: range2cidr
-            src: range2cidr_{{trimPrefix "range2cidr-" .Version}}_{{.OS}}_{{.Arch}}.exe
     files:
       - name: range2cidr
-        src: range2cidr_{{trimPrefix "range2cidr-" .Version}}_{{.OS}}_{{.Arch}}
+        src: range2cidr_{{.SemVer}}_{{.OS}}_{{.Arch}}
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 1.3.0")
+        files:
+          - name: range2cidr
+            # .exe is appended in the template on purpose. argd fix removes a trailing .exe from files[].src,
+            # but aqua doesn't complete it because src contains dots (the version without the tag prefix).
+            src: range2cidr_{{.SemVer}}_{{.OS}}_{{.Arch}}{{if eq .GOOS "windows"}}.exe{{end}}
+        overrides:
+          - goos: windows
+            format: zip
+        supported_envs:
+          - darwin
+          - linux
+          - amd64
+      - version_constraint: "true"
+        overrides:
+          - goos: windows
+            format: zip
+            files:
+              - name: range2cidr
   - type: github_release
     name: ipinfo/cli/range2ip
     repo_owner: ipinfo
     repo_name: cli
     description: Official Command Line Interface for the IPinfo API (IP geolocation and other types of IP data)
-    version_filter: Version startsWith "range2ip-"
-    supported_envs:
-      - darwin
-      - linux
-      - amd64
-    asset: range2ip_{{trimPrefix "range2ip-" .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+    version_prefix: range2ip-
+    asset: range2ip_{{.SemVer}}_{{.OS}}_{{.Arch}}.{{.Format}}
     format: tar.gz
-    overrides:
-      - goos: windows
-        format: zip
-        files:
-          - name: range2ip
-            src: range2ip_{{trimPrefix "range2ip-" .Version}}_{{.OS}}_{{.Arch}}.exe
     files:
       - name: range2ip
-        src: range2ip_{{trimPrefix "range2ip-" .Version}}_{{.OS}}_{{.Arch}}
+        src: range2ip_{{.SemVer}}_{{.OS}}_{{.Arch}}
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 1.0.0")
+        files:
+          - name: range2ip
+            # .exe is appended in the template on purpose. argd fix removes a trailing .exe from files[].src,
+            # but aqua doesn't complete it because src contains dots (the version without the tag prefix).
+            src: range2ip_{{.SemVer}}_{{.OS}}_{{.Arch}}{{if eq .GOOS "windows"}}.exe{{end}}
+        overrides:
+          - goos: windows
+            format: zip
+        supported_envs:
+          - darwin
+          - linux
+          - amd64
+      - version_constraint: "true"
+        overrides:
+          - goos: windows
+            format: zip
+            files:
+              - name: range2ip
   - type: github_release
     name: ipinfo/cli/splitcidr
     repo_owner: ipinfo
     repo_name: cli
     description: Official Command Line Interface for the IPinfo API (IP geolocation and other types of IP data)
-    version_filter: Version startsWith "splitcidr-"
-    supported_envs:
-      - darwin
-      - linux
-      - amd64
-    asset: splitcidr_{{trimPrefix "splitcidr-" .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+    version_prefix: splitcidr-
+    asset: splitcidr_{{.SemVer}}_{{.OS}}_{{.Arch}}.{{.Format}}
     format: tar.gz
-    overrides:
-      - goos: windows
-        format: zip
-        files:
-          - name: splitcidr
-            src: splitcidr_{{trimPrefix "splitcidr-" .Version}}_{{.OS}}_{{.Arch}}.exe
     files:
       - name: splitcidr
-        src: splitcidr_{{trimPrefix "splitcidr-" .Version}}_{{.OS}}_{{.Arch}}
+        src: splitcidr_{{.SemVer}}_{{.OS}}_{{.Arch}}
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 1.0.0")
+        files:
+          - name: splitcidr
+            # .exe is appended in the template on purpose. argd fix removes a trailing .exe from files[].src,
+            # but aqua doesn't complete it because src contains dots (the version without the tag prefix).
+            src: splitcidr_{{.SemVer}}_{{.OS}}_{{.Arch}}{{if eq .GOOS "windows"}}.exe{{end}}
+        overrides:
+          - goos: windows
+            format: zip
+        supported_envs:
+          - darwin
+          - linux
+          - amd64
+      - version_constraint: "true"
+        overrides:
+          - goos: windows
+            format: zip
+            files:
+              - name: splitcidr
   - type: github_release
     repo_owner: ipld
     repo_name: go-car
@@ -59031,6 +59513,64 @@ packages:
       algorithm: sha256
   - type: github_release
     repo_owner: jdx
+    repo_name: arbitre
+    aliases:
+      - name: jdx/jactionlint
+    description: Execute locally, lint, and fix GitHub Actions workflows
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: Version in ["v1.8.0", "v2.0.0"]
+        no_asset: true
+      - version_constraint: Version == "v1.8.2"
+        asset: jactionlint_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: jactionlint_{{trimV .Version}}_checksums.txt
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
+        files:
+          - name: jactionlint
+        github_artifact_attestations:
+          repository: jdx/jactionlint
+          signer_workflow: jdx/jactionlint/.github/workflows/release.yaml
+      - version_constraint: semver("<= 2.7.2")
+        asset: jactionlint_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: jactionlint_{{trimV .Version}}_checksums.txt
+          algorithm: sha256
+        packslip:
+          identity_prefix: https://github.com/jdx/jactionlint/
+          issuer: https://token.actions.githubusercontent.com
+        overrides:
+          - goos: windows
+            format: zip
+        files:
+          - name: jactionlint
+        github_artifact_attestations:
+          repository: jdx/jactionlint
+          signer_workflow: jdx/jactionlint/.github/workflows/release.yaml
+      - version_constraint: "true"
+        asset: arbitre_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: arbitre_{{trimV .Version}}_checksums.txt
+          algorithm: sha256
+        packslip:
+          identity_prefix: https://github.com/jdx/arbitre/
+          issuer: https://token.actions.githubusercontent.com
+        overrides:
+          - goos: windows
+            format: zip
+        github_artifact_attestations:
+          signer_workflow: jdx/arbitre/.github/workflows/release-v3.yaml
+  - type: github_release
+    repo_owner: jdx
     repo_name: fnox
     description: encrypted/remote secret manager
     version_constraint: "false"
@@ -59133,28 +59673,6 @@ packages:
           - windows
         github_artifact_attestations:
           signer_workflow: jdx/hk/.github/workflows/release.yml
-  - type: github_release
-    repo_owner: jdx
-    repo_name: jactionlint
-    description: Static checker for GitHub Actions workflow files
-    files:
-      - name: jactionlint
-    version_constraint: "false"
-    version_overrides:
-      - version_constraint: Version == "v1.8.0"
-        no_asset: true
-      - version_constraint: "true"
-        asset: jactionlint_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
-        format: tar.gz
-        checksum:
-          type: github_release
-          asset: jactionlint_{{trimV .Version}}_checksums.txt
-          algorithm: sha256
-        overrides:
-          - goos: windows
-            format: zip
-        github_artifact_attestations:
-          signer_workflow: jdx/jactionlint/.github/workflows/release.yaml
   - type: github_release
     repo_owner: jdx
     repo_name: mise
@@ -61522,13 +62040,31 @@ packages:
           type: github_release
           asset: jreleaser-all-{{trimV .Version}}.intoto.jsonl
           source_tag: "-"
-      - version_constraint: "true"
+      - version_constraint: semver("<= 1.25.0")
         asset: jreleaser-native-{{trimV .Version}}-{{.OS}}-{{.Arch}}.{{.Format}}
         format: zip
         windows_arm_emulation: true
         files:
           - name: jreleaser
             src: "{{.AssetWithoutExt}}/bin/{{.AssetWithoutExt}}"
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: osx
+        overrides:
+          - goos: windows
+            replacements: {}
+        slsa_provenance:
+          type: github_release
+          asset: jreleaser-all-{{trimV .Version}}.intoto.jsonl
+          source_tag: "-"
+      - version_constraint: "true"
+        asset: jreleaser-native-{{trimV .Version}}-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: zip
+        windows_arm_emulation: true
+        files:
+          - name: jreleaser
+            src: "{{.AssetWithoutExt}}/bin/jreleaser"
         replacements:
           amd64: x86_64
           arm64: aarch64
@@ -63844,7 +64380,7 @@ packages:
       - name: kclvm_cli
     version_constraint: "false"
     version_overrides:
-      - version_constraint: "true"
+      - version_constraint: semver("<= 0.11.2")
         asset: kclvm-{{.Version}}-{{.OS}}-{{.Arch}}.{{.Format}}
         format: tar.gz
         files:
@@ -63855,6 +64391,15 @@ packages:
         supported_envs:
           - darwin
           - linux
+      - version_constraint: "true"
+        asset: kcl-language-server-{{.Version}}-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        windows_arm_emulation: true
+        files:
+          - name: kcl-language-server
+        overrides:
+          - goos: windows
+            format: zip
   - type: github_release
     repo_owner: kcp-dev
     repo_name: kcp
@@ -64865,26 +65410,50 @@ packages:
     repo_name: ko
     aliases:
       - name: google/ko
-    asset: ko_{{trimV .Version}}_{{.OS}}_{{.Arch}}.tar.gz
     description: Build and deploy Go applications on Kubernetes
-    replacements:
-      darwin: Darwin
-      linux: Linux
-      windows: Windows
-      386: i386
-      amd64: x86_64
-    checksum:
-      type: github_release
-      asset: checksums.txt
-      algorithm: sha256
-    slsa_provenance:
-      type: github_release
-      asset: multiple.intoto.jsonl
-    version_constraint: semver("> 0.12.0")
+    version_constraint: "false"
     version_overrides:
-      - version_constraint: 'semver("<=0.12.0")'
+      - version_constraint: semver("<= 0.12.0")
+        asset: ko_{{trimV .Version}}_{{.OS}}_{{.Arch}}.tar.gz
+        replacements:
+          darwin: Darwin
+          linux: Linux
+          windows: Windows
+          386: i386
+          amd64: x86_64
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+      - version_constraint: semver("<= 0.19.1")
+        asset: ko_{{trimV .Version}}_{{.OS}}_{{.Arch}}.tar.gz
+        replacements:
+          darwin: Darwin
+          linux: Linux
+          windows: Windows
+          386: i386
+          amd64: x86_64
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
         slsa_provenance:
-          enabled: false
+          type: github_release
+          asset: multiple.intoto.jsonl
+      - version_constraint: "true"
+        asset: ko_{{trimV .Version}}_{{.OS}}_{{.Arch}}.tar.gz
+        replacements:
+          darwin: Darwin
+          linux: Linux
+          windows: Windows
+          386: i386
+          amd64: x86_64
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        github_artifact_attestations:
+          signer_workflow: ko-build/ko/.github/workflows/release.yml
   - type: github_release
     repo_owner: ko1nksm
     repo_name: getoptions
@@ -70367,7 +70936,7 @@ packages:
           type: github_release
           asset: "{{.Asset}}.sha256"
           algorithm: sha256
-      - version_constraint: "true"
+      - version_constraint: semver("<= 0.36.4")
         asset: vcluster-{{.OS}}-{{.Arch}}
         format: raw
         windows_arm_emulation: true
@@ -70389,6 +70958,23 @@ packages:
               - loft-sh/vcluster
               - --certificate-github-workflow-ref
               - refs/tags/{{.Version}}
+      - version_constraint: "true"
+        asset: vcluster-{{.OS}}-{{.Arch}}
+        format: raw
+        windows_arm_emulation: true
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+          cosign:
+            bundle:
+              type: github_release
+              asset: checksums.txt.sigstore.json
+            opts:
+              - --certificate-identity
+              - https://github.com/loft-sh/vcluster-pro/.github/workflows/release.yaml@refs/tags/{{.Version}}
+              - --certificate-oidc-issuer
+              - https://token.actions.githubusercontent.com
   - type: github_release
     repo_owner: logdyhq
     repo_name: logdy-core
@@ -73076,21 +73662,6 @@ packages:
               file_format: regexp
               pattern:
                 checksum: (\b[A-Fa-f0-9]{64}\b)
-  - name: micelio.dev/hif
-    type: http
-    description: hif - the Micelio command-line client. A forge-first version-control system for the agent era
-    link: https://micelio.dev
-    url: https://releases.micelio.dev/hif/{{.Version}}/hif-{{.OS}}-{{.Arch}}.{{.Format}}
-    replacements:
-      amd64: x64
-    format: tar.gz
-    supported_envs:
-      - darwin
-      - linux
-    checksum:
-      type: http
-      url: https://releases.micelio.dev/hif/{{.Version}}/SHA256SUMS
-      algorithm: sha256
   - type: github_release
     repo_owner: michidk
     repo_name: vscli
@@ -76360,7 +76931,7 @@ packages:
         files:
           - name: mailsend-go
             src: "{{.AssetWithoutExt}}/mailsend-go-{{.Version}}-{{.OS}}-{{.Arch}}"
-      - version_constraint: "true"
+      - version_constraint: semver("<= 1.0.12")
         asset: mailsend-go-{{.Version}}-{{.OS}}-{{.Arch}}.d.{{.Format}}
         format: tar.gz
         windows_arm_emulation: true
@@ -76374,6 +76945,20 @@ packages:
         files:
           - name: mailsend-go
             src: mailsend-go-{{.Version}}-{{.OS}}-{{.Arch}}
+      - version_constraint: "true"
+        asset: mailsend-go-{{.Version}}-{{.OS}}-{{.Arch}}.d.{{.Format}}
+        format: tar.gz
+        windows_arm_emulation: true
+        checksum:
+          type: github_release
+          asset: mailsend-go-{{.Version}}-checksums.txt
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
+        files:
+          - name: mailsend-go
+            src: "{{.AssetWithoutExt}}/mailsend-go-{{.Version}}-{{.OS}}-{{.Arch}}"
   - type: github_release
     repo_owner: mutagen-io
     repo_name: mutagen
@@ -76398,6 +76983,18 @@ packages:
     description: "Open-source AI coding agent and agent runtime: one binary, any model, MCP-native. Runs in terminal, CI, or as a daemon"
     version_constraint: "false"
     version_overrides:
+      - version_constraint: semver("<= 0.72.1")
+        asset: octomind-{{.Version}}-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-musl
+          windows: pc-windows-msvc
+        overrides:
+          - goos: windows
+            format: zip
       - version_constraint: "true"
         asset: octomind-{{.Version}}-{{.Arch}}-{{.OS}}.{{.Format}}
         format: tar.gz
@@ -76410,6 +77007,10 @@ packages:
         overrides:
           - goos: windows
             format: zip
+        supported_envs:
+          - darwin/arm64
+          - linux
+          - windows
   - type: github_release
     repo_owner: mvdan
     repo_name: gofumpt
@@ -76760,8 +77361,10 @@ packages:
       - name: playwright
     version_constraint: "false"
     version_overrides:
-      - version_constraint: "true"
+      - version_constraint: semver("<= 0.6000.0")
         path: github.com/playwright-community/playwright-go/cmd/playwright
+      - version_constraint: "true"
+        path: github.com/mxschmitt/playwright-go/cmd/playwright
   - type: github_release
     repo_owner: nabeken
     repo_name: go-github-apps
@@ -78353,6 +78956,66 @@ packages:
           - linux
           - darwin/arm64
           - windows/amd64
+  - type: github_release
+    repo_owner: nika-open
+    repo_name: nika
+    aliases:
+      - name: supernovae-st/nika
+    description: Workflow language and runner for AI jobs - one .nika.yaml file, statically checked before any token is spent, hash-chained run traces
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 0.80.0-alpha.4")
+        no_asset: true
+      - version_constraint: semver("<= 0.105.0")
+        asset: nika-{{.OS}}-{{.Arch}}-{{trimV .Version}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x64
+          darwin: macos
+        checksum:
+          type: github_release
+          asset: SHA256SUMS
+          algorithm: sha256
+        supported_envs:
+          - linux
+          - darwin
+      - version_constraint: semver("<= 0.124.4")
+        asset: nika-{{.OS}}-{{.Arch}}-{{trimV .Version}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x64
+          darwin: macos
+        checksum:
+          type: github_release
+          asset: SHA256SUMS
+          algorithm: sha256
+        slsa_provenance:
+          type: github_release
+          asset: multiple.intoto.jsonl
+          source_uri: github.com/supernovae-st/nika
+          source_tag: "-"
+        supported_envs:
+          - linux
+          - darwin
+      - version_constraint: "true"
+        asset: nika-{{.OS}}-{{.Arch}}-{{trimV .Version}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x64
+          darwin: macos
+        checksum:
+          type: github_release
+          asset: SHA256SUMS
+          algorithm: sha256
+        github_artifact_attestations:
+          signer_workflow: nika-open/nika/.github/workflows/release.yml
+        slsa_provenance:
+          type: github_release
+          asset: multiple.intoto.jsonl
+          source_tag: "-"
+        supported_envs:
+          - linux
+          - darwin
   - type: github_release
     repo_owner: nikochiko
     repo_name: autosaved
@@ -80447,7 +81110,7 @@ packages:
     description: Regal is a linter for Rego, with the goal of making your Rego magnificent
     version_constraint: "false"
     version_overrides:
-      - version_constraint: "true"
+      - version_constraint: semver("<= 0.43.0")
         asset: regal_{{.OS}}_{{.Arch}}
         format: raw
         windows_arm_emulation: true
@@ -80460,6 +81123,22 @@ packages:
           type: github_release
           asset: checksums.txt
           algorithm: sha256
+      - version_constraint: "true"
+        asset: regal_{{.OS}}_{{.Arch}}
+        format: raw
+        replacements:
+          amd64: x86_64
+          darwin: Darwin
+          linux: Linux
+          windows: Windows
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        supported_envs:
+          - linux
+          - darwin/arm64
+          - windows
   - type: github_release
     repo_owner: openai
     repo_name: codex
@@ -81038,7 +81717,7 @@ packages:
           - goos: darwin
             goarch: arm64
             asset: opengrep_{{.OS}}_{{.Arch}}
-      - version_constraint: "true"
+      - version_constraint: semver("<= 1.33.1")
         asset: opengrep_{{.OS}}_x86
         format: raw
         replacements:
@@ -81055,6 +81734,35 @@ packages:
           - goos: darwin
             goarch: arm64
             asset: opengrep_{{.OS}}_{{.Arch}}
+        cosign:
+          opts:
+            - --certificate
+            - https://github.com/opengrep/opengrep/releases/download/{{.Version}}/{{.Asset}}.cert
+            - --signature
+            - https://github.com/opengrep/opengrep/releases/download/{{.Version}}/{{.Asset}}.sig
+            - --certificate-identity-regexp
+            - https://github.com/opengrep/opengrep.+
+            - --certificate-oidc-issuer
+            - https://token.actions.githubusercontent.com
+            - --certificate-github-workflow-repository
+            - opengrep/opengrep
+      - version_constraint: "true"
+        asset: opengrep_{{.OS}}_x86
+        format: raw
+        replacements:
+          darwin: osx
+        overrides:
+          - goos: linux
+            goarch: arm64
+            asset: opengrep_{{.OS}}_{{.Arch}}
+            replacements:
+              arm64: aarch64
+          - goos: darwin
+            goarch: arm64
+            asset: opengrep_{{.OS}}_{{.Arch}}
+          - goos: windows
+            format: zip
+            asset: opengrep_{{.OS}}_x86.{{.Format}}
         cosign:
           opts:
             - --certificate
@@ -81257,7 +81965,7 @@ packages:
               type: github_release
               asset: '{{trimSuffix ".exe" .Asset}}.sha256'
               algorithm: sha256
-      - version_constraint: "true"
+      - version_constraint: semver("<= 1.2.64")
         asset: rosa_{{.OS}}_{{.Arch}}.{{.Format}}
         format: tar.gz
         replacements:
@@ -81272,6 +81980,13 @@ packages:
         overrides:
           - goos: windows
             format: zip
+      - version_constraint: "true"
+        asset: rosa_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: zip
+        checksum:
+          type: github_release
+          asset: rosa_{{trimV .Version}}_SHA256SUMS
+          algorithm: sha256
   - type: github_release
     repo_owner: opentofu
     repo_name: opentofu
@@ -82511,7 +83226,7 @@ packages:
         overrides:
           - goos: windows
             format: zip
-      - version_constraint: "true"
+      - version_constraint: semver("<= 0.8.2")
         asset: ouch-{{.Arch}}-{{.OS}}.{{.Format}}
         format: tar.gz
         rosetta2: true
@@ -82529,6 +83244,33 @@ packages:
             format: zip
         github_artifact_attestations:
           signer_workflow: ouch-org/ouch/.github/workflows/draft-release-automatic-trigger.yml
+      - version_constraint: "true"
+        asset: ouch-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        rosetta2: true
+        files:
+          - name: ouch
+            src: "{{.AssetWithoutExt}}/ouch"
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-musl
+          windows: pc-windows-msvc
+        overrides:
+          - goos: windows
+            format: zip
+        cosign:
+          bundle:
+            type: github_release
+            asset: "{{.Asset}}.sigstore.json"
+          opts:
+            - --certificate-identity-regexp
+            - ^https://github\.com/ouch-org/ouch/\.github/workflows/draft-release-automatic-trigger\.yml@refs/tags/
+            - --certificate-oidc-issuer
+            - https://token.actions.githubusercontent.com
+            - --certificate-github-workflow-repository
+            - ouch-org/ouch
   - type: github_release
     repo_owner: out-of-cheese-error
     repo_name: the-way
@@ -85054,9 +85796,15 @@ packages:
         supported_envs:
           - linux
           - windows
-      - version_constraint: "true"
+      - version_constraint: semver("<= 0.2.25")
         asset: upgit_{{.OS}}_{{.Arch}}
         format: raw
+        replacements:
+          darwin: macos
+          windows: win
+      - version_constraint: "true"
+        asset: upgit_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: zip
         replacements:
           darwin: macos
           windows: win
@@ -88177,7 +88925,7 @@ packages:
         supported_envs:
           - linux
           - darwin
-      - version_constraint: "true"
+      - version_constraint: semver("<= 0.6.1")
         asset: ripwire-{{trimV .Version}}-{{.OS}}-{{.Arch}}.{{.Format}}
         format: tar.gz
         files:
@@ -88193,6 +88941,43 @@ packages:
         supported_envs:
           - linux
           - darwin
+      - version_constraint: semver("<= 0.6.2")
+        asset: ripwire-{{trimV .Version}}-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        files:
+          - name: ripwire
+            src: ripwire-{{trimV .Version}}-{{.OS}}-{{.Arch}}/ripwire
+        replacements:
+          amd64: x64
+          darwin: macos
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
+        supported_envs:
+          - linux
+          - darwin/arm64
+      - version_constraint: "true"
+        asset: ripwire-{{trimV .Version}}-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        windows_arm_emulation: true
+        files:
+          - name: ripwire
+            src: ripwire-{{trimV .Version}}-{{.OS}}-{{.Arch}}/ripwire
+        replacements:
+          amd64: x64
+          darwin: macos
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
+        supported_envs:
+          - linux
+          - darwin/arm64
+          - windows
   - name: redhat.com/openshift-install
     type: http
     url: https://mirror.openshift.com/pub/openshift-v4/{{.Arch}}/clients/ocp/{{trimV .Version}}/openshift-install-{{.OS}}.tar.gz
@@ -91500,6 +92285,39 @@ packages:
         replacements:
           amd64: x64
           darwin: macos
+  - type: github_release
+    repo_owner: samvallad33
+    repo_name: vestige
+    description: Deterministic nervous system for AI coding agents replacing probabilistic guesswork with hard sub-millisecond code rules, signed Strata causal logs, and offline Ed25519 DSSE PR proofs
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: "true"
+        asset: vestige-mcp-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        windows_arm_emulation: true
+        files:
+          - name: vestige
+          - name: vestige-mcp
+          - name: vestige-hook
+          - name: vestige-restore
+          - name: vestige-upgrade
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-gnu
+          windows: pc-windows-msvc
+        overrides:
+          - goos: windows
+            format: zip
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
+        supported_envs:
+          - darwin
+          - linux
+          - windows
   - type: github_release
     repo_owner: samwho
     repo_name: spacer
@@ -96091,28 +96909,6 @@ packages:
         overrides:
           - goos: windows
             format: zip
-  - name: snaplet/cli
-    type: http
-    description: Seed your PostgreSQL database with production-like data so you can code, debug, and test with ease
-    link: https://www.snaplet.dev/
-    # See https://app.snaplet.dev/get-cli/ for URL structure
-    url: https://snaplet-public.s3-accelerate.amazonaws.com/cli/beta/snaplet-{{.OS}}-{{.Arch}}-{{.Version}}
-    overrides:
-      - goos: darwin
-        goarch: arm64
-        replacements:
-          arm64: x64
-    supported_envs:
-      - linux
-      - darwin
-      - windows/amd64
-    replacements:
-      windows: win
-      darwin: macos
-      amd64: x64
-    files:
-      - name: snaplet
-    format: raw
   - type: github_release
     repo_owner: snyk
     repo_name: cli
@@ -99557,61 +100353,6 @@ packages:
         overrides:
           - goos: windows
             format: zip
-  - type: github_release
-    repo_owner: supernovae-st
-    repo_name: nika
-    description: Workflow language and runner for AI jobs - one .nika.yaml file, statically checked before any token is spent, hash-chained run traces
-    version_constraint: "false"
-    version_overrides:
-      - version_constraint: semver("<= 0.80.0-alpha.4")
-        no_asset: true
-      - version_constraint: semver("<= 0.104.0")
-        asset: nika-{{.OS}}-{{.Arch}}-{{trimV .Version}}.{{.Format}}
-        format: tar.gz
-        replacements:
-          amd64: x64
-          darwin: macos
-        checksum:
-          type: github_release
-          asset: SHA256SUMS
-          algorithm: sha256
-        supported_envs:
-          - linux
-          - darwin
-      - version_constraint: semver("<= 0.105.0")
-        asset: nika-{{.OS}}-{{.Arch}}-{{trimV .Version}}.{{.Format}}
-        format: tar.gz
-        replacements:
-          amd64: x64
-          darwin: macos
-        checksum:
-          type: github_release
-          asset: SHA256SUMS
-          algorithm: sha256
-        github_artifact_attestations:
-          signer_workflow: supernovae-st/nika/.github/workflows/release.yml
-        supported_envs:
-          - linux
-          - darwin
-      - version_constraint: "true"
-        asset: nika-{{.OS}}-{{.Arch}}-{{trimV .Version}}.{{.Format}}
-        format: tar.gz
-        replacements:
-          amd64: x64
-          darwin: macos
-        checksum:
-          type: github_release
-          asset: SHA256SUMS
-          algorithm: sha256
-        github_artifact_attestations:
-          signer_workflow: supernovae-st/nika/.github/workflows/release.yml
-        slsa_provenance:
-          type: github_release
-          asset: multiple.intoto.jsonl
-          source_tag: "-"
-        supported_envs:
-          - linux
-          - darwin
   - type: github_release
     repo_owner: superradcompany
     repo_name: microsandbox
@@ -103278,6 +104019,18 @@ packages:
             files:
               - name: tailscale
                 src: Distribution.pkg/Payload/Contents/MacOS/Tailscale
+      # v1.106.7 is a patch release that fixes only the Android app (https://tailscale.com/changelog).
+      # It was published for macOS and Android, but not as Linux tarballs, which stay at v1.106.6.
+      - version_constraint: Version == "v1.106.7"
+        supported_envs:
+          - darwin
+        overrides:
+          - goos: darwin
+            url: https://pkgs.tailscale.com/stable/Tailscale-{{trimV .Version}}-macos.{{.Format}}
+            format: pkg
+            files:
+              - name: tailscale
+                src: Distribution.pkg/Payload/Tailscale.app/Contents/MacOS/Tailscale
       - version_constraint: "true"
         overrides:
           - goos: darwin
@@ -103713,25 +104466,7 @@ packages:
     repo_name: taplo
     name: tamasfe/taplo/full
     description: A TOML toolkit written in Rust
-    version_constraint: not (Version startsWith "release-taplo-cli-") and not (Version startsWith "release-cli-") and semver(">= 0.8.0")
-    asset: taplo-full-{{.OS}}-{{.Arch}}.{{.Format}}
-    replacements:
-      amd64: x86_64
-      arm64: aarch64
-    supported_envs:
-      - darwin
-      - linux
-      - windows/amd64
-    format: gz
-    files:
-      - name: taplo
-        src: taplo-full-{{.OS}}-{{.Arch}}
-    overrides:
-      - goos: windows
-        format: zip
-        files:
-          - name: taplo
-            src: taplo.exe
+    version_constraint: "false"
     version_overrides:
       - version_constraint: Version startsWith "release-taplo-cli-"
         asset: taplo-full-{{.Arch}}-{{.OS}}-gnu.{{.Format}}
@@ -103744,7 +104479,6 @@ packages:
           amd64: x86_64
           darwin: apple-darwin
           linux: unknown-linux
-        overrides: []
         files:
           - name: taplo
       - version_constraint: Version startsWith "release-cli-" and semverWithVersion(">= 0.6.0", trimPrefix(Version, "release-cli-"))
@@ -103758,9 +104492,29 @@ packages:
           amd64: x86_64
           darwin: apple-darwin
           linux: unknown-linux
-        overrides: []
         files:
           - name: taplo
+      - version_constraint: not (Version startsWith "release-taplo-cli-") and not (Version startsWith "release-cli-") and semver(">= 0.8.0") and semver("<= 0.9.3")
+        asset: taplo-full-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: gz
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+        supported_envs:
+          - darwin
+          - linux
+          - windows/amd64
+        files:
+          - name: taplo
+            src: taplo-full-{{.OS}}-{{.Arch}}
+        overrides:
+          - goos: windows
+            format: zip
+            files:
+              - name: taplo
+      - version_constraint: "true"
+        no_asset: true
+        error_message: taplo-full assets are no longer released from 0.10.0. Use tamasfe/taplo instead, which includes the lsp and lint features by default
   - type: github_release
     repo_owner: taskctl
     repo_name: taskctl
@@ -105836,7 +106590,7 @@ packages:
         supported_envs:
           - linux
           - windows/amd64
-      - version_constraint: "true"
+      - version_constraint: semver("<= 0.7.38")
         asset: kestrel-nvr-{{.Version}}-{{.OS}}-{{.Arch}}.{{.Format}}
         format: zip
         windows_arm_emulation: true
@@ -105871,6 +106625,32 @@ packages:
         supported_envs:
           - linux
           - windows/amd64
+      - version_constraint: "true"
+        asset: kestrel-nvr-{{.Version}}-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+        checksum:
+          type: github_release
+          asset: SHA256SUMS
+          algorithm: sha256
+          cosign:
+            bundle:
+              type: github_release
+              asset: kestrel-nvr-{{trimV .Version}}.sigstore.json
+            opts:
+              - --certificate-identity
+              - https://github.com/timmo001/kestrel/.github/workflows/build.yml@refs/tags/{{.Version}}
+              - --certificate-oidc-issuer
+              - https://token.actions.githubusercontent.com
+        github_artifact_attestations:
+          signer_workflow: timmo001/kestrel/.github/workflows/build.yml
+        files:
+          - name: kestrel
+            src: kestrel-nvr-{{.Version}}-{{.OS}}-{{.Arch}}/bin/kestrel
+        supported_envs:
+          - linux
   - type: github_release
     repo_owner: timmo001
     repo_name: system-bridge
@@ -107229,12 +108009,22 @@ packages:
           - darwin
           - windows
           - amd64
+      - version_constraint: semver("<= 0.33.5")
+        asset: trailbase_{{.Version}}_{{.Arch}}_{{.OS}}.{{.Format}}
+        format: zip
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+        overrides:
+          - goos: darwin
+            asset: trailbase_{{.Version}}_{{.Arch}}_apple_{{.OS}}.{{.Format}}
       - version_constraint: "true"
         asset: trailbase_{{.Version}}_{{.Arch}}_{{.OS}}.{{.Format}}
         format: zip
         windows_arm_emulation: true
         replacements:
           amd64: x86_64
+          arm64: aarch64
         overrides:
           - goos: darwin
             asset: trailbase_{{.Version}}_{{.Arch}}_apple_{{.OS}}.{{.Format}}
@@ -108961,14 +109751,13 @@ packages:
             type: github_release
             asset: "{{.Asset}}.cosign.bundle"
           opts:
-            - --certificate-identity
-            - https://github.com/ubugeeei-prod/vize/.github/workflows/release.yml@refs/tags/{{.Version}}
+            # Releases are signed from refs/tags/<version>, refs/heads/release/<version>, or refs/heads/main depending on the version.
+            - --certificate-identity-regexp
+            - "^https://github\\.com/ubugeeei-prod/vize/\\.github/workflows/release\\.yml@.+$"
             - --certificate-oidc-issuer
             - https://token.actions.githubusercontent.com
             - --certificate-github-workflow-repository
             - ubugeeei-prod/vize
-            - --certificate-github-workflow-ref
-            - refs/tags/{{.Version}}
   - type: github_release
     repo_owner: umlx5h
     repo_name: gtrash
@@ -110541,13 +111330,24 @@ packages:
       - version_constraint: semver("< 0.8.1")
         rosetta2: true
       - version_constraint: semver("< 1.0.0")
-      - version_constraint: "true"
+      - version_constraint: semver("<= 1.1.1")
         replacements:
           amd64: x86_64
           arm64: aarch64
           darwin: apple-darwin
           linux: unknown-linux-gnu
           windows: pc-windows-msvc
+      - version_constraint: "true"
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-musl
+          windows: pc-windows-msvc
+        supported_envs:
+          - darwin
+          - linux
+          - windows
   - type: github_release
     repo_owner: vektra
     repo_name: mockery
@@ -111984,6 +112784,18 @@ packages:
           type: github_release
           asset: checksums.txt
           algorithm: sha256
+      - version_constraint: semver("<= 0.14.5")
+        asset: harsh_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          darwin: Darwin
+          linux: Linux
+          windows: Windows
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
       - version_constraint: "true"
         asset: harsh_{{.OS}}_{{.Arch}}.{{.Format}}
         format: tar.gz
@@ -111992,6 +112804,9 @@ packages:
           darwin: Darwin
           linux: Linux
           windows: Windows
+        format_overrides:
+          - goos: windows
+            format: zip
         checksum:
           type: github_release
           asset: checksums.txt
@@ -113762,7 +114577,7 @@ packages:
           - goos: windows
             format: zip
       - version_constraint: "true"
-        asset: xo-{{trimV .Version}}-{{.OS}}-{{.Arch}}.{{.Format}}
+        asset: dbtpl-{{trimV .Version}}-{{.OS}}-{{.Arch}}.{{.Format}}
         format: tar.bz2
         windows_arm_emulation: true
         files:
@@ -114280,13 +115095,23 @@ packages:
     description: Pure Go ExifTool wrapper powered by WebAssembly
     version_constraint: "false"
     version_overrides:
-      - version_constraint: "true"
+      - version_constraint: semver("<= 1.2.0")
         asset: exiftool-go_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
         format: tar.gz
         checksum:
           type: github_release
           asset: exiftool-go_{{trimV .Version}}_checksums.txt
           algorithm: sha256
+      - version_constraint: "true"
+        asset: exiftool-go_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
   - type: github_release
     repo_owner: yashikota
     repo_name: genenv
