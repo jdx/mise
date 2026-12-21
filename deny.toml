@@ -70,10 +70,7 @@ feature-depth = 1
 # A list of advisory IDs to ignore. Note that ignored advisories will still
 # output a note when they are encountered.
 ignore = [
-  { id = "RUSTSEC-2023-0071", reason = "rsa Marvin attack - rsa 0.9 is transitive via pgp 0.21, and pgp (through 0.22.1) has not moved to the patched rsa 0.10 (age 0.13 uses rsa 0.10, and the age 0.11 that rops pulls in does not use rsa); no safe upgrade available" },
-  { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 constant-time advisory - transitive via pgp (cx448, elliptic-curve 0.13), where mise only verifies signatures over public data; the patched 0.7.6 is not semver-compatible with the 0.5 that pgp pins, so no safe upgrade available" },
-  { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512 backend advisory; the 5.x copy is on the patched 5.1.0, and curve25519-dalek 4.1.3 only remains via pgp 0.21 (which pins ^4 directly and through ed25519-dalek 2 and x25519-dalek 2) and the age 0.11 that rops 0.1.7 pulls in (pgp 0.22.1 still requires ^4). 4.1.3 selects the AVX-512 backend only when built on nightly, and mise builds on stable, so the affected backend is not compiled; no safe upgrade available" },
-  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained - all versions affected, no safe upgrade available; mise itself uses jiff, and chrono only remains transitively via tera (with chrono-tz), expr-lang (chrono-tz), rmcp (and schemars chrono04, which rmcp enables) and rops" },
+  { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512 backend advisory; the 5.x copy is on the patched 5.1.0, and curve25519-dalek 4.1.3 only remains via x25519-dalek 2 in the age 0.11 that rops 0.1.7 (no release since February) pulls in. 4.1.3 selects the AVX-512 backend only when built on nightly, and mise builds on stable, so the affected backend is not compiled; no safe upgrade available" },
   #"RUSTSEC-0000-0000",
   #{ id = "RUSTSEC-0000-0000", reason = "you can specify a reason the advisory is ignored" },
   #"a-crate-that-is-yanked@0.1.1", # you can also ignore yanked crate versions if you wish
