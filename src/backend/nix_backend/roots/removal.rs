@@ -341,8 +341,11 @@ impl NixStoreRemoval {
             jdix_store::system::Status::Healthy
         )
         .then(|| Path::new(jdix_store::system::STORE));
+        // Even a build without the `nix` feature may implode a root that a
+        // `nix`-enabled mise populated while running a workload with
+        // `nix.system_store`, whose marker lives in `/nix/store`.
         #[cfg(not(nix_store))]
-        let system = None;
+        let system = Some(Path::new("/nix/store"));
         Self::check_no_running_workloads_in(root, system)
     }
 
