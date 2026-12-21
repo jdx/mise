@@ -100,10 +100,15 @@ if [ "$(uname -s)" = "Darwin" ]; then
 fi
 
 # ---------- Phase 1: instrumented build ----------
-echo ">>> [1/3] Building instrumented binary ($PGO_BUILD_TOOL, profile=$PGO_PROFILE${PGO_TARGET:+, target=$PGO_TARGET})"
+# Disable LTO for the throwaway instrumented binary. -Cprofile-generate
+# inflates LLVM IR across every basic block, and combining that with fat LTO
+# (profile.serious.lto = true) OOMs macOS arm64 release runners. LLVM IR PGO
+# instruments pre-LTO, so profiles collected without LTO still apply cleanly
+# to the fat-LTO final build in phase 3b.
+echo ">>> [1/3] Building instrumented binary ($PGO_BUILD_TOOL, profile=$PGO_PROFILE${PGO_TARGET:+, target=$PGO_TARGET}, lto=off)"
 # shellcheck disable=SC2086 # intentional word-splitting on $target_arg
 RUSTFLAGS="${RUSTFLAGS:-} -Cprofile-generate=$PGO_PROFRAW_DIR" \
-	"$PGO_BUILD_TOOL" build --profile="$PGO_PROFILE" $target_arg --bin mise "$@"
+	"$PGO_BUILD_TOOL" build --profile="$PGO_PROFILE" --config "profile.${PGO_PROFILE}.lto=\"off\"" $target_arg --bin mise "$@"
 
 INSTRUMENTED_BIN="$REPO_ROOT/target/${target_dir_part}${PGO_PROFILE}/mise"
 if [ ! -x "$INSTRUMENTED_BIN" ]; then
