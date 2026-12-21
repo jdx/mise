@@ -340,13 +340,56 @@ impl NixStoreRemoval {
             jdix_store::system::status(),
             jdix_store::system::Status::Healthy
         )
-        .then(|| Path::new(jdix_store::system::STORE));
+        .then(|| PathBuf::from(jdix_store::system::STORE));
         // Even a build without the `nix` feature may implode a root that a
         // `nix`-enabled mise populated while running a workload with
-        // `nix.system_store`, whose marker lives in `/nix/store`.
+        // `nix.system_store`, whose marker lives in `/nix/store`. Only scan
+        // `/nix/store` when it is actually this user's mise-pkg system store.
         #[cfg(not(nix_store))]
-        let system = Some(Path::new("/nix/store"));
-        Self::check_no_running_workloads_in(root, system)
+        let system = Self::owned_system_store_in(Path::new("/"), nix::unistd::geteuid().as_raw());
+        Self::check_no_running_workloads_in(root, system.as_deref())
+    }
+
+    /// Mirrors `jdix_store::system::SystemStore::open_for` without requiring
+    /// `jdix_store` in non-`nix_store` builds.
+    #[cfg(any(not(nix_store), test))]
+    fn owned_system_store_in(fs_root: &Path, user: u32) -> Option<PathBuf> {
+        let nix = fs_root.join("nix");
+        let nix_meta = nix.symlink_metadata().ok()?;
+        if nix_meta.file_type().is_symlink()
+            || !nix_meta.is_dir()
+            || (nix_meta.uid() != 0 && nix_meta.uid() != user)
+            || nix_meta.mode() & 0o022 != 0
+        {
+            return None;
+        }
+        let marker = nix.join(".mise-pkg-store");
+        let marker_meta = marker.symlink_metadata().ok()?;
+        if !marker_meta.is_file()
+            || (marker_meta.uid() != 0 && marker_meta.uid() != user)
+            || marker_meta.mode() & 0o022 != 0
+            || marker_meta.len() > 64
+        {
+            return None;
+        }
+        let text = fs::read_to_string(&marker).ok()?;
+        let owner = text
+            .strip_prefix("mise-pkg-store v1\nuid ")
+            .and_then(|rest| rest.strip_suffix('\n'))
+            .and_then(|uid| uid.parse::<u32>().ok())?;
+        if owner != user {
+            return None;
+        }
+        let store = nix.join("store");
+        let store_meta = store.symlink_metadata().ok()?;
+        if store_meta.file_type().is_symlink()
+            || !store_meta.is_dir()
+            || store_meta.uid() != user
+            || store_meta.mode() & 0o777 != 0o700
+        {
+            return None;
+        }
+        Some(store)
     }
 
     fn check_no_running_workloads_in(
