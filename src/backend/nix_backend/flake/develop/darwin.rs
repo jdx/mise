@@ -30,15 +30,24 @@ pub(super) fn run(
             };
             let output = match result {
                 Ok(output) => output,
-                Err(BuildError::DevShellCleanup(cleanup)) => {
-                    // The command may already have finished. Deliver its result
-                    // even if the private inputs need manual cleanup.
+                Err(BuildError::DevShellCleanup(cleanup)) if cleanup.outcome.is_ok() => {
+                    // The command already finished. Deliver its result even if
+                    // the private inputs need manual cleanup.
                     warn!("{cleanup}");
                     cleanup.outcome?
                 }
                 Err(err) => {
                     running.finish_if_never_launched(&err);
-                    return Err(err.into());
+                    return match err {
+                        BuildError::DevShellCleanup(cleanup) => {
+                            warn!("{cleanup}");
+                            let Err(err) = cleanup.outcome else {
+                                unreachable!("Ok outcome handled above");
+                            };
+                            Err(err.into())
+                        }
+                        err => Err(err.into()),
+                    };
                 }
             };
             running.finish()?;

@@ -208,13 +208,16 @@ impl Running<'_> {
         }
     }
 
-    /// Clear the marker when a development command failed before launch.
-    /// Errors that may have started the command keep the marker in place.
+    /// Clear the marker when a development command failed before launch or a
+    /// cleanup error confirms the command already exited. Errors that may have
+    /// started the command without confirming exit keep the marker in place.
     pub(in super::super) fn finish_if_never_launched(self, err: &jdix_nix_build::BuildError) {
-        if !err.may_have_launched()
+        if (!err.may_have_launched() || cleanup_confirms_exit(err))
             && let Err(cleanup) = self.finish()
         {
-            warn!("could not remove the running marker of a command that never started: {cleanup}");
+            warn!(
+                "could not remove the running marker of a command that is not running: {cleanup}"
+            );
         }
     }
 
@@ -229,6 +232,26 @@ impl Running<'_> {
             "Nix runtime lease marker changed"
         );
         Ok(())
+    }
+}
+
+fn cleanup_confirms_exit(err: &jdix_nix_build::BuildError) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(
+            err,
+            jdix_nix_build::BuildError::DevShellCleanup(cleanup) if cleanup.outcome.is_ok()
+        )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        err.snapshot_cleanup()
+            .is_some_and(|cleanup| cleanup.outcome.is_ok())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = err;
+        false
     }
 }
 
@@ -376,6 +399,117 @@ mod tests {
         running.finish_if_never_launched(&BuildError::Sandbox(SandboxError::Command(
             std::io::Error::other("wait failed"),
         )));
+        assert!(marker.exists());
+        drop(lease);
+        let error = close(&store).unwrap_err().to_string();
+        assert!(error.contains("unfinished Nix workload"), "{error}");
+        fs::remove_file(marker)?;
+        close(&store)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn finish_if_never_launched_handles_snapshot_cleanup_outcomes() -> Result<()> {
+        use jdix_nix_build::{BuildError, SnapshotCleanup};
+        use std::os::unix::process::ExitStatusExt;
+
+        let tmp = tempfile::tempdir()?;
+        let store = tmp.path().join("store");
+        fs::create_dir(&store)?;
+
+        // Never-launched snapshot cleanup failure clears the marker.
+        let lease = Lease::acquire(&store)?;
+        let running = lease.before_launch()?;
+        let marker = running.path.clone();
+        let err = BuildError::from(SnapshotCleanup {
+            directory: tmp.path().join("snap"),
+            started: false,
+            outcome: Err(io::Error::other("spawn failed")),
+            source: io::Error::other("rmdir failed"),
+        });
+        running.finish_if_never_launched(&err);
+        assert!(!marker.exists());
+        drop(lease);
+        close(&store)?;
+        reopen(&store)?;
+
+        // Started snapshot cleanup failure with confirmed exit status clears the marker.
+        let lease = Lease::acquire(&store)?;
+        let running = lease.before_launch()?;
+        let marker = running.path.clone();
+        let err = BuildError::from(SnapshotCleanup {
+            directory: tmp.path().join("snap"),
+            started: true,
+            outcome: Ok(std::process::ExitStatus::from_raw(0)),
+            source: io::Error::other("rmdir failed"),
+        });
+        running.finish_if_never_launched(&err);
+        assert!(!marker.exists());
+        drop(lease);
+        close(&store)?;
+        reopen(&store)?;
+
+        // Started snapshot cleanup failure with ambiguous outcome keeps the marker.
+        let lease = Lease::acquire(&store)?;
+        let running = lease.before_launch()?;
+        let marker = running.path.clone();
+        let err = BuildError::from(SnapshotCleanup {
+            directory: tmp.path().join("snap"),
+            started: true,
+            outcome: Err(io::Error::other("wait failed")),
+            source: io::Error::other("rmdir failed"),
+        });
+        running.finish_if_never_launched(&err);
+        assert!(marker.exists());
+        drop(lease);
+        let error = close(&store).unwrap_err().to_string();
+        assert!(error.contains("unfinished Nix workload"), "{error}");
+        fs::remove_file(marker)?;
+        close(&store)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn finish_if_never_launched_handles_dev_shell_cleanup_outcomes() -> Result<()> {
+        use jdix_nix_build::{BuildError, DevShellCleanup};
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{ExitStatus, Output};
+
+        let tmp = tempfile::tempdir()?;
+        let store = tmp.path().join("store");
+        fs::create_dir(&store)?;
+
+        // DevShellCleanup with Ok(Output) confirms the child exited and clears the marker.
+        let lease = Lease::acquire(&store)?;
+        let running = lease.before_launch()?;
+        let marker = running.path.clone();
+        let err = BuildError::DevShellCleanup(Box::new(DevShellCleanup {
+            directory: tmp.path().join("scratch"),
+            outcome: Ok(Output {
+                status: ExitStatus::from_raw(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            }),
+            source: io::Error::other("rmdir failed"),
+        }));
+        running.finish_if_never_launched(&err);
+        assert!(!marker.exists());
+        drop(lease);
+        close(&store)?;
+        reopen(&store)?;
+
+        // DevShellCleanup with Err outcome is ambiguous and keeps the marker.
+        let lease = Lease::acquire(&store)?;
+        let running = lease.before_launch()?;
+        let marker = running.path.clone();
+        let err = BuildError::DevShellCleanup(Box::new(DevShellCleanup {
+            directory: tmp.path().join("scratch"),
+            outcome: Err(io::Error::other("wait failed")),
+            source: io::Error::other("rmdir failed"),
+        }));
+        running.finish_if_never_launched(&err);
         assert!(marker.exists());
         drop(lease);
         let error = close(&store).unwrap_err().to_string();
