@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::host::Config;
 use crate::resources::{ResourceAction, ResourceId, ResourcePlan};
+use crate::subordinate_ids::{self, IdRange};
 
 pub use mise_bootstrap::AccountState;
 pub use mise_config::accounts::{GroupTomlConfig, UserTomlConfig};
@@ -40,8 +41,8 @@ impl Platform {
 /// Home directory of a macOS user that declares none, as for Apple's own
 /// service accounts.
 const MACOS_NO_HOME: &str = "/var/empty";
-/// Held by the privileged helper while it checks and writes macOS accounts.
-const MACOS_ACCOUNTS_LOCK: &str = "/var/run/mise-bootstrap-accounts.lock";
+/// Held by the privileged helper while it checks and writes accounts.
+const ACCOUNTS_LOCK: &str = "/var/run/mise-bootstrap-accounts.lock";
 
 #[derive(Clone, Debug)]
 pub struct GroupRequest {
@@ -69,6 +70,9 @@ pub struct UserRequest {
     pub move_home: bool,
     pub remove_home: bool,
     pub hidden: Option<bool>,
+    /// Declared `subuids` and `subgids`, with what `/etc/subuid` and
+    /// `/etc/subgid` hold for the user now. Linux only.
+    pub subordinate_ids: Vec<subordinate_ids::Declared>,
     /// GID of `group`: its declared or current GID when bootstrap manages it,
     /// otherwise the existing group's. macOS stores the number on the user.
     primary_gid: Option<u32>,
@@ -83,6 +87,49 @@ pub struct UserRequest {
 pub struct AccountRequests {
     pub groups: Vec<GroupRequest>,
     pub users: Vec<UserRequest>,
+}
+
+impl AccountRequests {
+    /// Leave these accounts as they are: their own entries, and any group
+    /// declared absent that one of them is in now, since removing it would
+    /// change that account's access too.
+    pub fn leave_users(&mut self, users: &[String]) {
+        if users.is_empty() {
+            return;
+        }
+        self.users.retain(|user| !users.contains(&user.name));
+        let memberships: Vec<Option<BTreeSet<String>>> =
+            users.iter().map(|user| groups_of(user)).collect();
+        self.groups.retain(|group| {
+            group.state != AccountState::Absent
+                || !memberships.iter().any(|groups| {
+                    // when they cannot be listed, keep the group rather than
+                    // guess
+                    groups
+                        .as_ref()
+                        .is_none_or(|groups| groups.contains(&group.name))
+                })
+        });
+    }
+}
+
+/// The groups `user` is in now, as the system resolves them (`id -Gn`, which
+/// asks the name service, and on macOS the membership API, rather than
+/// reading member lists); empty for a user that does not exist, `None` when
+/// they cannot be listed.
+fn groups_of(user: &str) -> Option<BTreeSet<String>> {
+    match nix::unistd::User::from_name(user) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Some(BTreeSet::new()),
+        Err(_) => return None,
+    }
+    let output = Command::new("id").args(["-Gn", "--", user]).output().ok()?;
+    output.status.success().then(|| {
+        String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .map(str::to_string)
+            .collect()
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -150,6 +197,12 @@ enum AccountAction {
         create_home: bool,
         primary_gid: Option<u32>,
         hidden: Option<bool>,
+        #[serde(default)]
+        subordinate_ids: Vec<(subordinate_ids::Kind, IdRange)>,
+        /// The plan declares sub-IDs, so `useradd` gives this user no
+        /// default ranges and mise gives them after every other change.
+        #[serde(default)]
+        defer_default_subordinate_ids: bool,
     },
     UpdateUser {
         name: String,
@@ -163,6 +216,18 @@ enum AccountAction {
         move_home: bool,
         primary_gid: Option<u32>,
         hidden: Option<bool>,
+        #[serde(default)]
+        subordinate_ids: Vec<(subordinate_ids::Kind, IdRange)>,
+        /// The UID the user has once this update has run, as planned. The
+        /// sub-ID step refuses a user with another, such as one removed and
+        /// created again since the plan.
+        #[serde(default)]
+        planned_uid: Option<u32>,
+        /// The UID the plan saw. A plan that sets sub-IDs checks it before
+        /// the update, so a renumbering cannot turn a same-named account
+        /// made since into the planned one.
+        #[serde(default)]
+        inspected_uid: Option<u32>,
     },
     RemoveUser {
         name: String,
@@ -183,9 +248,28 @@ enum AccountStep {
         program: &'static str,
         args: Vec<String>,
     },
+    /// Refuse to go on unless `user` has `uid`. Linux only.
+    CheckUid { user: String, uid: u32 },
     /// Create a macOS home directory owned by the new user. `useradd` does
     /// this itself on Linux.
     CreateHome { path: PathBuf, uid: u32, gid: u32 },
+    /// Leave each declared range as the user's only one in `/etc/subuid` or
+    /// `/etc/subgid`, through `usermod`. Linux only.
+    SubordinateIds {
+        user: String,
+        /// The UID the user must have, when the plan knows it.
+        uid: Option<u32>,
+        ranges: Vec<(subordinate_ids::Kind, IdRange)>,
+    },
+    /// Give a new user the default range `useradd` would have, for each of
+    /// `kinds`. Runs after every other step of the plan. Linux only.
+    DefaultSubordinateIds {
+        user: String,
+        kinds: Vec<subordinate_ids::Kind>,
+        /// Every range the plan declares, which a default must not take
+        /// even when a failure left it unwritten.
+        reserved: Vec<(subordinate_ids::Kind, IdRange)>,
+    },
 }
 
 /// What the macOS helper reads from Directory Services before it removes an
@@ -290,7 +374,43 @@ pub fn requests_from_config(config: &Config) -> Result<AccountRequests> {
         .collect::<Result<Vec<_>>>()?;
     validate_requests(&groups, &users)?;
     resolve_primary_gids(&groups, &mut users)?;
+    mark_released_subordinate_ids(&mut users);
     Ok(AccountRequests { groups, users })
+}
+
+/// Note sub-ID conflicts with another declared user that this run frees
+/// first: an existing user it removes (`userdel` drops the user's ranges and
+/// refuses while the user has processes), or one it moves to a range of the
+/// same kind that no longer overlaps. A mover counts only once nothing stops
+/// its own change, so this repeats until nothing changes; two users that
+/// swap ranges never release each other and stay `unknown`.
+fn mark_released_subordinate_ids(users: &mut [UserRequest]) {
+    loop {
+        let mut changed = false;
+        for i in 0..users.len() {
+            for j in 0..users[i].subordinate_ids.len() {
+                let declared = &users[i].subordinate_ids[j];
+                if declared.inspection.conflicts_released
+                    || declared.inspection.conflicts.is_empty()
+                {
+                    continue;
+                }
+                // Every overlapping line has to go, not only the first.
+                let kind = declared.kind;
+                if declared.inspection.conflicts.iter().all(|entry| {
+                    users
+                        .iter()
+                        .any(|owner| owner.name == entry.owner && owner.releases(kind, entry.range))
+                }) {
+                    users[i].subordinate_ids[j].inspection.conflicts_released = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return;
+        }
+    }
 }
 
 fn resolve_primary_gids(groups: &[GroupRequest], users: &mut [UserRequest]) -> Result<()> {
@@ -526,6 +646,7 @@ impl UserRequest {
             move_home: false,
             remove_home: false,
             hidden: None,
+            subordinate_ids: vec![],
             primary_gid: None,
             nonlocal_groups: vec![],
             platform: Platform::current(),
@@ -552,7 +673,9 @@ impl UserRequest {
                 || config.system
                 || config.create_home.is_some()
                 || config.move_home
-                || config.hidden.is_some())
+                || config.hidden.is_some()
+                || config.subuids.is_some()
+                || config.subgids.is_some())
         {
             bail!("absent bootstrap user '{name}' may only set state and remove_home");
         }
@@ -608,6 +731,33 @@ impl UserRequest {
             Platform::Linux => !config.system,
             Platform::Macos => config.home.is_some(),
         });
+        // Lines that name the current or the declared UID count as the
+        // user's; they differ before a renumbering.
+        let mut uids = vec![];
+        if let UserInspection::Present { uid, .. } = &inspection {
+            uids.push(*uid);
+        }
+        uids.extend(config.uid.filter(|uid| !uids.contains(uid)));
+        let mut declared_ids = vec![];
+        for (kind, range) in [
+            (subordinate_ids::Kind::Uid, config.subuids),
+            (subordinate_ids::Kind::Gid, config.subgids),
+        ] {
+            let Some(range) = range else {
+                continue;
+            };
+            let desired = subordinate_ids::validate(&name, kind, range)?;
+            declared_ids.push(subordinate_ids::Declared {
+                kind,
+                desired,
+                inspection: subordinate_ids::Inspection::new(
+                    &subordinate_ids::read(kind)?,
+                    &name,
+                    &uids,
+                    desired,
+                ),
+            });
+        }
         Ok(Self {
             name,
             state: config.state,
@@ -623,6 +773,7 @@ impl UserRequest {
             move_home: config.move_home,
             remove_home: config.remove_home,
             hidden: config.hidden,
+            subordinate_ids: declared_ids,
             primary_gid: None,
             nonlocal_groups: vec![],
             platform,
@@ -669,7 +820,20 @@ impl UserRequest {
                 ResourcePlan::new(id, "absent", desired, ResourceAction::Noop)
             }
             (UserInspection::Missing, AccountState::Present) => {
-                ResourcePlan::new(id, "absent", desired, ResourceAction::Create)
+                match self.subordinate_id_conflicts() {
+                    Some(conflicts) => ResourcePlan::new(
+                        id,
+                        format!("absent; {conflicts}"),
+                        desired,
+                        ResourceAction::Unknown,
+                    ),
+                    None => ResourcePlan::new(
+                        id,
+                        format!("absent{}", self.subordinate_id_handovers()),
+                        desired,
+                        ResourceAction::Create,
+                    ),
+                }
             }
             (UserInspection::Present { uid, .. }, AccountState::Absent)
                 if *uid == 0 || *uid == invoking_uid() =>
@@ -724,7 +888,11 @@ impl UserRequest {
                         .comment
                         .as_ref()
                         .is_none_or(|desired| desired == comment)
-                    && self.hidden.is_none_or(|desired| desired == *hidden);
+                    && self.hidden.is_none_or(|desired| desired == *hidden)
+                    && self
+                        .subordinate_ids
+                        .iter()
+                        .all(subordinate_ids::Declared::converged);
                 // macOS has no usermod to re-own a user's files under a new
                 // UID, so mise never renumbers an existing macOS user.
                 let renumber_on_macos = self.platform == Platform::Macos
@@ -739,6 +907,24 @@ impl UserRequest {
                 let mut current = describe_user(*uid, primary_group, groups, home, shell, comment);
                 if self.platform == Platform::Macos {
                     current.push_str(&format!("; hidden {hidden}"));
+                }
+                for declared in &self.subordinate_ids {
+                    current.push_str(&format!(
+                        "; {} {}",
+                        declared.kind.key(),
+                        declared.inspection.describe()
+                    ));
+                }
+                if let Some(conflicts) = self.subordinate_id_conflicts() {
+                    current.push_str(&format!("; {conflicts}"));
+                    return ResourcePlan::new(id, current, desired, ResourceAction::Unknown);
+                }
+                current.push_str(&self.subordinate_id_handovers());
+                if action == ResourceAction::Update && self.replaces_subordinate_ids() {
+                    current.push_str(&format!(
+                        "; changing its sub-IDs needs `podman system migrate` as {}",
+                        self.name
+                    ));
                 }
                 ResourcePlan::new(id, current, desired, action)
             }
@@ -760,6 +946,75 @@ impl UserRequest {
                 ResourceAction::Unknown,
             ),
         }
+    }
+
+    /// Why declared sub-ID ranges cannot be applied, joined for a plan.
+    fn subordinate_id_conflicts(&self) -> Option<String> {
+        let renumbering = self.renumbering();
+        let conflicts = self
+            .subordinate_ids
+            .iter()
+            .filter_map(|declared| declared.blocker(renumbering))
+            .collect::<Vec<_>>();
+        (!conflicts.is_empty()).then(|| conflicts.join("; "))
+    }
+
+    /// Ranges this user takes over from users this run frees first, as plan
+    /// text that starts with "; ".
+    fn subordinate_id_handovers(&self) -> String {
+        self.subordinate_ids
+            .iter()
+            .filter_map(subordinate_ids::Declared::handover)
+            .map(|handover| format!("; {handover}"))
+            .collect()
+    }
+
+    /// Whether applying this user drops its line holding `range` of `kind`.
+    fn releases(&self, kind: subordinate_ids::Kind, range: IdRange) -> bool {
+        match self.state {
+            AccountState::Absent => self.plan().action == ResourceAction::Remove,
+            AccountState::Present => {
+                self.subordinate_ids
+                    .iter()
+                    .any(|declared| declared.kind == kind && !declared.desired.overlaps(range))
+                    && self.plan().action != ResourceAction::Unknown
+            }
+        }
+    }
+
+    /// The users that must release a range before this one's step.
+    fn released_by(&self) -> impl Iterator<Item = &str> {
+        self.subordinate_ids
+            .iter()
+            .filter(|declared| declared.inspection.conflicts_released)
+            .flat_map(|declared| &declared.inspection.conflicts)
+            .map(|entry| entry.owner.as_str())
+    }
+
+    /// Whether an update changes the UID of an existing user.
+    fn renumbering(&self) -> bool {
+        match &self.inspection {
+            UserInspection::Present { uid, .. } => self.uid.is_some_and(|desired| desired != *uid),
+            _ => false,
+        }
+    }
+
+    /// Whether applying replaces sub-ID ranges an existing user already has.
+    /// Rootless container storage made under the old ranges keeps them until
+    /// `podman system migrate`, which mise leaves to the user.
+    fn replaces_subordinate_ids(&self) -> bool {
+        matches!(self.inspection, UserInspection::Present { .. })
+            && self
+                .subordinate_ids
+                .iter()
+                .any(|declared| !declared.converged() && !declared.inspection.own.is_empty())
+    }
+
+    fn declared_subordinate_ids(&self) -> Vec<(subordinate_ids::Kind, IdRange)> {
+        self.subordinate_ids
+            .iter()
+            .map(|declared| (declared.kind, declared.desired))
+            .collect()
     }
 
     pub(crate) fn current_primary_group(&self) -> Option<&str> {
@@ -809,6 +1064,9 @@ impl UserRequest {
         if let Some(hidden) = self.hidden {
             parts.push(format!("hidden {hidden}"));
         }
+        for declared in &self.subordinate_ids {
+            parts.push(format!("{} {}", declared.kind.key(), declared.desired));
+        }
         parts.join("; ")
     }
 
@@ -838,6 +1096,8 @@ impl UserRequest {
                 create_home: self.create_home,
                 primary_gid: self.primary_gid,
                 hidden: self.hidden,
+                subordinate_ids: self.declared_subordinate_ids(),
+                defer_default_subordinate_ids: false,
             })),
             ResourceAction::Update => Ok(Some(AccountAction::UpdateUser {
                 name: self.name.clone(),
@@ -854,6 +1114,15 @@ impl UserRequest {
                 move_home: self.move_home,
                 primary_gid: self.primary_gid,
                 hidden: self.hidden,
+                subordinate_ids: self.declared_subordinate_ids(),
+                planned_uid: match &self.inspection {
+                    UserInspection::Present { uid, .. } => self.uid.or(Some(*uid)),
+                    _ => self.uid,
+                },
+                inspected_uid: match &self.inspection {
+                    UserInspection::Present { uid, .. } => Some(*uid),
+                    _ => None,
+                },
             })),
             ResourceAction::Remove => Ok(Some(AccountAction::RemoveUser {
                 name: self.name.clone(),
@@ -909,6 +1178,16 @@ fn validate_user_for_platform(
             if config.create_home == Some(true) && config.home.is_none() {
                 bail!("bootstrap user '{name}' sets create_home without home");
             }
+            for (set, field) in [
+                (config.subuids.is_some(), "subuids"),
+                (config.subgids.is_some(), "subgids"),
+            ] {
+                if set {
+                    bail!(
+                        "bootstrap user '{name}' sets {field}, which only applies on Linux: macOS has no /etc/subuid or /etc/subgid"
+                    );
+                }
+            }
         }
     }
     Ok(())
@@ -943,6 +1222,28 @@ fn validate_requests(groups: &[GroupRequest], users: &[UserRequest]) -> Result<(
                 "bootstrap users '{other}' and '{}' both declare uid {uid}",
                 user.name
             );
+        }
+    }
+    let present = users
+        .iter()
+        .filter(|user| user.state == AccountState::Present)
+        .collect::<Vec<_>>();
+    for (i, user) in present.iter().enumerate() {
+        for other in &present[i + 1..] {
+            for mine in &user.subordinate_ids {
+                if let Some(theirs) = other.subordinate_ids.iter().find(|theirs| {
+                    theirs.kind == mine.kind && theirs.desired.overlaps(mine.desired)
+                }) {
+                    bail!(
+                        "bootstrap users '{}' and '{}' declare overlapping {}: {} and {}",
+                        user.name,
+                        other.name,
+                        mine.kind.key(),
+                        mine.desired,
+                        theirs.desired
+                    );
+                }
+            }
         }
     }
     let managed_groups = groups
@@ -1151,6 +1452,37 @@ fn validate_account_path(name: &str, field: &str, path: &std::path::Path) -> Res
     Ok(())
 }
 
+/// The order users are applied in: as declared, except that users removed to
+/// free a sub-ID range for another go first, and a user that releases a
+/// range goes before the user that takes it over. Other removals come last.
+/// New users' default sub-ID ranges wait until the end of the plan (see
+/// `defer_default_subordinate_ids`), so the order cannot hand one a range
+/// that another user declares.
+fn user_order(users: &[UserRequest]) -> Vec<&UserRequest> {
+    let mut remaining = users
+        .iter()
+        .filter(|user| user.state == AccountState::Present)
+        .collect::<Vec<_>>();
+    let mut order = vec![];
+    while !remaining.is_empty() {
+        // Releases never form a cycle, so some user always waits for none.
+        let next = remaining
+            .iter()
+            .position(|user| {
+                user.released_by()
+                    .all(|owner| !remaining.iter().any(|other| other.name == owner))
+            })
+            .unwrap_or(0);
+        order.push(remaining.remove(next));
+    }
+    order.extend(
+        users
+            .iter()
+            .filter(|user| user.state == AccountState::Absent),
+    );
+    order
+}
+
 pub fn plans(requests: &AccountRequests) -> Vec<ResourcePlan> {
     requests
         .groups
@@ -1176,24 +1508,7 @@ pub fn apply(requests: &AccountRequests, dry_run: bool, yes: bool) -> Result<boo
             &mut unknown,
         )?;
     }
-    for user in requests
-        .users
-        .iter()
-        .filter(|user| user.state == AccountState::Present)
-    {
-        collect_action(
-            user.plan(),
-            || user.action(),
-            dry_run,
-            &mut actions,
-            &mut unknown,
-        )?;
-    }
-    for user in requests
-        .users
-        .iter()
-        .filter(|user| user.state == AccountState::Absent)
-    {
+    for user in user_order(&requests.users) {
         collect_action(
             user.plan(),
             || user.action(),
@@ -1214,6 +1529,20 @@ pub fn apply(requests: &AccountRequests, dry_run: bool, yes: bool) -> Result<boo
             &mut actions,
             &mut unknown,
         )?;
+    }
+    // A plain `useradd` gives a new user default ranges from the free space,
+    // which could take one that another user in this plan declares or frees.
+    // So when the plan declares any, every new user gets its defaults last.
+    if actions.iter().any(AccountAction::sets_subordinate_ids) {
+        for action in &mut actions {
+            if let AccountAction::CreateUser {
+                defer_default_subordinate_ids,
+                ..
+            } = action
+            {
+                *defer_default_subordinate_ids = true;
+            }
+        }
     }
     if dry_run {
         let has_unknown = !unknown.is_empty();
@@ -1289,50 +1618,46 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
         bail!("account plan is for {:?}, not this host", plan.platform);
     }
     // Hold a lock while checking and writing, so two runs of mise cannot both
-    // see an ID as free and then both write it.
-    let _lock = match plan.platform {
-        Platform::Macos => {
-            Some(mise_util::lock_file::LockFile::at(Path::new(MACOS_ACCOUNTS_LOCK)).lock()?)
-        }
-        Platform::Linux => None,
-    };
-    let result = plan
-        .actions
-        .into_iter()
-        .try_for_each(|action| match plan.platform {
-            Platform::Linux => action.linux_step().run(),
-            Platform::Macos => {
-                let mut wrote_record = false;
-                let mut new_home = None;
-                let result = action
-                    .clone()
-                    .macos_steps(&DsclDirectory)
-                    .and_then(|steps| {
-                        steps.into_iter().try_for_each(|step| {
-                            let is_record = matches!(step, AccountStep::Run { .. });
-                            let created = step.run_tracking_home()?;
-                            wrote_record |= is_record;
-                            new_home = new_home.take().or(created);
-                            Ok(())
-                        })
-                    });
-                match result {
-                    Err(error) if wrote_record || new_home.is_some() => {
-                        let problems = undo_failed_macos_create(&action, wrote_record, new_home);
-                        if problems.is_empty() {
-                            Err(error)
-                        } else {
-                            Err(error.wrap_err(format!(
-                                "{}, and undoing it left work to do by hand: {}",
-                                action.description(),
-                                problems.join("; ")
-                            )))
-                        }
+    // see an ID as free and then both write it. On Linux, shadow-utils guards
+    // UIDs and GIDs itself, but not a sub-ID range between mise's overlap
+    // check and its usermod call.
+    // Every Linux run takes it, since a plain `useradd` also writes a
+    // default range.
+    let _lock = mise_util::lock_file::LockFile::at(Path::new(ACCOUNTS_LOCK)).lock()?;
+    let result = match plan.platform {
+        Platform::Linux => apply_linux_plan(plan.actions),
+        Platform::Macos => plan.actions.into_iter().try_for_each(|action| {
+            let mut wrote_record = false;
+            let mut new_home = None;
+            let result = action
+                .clone()
+                .macos_steps(&DsclDirectory)
+                .and_then(|steps| {
+                    steps.into_iter().try_for_each(|step| {
+                        let is_record = matches!(step, AccountStep::Run { .. });
+                        let created = step.run_tracking_home()?;
+                        wrote_record |= is_record;
+                        new_home = new_home.take().or(created);
+                        Ok(())
+                    })
+                });
+            match result {
+                Err(error) if wrote_record || new_home.is_some() => {
+                    let problems = undo_failed_macos_create(&action, wrote_record, new_home);
+                    if problems.is_empty() {
+                        Err(error)
+                    } else {
+                        Err(error.wrap_err(format!(
+                            "{}, and undoing it left work to do by hand: {}",
+                            action.description(),
+                            problems.join("; ")
+                        )))
                     }
-                    result => result,
                 }
+                result => result,
             }
-        });
+        }),
+    };
     if plan.platform == Platform::Macos {
         // Later parts of this run, such as files owned by a new account, look
         // the account up by name; do not let a cached miss answer them.
@@ -1343,7 +1668,119 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
     result
 }
 
+/// Run a Linux plan in three passes. Every account command runs first, so a
+/// new user exists before an old one whose range it takes is removed. The
+/// sub-ID changes follow in plan order, which puts each user that releases a
+/// range before the one taking it over. New users' default ranges come last,
+/// and run even when something before them failed: the users created before
+/// it have none, and a later run would not add them, since mise does not
+/// manage ranges a user does not declare.
+fn apply_linux_plan(actions: Vec<AccountAction>) -> Result<()> {
+    let mut passes = linux_passes(actions);
+    // Defaults also stay off every range held when the run began, which a
+    // move or a removal in it may free: its former owner may still need to
+    // migrate off it.
+    if !passes.defaults.is_empty() {
+        let held = [subordinate_ids::Kind::Uid, subordinate_ids::Kind::Gid]
+            .into_iter()
+            .map(|kind| {
+                Ok(subordinate_ids::read(kind)?
+                    .into_iter()
+                    .map(move |entry| (kind, entry.range)))
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        for (_, step) in &mut passes.defaults {
+            if let AccountStep::DefaultSubordinateIds { reserved, .. } = step {
+                reserved.extend(held.iter().copied());
+            }
+        }
+    }
+    // The `useradd` commands that created their user, judged by exit status
+    // alone: looking the name up races with other tools that add accounts.
+    let mut created = BTreeSet::new();
+    let result = passes
+        .commands
+        .into_iter()
+        .enumerate()
+        .try_for_each(|(index, step)| {
+            let result = step.run();
+            if useradd_wrote_account(&result, account_command_exit_code) {
+                created.insert(index);
+            }
+            result
+        })
+        .and_then(|()| passes.ranges.into_iter().try_for_each(AccountStep::run));
+    let defaults = passes
+        .defaults
+        .into_iter()
+        .filter(|(command, _)| created.contains(command))
+        .map(|(_, step)| step.run())
+        .fold(Ok(()), Result::and);
+    match (result, defaults) {
+        (Err(error), Err(defaults)) => Err(error.wrap_err(format!(
+            "giving new users default sub-IDs also failed: {defaults}"
+        ))),
+        (result, defaults) => result.and(defaults),
+    }
+}
+
+/// A Linux plan's steps, each pass in plan order.
+#[derive(Debug, Default)]
+struct LinuxPasses {
+    /// The account commands.
+    commands: Vec<AccountStep>,
+    /// The declared sub-ID changes.
+    ranges: Vec<AccountStep>,
+    /// New users' default sub-IDs, each with the index in `commands` of the
+    /// `useradd` that creates the user, and with every declared range
+    /// reserved.
+    defaults: Vec<(usize, AccountStep)>,
+}
+
+fn linux_passes(actions: Vec<AccountAction>) -> LinuxPasses {
+    let mut passes = LinuxPasses::default();
+    for action in actions {
+        let command = passes.commands.len();
+        for step in action.linux_steps() {
+            match step {
+                AccountStep::SubordinateIds { .. } => passes.ranges.push(step),
+                AccountStep::DefaultSubordinateIds { .. } => passes.defaults.push((command, step)),
+                _ => passes.commands.push(step),
+            }
+        }
+    }
+    let declared = passes
+        .ranges
+        .iter()
+        .flat_map(|step| match step {
+            AccountStep::SubordinateIds { ranges, .. } => ranges.clone(),
+            _ => vec![],
+        })
+        .collect::<Vec<_>>();
+    for (_, step) in &mut passes.defaults {
+        if let AccountStep::DefaultSubordinateIds { reserved, .. } = step {
+            reserved.clone_from(&declared);
+        }
+    }
+    passes
+}
+
 impl AccountAction {
+    fn sets_subordinate_ids(&self) -> bool {
+        match self {
+            Self::CreateUser {
+                subordinate_ids, ..
+            }
+            | Self::UpdateUser {
+                subordinate_ids, ..
+            } => !subordinate_ids.is_empty(),
+            _ => false,
+        }
+    }
+
     fn description(&self) -> String {
         match self {
             Self::CreateGroup { name, .. } => format!("create group {name}"),
@@ -1356,6 +1793,69 @@ impl AccountAction {
                 if *remove_home { " and home" } else { "" }
             ),
         }
+    }
+
+    /// The shadow-utils commands for this action: the account command, then
+    /// for a user with `subuids` or `subgids`, the step that sets them, which
+    /// must follow `useradd` since that may give a new user default ranges.
+    fn linux_steps(self) -> Vec<AccountStep> {
+        let ranges = match &self {
+            Self::CreateUser {
+                name,
+                subordinate_ids,
+                uid,
+                ..
+            }
+            | Self::UpdateUser {
+                name,
+                subordinate_ids,
+                planned_uid: uid,
+                ..
+            } if !subordinate_ids.is_empty() => Some(AccountStep::SubordinateIds {
+                user: name.clone(),
+                uid: *uid,
+                ranges: subordinate_ids.clone(),
+            }),
+            _ => None,
+        };
+        let defaults = match &self {
+            Self::CreateUser {
+                name,
+                subordinate_ids,
+                system: false,
+                defer_default_subordinate_ids: true,
+                ..
+            } => {
+                let kinds = [subordinate_ids::Kind::Uid, subordinate_ids::Kind::Gid]
+                    .into_iter()
+                    .filter(|kind| !subordinate_ids.iter().any(|(declared, _)| declared == kind))
+                    .collect::<Vec<_>>();
+                (!kinds.is_empty()).then(|| AccountStep::DefaultSubordinateIds {
+                    user: name.clone(),
+                    kinds,
+                    reserved: vec![],
+                })
+            }
+            _ => None,
+        };
+        let check = match &self {
+            Self::UpdateUser {
+                name,
+                subordinate_ids,
+                inspected_uid: Some(uid),
+                ..
+            } if !subordinate_ids.is_empty() => Some(AccountStep::CheckUid {
+                user: name.clone(),
+                uid: *uid,
+            }),
+            _ => None,
+        };
+        check
+            .into_iter()
+            .chain(std::iter::once(self.linux_step()))
+            .chain(ranges)
+            .chain(defaults)
+            .collect()
     }
 
     fn linux_step(self) -> AccountStep {
@@ -1387,8 +1887,22 @@ impl AccountAction {
                 create_home,
                 primary_gid: _,
                 hidden: _,
+                subordinate_ids,
+                defer_default_subordinate_ids,
             } => {
                 let mut args = vec![];
+                // Skip useradd's default range of each declared kind, or of
+                // both when mise gives the defaults itself at the end; the
+                // step after this one adds the declared range instead.
+                for kind in [subordinate_ids::Kind::Uid, subordinate_ids::Kind::Gid] {
+                    if defer_default_subordinate_ids
+                        || subordinate_ids
+                            .iter()
+                            .any(|(declared, _)| *declared == kind)
+                    {
+                        args.extend(["-K".to_string(), format!("{}=0", kind.useradd_count_key())]);
+                    }
+                }
                 if system {
                     args.push("--system".to_string());
                 }
@@ -1431,6 +1945,9 @@ impl AccountAction {
                 move_home,
                 primary_gid: _,
                 hidden: _,
+                subordinate_ids: _,
+                planned_uid: _,
+                inspected_uid: _,
             } => {
                 let mut args = vec![];
                 if let Some(uid) = uid {
@@ -1518,6 +2035,9 @@ impl AccountAction {
                 primary_gid,
                 hidden,
                 system: _,
+                // Planning refuses sub-IDs on macOS.
+                subordinate_ids: _,
+                defer_default_subordinate_ids: _,
             } => {
                 let uid = uid.ok_or_else(|| eyre!("bootstrap user '{name}' needs uid on macOS"))?;
                 let gid = primary_gid
@@ -1590,6 +2110,9 @@ impl AccountAction {
                 uid,
                 exclusive_groups: _,
                 move_home: _,
+                subordinate_ids: _,
+                planned_uid: _,
+                inspected_uid: _,
             } => {
                 let gid = primary_gid
                     .ok_or_else(|| eyre!("cannot find the GID of group '{group}' for '{name}'"))?;
@@ -1772,6 +2295,23 @@ impl AccountStep {
         match self {
             Self::Run { program, args } => format!("{program} {}", args.join(" ")),
             Self::CreateHome { path, .. } => format!("creating home {}", path.display()),
+            Self::CheckUid { user, uid } => format!("checking that {user} has UID {uid}"),
+            Self::DefaultSubordinateIds { user, kinds, .. } => format!(
+                "giving {user} default {}",
+                kinds
+                    .iter()
+                    .map(|kind| kind.key())
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            ),
+            Self::SubordinateIds { user, ranges, .. } => format!(
+                "setting {} for {user}",
+                ranges
+                    .iter()
+                    .map(|(kind, range)| format!("{} {range}", kind.key()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         }
     }
 
@@ -1785,6 +2325,31 @@ impl AccountStep {
         match self {
             Self::Run { program, args } => run_account_command(program, &args).map(|()| None),
             Self::CreateHome { path, uid, gid } => create_home(&path, uid, gid),
+            Self::CheckUid { user, uid } => {
+                let actual = mise_util::unix_accounts::user_by_name(&user)?
+                    .map(|account| account.uid.as_raw());
+                if actual != Some(uid) {
+                    bail!(
+                        "refusing to update user {user}: it has {}, not UID {uid} as planned; run `mise bootstrap` again",
+                        actual.map_or("no account".to_string(), |actual| format!("UID {actual}"))
+                    );
+                }
+                Ok(None)
+            }
+            Self::SubordinateIds { user, uid, ranges } => {
+                subordinate_ids::apply(&user, uid, &ranges, &|args| {
+                    run_account_command("usermod", args)
+                })
+                .map(|()| None)
+            }
+            Self::DefaultSubordinateIds {
+                user,
+                kinds,
+                reserved,
+            } => subordinate_ids::apply_defaults(&user, &kinds, &reserved, &|args| {
+                run_account_command("usermod", args)
+            })
+            .map(|()| None),
         }
     }
 }
@@ -2010,14 +2575,68 @@ fn run_account_command(program: &str, args: &[String]) -> Result<()> {
     info!("$ {} {}", path.display(), args.join(" "));
     let status = Command::new(&path).args(args).status()?;
     if !status.success() {
-        bail!("{program} failed with {status}");
+        return Err(AccountCommandFailed {
+            program: program.to_string(),
+            status,
+        }
+        .into());
     }
     Ok(())
+}
+
+/// An account command that exited unsuccessfully.
+#[derive(Debug)]
+struct AccountCommandFailed {
+    program: String,
+    status: std::process::ExitStatus,
+}
+
+impl std::fmt::Display for AccountCommandFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} failed with {}", self.program, self.status)
+    }
+}
+
+impl std::error::Error for AccountCommandFailed {}
+
+/// Whether a `useradd` with this outcome wrote the account. It can write it
+/// and still fail: 12 is a home it could not create, 13 a mail spool, and 14
+/// an SELinux mapping it could not set. Other failures are not counted: 9 is a name
+/// that was already taken, and 10, a group file it could not update, can come
+/// before the account is written, so a lookup could not tell this run's
+/// account from another tool's. Every failure is reported either way.
+fn useradd_wrote_account(
+    result: &Result<()>,
+    exit_code: impl Fn(&eyre::Report) -> Option<i32>,
+) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(error) => matches!(exit_code(error), Some(12..=14)),
+    }
+}
+
+fn account_command_exit_code(error: &eyre::Report) -> Option<i32> {
+    error
+        .downcast_ref::<AccountCommandFailed>()
+        .and_then(|failed| failed.status.code())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn groups_of_asks_the_system() {
+        let root_group = nix::unistd::Group::from_gid(nix::unistd::Gid::from_raw(0))
+            .unwrap()
+            .unwrap()
+            .name;
+        assert!(groups_of("root").unwrap().contains(&root_group));
+        assert_eq!(
+            groups_of("mise-no-such-user-for-tests"),
+            Some(BTreeSet::new())
+        );
+    }
 
     fn user(platform: Platform, inspection: UserInspection) -> UserRequest {
         UserRequest {
@@ -2035,11 +2654,34 @@ mod tests {
             move_home: false,
             remove_home: false,
             hidden: None,
+            subordinate_ids: vec![],
             primary_gid: None,
             nonlocal_groups: vec![],
             platform,
             inspection,
         }
+    }
+
+    const RANGE: IdRange = IdRange {
+        start: 1000000,
+        count: 2097152,
+    };
+
+    /// A user that declares `RANGE` as its sub-UIDs, with `subuid` as the
+    /// contents of /etc/subuid.
+    fn user_with_subuids(inspection: UserInspection, subuid: &str) -> UserRequest {
+        let mut request = user(Platform::Linux, inspection);
+        request.subordinate_ids = vec![subordinate_ids::Declared {
+            kind: subordinate_ids::Kind::Uid,
+            desired: RANGE,
+            inspection: subordinate_ids::Inspection::new(
+                &subordinate_ids::parse(subuid),
+                "example",
+                &[1500],
+                RANGE,
+            ),
+        }];
+        request
     }
 
     fn present_user(uid: u32, groups: &[&str]) -> UserInspection {
@@ -2195,6 +2837,20 @@ mod tests {
             },
             UserTomlConfig {
                 create_home: Some(true),
+                ..Default::default()
+            },
+            UserTomlConfig {
+                subuids: Some(subordinate_ids::SubordinateIdRange {
+                    start: 100000,
+                    count: 65536,
+                }),
+                ..Default::default()
+            },
+            UserTomlConfig {
+                subgids: Some(subordinate_ids::SubordinateIdRange {
+                    start: 100000,
+                    count: 65536,
+                }),
                 ..Default::default()
             },
         ] {
@@ -2558,6 +3214,424 @@ mod tests {
             .unwrap(),
             vec![run("dscl", &[".", "-delete", "/Groups/example"])]
         );
+    }
+
+    #[test]
+    fn subordinate_ids_drift_shows_in_the_plan() {
+        let converged = user_with_subuids(present_user(1500, &[]), "example:1000000:2097152\n");
+        let plan = converged.plan();
+        assert_eq!(plan.action, ResourceAction::Noop, "{plan:?}");
+        assert!(
+            plan.current.ends_with("; subuids 1000000-3097151"),
+            "{plan:?}"
+        );
+        assert!(
+            plan.desired.ends_with("; subuids 1000000-3097151"),
+            "{plan:?}"
+        );
+
+        // useradd's default range is replaced, and the plan says that
+        // existing container storage then needs a migrate.
+        let default = user_with_subuids(present_user(1500, &[]), "example:100000:65536\n");
+        let plan = default.plan();
+        assert_eq!(plan.action, ResourceAction::Update, "{plan:?}");
+        assert!(
+            plan.current.ends_with(
+                "; subuids 100000-165535; changing its sub-IDs needs `podman system migrate` as example"
+            ),
+            "{plan:?}"
+        );
+        assert!(default.replaces_subordinate_ids());
+
+        // A second range is drift too, and a missing one needs no migrate.
+        let extra = user_with_subuids(
+            present_user(1500, &[]),
+            "example:1000000:2097152\nexample:5000000:10\n",
+        );
+        assert_eq!(extra.plan().action, ResourceAction::Update);
+        let none = user_with_subuids(present_user(1500, &[]), "");
+        assert_eq!(none.plan().action, ResourceAction::Update);
+        assert!(!none.plan().current.contains("podman"));
+        assert!(!none.replaces_subordinate_ids());
+
+        let new = user_with_subuids(UserInspection::Missing, "other:1:10\n");
+        assert_eq!(new.plan().action, ResourceAction::Create);
+        assert!(!new.replaces_subordinate_ids());
+    }
+
+    #[test]
+    fn subordinate_ids_overlapping_another_owner_are_unknown() {
+        for inspection in [present_user(1500, &[]), UserInspection::Missing] {
+            let request = user_with_subuids(inspection, "alice:3000000:65536\n");
+            let plan = request.plan();
+            assert_eq!(plan.action, ResourceAction::Unknown, "{plan:?}");
+            assert!(
+                plan.current.ends_with(
+                    "subuids 1000000-3097151 overlaps alice's range 3000000-3065535 in /etc/subuid"
+                ),
+                "{plan:?}"
+            );
+            assert!(request.action().is_err());
+        }
+    }
+
+    #[test]
+    fn subordinate_ids_follow_the_account_command() {
+        let request = user_with_subuids(UserInspection::Missing, "");
+        let ranges = vec![(subordinate_ids::Kind::Uid, RANGE)];
+        let steps = request.action().unwrap().unwrap().linux_steps();
+        assert_eq!(
+            steps,
+            vec![
+                run(
+                    "useradd",
+                    &[
+                        "-K",
+                        "SUB_UID_COUNT=0",
+                        "--gid",
+                        "example",
+                        "--no-create-home",
+                        "example"
+                    ]
+                ),
+                AccountStep::SubordinateIds {
+                    user: "example".to_string(),
+                    uid: None,
+                    ranges: ranges.clone(),
+                },
+            ]
+        );
+        let request = user_with_subuids(present_user(1500, &[]), "example:100000:65536\n");
+        let steps = request.action().unwrap().unwrap().linux_steps();
+        assert_eq!(
+            steps,
+            vec![
+                // A replacement made since the plan is refused before usermod.
+                AccountStep::CheckUid {
+                    user: "example".to_string(),
+                    uid: 1500,
+                },
+                run("usermod", &["--gid", "example", "example"]),
+                AccountStep::SubordinateIds {
+                    user: "example".to_string(),
+                    uid: Some(1500),
+                    ranges,
+                },
+            ]
+        );
+        // A user without sub-IDs gets only its command.
+        let plain = user(Platform::Linux, UserInspection::Missing);
+        assert_eq!(plain.action().unwrap().unwrap().linux_steps().len(), 1);
+    }
+
+    /// A present user `name` with UID `uid` that declares `start` with 10
+    /// sub-UIDs, with `subuid` as the contents of /etc/subuid.
+    fn mover(name: &str, uid: u32, start: u64, subuid: &str) -> UserRequest {
+        let desired = IdRange { start, count: 10 };
+        let mut request = user(Platform::Linux, present_user(uid, &[]));
+        request.name = name.to_string();
+        request.subordinate_ids = vec![subordinate_ids::Declared {
+            kind: subordinate_ids::Kind::Uid,
+            desired,
+            inspection: subordinate_ids::Inspection::new(
+                &subordinate_ids::parse(subuid),
+                name,
+                &[uid],
+                desired,
+            ),
+        }];
+        request
+    }
+
+    fn names(order: Vec<&UserRequest>) -> Vec<&str> {
+        order.into_iter().map(|user| user.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_removed_owner_hands_its_range_over_first() {
+        let file = "old:1000000:65536\n";
+        let mut old = UserRequest::absent("old");
+        old.inspection = present_user(1600, &[]);
+        let plain = user(Platform::Linux, UserInspection::Missing);
+        let mut users = vec![
+            UserRequest {
+                name: "plain".to_string(),
+                ..plain
+            },
+            user_with_subuids(present_user(1500, &[]), file),
+            old,
+        ];
+        mark_released_subordinate_ids(&mut users);
+        let plan = users[1].plan();
+        assert_eq!(plan.action, ResourceAction::Update, "{plan:?}");
+        assert!(
+            plan.current.contains(
+                "subuids 1000000-3097151 takes over old's range 1000000-1065535 in /etc/subuid, which this run releases first"
+            ),
+            "{plan:?}"
+        );
+        // The old user is removed after every new user is created, and before
+        // any sub-ID change.
+        assert_eq!(names(user_order(&users)), ["plain", "example", "old"]);
+        let actions = user_order(&users)
+            .into_iter()
+            .map(|user| user.action().unwrap().unwrap())
+            .collect();
+        let LinuxPasses {
+            commands, ranges, ..
+        } = linux_passes(actions);
+        assert_eq!(
+            commands.last(),
+            Some(&run("userdel", &["old"])),
+            "{commands:?}"
+        );
+        assert_eq!(
+            ranges,
+            [AccountStep::SubordinateIds {
+                user: "example".to_string(),
+                uid: Some(1500),
+                ranges: vec![(subordinate_ids::Kind::Uid, RANGE)],
+            }]
+        );
+
+        // An owner that is already gone frees nothing: its line stays.
+        let mut users = vec![
+            user_with_subuids(present_user(1500, &[]), file),
+            UserRequest::absent("old"),
+        ];
+        mark_released_subordinate_ids(&mut users);
+        assert_eq!(users[0].plan().action, ResourceAction::Unknown);
+        // So does one that keeps an overlapping range.
+        let mut kept = UserRequest::absent("old");
+        kept.state = AccountState::Present;
+        let mut users = vec![user_with_subuids(present_user(1500, &[]), file), kept];
+        mark_released_subordinate_ids(&mut users);
+        assert_eq!(users[0].plan().action, ResourceAction::Unknown);
+    }
+
+    #[test]
+    fn every_overlapping_owner_must_release() {
+        // The declared range spans two owners' lines.
+        let file = "first:1000000:10\nsecond:1000010:10\n";
+        let absent = |name: &str| {
+            let mut user = UserRequest::absent(name);
+            user.inspection = present_user(1600, &[]);
+            user
+        };
+        let mut users = vec![
+            user_with_subuids(present_user(1500, &[]), file),
+            absent("first"),
+        ];
+        mark_released_subordinate_ids(&mut users);
+        let plan = users[0].plan();
+        assert_eq!(plan.action, ResourceAction::Unknown, "{plan:?}");
+        assert!(plan.current.contains("overlaps first's range"), "{plan:?}");
+
+        let mut users = vec![
+            user_with_subuids(present_user(1500, &[]), file),
+            absent("first"),
+            absent("second"),
+        ];
+        mark_released_subordinate_ids(&mut users);
+        let plan = users[0].plan();
+        assert_eq!(plan.action, ResourceAction::Update, "{plan:?}");
+        assert!(
+            plan.current.contains(
+                "takes over first's range 1000000-1000009 and second's range 1000010-1000019"
+            ),
+            "{plan:?}"
+        );
+        assert_eq!(names(user_order(&users)), ["example", "first", "second"]);
+    }
+
+    #[test]
+    fn movers_release_in_a_chain_but_not_in_a_swap() {
+        // c takes b's range and b takes a's, while a moves to a free one.
+        let file = "a:100:10\nb:200:10\nc:300:10\n";
+        let mut users = vec![
+            mover("c", 1003, 200, file),
+            mover("b", 1002, 100, file),
+            mover("a", 1001, 900, file),
+        ];
+        mark_released_subordinate_ids(&mut users);
+        for user in &users {
+            assert_eq!(
+                user.plan().action,
+                ResourceAction::Update,
+                "{:?}",
+                user.plan()
+            );
+        }
+        assert_eq!(names(user_order(&users)), ["a", "b", "c"]);
+
+        // Two users that swap ranges wait on each other forever: unknown.
+        let file = "a:100:10\nb:200:10\n";
+        let mut users = vec![mover("a", 1001, 200, file), mover("b", 1002, 100, file)];
+        mark_released_subordinate_ids(&mut users);
+        for user in &users {
+            assert_eq!(
+                user.plan().action,
+                ResourceAction::Unknown,
+                "{:?}",
+                user.plan()
+            );
+        }
+    }
+
+    #[test]
+    fn renumbering_is_blocked_by_a_numeric_line() {
+        let mut request = user_with_subuids(present_user(1500, &[]), "1500:1000000:2097152\n");
+        assert_eq!(request.plan().action, ResourceAction::Noop);
+        request.uid = Some(1600);
+        let plan = request.plan();
+        assert_eq!(plan.action, ResourceAction::Unknown, "{plan:?}");
+        assert!(plan.current.contains("for UID 1500 by number"), "{plan:?}");
+    }
+
+    fn deferred(request: &UserRequest) -> Vec<AccountStep> {
+        let mut action = request.action().unwrap().unwrap();
+        if let AccountAction::CreateUser {
+            defer_default_subordinate_ids,
+            ..
+        } = &mut action
+        {
+            *defer_default_subordinate_ids = true;
+        }
+        action.linux_steps()
+    }
+
+    #[test]
+    fn new_users_get_default_ranges_after_the_declared_ones() {
+        let useradd = run(
+            "useradd",
+            &[
+                "-K",
+                "SUB_UID_COUNT=0",
+                "-K",
+                "SUB_GID_COUNT=0",
+                "--gid",
+                "example",
+                "--no-create-home",
+                "example",
+            ],
+        );
+        // A user with only sub-UIDs gets its sub-GIDs by default, last.
+        let declared = user_with_subuids(UserInspection::Missing, "");
+        assert_eq!(
+            deferred(&declared),
+            vec![
+                useradd.clone(),
+                AccountStep::SubordinateIds {
+                    user: "example".to_string(),
+                    uid: None,
+                    ranges: vec![(subordinate_ids::Kind::Uid, RANGE)],
+                },
+                AccountStep::DefaultSubordinateIds {
+                    user: "example".to_string(),
+                    kinds: vec![subordinate_ids::Kind::Gid],
+                    reserved: vec![],
+                },
+            ]
+        );
+        let plain = user(Platform::Linux, UserInspection::Missing);
+        assert_eq!(
+            deferred(&plain),
+            vec![
+                useradd,
+                AccountStep::DefaultSubordinateIds {
+                    user: "example".to_string(),
+                    kinds: vec![subordinate_ids::Kind::Uid, subordinate_ids::Kind::Gid],
+                    reserved: vec![],
+                },
+            ]
+        );
+        // useradd gives a system user none, so mise does not either.
+        let mut system = user(Platform::Linux, UserInspection::Missing);
+        system.system = true;
+        assert_eq!(deferred(&system).len(), 1);
+    }
+
+    #[test]
+    fn defaults_follow_their_own_useradd_and_avoid_declared_ranges() {
+        let deferred_action = |request: &UserRequest| {
+            let mut action = request.action().unwrap().unwrap();
+            if let AccountAction::CreateUser {
+                defer_default_subordinate_ids,
+                ..
+            } = &mut action
+            {
+                *defer_default_subordinate_ids = true;
+            }
+            action
+        };
+        let plain = user(Platform::Linux, UserInspection::Missing);
+        let declared = user_with_subuids(UserInspection::Missing, "");
+        let passes = linux_passes(vec![deferred_action(&plain), deferred_action(&declared)]);
+        assert_eq!(passes.commands.len(), 2);
+        let reserved = vec![(subordinate_ids::Kind::Uid, RANGE)];
+        assert_eq!(
+            passes.defaults,
+            [
+                (
+                    0,
+                    AccountStep::DefaultSubordinateIds {
+                        user: "example".to_string(),
+                        kinds: vec![subordinate_ids::Kind::Uid, subordinate_ids::Kind::Gid],
+                        reserved: reserved.clone(),
+                    }
+                ),
+                (
+                    1,
+                    AccountStep::DefaultSubordinateIds {
+                        user: "example".to_string(),
+                        kinds: vec![subordinate_ids::Kind::Gid],
+                        reserved,
+                    }
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn useradd_wrote_the_account_unless_it_failed_early() {
+        let failed: Result<()> = Err(eyre!("useradd failed"));
+        assert!(useradd_wrote_account(&Ok(()), |_| None));
+        assert!(useradd_wrote_account(&failed, |_| Some(12)));
+        assert!(useradd_wrote_account(&failed, |_| Some(13)));
+        assert!(useradd_wrote_account(&failed, |_| Some(14)));
+        assert!(!useradd_wrote_account(&failed, |_| Some(10)));
+        // The name was taken: the account is someone else's.
+        assert!(!useradd_wrote_account(&failed, |_| Some(9)));
+        // Killed by a signal, or not an account command at all.
+        assert!(!useradd_wrote_account(&failed, |_| None));
+        assert_eq!(account_command_exit_code(&eyre!("other")), None);
+        use std::os::unix::process::ExitStatusExt;
+        let home = eyre::Report::new(AccountCommandFailed {
+            program: "useradd".to_string(),
+            status: std::process::ExitStatus::from_raw(12 << 8),
+        });
+        assert_eq!(home.to_string(), "useradd failed with exit status: 12");
+        assert_eq!(account_command_exit_code(&home), Some(12));
+    }
+
+    #[test]
+    fn rejects_two_users_with_overlapping_subordinate_ids() {
+        let first = user_with_subuids(UserInspection::Missing, "");
+        let mut second = user_with_subuids(UserInspection::Missing, "");
+        second.name = "second".to_string();
+        second.subordinate_ids[0].desired = IdRange {
+            start: 3097151,
+            count: 10,
+        };
+        let error = validate_requests(&[], &[first.clone(), second.clone()]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "bootstrap users 'example' and 'second' declare overlapping subuids: 1000000-3097151 and 3097151-3097160"
+        );
+        // Different kinds may share numbers, as useradd's defaults do.
+        second.subordinate_ids[0].kind = subordinate_ids::Kind::Gid;
+        let groups = [group(Platform::Linux, None, GroupInspection::Missing)];
+        assert!(validate_requests(&groups, &[first, second]).is_ok());
     }
 
     #[test]

@@ -220,6 +220,7 @@ impl DepsUpgrade {
             group: None,
             rebase: None,
             published: Default::default(),
+            automerge: false,
         };
         crate::cli::upgrade_pr::run(opts, async { Ok(()) })
             .await

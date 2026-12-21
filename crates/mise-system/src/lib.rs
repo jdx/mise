@@ -86,6 +86,7 @@ pub mod history;
 pub mod hooks;
 pub mod host;
 pub mod host_context;
+pub mod host_settings;
 pub mod last_applied;
 pub mod launchd;
 pub mod launchd_daemons;
@@ -105,11 +106,13 @@ pub use packages::options::{
 };
 pub mod power;
 // Deleted with the cleanup it guards, which lives in `packages::apt_sources`.
+pub mod first_run_grant;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod pending_reloads;
 pub mod pull;
 pub mod remote;
 pub mod remote_exec;
+pub mod remote_first_run;
 pub mod remote_fleet;
 pub mod remote_hooks;
 pub mod remote_repository;
@@ -133,6 +136,8 @@ pub mod services_common;
 pub mod shell_activation;
 pub mod spotlight;
 pub mod ssh;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod subordinate_ids;
 pub use mise_ui::sudo;
 pub mod systemd;
 pub(crate) mod templating;
@@ -3035,12 +3040,23 @@ fn preview_package_configs(
 
 /// Give the apt and dnf entries of `mgrs` the `[bootstrap.apt.sources]` and
 /// `[bootstrap.dnf.repos]` they install from, for callers that build requests
-/// without the config.
+/// without the config: a tool's system dependencies and `packages use`. They
+/// install named packages, so they add sources but remove none; a source
+/// declared absent is left to a run of the whole config.
 pub fn attach_package_sources(config: &Config, mgrs: &mut [ManagerPackages]) {
-    for (manager, sources) in package_sources_from_config_files(&config.config_files()) {
+    for (manager, mut sources) in package_sources_from_config_files(&config.config_files()) {
+        drop_absent_sources(&mut sources);
         for mp in mgrs.iter_mut().filter(|mp| mp.manager.name() == manager) {
             mp.options = sources.clone();
         }
+    }
+}
+
+/// Leave out the apt sources declared absent, for a run that installs named
+/// packages or upgrades, and must not remove sources.
+pub(crate) fn drop_absent_sources(options: &mut ManagerPackageOptions) {
+    if let ManagerPackageOptions::Apt { sources } = options {
+        sources.retain(|source| source.kind != packages::apt_sources::AptSourceKind::Absent);
     }
 }
 
@@ -3140,6 +3156,11 @@ fn resolve_managers(
         }
     }
     let ResolveOpts { strict } = opts;
+    // a run for named packages adds the sources they may come from, but does
+    // not remove sources: that is left to a run of the whole config
+    if strict && let Some(options) = manager_options.get_mut("apt") {
+        drop_absent_sources(options);
+    }
     let enabled = mise_settings::Settings::get()
         .system_packages
         .managers
@@ -3193,6 +3214,29 @@ fn resolve_managers(
                     );
                 }
             }
+        }
+    }
+    // A source declared absent is often what is left once its packages are
+    // gone from the config, so a whole-config run removes it even when no apt
+    // package is declared. Present sources still wait for a package that needs
+    // them, and a run for named packages leaves sources alone.
+    if !strict
+        && let Some(ManagerPackageOptions::Apt { sources }) = manager_options.shift_remove("apt")
+        && let Some(manager) = managers.get("apt")
+    {
+        let absent = sources
+            .into_iter()
+            .filter(|source| source.kind == packages::apt_sources::AptSourceKind::Absent)
+            .collect::<Vec<_>>();
+        if !absent.is_empty() {
+            out.push(ManagerPackages {
+                manager: manager.clone(),
+                requests: vec![],
+                options: ManagerPackageOptions::Apt { sources: absent },
+                disabled: enabled
+                    .as_ref()
+                    .is_some_and(|e| !e.iter().any(|m| m == "apt")),
+            });
         }
     }
     Ok(out)
@@ -4415,6 +4459,76 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
         let msg = err.to_string();
         assert!(msg.contains("'winget:Git.Git'"), "{msg}");
         assert!(msg.contains("'winget:git.git'"), "{msg}");
+        Ok(())
+    }
+
+    /// A source declared absent is removed even once no apt package is left in
+    /// the config.
+    #[cfg(unix)]
+    #[test]
+    fn absent_apt_source_runs_apt_without_packages() -> Result<()> {
+        let apt = |toml: &str| -> Result<Option<ManagerPackages>> {
+            let (_dir, config_files) = config_map_from_toml(&[("mise.toml", toml)])?;
+            Ok(packages_from_config_files(&config_files)?
+                .into_iter()
+                .find(|mp| mp.manager.name() == "apt"))
+        };
+        let apt_only_sources = apt(r#"
+            [bootstrap.apt.sources]
+            gone = { state = "absent" }
+            git-core = { ppa = "git-core/ppa" }
+        "#)?
+        .expect("an absent source runs apt");
+        assert!(apt_only_sources.requests.is_empty());
+        let ManagerPackageOptions::Apt { sources } = &apt_only_sources.options else {
+            panic!("expected apt sources");
+        };
+        // only the absent one: git-core is not added without a package from it
+        assert_eq!(
+            sources.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["gone"]
+        );
+        // a run for a named apt package adds sources but removes none
+        let (_dir, config_files) = config_map_from_toml(&[(
+            "mise.toml",
+            r#"
+                [bootstrap.apt.sources]
+                gone = { state = "absent" }
+                git-core = { ppa = "git-core/ppa" }
+            "#,
+        )])?;
+        let named = packages_from_specs_with_config_files(&["apt:git".to_string()], &config_files)?
+            .into_iter()
+            .find(|mp| mp.manager.name() == "apt")
+            .expect("apt runs for apt:git");
+        let ManagerPackageOptions::Apt { sources } = &named.options else {
+            panic!("expected apt sources");
+        };
+        assert_eq!(
+            sources.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["git-core"]
+        );
+        // so do system dependencies and `packages use`, which attach sources
+        let (_, mut attached) = package_sources_from_config_files(&config_files)
+            .into_iter()
+            .find(|(manager, _)| *manager == "apt")
+            .expect("apt sources");
+        drop_absent_sources(&mut attached);
+        let ManagerPackageOptions::Apt { sources } = &attached else {
+            panic!("expected apt sources");
+        };
+        assert_eq!(
+            sources.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["git-core"]
+        );
+        // sources alone add nothing until a package needs them, as before
+        assert!(
+            apt(r#"
+                [bootstrap.apt.sources]
+                git-core = { ppa = "git-core/ppa" }
+            "#)?
+            .is_none()
+        );
         Ok(())
     }
 

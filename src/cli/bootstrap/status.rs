@@ -26,13 +26,14 @@ use crate::ui::table::MiseTable;
 
 /// Show the state of every configured bootstrap part
 ///
-/// Lists secret inputs, packages, accounts, files and directories, services,
-/// the firewall, Compose projects, repositories, dotfiles, shell activation,
-/// macOS defaults, LaunchAgents and LaunchDaemons, systemd user units, the
-/// login shell, `[tools]`, and the system dependencies of those tools, without
-/// changing anything.
+/// Lists the hostname and timezone, secret inputs, packages, accounts, files
+/// and directories, services, the firewall, Compose projects, repositories,
+/// dotfiles, shell activation, macOS defaults, LaunchAgents and LaunchDaemons,
+/// systemd user units, the login shell, `[tools]`, and the system dependencies
+/// of those tools, without changing anything.
 /// Checking dotfiles can render trusted templates, which may run `exec()`.
-/// `[bootstrap.settings]` is not checked yet: use `mise bootstrap settings status`.
+/// The rest of `[bootstrap.settings]` is not checked yet: use
+/// `mise bootstrap settings status`.
 ///
 /// `--missing` exits with status 1 if anything differs from the config; it
 /// still lists every entry.
@@ -137,10 +138,38 @@ impl BootstrapStatus {
         system::repeat::check(&*config)?;
         let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
         let mut report = self.collect(&config, &secrets).await?;
+        // a sudo grant an interrupted `bootstrap remote --initial-user` run
+        // left; the next `mise bootstrap` removes it
+        let first_run_grant = system::first_run_grant::find(false);
+        if matches!(
+            first_run_grant,
+            Some(system::first_run_grant::Found::Leftover(_))
+        ) {
+            report.any_missing = true;
+        }
         if self.json {
             report
                 .json
                 .insert("last_applied".to_string(), json!(last_applied));
+            report.json.insert(
+                "first_run_grant".to_string(),
+                match &first_run_grant {
+                    None => json!(null),
+                    Some(found) => json!({
+                        "path": system::first_run_grant::PATH,
+                        "state": match found {
+                            system::first_run_grant::Found::Leftover(_) => "leftover",
+                            system::first_run_grant::Found::NotOurs => "not_ours",
+                            system::first_run_grant::Found::Unreadable(_) => "unreadable",
+                        },
+                        "user": match found {
+                            system::first_run_grant::Found::Leftover(user) => json!(user),
+                            _ => json!(null),
+                        },
+                        "message": system::first_run_grant::describe(found),
+                    }),
+                },
+            );
             miseprintln!("{}", serde_json::to_string_pretty(&report.json)?);
         } else {
             if report.rows.is_empty() {
@@ -157,6 +186,9 @@ impl BootstrapStatus {
                     miseprintln!("Last applied {}", record.describe(jiff::Timestamp::now()))
                 }
                 None => miseprintln!("Last applied: never"),
+            }
+            if let Some(found) = &first_run_grant {
+                warn!("{}", system::first_run_grant::describe(found));
             }
         }
         if self.missing && report.any_missing {
@@ -197,6 +229,7 @@ impl BootstrapStatus {
         // reporting used secrets, but append their rows in the usual order.
         let mut dotfiles_report = BootstrapStatusReport::new();
         self.collect_dotfiles(config, secrets, &mut dotfiles_report)?;
+        self.collect_host(config, &mut report)?;
         self.collect_secrets(&secrets.used_statuses()?, &mut report);
         self.collect_command_line_tools(config, &mut report);
         self.collect_packages(config, &mut report).await?;
@@ -219,6 +252,40 @@ impl BootstrapStatus {
         self.collect_account_tools(config, &mut report)?;
         self.collect_plugin_deps(config, &mut report).await?;
         Ok(report)
+    }
+
+    /// `[bootstrap.settings.host]`, which `mise bootstrap` applies first.
+    fn collect_host(&self, config: &Arc<Config>, report: &mut BootstrapStatusReport) -> Result<()> {
+        let statuses = system::host_settings::status(&system::host_settings::from_config(config)?);
+        for status in &statuses {
+            let current = if status.is_set() || status.current.is_empty() {
+                status.current.clone()
+            } else {
+                format!("{} (want {})", status.current, status.desired)
+            };
+            report.row(
+                "host",
+                status.key,
+                current,
+                status.state_str(),
+                !status.is_set(),
+            );
+        }
+        report.json.insert(
+            "host".to_string(),
+            json!(
+                statuses
+                    .iter()
+                    .map(|status| json!({
+                        "key": status.key,
+                        "value": status.desired,
+                        "current": status.current,
+                        "state": status.state_str(),
+                    }))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        Ok(())
     }
 
     fn collect_secrets(
@@ -375,7 +442,11 @@ impl BootstrapStatus {
         request: Option<&system::firewall::FirewallRequest>,
         report: &mut BootstrapStatusReport,
     ) {
-        let resources = request.map(|request| request.plans()).unwrap_or_default();
+        // without a firewall section, a firewall still on record gets a row
+        let resources = match request {
+            Some(request) => request.plans(),
+            None => system::firewall::recorded_without_config_plans(),
+        };
         for resource in &resources {
             report.row(
                 resource.id.kind.clone(),
@@ -551,9 +622,15 @@ impl BootstrapStatus {
                         ("".to_string(), "error", Some(reason.as_str()), true)
                     }
                 };
+                // the manager's own name for an opaque identifier (a Mac App
+                // Store ID), or the tap a moved formula was installed from
+                let label = match &s.display_name {
+                    Some(display_name) => format!("{name}:{} ({display_name})", s.request),
+                    None => format!("{name}:{}", s.request),
+                };
                 report.row(
                     "packages",
-                    format!("{name}:{}", s.request),
+                    label,
                     installed_version.clone(),
                     if auto_updates {
                         format!("{state} (auto-updates)")
@@ -572,6 +649,9 @@ impl BootstrapStatus {
                     "state": state.replace(' ', "_"),
                     "installed_version": installed_version,
                 });
+                if let Some(display_name) = &s.display_name {
+                    package["name"] = json!(display_name);
+                }
                 if let Some(reason) = reason {
                     package["reason"] = json!(reason);
                 }

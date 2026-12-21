@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+
+# `mise bootstrap remote --initial-user`: the first run on a host that has
+# only an initial account applies accounts and authorized keys as that
+# account, checks that the inventory user can log in and sudo, and only then
+# runs the bootstrap as the inventory user. The fake ssh lets the initial
+# account (`starter`) in always, and the inventory user only once
+# ~/.ssh/authorized_keys exists. test_bootstrap_remote_first_run_docker_slow
+# runs the same handover against a real sshd and sudo.
+
+mkdir -p fakebin source
+ssh_log="$PWD/ssh.log"
+sudo_log="$PWD/sudo.log"
+remote_stage="/tmp/mise-bootstrap.e2e-first-run-$$"
+me=$(id -un)
+export SSH_LOG="$ssh_log" SUDO_LOG="$sudo_log" REMOTE_STAGE="$remote_stage"
+MISE_SOURCE=$(command -v mise)
+export MISE_SOURCE
+key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIdM/MDuMaebX95SANsoQ+GnX3Ogc4IDx6RAYmLvp933 e2e"
+
+cat >fakebin/ssh <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"$SSH_LOG"
+while test "$#" -gt 0; do
+  case "$1" in
+  -o | -p | -i | -S)
+    shift 2
+    ;;
+  -tt | -T)
+    shift
+    ;;
+  -O)
+    exit 0
+    ;;
+  *)
+    case "$1" in
+    starter@*) export FAKE_UID=0 ;;
+    *)
+      if ! test -s "$HOME/.ssh/authorized_keys"; then
+        echo "$1: Permission denied (publickey)." >&2
+        exit 255
+      fi
+      export FAKE_UID=1000
+      ;;
+    esac
+    exec sh -c "$2"
+    ;;
+  esac
+done
+EOF
+
+# what the login account looks like to the host's shell
+cat >fakebin/id <<'EOF'
+#!/bin/sh
+if test "${1:-}" = -u && test -n "${FAKE_UID:-}"; then
+  echo "$FAKE_UID"
+else
+  PATH=/usr/bin:/bin exec id "$@"
+fi
+EOF
+
+cat >fakebin/sudo <<'EOF'
+#!/bin/sh
+printf 'sudo %s\n' "$*" >>"$SUDO_LOG"
+test -e "$HOME/sudo-ok" || exit 1
+case "$*" in
+"-n sh -c "*"exit 3"*mise-first-run*) exit 3 ;;
+esac
+EOF
+
+cat >fakebin/mktemp <<'EOF'
+#!/bin/sh
+case "${2:-}" in
+/tmp/mise-bootstrap.*) ;;
+*)
+  PATH=/usr/bin:/bin exec mktemp "$@"
+  ;;
+esac
+mkdir -p "$REMOTE_STAGE"
+printf '%s\n' "$REMOTE_STAGE"
+EOF
+# uploaded in place of the (large) mise binary itself
+cat >mise-wrapper <<'EOF'
+#!/bin/sh
+exec "$MISE_SOURCE" "$@"
+EOF
+chmod +x fakebin/* mise-wrapper
+fakebin="$PWD/fakebin"
+export PATH="$fakebin:$PATH"
+
+cat >source/mise.toml <<EOF
+[bootstrap.remote.hosts.box]
+host = "box.test"
+user = "$me"
+mise_bin = "$PWD/mise-wrapper"
+
+[bootstrap.remote.hosts.nouser]
+host = "nouser.test"
+
+[bootstrap.ssh.authorized_keys.$me]
+keys = ["$key"]
+
+[bootstrap.ssh.config."box"]
+hostname = "box.test"
+
+[bootstrap.files."~/after-handover"]
+content = "applied by the inventory user\n"
+EOF
+cd source || exit 1
+
+# --except-user leaves an account's keys alone, so the first run cannot
+# rekey the account it runs as.
+assert_contains "mise bootstrap ssh apply --authorized-keys --dry-run --yes 2>&1" "would write file $HOME/.ssh/authorized_keys"
+assert_not_contains "mise bootstrap ssh apply --authorized-keys --except-user $me --dry-run --yes 2>&1" "authorized_keys"
+
+# Checked before any connection.
+assert_fail_contains "mise bootstrap remote nouser --initial-user starter --dry-run" 'set `user` in [bootstrap.remote.hosts.nouser]'
+assert_fail_contains "mise bootstrap remote box --initial-user $me --dry-run" "is the host's own user"
+assert_fail "mise bootstrap remote box --initial-user starter --ask-sudo-password --dry-run"
+# The first run applies accounts and keys, so the selection has to keep them.
+assert_fail_contains "mise bootstrap remote box --initial-user starter --skip ssh --dry-run" "so --only and --skip must keep it"
+assert_fail_contains "mise bootstrap remote box --initial-user starter --only files --dry-run" "--initial-user applies the accounts part"
+# A `User` option would log every step in as that account.
+assert_fail_contains "mise bootstrap remote box --initial-user starter --ssh-option User=root --dry-run" 'cannot set `User`'
+assert_not_contains "cat $ssh_log 2>/dev/null || true" "box.test"
+
+# The dry run shows the first run's plan, as the initial account, and what
+# would come next; it never previews the rest as the initial account.
+output=$(mise bootstrap remote box --initial-user starter --dry-run --yes 2>&1) || fail "dry run failed: $output"
+assert_contains_text "$output" "first run as starter@box.test: accounts and authorized keys, then $me@box.test for the rest"
+assert_contains_text "$output" "running mise bootstrap accounts apply"
+assert_contains_text "$output" "would write file $HOME/.ssh/authorized_keys"
+assert_contains_text "$output" "Would then check that $me@box.test can log in and sudo without a password"
+assert_not_contains_text "$output" "Host box"
+assert_contains "cat $ssh_log" "starter@box.test"
+# the first run never touches the account it runs as
+assert_contains "cat $ssh_log" "accounts apply --except-user starter --dry-run"
+assert_contains "cat $ssh_log" "ssh apply --authorized-keys --except-user starter --dry-run"
+assert_not_contains "cat $ssh_log" "bootstrap --dry-run"
+test -e "$HOME/.ssh/authorized_keys" && fail "the dry run wrote authorized_keys"
+test -e "$HOME/after-handover" && fail "the dry run applied files"
+
+# The inventory user still cannot log in after the first run (sshd refuses
+# it, say): the run stops before anything else is applied.
+: >"$ssh_log"
+mv "$fakebin/ssh" "$fakebin/real-ssh"
+sed 's/test -s "$HOME\/.ssh\/authorized_keys"/false/' "$fakebin/real-ssh" >"$fakebin/ssh"
+chmod +x "$fakebin/ssh"
+assert_fail_contains "mise bootstrap remote box --initial-user starter --yes" "$me@box.test still cannot log in, so the rest of the run did not start and starter@box.test can still log in"
+test -e "$HOME/after-handover" && fail "the rest of the run started after the login check failed"
+test -e "$sudo_log" && fail "sudo was checked although the login check failed"
+mv "$fakebin/real-ssh" "$fakebin/ssh"
+rm -f "$HOME/.ssh/authorized_keys"
+
+# A user who can sudo already gets no grant: the first run applies the
+# accounts and keys, checks the login over a connection of its own, and the
+# whole bootstrap then runs as the inventory user.
+: >"$ssh_log"
+touch "$HOME/sudo-ok"
+assert_succeed "mise bootstrap remote box --initial-user starter --yes"
+assert_contains "cat $HOME/.ssh/authorized_keys" "$key"
+assert "cat $HOME/after-handover" "applied by the inventory user"
+assert_contains "cat $ssh_log" "ControlMaster=no -o ControlPath=none"
+# no first-run grant was written or removed (bootstrap's own cleanup may still
+# probe /etc/sudoers.d/mise-first-run through sudo when /etc/sudoers.d is 0750)
+assert_not_contains "cat $sudo_log" "visudo"
+assert_not_contains "cat $sudo_log" "rm -f"
+# accounts and keys as the initial account, then the whole bootstrap as the user
+assert_contains "grep starter@box.test $ssh_log" "bootstrap accounts apply --except-user starter --yes"
+assert_contains "grep starter@box.test $ssh_log" "bootstrap ssh apply --authorized-keys --except-user starter --yes"
+assert_contains "grep $me@box.test $ssh_log" "--cd $remote_stage/project bootstrap --yes"
+assert_not_contains "grep starter@box.test $ssh_log" "bootstrap --yes"
+
+# Once the inventory user can log in, --initial-user does nothing.
+: >"$ssh_log"
+rm "$HOME/after-handover"
+output=$(mise bootstrap remote box --initial-user starter --yes 2>&1) || fail "second run failed: $output"
+assert_contains_text "$output" "$me@box.test can log in and sudo already; no first run as starter needed"
+assert "cat $HOME/after-handover" "applied by the inventory user"
+assert_not_contains "cat $ssh_log" "starter@box.test"

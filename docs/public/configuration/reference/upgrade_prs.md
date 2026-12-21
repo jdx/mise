@@ -25,6 +25,7 @@ groups that split `mise upgrade --pr` into one pull request each.
 - `upgrade_prs.groups.<key>.source_urls` (`string[]`): globs of the source repository URLs this group's packages come from, such as "https://github.com/jdx/*"; a package must match one as well as its provider's globs. Only cargo packages have one, read from each crate's `repository` with `cargo metadata`.
 - `upgrade_prs.groups.<key>.verify` (`string`): a task to run after upgrading; the group opens no pull request if it fails.
 - `upgrade_prs.groups.<key>.commit_message` (`string`): the first line of this group's commit message and its pull request's title; overrides upgrade_prs.commit_message.
+- `upgrade_prs.groups.<key>.automerge` (`boolean`): turn on GitHub auto-merge for the group's pull request, so it merges once its required checks pass, by squash if the repository allows it, else a merge commit, else rebase; a breaking update that breaking = "separate" splits off waits for review. Default: `false`.
 - `upgrade_prs.groups.<key>.<key>` (`string[]`)
 
 ## Examples

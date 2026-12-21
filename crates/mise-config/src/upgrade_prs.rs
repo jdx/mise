@@ -93,6 +93,9 @@ pub struct UpgradePrGroup {
     pub verify: Option<String>,
     /// the first line of this group's commit message and its pull request's title; overrides upgrade_prs.commit_message
     pub commit_message: Option<String>,
+    /// turn on GitHub auto-merge for the group's pull request, so it merges once its required checks pass, by squash if the repository allows it, else a merge commit, else rebase; a breaking update that breaking = "separate" splits off waits for review
+    #[serde(default)]
+    pub automerge: bool,
     /// globs of package names, keyed by dependency provider
     #[serde(flatten)]
     pub providers: IndexMap<String, Vec<String>>,

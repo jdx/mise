@@ -18,6 +18,11 @@
 //! once it is in the file with the declared fingerprints; mise fetches one only
 //! when it is missing or does not match, and embeds only the declared keys
 //! from what it fetched.
+//!
+//! Deleting an entry leaves its file in place, as for other bootstrap
+//! resources. An entry with `state = "absent"` removes the file, but only one
+//! that carries the header mise writes, so a file of the same name that
+//! someone else wrote stays.
 
 use std::path::{Path, PathBuf};
 
@@ -47,6 +52,17 @@ pub struct AptSourceTomlConfig {
     pub key: Option<String>,
     /// Primary key fingerprint(s) the signing key must have.
     pub fingerprint: Option<Fingerprints>,
+    /// `absent` removes the source file mise wrote for this entry.
+    #[serde(default)]
+    pub state: AptSourceState,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AptSourceState {
+    #[default]
+    Present,
+    Absent,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -89,11 +105,21 @@ pub enum AptSourceKind {
         architectures: Option<String>,
         key: String,
     },
+    /// `state = "absent"`: remove the file mise wrote. The entry's other
+    /// fields, if it keeps them, are not needed and not checked.
+    Absent,
 }
 
 impl AptSource {
     pub fn parse(name: &str, config: AptSourceTomlConfig) -> Result<Self> {
         validate_name(name)?;
+        if config.state == AptSourceState::Absent {
+            return Ok(Self {
+                name: name.to_string(),
+                kind: AptSourceKind::Absent,
+                fingerprints: vec![],
+            });
+        }
         let fingerprints = normalize_fingerprints(
             config
                 .fingerprint
@@ -200,7 +226,24 @@ impl AptSource {
         match &self.kind {
             AptSourceKind::Ppa { owner, archive } => format!("ppa:{owner}/{archive}"),
             AptSourceKind::Repository { uris, .. } => uris.clone(),
+            AptSourceKind::Absent => "absent".to_string(),
         }
+    }
+
+    /// The first line of every file mise writes for this source.
+    fn header(&self) -> String {
+        format!(
+            "# Written by mise for [bootstrap.apt.sources.{}];",
+            self.name
+        )
+    }
+
+    /// Whether `content` is a source file mise wrote for this entry.
+    fn written_by_mise(&self, content: &str) -> bool {
+        content
+            .lines()
+            .next()
+            .is_some_and(|line| line.starts_with(&self.header()))
     }
 
     /// The deb822 stanza for this source on a release, or `None` when the
@@ -213,11 +256,11 @@ impl AptSource {
             architectures,
         } = fields;
         let mut out = format!(
-            "# Written by mise for [bootstrap.apt.sources.{}]; changes here are overwritten.\n\
+            "{} changes here are overwritten.\n\
              Types: deb\n\
              URIs: {uris}\n\
              Suites: {suites}\n",
-            self.name
+            self.header()
         );
         if let Some(components) = components {
             out.push_str(&format!("Components: {components}\n"));
@@ -233,6 +276,7 @@ impl AptSource {
     /// `None` when the source does not apply there.
     fn fields(&self, release: &Release) -> Result<Option<SourceFields>> {
         let (uris, suites, components, architectures) = match &self.kind {
+            AptSourceKind::Absent => return Ok(None),
             AptSourceKind::Ppa { owner, archive } => {
                 let Some(codename) = release.ubuntu_codename() else {
                     return Ok(None);
@@ -317,6 +361,7 @@ impl AptSource {
                 (url, fingerprints)
             }
             AptSourceKind::Repository { key, .. } => (key.clone(), self.fingerprints.clone()),
+            AptSourceKind::Absent => bail!("{}: an absent source has no key", self.name),
         };
         debug!("apt source {}: fetching signing key {url}", self.name);
         let data = HTTP_FETCH.get_bytes(&url).await?;
@@ -607,9 +652,21 @@ pub(crate) async fn apply(sources: &[AptSource], dry_run: bool, ask: bool) -> Re
     }
     let release = Release::read();
     let mut apt_checked = false;
+    // set when apt cannot read inline keys: present sources are then left
+    // alone, but absent ones are still removed
+    let mut apt_too_old = false;
     let mut declared = vec![];
     let mut pending = vec![];
+    let mut removals = vec![];
     for source in sources {
+        if source.kind == AptSourceKind::Absent {
+            match removal(source) {
+                Ok(Some(removal)) => removals.push(removal),
+                Ok(None) => debug!("apt source {}: absent", source.name),
+                Err(err) => applied.failures.push(err),
+            }
+            continue;
+        }
         let fields = match source.fields(&release) {
             Ok(Some(fields)) => fields,
             Ok(None) => {
@@ -625,6 +682,9 @@ pub(crate) async fn apply(sources: &[AptSource], dry_run: bool, ask: bool) -> Re
                 continue;
             }
         };
+        if apt_too_old {
+            continue;
+        }
         // only a source that applies here needs an inline key; a PPA skipped
         // on Debian must not fail on an old apt
         if !apt_checked {
@@ -640,7 +700,8 @@ pub(crate) async fn apply(sources: &[AptSource], dry_run: bool, ask: bool) -> Re
                         "{found} cannot be relied on to read signing keys embedded in a source \
                          file; [bootstrap.apt.sources] needs apt 2.4 or newer"
                     ));
-                    return Ok(applied);
+                    apt_too_old = true;
+                    continue;
                 }
             }
         }
@@ -682,12 +743,43 @@ pub(crate) async fn apply(sources: &[AptSource], dry_run: bool, ask: bool) -> Re
                 miseprintln!("remove {}", p.source.legacy_keyring_path().display());
             }
         }
-        changed = pending.iter().any(PendingSource::writes);
-    } else if ask && pending.iter().any(PendingSource::writes) && !confirm(&pending)? {
+        for r in &removals {
+            for path in r.paths() {
+                miseprintln!("remove {}", path.display());
+            }
+        }
+        changed = pending.iter().any(PendingSource::writes) || removals.iter().any(|r| r.file);
+    } else if ask
+        && (pending.iter().any(PendingSource::writes) || !removals.is_empty())
+        && !confirm(&pending, &removals)?
+    {
         info!("apt: sources left unchanged");
         // a source left as it was must not be warned about for its lists
         declared.retain(|(source, _)| !pending.iter().any(|p| p.source.name == source.name));
     } else {
+        for planned in &removals {
+            // read the file again: while the prompt waited, someone may have
+            // replaced it with one mise did not write, or removed it
+            let r = match removal(planned.source) {
+                Ok(Some(current)) => current,
+                Ok(None) => continue,
+                Err(err) => {
+                    applied.failures.push(err);
+                    continue;
+                }
+            };
+            let (program, args) = r.command();
+            let result = sudo::run(program, &args, &[]);
+            // rm may delete the source file and then fail on the keyring;
+            // apt's lists still need the refresh for the file that went
+            changed |= r.file && !r.source.sources_path().exists();
+            match result {
+                Ok(()) => info!("apt: removed source {}", r.source.name),
+                Err(err) => applied
+                    .failures
+                    .push(err.wrap_err(format!("removing apt source {}", r.source.name))),
+            }
+        }
         for p in &pending {
             let result: Result<()> = async {
                 let key = match &p.key {
@@ -753,6 +845,93 @@ pub(crate) async fn apply(sources: &[AptSource], dry_run: bool, ask: bool) -> Re
     Ok(applied)
 }
 
+/// A source declared absent whose files are still on the machine.
+struct Removal<'a> {
+    source: &'a AptSource,
+    /// The source file is there, and mise wrote it.
+    file: bool,
+    /// A keyring an earlier mise wrote for this source is there.
+    legacy_keyring: bool,
+}
+
+/// Deletes the source file in `$1` and the paths after `$2`, unless the file's
+/// first line does not start with `$2`, the header mise writes. It runs
+/// elevated, so the check comes after any password prompt: a file replaced
+/// while the prompt waited is kept.
+const REMOVE_IF_WRITTEN_BY_MISE: &str = r#"f=$1 h=$2
+shift 2
+if [ -e "$f" ]; then
+  IFS= read -r first < "$f" || :
+  case $first in
+    "$h"*) ;;
+    *) echo "leaving $f, which mise did not write" >&2; exit 3 ;;
+  esac
+fi
+exec rm -f -- "$f" "$@""#;
+
+impl Removal<'_> {
+    /// The program and arguments that delete what this removal takes away.
+    fn command(&self) -> (&'static str, Vec<String>) {
+        // the script runs even when only the keyring is left: someone may
+        // have written a source that uses it while sudo asked for a password
+        let keyring = self
+            .legacy_keyring
+            .then(|| self.source.legacy_keyring_path().display().to_string());
+        let mut args = vec![
+            "-c".to_string(),
+            REMOVE_IF_WRITTEN_BY_MISE.to_string(),
+            "sh".to_string(),
+            self.source.sources_path().display().to_string(),
+            self.source.header(),
+        ];
+        args.extend(keyring);
+        ("sh", args)
+    }
+
+    fn paths(&self) -> Vec<PathBuf> {
+        let mut paths = vec![];
+        if self.file {
+            paths.push(self.source.sources_path());
+        }
+        if self.legacy_keyring {
+            paths.push(self.source.legacy_keyring_path());
+        }
+        paths
+    }
+}
+
+/// What removing an absent source takes away, or `None` when nothing of it is
+/// left. A file at the source's path that mise did not write stays, with any
+/// keyring it may refer to.
+fn removal(source: &AptSource) -> Result<Option<Removal<'_>>> {
+    let path = source.sources_path();
+    let file = match std::fs::read_to_string(&path) {
+        Ok(content) if source.written_by_mise(&content) => true,
+        Ok(_) => {
+            warn!(
+                "apt source {}: leaving {}, which mise did not write",
+                source.name,
+                path.display()
+            );
+            return Ok(None);
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(eyre!(err).wrap_err(format!(
+                "apt source {}: reading {}",
+                source.name,
+                path.display()
+            )));
+        }
+    };
+    let legacy_keyring = source.legacy_keyring_path().exists();
+    Ok((file || legacy_keyring).then_some(Removal {
+        source,
+        file,
+        legacy_keyring,
+    }))
+}
+
 /// A source whose files differ from its declaration.
 struct PendingSource<'a> {
     source: &'a AptSource,
@@ -771,14 +950,24 @@ impl PendingSource<'_> {
     }
 }
 
-fn confirm(pending: &[PendingSource<'_>]) -> Result<bool> {
-    let list = pending
+fn confirm(pending: &[PendingSource<'_>], removals: &[Removal<'_>]) -> Result<bool> {
+    let writes = pending
         .iter()
         .filter(|p| p.writes())
         .map(|p| format!("{} ({})", p.source.name, p.source.describe()))
-        .collect::<Vec<_>>()
-        .join(", ");
-    Ok(mise_ui::prompt::confirm(format!("apt: add or update sources {list}?"))?.is_yes())
+        .collect::<Vec<_>>();
+    let removes = removals
+        .iter()
+        .map(|r| r.source.name.clone())
+        .collect::<Vec<_>>();
+    let mut parts = vec![];
+    if !writes.is_empty() {
+        parts.push(format!("add or update sources {}", writes.join(", ")));
+    }
+    if !removes.is_empty() {
+        parts.push(format!("remove sources {}", removes.join(", ")));
+    }
+    Ok(mise_ui::prompt::confirm(format!("apt: {}?", parts.join(", and ")))?.is_yes())
 }
 
 /// The declared sources apt has not fetched lists for. `apt-get indextargets
@@ -1006,6 +1195,115 @@ mod tests {
         .unwrap();
         let stanza = render(&source, &Release::parse(NOBLE)).unwrap().unwrap();
         assert!(!stanza.contains("Components:"), "{stanza}");
+    }
+
+    #[test]
+    fn absent_source_needs_only_its_name() {
+        let absent = |config: AptSourceTomlConfig| {
+            AptSource::parse(
+                "tailscale",
+                AptSourceTomlConfig {
+                    state: AptSourceState::Absent,
+                    ..config
+                },
+            )
+        };
+        let bare = absent(AptSourceTomlConfig::default()).unwrap();
+        assert_eq!(bare.kind, AptSourceKind::Absent);
+        assert_eq!(
+            bare.sources_path(),
+            PathBuf::from("/etc/apt/sources.list.d/mise-tailscale.sources")
+        );
+        // flipping state on a full entry keeps it valid, whatever else it sets
+        let kept = absent(AptSourceTomlConfig {
+            key: None,
+            ..docker()
+        })
+        .unwrap();
+        assert_eq!(kept.kind, AptSourceKind::Absent);
+        // an absent source adds nothing to the release
+        assert_eq!(render(&kept, &Release::parse(NOBLE)).unwrap(), None);
+        assert!(kept.origins(&Release::parse(NOBLE)).is_empty());
+        assert!(
+            AptSource::parse(
+                "bad/name",
+                AptSourceTomlConfig {
+                    state: AptSourceState::Absent,
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn absent_source_removes_only_files_mise_wrote() {
+        let release = Release::parse(NOBLE);
+        let docker_source = AptSource::parse("docker", docker()).unwrap();
+        let absent = AptSource::parse(
+            "docker",
+            AptSourceTomlConfig {
+                state: AptSourceState::Absent,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let written = render(&docker_source, &release).unwrap().unwrap();
+        assert!(absent.written_by_mise(&written));
+        // the file the first mise with sources wrote, before keys were inline
+        assert!(absent.written_by_mise(
+            "# Written by mise for [bootstrap.apt.sources.docker]; changes here are overwritten.\n\
+             Types: deb\n\
+             Signed-By: /etc/apt/keyrings/mise-docker.gpg\n"
+        ));
+        // another source's file, or one someone wrote by hand, stays
+        let other = render(&ppa("git-core", "git-core/ppa"), &release)
+            .unwrap()
+            .unwrap();
+        assert!(!absent.written_by_mise(&other));
+        assert!(
+            !absent.written_by_mise("Types: deb\nURIs: https://download.docker.com/linux/ubuntu\n")
+        );
+        assert!(!absent.written_by_mise(
+            "# Docker\n# Written by mise for [bootstrap.apt.sources.docker]; changes here are overwritten.\n"
+        ));
+        assert!(!absent.written_by_mise(""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removal_script_keeps_a_file_mise_did_not_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("mise-docker.sources");
+        let keyring = dir.path().join("mise-docker.gpg");
+        let header = "# Written by mise for [bootstrap.apt.sources.docker];";
+        let run = || {
+            std::process::Command::new("sh")
+                .args(["-c", REMOVE_IF_WRITTEN_BY_MISE, "sh"])
+                .arg(&source)
+                .arg(header)
+                .arg(&keyring)
+                .status()
+                .unwrap()
+                .success()
+        };
+        // a file someone wrote in its place stays, and so does the keyring
+        std::fs::write(&source, "Types: deb\n").unwrap();
+        std::fs::write(&keyring, "key").unwrap();
+        assert!(!run());
+        assert!(source.exists() && keyring.exists());
+        // the brackets in the header are matched as text, not as a pattern
+        std::fs::write(&source, "# Written by mise for b;\n").unwrap();
+        assert!(!run());
+        std::fs::write(
+            &source,
+            format!("{header} changes here are overwritten.\nTypes: deb\n"),
+        )
+        .unwrap();
+        assert!(run());
+        assert!(!source.exists() && !keyring.exists());
+        // already gone: nothing to do
+        assert!(run());
     }
 
     #[test]

@@ -724,6 +724,12 @@ export const values: Record<string, string> = {
     "users.<key>.create_home": "true",
     "users.<key>.move_home": "true",
     "users.<key>.remove_home": "true",
+    "users.<key>.subuids": "{ start = 1000000, count = 2097152 }",
+    "users.<key>.subuids.start": "1000000",
+    "users.<key>.subuids.count": "2097152",
+    "users.<key>.subgids": "{ start = 1000000, count = 2097152 }",
+    "users.<key>.subgids.start": "1000000",
+    "users.<key>.subgids.count": "2097152",
   }),
 };
 

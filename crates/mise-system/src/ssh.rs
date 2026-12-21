@@ -753,9 +753,32 @@ fn pending_users(config: &Config) -> HashSet<String> {
         .collect()
 }
 
+/// Which `[bootstrap.ssh]` entries to read, before any is read or inspected.
+#[derive(Clone, Debug, Default)]
+pub struct SshSelection {
+    /// Only `[bootstrap.ssh.authorized_keys]`, never your `~/.ssh/config`
+    pub authorized_keys_only: bool,
+    /// Accounts whose authorized keys are left as they are
+    pub except_users: Vec<String>,
+}
+
 /// Read, check and inspect every `[bootstrap.ssh]` entry.
 pub fn requests_from_config(config: &Config) -> Result<SshRequests> {
-    let (keys, hosts) = declarations(config)?;
+    selected_requests_from_config(config, &SshSelection::default())
+}
+
+/// [`requests_from_config`] for the entries `selection` names only. The
+/// others are never read, so one that cannot be (a symlinked
+/// `~/.ssh/config`, an agent this platform lacks) does not stop the rest.
+pub fn selected_requests_from_config(
+    config: &Config,
+    selection: &SshSelection,
+) -> Result<SshRequests> {
+    let (mut keys, mut hosts) = declarations(config)?;
+    keys.retain(|user, _| !selection.except_users.contains(user));
+    if selection.authorized_keys_only {
+        hosts.clear();
+    }
     if keys.is_empty() && hosts.is_empty() {
         return Ok(SshRequests::default());
     }
