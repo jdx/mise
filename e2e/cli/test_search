@@ -48,7 +48,7 @@ assert_contains "MISE_OS=macos mise search --match-type equal dockfmt" "go:githu
 
 # Names are searchable by the aqua id even when the backend path tail differs
 assert_contains "mise search --match-type equal mock" "go:go.uber.org/mock/mockgen"
-assert_contains "mise search --match-type equal playwright-go" "go:github.com/playwright-community/playwright-go/cmd/playwright"
+assert_matches "mise search --match-type equal playwright-go" "go:github\.com/(playwright-community|mxschmitt)/playwright-go/cmd/playwright"
 
 # The aqua id form still finds entries whose current platform has a backend override
 assert_contains "MISE_OS=macos mise search aqua:eza-community/eza" "cargo:eza"

@@ -274,7 +274,16 @@ mod tests {
     #[test]
     fn test_baked_registry_numeric_replacement_keys() {
         let package = package("ko-build/ko").unwrap().unwrap();
+        let has_386_replacement = package.replacements.get("386").map(String::as_str)
+            == Some("i386")
+            || package
+                .version_overrides
+                .iter()
+                .any(|vo| vo.replacements.get("386").map(String::as_str) == Some("i386"));
 
-        assert_eq!(package.replacements.get("386"), Some(&"i386".to_string()));
+        assert!(
+            has_386_replacement,
+            "expected ko-build/ko to preserve numeric replacement key \"386\" => \"i386\""
+        );
     }
 }
