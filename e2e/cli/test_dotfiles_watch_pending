@@ -17,13 +17,18 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Waits until the shell condition $1 holds, for at most two minutes of wall
+# clock: a busy macOS host can hold back FSEvents deliveries for tens of
+# seconds, and a count of sleeps would shrink with every slow `mise` call.
 wait_until() {
-  for _ in $(seq 1 100); do
+  local deadline=$((SECONDS + 120))
+  while ((SECONDS < deadline)); do
     if eval "$1" >/dev/null 2>&1; then
       return 0
     fi
     sleep 0.2
   done
+  echo "timed out waiting for: $1" >&2
   cat watch.log >&2
   return 1
 }
