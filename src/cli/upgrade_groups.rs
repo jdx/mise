@@ -1175,21 +1175,30 @@ async fn plan_group(
             }
         }
     }
-    main.title = match (main.tools.is_empty(), main.packages.as_slice()) {
+    main.title = match (main.tools.is_empty(), single_package(&main.packages)) {
         // The publisher names the tools it upgraded.
-        (false, []) => None,
-        // `*` is a lockfile refreshed as a whole, which names no package.
-        (true, [package]) if package.name != "*" => Some(package_title(package)),
-        (true, _) => Some(format!("Update {name} dependencies")),
+        (false, _) if main.packages.is_empty() => None,
+        (true, Some(package)) => Some(package_title(package)),
+        (true, None) => Some(format!("Update {name} dependencies")),
         (false, _) => Some(format!("Upgrade {name} tools and dependencies")),
     };
     for job in splits.values_mut() {
-        job.title = match job.packages.as_slice() {
-            [package] => Some(package_title(package)),
-            _ => Some(format!("Update {} breaking dependencies", name)),
+        job.title = match single_package(&job.packages) {
+            Some(package) => Some(package_title(package)),
+            None => Some(format!("Update {} breaking dependencies", name)),
         };
     }
     Ok(std::iter::once(main).chain(splits.into_values()).collect())
+}
+
+/// The single package updated across `packages`, if every entry names the same
+/// provider, package (not the `*` whole-lockfile marker), and target `to`.
+fn single_package(packages: &[Package]) -> Option<&Package> {
+    let first = packages.first().filter(|p| p.name != "*")?;
+    packages
+        .iter()
+        .all(|p| p.provider == first.provider && p.name == first.name && p.to == first.to)
+        .then_some(first)
 }
 
 /// The title of a pull request that updates `package` alone.
@@ -2202,5 +2211,38 @@ mod tests {
         assert_eq!(split_globs("cargo-[]a,]*,tools"), ["cargo-[]a,]*", "tools"]);
         assert_eq!(split_globs("tools,cargo-{a,b"), ["tools", "cargo-{a,b"]);
         assert!(select(names.iter(), &["tools,cargo-{a,b".into()]).is_err());
+    }
+
+    #[test]
+    fn single_package_matches_one_package_across_manifests() {
+        let pkg = |provider: &str, name: &str, to: Option<&str>| Package {
+            provider: provider.to_string(),
+            path: None,
+            name: name.to_string(),
+            from: None,
+            to: to.map(str::to_string),
+            breaking: false,
+        };
+        let same = [
+            pkg("cargo", "serde", Some("1.0.200")),
+            pkg("cargo", "serde", Some("1.0.200")),
+        ];
+        assert_eq!(
+            single_package(&same).map(package_title).as_deref(),
+            Some("Update serde to 1.0.200")
+        );
+        let diff_to = [
+            pkg("cargo", "serde", Some("1.0.200")),
+            pkg("cargo", "serde", Some("2.0.0")),
+        ];
+        assert!(single_package(&diff_to).is_none());
+        let diff_name = [
+            pkg("cargo", "serde", Some("1.0.200")),
+            pkg("cargo", "tokio", Some("1.0.200")),
+        ];
+        assert!(single_package(&diff_name).is_none());
+        let wildcard = [pkg("go", "*", None)];
+        assert!(single_package(&wildcard).is_none());
+        assert!(single_package(&[]).is_none());
     }
 }
