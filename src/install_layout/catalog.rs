@@ -558,6 +558,29 @@ pub(crate) fn forget_receipt(install_dir: &Path) -> Result<()> {
     }
 }
 
+/// Blank the receipt of an installation about to be deleted. One that cannot be
+/// deleted in full then reads as incomplete, and is still listed, so deleting it
+/// can be tried again. [`drop_receipt`] takes the blank one away.
+pub(crate) fn void_receipt(install_dir: &Path) -> Result<()> {
+    crate::remove_by!("2027.12.0", "receipt-inside-installation");
+    if let Some(path) = receipt_path(install_dir) {
+        write_file(&path, String::new())?;
+    }
+    let inside = install_dir.join(RECEIPT_FILE);
+    if inside.symlink_metadata().is_ok() {
+        file::remove_file(inside)?;
+    }
+    Ok(())
+}
+
+/// Remove the catalog's receipt of a deleted installation, whatever is in it.
+pub(crate) fn drop_receipt(install_dir: &Path) -> Result<()> {
+    match receipt_path(install_dir) {
+        Some(path) if path.symlink_metadata().is_ok() => file::remove_file(path),
+        _ => Ok(()),
+    }
+}
+
 /// Remove every receipt of `install_dir`, so the installation reads as
 /// incomplete.
 pub(crate) fn remove_receipt(install_dir: &Path) -> Result<()> {
@@ -712,6 +735,13 @@ mod tests {
         write_receipt(&dir, &found).unwrap();
         assert!(!inside.exists());
         assert!(has_receipt(&dir) && !receipt_hidden(&dir));
+
+        // a blanked one still lists the installation but not as complete
+        void_receipt(&dir).unwrap();
+        assert!(has_receipt(&dir) && read_receipt(&dir).is_none());
+        drop_receipt(&dir).unwrap();
+        assert!(!has_receipt(&dir));
+        write_receipt(&dir, &found).unwrap();
 
         // the catalog's receipt does not stand for a directory that is gone,
         // and is forgotten before anything is installed there again

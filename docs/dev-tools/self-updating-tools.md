@@ -29,7 +29,8 @@ work with or without it.
 
 Resolve the real path of your executable (for a script, of the script, not of
 its interpreter) and walk up its parent directories. mise installed it if one
-of them contains either file:
+of them contains either file below, or has an identity-layout receipt beside it
+(the second location listed under the table):
 
 | File                 | Layout                                                           | Tool name              |
 | -------------------- | ---------------------------------------------------------------- | ---------------------- |

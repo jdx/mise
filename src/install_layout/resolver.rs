@@ -20,8 +20,8 @@ use dashmap::DashMap;
 use eyre::Result;
 
 use super::catalog::{
-    Catalog, forget_receipt, has_receipt, read_receipt, receipt_hidden, remove_receipt,
-    write_receipt,
+    Catalog, drop_receipt, forget_receipt, has_receipt, read_receipt, receipt_hidden,
+    remove_receipt, void_receipt, write_receipt,
 };
 use super::identity::{Digest, InstallIdentity, Mode};
 use super::record::{IdentityRecord, RECEIPT_FILE, Receipt};
@@ -1093,10 +1093,9 @@ pub(crate) fn purge_installs(ba: &crate::args::BackendArg) -> Result<()> {
     }
     for (_, dir) in installs_of(ba) {
         if is_primary_install(&dir) {
-            // The receipt goes second: a directory that could not be removed
-            // is only found again, to purge it, by its receipt.
+            void_receipt(&dir)?;
             file::remove_all(&dir)?;
-            forget_receipt(&dir)?;
+            drop_receipt(&dir)?;
         }
     }
     reset_cache();
