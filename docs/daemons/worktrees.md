@@ -76,6 +76,11 @@ or set a namespace in each project. mise rejects duplicate IDs among the
 projects it loads, but it cannot detect a collision with a project outside that
 hierarchy and its references.
 
+When a parent config declares the namespace, mise registers that parent
+directory with pitchfork, so every project inheriting the namespace runs under
+it and shares one proxy project name, as in `http://api.shop.localhost`. Each
+daemon still runs from its own project directory.
+
 Global and system config cannot set `[daemons_settings]`; mise ignores the
 table there with a warning.
 

@@ -122,6 +122,11 @@ pub struct DaemonSet {
     pub daemons: IndexMap<String, Daemon>,
     /// Resolved pitchfork namespace for every project root in this set.
     pub namespaces: IndexMap<PathBuf, String>,
+    /// For a project root whose namespace an ancestor's `[daemons_settings]`
+    /// declares, that ancestor. pitchfork binds a namespace to one directory, so
+    /// every root sharing it registers there. Roots absent from the map
+    /// register their own directory.
+    pub namespace_dirs: IndexMap<PathBuf, PathBuf>,
     /// (declaring root, local key) -> qualified ID for imported daemons, so a
     /// daemon renamed on the way in can still be selected by the name this
     /// project gave it.
@@ -760,7 +765,11 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
         .map(|d| d.root.clone())
         .collect::<indexmap::IndexSet<_>>()
     {
-        let namespace = runtime::resolve_namespace(&root, Some(&settings_for(&settings, &root)))?;
+        let resolved = settings_for(&settings, &root);
+        let namespace = runtime::resolve_namespace(&root, Some(&resolved))?;
+        if let Some(dir) = namespace_dir(&settings, &root, &namespace) {
+            set.namespace_dirs.insert(root.clone(), dir);
+        }
         set.namespaces.insert(root, namespace);
     }
     // An inherited namespace is shared by every project beneath the config that
@@ -1339,6 +1348,23 @@ fn settings_for(settings: &IndexMap<PathBuf, DaemonSettings>, root: &Path) -> Da
         }
     }
     resolved
+}
+
+/// The ancestor of `root` that declares the namespace `root` inherits, if it
+/// does inherit one.
+///
+/// None for a root that declares its own, and for a namespace suffixed per
+/// worktree: the suffix is derived from the root, so no other root shares it.
+fn namespace_dir(
+    settings: &IndexMap<PathBuf, DaemonSettings>,
+    root: &Path,
+    namespace: &str,
+) -> Option<PathBuf> {
+    let (dir, declared) = root.ancestors().find_map(|dir| {
+        let declared = settings.get(dir)?.namespace.as_deref()?;
+        Some((dir, declared))
+    })?;
+    (dir != root && declared == namespace).then(|| dir.to_path_buf())
 }
 
 /// Refuse to start a daemon whose `depends` named an import that could not be
@@ -2099,6 +2125,12 @@ impl DaemonSet {
                 .filter(|(r, _)| r.as_path() == root)
                 .map(|(r, n)| (r.clone(), n.clone()))
                 .collect(),
+            namespace_dirs: self
+                .namespace_dirs
+                .iter()
+                .filter(|(r, _)| r.as_path() == root)
+                .map(|(r, d)| (r.clone(), d.clone()))
+                .collect(),
             aliases: self
                 .aliases
                 .iter()
@@ -2319,6 +2351,7 @@ impl DaemonSet {
                 })
                 .collect(),
             namespaces: self.namespaces.clone(),
+            namespace_dirs: self.namespace_dirs.clone(),
             aliases: self.aliases.clone(),
             import_errors: self.import_errors.clone(),
             shared_errors: self.shared_errors.clone(),
@@ -2379,6 +2412,7 @@ impl DaemonSet {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             namespaces: self.namespaces.clone(),
+            namespace_dirs: self.namespace_dirs.clone(),
             aliases: self.aliases.clone(),
             import_errors: self.import_errors.clone(),
             shared_errors: self.shared_errors.clone(),
@@ -3028,6 +3062,36 @@ mod tests {
         let err = failure(&load(&config).unwrap(), "worker");
         assert!(err.contains("[daemons.worker]"), "{err}");
         assert!(err.contains("build"), "{err}");
+    }
+
+    #[test]
+    fn roots_that_inherit_a_namespace_register_the_directory_declaring_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().canonicalize().unwrap();
+        let (api, own) = (repo.join("apps/api"), repo.join("apps/own"));
+        std::fs::create_dir_all(&api).unwrap();
+        std::fs::create_dir_all(&own).unwrap();
+        let config = files(&[
+            (
+                own.join("mise.toml").to_str().unwrap(),
+                "[daemons_settings]\nnamespace = 'own'\n[daemons.job]\nrun = 'exec job'\n",
+            ),
+            (
+                api.join("mise.toml").to_str().unwrap(),
+                "[daemons.api]\nrun = 'exec api'\n",
+            ),
+            (
+                repo.join("mise.toml").to_str().unwrap(),
+                "[daemons_settings]\nnamespace = 'shop'\n[daemons.db]\nrun = 'exec db'\n",
+            ),
+        ]);
+        let set = load(&config).unwrap();
+        assert_eq!(set.namespace_dirs.get(&api), Some(&repo));
+        // The declaring root and a root with its own namespace register
+        // themselves.
+        assert_eq!(set.namespace_dirs.get(&repo), None);
+        assert_eq!(set.namespace_dirs.get(&own), None);
+        assert_eq!(set.for_root(&api).namespace_dirs.get(&api), Some(&repo));
     }
 
     #[test]

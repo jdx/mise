@@ -158,6 +158,10 @@ pub struct State {
     pub root: PathBuf,
     pub profile: Vec<String>,
     pub namespace: String,
+    /// The directory registered for the namespace, when it is an ancestor of
+    /// `root`. Empty when the registration names `root` itself.
+    #[serde(default)]
+    pub dir: PathBuf,
     pub ids: Vec<String>,
     pub bin: PathBuf,
     pub config_hash: String,
@@ -674,6 +678,13 @@ impl Runtime {
             root: root.canonicalize().unwrap_or_else(|_| root.to_path_buf()),
             profile,
             namespace: desired,
+            // Nothing is registered for a project without daemons.
+            dir: set
+                .namespace_dirs
+                .get(root)
+                .filter(|_| !set.daemons.is_empty())
+                .map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.clone()))
+                .unwrap_or_default(),
             // IDs from the previous namespace name daemons that are no longer
             // reachable; nothing is running under them, so drop them here rather
             // than forwarding unresolvable IDs to pitchfork.
@@ -780,6 +791,7 @@ impl Runtime {
         if !force_registration
             && !changed
             && label_current
+            && state.dir == previous.dir
             && state.config_hash == previous.config_hash
             && std::fs::read(&file).ok().as_deref() == Some(content.as_bytes())
         {
@@ -811,7 +823,10 @@ impl Runtime {
         // leaves the old one in place. That is done only when nothing runs,
         // like a namespace change; a running project keeps the stale label
         // until it is stopped, which only affects how its hostname routes.
-        let removing = changed || set.daemons.is_empty();
+        // pitchfork also refuses to move a namespace to another directory while
+        // this file is still attached to the old one.
+        let moved = !previous.config_hash.is_empty() && state.dir != previous.dir;
+        let removing = changed || moved || set.daemons.is_empty();
         let stale = label_is_stale(&previous, label.is_some());
         let running = stale && !removing && self.active(root, &previous).await?;
         let plan = plan_label(stale, removing, running);
@@ -838,7 +853,11 @@ impl Runtime {
                 "add".into(),
                 file.to_string_lossy().into_owned(),
                 "--dir".into(),
-                root.to_string_lossy().into_owned(),
+                if state.dir.as_os_str().is_empty() {
+                    root.to_string_lossy().into_owned()
+                } else {
+                    state.dir.to_string_lossy().into_owned()
+                },
                 "--namespace".into(),
                 state.namespace.clone(),
             ];
@@ -1154,6 +1173,9 @@ pub fn render(set: &DaemonSet, state: &State, named_depends: bool) -> Result<Str
                 toml::Value::String(state.profile.join(",")),
             );
         }
+        if !state.dir.as_os_str().is_empty() {
+            anchor_paths(&mut table, &state.root);
+        }
         daemons.insert(daemon.name.clone(), toml::Value::Table(table));
     }
     let mut groups = toml::Table::new();
@@ -1194,6 +1216,50 @@ pub fn render(set: &DaemonSet, state: &State, named_depends: bool) -> Result<Str
         doc.insert("groups".into(), toml::Value::Table(groups));
     }
     Ok(header + &toml::to_string_pretty(&doc)?)
+}
+
+/// Make a daemon's paths absolute under its project root.
+///
+/// pitchfork resolves `dir`, `env_file` and `watch` against the directory the
+/// configuration is registered for, and runs a daemon there when it sets no
+/// `dir`. A registration for an ancestor would otherwise move the daemon.
+fn anchor_paths(table: &mut toml::Table, root: &Path) {
+    // `~` is pitchfork's to expand, for the user the daemon runs as.
+    let anchor = |base: &str, path: &str| {
+        if path.starts_with('~') {
+            path.to_string()
+        } else {
+            Path::new(base).join(path).to_string_lossy().into_owned()
+        }
+    };
+    let root = root.to_string_lossy();
+    let dir = table
+        .get("dir")
+        .and_then(toml::Value::as_str)
+        .map(|dir| anchor(&root, dir))
+        .unwrap_or_else(|| root.to_string());
+    table.insert("dir".into(), toml::Value::String(dir));
+    // `watch` holds globs, so a `[` in the project's own path must stay literal.
+    let pattern_root: String = root
+        .chars()
+        .map(|c| match c {
+            '*' | '?' | '[' | ']' | '{' | '}' => format!("[{c}]"),
+            c => c.to_string(),
+        })
+        .collect();
+    for (key, base) in [("env_file", root.as_ref()), ("watch", &pattern_root)] {
+        match table.get_mut(key) {
+            Some(toml::Value::String(path)) => *path = anchor(base, path),
+            Some(toml::Value::Array(paths)) => {
+                for value in paths {
+                    if let toml::Value::String(path) = value {
+                        *path = anchor(base, path);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Which pitchfork executable this is, from its path, size and modification time,
@@ -1532,6 +1598,34 @@ cmd config help="Attach externally generated configuration to a project." {
         // The worktree component never becomes part of the registered label.
         assert_eq!(project_label(&set, &root), "shop");
         assert_eq!(project_label(&set, Path::new("/other")), "");
+    }
+
+    #[test]
+    fn paths_stay_in_the_project_when_an_ancestor_is_registered() {
+        let root = Path::new("/repo/apps/[web]");
+        let joined = |base: &str, path: &str| {
+            toml::Value::String(Path::new(base).join(path).to_string_lossy().into_owned())
+        };
+        let text = |s: &str| toml::Value::String(s.into());
+        let mut table = toml::Table::new();
+        anchor_paths(&mut table, root);
+        assert_eq!(table["dir"].as_str(), root.to_str());
+
+        let mut table = toml::Table::from_iter([
+            ("dir".to_string(), text("server")),
+            ("env_file".to_string(), text("~/shared.env")),
+            (
+                "watch".to_string(),
+                toml::Value::Array(vec![text("src/**/*.rs")]),
+            ),
+        ]);
+        anchor_paths(&mut table, root);
+        assert_eq!(table["dir"], joined("/repo/apps/[web]", "server"));
+        assert_eq!(table["env_file"].as_str(), Some("~/shared.env"));
+        assert_eq!(
+            table["watch"][0],
+            joined("/repo/apps/[[]web[]]", "src/**/*.rs")
+        );
     }
 
     /// The shape of `run` in the schemas pitchfork 2.27.0 and 2.28.0 print.
