@@ -60,7 +60,7 @@ class MacOSVersion
   include Comparable
 
   SYMBOLS = {
-    tahoe: "26", sequoia: "15", sonoma: "14", ventura: "13",
+    golden_gate: "27", tahoe: "26", sequoia: "15", sonoma: "14", ventura: "13",
     monterey: "12", big_sur: "11", catalina: "10.15", mojave: "10.14",
     high_sierra: "10.13", sierra: "10.12", el_capitan: "10.11"
   }.freeze
@@ -84,7 +84,10 @@ class MacOSVersion
   def <=>(other)
     other = self.class.from_symbol(other) if other.is_a?(Symbol)
     other = self.class.new(other.to_s) unless other.is_a?(MacOSVersion)
-    version_parts <=> other.version_parts
+    # A missing component is zero: 15 == 15.0.
+    size = [version_parts.size, other.version_parts.size].max
+    mine, theirs = [version_parts, other.version_parts].map { |parts| parts + [0] * (size - parts.size) }
+    mine <=> theirs
   end
 
   def version_parts = @version.split(".").map(&:to_i)
@@ -98,6 +101,8 @@ class MacOSVersion
   end
 
   def to_s = @version
+  # `"15" == MacOS.version`, `case` and concatenation work, as in Homebrew.
+  alias to_str to_s
 end
 
 # Casks branch on the release outside `on_*` blocks too:

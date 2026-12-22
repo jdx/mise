@@ -2322,7 +2322,8 @@ end"##,
                 r##"cask "widget" do
   version "2.2.1-nightly42,20628"
   captured = version.sub(/.*(nightly)(\d+).*/) { Regexp.last_match(2) }
-  release = MacOS.version >= :tahoe ? "tahoe" : "older"
+  matches = MacOS.version >= :tahoe && MacOS.version < :golden_gate && MacOS.version == "26.0" && "26" == MacOS.version
+  release = matches ? "tahoe" : "older"
   url "https://example.com/Widget-#{version.csv.first}-#{version.csv.second}-#{version.sub(/^[\d.]+-/, "")}-#{captured}-#{release}.dmg"
 end"##,
             )
