@@ -208,6 +208,7 @@ impl DepsUpgrade {
                 pr.title
                     .unwrap_or_else(|| default_pr_title(provider.as_deref())),
             ),
+            subject: None,
             scope: Some(crate::toolset::ConfigScope::LocalOnly),
             defer_lazy: true,
             tools: false,

@@ -565,6 +565,8 @@ fn split_breaking(branch: &str, breaking: Breaking, packages: &[Package]) -> Spl
 struct Job {
     branch: String,
     title: Option<String>,
+    /// Whether it is one of the group's breaking updates.
+    breaking: bool,
     tools: Vec<String>,
     /// The tools it upgrades only when it changes their requirement.
     requirement_only: Vec<String>,
@@ -683,6 +685,18 @@ async fn run_groups(
         Some(request) => vec![owning_group(&config, &request.branch)?],
         None => select(config.groups.keys(), &args.groups)?,
     };
+    // A selected group's commit_message template that can't render, with or
+    // without `breaking`, fails before any group runs, in any directory.
+    for name in &selected {
+        for breaking in [false, true] {
+            Subject {
+                template: config.commit_message(&config.groups[name]).to_string(),
+                group: name.to_string(),
+                breaking,
+            }
+            .render("Update dependencies")?;
+        }
+    }
     // Planning runs programs the project picks, such as arbitre, in a dry
     // run too, and those must not read the token from this process.
     #[cfg(target_os = "linux")]
@@ -1043,6 +1057,7 @@ async fn run_group(
         let job = Job {
             branch: stale.clone(),
             title: None,
+            breaking: false,
             tools: vec![],
             requirement_only: vec![],
             packages: vec![],
@@ -1103,6 +1118,7 @@ async fn plan_group(
     let mut main = Job {
         branch: branch.to_string(),
         title: None,
+        breaking: false,
         tools: claims.tools.clone(),
         requirement_only: claims.requirement_only.clone(),
         packages: vec![],
@@ -1141,6 +1157,7 @@ async fn plan_group(
             let job = splits.entry(split.clone()).or_insert_with(|| Job {
                 branch: split,
                 title: None,
+                breaking: true,
                 tools: vec![],
                 requirement_only: vec![],
                 packages: vec![],
@@ -1158,23 +1175,82 @@ async fn plan_group(
             }
         }
     }
-    main.title = match (main.tools.is_empty(), main.packages.is_empty()) {
+    main.title = match (main.tools.is_empty(), single_package(&main.packages)) {
         // The publisher names the tools it upgraded.
-        (false, true) => None,
-        (true, _) => Some(format!("Update {name} dependencies")),
-        (false, false) => Some(format!("Upgrade {name} tools and dependencies")),
+        (false, _) if main.packages.is_empty() => None,
+        (true, Some(package)) => Some(package_title(package)),
+        (true, None) => Some(format!("Update {name} dependencies")),
+        (false, _) => Some(format!("Upgrade {name} tools and dependencies")),
     };
     for job in splits.values_mut() {
-        job.title = match job.packages.as_slice() {
-            [package] => Some(match (&package.to, package.provider.as_str()) {
-                // A requirement reads well in a title; a pinned digest does not.
-                (Some(to), "cargo" | "npm") => format!("Update {} to {to}", package.name),
-                _ => format!("Update {}", package.name),
-            }),
-            _ => Some(format!("Update {} breaking dependencies", name)),
+        job.title = match single_package(&job.packages) {
+            Some(package) => Some(package_title(package)),
+            None => Some(format!("Update {} breaking dependencies", name)),
         };
     }
     Ok(std::iter::once(main).chain(splits.into_values()).collect())
+}
+
+/// The single package updated across `packages`, if every entry names the same
+/// provider, package (not the `*` whole-lockfile marker), and target `to`.
+fn single_package(packages: &[Package]) -> Option<&Package> {
+    let first = packages.first().filter(|p| p.name != "*")?;
+    packages
+        .iter()
+        .all(|p| p.provider == first.provider && p.name == first.name && p.to == first.to)
+        .then_some(first)
+}
+
+/// The title of a pull request that updates `package` alone.
+fn package_title(package: &Package) -> String {
+    match (&package.to, package.provider.as_str()) {
+        // A requirement reads well in a title; a pinned digest does not.
+        (Some(to), "cargo" | "npm") => format!("Update {} to {to}", package.name),
+        _ => format!("Update {}", package.name),
+    }
+}
+
+/// How a group's commit message starts: its `commit_message` template, and
+/// what the template can name besides the summary.
+#[derive(Debug)]
+pub(super) struct Subject {
+    pub template: String,
+    pub group: String,
+    pub breaking: bool,
+}
+
+impl Subject {
+    /// The first line of the commit message, and the pull request's title,
+    /// for mise's own `summary` of the change.
+    pub(super) fn render(&self, summary: &str) -> Result<String> {
+        let mut chars = summary.chars();
+        let summary = match chars.next() {
+            Some(first) => first.to_lowercase().chain(chars).collect(),
+            None => String::new(),
+        };
+        let mut context = tera::Context::new();
+        context.insert("summary", &summary);
+        context.insert("group", &self.group);
+        context.insert("breaking", &self.breaking);
+        // No mise functions: the template only words the subject.
+        let rendered = tera::Tera::default()
+            .render_str(&self.template, &context, false)
+            .map_err(|err| eyre!("{err}"))
+            .wrap_err_with(|| {
+                format!(
+                    "[upgrade_prs] commit_message of group {}: {:?}",
+                    self.group, self.template
+                )
+            })?;
+        let subject = rendered.trim();
+        if subject.is_empty() || subject.contains(['\n', '\r']) {
+            bail!(
+                "[upgrade_prs] commit_message of group {} must render one non-empty line, not {rendered:?}",
+                self.group
+            );
+        }
+        Ok(subject.to_string())
+    }
 }
 
 /// Opens or updates `job`'s pull request, or closes it once it is stale, or
@@ -1217,6 +1293,11 @@ async fn publish_job(
         base: ctx.args.base.clone(),
         verify: group.verify.clone(),
         title: job.title,
+        subject: Some(Subject {
+            template: ctx.config.commit_message(group).to_string(),
+            group: name.to_string(),
+            breaking: job.breaking,
+        }),
         scope: Some(ConfigScope::LocalOnly),
         defer_lazy: true,
         tools,
@@ -1459,6 +1540,45 @@ fn canonical(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_commit_message_template_words_the_subject() {
+        let subject = |template: &str, breaking| Subject {
+            template: template.to_string(),
+            group: "cargo".to_string(),
+            breaking,
+        };
+        let default = mise_config::upgrade_prs::DEFAULT_COMMIT_MESSAGE;
+        assert_eq!(
+            subject(default, false)
+                .render("Update serde to 1.0.200")
+                .unwrap(),
+            "chore(deps): update serde to 1.0.200"
+        );
+        let typed = "{% if breaking %}feat(deps)!{% else %}chore(deps){% endif %}: {{ summary }} ({{ group }})";
+        assert_eq!(
+            subject(typed, true).render("Update clap to 5").unwrap(),
+            "feat(deps)!: update clap to 5 (cargo)"
+        );
+        assert_eq!(
+            subject("{{ summary | capitalize }}", false)
+                .render("Upgrade node to 26")
+                .unwrap(),
+            "Upgrade node to 26"
+        );
+        assert!(subject("{{ summary", false).render("x").is_err());
+        assert!(subject("{{ nope }}", false).render("x").is_err());
+        assert!(
+            subject("{% if false %}x{% endif %}", false)
+                .render("x")
+                .is_err()
+        );
+        assert!(subject("a\nb", false).render("x").is_err());
+        // Each value of `breaking` is checked on its own.
+        let breaking_only = "{% if breaking %}{% else %}chore: {{ summary }}{% endif %}";
+        assert!(subject(breaking_only, false).render("x").is_ok());
+        assert!(subject(breaking_only, true).render("x").is_err());
+    }
+
     use super::*;
 
     fn group(toml: &str) -> UpgradePrGroup {
@@ -2091,5 +2211,38 @@ mod tests {
         assert_eq!(split_globs("cargo-[]a,]*,tools"), ["cargo-[]a,]*", "tools"]);
         assert_eq!(split_globs("tools,cargo-{a,b"), ["tools", "cargo-{a,b"]);
         assert!(select(names.iter(), &["tools,cargo-{a,b".into()]).is_err());
+    }
+
+    #[test]
+    fn single_package_matches_one_package_across_manifests() {
+        let pkg = |provider: &str, name: &str, to: Option<&str>| Package {
+            provider: provider.to_string(),
+            path: None,
+            name: name.to_string(),
+            from: None,
+            to: to.map(str::to_string),
+            breaking: false,
+        };
+        let same = [
+            pkg("cargo", "serde", Some("1.0.200")),
+            pkg("cargo", "serde", Some("1.0.200")),
+        ];
+        assert_eq!(
+            single_package(&same).map(package_title).as_deref(),
+            Some("Update serde to 1.0.200")
+        );
+        let diff_to = [
+            pkg("cargo", "serde", Some("1.0.200")),
+            pkg("cargo", "serde", Some("2.0.0")),
+        ];
+        assert!(single_package(&diff_to).is_none());
+        let diff_name = [
+            pkg("cargo", "serde", Some("1.0.200")),
+            pkg("cargo", "tokio", Some("1.0.200")),
+        ];
+        assert!(single_package(&diff_name).is_none());
+        let wildcard = [pkg("go", "*", None)];
+        assert!(single_package(&wildcard).is_none());
+        assert!(single_package(&[]).is_none());
     }
 }

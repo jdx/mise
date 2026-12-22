@@ -64,13 +64,15 @@ fn miss(_: &str) -> io::Result<io::Empty> {
 #[test]
 fn local_build_requires_a_definite_miss_and_explicit_permission() -> Result<()> {
     let resolved = package("single")?;
-    let root = tempfile::tempdir()?;
+    let temp = tempfile::tempdir()?;
+    // The store requires a canonical path, and macOS keeps TMPDIR behind /var.
+    let root = temp.path().canonicalize()?;
     let client = Client::default();
     let stage = |fetch: fn(&str) -> io::Result<io::Empty>| {
         output::stage(
             &resolved,
             output::Purpose::Build("bin"),
-            root.path(),
+            &root,
             &client,
             output::Lookup::Online,
             fetch,
@@ -78,19 +80,19 @@ fn local_build_requires_a_definite_miss_and_explicit_permission() -> Result<()> 
     };
     let (prefix, path) = stage(miss)?;
     assert!(path.is_none());
-    let store = fs::File::open(root.path().join("runtime/store"))?;
+    let store = fs::File::open(root.join("runtime/store"))?;
     assert!(matches!(
         store.try_lock(),
         Err(fs::TryLockError::WouldBlock)
     ));
-    fs::File::open(root.path().join("runtime"))?.try_lock()?;
+    fs::File::open(root.join("runtime"))?.try_lock()?;
     drop(prefix);
     store.try_lock()?;
     drop(store);
     assert!(stage(|_| Err(io::ErrorKind::NotFound.into())).is_err());
     assert!(stage(|_| Err(io::ErrorKind::TimedOut.into())).is_err());
     assert!(stage(|_| Ok(io::empty())).is_err());
-    let err = realize(&resolved, "bin", root.path(), &client, false, None, miss).unwrap_err();
+    let err = realize(&resolved, "bin", &root, &client, false, None, miss).unwrap_err();
     assert!(err.to_string().contains(super::no_local_builds_reason()));
     Ok(())
 }

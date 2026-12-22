@@ -66,6 +66,16 @@ pub(crate) fn default_task_dirs_trusted_from(start: &Path) -> bool {
     })
 }
 
+/// Whether `dir` has any of the default task directories, global ones aside.
+pub(crate) fn has_default_task_dir(dir: &Path) -> bool {
+    default_task_includes()
+        .iter()
+        .map(|include| dir.join(include))
+        .any(|path| {
+            path.is_dir() && !is_global_task_include_path(&path) && !is_user_global_task_dir(&path)
+        })
+}
+
 /// Whether a loaded task comes from config the user trusts, by the rules the task loader uses:
 /// global and system config are the user's own, a task from a remote include was named by a
 /// config that had to be trusted, a trusted project config vouches for the task files of its

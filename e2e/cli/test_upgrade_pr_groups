@@ -281,11 +281,14 @@ https://github.example/acme/app/pull/3"
 assert "git -C \"$REMOTE\" diff --name-only main mise/upgrade-tools" "mise.lock
 mise.toml"
 assert_contains "git -C \"$REMOTE\" show mise/upgrade-tools:mise.toml" 'dummy = "2.0.0"'
-assert "git -C \"$REMOTE\" log -1 --format=%s mise/upgrade-tools" "Upgrade dummy to 2.0.0"
+# The first line of the commit message, and the pull request's title, is
+# conventional by default.
+assert "git -C \"$REMOTE\" log -1 --format=%s mise/upgrade-tools" "chore(deps): upgrade dummy to 2.0.0"
+assert_contains "grep -m1 '\"title\"' \"$API_LOG\"" "chore(deps): upgrade dummy to 2.0.0"
 # The project picked the verify task, so it gets no token, even for tools.
 assert "cat ../token.out" "none none"
 assert "git -C \"$REMOTE\" diff --name-only main mise/upgrade-hex" "mix.lock"
-assert "git -C \"$REMOTE\" log -1 --format=%s mise/upgrade-hex" "Update hex dependencies"
+assert "git -C \"$REMOTE\" log -1 --format=%s mise/upgrade-hex" "chore(deps): update hex dependencies"
 assert_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-hex" "Mise-Upgrade-Branch: mise/upgrade-hex"
 assert "git -C \"$REMOTE\" diff --name-only main mise/upgrade-sub" "sub/mise.lock
 sub/mise.toml"
@@ -418,6 +421,7 @@ apply = 'sh "$MISE_DEPS_ROOT/apply.sh"'
 [upgrade_prs.groups.mix]
 mix = ["*"]
 breaking = "separate"
+commit_message = "{% if breaking %}feat(deps)!{% else %}fix(deps){% endif %}: {{ summary }} in {{ group }}"
 TOML
 git add -A
 git commit -qm "add mix"
@@ -429,7 +433,22 @@ assert "git -C \"$REMOTE\" show mise/upgrade-mix:mix.exs" "ecto 3.0
 plug 1.0"
 assert "git -C \"$REMOTE\" show mise/upgrade-mix--mix/plug:mix.exs" "ecto 1.0
 plug 2.0"
-assert "git -C \"$REMOTE\" log -1 --format=%s mise/upgrade-mix--mix/plug" "Update plug"
+# A selected group's commit_message is checked, with and without breaking,
+# before any group runs; an unselected group's is not.
+cp mise.toml ../mise.toml.bak
+# schema: skip
+cat >>mise.toml <<'TOML'
+
+[upgrade_prs.groups.broken]
+tools = ["none"]
+commit_message = "{% if breaking %}{% else %}chore: {{ summary }}{% endif %}"
+TOML
+assert_fail_contains "mise upgrade --pr --dry-run --group broken" "commit_message of group broken must render one non-empty line"
+assert_contains "mise upgrade --pr --dry-run --group mix" "mise/upgrade-mix"
+cp ../mise.toml.bak mise.toml
+# A group's commit_message words its own subjects.
+assert "git -C \"$REMOTE\" log -1 --format=%s mise/upgrade-mix" "fix(deps): update ecto in mix"
+assert "git -C \"$REMOTE\" log -1 --format=%s mise/upgrade-mix--mix/plug" "feat(deps)!: update plug in mix"
 assert_contains "git -C \"$REMOTE\" log -1 --format=%B mise/upgrade-mix--mix/plug" 'Mise-Upgrade-Update: ["mix","mix.exs","plug","1.0","2.0"] (breaking)
 Mise-Upgrade-Group: mix
 Mise-Upgrade-Branch: mise/upgrade-mix--mix/plug'

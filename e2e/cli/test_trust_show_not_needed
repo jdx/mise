@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+
+# `mise trust --show` says when an untrusted config loads without trust.
+export MISE_TRUSTED_CONFIG_PATHS=""
+export MISE_YES=0
+unset CI GITHUB_ACTIONS GITHUB_ACTION 2>/dev/null || true
+
+mkdir -p plain env tools tasks templated task-dir/mise-tasks ignored
+printf '[tools]\njq = "1"\n' >plain/mise.toml
+echo 'jq 1' >tools/.tool-versions
+printf '[env]\nFOO = "bar"\n' >env/mise.toml
+printf '[tools]\njq = "1"\n[tasks.hello]\nrun = "echo hello"\n' >tasks/mise.toml
+printf '[tools]\njq = "{{ 1 }}"\n' >templated/mise.toml
+cp plain/mise.toml task-dir/mise.toml
+cp plain/mise.toml ignored/mise.toml
+
+assert_contains "mise -C plain trust --show" "plain: untrusted (trust not needed)"
+assert_contains "mise -C tools trust --show" "tools: untrusted (trust not needed)"
+assert_contains "MISE_PARANOID=1 mise -C plain trust --show" "plain/mise.toml: untrusted"
+assert_not_contains "MISE_PARANOID=1 mise -C plain trust --show" "not needed"
+assert_not_contains "MISE_SAFE=1 mise -C plain trust --show" "not needed"
+
+# anything beyond tools has trust rules of its own, so nothing is claimed
+for dir in env tasks templated task-dir; do
+  assert_not_contains "mise -C $dir trust --show" "not needed"
+done
+
+# a nested root shares its project's task directories
+mkdir -p nested/.config/mise
+cp plain/mise.toml nested/.config/mise/mise.toml
+assert_contains "mise -C nested trust --show" "not needed"
+mkdir nested/mise-tasks
+assert_not_contains "mise -C nested trust --show" "not needed"
+
+# a config above can name task directories that load below it
+mkdir -p parent/child
+printf '[task_config]\nincludes = ["ci-tasks"]\n' >parent/mise.toml
+cp plain/mise.toml parent/child/mise.toml
+assert_not_contains "mise -C parent/child trust --show" "not needed"
+mkdir -p parent/.config/mise
+mv parent/mise.toml parent/.config/mise/mise.toml
+assert_not_contains "mise -C parent/child trust --show" "child: untrusted (trust not needed)"
+
+# an overridden config filename need not end in .toml
+mkdir -p custom/child
+printf '[task_config]\nincludes = ["ci-tasks"]\n' >custom/config
+cp plain/mise.toml custom/child/mise.toml
+assert_not_contains "MISE_OVERRIDE_CONFIG_FILENAMES=config:mise.toml mise -C custom/child trust --show" "child: untrusted (trust not needed)"
+printf '[tools]\njq = "1"\n' >custom/config
+assert_contains "MISE_OVERRIDE_CONFIG_FILENAMES=config:mise.toml mise -C custom/child trust --show" "child: untrusted (trust not needed)"
+
+# an enabled idiomatic file can need trust where the configs do not
+mkdir -p idiomatic
+cp plain/mise.toml idiomatic/mise.toml
+echo 'path:./node' >idiomatic/.nvmrc
+assert_contains "mise -C idiomatic trust --show" "not needed"
+assert_not_contains "MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=node mise -C idiomatic trust --show" "not needed"
+
+# paranoid env_files holds back a dotenv file until it is approved
+assert_contains "MISE_ENV_FILE=.env mise -C plain trust --show" "not needed"
+assert_not_contains "MISE_ENV_FILE=.env MISE_PARANOID=env_files mise -C plain trust --show" "not needed"
+
+assert_succeed "mise trust --ignore ignored"
+assert_not_contains "mise -C ignored trust --show" "not needed"

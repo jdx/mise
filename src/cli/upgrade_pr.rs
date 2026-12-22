@@ -159,6 +159,8 @@ pub(super) struct PrOptions {
     pub base: Option<String>,
     pub verify: Option<String>,
     pub title: Option<String>,
+    /// The `[upgrade_prs]` template the title goes through, as the summary.
+    pub subject: Option<super::upgrade_groups::Subject>,
     pub scope: Option<ConfigScope>,
     /// Leave a lazy tool with nothing installed unresolved, as a bare upgrade does.
     pub defer_lazy: bool,
@@ -1324,6 +1326,10 @@ where
             "Upgrade tools and project dependencies".to_string()
         }
     });
+    let title = match &opts.subject {
+        Some(subject) => subject.render(&title)?,
+        None => title,
+    };
     let changes = opts
         .upgrades
         .planned

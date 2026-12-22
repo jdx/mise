@@ -195,7 +195,11 @@ When a command needs a config that is not trusted:
   ones.
 
 `mise trust --show` lists the trust status of the config directories from the
-current directory up. A config that needs no trust still shows as `untrusted`.
+current directory up. A directory that only picks tools, in files that load
+without trust, shows as `untrusted (trust not needed)`: trusting it would change
+nothing. The marker is left off wherever there is more to decide, such as
+`[tasks]`, `[env]` or a `mise-tasks` directory, even if some of it also loads
+without trust.
 
 ### Implicit trust
 
@@ -454,8 +458,8 @@ build scripts, such as a `cargo:` crate's `build.rs`.
 These fail with `<operation> is disabled in safe mode (MISE_SAFE=1)`:
 
 - `exec()`, `read_file()`, `read_json()`, `read_yaml()`, `read_toml()` and
-  `get_env()` in templates, the `hash_file`, `file_size`, `last_modified` and
-  `canonicalize` filters, and the `dir`, `file` and `exists` tests, in any
+  `get_env()` in templates, the `hash_file`, `file_size`, `last_modified`,
+  `canonicalize` and `worktree_slot` filters, and the `dir`, `file` and `exists` tests, in any
   config.
 - Running tasks.
 - The tool options `postinstall` and `install_env`, and the `spm:` backend's

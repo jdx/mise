@@ -73,6 +73,43 @@ are not on its `PATH`. Use absolute paths, or run the tool through
 shows a complete example: a user service that keeps the Pitchfork supervisor
 running from login.
 
+### Restart a server after an upgrade {#restart-after-upgrade}
+
+A running process keeps its old version after `mise up` upgrades its tool, and
+a tool's `postinstall` runs
+[too early to restart it](/hooks.html#preinstall-postinstall-hook). To keep
+`mise up` as the only command you run, run the server as a
+[pitchfork](https://pitchfork.jdx.dev/) daemon that watches the tool's `latest`
+directory. For a tool declared in your
+[global config](/configuration.html#global-config) as `"github:acme/my-server" = "latest"`:
+
+<!-- schema: skip -->
+
+```toml [~/.config/pitchfork/config.toml]
+[daemons.my-server]
+run = "my-server serve"
+mise = true
+boot_start = true
+watch = ["~/.local/share/mise/installs/github-acme-my-server/latest"]
+```
+
+Start it once with `pitchfork start my-server`; `boot_start` takes care of later
+boots.
+
+`mise up` points `latest` at the new version after it installs, and pitchfork
+restarts the daemon when it does. This needs pitchfork 2.39 or later, with its
+supervisor running, for example as the user service above.
+
+The watched path is `latest` inside the tool's directory under `installs/`. That
+directory's name comes from the tool name but does not always match it, so list
+`~/.local/share/mise/installs/` to find yours. If you have moved the
+[installs directory](/directories.html#local-share-mise-installs), use that path
+instead. Do not build the path from
+[`mise where`](/cli/where.html), which can print a directory elsewhere with the
+[identity install layout](/dev-tools/install-layout.html). To
+run a command each time the new process is ready, use pitchfork's
+[`on_ready` hook](https://pitchfork.jdx.dev/guides/lifecycle-hooks#on_ready).
+
 ### Existing user units {#existing-user-units}
 
 Some packages install systemd user units, such as `gnome-keyring-daemon` from

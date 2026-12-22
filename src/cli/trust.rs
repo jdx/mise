@@ -7,7 +7,7 @@ use crate::config::{Settings, config_file, config_files_in_dir, is_global_config
 use crate::file::{display_path, remove_file};
 use crate::toolset::{ResolveOptions, ToolsetBuilder};
 use crate::ui::style::{self, display_path_escaped};
-use crate::{config, dirs, env, file};
+use crate::{backend, config, dirs, env, file};
 use eyre::{Result, bail};
 use itertools::Itertools;
 use path_absolutize::Absolutize;
@@ -118,7 +118,7 @@ impl Trust {
             self.config_filenames = config::trust_config_filenames().await;
         }
         if self.show {
-            return self.show();
+            return self.show().await;
         }
         if self.worktrees {
             self.worktrees()
@@ -1282,7 +1282,7 @@ impl Trust {
             .collect()
     }
 
-    fn show(&self) -> Result<()> {
+    async fn show(&self) -> Result<()> {
         let paths: Vec<PathBuf> = config::load_config_paths(&self.config_filenames, true)
             .into_iter()
             .filter(|p| !is_global_config(p))
@@ -1308,12 +1308,36 @@ impl Trust {
         if trusted.is_empty() {
             info!("No trusted config files found.");
         }
+        // Loading also reads enabled idiomatic version files, which need trust for some
+        // versions. Without the backends that name them, nothing can be said about that.
+        let loaded = match backend::load_tools().await {
+            Ok(_) => Some(
+                config::config_paths_in_load_order()
+                    .await
+                    .into_iter()
+                    .filter(|p| !is_global_config(p))
+                    .chain(paths.iter().cloned())
+                    .unique()
+                    .collect::<Vec<_>>(),
+            ),
+            Err(err) => {
+                warn!("could not look for idiomatic version files: {err:#}");
+                None
+            }
+        };
         for (root, trusted) in trusted {
             let dp = display_path_escaped(&root);
             if trusted {
                 miseprintln!("{dp}: trusted");
             } else {
-                miseprintln!("{dp}: untrusted");
+                // `mise trust` would change nothing about how such a config loads.
+                let note = match &loaded {
+                    Some(loaded) if config_file::root_loads_without_trust(&root, loaded).await => {
+                        " (trust not needed)"
+                    }
+                    _ => "",
+                };
+                miseprintln!("{dp}: untrusted{note}");
                 // A file in an untrusted root can be trusted by itself, as one mise wrote is.
                 for file in paths.iter().filter(|p| {
                     **p != root && config_trust_root(p) == root && config_file::is_path_trusted(p)

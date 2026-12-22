@@ -188,7 +188,8 @@ class CaskMetadata
 
   def arch(mapping = nil, **values)
     mapping = values if mapping.nil? && values.any?
-    return @arch || Hardware::CPU.arch.to_s if mapping.nil?
+    # As in Homebrew, nil (so "" in a URL) until a stanza names this CPU.
+    return @arch if mapping.nil?
     @arch = Hardware::CPU.arm? ? mapping[:arm] || mapping["arm"] : mapping[:intel] || mapping["intel"]
   end
 
