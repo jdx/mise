@@ -29,6 +29,7 @@ components = ["rustfmt", "clippy"]
 EOF2
 
 assert_contains "mise install --monorepo --dry-run 2>&1" "rust@1.100.0"
+assert_contains "mise install --monorepo --dry-run rust 2>&1" "rust@1.100.0"
 
 sed -i.bak 's/"clippy,rustfmt"/"clippy"/' mise.toml
 assert_fail "mise install --monorepo --dry-run" 'components = "clippy"'

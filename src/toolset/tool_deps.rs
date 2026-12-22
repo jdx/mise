@@ -6,8 +6,8 @@ use tokio::sync::mpsc;
 
 use crate::deps_graph::DepsGraph;
 use crate::install_context::install_dependency_declarations;
+use crate::toolset::ToolVersionOptions;
 use crate::toolset::tool_request::ToolRequest;
-use crate::toolset::{ToolVersionOptions, redact_tool_options};
 
 /// Stable display and result key for an unresolved tool request.
 ///
@@ -55,7 +55,7 @@ pub fn ensure_compatible_install_requests(requests: &[ToolRequest]) -> Result<()
 }
 
 /// A request's options with different spellings of the same install made equal.
-pub fn comparable_options(request: &ToolRequest) -> ToolVersionOptions {
+fn comparable_options(request: &ToolRequest) -> ToolVersionOptions {
     let mut options = request.options();
     if request.ba().full_without_opts() == "core:rust" {
         crate::plugins::core::rust::canonicalize_list_options(&mut options);
@@ -63,16 +63,20 @@ pub fn comparable_options(request: &ToolRequest) -> ToolVersionOptions {
     options
 }
 
-/// Lists each option the two requests disagree on, as each one wrote it and where.
+/// Options whose values an error may print. Any other value can hold a
+/// credential that redaction would not recognize, so only its name is shown.
+const PRINTABLE_OPTION_KEYS: &[&str] = &["components", "profile", "targets"];
+
+/// Lists each option the two requests disagree on and where each one is from.
 fn describe_option_conflict(first: &ToolRequest, second: &ToolRequest) -> String {
     let (first_comparable, second_comparable) = (
         option_table(comparable_options(first)),
         option_table(comparable_options(second)),
     );
-    let redact = |s: &str| redact_output_in_arg(s);
-    let written =
-        |request: &ToolRequest| option_table(redact_tool_options(request.options(), &redact));
-    let (first_written, second_written) = (written(first), written(second));
+    let (first_written, second_written) = (
+        option_table(first.options()),
+        option_table(second.options()),
+    );
     let keys: BTreeSet<&String> = first_comparable
         .keys()
         .chain(second_comparable.keys())
@@ -82,7 +86,10 @@ fn describe_option_conflict(first: &ToolRequest, second: &ToolRequest) -> String
     for key in keys {
         for (request, table) in [(first, &first_written), (second, &second_written)] {
             let value = match table.get(key) {
-                Some(value) => format!("{key} = {value}"),
+                Some(value) if PRINTABLE_OPTION_KEYS.contains(&key.as_str()) => {
+                    format!("{key} = {}", redact_output_in_arg(&value.to_string()))
+                }
+                Some(_) => format!("{key} is set"),
                 None => format!("{key} is not set"),
             };
             lines.push_str(&format!("\n  {value} ({})", request.source()));
@@ -323,6 +330,24 @@ mod tests {
             err.contains(r#"components = ["rustfmt"] (/tmp/second.toml)"#),
             "{err}"
         );
+    }
+
+    #[test]
+    fn option_conflict_hides_values_that_may_be_secret() {
+        let requests = [
+            rust_request("install_env = { PASSWORD = 123456 }", "/tmp/first.toml"),
+            rust_request(r#"npm_args = "--_authToken=hunter2""#, "/tmp/second.toml"),
+        ];
+
+        let err = ensure_compatible_install_requests(&requests)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("install_env is set (/tmp/first.toml)"),
+            "{err}"
+        );
+        assert!(err.contains("npm_args is set (/tmp/second.toml)"), "{err}");
+        assert!(!err.contains("123456") && !err.contains("hunter2"), "{err}");
     }
 
     #[test]
