@@ -11,7 +11,7 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -30,7 +30,7 @@ struct Record {
     dev: u64,
     ino: u64,
     /// `--out-link` paths. The output stays while any still points into it.
-    links: Vec<PathBuf>,
+    links: Vec<OsString>,
 }
 
 /// The record directory, locked against other writers of records.
@@ -56,11 +56,6 @@ impl Records {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err.into()),
         }
-    }
-
-    fn remove(&self, id: &str) -> Result<()> {
-        fs::remove_file(self.dir.join(id))?;
-        gc::sync_dir(&self.dir)
     }
 
     // Replacing the file also marks the output as used now.
@@ -116,11 +111,14 @@ pub(in super::super) fn keep(prefix: &Path, link: Option<&Path>) -> Result<()> {
     };
     if let Some(link) = link {
         let link = std::path::absolute(link)?;
-        // The record cannot hold such a path, so stop tracking the output
-        // rather than refuse the link: it is then never removed.
-        if link.to_str().is_none() {
-            return records.remove(id);
-        }
+        // Cleanup may have run since the build let go of the root.
+        ensure!(
+            prefix.is_dir(),
+            "{} was removed; build it again",
+            prefix.display()
+        );
+        // An OsString, unlike a path, is stored even when it is not UTF-8.
+        let link = link.into_os_string();
         if !record.links.contains(&link) {
             record.links.push(link);
         }
@@ -201,7 +199,11 @@ fn collect(root: &Path, data: &Path, now: SystemTime) -> Result<usize> {
             fs::remove_file(&path)?;
             continue;
         }
-        if record.links.iter().any(|link| points_into(link, &prefix)) {
+        if record
+            .links
+            .iter()
+            .any(|link| points_into(Path::new(link), &prefix))
+        {
             continue;
         }
         forget(root, data, id, &record.logical)?;
@@ -241,7 +243,8 @@ fn same_build(prefix: &Path, record: &Record) -> Result<bool> {
 /// chained links, targets that are missing, and a link within the output that
 /// leads back out. A path that cannot be read may still be in use, so it counts.
 fn points_into(link: &Path, prefix: &Path) -> bool {
-    let Ok(prefix) = prefix.canonicalize() else {
+    // Compared by identity, as a filesystem may accept several spellings.
+    let Ok(output) = prefix.symlink_metadata() else {
         return true;
     };
     let mut pending = components(link);
@@ -254,7 +257,10 @@ fn points_into(link: &Path, prefix: &Path) -> bool {
         }
         // Pushing the root directory replaces the path.
         path.push(&part);
-        if path.starts_with(&prefix) {
+        if path
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.dev() == output.dev() && meta.ino() == output.ino())
+        {
             return true;
         }
         match fs::read_link(&path) {
@@ -284,6 +290,9 @@ fn points_into(link: &Path, prefix: &Path) -> bool {
 
 fn components(path: &Path) -> VecDeque<OsString> {
     path.components()
+        // Kept only at the start of a relative path, where `..` would pop it
+        // in place of the directory holding the link.
+        .filter(|part| *part != Component::CurDir)
         .map(|part| part.as_os_str().to_owned())
         .collect()
 }
@@ -465,14 +474,35 @@ mod tests {
     }
 
     #[test]
-    fn a_link_the_record_cannot_hold_keeps_its_output() -> Result<()> {
+    fn a_link_target_starting_with_a_dot_keeps_its_output() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let prefix = fixture.build()?;
+        let inside = Path::new("./../root")
+            .join(prefix_id(&prefix).unwrap())
+            .join("r");
+        let link = fixture.data.join("result");
+        keep(&prefix, Some(&link))?;
+        symlink(&inside, &link)?;
+        assert_eq!(fixture.collect_after(LATER)?, 0);
+        assert!(prefix.exists());
+        Ok(())
+    }
+
+    // Other filesystems refuse to create such a name.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_that_is_not_utf8_keeps_its_output() -> Result<()> {
         use std::os::unix::ffi::OsStrExt;
         let fixture = Fixture::new()?;
         let prefix = fixture.build()?;
         let name = std::ffi::OsStr::from_bytes(b"result-\xff");
-        keep(&prefix, Some(&fixture.data.join(name)))?;
+        let link = fixture.data.join(name);
+        keep(&prefix, Some(&link))?;
+        symlink(&prefix, &link)?;
         assert_eq!(fixture.collect_after(LATER)?, 0);
         assert!(prefix.exists());
+        fs::remove_file(&link)?;
+        assert_eq!(fixture.collect_after(LATER * 2)?, 1);
         Ok(())
     }
 
