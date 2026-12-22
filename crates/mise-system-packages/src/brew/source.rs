@@ -1091,6 +1091,65 @@ end
         Ok(())
     }
 
+    /// `require "language/node"` loads, `setup_npm_environment` puts the
+    /// node keg's npm on PATH once, and a helper mise lacks is named.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn shim_supports_requiring_language_node() -> Result<()> {
+        let Some(ruby) = super::super::tap::test_ruby().await? else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("shim.rb");
+        let formula_rb = tmp.path().join("example.rb");
+        let buildpath = tmp.path().join("build");
+        let cellar = tmp.path().join("Cellar");
+        mise_util::file::create_dir_all(&buildpath)?;
+        mise_util::file::write(&shim, SHIM_RB)?;
+        mise_util::file::write(
+            &formula_rb,
+            r#"require "language/node"
+
+class Example < Formula
+  def install
+    2.times { Language::Node.setup_npm_environment }
+    (share/"path").write(ENV["PATH"])
+    Language::Node.std_npm_install_args(libexec)
+  end
+end
+"#,
+        )?;
+
+        let output = std::process::Command::new(ruby)
+            .arg(&shim)
+            .current_dir(&buildpath)
+            .env("MISE_BREW_PREFIX", tmp.path())
+            .env("MISE_BREW_CELLAR", &cellar)
+            .env("MISE_BREW_FORMULA_FILE", &formula_rb)
+            .env("MISE_BREW_NAME", "example")
+            .env("MISE_BREW_VERSION", "1.0.0")
+            .env("MISE_BREW_PKG_VERSION", "1.0.0")
+            .env("MISE_BREW_BUILDPATH", &buildpath)
+            .env("MISE_BREW_CACHE", tmp.path().join("cache"))
+            .output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("formula uses `Language::Node.std_npm_install_args`"),
+            "{stderr}"
+        );
+        let path = mise_util::file::read_to_string(cellar.join("example/1.0.0/share/path"))?;
+        let npm_bin = tmp.path().join("opt/node/libexec/bin");
+        let entries = std::env::split_paths(&path).collect::<Vec<_>>();
+        assert_eq!(entries.first(), Some(&npm_bin), "{path}");
+        assert_eq!(
+            entries.iter().filter(|e| **e == npm_bin).count(),
+            1,
+            "{path}"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     #[cfg(unix)]
     async fn shim_defines_homebrew_constants() -> Result<()> {
