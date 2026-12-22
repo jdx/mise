@@ -518,9 +518,11 @@ workflow always comes from the default branch.
 
 Older versions of mise put the box in the description. To move to the comment,
 generate the workflow again; the next run that publishes a pull request
-comments the box on it. The comment has to come from the account that opened
-the pull request, so after changing the workflow's token, close the open pull
-requests and let the next run open new ones.
+comments the box on it. Until then, ticking the box in a description starts
+nothing. The comment has to come from the account that opened the pull request,
+so after changing the workflow's token, close the open pull requests and let the
+next run open new ones. mise leaves a branch with commits it did not make alone,
+so move those elsewhere and delete the branch too.
 
 #### Pull request groups <Badge type="warning" text="experimental" /> {#upgrade-pull-request-groups}
 

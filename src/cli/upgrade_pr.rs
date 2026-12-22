@@ -993,6 +993,12 @@ where
         debug!("{} has no open pull request to close", target.branch);
         return Ok(None);
     }
+    // The rebase boxes as they are before the update is made, which are the
+    // ones its push answers: a box ticked from here on stays ticked.
+    let boxes = match opts.rebasable() {
+        true => repo.rebase_boxes(&target.branch, &target.base).await,
+        false => Vec::new(),
+    };
     // Someone else's commits on the branch are theirs: leave them, and the
     // pull request, alone rather than force-push over them.
     let tip = match git.remote_tip(repo, &target.branch)? {
@@ -1019,7 +1025,7 @@ where
         );
         if opts.rebasable() {
             match repo.open_pull(&target.branch, &target.base).await {
-                Ok(Some(pull)) => repo.offer_rebase(&pull, &target.base, false).await,
+                Ok(Some(pull)) => repo.offer_rebase(&pull, &target.base, &[]).await,
                 Ok(None) => {}
                 Err(err) => warn!(
                     "could not look for the pull request of {}: {err:#}",
@@ -1564,7 +1570,7 @@ where
             return Ok(None);
         }
         if opts.rebasable() {
-            repo.offer_rebase(&pull, &target.base, false).await;
+            repo.offer_rebase(&pull, &target.base, &[]).await;
         }
         return Ok(Some(pull));
     }
@@ -1624,7 +1630,7 @@ where
         .open_or_update(&target.branch, &target.base, &title, &body, opts.rebase)
         .await?;
     if opts.rebasable() {
-        repo.offer_rebase(&pull, &target.base, true).await;
+        repo.offer_rebase(&pull, &target.base, &boxes).await;
     }
     if opts.automerge {
         auto_merge(repo, &pull, &commit).await;
@@ -2263,6 +2269,7 @@ struct Comment {
     user: Option<User>,
     #[serde(default)]
     author_association: String,
+    updated_at: Option<String>,
 }
 
 impl Comment {
@@ -2884,10 +2891,29 @@ impl GithubRepo {
         Ok(found)
     }
 
+    /// The boxes the author commented on the open pull request mise made for
+    /// `branch`. Only warns when it cannot read them.
+    async fn rebase_boxes(&self, branch: &str, base: &str) -> Vec<Comment> {
+        let boxes = async {
+            match self.open_pull(branch, base).await? {
+                Some(pull) if pull.is_mise() => {
+                    let found = self.rebase_comment(pull.number, pull.user.as_ref());
+                    Ok(found.await?.own)
+                }
+                _ => Ok::<_, eyre::Report>(Vec::new()),
+            }
+        };
+        boxes.await.unwrap_or_else(|err| {
+            warn!("could not read the rebase box of {branch}: {err:#}");
+            Vec::new()
+        })
+    }
+
     /// Comments the rebase box on mise's pull request `pull` if it has none.
-    /// `reset` also unticks one, once the pull request holds a new commit.
+    /// Resets those of `answered` that have not changed since they were read,
+    /// once the pull request holds a new commit.
     /// Only warns when it cannot: the pull request is published either way.
-    async fn offer_rebase(&self, pull: &PullRequest, base: &str, reset: bool) {
+    async fn offer_rebase(&self, pull: &PullRequest, base: &str, answered: &[Comment]) {
         if !pull.is_mise() {
             return;
         }
@@ -2895,14 +2921,15 @@ impl GithubRepo {
             let found = self.rebase_comment(pull.number, pull.user.as_ref()).await?;
             let wanted = rebase_box(base);
             if !found.own.is_empty() {
-                let stale = found
-                    .own
+                let stale = answered
                     .iter()
-                    .filter(|comment| reset && comment.body.as_deref() != Some(wanted.as_str()));
+                    .filter(|comment| comment.body.as_deref() != Some(wanted.as_str()));
+                // One that cannot be reset must not leave the rest ticked.
+                let mut done = Ok(());
                 for comment in stale {
-                    self.replace_comment(comment, &wanted).await?;
+                    done = done.and(self.replace_comment(comment, &wanted).await);
                 }
-                return Ok(());
+                return done;
             }
             // Someone else's box does not count. When this run's token is not
             // the author's either, another comment from each run would not
@@ -2948,7 +2975,7 @@ impl GithubRepo {
     async fn replace_comment(&self, seen: &Comment, body: &str) -> Result<()> {
         let url = self.url(&format!("issues/comments/{}", seen.id))?;
         let comment: Comment = self.request(Method::GET, url, None).await?;
-        if comment.body != seen.body {
+        if comment.body != seen.body || comment.updated_at != seen.updated_at {
             debug!("a rebase box changed during the run, so it was left as it is");
             return Ok(());
         }
