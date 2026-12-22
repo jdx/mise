@@ -299,6 +299,10 @@ commits pushed to its branch. See
   merge; mise merges that one itself. In a repository whose branch protection
   requires no checks, that is at once, so make the CI checks required for the
   pull request to wait for them.
+- Removing `automerge = true`, or setting `automerge = false` for a group, does
+  not turn auto-merge off for a pull request that already has it, because
+  someone may have turned it on by hand. Turn it off on the pull request to hold
+  that one for review.
 - There is no dependency dashboard: `mise upgrade --pr --dry-run --json` lists
   what each group would open.
 - GitHub starts no workflow for a pull request with merge conflicts, so its
