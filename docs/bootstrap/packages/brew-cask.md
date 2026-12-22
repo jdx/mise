@@ -198,6 +198,13 @@ needs passwordless sudo or root, and fails instead of waiting for a password. A
 cask that needs an artifact type or step mise does not implement fails with an
 error; mise never falls back to running `brew`.
 
+Some tap casks run a script from their own tap in an install step, and locate it
+with `HOMEBREW_LIBRARY`. mise sets that variable for such a step and checks out
+the tap at the cask's commit under its cache directory. Like other install steps,
+the script runs as your user, without Homebrew's sandbox. A step that asks for
+`sudo` does not get the checkout. If you run mise itself as root, the script runs
+as root, as other install steps do.
+
 ## Caveats
 
 After installing or upgrading a cask, mise prints the setup notes ("caveats")

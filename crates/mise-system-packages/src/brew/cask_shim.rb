@@ -66,7 +66,7 @@ class MacOSVersion
   include Comparable
 
   SYMBOLS = {
-    tahoe: "26", sequoia: "15", sonoma: "14", ventura: "13",
+    golden_gate: "27", tahoe: "26", sequoia: "15", sonoma: "14", ventura: "13",
     monterey: "12", big_sur: "11", catalina: "10.15", mojave: "10.14",
     high_sierra: "10.13", sierra: "10.12", el_capitan: "10.11",
   }.freeze
@@ -78,8 +78,17 @@ class MacOSVersion
     end
   end
 
+  # What `MacOS.version` reports. Like Homebrew, it drops the patch release:
+  # "15" for 15.3.1, "10.15" for 10.15.7.
+  def self.release
+    @release ||= begin
+      parts = host.to_s.split(".")
+      new(parts.first(parts.first.to_i >= 11 ? 1 : 2).join("."))
+    end
+  end
+
   def self.from_symbol(sym)
-    new(SYMBOLS.fetch(sym.to_sym, "0"))
+    new(SYMBOLS.fetch(sym.to_sym) { raise ArgumentError, "unknown macOS version: #{sym.inspect}" })
   end
 
   def initialize(version)
@@ -106,6 +115,8 @@ class MacOSVersion
   def to_s
     @version
   end
+  # `"15" == MacOS.version`, `case` and concatenation work, as in Homebrew.
+  alias to_str to_s
 
   protected
 
@@ -121,6 +132,14 @@ class MacOSVersion
 
   def version_parts
     @version.split(".").map(&:to_i)
+  end
+end
+
+# Casks branch on the release outside `on_*` blocks too:
+# `if MacOS.version >= :tahoe`.
+module MacOS
+  def self.version
+    MacOSVersion.release
   end
 end
 
@@ -144,27 +163,16 @@ module Hardware
   end
 end
 
-class Version
-  include Comparable
-
+# A String, like Homebrew's Cask::DSL::Version: casks call `sub` and other
+# String methods on it, and block captures only work with the native methods.
+class Version < String
   def initialize(version)
-    @version = version.to_s
+    super(version.to_s)
   end
 
+  # Order comparisons read the leading dotted number; `==` stays String equality.
   def <=>(other)
-    Gem::Version.new(@version.gsub(/[^0-9.].*\z/, "")) <=> Gem::Version.new(other.to_s.gsub(/[^0-9.].*\z/, ""))
-  end
-
-  def to_s
-    @version
-  end
-
-  def to_str
-    @version
-  end
-
-  def inspect
-    @version.inspect
+    Gem::Version.new(gsub(/[^0-9.].*\z/, "")) <=> Gem::Version.new(other.to_s.gsub(/[^0-9.].*\z/, ""))
   end
 
   def major
@@ -180,21 +188,21 @@ class Version
   end
 
   def major_minor
-    Version.new(@version.split(".")[0, 2].to_a.join("."))
+    Version.new(split(".")[0, 2].to_a.join("."))
   end
 
   def major_minor_patch
-    Version.new(@version.split(".")[0, 3].to_a.join("."))
+    Version.new(split(".")[0, 3].to_a.join("."))
   end
 
   def csv
-    @version.split(",").map { |part| Version.new(part) }
+    split(",").map { |part| Version.new(part) }
   end
 
   private
 
   def token(idx)
-    part = @version.split(".")[idx]
+    part = split(".")[idx]
     part.nil? ? nil : Version.new(part)
   end
 end

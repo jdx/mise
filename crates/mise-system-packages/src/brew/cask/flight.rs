@@ -875,7 +875,7 @@ pub(super) fn execute_flight_step(
                 .iter()
                 .map(|arg| expand_flight_template(cask, arg, staged_path, appdir))
                 .collect::<Vec<_>>();
-            let env = env
+            let mut env = env
                 .iter()
                 .map(|(key, value)| {
                     (
@@ -884,6 +884,15 @@ pub(super) fn execute_flight_step(
                     )
                 })
                 .collect::<Vec<_>>();
+            if let Some(library) = step_tap_library(cask, step)
+                && library.is_dir()
+                && !env.iter().any(|(key, _)| key == "HOMEBREW_LIBRARY")
+            {
+                env.push((
+                    "HOMEBREW_LIBRARY".to_string(),
+                    library.to_string_lossy().into_owned(),
+                ));
+            }
             let result = if *sudo {
                 sudo::run(&command, &args, &env)
             } else {
@@ -980,6 +989,67 @@ pub(super) fn execute_terminate_process(
 }
 
 /// Every guard is evaluated, so a failure in a later guard still surfaces.
+/// Where a `run` step of a third-party tap cask that reads
+/// `HOMEBREW_LIBRARY` finds that tap. Homebrew has the whole tap cloned there,
+/// and such a step runs one of its scripts.
+pub(super) fn step_tap_library(cask: &Cask, step: &FlightStep) -> Option<PathBuf> {
+    let FlightStep::Run {
+        command,
+        args,
+        env,
+        guards,
+        sudo,
+        ..
+    } = step
+    else {
+        return None;
+    };
+    // A step for another OS never runs. Path guards are left to the run, since
+    // an earlier step can change their answer.
+    let other_os = guards.iter().any(|guard| match guard {
+        FlightGuard::OnMacos => !cfg!(target_os = "macos"),
+        FlightGuard::OnLinux => !cfg!(target_os = "linux"),
+        FlightGuard::IfExists(_) | FlightGuard::UnlessExists(_) => false,
+    });
+    // The checkout is downloaded into the user's cache, so it is never handed
+    // to a step that runs as root. A step that names its own library keeps it.
+    if other_os || *sudo || env.contains_key("HOMEBREW_LIBRARY") {
+        return None;
+    }
+    let reads_library = std::iter::once(&command.path)
+        .chain(args)
+        .chain(env.values())
+        .any(|value| value.contains("HOMEBREW_LIBRARY"));
+    let raw_base = cask.raw_base.as_deref()?;
+    if !reads_library || raw_base.eq_ignore_ascii_case(HOMEBREW_CASK_RAW) {
+        return None;
+    }
+    super::super::tap::tap_library_dir(raw_base, cask.tap_git_head.as_deref()?)
+}
+
+/// Check out the tap before any step that reads it runs.
+pub(super) async fn prepare_tap_library(
+    cask: &Cask,
+    artifacts: &CaskArtifacts,
+    pr: Option<&dyn SingleReport>,
+) -> Result<()> {
+    let needed = artifacts
+        .preflight_steps
+        .iter()
+        .chain(&artifacts.postflight_steps)
+        .any(|step| step_tap_library(cask, step).is_some());
+    let (true, Some(raw_base), Some(commit)) = (
+        needed,
+        cask.raw_base.as_deref(),
+        cask.tap_git_head.as_deref(),
+    ) else {
+        return Ok(());
+    };
+    super::super::tap::tap_library(raw_base, commit, cask.tap_name.as_ref(), pr)
+        .await
+        .wrap_err_with(|| format!("brew-cask:{}: could not check out its tap", cask.token))
+}
+
 pub(super) fn flight_guards_pass(
     cask: &Cask,
     guards: &[FlightGuard],
@@ -1247,8 +1317,8 @@ pub(super) fn expand_cask_template(
     let prefix = prefix::prefix();
     let mut value = value
         .replace("$HOMEBREW_PREFIX", &prefix.to_string_lossy())
-        .replace("$APPDIR", &appdir.to_string_lossy())
-        .replace("$HOME", &mise_util::dirs::HOME.to_string_lossy())
+        .replace("$APPDIR", &appdir.to_string_lossy());
+    value = replace_home(&value, &mise_util::dirs::HOME.to_string_lossy())
         .replace("{{HOMEBREW_PREFIX}}", &prefix.to_string_lossy())
         .replace("{{staged_path}}", &staged_path.to_string_lossy())
         .replace("{{appdir}}", &appdir.to_string_lossy());
@@ -1262,6 +1332,22 @@ pub(super) fn expand_cask_template(
             .to_string();
     }
     value
+}
+
+/// Replace `$HOME`, leaving longer names such as `$HOMEBREW_LIBRARY` for the
+/// script's shell to expand.
+fn replace_home(value: &str, home: &str) -> String {
+    let mut parts = value.split("$HOME");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        if part.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+            out.push_str("$HOME");
+        } else {
+            out.push_str(home);
+        }
+        out.push_str(part);
+    }
+    out
 }
 
 /// The patterns `{a,b}` groups in `pattern` stand for. A brace that is never

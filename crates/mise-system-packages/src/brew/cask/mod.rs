@@ -797,6 +797,10 @@ impl BrewCaskManager {
         if cask.manager.uses_homebrew_caskroom() {
             prefix::bootstrap(false)?;
         }
+        // Fetched first: it needs no lock, and a failure here leaves no stage,
+        // which another install of this cask may share, and no pending journal,
+        // which would make the next apply replace an app that is still there.
+        prepare_tap_library(&cask, &artifacts, pr).await?;
         // Held until the install ends, however it ends: dropping it removes the
         // tree and releases its lock.
         let prestaged = ancestry.prestaged.take(&cask);
@@ -1586,6 +1590,7 @@ fn declared_app_cask(name: &str, spec: &crate::options::AppSpec) -> Result<Cask>
         tap_git_head: None,
         caveats: None,
         raw_base: None,
+        tap_name: None,
         manager: CaskManager::MacosApp,
         appdir: None,
     })
@@ -1715,6 +1720,7 @@ fn app_cask_from_homebrew(name: &str, cask: Cask) -> Result<Cask> {
         tap_git_head: None,
         caveats: cask.caveats.clone(),
         raw_base: None,
+        tap_name: None,
         manager: CaskManager::MacosApp,
         appdir: None,
     })

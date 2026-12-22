@@ -80,8 +80,14 @@ pub(super) async fn fetch_cask(req: &PackageRequest, provision_ruby: bool) -> Re
         }
         _ => fetch_cask_url(requested_token, &url, raw_base.clone(), official_api).await,
     };
+    let requested_tap = tap_name
+        .filter(|(owner, tap, _)| *owner != "homebrew" || *tap != "cask")
+        .map(|(owner, tap, _)| (owner.to_string(), tap.to_string()));
     match fetched {
-        Ok(cask) => Ok(cask),
+        Ok(mut cask) => {
+            cask.tap_name = requested_tap;
+            Ok(cask)
+        }
         Err(api_err) => {
             let (owner, tap) = match tap_name {
                 Some((owner, tap, _)) if owner != "homebrew" || tap != "cask" => (owner, tap),
@@ -107,6 +113,7 @@ pub(super) async fn fetch_cask(req: &PackageRequest, provision_ruby: bool) -> Re
                 .and_then(super::super::api::github_raw_base)
                 .map(normalize_cask_raw_base)
                 .or(raw_base);
+            cask.tap_name = requested_tap;
             validate_cask_identity(&cask, requested_token, false)?;
             Ok(cask)
         }
