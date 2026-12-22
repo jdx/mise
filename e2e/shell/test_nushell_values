@@ -15,9 +15,10 @@ MISE_E2E_LINES = "one\nset,MISE_E2E_INJECTED,two"
 MISE_E2E_EMPTY = ""
 TOML
 
-mise activate nu >activate.nu
+# the file name is the name of the command the module defines
+mise activate nu >mise.nu
 cat >check.nu <<'NU'
-use activate.nu *
+use mise.nu
 # run the prompt hook the module registered
 do --env ($env.config.hooks.pre_prompt | last | get code)
 [$env.MISE_E2E_ZEROS $env.MISE_E2E_COMMA $env.MISE_E2E_QUOTE $env.MISE_E2E_LINES $env.MISE_E2E_EMPTY ("MISE_E2E_INJECTED" in $env)]
@@ -25,4 +26,13 @@ do --env ($env.config.hooks.pre_prompt | last | get code)
 NU
 
 assert "$nu_bin --no-config-file check.nu 2>stderr.log" '["001","red,blue","say \"hi\"","one\nset,MISE_E2E_INJECTED,two","",false]'
+assert_not_contains "cat stderr.log" "deprecated"
+
+# The completer only warns when completion runs.
+cat >complete.nu <<'NU'
+use mise.nu
+"mise doct" | commandline complete | to json --raw
+NU
+
+assert "$nu_bin --no-config-file complete.nu 2>stderr.log" '["doctor"]'
 assert_not_contains "cat stderr.log" "deprecated"
