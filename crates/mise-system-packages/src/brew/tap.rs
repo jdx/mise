@@ -2229,8 +2229,10 @@ end
             .arg(CASK_METADATA_SHIM_RB)
             .stdin_string(
                 r##"cask "widget" do
-  version "2.2.1,20628"
-  url "https://example.com/Widget-#{version.csv.first}-#{version.csv.second}.dmg"
+  version "2.2.1-nightly42,20628"
+  captured = version.sub(/.*(nightly)(\d+).*/) { Regexp.last_match(2) }
+  release = MacOS.version >= :tahoe ? "tahoe" : "older"
+  url "https://example.com/Widget-#{version.csv.first}-#{version.csv.second}-#{version.sub(/^[\d.]+-/, "")}-#{captured}-#{release}.dmg"
 end"##,
             )
             .env("MISE_BREW_TOKEN", "widget")
@@ -2245,7 +2247,7 @@ end"##,
         let metadata: serde_json::Value = serde_json::from_str(&output)?;
         assert_eq!(
             metadata["url"],
-            "https://example.com/Widget-2.2.1-20628.dmg"
+            "https://example.com/Widget-2.2.1-nightly42-20628-nightly42,20628-42-tahoe.dmg"
         );
         Ok(())
     }

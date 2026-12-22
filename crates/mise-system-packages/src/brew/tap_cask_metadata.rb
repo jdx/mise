@@ -69,6 +69,15 @@ class MacOSVersion
     @host ||= new(ENV.fetch("MISE_BREW_MACOS_VERSION"))
   end
 
+  # What `MacOS.version` reports. Like Homebrew, it drops the patch release:
+  # "15" for 15.3.1, "10.15" for 10.15.7.
+  def self.release
+    @release ||= begin
+      parts = host.to_s.split(".")
+      new(parts.first(parts.first.to_i >= 11 ? 1 : 2).join("."))
+    end
+  end
+
   def self.from_symbol(symbol) = new(SYMBOLS.fetch(symbol.to_sym))
   def initialize(version) = (@version = version.to_s)
 
@@ -91,6 +100,12 @@ class MacOSVersion
   def to_s = @version
 end
 
+# Casks branch on the release outside `on_*` blocks too:
+# `if MacOS.version >= :tahoe`.
+module MacOS
+  def self.version = MacOSVersion.release
+end
+
 module Hardware
   module CPU
     def self.arm? = ENV.fetch("MISE_BREW_ARCH").match?(/arm|aarch64/)
@@ -106,22 +121,22 @@ class Array
   def fifth = self[4]
 end
 
-class Version
-  def initialize(value) = @value = value.to_s
-  def to_s = @value
-  def to_str = @value
-  def csv = @value.split(",").map { |part| self.class.new(part) }
-  def before_comma = self.class.new(@value.split(",", 2).first)
-  def dots_to_underscores = @value.tr(".", "_")
+# A String, like Homebrew's Cask::DSL::Version: casks call `sub` and other
+# String methods on it, and block captures only work with the native methods.
+class Version < String
+  def initialize(value) = super(value.to_s)
+  def csv = split(",").map { |part| self.class.new(part) }
+  def before_comma = self.class.new(split(",", 2).first)
+  def dots_to_underscores = tr(".", "_")
   def major = token(0)
   def minor = token(1)
   def patch = token(2)
-  def major_minor = self.class.new(@value.split(".")[0, 2].join("."))
-  def major_minor_patch = self.class.new(@value.split(".")[0, 3].join("."))
+  def major_minor = self.class.new(split(".")[0, 2].join("."))
+  def major_minor_patch = self.class.new(split(".")[0, 3].join("."))
 
   private
 
-  def token(index) = self.class.new(@value.split(".")[index].to_s)
+  def token(index) = self.class.new(split(".")[index].to_s)
 end
 
 # Preserve Pathname-style composition for the install-time staged-path template.

@@ -4198,23 +4198,29 @@ fn cask_shim_supports_csv_version_array_helpers() -> Result<()> {
     file::write(
         &cask,
         r#"cask "example" do
-  version "2.2.1,20628"
+  version "2.2.1-nightly42,20628"
   url "https://example.com/OrbStack_v#{version.csv.first}_#{version.csv.second}.dmg"
   auto_updates true
   preflight do
-    File.write staged_path/"result", version.csv.second
+    stripped = version.sub(/^[\d.]+-/, "")
+    captured = version.sub(/.*(nightly)(\d+).*/) { Regexp.last_match(2) }
+    modern = (MacOS.version >= :el_capitan) == OS.mac?
+    File.write staged_path/"result", [version.csv.second, stripped, captured, modern].join(" ")
   end
 end
 "#,
     )?;
 
-    let output = run_cask_shim(&ruby, &shim, &cask, tmp.path(), "2.2.1,20628")?;
+    let output = run_cask_shim(&ruby, &shim, &cask, tmp.path(), "2.2.1-nightly42,20628")?;
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(file::read_to_string(result)?, "20628");
+    assert_eq!(
+        file::read_to_string(result)?,
+        "20628 nightly42,20628 42 true"
+    );
     Ok(())
 }
 
