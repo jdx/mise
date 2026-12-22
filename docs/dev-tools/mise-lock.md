@@ -406,27 +406,33 @@ on:
   workflow_dispatch:
   schedule:
     - cron: "0 6 * * 1"
-  # Someone ticked the rebase box in an upgrade pull request's description.
-  pull_request:
+  # Someone ticked the rebase box mise commented on an upgrade pull request.
+  # A comment starts this even while the pull request has merge conflicts.
+  issue_comment:
     types: [edited]
 
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || 'schedule' }}
+  # An edit to anyone else's comment gets a group of its own, so it cannot
+  # replace a rebase that is waiting.
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name != 'issue_comment' && 'schedule' ||
+    github.event.comment.user.id == github.event.issue.user.id && github.event.issue.number ||
+    github.run_id }}
   cancel-in-progress: false
 
 jobs:
   mise-upgrade:
-    # A description edit runs only when it ticked the rebase box of a pull
-    # request mise opened from this repository. mise checks the box again.
+    # A comment edit runs only when its author's rebase box was ticked. mise
+    # checks the box again.
     if: >-
-      github.event_name != 'pull_request' || (
-        github.event.pull_request.head.repo.full_name == github.repository &&
-        github.event.pull_request.head.ref == 'mise/upgrade' &&
+      github.event_name != 'issue_comment' || (
+        github.event.issue.pull_request &&
+        github.event.comment.user.id == github.event.issue.user.id &&
         github.event.sender.type != 'Bot' &&
         github.event.changes.body &&
-        contains(github.event.pull_request.body, '- [x] <!-- mise rebase -->') &&
+        contains(github.event.comment.body, '- [x] <!-- mise rebase -->') &&
         !contains(github.event.changes.body.from, '- [x] <!-- mise rebase -->'))
     permissions:
       contents: write
@@ -434,10 +440,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      # A rebase starts from the base branch of a pull request from this
+      # repository, which the comment event does not name.
+      - id: rebase
+        if: github.event_name == 'issue_comment'
+        run: |
+          set -o pipefail
+          base=$(curl -fsSL -H "Authorization: Bearer $TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls/$NUMBER" |
+            jq -er 'select(.head.repo.full_name == env.GITHUB_REPOSITORY) | .base.ref')
+          echo "base=$base" >>"$GITHUB_OUTPUT"
+        env:
+          TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.issue.number }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # A rebase starts from the pull request's base branch.
-          ref: ${{ github.event.pull_request.base.ref }}
+          ref: ${{ steps.rebase.outputs.base }}
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
       - run: |
           if [ -n "$REBASE" ]; then
@@ -447,7 +464,7 @@ jobs:
         env:
           MISE_EXPERIMENTAL: 1
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REBASE: ${{ github.event.pull_request.number }}
+          REBASE: ${{ github.event.issue.number }}
 ```
 
 The repository must allow GitHub Actions to create pull requests (Settings →
@@ -468,52 +485,42 @@ workflow's own token.
 
 #### Rebasing a pull request {#rebasing-upgrade-pull-requests}
 
-The description of each pull request `mise upgrade --pr` opens ends with a box:
+mise comments on each pull request `mise upgrade --pr` opens with a box:
 
 ```md
 - [ ] Tick to have mise redo this pull request from the latest `main`, replacing any commits pushed to its branch
 ```
 
-Ticking it edits the description, which starts the generated workflow within
-seconds. The workflow runs only for a box someone ticked (not a bot), in a
-pull request from this repository on mise's branch. It checks out the pull
-request's base branch, not the pull request, and runs
+Ticking it edits the comment, which starts the generated workflow within
+seconds, also while the pull request has merge conflicts. The workflow runs
+only for a box someone ticked (not a bot), in a comment by whoever opened the
+pull request, which only they and people with write access can edit. It checks
+out the pull request's base branch, not the pull request, and runs
 `mise upgrade --pr --pr-rebase <number>` with the pull request's number.
 
 Before it plans anything, mise checks that the pull request is open, on a
-branch of this repository, opened by mise, with its box ticked, and that the
-checkout is at the latest commit of its base, which the redone pull request
-starts from. It then redoes that pull request and no other: with
+branch of this repository, opened by mise, with the box ticked in a comment by
+whoever opened it, and that the checkout is at the latest commit of its base,
+which the redone pull request starts from. It then redoes that pull request and no other: with
 `[upgrade_prs]`, it plans the group the branch belongs to, but publishes only
 that branch. Commits someone else pushed to the branch, which a run otherwise
 leaves alone, are replaced, so keep any you need on another branch before
 ticking the box. When nothing is left to update, they stay as they are.
 
-Publishing rewrites the description, which unticks the box. A run that
-publishes nothing, or fails after the check, unticks it, so ticking it again
-retries. A run stopped before it finished can leave the box ticked: untick it,
-then tick it again.
+Publishing unticks the box. A run that publishes nothing, or fails after the
+check, unticks it too, so ticking it again retries. A run stopped before it
+finished can leave the box ticked: untick it, then tick it again.
 
-GitHub starts no `pull_request` workflow while a pull request has merge
-conflicts, so ticking the box of a conflicting pull request does nothing. Every
-run of the workflow builds each pull request it updates from the latest base, so
-the next scheduled run resolves the conflict; to resolve it sooner, run the
-workflow by hand from the Actions tab. Neither replaces commits someone else
-pushed to the branch, since only a rebase does that. For such a pull request,
-tick its box, then run the workflow's command yourself with `--pr-rebase` and
-the pull request's number, from a checkout of the latest base. With
-`[upgrade_prs]`:
+The box is in a comment rather than the description because GitHub starts no
+`pull_request` workflow while a pull request has merge conflicts, and blocks
+`pull_request_target` in public repositories by default. An `issue_comment`
+workflow always comes from the default branch.
 
-```sh
-mise upgrade --pr --pr-rebase 123
-```
-
-The workflow takes the `pull_request` event rather than `pull_request_target`,
-which GitHub blocks in public repositories by default. On a `pull_request`
-event the workflow file comes from the pull request, but only someone who can
-push branches to the repository can put one there, and they can already run
-workflows. A fork's pull request fails the workflow's check, since its branch
-is not in this repository, and would get no secrets anyway.
+Older versions of mise put the box in the description. To move to the comment,
+generate the workflow again; the next run that publishes a pull request
+comments the box on it. The comment has to come from the account that opened
+the pull request, so after changing the workflow's token, close the open pull
+requests and let the next run open new ones.
 
 #### Pull request groups <Badge type="warning" text="experimental" /> {#upgrade-pull-request-groups}
 

@@ -681,8 +681,11 @@ pub(super) struct RebaseRequest {
     /// The branch it targets, which the rebase starts from.
     pub base: String,
     repo: GithubRepo,
-    /// The description with the box ticked, as this run found it.
+    /// The description, as this run found it.
     body: String,
+    /// The comment whose box is ticked. None when the box is in the
+    /// description, where older versions of mise put it.
+    comment: Option<Comment>,
 }
 
 impl RebaseRequest {
@@ -705,6 +708,7 @@ impl RebaseRequest {
         struct Pull {
             state: String,
             body: Option<String>,
+            user: Option<User>,
             head: Ref,
             base: Ref,
         }
@@ -740,7 +744,14 @@ impl RebaseRequest {
         if !body.contains(BODY_MARKER) {
             return Err(refuse("was not opened by mise"));
         }
-        if !rebase_ticked(&body) {
+        let comment = repo.rebase_comment(number, pull.user.as_ref()).await?;
+        let comment = comment
+            .own
+            .filter(|comment| comment.body.as_deref().is_some_and(rebase_ticked));
+        // An older mise put the box in the description, where a workflow from
+        // then still looks.
+        remove_by!("2027.6.0", "upgrade-pr-rebase-box-in-description");
+        if comment.is_none() && !rebase_ticked(&body) {
             return Err(refuse("does not have its rebase box ticked"));
         }
         let (branch, base) = (pull.head.name, pull.base.name);
@@ -759,19 +770,25 @@ impl RebaseRequest {
             base,
             repo,
             body,
+            comment,
         })
     }
 
     /// Unticks the box once the run is over, so ticking it again retries. A
-    /// run that published rewrote the description, which unticked it already;
-    /// looking again could untick a request made since. So could a run whose
-    /// description changed meanwhile, so the box is unticked only in the
-    /// description this run found.
+    /// run that published unticked it already; looking again could untick a
+    /// request made since. So could a run whose box changed meanwhile, so it
+    /// is unticked only as this run found it.
     pub(super) async fn finish(&self, published: bool) {
         if published {
             return;
         }
-        if let Err(err) = self.repo.untick_rebase(self.number, &self.body).await {
+        let untick = async {
+            if let Some(comment) = &self.comment {
+                self.repo.untick_comment(comment).await?;
+            }
+            self.repo.untick_rebase(self.number, &self.body).await
+        };
+        if let Err(err) = untick.await {
             warn!(
                 "could not untick the rebase box of pull request #{}; untick it before ticking it again: {err:#}",
                 self.number
@@ -999,6 +1016,16 @@ where
             "{} has commits mise did not make, so it was left alone; keep what you need from it, then {undo} to let mise update it again",
             target.branch
         );
+        if opts.rebasable() {
+            match repo.open_pull(&target.branch, &target.base).await {
+                Ok(Some(pull)) => repo.offer_rebase(&pull, &target.base, false).await,
+                Ok(None) => {}
+                Err(err) => warn!(
+                    "could not look for the pull request of {}: {err:#}",
+                    target.branch
+                ),
+            }
+        }
         left_alone.set(true);
         return Ok(None);
     }
@@ -1336,14 +1363,7 @@ where
         .iter()
         .flat_map(|planned| planned.changes.iter().cloned())
         .collect_vec();
-    let body = pr_body(
-        &tools,
-        &changes,
-        &advisories,
-        &files,
-        opts.command(),
-        opts.rebasable().then_some(target.base.as_str()),
-    );
+    let body = pr_body(&tools, &changes, &advisories, &files, opts.command());
     let mut message = commit_message(&title, &tools, &changes);
     if let Some(group) = &opts.group {
         let updates = group_updates(opts);
@@ -1542,6 +1562,9 @@ where
             );
             return Ok(None);
         }
+        if opts.rebasable() {
+            repo.offer_rebase(&pull, &target.base, false).await;
+        }
         return Ok(Some(pull));
     }
     if fixups > 0 {
@@ -1599,6 +1622,9 @@ where
     let pull = repo
         .open_or_update(&target.branch, &target.base, &title, &body, opts.rebase)
         .await?;
+    if opts.rebasable() {
+        repo.offer_rebase(&pull, &target.base, true).await;
+    }
     if opts.automerge {
         auto_merge(repo, &pull, &commit).await;
     }
@@ -2102,7 +2128,6 @@ pub(super) fn pr_body(
     advisories: &[FixedAdvisory],
     files: &[PathBuf],
     command: &str,
-    rebase_base: Option<&str>,
 ) -> String {
     let mut body = String::new();
     if !tools.is_empty() {
@@ -2166,14 +2191,27 @@ pub(super) fn pr_body(
         body,
         "\nOpened by {command}. A later run replaces this branch and description.\n\n"
     );
-    if let Some(base) = rebase_base {
-        let _ = write!(
-            body,
-            "- [ ] {REBASE_MARKER} Tick to have mise redo this pull request from the latest `{base}`, replacing any commits pushed to its branch (needs the workflow `mise generate github-action --upgrade-pr` writes)\n\n"
-        );
-    }
     let _ = writeln!(body, "{BODY_MARKER}");
     body
+}
+
+/// The comment that holds a pull request's rebase box. It is a comment rather
+/// than part of the description so that ticking it starts a workflow while the
+/// pull request has merge conflicts, when GitHub runs no `pull_request` one.
+fn rebase_box(base: &str) -> String {
+    format!(
+        "- [ ] {REBASE_MARKER} Tick to have mise redo this pull request from the latest `{base}`, replacing any commits pushed to its branch (needs the workflow `mise generate github-action --upgrade-pr` writes)\n"
+    )
+}
+
+/// Whether `body` holds a rebase box, ticked or not. A quoted one is not.
+fn has_rebase_box(body: &str) -> bool {
+    body.lines().any(|line| {
+        ["- [ ] ", "- [x] ", "- [X] "].iter().any(|mark| {
+            line.strip_prefix(mark)
+                .is_some_and(|rest| rest.starts_with(REBASE_MARKER))
+        })
+    })
 }
 
 /// Whether `body` has its rebase box ticked.
@@ -2210,9 +2248,44 @@ pub(super) struct GithubRepo {
     web: bool,
 }
 
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+struct User {
+    login: String,
+    #[serde(rename = "type", default)]
+    kind: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Comment {
+    id: u64,
+    body: Option<String>,
+    user: Option<User>,
+    #[serde(default)]
+    author_association: String,
+}
+
+impl Comment {
+    /// Whether someone the repository let in wrote it.
+    fn is_trusted(&self) -> bool {
+        matches!(
+            self.author_association.as_str(),
+            "OWNER" | "MEMBER" | "COLLABORATOR"
+        ) || self.user.as_ref().is_some_and(|user| user.kind == "Bot")
+    }
+}
+
+#[derive(Default)]
+struct RebaseComments {
+    /// The box the pull request's author commented.
+    own: Option<Comment>,
+    /// Whether someone else the repository let in commented one.
+    other: bool,
+}
+
 #[derive(Debug, Deserialize)]
 struct PullRequest {
     number: u64,
+    user: Option<User>,
     html_url: String,
     #[serde(default)]
     body: Option<String>,
@@ -2776,6 +2849,93 @@ impl GithubRepo {
                 url,
                 Some(json!({ "body": untick_rebase(body) })),
             )
+            .await?;
+        Ok(())
+    }
+
+    /// The comments of pull request `number` that hold a rebase box. Only one
+    /// by `author`, who opened the pull request, counts: anyone can comment,
+    /// and only they and those with write access can tick theirs.
+    async fn rebase_comment(&self, number: u64, author: Option<&User>) -> Result<RebaseComments> {
+        let mut found = RebaseComments::default();
+        for page in 1.. {
+            let mut url = self.url(&format!("issues/{number}/comments"))?;
+            url.query_pairs_mut()
+                .append_pair("per_page", "100")
+                .append_pair("page", &page.to_string());
+            let comments: Vec<Comment> = self.request(Method::GET, url, None).await?;
+            let last = comments.len() < 100;
+            for comment in comments {
+                if !comment.body.as_deref().is_some_and(has_rebase_box) {
+                    continue;
+                }
+                if author.is_some() && comment.user.as_ref() == author {
+                    found.own = Some(comment);
+                    return Ok(found);
+                }
+                found.other |= comment.is_trusted();
+            }
+            if last {
+                break;
+            }
+        }
+        Ok(found)
+    }
+
+    /// Comments the rebase box on mise's pull request `pull` if it has none.
+    /// `reset` also unticks one, once the pull request holds a new commit.
+    /// Only warns when it cannot: the pull request is published either way.
+    async fn offer_rebase(&self, pull: &PullRequest, base: &str, reset: bool) {
+        if !pull.is_mise() {
+            return;
+        }
+        let offer = async {
+            let found = self.rebase_comment(pull.number, pull.user.as_ref()).await?;
+            let wanted = rebase_box(base);
+            match found.own {
+                Some(comment) if reset && comment.body.as_deref() != Some(wanted.as_str()) => {
+                    self.edit_comment(comment.id, &wanted).await
+                }
+                Some(_) => Ok(()),
+                // Someone else's token commented it. Another comment from this
+                // run would not be the author's either.
+                None if found.other => {
+                    debug!(
+                        "pull request #{} has a rebase box its author did not comment, so no other was added",
+                        pull.number
+                    );
+                    Ok(())
+                }
+                None => self.comment(pull.number, &wanted).await,
+            }
+        };
+        if let Err(err) = offer.await {
+            warn!(
+                "could not update the rebase box of pull request #{}: {err:#}",
+                pull.number
+            );
+        }
+    }
+
+    /// Unticks the box in `seen`, unless the comment changed since.
+    async fn untick_comment(&self, seen: &Comment) -> Result<()> {
+        let url = self.url(&format!("issues/comments/{}", seen.id))?;
+        let comment: Comment = self.request(Method::GET, url, None).await?;
+        match comment.body.as_deref() {
+            Some(body) if comment.body == seen.body => {
+                self.edit_comment(seen.id, &untick_rebase(body)).await
+            }
+            _ => {
+                debug!("a rebase box changed during the run, so it was left as it is");
+                Ok(())
+            }
+        }
+    }
+
+    async fn edit_comment(&self, id: u64, body: &str) -> Result<()> {
+        let url = self.url(&format!("issues/comments/{id}"))?;
+        let _: serde_json::Value = self
+            .request(Method::PATCH, url, Some(json!({ "body": body })))
             .await?;
         Ok(())
     }
@@ -3749,7 +3909,6 @@ mod tests {
             }],
             &[PathBuf::from("mise.toml"), PathBuf::from("mise.lock")],
             "`mise upgrade --pr`",
-            Some("main"),
         );
         assert!(
             body.contains("| node | 20.1.0 | 22.3.0 | [22.3.0](https://example.com/v22.3.0) |")
@@ -3758,9 +3917,7 @@ mod tests {
         assert!(body.contains("- [GHSA-1](https://osv.dev/GHSA-1) in node@20.1.0: bad"));
         assert!(body.contains("- `mise.lock`"));
         assert!(body.ends_with(&format!("{BODY_MARKER}\n")));
-        assert!(body.contains(&format!("- [ ] {REBASE_MARKER} Tick to have mise redo")));
-        assert!(body.contains("from the latest `main`"));
-        assert!(!rebase_ticked(&body));
+        assert!(!body.contains(REBASE_MARKER));
     }
 
     #[test]
@@ -3775,6 +3932,20 @@ mod tests {
         assert!(!rebase_ticked(&format!("- [x] other\n`{REBASE_MARKER}`\n")));
         let crlf = format!("- [x] {REBASE_MARKER} Tick\r\n{BODY_MARKER}\r\n");
         assert_eq!(untick_rebase(&crlf), crlf.replace("[x]", "[ ]"));
+    }
+
+    #[test]
+    fn rebase_box_comment_is_found() {
+        let comment = rebase_box("main");
+        assert!(comment.contains("from the latest `main`"));
+        assert!(has_rebase_box(&comment));
+        assert!(!rebase_ticked(&comment));
+        let ticked = comment.replace("[ ]", "[x]");
+        assert!(has_rebase_box(&ticked));
+        assert!(rebase_ticked(&ticked));
+        assert_eq!(untick_rebase(&ticked), comment);
+        // A reply that quotes the box is not one.
+        assert!(!has_rebase_box(&format!("> {ticked}")));
     }
 
     #[test]
@@ -3928,7 +4099,6 @@ mod tests {
             &[],
             &[PathBuf::from(".github/workflows/ci.yml")],
             "`mise deps upgrade --pr`",
-            None,
         );
         assert!(body.starts_with("| Dependency | From | To | File |"));
         assert!(body.contains("| actions/checkout | abc | def | `.github/workflows/ci.yml` |"));
