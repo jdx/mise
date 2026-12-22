@@ -221,7 +221,8 @@ postinstall = "echo 'installed tools'"
   them.
 - `postinstall` can run before the command that started the install finishes
   its own work, such as writing config. Do not use it to restart services after
-  `mise upgrade`; run that step after the upgrade command instead.
+  `mise upgrade`; run that step after the upgrade command instead, or
+  [have pitchfork restart the server](/bootstrap/services.html#restart-after-upgrade).
 
 To run a command after one specific tool installs, use that tool's
 [`postinstall` option](/dev-tools/tool-options.html#tool-postinstall-commands). It runs as soon

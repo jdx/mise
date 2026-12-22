@@ -462,6 +462,19 @@ impl Git {
         }
     }
 
+    /// The remote's URL as the repository stores it, before any
+    /// `url.<base>.insteadOf` rewrite.
+    pub fn stored_remote_url(&self) -> Option<String> {
+        let key = format!("remote.{}.url", self.remote_name());
+        git_cmd_read!(&self.dir, "config", "--get", &key).ok()
+    }
+
+    /// `url` as git would contact it, after `url.<base>.insteadOf` rewrites.
+    /// Uses no network.
+    pub fn rewritten_url(&self, url: &str) -> Result<String> {
+        git_cmd_read!(&self.dir, "ls-remote", "--get-url", "--", url)
+    }
+
     pub fn split_url_and_ref(url: &str) -> (String, Option<String>) {
         match url.split_once('#') {
             Some((url, _ref)) => (url.to_string(), Some(_ref.to_string())),
@@ -1096,6 +1109,30 @@ pub fn checkout_of(path: &Path) -> Checkout {
         }
     }
     Checkout::default()
+}
+
+/// Number of worktree slots. Slot 0 is the primary checkout, so linked
+/// worktrees draw from `1..WORKTREE_SLOTS`.
+pub const WORKTREE_SLOTS: u16 = 512;
+
+/// The slot for a project root: 0 unless it is in a linked worktree, otherwise
+/// a stable value in `1..WORKTREE_SLOTS` derived from the canonical root path.
+/// Daemon `port = "auto"` and the `worktree_slot` template filter share it.
+pub fn worktree_slot(root: &Path) -> u16 {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    if !in_linked_worktree(&root) {
+        return 0;
+    }
+    hashed_worktree_slot(&root)
+}
+
+/// The slot a canonical root hashes to, in `1..WORKTREE_SLOTS`. Two roots can
+/// land on the same one, but a given root always gets the same slot.
+pub fn hashed_worktree_slot(root: &Path) -> u16 {
+    // The root, not the checkout, is hashed, so sibling projects in one
+    // worktree stay distinct. hash_to_str also names the state directories.
+    let hash = u64::from_str_radix(&crate::hash::hash_to_str(&root), 16).unwrap_or_default();
+    1 + u16::try_from(hash % u64::from(WORKTREE_SLOTS - 1)).unwrap_or_default()
 }
 
 /// Whether `path` sits inside a linked git worktree.

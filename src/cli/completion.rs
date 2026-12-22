@@ -666,7 +666,9 @@ impl Completion {
         let shell = self.shell.or(self.shell_type).unwrap();
         if let Some(tool) = &self.tool {
             if self.install {
-                return self.install_tool_stub(tool, shell.into());
+                self.install_tool_stub(tool, shell.into())?;
+                Self::check_tool_completion(tool, shell).await;
+                return Ok(());
             }
             let config = crate::config::Config::get().await?;
             let script = match crate::packslip::completion_script(
@@ -731,6 +733,19 @@ impl Completion {
         })?;
         Self::report_install(&done);
         Ok(())
+    }
+
+    /// Warn when the stub just installed has nothing to load as things stand. The stub is
+    /// kept: it asks again at each completion, so another version or setting can answer.
+    /// The tool is not run, since installing only writes a file.
+    async fn check_tool_completion(tool: &str, shell: Shell) {
+        let check = async {
+            let config = crate::config::Config::get().await?;
+            crate::packslip::check_completion(&config, tool, shell.packslip_name()).await
+        };
+        if let Err(err) = check.await {
+            warn!("installed, but {tool} will not complete yet: {err:#}");
+        }
     }
 
     /// Say where a script went and what, if anything, is left to do. Everything goes to

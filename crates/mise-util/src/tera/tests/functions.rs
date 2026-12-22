@@ -607,6 +607,7 @@ fn test_safe_mode_hides_env_and_files() {
             "{{ 'Cargo.toml' | canonicalize }}",
             "the canonicalize filter is",
         ),
+        ("{{ p | worktree_slot }}", "the worktree_slot filter is"),
         ("{% if p is dir %}x{% endif %}", "the dir test is"),
         ("{% if p is file %}x{% endif %}", "the file test is"),
         ("{% if p is exists %}x{% endif %}", "the exists test is"),

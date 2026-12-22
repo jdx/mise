@@ -139,20 +139,90 @@ pub(crate) fn auto_env_default_for_version(v: &versions::Versioning) -> bool {
 }
 
 /// Platform-derived environment names, regardless of whether auto_env is enabled.
-/// Ordered least to most specific: os family ("unix"), os, "{os}-{arch}".
+/// Ordered least to most specific: os family ("unix"), os, Linux distro family,
+/// "wsl", "{os}-{arch}".
 /// On Windows the family equals the os so it dedupes to ["windows", "windows-{arch}"].
 pub(crate) fn platform_env_names() -> Vec<String> {
+    let linux = *crate::platform::OS == "linux";
+    // Other systems, such as FreeBSD, have an os-release file too.
+    let distro = linux
+        .then(crate::platform::linux_os_release)
+        .flatten()
+        .and_then(distro_family);
+    platform_env_names_for(
+        consts::FAMILY,
+        &crate::platform::OS,
+        &crate::platform::ARCH,
+        distro,
+        linux && is_wsl(Path::new("/")),
+    )
+}
+
+fn platform_env_names_for(
+    family: &str,
+    os: &str,
+    arch: &str,
+    distro: Option<&str>,
+    wsl: bool,
+) -> Vec<String> {
+    let os_arch = format!("{os}-{arch}");
     let mut names: Vec<String> = vec![];
     for name in [
-        consts::FAMILY.to_string(),
-        crate::platform::OS.to_string(),
-        format!("{}-{}", *crate::platform::OS, *crate::platform::ARCH),
-    ] {
-        if !names.contains(&name) {
-            names.push(name);
+        Some(family),
+        Some(os),
+        distro,
+        wsl.then_some("wsl"),
+        Some(os_arch.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
         }
     }
     names
+}
+
+/// The Linux distro families that are platform environments. Only these names
+/// can come out of os-release, so its contents never pick other config files.
+const DISTRO_FAMILIES: [&str; 5] = ["alpine", "arch", "debian", "fedora", "suse"];
+
+/// The family of a distro: the first of `ID` and the `ID_LIKE` entries that
+/// mise knows, so Ubuntu is `debian` and Rocky Linux is `fedora`.
+fn distro_family(release: &crate::platform::LinuxOsRelease) -> Option<&'static str> {
+    release.ids().find_map(|id| {
+        // Some derivatives name only their parent, such as `ID_LIKE=ubuntu`.
+        let id = match id {
+            "ubuntu" => "debian",
+            "centos" | "rhel" => "fedora",
+            "opensuse" => "suse",
+            id => id,
+        };
+        DISTRO_FAMILIES.into_iter().find(|family| *family == id)
+    })
+}
+
+/// Whether the filesystem at `root` is a WSL distribution. The kernel release
+/// alone is not enough: containers on Docker Desktop share the WSL kernel.
+fn is_wsl(root: &Path) -> bool {
+    let exists = |path: &str| root.join(path).exists();
+    // WSL creates this at runtime, so no image carries it. It outranks the
+    // container markers, which a distribution imported from one may keep.
+    if exists("run/WSL") {
+        return true;
+    }
+    // A privileged container can mount the kernel-wide binfmt_misc entries,
+    // and an image can carry wsl.conf.
+    if exists(".dockerenv") || exists("run/.containerenv") {
+        return false;
+    }
+    exists("proc/sys/fs/binfmt_misc/WSLInterop")
+        || exists("proc/sys/fs/binfmt_misc/WSLInterop-late")
+        // A distribution with interop turned off says so in wsl.conf.
+        || (exists("etc/wsl.conf")
+            && std::fs::read_to_string(root.join("proc/sys/kernel/osrelease"))
+                .is_ok_and(|release| release.to_ascii_lowercase().contains("microsoft")))
 }
 
 /// Platform environments active for config file discovery and lockfile selection.
@@ -632,16 +702,95 @@ mod tests {
         assert!(env_conf_d_default_for_version(&v("2027.8.10")));
     }
 
+    #[test]
+    fn test_platform_env_names_order() {
+        assert_eq!(
+            platform_env_names_for("unix", "linux", "x64", Some("debian"), true),
+            ["unix", "linux", "debian", "wsl", "linux-x64"]
+        );
+        assert_eq!(
+            platform_env_names_for("unix", "macos", "arm64", None, false),
+            ["unix", "macos", "macos-arm64"]
+        );
+    }
+
+    #[test]
+    fn test_distro_family() {
+        let family = |content: &str| {
+            distro_family(&crate::platform::LinuxOsRelease::parse(content).unwrap())
+        };
+        assert_eq!(family("ID=debian"), Some("debian"));
+        assert_eq!(family("ID=ubuntu\nID_LIKE=debian"), Some("debian"));
+        assert_eq!(
+            family("ID=linuxmint\nID_LIKE=\"ubuntu debian\""),
+            Some("debian")
+        );
+        assert_eq!(family("ID=arch"), Some("arch"));
+        assert_eq!(family("ID=manjaro\nID_LIKE=arch"), Some("arch"));
+        assert_eq!(family("ID=fedora"), Some("fedora"));
+        assert_eq!(
+            family("ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\""),
+            Some("fedora")
+        );
+        assert_eq!(
+            family("ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\""),
+            Some("suse")
+        );
+        assert_eq!(family("ID=alpine"), Some("alpine"));
+        // only the parent is named
+        assert_eq!(family("ID=elementary\nID_LIKE=ubuntu"), Some("debian"));
+        assert_eq!(family("ID=x\nID_LIKE=rhel"), Some("fedora"));
+        assert_eq!(family("ID=x\nID_LIKE=centos"), Some("fedora"));
+        assert_eq!(family("ID=x\nID_LIKE=opensuse"), Some("suse"));
+        // `ID` outranks `ID_LIKE`
+        assert_eq!(family("ID=arch\nID_LIKE=debian"), Some("arch"));
+        // names outside the list never become environments
+        assert_eq!(family("ID=nixos"), None);
+        assert_eq!(family("ID=production\nID_LIKE=\"local ci ../x\""), None);
+    }
+
+    #[test]
+    fn test_is_wsl() {
+        let root = |files: &[(&str, &str)]| {
+            let dir = tempfile::tempdir().unwrap();
+            for (path, content) in files {
+                let path = dir.path().join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, content).unwrap();
+            }
+            is_wsl(dir.path())
+        };
+        let kernel = (
+            "proc/sys/kernel/osrelease",
+            "6.6.87.2-microsoft-standard-WSL2",
+        );
+        assert!(!root(&[]));
+        assert!(root(&[("run/WSL/1_interop", "")]));
+        assert!(root(&[("proc/sys/fs/binfmt_misc/WSLInterop", "")]));
+        assert!(root(&[("proc/sys/fs/binfmt_misc/WSLInterop-late", "")]));
+        assert!(root(&[kernel, ("etc/wsl.conf", "")]));
+        // a container on a WSL kernel
+        assert!(!root(&[kernel]));
+        assert!(!root(&[("etc/wsl.conf", "")]));
+        // containers that see the binfmt entry or carry wsl.conf
+        for marker in [".dockerenv", "run/.containerenv"] {
+            let marker = (marker, "");
+            assert!(!root(&[marker, ("proc/sys/fs/binfmt_misc/WSLInterop", "")]));
+            assert!(!root(&[marker, kernel, ("etc/wsl.conf", "")]));
+            // a distribution imported from a container image
+            assert!(root(&[marker, ("run/WSL/1_interop", "")]));
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn test_platform_env_names_unix() {
         let names = platform_env_names();
-        assert_eq!(names.len(), 3);
         assert_eq!(names[0], "unix");
         assert_eq!(names[1], *crate::platform::OS);
         assert_eq!(
-            names[2],
-            format!("{}-{}", *crate::platform::OS, *crate::platform::ARCH)
+            names.last().unwrap(),
+            &format!("{}-{}", *crate::platform::OS, *crate::platform::ARCH)
         );
     }
 

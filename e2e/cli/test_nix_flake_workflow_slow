@@ -73,3 +73,5 @@ assert_contains "mise nix dev '.#local' -- proj" "proj"
 assert_succeed "mise nix build -o ../result"
 assert_succeed "test -L ../result && test -x ../result/bin/hello"
 assert_empty "git status --porcelain --ignored --untracked-files=all"
+# Automatic cleanup keeps what a result link points into, so it records it.
+assert_contains "cat $MISE_NIX_ROOT/runtime/builds/??" '"links":[{"Unix":['

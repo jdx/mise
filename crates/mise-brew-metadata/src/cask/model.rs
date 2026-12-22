@@ -45,6 +45,10 @@ pub struct Cask {
     pub caveats: Option<String>,
     #[serde(skip)]
     pub raw_base: Option<String>,
+    /// The `(owner, tap)` a third-party cask was requested from. A `tap_url`
+    /// can point it at a repository with another name.
+    #[serde(skip)]
+    pub tap_name: Option<(String, String)>,
     /// Which manager is installing this cask. Never deserialized: API and tap
     /// metadata is always `brew-cask`, and inline declarations set it directly.
     #[serde(skip)]

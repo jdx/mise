@@ -923,6 +923,12 @@ static TERA: Lazy<Tera> = Lazy::new(|| {
         },
     );
     tera.register_filter(
+        "worktree_slot",
+        move |s: &str, _: Kwargs, _: &State| -> TeraResult<Value> {
+            Ok(Value::from(crate::git::worktree_slot(Path::new(s))))
+        },
+    );
+    tera.register_filter(
         "quote",
         move |s: &str, _: Kwargs, _: &State| -> TeraResult<Value> {
             Ok(Value::from(posix_shell_quote(s)))
@@ -1425,6 +1431,13 @@ static TERA1: Lazy<tera1::Tera> = Lazy::new(|| {
         tera1_path_filter(|p| dunce::canonicalize(p)),
     );
     tera.register_filter(
+        "worktree_slot",
+        move |value: &JsonValue, _: &HashMap<String, JsonValue>| {
+            let p = Path::new(json_path(value)?);
+            Ok(json!(crate::git::worktree_slot(p)))
+        },
+    );
+    tera.register_filter(
         "dirname",
         move |value: &JsonValue, _: &HashMap<String, JsonValue>| {
             let p = Path::new(json_path(value)?);
@@ -1734,11 +1747,17 @@ fn get_tera_v1(dir: Option<&Path>) -> tera1::Tera {
 
 /// What safe mode takes away from templates: running commands, and reading the
 /// operator's environment (see also [`safe_context`]) or files. The filters only
-/// reveal a file's digest, size or age, but that is enough to confirm a guess
-/// about a file outside the project, and reading `/dev/zero` never ends.
+/// reveal a file's digest, size or age, or whether a directory is in a linked
+/// worktree, but that is enough to confirm a guess about a path outside the
+/// project, and reading `/dev/zero` never ends.
 const SAFE_DISABLED_FUNCTIONS: [&str; 3] = ["exec", "read_file", "get_env"];
-const SAFE_DISABLED_FILTERS: [&str; 4] =
-    ["hash_file", "file_size", "last_modified", "canonicalize"];
+const SAFE_DISABLED_FILTERS: [&str; 5] = [
+    "hash_file",
+    "file_size",
+    "last_modified",
+    "canonicalize",
+    "worktree_slot",
+];
 /// The tests that ask whether a path exists, which would let a template probe
 /// files outside the project.
 const SAFE_DISABLED_TESTS: [&str; 3] = ["dir", "file", "exists"];
@@ -2044,26 +2063,48 @@ pub fn render_for_dry_run(
 /// need Tera's own parser to get right, and a miss renders a preview without
 /// the unresolved vars, while a false positive only shows it unrendered.
 fn reads_whole_vars_map(input: &str) -> bool {
-    let s = input.as_bytes();
-    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let mut i = 0;
-    while i < s.len() {
-        if !is_ident(s[i]) {
-            i += 1;
+    vars_identifiers(input).any(|rest| !rest.trim_start().starts_with(['.', '[']))
+}
+
+/// What follows each `vars` identifier in `code`, other than an attribute such
+/// as `x.vars`.
+fn vars_identifiers(code: &str) -> impl Iterator<Item = &str> {
+    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    code.match_indices("vars").filter_map(move |(start, name)| {
+        let (before, after) = (&code[..start], &code[start + name.len()..]);
+        // `...vars` spreads the whole map
+        let attribute = before.ends_with('.') && !before.ends_with("...");
+        let part = before.ends_with(is_ident) || after.starts_with(is_ident);
+        (!attribute && !part).then_some(after)
+    })
+}
+
+/// Whether a `{{ }}` or `{% %}` tag of `template` may read `vars`. Plain text,
+/// comments and `{% raw %}` blocks are not code. A `vars` in a string literal of
+/// a tag counts too: a false positive only makes a caller stricter.
+pub fn template_may_read_vars(template: &str) -> bool {
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        rest = &rest[start..];
+        if let Some(end) = raw_block_end(rest) {
+            rest = &rest[end..];
             continue;
         }
-        let start = i;
-        while i < s.len() && is_ident(s[i]) {
-            i += 1;
-        }
-        // `x.vars` is an attribute, but `...vars` spreads the whole map
-        let attribute = start > 0 && s[start - 1] == b'.' && !s[..start].ends_with(b"...");
-        if &s[start..i] == b"vars" && !attribute {
-            let next = s[i..].iter().find(|b| !b.is_ascii_whitespace());
-            if !matches!(next, Some(b'.' | b'[')) {
-                return true;
+        let close = match rest.as_bytes().get(1) {
+            Some(b'{') => "}}",
+            Some(b'%') => "%}",
+            Some(b'#') => "#}",
+            _ => {
+                rest = &rest[1..];
+                continue;
             }
+        };
+        // a tag with no closer runs to the end
+        let end = template_tag_end(rest, close).unwrap_or(rest.len());
+        if close != "#}" && vars_identifiers(&rest[..end]).next().is_some() {
+            return true;
         }
+        rest = &rest[end..];
     }
     false
 }

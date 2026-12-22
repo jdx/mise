@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+
+# `on_change` commands of [bootstrap.files] and [bootstrap.directories] run
+# only after mise changes their entry, and stay pending until they succeed.
+
+runs="$PWD/runs"
+write_config() {
+  cat <<EOF >mise.toml
+[bootstrap.directories."~/on-change/dir"]
+on_change = "echo dir >>$runs"
+
+[bootstrap.files."~/on-change/one"]
+content = "$1"
+on_change = ["echo one >>$runs", "echo reload >>$runs"]
+
+[bootstrap.files."~/on-change/two"]
+content = "two"
+on_change = ["$2", "echo reload >>$runs"]
+
+[bootstrap.files."~/on-change/quiet"]
+content = "quiet"
+EOF
+}
+
+write_config one "test -e $PWD/ok && echo two >>$runs"
+
+# neither a dry run, status, nor a plan runs anything
+assert_contains "mise bootstrap files apply --dry-run" "echo one >>$runs"
+assert_succeed "mise bootstrap files status"
+assert_succeed "mise bootstrap plan"
+assert_succeed "mise env"
+assert_fail "test -e '$runs'"
+
+# nor does a dry run given to `bootstrap` itself
+assert_contains "mise bootstrap --dry-run files apply --yes" "echo one >>$runs"
+assert_fail "test -e '$runs'"
+assert_fail "test -e ~/on-change/one"
+
+# a failing command leaves what it did not finish pending
+assert_fail "mise bootstrap files apply --yes" "on_change command failed"
+assert "cat ~/on-change/two" "two"
+assert "cat '$runs'" "dir
+one"
+
+# the files match now, and the commands still run
+rm "$runs"
+assert_contains "mise bootstrap files apply --dry-run" "echo reload >>$runs"
+assert_fail "test -e '$runs'"
+touch ok
+assert_succeed "mise bootstrap files apply --yes"
+assert "cat '$runs'" "one
+two
+reload"
+
+# nothing changed, nothing runs
+rm "$runs"
+assert_succeed "mise bootstrap files apply --yes"
+assert_fail "test -e '$runs'"
+
+# only the changed entry's commands run
+write_config changed "echo two >>$runs"
+assert_succeed "mise bootstrap files apply --yes"
+assert "cat '$runs'" "one
+reload"
+
+# `mise bootstrap` runs them too, and --no-hooks leaves them pending
+rm "$runs"
+write_config again "echo two >>$runs"
+assert_succeed "mise --no-hooks bootstrap --only files --yes"
+assert "cat ~/on-change/one" "again"
+assert_fail "test -e '$runs'"
+assert_succeed "mise bootstrap --only files --yes"
+assert "cat '$runs'" "one
+reload"
+
+# a removed declaration never runs, even if it is declared again later
+rm "$runs"
+write_config last "echo two >>$runs"
+printf '\n[bootstrap.files."~/on-change/gone"]\ncontent = "gone"\non_change = "false"\n' >>mise.toml
+assert_fail "mise bootstrap files apply --yes" "on_change command failed"
+rm -f "$runs"
+write_config last "echo two >>$runs"
+assert_succeed "mise bootstrap files apply --yes"
+rm -f "$runs"
+printf '\n[bootstrap.files."~/on-change/gone"]\ncontent = "gone"\non_change = "echo gone >>%s"\n' "$runs" >>mise.toml
+assert_succeed "mise bootstrap files apply --yes"
+assert_fail "test -e '$runs'"
+
+# a pending command survives a safe mode run, which hides this config
+rm -f "$runs" ok
+cat <<EOF >mise.toml
+[bootstrap.files."~/on-change/safe"]
+content = "safe"
+on_change = "test -e $PWD/ok && echo safe >>$runs"
+EOF
+assert_fail "mise bootstrap files apply --yes" "on_change command failed"
+assert_succeed "MISE_SAFE=1 mise bootstrap files apply --yes"
+touch ok
+assert_succeed "mise bootstrap files apply --yes"
+assert "cat '$runs'" "safe"
+
+# removing the last entry drops its pending command
+rm "$runs" ok
+sed -i.bak 's/"safe"$/"again"/' mise.toml
+assert_fail "mise bootstrap files apply --yes" "on_change command failed"
+mv mise.toml kept.toml
+: >mise.toml
+assert_succeed "mise bootstrap --only files --yes"
+mv kept.toml mise.toml
+touch ok
+assert_succeed "mise bootstrap files apply --yes"
+assert_fail "test -e '$runs'"
+
+# what a repeat item carries is data, not a template to render again
+rm -f "$runs"
+cat <<EOF >mise.toml
+[bootstrap.repeat.each]
+for_each = [{ value = "{{ config_root }}" }]
+
+[bootstrap.repeat.each.files."~/on-change/item-{{ repeat.index }}"]
+content = "item"
+on_change = "echo '{{ repeat.item.value }}' >>$runs"
+EOF
+assert_succeed "mise bootstrap files apply --yes"
+assert "cat '$runs'" "{{ config_root }}"
+
+# a repeat block that does not expand keeps only its own file's pending commands
+rm -f "$runs"
+cat <<EOF >mise.toml
+[bootstrap.files."~/on-change/dropped"]
+content = "dropped"
+on_change = "false"
+EOF
+assert_fail "mise bootstrap files apply --yes" "on_change command failed"
+mkdir -p ~/.config/mise/conf.d
+cat <<EOF >~/.config/mise/conf.d/broken.toml
+[bootstrap.repeat.broken]
+for_each = [{ value = "x" }]
+
+[bootstrap.repeat.broken.files."~/on-change/{{ repeat.item.nope }}"]
+content = "x"
+EOF
+printf '[bootstrap.files."~/on-change/quiet"]\ncontent = "quiet"\n' >mise.toml
+assert_succeed "mise bootstrap files apply --yes"
+rm ~/.config/mise/conf.d/broken.toml
+cat <<EOF >mise.toml
+[bootstrap.files."~/on-change/dropped"]
+content = "dropped"
+on_change = "echo dropped >>$runs"
+EOF
+assert_succeed "mise bootstrap files apply --yes"
+assert_fail "test -e '$runs'"
+
+# a pending command waits while its permissions-only target is left alone
+rm -f "$runs"
+echo kept >"$HOME/on-change/perms"
+chmod 600 "$HOME/on-change/perms"
+cat <<EOF >mise.toml
+[bootstrap.files."~/on-change/perms"]
+mode = "0644"
+on_change = "test -e $PWD/ready && echo perms >>$runs"
+EOF
+assert_fail "mise bootstrap files apply --yes" "on_change command failed"
+rm "$HOME/on-change/perms"
+touch ready
+assert_succeed "mise bootstrap files apply --yes"
+assert_fail "test -e '$runs'"
+mkdir "$HOME/on-change/perms"
+assert_not_contains "mise bootstrap files apply --dry-run" "echo perms"
+rmdir "$HOME/on-change/perms"
+echo kept >"$HOME/on-change/perms"
+assert_succeed "mise bootstrap files apply --yes"
+assert "cat '$runs'" "perms"
+
+# an unreadable record may hide pending commands, so the apply does not succeed
+record="${MISE_STATE_DIR:-$HOME/.local/state/mise}/bootstrap/pending-on-change.toml"
+mkdir -p "$(dirname "$record")"
+echo "not [ toml" >"$record"
+assert_fail "mise bootstrap files apply --yes" "cannot tell which commands are pending"
+rm "$record"
+assert_succeed "mise bootstrap files apply --yes"
+
+# nor does one that cannot even be stated
+if [[ $(id -u) != 0 ]]; then
+  chmod 000 "$(dirname "$record")"
+  assert_fail "mise bootstrap files apply --yes" "cannot tell which commands are pending"
+  chmod 755 "$(dirname "$record")"
+fi

@@ -238,7 +238,20 @@ pub async fn auto_prune() -> Result<()> {
         ))
         .await;
     crate::config::warn_quiet_tracked_problems(skipped, "deferred prune");
-    let prunable = prunable?;
+    let mut prunable = prunable?;
+    // Only the due versions go now. An environment that stays keeps its Python.
+    let going = due
+        .iter()
+        .filter(|(_, entry)| !needs_sudo_to_prune(&entry.install_path))
+        .map(|(_, entry)| entry.install_path.clone())
+        .collect::<HashSet<_>>();
+    let staying = prunable
+        .iter()
+        .map(|(_, tv)| tv)
+        .filter(|tv| !going.contains(&tv.install_path()))
+        .cloned()
+        .collect::<Vec<_>>();
+    crate::toolset::keep_pythons_of_kept(&staying, &mut prunable)?;
     let prunable_by_path = prunable
         .into_iter()
         .map(|(backend, tv)| (tv.install_path(), (backend, tv)))
@@ -255,6 +268,29 @@ pub async fn auto_prune() -> Result<()> {
     let system_installs = Settings::get().system_installs_dir().to_path_buf();
     let installs_roots = [crate::dirs::INSTALLS.to_path_buf(), system_installs];
 
+    // Environments go before Pythons, so a failure partway leaves none of them
+    // without its interpreter.
+    let mut due = due;
+    due.sort_by_key(|(_, entry)| {
+        prunable_by_path
+            .get(&entry.install_path)
+            .is_some_and(|(_, tv)| *tv.ba() == BackendArg::from("python"))
+    });
+
+    // What each due version runs on, read while it is still whole. If it stays
+    // after all, so do those.
+    let mut runs_on = BTreeMap::new();
+    for (_, entry) in &due {
+        if let Some((_, tv)) = prunable_by_path.get(&entry.install_path) {
+            let candidates = prunable_by_path.values().map(|(_, tv)| tv);
+            runs_on.insert(
+                entry.install_path.clone(),
+                crate::toolset::pythons_run_by(tv, candidates)?,
+            );
+        }
+    }
+    let mut held = HashSet::new();
+
     // Keep blocked versions out of both the hook batch and the removal
     // loop, and retry their receipts on the usual recheck interval.
     let mut uninstalling = Vec::new();
@@ -265,6 +301,13 @@ pub async fn auto_prune() -> Result<()> {
             {
                 if let Err(err) = backend.check_install_resources(tv) {
                     warn!("failed to prune deferred {}: {err:#}", entry.display);
+                    held.extend(
+                        runs_on
+                            .get(&entry.install_path)
+                            .into_iter()
+                            .flatten()
+                            .cloned(),
+                    );
                     return false;
                 }
                 uninstalling.push(UninstalledToolInfo::from(tv));
@@ -326,7 +369,10 @@ pub async fn auto_prune() -> Result<()> {
             Some(dir) => crate::runtime_symlinks::remove_missing_symlinks_in_dir(dir),
             None => Ok(()),
         };
-        if let Some((backend, tv)) = prunable_by_path.get(install_path) {
+        if held.contains(install_path) {
+            debug!("keeping deferred {display} because an environment still runs on it");
+            entries_to_recheck.push((key, entry));
+        } else if let Some((backend, tv)) = prunable_by_path.get(install_path) {
             let info = UninstalledToolInfo::from(tv);
             let pr = mpr.add(&format!("uninstall {display}"));
             match crate::tool_uninstall_hooks::uninstall_version(
@@ -340,6 +386,10 @@ pub async fn auto_prune() -> Result<()> {
             {
                 Ok(()) => {
                     pr.finish();
+                    // A `postuninstall` hook can put it straight back.
+                    if !info.is_removed() {
+                        held.extend(runs_on.get(install_path).into_iter().flatten().cloned());
+                    }
                     uninstalled.push(info);
                     install_state_changed = true;
                     match remove_missing_links(&installs_dir) {
@@ -355,6 +405,8 @@ pub async fn auto_prune() -> Result<()> {
                     warn!("failed to prune deferred {display}: {err:#}");
                     if info.is_removed() {
                         uninstalled.push(info);
+                    } else {
+                        held.extend(runs_on.get(install_path).into_iter().flatten().cloned());
                     }
                 }
             }

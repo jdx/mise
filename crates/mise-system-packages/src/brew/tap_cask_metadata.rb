@@ -60,7 +60,7 @@ class MacOSVersion
   include Comparable
 
   SYMBOLS = {
-    tahoe: "26", sequoia: "15", sonoma: "14", ventura: "13",
+    golden_gate: "27", tahoe: "26", sequoia: "15", sonoma: "14", ventura: "13",
     monterey: "12", big_sur: "11", catalina: "10.15", mojave: "10.14",
     high_sierra: "10.13", sierra: "10.12", el_capitan: "10.11"
   }.freeze
@@ -69,13 +69,25 @@ class MacOSVersion
     @host ||= new(ENV.fetch("MISE_BREW_MACOS_VERSION"))
   end
 
+  # What `MacOS.version` reports. Like Homebrew, it drops the patch release:
+  # "15" for 15.3.1, "10.15" for 10.15.7.
+  def self.release
+    @release ||= begin
+      parts = host.to_s.split(".")
+      new(parts.first(parts.first.to_i >= 11 ? 1 : 2).join("."))
+    end
+  end
+
   def self.from_symbol(symbol) = new(SYMBOLS.fetch(symbol.to_sym))
   def initialize(version) = (@version = version.to_s)
 
   def <=>(other)
     other = self.class.from_symbol(other) if other.is_a?(Symbol)
     other = self.class.new(other.to_s) unless other.is_a?(MacOSVersion)
-    version_parts <=> other.version_parts
+    # A missing component is zero: 15 == 15.0.
+    size = [version_parts.size, other.version_parts.size].max
+    mine, theirs = [version_parts, other.version_parts].map { |parts| parts + [0] * (size - parts.size) }
+    mine <=> theirs
   end
 
   def version_parts = @version.split(".").map(&:to_i)
@@ -89,6 +101,14 @@ class MacOSVersion
   end
 
   def to_s = @version
+  # `"15" == MacOS.version`, `case` and concatenation work, as in Homebrew.
+  alias to_str to_s
+end
+
+# Casks branch on the release outside `on_*` blocks too:
+# `if MacOS.version >= :tahoe`.
+module MacOS
+  def self.version = MacOSVersion.release
 end
 
 module Hardware
@@ -106,22 +126,22 @@ class Array
   def fifth = self[4]
 end
 
-class Version
-  def initialize(value) = @value = value.to_s
-  def to_s = @value
-  def to_str = @value
-  def csv = @value.split(",").map { |part| self.class.new(part) }
-  def before_comma = self.class.new(@value.split(",", 2).first)
-  def dots_to_underscores = @value.tr(".", "_")
+# A String, like Homebrew's Cask::DSL::Version: casks call `sub` and other
+# String methods on it, and block captures only work with the native methods.
+class Version < String
+  def initialize(value) = super(value.to_s)
+  def csv = split(",").map { |part| self.class.new(part) }
+  def before_comma = self.class.new(split(",", 2).first)
+  def dots_to_underscores = tr(".", "_")
   def major = token(0)
   def minor = token(1)
   def patch = token(2)
-  def major_minor = self.class.new(@value.split(".")[0, 2].join("."))
-  def major_minor_patch = self.class.new(@value.split(".")[0, 3].join("."))
+  def major_minor = self.class.new(split(".")[0, 2].join("."))
+  def major_minor_patch = self.class.new(split(".")[0, 3].join("."))
 
   private
 
-  def token(index) = self.class.new(@value.split(".")[index].to_s)
+  def token(index) = self.class.new(split(".")[index].to_s)
 end
 
 # Preserve Pathname-style composition for the install-time staged-path template.
@@ -138,6 +158,7 @@ class CaskFlightSteps
   def initialize(cask)
     @cask = cask
     @steps = []
+    @guards = []
   end
 
   def version = @cask.version
@@ -155,16 +176,82 @@ class CaskFlightSteps
     elsif path[:path].start_with?("$APPDIR/")
       base = :appdir if base.nil?
       path[:path] = path[:path].delete_prefix("$APPDIR/") if base == :appdir
+    elsif path[:path].start_with?("#{HOMEBREW_PREFIX}/")
+      base = :homebrew_prefix if base.nil?
+      path[:path] = path[:path].delete_prefix("#{HOMEBREW_PREFIX}/") if base == :homebrew_prefix
     end
     path[:base] = base.to_s unless base.nil?
-    @steps << options.merge(type: "run", command: path)
+    add_step(**options, type: "run", command: path)
   end
+
+  def symlink(source, target, source_base: nil, target_base: nil, force: false, overwrite: false,
+              uninstall: false, remove_on_uninstall: false, source_glob: false, sudo: false)
+    add_step(type: "symlink",
+             source: path_spec(source, source_base),
+             target: path_spec(target, target_base),
+             force: force || overwrite,
+             uninstall: uninstall || remove_on_uninstall,
+             source_glob: source_glob,
+             sudo: sudo.is_a?(Symbol) ? sudo.to_s : sudo)
+  end
+
+  def if_path_exists(path, base: nil, &block)
+    with_path_guard("if_exists", path, base, &block)
+  end
+
+  def unless_path_exists(path, base: nil, &block)
+    with_path_guard("unless_exists", path, base, &block)
+  end
+
+  def on_macos(&block) = with_guard({ condition: "on", value: "macos" }, &block)
+  def on_linux(&block) = with_guard({ condition: "on", value: "linux" }, &block)
 
   def method_missing(name, *, &block)
     raise "unsupported cask flight step DSL `#{name}`"
   end
 
   def respond_to_missing?(*) = true
+
+  private
+
+  def add_step(**step)
+    step[:guards] = @guards + Array(step[:guards]) unless @guards.empty?
+    @steps << step
+  end
+
+  # Homebrew resolves a relative path against the staged files unless it
+  # says otherwise; absolute paths and roots such as `{{appdir}}`, `$APPDIR`,
+  # `$HOMEBREW_PREFIX` and `$HOME` name their own.
+  def path_spec(path, base)
+    path = path.to_s
+    # Source globs must name the staged files as their base.
+    if path.start_with?("{{staged_path}}/")
+      base = "staged_path"
+      path = path.delete_prefix("{{staged_path}}/")
+    end
+    if path == "$HOME" || path.start_with?("$APPDIR", HOMEBREW_PREFIX, "$HOME/")
+      base = nil
+    else
+      base ||= "staged_path" unless path.start_with?("/", "~", "{{")
+    end
+    base.nil? ? { path: path } : { base: base.to_s, path: path }
+  end
+
+  def with_path_guard(condition, path, base, &block)
+    first = @steps.length
+    with_guard(path_spec(path, base).merge(condition: condition), &block)
+    # Homebrew checks a guard once for its whole block, but each step here
+    # checks for itself, so an earlier step could change a later one's answer.
+    raise "unsupported cask flight step: several steps under one path guard" if @steps.length > first + 1
+  end
+
+  def with_guard(guard)
+    previous = @guards
+    @guards = previous + [guard]
+    yield
+  ensure
+    @guards = previous
+  end
 end
 
 class CaskMetadata
@@ -188,7 +275,8 @@ class CaskMetadata
 
   def arch(mapping = nil, **values)
     mapping = values if mapping.nil? && values.any?
-    return @arch || Hardware::CPU.arch.to_s if mapping.nil?
+    # As in Homebrew, nil (so "" in a URL) until a stanza names this CPU.
+    return @arch if mapping.nil?
     @arch = Hardware::CPU.arm? ? mapping[:arm] || mapping["arm"] : mapping[:intel] || mapping["intel"]
   end
 

@@ -25,7 +25,7 @@ With `--prune`, also removes files that dotfile groups deployed but no active en
 - **`[TARGET]…`** — Only apply these targets
 
 ## Flags
-- **`-f --force`** — Overwrite existing files that conflict with whole-file dotfile entries
+- **`-f --force`** — Replace files that conflict with whole-file dotfile entries, keeping backups in the state directory
 - **`-n --dry-run`** — Print the actions that would run without writing anything
 - **`-y --yes`** — Skip the confirmation prompt
 - **`--prune`** — Also remove files that dotfile groups deployed but no active entry deploys now

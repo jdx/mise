@@ -429,6 +429,13 @@ impl DotfilesAdd {
             let source = if let Some(req) = existing {
                 req.source.clone()
             } else if let Some(source) = &self.source {
+                // the path would be created as written, while the config reads
+                // it as a template
+                if mise_util::tera::contains_template_syntax(&source.to_string_lossy()) {
+                    bail!(
+                        "--source takes a path, not a template; add the file, then write the template as `source` in [dotfiles]"
+                    );
+                }
                 let resolved = system::files::resolve_source_arg(source)?;
                 source_spelling = config_relative_source(source, &resolved, &config_path);
                 resolved

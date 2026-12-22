@@ -166,10 +166,52 @@ greeting = "hello"
 run = "exec echo {{ vars.greeting | quote }} {{ env.AUDIENCE | quote }}"
 ```
 
+## Daemon templates {#daemon-templates}
+
+Define a daemon template when several daemons share keys. Each daemon names its
+template with `extends` and sets only what differs. A template is not a daemon:
+declaring one starts nothing.
+
+```toml
+[daemon_templates.registry]
+port = { auto = true, base = 5432 }
+proxy = false
+env = { POSTGRES_PASSWORD = "dev" }
+init = "{{ runtime }} image inspect {{ image }} >/dev/null 2>&1 || {{ runtime }} pull {{ image }}"
+ready_cmd = "{{ runtime }} exec {{ container }} pg_isready -U postgres"
+
+[daemons.db]
+extends = "registry"
+image = "registry.example.com/team/db:3"
+data_mount = "/var/lib/postgresql"
+
+[daemons.reporting]
+extends = "registry"
+image = "registry.example.com/team/reporting:7"
+port = { auto = true, base = 5532 }
+env = { POSTGRES_DB = "reporting" }
+```
+
+A template takes the same keys as a daemon, except `extends`, `project`,
+`provider`, and `resource`. A key set on the daemon replaces the template's,
+including lists such as `init` and `runtime_args`. `env`, `ports`, and `options`
+are merged by key, so `reporting` above gets both variables. Relative paths in a
+template resolve against the project of the daemon that extends it.
+
+A daemon can extend a template from its own project, a parent directory, or
+global config, so a template in `~/.config/mise/config.toml` serves every
+repository on your machine. Teammates and CI need the same definition, so keep
+templates a project depends on in the repository. When several files define one
+name, the highest-precedence file wins.
+
+[`init` in a container daemon](/daemons/containers.html#variables) can use the
+container's image, name, runtime, and ports, as readiness checks do.
+
 ## Daemon keys
 
 | Key                    | Forms                           | Meaning                                                                                                                                                                                                                                          |
 | ---------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `extends`              | custom, task, container, preset | The [daemon template](#daemon-templates) to inherit keys from.                                                                                                                                                                                   |
 | `run`                  | custom, preset                  | Shell command for the long-running process. On a preset, it replaces the preset's command.                                                                                                                                                       |
 | `task`, `args`         | task                            | A mise task to run as the process, and the arguments passed to it. See [Run a task as a daemon](#daemons-that-run-a-task).                                                                                                                       |
 | `image`                | container                       | A container image to run with Docker, Podman or wslc. See [Container daemons](/daemons/containers.html), which also covers `command`, `container_port`, `ports`, `volumes`, `data_mount`, `runtime`, and `runtime_args`.                         |
@@ -187,10 +229,20 @@ run = "exec echo {{ vars.greeting | quote }} {{ env.AUDIENCE | quote }}"
 | `project`, `name`      | reference                       | Another project's directory, and the daemon's name there. See [Use a daemon from another project](/daemons/sharing.html#use-a-daemon-from-another-project).                                                                                      |
 | `provider`, `resource` | provider                        | A shared server, and the database or account to use on it. See [Shared server providers](/daemons/sharing.html#shared-server-providers).                                                                                                         |
 
-Any other key, such as `ready_port`, `ready_cmd`, `depends`, `auto`, or
-`boot_start`, is passed to pitchfork. mise adjusts two of them: it rewrites a
+A daemon's `depends` can name a daemon that a parent config declares, such as
+one in a monorepo's root:
+
+```toml
+# in a subproject, where the root declares [daemons.postgres]
+[daemons.api]
+run = "npm start"
+depends = ["postgres"]
+```
+
+Any other key, such as `ready_port`, `ready_cmd`, `depends`, `auto`,
+[`hooks`](#hooks), or `boot_start`, is passed to pitchfork. mise adjusts two of them: it rewrites a
 `depends` entry that names a [`project` reference](/daemons/sharing.html#use-a-daemon-from-another-project)
-to the referenced daemon's full ID, and it runs `ready_cmd` and `health_cmd`
+or a daemon inherited from a parent config to that daemon's full ID, and it runs `ready_cmd` and `health_cmd`
 through `mise x`, so they see the project's tools and `[env]`, unless the
 daemon sets `mise = false`. Either can also be an argument array, which
 pitchfork 2.30.0 and later runs without a shell. See
@@ -300,6 +352,41 @@ migrations.
 Readiness checks start after setup, so tasks and daemons that wait for this
 daemon also wait for `init`. On a preset, the preset's own data initialization
 runs before your `init` commands, even when you override `run`.
+
+## Run a command when a daemon is ready {#hooks}
+
+pitchfork's [lifecycle hooks](https://pitchfork.jdx.dev/guides/lifecycle-hooks)
+work in a mise daemon: mise passes the `hooks` table through. Use `on_ready` to
+do something that needs the daemon's port, such as writing it into an editor's
+data source file in each [Git worktree](/daemons/worktrees.html):
+
+```toml
+[daemons.postgres]
+preset = "postgres"
+version = "18"
+port = "auto"
+hooks = { on_ready = "mise run ide:datasource" }
+
+[tasks."ide:datasource"]
+shell = "sh -c"
+run = ''': "${PGPORT:?}" && test -r .idea/dataSources.xml && perl -pi -e 's#(jdbc:postgresql://localhost:)\d+#$1$ENV{PGPORT}#g' .idea/dataSources.xml'''
+```
+
+The example needs a Unix shell and Perl. It rewrites the port of every
+`localhost` PostgreSQL URL in the file that already includes one. A URL without a
+port, such as `jdbc:postgresql://localhost/mydb`, stays as it is, as do other data
+sources. The task fails without touching the file if `PGPORT` is empty, and fails if the file is missing
+or unreadable. Do not
+use it on a symlinked file: `perl -pi` replaces the link with a regular file.
+
+The task sees the variables the daemon exports, here `PGPORT`. The hook command
+itself also gets `PITCHFORK_PORT`, the daemon's first port.
+
+`on_ready` runs each time the daemon starts and passes its readiness check, so
+make the command safe to repeat. It does not run when the daemon is already
+running. It runs in the background: `mise daemons start` and tasks that
+[require the daemon](#tasks-that-require-daemons) do not wait for it, and a
+failing hook does not fail the start. Its output is discarded.
 
 ## Manage daemons {#manage-running-daemons}
 

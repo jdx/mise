@@ -130,19 +130,19 @@ pub async fn emit(
                 env: env.clone(),
             };
             super::glue::validate_tools(&scoped_set, config, ts).await?;
-            // Task references belong to the declaring project's task list, the
-            // same scope the other two callers validate against. Loading that
-            // scope costs a config hierarchy read, so only do it when a daemon
-            // actually names a task; this runs on every prompt.
-            if scoped_set.daemons.values().any(|d| d.task.is_some()) {
-                let scoped_config = super::glue::config_for_root(config, &root).await?;
-                scoped_set.validate_tasks(&scoped_config).await?;
-            }
             // Pitchfork starts the `auto = ["start"]` daemons as soon as this
-            // session joins, so the same check the other two registration paths
-            // make belongs here: a daemon whose dependency was dropped with an
-            // unreadable import would otherwise start without what it declared.
+            // session joins, so the same checks the other registration paths
+            // make belong here.
             let auto_starting = scoped_set.auto_starting();
+            // Task references belong to the declaring project's task list. Checking
+            // one can read another directory's config and run its env scripts, so
+            // only check the daemons about to start; this runs on every prompt.
+            if auto_starting.daemons.values().any(|d| d.task.is_some()) {
+                let scoped_config = super::glue::config_for_root(config, &root).await?;
+                auto_starting.validate_tasks(&scoped_config).await?;
+            }
+            // A daemon whose dependency was dropped with an unreadable import
+            // would otherwise start without what it declared.
             super::ensure_not_blocked(&scoped_set, &auto_starting, Some(&root))?;
             // The daemons this hook starts, dependencies included: pitchfork
             // brings those up too, so their ports are about to be bound and

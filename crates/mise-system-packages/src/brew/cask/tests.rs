@@ -110,6 +110,7 @@ fn test_cask(token: &str, version: &str) -> Cask {
         tap_git_head: None,
         caveats: None,
         raw_base: None,
+        tap_name: None,
         manager: CaskManager::BrewCask,
         appdir: None,
     }
@@ -4129,6 +4130,63 @@ end
 
 #[test]
 #[cfg(unix)]
+fn cask_shim_arch_is_empty_for_a_cpu_the_stanza_does_not_name() -> Result<()> {
+    let Some(ruby) = working_ruby() else {
+        return Ok(());
+    };
+    // The CPU the shim sees is Ruby's, which need not be this binary's: an
+    // Intel Ruby runs under Rosetta beside an ARM build.
+    let host_cpu = std::process::Command::new(&ruby)
+        .args(["-rrbconfig", "-e", r#"print RbConfig::CONFIG["host_cpu"]"#])
+        .output()?;
+    assert!(
+        host_cpu.status.success(),
+        "{}",
+        String::from_utf8_lossy(&host_cpu.stderr)
+    );
+    let host_cpu = String::from_utf8(host_cpu.stdout)?;
+    let (other, this) = if host_cpu.contains("arm") || host_cpu.contains("aarch64") {
+        ("intel", "arm")
+    } else {
+        ("arm", "intel")
+    };
+    for (stanza, expected) in [
+        (String::new(), "[]"),
+        (format!(r#"arch {other}: "-other""#), "[]"),
+        (format!(r#"arch {this}: "-this""#), "[-this]"),
+    ] {
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("cask_shim.rb");
+        let cask = tmp.path().join("example.rb");
+        let result = tmp.path().join("result");
+        file::write(&shim, CASK_SHIM_RB)?;
+        file::write(
+            &cask,
+            format!(
+                r##"cask "example" do
+  version "1.0.0"
+  {stanza}
+  preflight do
+    File.write staged_path/"result", "[#{{arch}}]"
+  end
+end
+"##
+            ),
+        )?;
+
+        let output = run_cask_shim(&ruby, &shim, &cask, tmp.path(), "1.0.0")?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(file::read_to_string(result)?, expected, "{stanza:?}");
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
 fn cask_shim_supports_csv_version_array_helpers() -> Result<()> {
     let Some(ruby) = working_ruby() else {
         return Ok(());
@@ -4141,23 +4199,29 @@ fn cask_shim_supports_csv_version_array_helpers() -> Result<()> {
     file::write(
         &cask,
         r#"cask "example" do
-  version "2.2.1,20628"
+  version "2.2.1-nightly42,20628"
   url "https://example.com/OrbStack_v#{version.csv.first}_#{version.csv.second}.dmg"
   auto_updates true
   preflight do
-    File.write staged_path/"result", version.csv.second
+    stripped = version.sub(/^[\d.]+-/, "")
+    captured = version.sub(/.*(nightly)(\d+).*/) { Regexp.last_match(2) }
+    modern = (MacOS.version >= :el_capitan) == OS.mac?
+    File.write staged_path/"result", [version.csv.second, stripped, captured, modern].join(" ")
   end
 end
 "#,
     )?;
 
-    let output = run_cask_shim(&ruby, &shim, &cask, tmp.path(), "2.2.1,20628")?;
+    let output = run_cask_shim(&ruby, &shim, &cask, tmp.path(), "2.2.1-nightly42,20628")?;
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(file::read_to_string(result)?, "20628");
+    assert_eq!(
+        file::read_to_string(result)?,
+        "20628 nightly42,20628 42 true"
+    );
     Ok(())
 }
 
@@ -10042,6 +10106,7 @@ fn fetch_git_clone_and_stage_clones_and_restructures_only_path() -> Result<()> {
         tap_git_head: None,
         caveats: None,
         raw_base: None,
+        tap_name: None,
         manager: CaskManager::BrewCask,
         appdir: None,
     };
@@ -13048,4 +13113,59 @@ async fn unused_and_failed_prestages_leave_nothing_behind() -> Result<()> {
     assert!(prestage(&broken, test_report()).await.is_err());
     assert!(!cask_staging_dir(&broken, "cask-prestage").exists());
     Ok(())
+}
+
+#[test]
+fn run_steps_that_read_homebrew_library_get_the_tap() {
+    let step = |arg: &str| FlightStep::Run {
+        must_succeed: true,
+        command: FlightPath {
+            base: FlightPathBase::Literal,
+            path: "/bin/bash".to_string(),
+        },
+        args: vec!["-c".to_string(), arg.to_string()],
+        env: Default::default(),
+        sudo: false,
+        guards: vec![],
+    };
+    let mut cask = test_cask("widget", "1.0");
+    cask.raw_base = Some("https://raw.githubusercontent.com/Acme/homebrew-tools".to_string());
+    cask.tap_git_head = Some("0".repeat(40));
+    let reads = step("\"${HOMEBREW_LIBRARY:-/x}/Taps/acme/homebrew-tools/run\"");
+
+    assert!(step_tap_library(&cask, &reads).is_some());
+    assert!(step_tap_library(&cask, &step("true")).is_none());
+    let mut other_os = reads.clone();
+    if let FlightStep::Run { guards, .. } = &mut other_os {
+        guards.push(if cfg!(target_os = "macos") {
+            FlightGuard::OnLinux
+        } else {
+            FlightGuard::OnMacos
+        });
+    }
+    assert!(step_tap_library(&cask, &other_os).is_none());
+    let (mut as_root, mut own_library) = (reads.clone(), reads.clone());
+    if let FlightStep::Run { sudo, .. } = &mut as_root {
+        *sudo = true;
+    }
+    if let FlightStep::Run { env, .. } = &mut own_library {
+        env.insert("HOMEBREW_LIBRARY".to_string(), "/opt/library".to_string());
+    }
+    assert!(step_tap_library(&cask, &as_root).is_none());
+    assert!(step_tap_library(&cask, &own_library).is_none());
+    // The official tap is never checked out for this.
+    cask.raw_base = Some(HOMEBREW_CASK_RAW.to_string());
+    assert!(step_tap_library(&cask, &reads).is_none());
+}
+
+#[test]
+fn expanding_home_keeps_longer_variable_names() {
+    let home = mise_util::dirs::HOME.to_string_lossy().into_owned();
+    let value = super::flight::expand_cask_template(
+        "$HOME/a $HOMEBREW_LIBRARY/Taps $HOME",
+        Path::new("/staged"),
+        Path::new("/Applications"),
+        None,
+    );
+    assert_eq!(value, format!("{home}/a $HOMEBREW_LIBRARY/Taps {home}"));
 }

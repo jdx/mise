@@ -19,7 +19,8 @@ pub const DEFAULT_STRIDE: u16 = 1;
 /// The span is kept narrow enough that an allocated port stays recognisably
 /// near its base (Postgres occupies 5432..=5943, Redis 6379..=6890) and the two
 /// preset ranges cannot reach each other.
-pub const SLOTS: u16 = 512;
+pub use mise_util::git::WORKTREE_SLOTS as SLOTS;
+pub use mise_util::git::{hashed_worktree_slot as hashed_slot, worktree_slot as slot};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PortRequest {
@@ -220,28 +221,6 @@ fn port_field(name: &str, table: &toml::Table, key: &str) -> Result<Option<u16>>
 /// worktree from a submodule, live in [`mise_util::git::in_linked_worktree`].
 pub fn is_primary(root: &Path) -> bool {
     !mise_util::git::in_linked_worktree(root)
-}
-
-/// The slot for a project root: 0 for a primary checkout, otherwise a stable
-/// value in 1..SLOTS derived from the canonical root path.
-pub fn slot(root: &Path) -> u16 {
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    if is_primary(&root) {
-        return 0;
-    }
-    hashed_slot(&root)
-}
-
-/// The slot a canonical root hashes to, in 1..SLOTS. Distinct roots draw from
-/// a bounded number of slots, so two of them can land on the same one; what
-/// this guarantees is that a given root always lands on the same slot and
-/// never on slot 0, which belongs to the primary checkout.
-pub fn hashed_slot(root: &Path) -> u16 {
-    // hash_to_str renders a u64 siphash as hex; reuse it so the slot and the
-    // state directory agree on how a root is identified. The root, not the
-    // checkout, is hashed, so sibling projects in one worktree stay distinct.
-    let hash = u64::from_str_radix(&mise_util::hash::hash_to_str(&root), 16).unwrap_or_default();
-    1 + u16::try_from(hash % u64::from(SLOTS - 1)).unwrap_or_default()
 }
 
 /// Resolve an `auto` request for a project root, preferring a previously

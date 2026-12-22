@@ -2,6 +2,7 @@ use crate::config::{Config, Settings, SettingsExt};
 use crate::errors::Error::PluginNotInstalled;
 use crate::git::Git;
 use crate::http::HTTP;
+use crate::plugins::lock_plugin;
 use crate::plugins::packslip;
 use crate::plugins::warn_if_env_plugin_shadows_registry;
 use crate::plugins::{
@@ -373,10 +374,8 @@ impl Plugin for VfoxPlugin {
         let prefix = format!("plugin:{}", style(&self.name).blue().for_stderr());
         let pr = mpr.add_with_options(&prefix, dry_run);
         if !dry_run {
-            // Force requests reinstallation, but staged replacements still
-            // need exclusive access to their destination and backup.
-            let skip_lock = force && !self.get_repo_url(config)?.starts_with("packslip:");
-            let plugin_lock = lock_file::get(&self.plugin_path, skip_lock)?;
+            // Forced reinstalls wait too: they replace the same destination.
+            let plugin_lock = lock_plugin(&self.plugin_path).await?;
             self.install(config, pr.as_ref()).await?;
             let discovered_type =
                 PluginType::from_plugin_path(&self.plugin_path).unwrap_or(PluginType::Vfox);

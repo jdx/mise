@@ -725,7 +725,7 @@ Hooks and the `bootstrap` task are printed instead of run.
     }
     flag "-y --yes" help="Skip confirmation prompts"
     flag --skip-dirty help="Skip configured repositories with local changes instead of failing"
-    flag --force-dotfiles help="Overwrite existing files that conflict with whole-file dotfile entries"
+    flag --force-dotfiles help="Replace files that conflict with whole-file dotfile entries, keeping backups in the state directory"
     flag --force-restart help="Skip `restart_when` checks: restart services that need it without waiting" {
         long_help #"""
 Skip `restart_when` checks: restart services that need it without waiting
@@ -1069,7 +1069,7 @@ The `pre-dotfiles` and `post-dotfiles` bootstrap hooks run before and after the 
 
 With `--prune`, also removes files that dotfile groups deployed but no active entry deploys now: files of a group that is no longer selected or declared, and files a group stopped deploying because of a new `exclude` or a deleted source.
 """#
-            flag "-f --force" help="Overwrite existing files that conflict with whole-file dotfile entries"
+            flag "-f --force" help="Replace files that conflict with whole-file dotfile entries, keeping backups in the state directory"
             flag "-n --dry-run" help="Print the actions that would run without writing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
             flag --prune help="Also remove files that dotfile groups deployed but no active entry deploys now"
@@ -2283,13 +2283,13 @@ install its packages.
             long_help #"""
 Install package manager plugins declared in `[bootstrap.plugins]`
 
-It does not ask for confirmation.
+An installed git plugin whose URL, subdirectory, or ref no longer matches its entry is reinstalled from it. It does not ask for confirmation.
 """#
-            flag "-n --dry-run" help="Show which plugins would be installed without installing them"
+            flag "-n --dry-run" help="Show which plugins would be installed or reinstalled without changing anything"
             flag "-h --help" help="Print help" action=help builtin=#true
         }
-        cmd status help="Show whether declared package manager plugins are installed" effect=read {
-            flag --missing help="Exit with status 1 if a declared plugin is not installed"
+        cmd status help="Show whether declared package manager plugins are installed and whether their git checkouts match the config" effect=read {
+            flag --missing help="Exit with status 1 if a declared plugin is not installed or its git checkout differs from the config"
             flag "-h --help" help="Print help" action=help builtin=#true
         }
     }
@@ -2528,7 +2528,7 @@ mise checks each target's sudo first. For a target whose sudo needs a password, 
             arg <PATTERN>
         }
         flag --fail-fast help="Stop after the first failed target (the same as `--max-failures 1`)" conflicts=--max-failures
-        flag --force-dotfiles help="Overwrite files on each target that conflict with whole-file dotfile entries"
+        flag --force-dotfiles help="Replace files on each target that conflict with whole-file dotfile entries, keeping backups if their mise makes them"
         flag --force-restart help="Skip `restart_when` checks on each target: restart services that need it without waiting"
         flag --host help="SSH destination that is not in the inventory (`[user@]host`); repeat for more" var=#true {
             arg "<[USER@]HOST>"
@@ -3863,7 +3863,7 @@ The `pre-dotfiles` and `post-dotfiles` bootstrap hooks run before and after the 
 
 With `--prune`, also removes files that dotfile groups deployed but no active entry deploys now: files of a group that is no longer selected or declared, and files a group stopped deploying because of a new `exclude` or a deleted source.
 """#
-        flag "-f --force" help="Overwrite existing files that conflict with whole-file dotfile entries"
+        flag "-f --force" help="Replace files that conflict with whole-file dotfile entries, keeping backups in the state directory"
         flag "-n --dry-run" help="Print the actions that would run without writing anything"
         flag "-y --yes" help="Skip the confirmation prompt"
         flag --prune help="Also remove files that dotfile groups deployed but no active entry deploys now"
@@ -6124,6 +6124,17 @@ verified (macOS provenance, an SELinux label), the build makes a fresh
 copy at a new path instead, and the labeled one is never used. Requires a
 trusted flake on Linux or macOS. No hooks run, and no result link is made
 in the checkout unless --out-link names one.
+
+After a build, at most once a day, mise removes build outputs that no
+--out-link points into and no build has used for seven days, up to eight
+at a time. Use --out-link to keep one; a printed path or a link you made
+or moved yourself does not. Outputs built by earlier mise versions are
+never removed. Set MISE_NIX_AUTO_GC=0 to disable this. A custom
+MISE_NIX_ROOT is never cleaned.
+
+An older mise sharing the root does not record what it links or reuses.
+Before cleanup runs again, repeat those builds with --out-link using this
+version, or set MISE_NIX_AUTO_GC=0.
 """#
         flag --large-eval help="Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply."
         flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
@@ -6350,7 +6361,8 @@ removes up to 32 objects per store. Use --dry-run to count unowned
 objects before grace and batch limits, without advancing the timer.
 
 After Nix installs and tool removals, mise also checks eligible stores
-it created, removing up to eight objects per store per day. Set
+it created, removing up to eight objects per store per day. After
+`mise nix build`, it likewise removes unused build outputs. Set
 MISE_NIX_AUTO_GC=0 to disable automatic cleanup.
 """#
             flag "-n --dry-run" help="Count unowned objects without removing anything or advancing the timer"

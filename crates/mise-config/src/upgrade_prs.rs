@@ -15,6 +15,9 @@ pub const GROUP_NAME_PATTERN: &str = "^[A-Za-z0-9]+([._-][A-Za-z0-9]+)*$";
 /// The branch prefix a group's branch gets when `branch_prefix` is not set.
 pub const DEFAULT_BRANCH_PREFIX: &str = "mise/upgrade-";
 
+/// The first line of a group's commit message when `commit_message` is not set.
+pub const DEFAULT_COMMIT_MESSAGE: &str = "chore(deps): {{ summary }}";
+
 /// groups that split `mise upgrade --pr` into one pull request each; a tool or package goes to the first group, in the order they are written, that matches it
 #[derive(Debug, Default, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -24,6 +27,9 @@ pub struct UpgradePrsConfig {
     /// what each group's branch name starts with; the group's name follows it
     #[schemars(extend("default" = DEFAULT_BRANCH_PREFIX))]
     pub branch_prefix: Option<String>,
+    /// the first line of each group's commit message, which is also its pull request's title: a Tera template with `summary` (what mise changed, starting in lowercase, such as "update node to 26.15.0"), `group` (the group's name) and `breaking` (true in a breaking update's own pull request)
+    #[schemars(extend("default" = DEFAULT_COMMIT_MESSAGE))]
+    pub commit_message: Option<String>,
     /// author emails, such as a CI bot's, whose commits on top of mise's commit are fixups: mise keeps them while it has nothing new for the pull request and replaces them with its next update, instead of leaving the branch alone as it does for other commits. Matched without regard to case. A commit whose message ends with a `Mise-Upgrade-Fixup: <branch>` trailer is a fixup whoever made it
     #[serde(default)]
     pub fixup_authors: Vec<String>,
@@ -39,6 +45,15 @@ impl UpgradePrsConfig {
         self.branch_prefix
             .as_deref()
             .unwrap_or(DEFAULT_BRANCH_PREFIX)
+    }
+
+    /// The template of `group`'s commit message's first line.
+    pub fn commit_message<'a>(&'a self, group: &'a UpgradePrGroup) -> &'a str {
+        group
+            .commit_message
+            .as_deref()
+            .or(self.commit_message.as_deref())
+            .unwrap_or(DEFAULT_COMMIT_MESSAGE)
     }
 }
 
@@ -79,6 +94,8 @@ pub struct UpgradePrGroup {
     pub source_urls: Vec<String>,
     /// a task to run after upgrading; the group opens no pull request if it fails
     pub verify: Option<String>,
+    /// the first line of this group's commit message and its pull request's title; overrides upgrade_prs.commit_message
+    pub commit_message: Option<String>,
     /// turn on GitHub auto-merge for the group's pull request, so it merges once its required checks pass, by squash if the repository allows it, else a merge commit, else rebase; a breaking update that breaking = "separate" splits off waits for review
     #[serde(default)]
     pub automerge: bool,

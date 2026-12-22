@@ -817,6 +817,81 @@ pub(super) fn needs_tap_checkout(source: &str) -> bool {
     source.contains("require_relative")
 }
 
+/// `<owner>` and `<repo>` of a `raw.githubusercontent.com` base.
+fn raw_base_repository(raw_base: &str) -> Option<(&str, &str)> {
+    let mut parts = raw_base
+        .strip_prefix("https://raw.githubusercontent.com/")?
+        // `<owner>/<repo>`, optionally followed by `HEAD` or a commit.
+        .split('/');
+    let (owner, repo) = (parts.next()?, parts.next()?);
+    [owner, repo]
+        .iter()
+        .all(|part| !part.is_empty() && !part.starts_with('.'))
+        .then_some((owner, repo))
+}
+
+/// The `HOMEBREW_LIBRARY` mise offers a tap cask's `run` steps: a directory
+/// holding only that tap, at `commit`, where Homebrew would have cloned it.
+pub(super) fn tap_library_dir(raw_base: &str, commit: &str) -> Option<PathBuf> {
+    let (owner, repo) = raw_base_repository(raw_base)?;
+    let dir = mise_util::dirs::CACHE
+        .join("system-brew")
+        .join("tap-library")
+        .join(format!("{owner}-{repo}-{commit}"));
+    // Absolute, so a script can still use it after changing directory. If that
+    // fails, keep the path: `None` would skip the checkout without a word.
+    Some(std::path::absolute(&dir).unwrap_or(dir))
+}
+
+/// Fill [`tap_library_dir`] with a checkout of the tap.
+pub(super) async fn tap_library(
+    raw_base: &str,
+    commit: &str,
+    tap_name: Option<&(String, String)>,
+    pr: Option<&dyn mise_ui::progress_report::SingleReport>,
+) -> Result<()> {
+    // A relative `MISE_CACHE_DIR` would otherwise leave links that dangle.
+    let checkout = std::path::absolute(tap_checkout(raw_base, commit, pr).await?)?;
+    let (Some(library), Some(repository)) = (
+        tap_library_dir(raw_base, commit),
+        raw_base_repository(raw_base),
+    ) else {
+        bail!("only GitHub taps can be checked out: {raw_base}");
+    };
+    for (owner, repo) in tap_library_names(repository, tap_name) {
+        let owner_dir = library.join("Taps").join(owner);
+        mise_util::file::create_dir_all(&owner_dir)?;
+        mise_util::file::make_symlink(&checkout, &owner_dir.join(repo))?;
+    }
+    Ok(())
+}
+
+/// The `Taps/<owner>/<repo>` directories a tap's scripts may look for
+/// themselves under: its repository, and the name it was requested by.
+fn tap_library_names(
+    repository: (&str, &str),
+    tap_name: Option<&(String, String)>,
+) -> Vec<(String, String)> {
+    // Homebrew's directory names are lowercase and always `homebrew-<tap>`.
+    let directory = |owner: &str, repo: &str| {
+        let repo = repo.to_lowercase();
+        let repo = if repo.starts_with("homebrew-") {
+            repo
+        } else {
+            format!("homebrew-{repo}")
+        };
+        (owner.to_lowercase(), repo)
+    };
+    let mut names = vec![directory(repository.0, repository.1)];
+    if let Some((owner, tap)) = tap_name {
+        let requested = directory(owner, tap);
+        if !names.contains(&requested) {
+            names.push(requested);
+        }
+    }
+    names
+}
+
 /// A checkout of the tap at `commit`, downloaded once and cached. Homebrew
 /// loads a formula by its path inside the tap, so a `require_relative` finds
 /// the tap's own files; mise evaluates and builds from the same layout.
@@ -833,20 +908,8 @@ pub(super) async fn tap_checkout(
     if !is_full_sha(commit) {
         bail!("tap commit '{commit}' is not a full commit SHA");
     }
-    let repository = raw_base
-        .strip_prefix("https://raw.githubusercontent.com/")
-        .and_then(|rest| {
-            // `<owner>/<repo>`, followed by `HEAD` or a commit.
-            let mut parts = rest.split('/');
-            Some((parts.next()?, parts.next()?))
-        })
-        .filter(|(owner, repo)| {
-            [owner, repo]
-                .iter()
-                .all(|part| !part.is_empty() && !part.starts_with('.'))
-        })
+    let (owner, repo) = raw_base_repository(raw_base)
         .ok_or_else(|| eyre::eyre!("only GitHub taps can be checked out: {raw_base}"))?;
-    let (owner, repo) = repository;
     let cache = mise_util::dirs::CACHE.join("system-brew").join("tap");
     let dest = cache.join(format!("{owner}-{repo}-{commit}"));
     if dest.is_dir() {
@@ -2218,6 +2281,99 @@ end
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
+    async fn cask_metadata_records_symlink_steps_and_their_path_guards() -> Result<()> {
+        let Some(ruby) = test_ruby().await? else {
+            return Ok(());
+        };
+        let output = CmdLineRunner::new(ruby)
+            .with_on_stderr(|line| eprintln!("{line}"))
+            .arg("--disable-gems")
+            .arg("-e")
+            .arg(CASK_METADATA_SHIM_RB)
+            .stdin_string(
+                r##"cask "widget" do
+  version "1.0"
+  url "https://example.com/widget.dmg"
+  postflight_steps do
+    run "/bin/bash", args: ["-c", "true"], writable_paths: ["~/.widget"], print_stdout: true
+    unless_path_exists "bin/widget", base: :homebrew_prefix do
+      symlink "Widget.app/Contents/MacOS/widget", "bin/widget",
+              source_base: :appdir, target_base: :homebrew_prefix, remove_on_uninstall: true
+    end
+    symlink "a", "{{appdir}}/b"
+    symlink "#{appdir}/a", "#{HOMEBREW_PREFIX}/bin/a"
+    symlink staged_path/"bin/*", "$HOME/.local/bin", source_glob: true
+    symlink "a", "$HOME"
+    on_macos do
+      run "#{HOMEBREW_PREFIX}/bin/a", guards: [{ condition: "on", value: "linux" }]
+    end
+  end
+end"##,
+            )
+            .env("MISE_BREW_TOKEN", "widget")
+            .env("MISE_BREW_SOURCE_PATH", "Casks/widget.rb")
+            .env("MISE_BREW_SOURCE_CHECKSUM", "fixture")
+            .env("MISE_BREW_TAP_COMMIT", "fixture")
+            .env("MISE_BREW_MACOS_VERSION", "26")
+            .env("MISE_BREW_OS", "macos")
+            .env("MISE_BREW_ARCH", "aarch64")
+            .read()
+            .await?;
+        let metadata: serde_json::Value = serde_json::from_str(&output)?;
+        let steps = &metadata["artifacts"][0]["postflight_steps"][0]["steps"];
+        assert_eq!(steps[0]["print_stdout"], true);
+        assert_eq!(steps[1]["type"], "symlink");
+        assert_eq!(steps[1]["uninstall"], true);
+        assert_eq!(steps[1]["source"]["base"], "appdir");
+        assert_eq!(
+            steps[1]["guards"],
+            serde_json::json!([
+                {"base": "homebrew_prefix", "path": "bin/widget", "condition": "unless_exists"}
+            ])
+        );
+        // Guards end with their block; relative paths default to the staged files.
+        assert!(steps[2].get("guards").is_none());
+        assert_eq!(steps[2]["source"]["base"], "staged_path");
+        assert!(steps[2]["target"].get("base").is_none());
+        // Interpolated roots are not staged files.
+        assert!(steps[3]["source"].get("base").is_none());
+        assert!(steps[3]["target"].get("base").is_none());
+        assert_eq!(
+            steps[4]["source"],
+            serde_json::json!({"base": "staged_path", "path": "bin/*"})
+        );
+        assert!(steps[4]["target"].get("base").is_none());
+        assert!(steps[5]["target"].get("base").is_none());
+        assert_eq!(
+            steps[6]["command"],
+            serde_json::json!({"base": "homebrew_prefix", "path": "bin/a"})
+        );
+        // A block's guards add to the step's own.
+        assert_eq!(
+            steps[6]["guards"],
+            serde_json::json!([
+                {"condition": "on", "value": "macos"},
+                {"condition": "on", "value": "linux"}
+            ])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_tap_library_also_holds_the_requested_tap_name() {
+        let requested = ("Acme".to_string(), "tools".to_string());
+        let own = ("acme".to_string(), "homebrew-tools".to_string());
+        assert_eq!(
+            tap_library_names(("acme", "homebrew-tools"), Some(&requested)),
+            vec![own.clone()]
+        );
+        assert_eq!(
+            tap_library_names(("example", "custom"), Some(&requested)),
+            vec![("example".to_string(), "homebrew-custom".to_string()), own]
+        );
+    }
+
+    #[tokio::test]
     async fn cask_metadata_supports_csv_version_array_helpers() -> Result<()> {
         let Some(ruby) = test_ruby().await? else {
             return Ok(());
@@ -2229,8 +2385,11 @@ end
             .arg(CASK_METADATA_SHIM_RB)
             .stdin_string(
                 r##"cask "widget" do
-  version "2.2.1,20628"
-  url "https://example.com/Widget-#{version.csv.first}-#{version.csv.second}.dmg"
+  version "2.2.1-nightly42,20628"
+  captured = version.sub(/.*(nightly)(\d+).*/) { Regexp.last_match(2) }
+  matches = MacOS.version >= :tahoe && MacOS.version < :golden_gate && MacOS.version == "26.0" && "26" == MacOS.version
+  release = matches ? "tahoe" : "older"
+  url "https://example.com/Widget-#{version.csv.first}-#{version.csv.second}-#{version.sub(/^[\d.]+-/, "")}-#{captured}-#{release}.dmg"
 end"##,
             )
             .env("MISE_BREW_TOKEN", "widget")
@@ -2245,7 +2404,7 @@ end"##,
         let metadata: serde_json::Value = serde_json::from_str(&output)?;
         assert_eq!(
             metadata["url"],
-            "https://example.com/Widget-2.2.1-20628.dmg"
+            "https://example.com/Widget-2.2.1-nightly42-20628-nightly42,20628-42-tahoe.dmg"
         );
         Ok(())
     }
@@ -2624,6 +2783,57 @@ end"##,
                     {"binary": ["completions/widget.fish", {"target": "$HOMEBREW_PREFIX/share/fish/vendor_completions.d/widget.fish"}]},
                 ])
             );
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn cask_arch_is_empty_for_a_cpu_the_stanza_does_not_name() -> Result<()> {
+        let Some(ruby) = test_ruby().await? else {
+            return Ok(());
+        };
+        for (stanza, arm, intel) in [
+            ("", "", ""),
+            (r#"arch intel: "-x86_64""#, "", "-x86_64"),
+            (r#"arch arm: "-arm64""#, "-arm64", ""),
+            (
+                r#"arch arm: "-arm64", intel: "-x86_64""#,
+                "-arm64",
+                "-x86_64",
+            ),
+        ] {
+            for (cpu, suffix) in [("aarch64", arm), ("x86_64", intel)] {
+                let source = format!(
+                    r##"cask "widget" do
+  version "1.2.3"
+  {stanza}
+  url "https://example.invalid/widget-#{{version}}#{{arch}}.dmg"
+  app "Widget.app"
+end"##
+                );
+                let mut runner = CmdLineRunner::new(&ruby)
+                    .with_on_stderr(|line| eprintln!("{line}"))
+                    .arg("--disable-gems")
+                    .arg("-e")
+                    .arg(CASK_METADATA_SHIM_RB)
+                    .stdin_string(source)
+                    .env("MISE_BREW_TOKEN", "widget")
+                    .env("MISE_BREW_SOURCE_PATH", "Casks/widget.rb")
+                    .env("MISE_BREW_SOURCE_CHECKSUM", "fixture")
+                    .env("MISE_BREW_TAP_COMMIT", "fixture")
+                    .env("MISE_BREW_MACOS_VERSION", "26")
+                    .env("MISE_BREW_OS", "macos")
+                    .env("MISE_BREW_ARCH", cpu)
+                    .with_sandbox(metadata_sandbox()?);
+                runner.apply_sandbox().await?;
+                let metadata: serde_json::Value = serde_json::from_str(&runner.read().await?)?;
+                assert_eq!(
+                    metadata["url"],
+                    format!("https://example.invalid/widget-1.2.3{suffix}.dmg"),
+                    "{stanza:?} on {cpu}"
+                );
+            }
         }
         Ok(())
     }

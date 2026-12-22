@@ -196,6 +196,19 @@ fn expand_block(
         for file in parsed.files.values_mut().filter(|file| file.template) {
             file.repeat = Some(repeat.clone());
         }
+        // flagged only where rendering again would differ, so a copy still
+        // matches the same entry declared elsewhere
+        let templated = |commands: &[String]| {
+            commands
+                .iter()
+                .any(|command| contains_template_syntax(command))
+        };
+        for file in parsed.files.values_mut() {
+            file.on_change_rendered = templated(&file.on_change);
+        }
+        for directory in parsed.directories.values_mut() {
+            directory.on_change_rendered = templated(&directory.on_change);
+        }
         // the rest is rendered: rendering it again would evaluate template syntax that a
         // value, such as an item's text, carries as data
         let launchd = &mut parsed.macos.launchd;
@@ -731,6 +744,37 @@ mod tests {
         assert!(
             warnings[0].contains("bootstrap.repeat.dirs.directories./srv/1.moed"),
             "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn a_copy_without_templates_matches_the_entry_declared_elsewhere() {
+        let copy = expand_ok(
+            r#"
+            [repeat.apps]
+            for_each = [1]
+            [repeat.apps.files."/etc/app"]
+            content = "x"
+            on_change = "reload app-{{ repeat.item }}"
+            [repeat.apps.directories."/etc/app.d"]
+            on_change = "reload"
+            "#,
+            &ctx(None),
+        );
+        let direct: BootstrapTomlConfig = toml::from_str(
+            r#"
+            [files."/etc/app"]
+            content = "x"
+            on_change = "reload app-1"
+            [directories."/etc/app.d"]
+            on_change = "reload"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(copy.files["/etc/app"], direct.files["/etc/app"]);
+        assert_eq!(
+            copy.directories["/etc/app.d"],
+            direct.directories["/etc/app.d"]
         );
     }
 

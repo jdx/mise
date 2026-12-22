@@ -25,13 +25,13 @@ assert_contains "$dir_1/bin/dummy" "This is Dummy 1.1.0!"
 assert_contains "$dir_2/bin/dummy" "This is Dummy 2.0.0!"
 
 echo "=== the receipt: written last, describes the installation ==="
-receipt="$dir_1/.mise-install.toml"
+receipt="$(receipt_of "$dir_1")"
 assert "test -f '$receipt'"
 assert_contains "cat '$receipt'" 'algorithm = "blake3"'
 assert_contains "cat '$receipt'" "dir = \"$name_1\""
 assert_contains "cat '$receipt'" 'backend = "asdf:dummy"'
 assert_contains "cat '$receipt'" 'version = "1.1.0"'
-assert_not_contains "cat '$dir_2/.mise-install.toml'" 'version = "1.1.0"'
+assert_not_contains "cat '$(receipt_of "$dir_2")'" 'version = "1.1.0"'
 digest="$(sed -n 's/^digest = "\(.*\)"$/\1/p' "$receipt")"
 [[ $digest =~ ^[a-z2-7]{52}$ ]] || fail "the receipt digest is not 52 base32 chars: '$digest'"
 # the directory name is the label plus the first 8 chars of the identity digest
@@ -133,13 +133,13 @@ assert_matches "mise where dummy" "^$installs/dummy-[a-z2-7]{8}\$"
 assert "mise which dummy" "$locked_dir/bin/dummy"
 assert_contains "mise env" "$locked_dir/bin"
 assert_not_contains "mise env" "$installs/dummy/1.1.0/bin"
-assert_contains "cat '$locked_dir/.mise-install.toml'" 'mode = "resolved"'
-assert_contains "cat '$locked_dir/.mise-install.toml'" 'sha256:aaaa'
+assert_contains "cat '$(receipt_of "$locked_dir")'" 'mode = "resolved"'
+assert_contains "cat '$(receipt_of "$locked_dir")'" 'sha256:aaaa'
 assert_contains "mise x -- dummy" "This is Dummy 1.1.0!"
 
 echo "=== a locked install leaves the unlocked selection alone ==="
 cd .. || exit 1
-assert "test -f '$dir_1/.mise-install.toml'"
+assert "test -f '$(receipt_of "$dir_1")'"
 assert "mise where dummy@1.1.0" "$dir_1"
 assert "readlink '$installs/dummy/1.1.0'" "../$locked_name"
 

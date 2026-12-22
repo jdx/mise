@@ -184,7 +184,8 @@ impl Builder {
     }
 
     pub fn with_dotfiles(mut self, dotfiles: Vec<FileRequest>) -> Self {
-        self.dotfiles = dotfiles;
+        // a disabled entry only overrides an inherited one, and is not deployed
+        self.dotfiles = dotfiles.into_iter().filter(|req| req.enabled).collect();
         self
     }
 
