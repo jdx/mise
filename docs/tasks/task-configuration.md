@@ -608,6 +608,39 @@ requirement on the task you invoke. For setup and readiness checks, see the
 
 ## Environment and tools
 
+### `mise_env`
+
+- **Type**: `string`
+
+The [config environments](/configuration/environments.html) whose files give this
+task its `env`, `vars` and `tools`, so you don't need to pass `-E` to run it:
+
+```mise-toml [mise.toml]
+[tasks.test]
+mise_env = "test"
+run = "rspec"
+```
+
+```mise-toml [mise.test.toml]
+[env]
+RAILS_ENV = "test"
+
+[tools]
+ruby = "3.4"
+```
+
+`mise run test` gives `run` and `skip_if` what they would get from
+`mise -E test run test`, including `MISE_ENV=test`. Separate several
+environments with commas: `"ci,test"`. The value is not a template.
+
+`mise_env` replaces any environment selected with `-E` or `MISE_ENV`. It applies
+only to the task that sets it: [`depends`](#depends) and other tasks keep their
+own environment. It does not change which tasks exist or how they are defined,
+so tasks and `[settings]` in `mise.test.toml` are not applied.
+
+Setting `MISE_ENV` in a task's [`env`](#env) is different: the config files are
+already chosen by then, so it only reaches the command and any `mise` it starts.
+
 ### `env`
 
 - **Type**: `{ [key]: string | int | bool | directive }`, the same value forms

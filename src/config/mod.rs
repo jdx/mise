@@ -59,6 +59,7 @@ mod write_target;
 
 use bootstrap::{BootstrapConfigMap, load_bootstrap_config_maps};
 pub(crate) use config_roots::sparse_checkout_skipped_files;
+pub(crate) use discovery::load_config_hierarchy;
 use discovery::{RESET_HOOKS, load_config_glob, warn_on_dotted_conf_d_file};
 pub use discovery::{
     clear_config_glob_cache, config_file_in_dir, config_files_in_dir,
@@ -78,7 +79,8 @@ pub use filenames::{
 };
 use filenames::{TOML_CONFIG_FILENAMES, discover_config_paths, idiomatic_version_file_disabled};
 use global_config::{
-    GLOBAL_CONFIG_FILES, OVERRIDE_CONFIG_FILES, SYSTEM_CONFIG_FILES, global_folder_fragment,
+    GLOBAL_CONFIG_FILES, OVERRIDE_CONFIG_FILES, SYSTEM_CONFIG_FILES, TASK_ENV_GLOBAL_CONFIG_FILES,
+    TASK_ENV_SYSTEM_CONFIG_FILES, global_folder_fragment,
 };
 pub(crate) use global_config::{
     config_files_with_incoming, discovered_global_config, discovered_global_spelling,
@@ -377,6 +379,8 @@ impl Config {
                 *GLOBAL_CONFIG_FILES.lock().unwrap() = None;
                 *OVERRIDE_CONFIG_FILES.lock().unwrap() = None;
                 *SYSTEM_CONFIG_FILES.lock().unwrap() = None;
+                TASK_ENV_GLOBAL_CONFIG_FILES.lock().unwrap().clear();
+                TASK_ENV_SYSTEM_CONFIG_FILES.lock().unwrap().clear();
                 // Global-config membership follows symlinks, which may have
                 // been retargeted since the last load.
                 file::clear_desymlink_cache();

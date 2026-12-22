@@ -329,6 +329,9 @@ impl Task {
         if other.skip_if.is_some() {
             self.skip_if = other.skip_if;
         }
+        if other.mise_env.is_some() {
+            self.mise_env = other.mise_env;
+        }
         if other.confirm.is_some() {
             self.confirm = other.confirm;
         }
@@ -448,6 +451,7 @@ impl Task {
             retry: decl.retry,
             lock: decl.lock,
             skip_if: decl.skip_if,
+            mise_env: decl.mise_env,
             run: decl.run,
             run_windows_declared: decl.run_windows.is_some(),
             run_windows: decl.run_windows.unwrap_or_default(),

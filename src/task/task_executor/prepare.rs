@@ -87,7 +87,7 @@ impl TaskExecutor {
         let env_render_start = std::time::Instant::now();
         // extra_vars contains resolved vars from the task's config hierarchy.
         let (mut env, task_env, extra_vars, mut env_remove, env_keys) =
-            if let Some(task_cf) = task_cf {
+            if task_cf.is_some() || task.mise_env().is_some() {
                 self.context_builder
                     .resolve_task_env_with_config(config, task, task_cf, &toolset)
                     .await?
@@ -114,7 +114,11 @@ impl TaskExecutor {
                 "0".to_string(),
             );
         }
-        for (key, value) in crate::env::mise_env_for_child() {
+        let mise_env_vars = match task.environments() {
+            Some(envs) => envs.env_for_child(),
+            None => crate::env::mise_env_for_child(),
+        };
+        for (key, value) in mise_env_vars {
             Self::insert_env_excluded_from_nested_mise_diff(
                 &mut env,
                 &mut nested_mise_diff_exclude_keys,

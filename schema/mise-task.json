@@ -667,6 +667,10 @@
           "type": "string",
           "description": "shell command checked before the task runs; if it exits 0, the task is skipped and counts as successful"
         },
+        "mise_env": {
+          "type": "string",
+          "description": "environments whose config files give this task its env, vars and tools, as `mise -E` would"
+        },
         "deny_all": {
           "type": "boolean",
           "description": "block reads, writes, network, and env vars",

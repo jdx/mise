@@ -49,6 +49,7 @@ task templates that can be extended by tasks via extends.
 - `task_templates.<name>.lock.count` (`integer`): how many of the lock's slots the task holds while it runs; `task.lock_pools` sets how many slots the lock has, one unless it says more, and a count above that is lowered to it.
 - `task_templates.<name>.lock.if_pool` (`boolean`): take the lock only on a machine whose `task.lock_pools` declares this name, so a project can join a pool where one exists without serializing runs where none does; the default is to take it everywhere.
 - `task_templates.<name>.skip_if` (`string`): shell command checked before the task runs; if it exits 0, the task is skipped and counts as successful.
+- `task_templates.<name>.mise_env` (`string`): environments whose config files give this task its env, vars and tools, as `mise -E` would.
 - `task_templates.<name>.deny_all` (`boolean`): block reads, writes, network, and env vars. Default: `false`.
 - `task_templates.<name>.deny_read` (`boolean`): block filesystem reads. Default: `false`.
 - `task_templates.<name>.deny_write` (`boolean`): block all filesystem writes. Default: `false`.

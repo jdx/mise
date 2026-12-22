@@ -90,18 +90,19 @@ impl<'a> TaskToolInstaller<'a> {
             // environment, including file and monorepo tasks.
             // An imported workspace script loads its tools from its package, so the package's
             // idiomatic version files are installed too.
-            let config_root = task
-                .package_root
-                .clone()
-                .or_else(|| task.cf(config).map(|task_cf| task_cf.config_root()))
-                .or_else(|| task.config_root.clone());
+            // `mise_env` reads the hierarchy the task's environment is resolved from
+            let config_root = match task.mise_env() {
+                Some(_) => TaskContextBuilder::environment_dir(config, task),
+                None => task
+                    .package_root
+                    .clone()
+                    .or_else(|| task.cf(config).map(|task_cf| task_cf.config_root()))
+                    .or_else(|| task.config_root.clone()),
+            };
             if let Some(config_root) = config_root {
                 let config_root = canonicalize_path(&config_root);
-                if seen_config_roots.insert(config_root.clone()) {
-                    requests.extend(
-                        self.collect_tools_from_dir(&config_root, &task.name)
-                            .await?,
-                    );
+                if seen_config_roots.insert((config_root.clone(), task.mise_env())) {
+                    requests.extend(self.collect_tools_from_dir(&config_root, task).await?);
                 }
             }
         }
@@ -113,13 +114,10 @@ impl<'a> TaskToolInstaller<'a> {
     async fn collect_tools_from_dir(
         &self,
         dir: &Path,
-        task_name: &str,
+        task: &Task,
     ) -> Result<Vec<crate::toolset::ToolRequest>> {
-        let (config_paths, idiomatic_filenames) =
-            crate::config::load_config_hierarchy_from_dir(dir).await?;
-        let task_config_files =
-            crate::config::load_config_files_from_paths(&config_paths, &idiomatic_filenames)
-                .await?;
+        let task_name = &task.name;
+        let task_config_files = TaskContextBuilder::load_hierarchy(task, dir).await?;
 
         let mut tool_requests: Vec<crate::toolset::ToolRequest> = vec![];
         let mut seen_tools: std::collections::HashSet<String> = std::collections::HashSet::new();

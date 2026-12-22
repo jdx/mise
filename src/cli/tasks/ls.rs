@@ -559,6 +559,7 @@ impl TasksLs {
                 "cache": task.cache.clone().unwrap_or_default(),
                 "shell": task.shell,
                 "skip_if": task.skip_if,
+                "mise_env": task.mise_env,
                 "lock": task.lock,
                 "retry": task.retry,
                 "quiet": task.quiet,

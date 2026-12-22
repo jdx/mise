@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+
+# A task's `mise_env` gives its `run` and `skip_if` the env, vars and tools that
+# `mise -E <env>` would (https://github.com/jdx/mise/discussions/17293).
+
+mise plugin install tiny
+
+cat <<'TOML' >mise.toml
+[env]
+MODE = "base"
+BASE_ONLY = "base"
+
+[vars]
+who = "base-var"
+
+[tasks.dep]
+run = 'echo "dep mode=$MODE env=${MISE_ENV:-} tpl={{ vars.who }}"'
+
+[tasks.check]
+mise_env = "test"
+depends = ["dep"]
+run = [
+  'echo "run mode=$MODE base=$BASE_ONLY env=$MISE_ENV"',
+  'echo "tpl var={{ vars.who }} env={{ env.MODE }} mise_env={{ mise_env | join(sep=",") }}"',
+  'rtx-tiny',
+]
+
+[tasks.skipped]
+mise_env = "test"
+skip_if = 'test "$MODE" = test'
+run = 'echo should-not-run'
+
+[tasks.plain]
+run = 'echo "plain mode=$MODE tpl={{ vars.who }}"'
+TOML
+
+cat <<'TOML' >mise.test.toml
+[env]
+MODE = "test"
+
+[vars]
+who = "test-var"
+
+[tools]
+tiny = "2.0.1"
+TOML
+
+mkdir -p mise-tasks
+cat <<'EOS' >mise-tasks/script
+#!/usr/bin/env bash
+#MISE mise_env="test"
+echo "file mode=$MODE env=$MISE_ENV"
+EOS
+chmod +x mise-tasks/script
+
+assert_contains "mise run check 2>&1" "run mode=test base=base env=test"
+assert_contains "mise run check 2>&1" "tpl var=test-var env=test mise_env=test"
+assert_contains "mise run check 2>&1" "rtx-tiny: v2.0.1"
+# dependencies keep their own environment
+assert_contains "mise run check 2>&1" "dep mode=base env= tpl=base-var"
+assert_not_contains "mise run skipped 2>&1" "should-not-run"
+assert_contains "mise run script" "file mode=test env=test"
+assert_contains "mise run plain" "plain mode=base tpl=base-var"
+
+# `mise_env` replaces the invocation's environment
+cat <<'TOML' >mise.ci.toml
+[env]
+CI_ONLY = "ci"
+
+[vars]
+who = "ci-var"
+TOML
+cat <<'TOML' >>mise.toml
+
+[tasks.replaced]
+mise_env = "test"
+run = 'echo "ci=${CI_ONLY:-unset} env=$MISE_ENV who={{ vars.who }}"'
+TOML
+assert_contains "mise -E ci run replaced 2>&1" "ci=unset env=test who=test-var"
+assert_contains "mise -E ci run plain" "tpl=ci-var"
+assert_contains "mise tasks info check" "test"
+
+# global environment config files are selected too
+mkdir -p "$MISE_CONFIG_DIR"
+cat <<'TOML' >"$MISE_CONFIG_DIR/config.test.toml"
+[env]
+GLOBAL_TEST_ONLY = "global-test"
+TOML
+cat <<'TOML' >>mise.toml
+
+[tasks.global]
+mise_env = "test"
+run = 'echo "global=$GLOBAL_TEST_ONLY"'
+TOML
+assert_contains "mise run global" "global=global-test"

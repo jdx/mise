@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+
+# `mise_env` on a monorepo task reads the task's own hierarchy, lockfiles included.
+
+export MISE_EXPERIMENTAL=1
+export MISE_LOCKFILE=1
+
+mise plugin install tiny
+
+cat <<'TOML' >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["app"]
+TOML
+
+mkdir -p app
+cat <<'TOML' >app/mise.toml
+[env]
+MODE = "base"
+
+[tasks.check]
+mise_env = "test"
+run = ['echo "run mode=$MODE env=$MISE_ENV"', 'rtx-tiny']
+TOML
+cat <<'TOML' >app/mise.test.toml
+[env]
+MODE = "test"
+
+[tools]
+tiny = "2"
+TOML
+cat <<'TOML' >app/mise.test.lock
+[[tools.tiny]]
+version = "2.0.0"
+TOML
+
+assert_contains "mise run //app:check 2>&1" "run mode=test env=test"
+assert_contains "mise run //app:check 2>&1" "rtx-tiny: v2.0.0"

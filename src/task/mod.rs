@@ -330,6 +330,8 @@ pub struct Task {
     pub lock: Option<TaskLock>,
     /// A shell command checked before the task runs; exiting 0 skips the task.
     pub skip_if: Option<String>,
+    /// Environments whose config files give this task its env, vars and tools.
+    pub mise_env: Option<String>,
 
     // normal type
     pub run: Vec<RunEntry>,
@@ -698,6 +700,16 @@ impl Task {
             .or(self.remote_include.as_deref())
     }
 
+    /// `mise_env`, when it names something.
+    pub(crate) fn mise_env(&self) -> Option<&str> {
+        self.mise_env.as_deref().filter(|names| !names.is_empty())
+    }
+
+    /// The environments this task's `mise_env` selects in place of the invocation's.
+    pub(crate) fn environments(&self) -> Option<crate::env::TaskEnvironments> {
+        self.mise_env().map(crate::env::TaskEnvironments::new)
+    }
+
     /// Check if this task is a remote task (loaded from git:// or http:// URL)
     /// Remote tasks should not use monorepo config file context because they need
     /// access to tools from the full config hierarchy, not just the local config file
@@ -821,6 +833,7 @@ impl Default for Task {
             retry: None,
             lock: None,
             skip_if: None,
+            mise_env: None,
             remote_file_source: None,
             deny_all: false,
             deny_read: false,
