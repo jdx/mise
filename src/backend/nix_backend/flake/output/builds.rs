@@ -6,6 +6,8 @@ use super::retained::MARKER;
 use crate::backend::nix_backend::{gc, roots};
 use eyre::{Result, ensure};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -14,8 +16,10 @@ use std::time::{Duration, SystemTime};
 
 const GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
-/// Outputs removed per pass, so that a build never pauses for long.
+/// Trees deleted per pass, so that a build never pauses for long.
 const BATCH: usize = 8;
+/// Links followed before giving up, as the kernel does.
+const MAX_HOPS: usize = 40;
 const STAMP: &str = ".last-gc";
 const REMOVING: &str = ".removing-";
 
@@ -52,6 +56,11 @@ impl Records {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err.into()),
         }
+    }
+
+    fn remove(&self, id: &str) -> Result<()> {
+        fs::remove_file(self.dir.join(id))?;
+        gc::sync_dir(&self.dir)
     }
 
     // Replacing the file also marks the output as used now.
@@ -107,6 +116,11 @@ pub(in super::super) fn keep(prefix: &Path, link: Option<&Path>) -> Result<()> {
     };
     if let Some(link) = link {
         let link = std::path::absolute(link)?;
+        // The record cannot hold such a path, so stop tracking the output
+        // rather than refuse the link: it is then never removed.
+        if link.to_str().is_none() {
+            return records.remove(id);
+        }
         if !record.links.contains(&link) {
             record.links.push(link);
         }
@@ -168,13 +182,15 @@ fn collect(root: &Path, data: &Path, now: SystemTime) -> Result<usize> {
         };
         // Left behind by an interrupted removal.
         if name.starts_with(REMOVING) {
-            doomed.push(path);
+            if doomed.len() < BATCH {
+                doomed.push(path);
+            }
             continue;
         }
         let Some(id) = prefix_id(&path) else {
             continue;
         };
-        if removed == BATCH || !older(&path, now, GRACE)? {
+        if doomed.len() >= BATCH || !older(&path, now, GRACE)? {
             continue;
         }
         let Some(record) = records.read(id)? else {
@@ -221,27 +237,55 @@ fn same_build(prefix: &Path, record: &Record) -> Result<bool> {
     Ok(fs::read(prefix.join(MARKER)).is_ok_and(|bytes| bytes == record.logical.as_bytes()))
 }
 
-// A link that cannot be read may still be in use, so it counts.
+/// Whether following `link` passes through `prefix`, which covers relative and
+/// chained links, targets that are missing, and a link within the output that
+/// leads back out. A path that cannot be read may still be in use, so it counts.
 fn points_into(link: &Path, prefix: &Path) -> bool {
-    match fs::read_link(link) {
-        // A target can reach the prefix by name, or only once resolved, as a
-        // relative link or one through another link does.
-        Ok(target) => {
-            target.starts_with(prefix)
-                || match (link.canonicalize(), prefix.canonicalize()) {
-                    (Ok(target), Ok(prefix)) => target.starts_with(prefix),
-                    (Err(err), _) | (_, Err(err)) => !missing(&err),
-                }
+    let Ok(prefix) = prefix.canonicalize() else {
+        return true;
+    };
+    let mut pending = components(link);
+    let mut path = PathBuf::new();
+    let mut hops = 0;
+    while let Some(part) = pending.pop_front() {
+        if part == ".." {
+            path.pop();
+            continue;
         }
-        Err(err) => !missing(&err) && err.kind() != io::ErrorKind::InvalidInput,
+        // Pushing the root directory replaces the path.
+        path.push(&part);
+        if path.starts_with(&prefix) {
+            return true;
+        }
+        match fs::read_link(&path) {
+            Ok(target) => {
+                hops += 1;
+                if hops > MAX_HOPS {
+                    return true;
+                }
+                path.pop();
+                let mut next = components(&target);
+                next.append(&mut pending);
+                pending = next;
+            }
+            // Not a link, or nothing there: the name stands as written.
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::InvalidInput
+                        | io::ErrorKind::NotFound
+                        | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(_) => return true,
+        }
     }
+    false
 }
 
-fn missing(err: &io::Error) -> bool {
-    matches!(
-        err.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-    )
+fn components(path: &Path) -> VecDeque<OsString> {
+    path.components()
+        .map(|part| part.as_os_str().to_owned())
+        .collect()
 }
 
 /// Drop what would reuse `id`, before the prefix goes: a later build of the
@@ -399,6 +443,58 @@ mod tests {
         symlink(&other, &link)?;
         assert_eq!(fixture.collect_after(LATER * 2)?, 0);
         assert!(prefix.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn links_with_missing_targets_or_leading_back_out_keep_their_output() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let prefix = fixture.build()?;
+        let inside = Path::new("../root")
+            .join(prefix_id(&prefix).unwrap())
+            .join("r/pkg");
+        let link = fixture.data.join("result");
+        keep(&prefix, Some(&link))?;
+        symlink(&inside, &link)?;
+        assert_eq!(fixture.collect_after(LATER)?, 0);
+        fs::create_dir_all(prefix.join("r"))?;
+        symlink(&fixture.data, prefix.join("r/pkg"))?;
+        assert_eq!(fixture.collect_after(LATER * 2)?, 0);
+        assert!(prefix.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_link_the_record_cannot_hold_keeps_its_output() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let fixture = Fixture::new()?;
+        let prefix = fixture.build()?;
+        let name = std::ffi::OsStr::from_bytes(b"result-\xff");
+        keep(&prefix, Some(&fixture.data.join(name)))?;
+        assert_eq!(fixture.collect_after(LATER)?, 0);
+        assert!(prefix.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn leftovers_count_against_the_batch() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let prefix = fixture.build()?;
+        let records = fixture.root.join("runtime/builds");
+        for n in 0..BATCH + 1 {
+            fs::create_dir(records.join(format!("{REMOVING}{n}")))?;
+        }
+        let leftovers = || -> Result<usize> {
+            let mut count = 0;
+            for entry in fs::read_dir(&records)? {
+                let name = entry?.file_name();
+                count += usize::from(name.to_string_lossy().starts_with(REMOVING));
+            }
+            Ok(count)
+        };
+        fixture.collect_after(LATER)?;
+        // Whatever order the entries came in, only a batch was deleted.
+        assert_eq!(leftovers()? + usize::from(prefix.exists()), 2);
         Ok(())
     }
 
