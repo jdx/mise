@@ -191,17 +191,33 @@ const DISTRO_FAMILIES: [&str; 5] = ["alpine", "arch", "debian", "fedora", "suse"
 /// The family of a distro: the first of `ID` and the `ID_LIKE` entries that
 /// mise knows, so Ubuntu is `debian` and Rocky Linux is `fedora`.
 fn distro_family(release: &crate::platform::LinuxOsRelease) -> Option<&'static str> {
-    release
-        .ids()
-        .find_map(|id| DISTRO_FAMILIES.into_iter().find(|family| *family == id))
+    release.ids().find_map(|id| {
+        // Some derivatives name only their parent, such as `ID_LIKE=ubuntu`.
+        let id = match id {
+            "ubuntu" => "debian",
+            "centos" | "rhel" => "fedora",
+            "opensuse" => "suse",
+            id => id,
+        };
+        DISTRO_FAMILIES.into_iter().find(|family| *family == id)
+    })
 }
 
 /// Whether the filesystem at `root` is a WSL distribution. The kernel release
 /// alone is not enough: containers on Docker Desktop share the WSL kernel.
 fn is_wsl(root: &Path) -> bool {
     let exists = |path: &str| root.join(path).exists();
-    exists("run/WSL")
-        || exists("proc/sys/fs/binfmt_misc/WSLInterop")
+    // WSL creates this at runtime, so no image carries it. It outranks the
+    // container markers, which a distribution imported from one may keep.
+    if exists("run/WSL") {
+        return true;
+    }
+    // A privileged container can mount the kernel-wide binfmt_misc entries,
+    // and an image can carry wsl.conf.
+    if exists(".dockerenv") || exists("run/.containerenv") {
+        return false;
+    }
+    exists("proc/sys/fs/binfmt_misc/WSLInterop")
         || exists("proc/sys/fs/binfmt_misc/WSLInterop-late")
         // A distribution with interop turned off says so in wsl.conf.
         || (exists("etc/wsl.conf")
@@ -721,6 +737,11 @@ mod tests {
             Some("suse")
         );
         assert_eq!(family("ID=alpine"), Some("alpine"));
+        // only the parent is named
+        assert_eq!(family("ID=elementary\nID_LIKE=ubuntu"), Some("debian"));
+        assert_eq!(family("ID=x\nID_LIKE=rhel"), Some("fedora"));
+        assert_eq!(family("ID=x\nID_LIKE=centos"), Some("fedora"));
+        assert_eq!(family("ID=x\nID_LIKE=opensuse"), Some("suse"));
         // `ID` outranks `ID_LIKE`
         assert_eq!(family("ID=arch\nID_LIKE=debian"), Some("arch"));
         // names outside the list never become environments
@@ -751,6 +772,14 @@ mod tests {
         // a container on a WSL kernel
         assert!(!root(&[kernel]));
         assert!(!root(&[("etc/wsl.conf", "")]));
+        // containers that see the binfmt entry or carry wsl.conf
+        for marker in [".dockerenv", "run/.containerenv"] {
+            let marker = (marker, "");
+            assert!(!root(&[marker, ("proc/sys/fs/binfmt_misc/WSLInterop", "")]));
+            assert!(!root(&[marker, kernel, ("etc/wsl.conf", "")]));
+            // a distribution imported from a container image
+            assert!(root(&[marker, ("run/WSL/1_interop", "")]));
+        }
     }
 
     #[cfg(unix)]

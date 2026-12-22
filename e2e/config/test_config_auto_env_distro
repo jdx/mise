@@ -12,11 +12,13 @@ family=
 # shellcheck disable=SC1091,SC2046
 for id in $(. /etc/os-release && echo "${ID:-} ${ID_LIKE:-}"); do
   case "$id" in
-    alpine | arch | debian | fedora | suse)
-      family="$id"
-      break
-      ;;
+    alpine | arch | debian | fedora | suse) family="$id" ;;
+    ubuntu) family=debian ;;
+    centos | rhel) family=fedora ;;
+    opensuse) family=suse ;;
+    *) continue ;;
   esac
+  break
 done
 if [[ -z $family ]]; then
   echo "skipping: unknown distro family"
@@ -33,7 +35,7 @@ echo "env.DISTRO = \"$family\"
 env.AAA = \"$family\"" >"mise.$family.toml"
 echo 'env.AAA = "linux"' >mise.linux.toml
 
-assert "mise env --json | jq -r .DISTRO" "null"
+MISE_AUTO_ENV=false assert "mise env --json | jq -r .DISTRO" "null"
 # the rollout warning, which goes away once auto_env is on by default
 if [[ "$(mise version --json | jq -r .version | cut -d' ' -f1)" =~ ^(2026\.12\.|2027\.[1-5]\.) ]]; then
   assert_contains "mise env 2>&1" "mise.$family.toml"

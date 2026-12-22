@@ -228,12 +228,15 @@ Architectures use mise's names: `x86_64` becomes `x64` and `aarch64` becomes
 
 The distro family is the first of `ID` and the `ID_LIKE` entries in
 `/etc/os-release` that is in the table, so Ubuntu and Linux Mint are `debian`,
-Manjaro is `arch`, and Rocky Linux is `fedora`. A distro that names none of
+Manjaro is `arch`, and Rocky Linux is `fedora`. `ubuntu` counts as `debian`,
+`rhel` and `centos` as `fedora`, and `opensuse` as `suse`. A distro that names none of
 them, such as NixOS, gets no distro environment. There is at most one.
 
 WSL is detected from what WSL adds to a distribution (`/run/WSL` or the
 `WSLInterop` entry in `binfmt_misc`), so a container running on a WSL kernel,
-as with Docker Desktop, does not count.
+as with Docker Desktop, does not count. Without `/run/WSL`, a filesystem marked
+as a Docker or Podman container (`/.dockerenv` or `/run/.containerenv`) is never
+WSL.
 
 These names describe the machine mise runs on. For
 [remote bootstrap](/bootstrap/remote.html) mise on the target host detects
@@ -255,7 +258,8 @@ They affect only config file discovery and lockfile selection, so
 list only the environments you selected.
 
 As with any environment, tools declared in `mise.debian.toml` are locked in
-`mise.debian.lock`, which only Debian-family machines read and update. Tools in
+`mise.debian.lock`, which Debian-family machines select automatically (as does
+any machine where you select `debian` with `MISE_ENV` or `-E`). Tools in
 `mise.toml` stay in `mise.lock`, shared by every machine.
 
 ### Rollout
