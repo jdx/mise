@@ -4579,6 +4579,27 @@ env = "MISE_SYSTEM_PACKAGES_OSTREE"
 rust_type = "SystemPackagesOstree"
 type = "String"
 
+[system_packages.pacman_full_upgrade]
+default = false
+description = "Upgrade the whole system with `pacman -Syu` wherever `[bootstrap.packages]` would refresh the pacman databases."
+docs = """
+Arch does not support
+[partial upgrades](https://wiki.archlinux.org/title/System_maintenance#Partial_upgrades_are_unsupported):
+a package installed after `pacman -Sy` can need newer libraries than the ones
+on the system. With this setting, `pacman:` and `aur:` packages run
+`pacman -Syu --noconfirm` instead, on `apply --update`, on `upgrade`, and when
+the databases are missing:
+
+```toml
+[settings]
+system_packages.pacman_full_upgrade = true
+```
+
+See [Full system upgrades](/bootstrap/packages/pacman.html#full-upgrade).
+"""
+env = "MISE_SYSTEM_PACKAGES_PACMAN_FULL_UPGRADE"
+type = "Bool"
+
 [system_packages.pacman_keep_files]
 default = []
 description = "Files of package names that `bootstrap packages prune` keeps for `pacman` and `aur`."

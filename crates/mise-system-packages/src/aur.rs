@@ -31,6 +31,7 @@ impl AurManager {
 fn install_args(
     pkgs: &[PackageRequest],
     opts: &InstallOpts,
+    full_upgrade: bool,
     sudo_flags: Option<&str>,
 ) -> Vec<String> {
     let mut args = vec![
@@ -38,7 +39,10 @@ fn install_args(
         "--aur".to_string(),
         "--noconfirm".to_string(),
     ];
-    if opts.update {
+    // With a full upgrade, `pacman -Syu` has already synced the databases.
+    // yay passes `--refresh` on to the install of repository dependencies,
+    // which would sync them again.
+    if opts.update && !full_upgrade {
         args.push("--refresh".to_string());
     }
     // before `--`, which ends option parsing: what follows it is a package name
@@ -197,11 +201,18 @@ impl SystemPackageManager for AurManager {
         let helper = self
             .helper()
             .ok_or_else(|| eyre::eyre!(self.unavailable_reason()))?;
-        let args = install_args(pkgs, opts, mise_ui::sudo::helper_sudo_flags());
+        let full_upgrade = super::pacman::full_upgrade_enabled();
+        // Upgrade repository packages with pacman itself: a helper's `-Syu`
+        // would also upgrade AUR packages that are not configured.
+        let upgrade_first = full_upgrade && (opts.update || super::pacman::dbs_missing());
+        let args = install_args(pkgs, opts, full_upgrade, mise_ui::sudo::helper_sudo_flags());
         let command = std::iter::once(helper.to_string())
             .chain(args.iter().cloned())
             .collect::<Vec<_>>();
         if opts.dry_run {
+            if upgrade_first {
+                super::pacman::full_upgrade(opts)?;
+            }
             miseprintln!("{}", shell_words::join(command));
             return Ok(());
         }
@@ -210,9 +221,12 @@ impl SystemPackageManager for AurManager {
         }
         // the manual retry the check suggests must not carry the no-prompt sudo flags
         let manual = std::iter::once(helper.to_string())
-            .chain(install_args(pkgs, opts, None))
+            .chain(install_args(pkgs, opts, full_upgrade, None))
             .collect::<Vec<_>>();
         mise_ui::sudo::ensure_sudo_available(&shell_words::join(&manual))?;
+        if upgrade_first {
+            super::pacman::full_upgrade(opts)?;
+        }
         let mut runner = CmdLineRunner::new(helper);
         for arg in &args {
             runner = runner.arg(arg);
@@ -267,7 +281,7 @@ mod tests {
             req("google-chrome", None),
             req("visual-studio-code-bin", None),
         ];
-        let args = install_args(&pkgs, &InstallOpts::default(), None);
+        let args = install_args(&pkgs, &InstallOpts::default(), false, None);
         assert_eq!(
             args,
             vec![
@@ -284,7 +298,7 @@ mod tests {
     #[test]
     fn test_install_args_put_sudo_flags_before_the_separator() {
         let pkgs = vec![req("google-chrome", None)];
-        let args = install_args(&pkgs, &InstallOpts::default(), Some("-n"));
+        let args = install_args(&pkgs, &InstallOpts::default(), false, Some("-n"));
         assert_eq!(
             args,
             vec![
@@ -309,6 +323,7 @@ mod tests {
                 update: true,
                 ask: false,
             },
+            false,
             None,
         );
         assert_eq!(
@@ -322,6 +337,17 @@ mod tests {
                 "google-chrome"
             ]
         );
+    }
+
+    #[test]
+    fn test_install_args_full_upgrade_neither_refreshes_nor_upgrades() {
+        let pkgs = vec![req("google-chrome", None)];
+        let opts = InstallOpts {
+            update: true,
+            ..Default::default()
+        };
+        let args = install_args(&pkgs, &opts, true, None);
+        assert_eq!(args, ["-S", "--aur", "--noconfirm", "--", "google-chrome"]);
     }
 
     #[test]

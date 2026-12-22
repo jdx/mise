@@ -63,6 +63,13 @@ installed, and `apply` skips it with a warning. Use `"latest"`.
 | `apply --update`                | Adds `--refresh` to the helper command               |
 | Upgrade                         | `yay -S --aur --noconfirm --refresh -- <packages>`   |
 
+With
+[`system_packages.pacman_full_upgrade`](/configuration/settings.html#system_packages.pacman_full_upgrade),
+`apply --update` and `upgrade` run `sudo pacman -Syu --noconfirm` first, then
+the helper without `--refresh`. mise does not use the helper's own `-Syu`,
+because that also upgrades AUR packages you have not configured. See
+[full system upgrades](/bootstrap/packages/pacman.html#full-upgrade).
+
 `upgrade` rebuilds only the configured AUR packages that are installed, not
 every foreign package on the machine. The helper can still install
 dependencies while it builds them. A dry run prints the helper command; it does
