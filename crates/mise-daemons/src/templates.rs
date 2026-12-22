@@ -17,10 +17,13 @@ struct Template {
     name: String,
     /// The project that declares it; `None` for global config.
     root: Option<PathBuf>,
+    /// From a global override file, which beats every project's.
+    overrides: bool,
     table: toml::Table,
 }
 
-/// The templates of the loaded config files, lowest precedence first.
+/// The templates of the loaded config files. Those of one directory, and the global
+/// ones, are lowest precedence first.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Templates(Vec<Template>);
 
@@ -35,11 +38,13 @@ impl Templates {
         if host::safe_mode() && !global {
             return;
         }
+        let overrides = host::is_override_config(cf.get_path());
         let root = (!global).then(|| cf.project_root().unwrap_or_else(|| cf.config_root()));
         self.0
             .extend(templates.into_iter().map(|(name, table)| Template {
                 name,
                 root: root.clone(),
+                overrides,
                 table,
             }));
     }
@@ -79,12 +84,17 @@ impl Templates {
         {
             bail!("[daemons.{daemon}] sets {key}, so it cannot also set extends");
         }
-        let Some(template) = self.0.iter().rev().find(|t| {
+        // As config loading ranks them: global overrides, then the nearest directory,
+        // then global config. `max_by_key` keeps the last of equals.
+        let visible = self.0.iter().filter(|t| {
             t.name == extends
                 && t.root
                     .as_deref()
                     .is_none_or(|template_root| root.starts_with(template_root))
-        }) else {
+        });
+        let Some(template) =
+            visible.max_by_key(|t| (t.overrides, t.root.as_ref().map(|r| r.components().count())))
+        else {
             bail!(
                 "[daemons.{daemon}].extends names {extends:?}, but no [daemon_templates] entry of that name is declared in this project, a parent directory or global config"
             );
@@ -123,6 +133,7 @@ mod tests {
                 .map(|(root, source)| Template {
                     name: "base".into(),
                     root: root.map(PathBuf::from),
+                    overrides: false,
                     table: toml::from_str(source).unwrap(),
                 })
                 .collect(),
@@ -167,6 +178,21 @@ mod tests {
         assert_eq!(port("/work/app"), toml::Value::Integer(2));
         assert_eq!(port("/work/app/child"), toml::Value::Integer(3));
         assert_eq!(port("/elsewhere"), toml::Value::Integer(1));
+    }
+
+    #[test]
+    fn precedence_does_not_follow_the_order_files_were_added_in() {
+        let mut templates = templates(&[
+            (Some("/work/app"), "port = 1"),
+            (Some("/work"), "port = 2"),
+            (None, "port = 3"),
+        ]);
+        let port = |templates: &Templates| {
+            expand(templates, "extends = 'base'", "/work/app").unwrap()["port"].clone()
+        };
+        assert_eq!(port(&templates), toml::Value::Integer(1));
+        templates.0[2].overrides = true;
+        assert_eq!(port(&templates), toml::Value::Integer(3));
     }
 
     #[test]

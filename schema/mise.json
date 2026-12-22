@@ -13372,7 +13372,7 @@
                 "propertyNames": {
                   "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
                   "not": {
-                    "enum": ["port", "container", "runtime", "image"]
+                    "enum": ["port", "container", "runtime"]
                   }
                 }
               },
@@ -13509,7 +13509,7 @@
                 "propertyNames": {
                   "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
                   "not": {
-                    "enum": ["port", "container", "runtime", "image"]
+                    "enum": ["port", "container", "runtime"]
                   }
                 }
               },
@@ -13757,6 +13757,12 @@
                       "required": ["container"]
                     }
                   ]
+                },
+                "propertyNames": {
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+                  "not": {
+                    "enum": ["port", "container", "runtime", "image"]
+                  }
                 }
               },
               "volumes": {
@@ -13898,6 +13904,40 @@
                 "type": "string",
                 "description": "Service preset that supplies the daemon's command, port and data directory.",
                 "enum": ["cockroachdb", "nats", "postgres", "redis", "spicedb"]
+              },
+              "version": {
+                "type": "string",
+                "description": "Version request for the preset's tool."
+              },
+              "tool": {
+                "type": "string",
+                "description": "Tool to install the server from, in place of the preset's default."
+              },
+              "options": {
+                "type": "object",
+                "description": "Preset options, such as `database`."
+              },
+              "ports": {
+                "type": "object",
+                "description": "Named ports, merged with the template's by name.",
+                "additionalProperties": {
+                  "oneOf": [
+                    {
+                      "type": "integer",
+                      "maximum": 65535,
+                      "minimum": 1
+                    },
+                    {
+                      "type": "object"
+                    }
+                  ]
+                },
+                "propertyNames": {
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+                  "not": {
+                    "enum": ["port", "container", "runtime"]
+                  }
+                }
               },
               "image": {
                 "type": "string",

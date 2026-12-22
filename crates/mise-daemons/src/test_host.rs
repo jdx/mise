@@ -33,6 +33,7 @@ fn init() {
     mise_util::shells::set_implicit_inline_shell(|| true);
     host::register(Host {
         is_global_config: |path| path == global_config_path(),
+        is_override_config: |_| false,
         config_dir_is_ignored: |_, _| false,
         config_path_is_ignored: |_, _| false,
         config_paths_in_dir: |dir| {

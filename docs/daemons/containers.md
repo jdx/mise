@@ -130,6 +130,11 @@ proxy = false
 init = "{{ runtime }} image inspect {{ image }} >/dev/null 2>&1 || {{ runtime }} pull {{ image }} || { echo 'run docker login first'; exit 1; }"
 ```
 
+mise does not quote what it fills in. If `MISE_CONTAINER_RUNTIME` may be a path
+with spaces, quote the variable where `init` runs it, as in
+<code v-pre>"{{ runtime }}" pull {{ image }}</code>. On Windows it is already
+quoted.
+
 To share such a block between daemons, use a
 [daemon template](/daemons.html#daemon-templates).
 

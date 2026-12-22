@@ -65,7 +65,7 @@ const CONTAINER_KEYS: &[&str] = &[
 ];
 
 /// Names that would shadow a template variable a probe can use.
-const RESERVED_PORT_NAMES: &[&str] = &["port", "container", "runtime", "image"];
+const RESERVED_PORT_NAMES: &[&str] = &["port", "container", "runtime"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -240,6 +240,10 @@ pub fn take(name: &str, table: &mut toml::Table) -> Result<Option<Decl>> {
         };
         for (key, value) in declared {
             validate_port_name(name, key)?;
+            // Only a container has `{{ image }}`, which a port of that name would shadow.
+            if key == "image" {
+                bail!("[daemons.{name}].ports.image: a container's port cannot be named image");
+            }
             // `http` and `http_port` are exported as the same variable.
             let var = crate::presets::named_port_var("DAEMON", key);
             if let Some(other) = ports
@@ -947,76 +951,40 @@ static RUNTIME_VARIABLE: std::sync::LazyLock<regex::Regex> =
 
 /// Fill the same variables as [`render_probes`] into `init` steps, which are shell
 /// commands run before the container starts.
-pub fn render_init(steps: &mut [String], vars: &IndexMap<String, String>) {
+pub fn render_init(
+    name: &str,
+    steps: &mut [String],
+    vars: &IndexMap<String, String>,
+) -> Result<()> {
     for step in steps {
-        // On Unix `runtime` is a shell expansion, which needs quotes where the
-        // step has none, or a path with a space splits. On Windows it comes quoted.
-        if let Some(runtime) = vars.get("runtime").filter(|r| r.starts_with("${")) {
-            quote_unquoted_runtime(step, runtime);
-        }
+        check_shell_image(name, "init", step, vars)?;
         substitute_str(step, vars);
     }
+    Ok(())
 }
 
-/// Replace each `{{ runtime }}` outside quotes with `"<runtime>"`. One inside
-/// quotes is left for [`substitute_str`], since more quotes would end them.
-/// Quoting starts over inside `$(...)` and backticks, even within double quotes.
-fn quote_unquoted_runtime(step: &mut String, runtime: &str) {
-    let mut out = String::with_capacity(step.len());
-    let mut quote = None;
-    // What closes each open `(` or backtick, and the quote to return to then.
-    let mut open = Vec::new();
-    let mut word_start = true;
-    let mut rest = step.as_str();
-    while let Some(ch) = rest.chars().next() {
-        if quote.is_none()
-            && let Some(found) = RUNTIME_VARIABLE.find(rest).filter(|m| m.start() == 0)
-        {
-            out.push('"');
-            out.push_str(runtime);
-            out.push('"');
-            rest = &rest[found.end()..];
-            word_start = false;
-            continue;
-        }
-        let mut len = ch.len_utf8();
-        let mut opened = false;
-        match (quote, ch) {
-            (None | Some('"'), '\\') => {
-                len += rest[len..].chars().next().map_or(0, char::len_utf8);
-            }
-            (None | Some('"'), '$') if rest.starts_with("$(") => {
-                len += 1;
-                open.push((')', quote.take()));
-                opened = true;
-            }
-            (None, '(') => {
-                open.push((')', None));
-                opened = true;
-            }
-            (None, ')' | '`') if open.last().is_some_and(|(close, _)| *close == ch) => {
-                quote = open.pop().and_then(|(_, before)| before);
-            }
-            (None | Some('"'), '`') => {
-                open.push(('`', quote.take()));
-                opened = true;
-            }
-            (None, '\'' | '"') => quote = Some(ch),
-            (Some(current), _) if ch == current => quote = None,
-            // A comment, whose apostrophes open nothing.
-            (None, '#') if word_start => {
-                let backticks = open.last().is_some_and(|(close, _)| *close == '`');
-                len = rest
-                    .find(|c| c == '\n' || (backticks && c == '`'))
-                    .unwrap_or(rest.len());
-            }
-            _ => {}
-        }
-        word_start = opened || (quote.is_none() && (ch.is_whitespace() || ";&|".contains(ch)));
-        out.push_str(&rest[..len]);
-        rest = &rest[len..];
+static IMAGE_VARIABLE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"\{\{\s*image\s*\}\}").unwrap());
+
+/// `{{ image }}` is substituted into text a shell may read, so there the image must
+/// be nothing but the characters of an image reference.
+fn check_shell_image(
+    name: &str,
+    key: &str,
+    text: &str,
+    vars: &IndexMap<String, String>,
+) -> Result<()> {
+    if IMAGE_VARIABLE.is_match(text)
+        && let Some(image) = vars.get("image")
+        && !image
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-/:@".contains(c))
+    {
+        bail!(
+            "[daemons.{name}].{key}: {{{{ image }}}} cannot be used with image {image:?}, which has characters a shell would read as syntax"
+        );
     }
-    *step = out;
+    Ok(())
 }
 
 /// Fill in `{{ image }}`, `{{ container }}`, `{{ runtime }}`, `{{ port }}` and the
@@ -1032,6 +1000,14 @@ pub fn render_probes(
         let Some(command) = super::presets::probe_command(table, key) else {
             continue;
         };
+        let texts: Vec<&str> = match &*command {
+            toml::Value::String(text) => vec![text],
+            toml::Value::Array(items) => items.iter().filter_map(toml::Value::as_str).collect(),
+            _ => vec![],
+        };
+        for text in texts {
+            check_shell_image(name, key, text, vars)?;
+        }
         // `runtime` is a shell expression, and an argv probe runs without a shell:
         // only the script of `sh -c "..."` evaluates it, anywhere else it would reach
         // a program as a literal name.
@@ -1589,39 +1565,20 @@ mod tests {
         );
     }
     #[test]
-    fn runtime_in_init_is_quoted_only_outside_quotes() {
+    fn init_is_substituted_as_written_and_a_shell_image_is_checked() {
         let runtime = "${MISE_CONTAINER_RUNTIME:-docker}";
-        let vars = IndexMap::from([("runtime".to_string(), runtime.to_string())]);
-        let render = |step: &str| {
-            let mut steps = vec![step.to_string()];
-            render_init(&mut steps, &vars);
-            steps.remove(0)
-        };
-        assert_eq!(
-            render("{{ runtime }} ps && {{runtime}} ls"),
-            format!("\"{runtime}\" ps && \"{runtime}\" ls")
-        );
-        assert_eq!(render("\"{{ runtime }}\" ps"), format!("\"{runtime}\" ps"));
-        assert_eq!(
-            render("sh -c \"{{ runtime }} ps\""),
-            format!("sh -c \"{runtime} ps\"")
-        );
-        assert_eq!(
-            render("echo \\\" # don't\n{{ runtime }} ps"),
-            format!("echo \\\" # don't\n\"{runtime}\" ps")
-        );
-        // A command substitution is parsed afresh, then the outer quotes resume.
-        assert_eq!(
-            render("echo \"$({{ runtime }} ps) {{ runtime }}\""),
-            format!("echo \"$(\"{runtime}\" ps) {runtime}\"")
-        );
-        assert_eq!(
-            render("echo \"`{{ runtime }} ps # a`{{ runtime }}\""),
-            format!("echo \"`\"{runtime}\" ps # a`{runtime}\"")
-        );
-        assert_eq!(
-            render("echo \"$( (true); {{ runtime }} ps )\" '$({{ runtime }})'"),
-            format!("echo \"$( (true); \"{runtime}\" ps )\" '$({runtime})'")
-        );
+        let mut vars = IndexMap::from([("runtime".to_string(), runtime.to_string())]);
+        let mut steps = vec!["\"{{ runtime }}\" ps && {{runtime}} ls".to_string()];
+        render_init("db", &mut steps, &vars).unwrap();
+        assert_eq!(steps[0], format!("\"{runtime}\" ps && {runtime} ls"));
+
+        vars.insert("image".into(), "redis; rm -rf x".into());
+        let mut steps = vec!["docker pull {{ image }}".to_string()];
+        assert!(render_init("db", &mut steps, &vars).is_err());
+        let mut probe: toml::Table = toml::from_str("ready_cmd = 'x {{image}}'").unwrap();
+        assert!(render_probes("db", &mut probe, &vars).is_err());
+        vars.insert("image".into(), "ghcr.io/a/b_c:1.2@sha256:ab".into());
+        render_init("db", &mut steps, &vars).unwrap();
+        assert_eq!(steps[0], "docker pull ghcr.io/a/b_c:1.2@sha256:ab");
     }
 }

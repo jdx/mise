@@ -1153,7 +1153,7 @@ fn build(
             runtime_env,
             default_data_dir: state_dir(&root).join("data").join(name),
         })?;
-        container::render_init(&mut init, &built.template_vars);
+        container::render_init(name, &mut init, &built.template_vars)?;
         container::render_probes(name, &mut table, &built.template_vars)?;
         table.insert("run".into(), toml::Value::String(built.run));
         // pitchfork stops after 5s by default, in the middle of `<runtime> stop`.

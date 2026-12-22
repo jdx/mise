@@ -33,6 +33,8 @@ pub type ProviderFuture<'a, T> = LocalBoxFuture<'a, Result<T>>;
 pub struct Host {
     /// Whether the file is part of the global configuration.
     pub is_global_config: fn(&Path) -> bool,
+    /// Whether the file is a global override, which beats project config.
+    pub is_override_config: fn(&Path) -> bool,
     /// Whether ordinary config loading skips the directory / file.
     pub config_dir_is_ignored: fn(&Path, bool) -> bool,
     pub config_path_is_ignored: fn(&Path, bool) -> bool,
@@ -89,6 +91,10 @@ pub async fn provider_tool_paths(
 
 pub fn is_global_config(path: &Path) -> bool {
     (host_or_panic().is_global_config)(path)
+}
+
+pub fn is_override_config(path: &Path) -> bool {
+    (host_or_panic().is_override_config)(path)
 }
 
 pub fn config_dir_is_ignored(dir: &Path, include_ignored: bool) -> bool {

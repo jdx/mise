@@ -15,7 +15,7 @@ Project daemons: custom pitchfork commands or managed presets.
 - `daemons.<name>.port.auto` (`true`): Enable per-worktree port allocation.
 - `daemons.<name>.port.base` (`integer`): Port used by the primary checkout. Defaults to the preset's port; required for custom daemons.
 - `daemons.<name>.port.stride` (`integer`): Distance between consecutive worktree slots. Defaults to 1.
-- `daemons.<name>.ports` (`table`): More named ports, each exported as `<NAME>_<PORT>_PORT` and moved by the same worktree slot as `port`.; or Overrides for the preset's additional named ports.; or More published ports by name, each exported as `<NAME>_<PORT>_PORT`.
+- `daemons.<name>.ports` (`table`): More named ports, each exported as `<NAME>_<PORT>_PORT` and moved by the same worktree slot as `port`.; or Overrides for the preset's additional named ports.; or More published ports by name, each exported as `<NAME>_<PORT>_PORT`.; or Named ports, merged with the template's by name.
 - `daemons.<name>.ports.<key>` (`integer | table`): Port for this named port of the daemon: a fixed port, or an allocation that gives each linked git worktree its own.
 - `daemons.<name>.ports.<key>.auto` (`true`): Enable per-worktree allocation of this named port.; or Enable per-worktree port allocation, instead of a fixed host port.
 - `daemons.<name>.ports.<key>.base` (`integer`): Port used by the primary checkout.; or Port used by the primary checkout. Defaults to the preset's default for this port; independent of the daemon's own `port`.; or Host port used by the primary checkout. Defaults to the container port.

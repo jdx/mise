@@ -222,6 +222,20 @@ pub struct DaemonExtendsDecl {
     #[serde(default)]
     #[schemars(schema_with = "preset_names")]
     pub preset: Option<String>,
+    /// Version request for the preset's tool.
+    pub version: Option<String>,
+    /// Tool to install the server from, in place of the preset's default.
+    pub tool: Option<String>,
+    /// Preset options, such as `database`.
+    #[serde(default)]
+    #[schemars(schema_with = "any_table")]
+    pub options: Option<toml::Table>,
+    /// Named ports, merged with the template's by name.
+    #[schemars(extend("propertyNames" = {
+        "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+        "not": {"enum": ["port", "container", "runtime"]}
+    }))]
+    pub ports: Option<std::collections::BTreeMap<String, DaemonExtendsNamedPort>>,
     /// Container image the daemon runs with Docker, Podman or wslc.
     #[schemars(length(min = 1))]
     pub image: Option<String>,
@@ -262,6 +276,15 @@ pub struct DaemonExtendsDecl {
     pub main_checkout: Option<bool>,
 }
 
+// A named port of whichever kind of daemon the template makes.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(transform = crate::schema::one_of)]
+pub enum DaemonExtendsNamedPort {
+    Fixed(#[schemars(range(min = 1, max = 65535))] u16),
+    Table(#[schemars(schema_with = "any_table")] toml::Table),
+}
+
 // Extra keys are forwarded to pitchfork, so the table is open.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[schemars(extend(
@@ -289,7 +312,7 @@ pub struct DaemonCommandDecl {
     /// More named ports, each exported as `<NAME>_<PORT>_PORT` and moved by the same worktree slot as `port`.
     #[schemars(extend("propertyNames" = {
         "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
-        "not": {"enum": ["port", "container", "runtime", "image"]}
+        "not": {"enum": ["port", "container", "runtime"]}
     }))]
     pub ports: Option<std::collections::BTreeMap<String, DaemonCommandNamedPort>>,
     #[serde(default)]
@@ -334,7 +357,7 @@ pub struct DaemonTaskDecl {
     /// More named ports, each exported as `<NAME>_<PORT>_PORT` and moved by the same worktree slot as `port`.
     #[schemars(extend("propertyNames" = {
         "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
-        "not": {"enum": ["port", "container", "runtime", "image"]}
+        "not": {"enum": ["port", "container", "runtime"]}
     }))]
     pub ports: Option<std::collections::BTreeMap<String, DaemonCommandNamedPort>>,
     #[serde(default)]
@@ -482,6 +505,10 @@ pub struct DaemonContainerDecl {
     #[schemars(range(min = 1, max = 65535))]
     pub container_port: Option<u16>,
     /// More published ports by name, each exported as `<NAME>_<PORT>_PORT`.
+    #[schemars(extend("propertyNames" = {
+        "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+        "not": {"enum": ["port", "container", "runtime", "image"]}
+    }))]
     pub ports: Option<std::collections::BTreeMap<String, DaemonContainerPort>>,
     /// Volumes as `source:target[:options]`. A source starting with `.`, `/` or `~` is a path, relative to the project root, and is created when missing; anything else is a named volume.
     pub volumes: Option<Vec<String>>,
