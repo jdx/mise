@@ -50,7 +50,7 @@ pub(crate) struct DotfilesApply {
     #[usage(value_name = "TARGET")]
     targets: Vec<String>,
 
-    /// Replace files that conflict with whole-file dotfile entries, keeping each as `<target>.mise-bak`
+    /// Replace files that conflict with whole-file dotfile entries, keeping each as `<target>.mise-bak[.N]`
     #[usage(long, short)]
     force: bool,
 

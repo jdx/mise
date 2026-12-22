@@ -312,7 +312,8 @@ pub struct Walk {
     pub skipped: BTreeSet<usize>,
     /// Repositories found inside a tracked directory, skipped whole.
     pub nested: Vec<PathReason>,
-    /// Tagged cache directories found inside a tracked directory, skipped
+    /// Tagged cache directories and apply backups found inside a tracked
+    /// directory, skipped
     /// whole. Not reported as omissions on every save, but recorded with
     /// the checkpoint so a rollback never treats their files as deleted.
     pub caches: Vec<PathReason>,
@@ -1032,7 +1033,7 @@ impl TrackedSet {
             .collect();
         let mut omitted = walk.omitted.clone();
         omitted.extend(self.invalid.iter().cloned());
-        // **A skipped cache is not an absence.** Recorded so a rollback
+        // **A skipped cache or backup is not an absence.** Recorded so a rollback
         // to this checkpoint reads its files as omitted rather than
         // deleted, even after the tag is gone and the directory is
         // ordinary content.
@@ -1044,7 +1045,9 @@ impl TrackedSet {
                 .iter()
                 .filter(|cache| {
                     let path = file::replace_path(&cache.path);
-                    !self.local.iter().any(|local| path.starts_with(local))
+                    !self.local.iter().any(|local| {
+                        path.starts_with(local) || crate::apply_backup::is_backup_of(&path, local)
+                    })
                 })
                 .cloned(),
         );
@@ -1194,6 +1197,12 @@ fn walk_entry(
         // What `apply --force` set aside is not selected by any list. Its
         // name is no longer the one a credential or `exclude` rule knows.
         if is_apply_backup(entry, path) {
+            // recorded like a cache, so a rollback to this checkpoint does
+            // not take what it never held for deleted
+            walk.caches.push(PathReason {
+                path: display_path(path),
+                reason: DropReason::ApplyBackup.as_str().into(),
+            });
             if file_type.is_dir() {
                 walker.skip_current_dir();
             }
@@ -4030,6 +4039,15 @@ mod tests {
             vec![&root.join("server.conf")]
         );
         assert!(!set.would_retain(&root.join("server.key.mise-bak")).unwrap());
+        // the checkpoint says it left them out, so a rollback keeps them
+        let coverage = set.coverage(&set.walk().unwrap());
+        assert!(matches!(
+            crate::history::replay::classify_coverage(
+                &coverage,
+                &display_path(root.join("conf.mise-bak.1/value"))
+            ),
+            crate::history::replay::PathState::Omitted(_)
+        ));
         // tracked by its own name, it is the user's choice
         let mut set = TrackedSet::default();
         set.push(entry(&root.join("conf.mise-bak.1")));

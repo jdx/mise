@@ -23,6 +23,25 @@ pub(crate) fn is_backup_name(name: &str) -> bool {
         .is_some_and(|(stem, rest)| !stem.is_empty() && (rest.is_empty() || is_numbered(rest)))
 }
 
+/// Whether `path` is a backup of `original`, or lies inside one.
+pub(crate) fn is_backup_of(path: &Path, original: &Path) -> bool {
+    let (Some(dir), Some(name)) = (original.parent(), original.file_name()) else {
+        return false;
+    };
+    path.strip_prefix(dir)
+        .ok()
+        .and_then(|rest| rest.components().next())
+        .and_then(|first| {
+            first
+                .as_os_str()
+                .to_string_lossy()
+                .strip_prefix(&*name.to_string_lossy())
+                .and_then(|rest| rest.strip_prefix(SUFFIX))
+                .map(|rest| rest.is_empty() || is_numbered(rest))
+        })
+        .unwrap_or(false)
+}
+
 fn is_numbered(rest: &str) -> bool {
     rest.strip_prefix('.')
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
@@ -47,7 +66,7 @@ pub(crate) fn move_aside(path: &Path) -> Result<Option<PathBuf>> {
     if file::is_symlink_or_junction(path) {
         return Ok(None);
     }
-    let backup = move_to_free_name(path, metadata.is_file())
+    let backup = move_to_free_name(path, metadata.is_dir())
         .wrap_err_with(|| format!("cannot back up {}, so it is kept", display_path(path)))?;
     info!(
         "files: moved {} to {}",
@@ -57,7 +76,9 @@ pub(crate) fn move_aside(path: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(backup))
 }
 
-fn move_to_free_name(path: &Path, is_file: bool) -> Result<PathBuf> {
+/// Move `path` to the first free backup name, without ever replacing what
+/// another run, or an earlier apply, left under one.
+fn move_to_free_name(path: &Path, is_dir: bool) -> Result<PathBuf> {
     let Some(name) = path.file_name() else {
         bail!("{} has no file name", display_path(path));
     };
@@ -68,36 +89,45 @@ fn move_to_free_name(path: &Path, is_file: bool) -> Result<PathBuf> {
             backup_name.push(format!(".{n}"));
         }
         let backup = path.with_file_name(backup_name);
-        match std::fs::symlink_metadata(&backup) {
-            Ok(_) => continue,
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
+        if rename_into_free(path, &backup, is_dir)? {
+            return Ok(backup);
         }
-        // Windows renames: it will not delete the old name of a read-only file
-        if is_file && !cfg!(windows) {
-            // a hard link fails rather than replace a name taken since the check above
-            match std::fs::hard_link(path, &backup) {
-                Ok(()) => {
-                    if let Err(err) = std::fs::remove_file(path) {
-                        let _ = std::fs::remove_file(&backup);
-                        return Err(err.into());
-                    }
-                    return Ok(backup);
-                }
-                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-                // no hard links here (FAT, some network filesystems), or not
-                // allowed for a file another user owns: rename instead
-                Err(err) => debug!("files: cannot hard link {}: {err}", display_path(path)),
-            }
-        }
-        std::fs::rename(path, &backup)?;
-        return Ok(backup);
     }
     bail!(
         "{} backups of {} already exist; remove the ones you no longer need",
         MAX_BACKUPS,
         display_path(path)
     )
+}
+
+/// Rename `from` to `to` if nothing is there, and say whether it did.
+fn rename_into_free(from: &Path, to: &Path, is_dir: bool) -> Result<bool> {
+    match std::fs::symlink_metadata(to) {
+        Ok(_) => return Ok(false),
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    // a rename replaces a file, so claim the name first: creating it fails
+    // if another run got there since the check above
+    if !is_dir {
+        match std::fs::File::create_new(to) {
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => return Ok(false),
+            Err(err) => return Err(err.into()),
+        }
+        if let Err(err) = std::fs::rename(from, to) {
+            let _ = std::fs::remove_file(to);
+            return Err(err.into());
+        }
+        return Ok(true);
+    }
+    // a directory is never renamed over a file, or over a directory that
+    // holds anything, so there is no name to claim
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(true),
+        Err(_) if std::fs::symlink_metadata(to).is_ok() => Ok(false),
+        Err(err) => Err(err.into()),
+    }
 }
 
 #[cfg(test)]
