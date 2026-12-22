@@ -171,11 +171,19 @@ does, after asking (`--yes` skips the question).
 
 A `symlink` or `symlink-each` entry never replaces a real file or directory
 where a link should go, or a directory where a file should go. Apply stops
-and lists the conflicting paths; `mise dot apply --force` replaces them. A
-real file needs `--force` even when its contents and permissions match the
-source. To keep the file's content instead, [adopt it](#capturing-changes)
-with `mise dot add`. An existing symlink that points elsewhere is repointed
-without `--force`.
+and lists the conflicting paths; `mise dot apply --force` replaces them,
+after [keeping the old ones](#backups). A real file needs `--force` even when
+its contents and permissions match the source. To keep the file's content
+instead, [adopt it](#capturing-changes) with `mise dot add`.
+
+An existing symlink that points elsewhere is repointed without `--force`. The
+`--dry-run` output and the confirmation list show where it points now, which
+may be a directory outside `dotfiles.root` that another tool manages:
+
+```text
+ln -sf ~/.dotfiles/zshrc ~/.zshrc
+  ~/.zshrc currently links to ~/other-dotfiles/zshrc
+```
 
 A `copy`, `template`, or inline `content` entry overwrites the target's
 content without `--force`, and replaces a symlink at the target with a file.
@@ -199,6 +207,50 @@ pass `--yes` to replace the content. Copies that already match the source, and
 tracked files, apply without asking.
 
 [Edit entries](/dotfiles/edits.html#conflicts) apply without `--force`.
+
+### Backups {#backups}
+
+Before `--force` (or `--force-dotfiles`) replaces a real file or directory
+with a link, a directory with a file, or a file with a directory, it moves the
+old one into mise's state directory. It does the same before it removes a file
+of yours because a `remove_empty` template renders empty. Each backup keeps the
+full path it came from:
+
+```text
+~/.local/state/mise/dotfiles-backups/20261222-101500/home/me/.zshrc
+~/.local/state/mise/dotfiles-backups/<time>/<full path>
+```
+
+On Windows the drive letter is the first directory, as in
+`<time>\C\Users\me\.zshrc`. `<time>` is local, and gets `-2`, `-3`, and so
+on when needed, so no backup is ever overwritten. Apply prints where each one
+went, and `--dry-run` and the confirmation list what would move, with `<time>`
+not yet filled in. `MISE_STATE_DIR` moves the state directory.
+
+The `dotfiles-backups` directory is readable only by you. On the same
+filesystem a backup is the original itself, renamed, so it keeps its
+permissions. From another filesystem it is copied with its modes, owner, times,
+links and extended attributes, and the original is removed only after the copy
+is complete. A Windows copy from another drive takes the backup directory's
+ACL, and macOS does not copy the ACL of a directory. If a backup cannot be
+made, apply stops and keeps the original. That includes replacing a directory
+that holds the state directory. An apply killed during a copy between filesystems can leave the
+original as `<target>.mise-moving-<number>`; rename it back.
+
+To put one back, first remove the entry from `[dotfiles]` so a later apply does
+not replace it again, then:
+
+```sh
+rm ~/.zshrc # the link mise made
+mv ~/.local/state/mise/dotfiles-backups/20261222-101500/home/me/.zshrc ~/.zshrc
+```
+
+mise never deletes backups, so remove the ones you no longer need.
+[History](/dotfiles/history.html) does not save the state directory.
+
+A file that a `copy`, `template`, or inline `content` entry overwrites is not
+backed up, and neither is anything `mise dot unapply --force` or
+`--prune --force` removes.
 
 ## Create a file only if it is missing {#create-if-missing}
 
@@ -875,9 +927,9 @@ and a copy does not follow its source. Once the source changes, the copy is a
 regular file where a link belongs, and `mise dot apply` refuses to overwrite
 it without `--force`, as it does any file in the way of a link: you or an
 application may have edited the copy. Refresh the copies of one entry with
-`mise dot apply --force <target>`, use `mode = "copy"` for files that apply
-should always overwrite, or turn on `dotfiles.windows_symlinks` (below) so the
-targets follow the source. `mise dot status` accepts either form on disk.
+`mise dot apply --force <target>` (the old copies are [kept](#backups)), use
+`mode = "copy"` for files that apply should always overwrite, or turn on
+`dotfiles.windows_symlinks` (below) so the targets follow the source. `mise dot status` accepts either form on disk.
 `relative` and `permissions` are ignored on Windows.
 
 Set [`dotfiles.windows_symlinks`](/configuration/settings.html#dotfiles.windows_symlinks)

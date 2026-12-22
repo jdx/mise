@@ -43,7 +43,7 @@ copying a token to them. See <https://mise.jdx.dev/bootstrap/github-relay.html>.
 - **`--copy-links`** — Copy the targets of every symbolic link in the source instead of the links
 - **`--exclude <PATTERN>`** — Another pattern to leave out of the archive; repeat for more
 - **`--fail-fast`** — Stop after the first failed target (the same as `--max-failures 1`)
-- **`--force-dotfiles`** — Overwrite files on each target that conflict with whole-file dotfile entries
+- **`--force-dotfiles`** — Replace files on each target that conflict with whole-file dotfile entries, keeping backups if their mise makes them
 - **`--force-restart`** — Skip `restart_when` checks on each target: restart services that need it without waiting
 - **`--host <[USER@]HOST>`** — SSH destination that is not in the inventory (`[user@]host`); repeat for more
 - **`-i --identity-file <PATH>`** — SSH identity file, overriding the inventory and SSH config

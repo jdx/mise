@@ -212,7 +212,7 @@ These flags change what the selected parts do:
 | `--update`         | Fast-forward a [global config checkout](/bootstrap/from-repository.html), refresh package metadata, and update [declared repositories](/bootstrap/repos.html) |
 | `--upgrade`        | Also upgrade installed packages and tools, within package pins and tool version ranges, as `mise bootstrap packages upgrade` and `mise upgrade` do            |
 | `--self-update`    | Run `mise self-update` first, then run the bootstrap with the new version; if the update fails, nothing is applied                                            |
-| `--force-dotfiles` | Replace existing files that conflict with whole-file `[dotfiles]` entries instead of stopping                                                                 |
+| `--force-dotfiles` | Replace existing files that conflict with whole-file `[dotfiles]` entries, keeping [backups](/dotfiles/managed.html#backups)                                  |
 | `--prune-dotfiles` | Remove files that dotfile groups deployed and no active entry deploys now, like `mise dot apply --prune`                                                      |
 | `--skip-dirty`     | Skip `[bootstrap.repos]` checkouts with local changes instead of failing                                                                                      |
 | `--prompt-secrets` | Prompt for [secret inputs](/bootstrap/secrets.html) missing from the environment                                                                              |

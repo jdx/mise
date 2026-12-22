@@ -725,7 +725,7 @@ Hooks and the `bootstrap` task are printed instead of run.
     }
     flag "-y --yes" help="Skip confirmation prompts"
     flag --skip-dirty help="Skip configured repositories with local changes instead of failing"
-    flag --force-dotfiles help="Overwrite existing files that conflict with whole-file dotfile entries"
+    flag --force-dotfiles help="Replace files that conflict with whole-file dotfile entries, keeping backups in the state directory"
     flag --force-restart help="Skip `restart_when` checks: restart services that need it without waiting" {
         long_help #"""
 Skip `restart_when` checks: restart services that need it without waiting
@@ -1069,7 +1069,7 @@ The `pre-dotfiles` and `post-dotfiles` bootstrap hooks run before and after the 
 
 With `--prune`, also removes files that dotfile groups deployed but no active entry deploys now: files of a group that is no longer selected or declared, and files a group stopped deploying because of a new `exclude` or a deleted source.
 """#
-            flag "-f --force" help="Overwrite existing files that conflict with whole-file dotfile entries"
+            flag "-f --force" help="Replace files that conflict with whole-file dotfile entries, keeping backups in the state directory"
             flag "-n --dry-run" help="Print the actions that would run without writing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
             flag --prune help="Also remove files that dotfile groups deployed but no active entry deploys now"
@@ -2528,7 +2528,7 @@ mise checks each target's sudo first. For a target whose sudo needs a password, 
             arg <PATTERN>
         }
         flag --fail-fast help="Stop after the first failed target (the same as `--max-failures 1`)" conflicts=--max-failures
-        flag --force-dotfiles help="Overwrite files on each target that conflict with whole-file dotfile entries"
+        flag --force-dotfiles help="Replace files on each target that conflict with whole-file dotfile entries, keeping backups if their mise makes them"
         flag --force-restart help="Skip `restart_when` checks on each target: restart services that need it without waiting"
         flag --host help="SSH destination that is not in the inventory (`[user@]host`); repeat for more" var=#true {
             arg "<[USER@]HOST>"
@@ -3863,7 +3863,7 @@ The `pre-dotfiles` and `post-dotfiles` bootstrap hooks run before and after the 
 
 With `--prune`, also removes files that dotfile groups deployed but no active entry deploys now: files of a group that is no longer selected or declared, and files a group stopped deploying because of a new `exclude` or a deleted source.
 """#
-        flag "-f --force" help="Overwrite existing files that conflict with whole-file dotfile entries"
+        flag "-f --force" help="Replace files that conflict with whole-file dotfile entries, keeping backups in the state directory"
         flag "-n --dry-run" help="Print the actions that would run without writing anything"
         flag "-y --yes" help="Skip the confirmation prompt"
         flag --prune help="Also remove files that dotfile groups deployed but no active entry deploys now"
