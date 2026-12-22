@@ -836,8 +836,9 @@ pub async fn root_loads_without_trust(root: &Path, paths: &[PathBuf]) -> bool {
     for path in paths {
         let trust_root = config_trust_root(path);
         if trust_root != root {
-            // a config above can name task directories that load here
-            if root.starts_with(&trust_root) && may_set_task_config(path) {
+            // Another config can name task directories that load here, from a trust root
+            // that need not contain this one, such as a parent's `.config/mise`.
+            if may_set_task_config(path) {
                 return false;
             }
             continue;

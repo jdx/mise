@@ -37,6 +37,9 @@ mkdir -p parent/child
 printf '[task_config]\nincludes = ["ci-tasks"]\n' >parent/mise.toml
 cp plain/mise.toml parent/child/mise.toml
 assert_not_contains "mise -C parent/child trust --show" "not needed"
+mkdir -p parent/.config/mise
+mv parent/mise.toml parent/.config/mise/mise.toml
+assert_not_contains "mise -C parent/child trust --show" "child: untrusted (trust not needed)"
 
 # an enabled idiomatic file can need trust where the configs do not
 mkdir -p idiomatic
