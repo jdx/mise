@@ -1713,6 +1713,7 @@ pub async fn prunable_tools_with_sources(
     });
 
     keep_nodes_of_kept(&installed, &mut to_delete, &mut needed)?;
+    keep_released_env_pythons(&mut to_delete, &mut needed)?;
 
     Ok(PrunableTools {
         to_delete: to_delete.into_values().collect(),
@@ -1751,6 +1752,50 @@ fn keep_nodes_of_kept(
         !kept_nodes.contains_key(key) && !kept_nodes.contains_key(&needed_key(tv))
     });
     for (key, sources) in kept_nodes {
+        needed.entry(key).or_default().extend(sources);
+    }
+    Ok(())
+}
+
+/// Marks a `needed` entry that names, in place of a version, the directory of a
+/// replaced environment whose Python was not kept. No tool has this name.
+const RELEASED_ENV: &str = "released-env:";
+
+/// A replaced environment can still survive prune: a lockfile or another config
+/// keeps it, `prune.exclude` or a running process spares it, or only other tools
+/// were named. Keep the Python it runs on then.
+fn keep_released_env_pythons(
+    to_delete: &mut PruneCandidates,
+    needed: &mut NeededVersions,
+) -> Result<()> {
+    let deleting = to_delete
+        .keys()
+        .map(|(_, path)| path.clone())
+        .collect::<HashSet<_>>();
+    let python_ba = BackendArg::from("python");
+    let system_installs = Settings::get().system_installs_dir().to_path_buf();
+    let python_roots = [
+        python_ba.installs_path().to_path_buf(),
+        system_installs.join(python_ba.tool_dir_name()),
+    ];
+    let mut kept = NeededVersions::new();
+    for (short, dir) in needed.keys() {
+        let dir = PathBuf::from(dir);
+        if short != RELEASED_ENV || deleting.contains(&dir) {
+            continue;
+        }
+        if let ReceiptRuntime::Python(key)
+        | ReceiptRuntime::Other {
+            installed: Some(key),
+            ..
+        } = receipt_python_key(&dir, &python_ba, &python_roots)?
+        {
+            kept.entry(key).or_default().insert(dir);
+        }
+    }
+    to_delete
+        .retain(|(key, _), (_, tv)| !kept.contains_key(key) && !kept.contains_key(&needed_key(tv)));
+    for (key, sources) in kept {
         needed.entry(key).or_default().extend(sources);
     }
     Ok(())
@@ -1964,8 +2009,15 @@ fn keep_uv_python_variants(
         );
         variant_dirs.sort();
         variant_dirs.dedup();
-        variant_dirs.retain(|dir| !replaced(dir));
         for dir in variant_dirs {
+            if replaced(&dir) {
+                // Its Python is kept only if prune keeps it after all.
+                needed
+                    .entry((RELEASED_ENV.to_string(), dir.to_string_lossy().into_owned()))
+                    .or_default()
+                    .insert(source.to_path_buf());
+                continue;
+            }
             match receipt_python_key(&dir, &python_ba, &python_roots)? {
                 ReceiptRuntime::Python(key) => {
                     needed.entry(key).or_default().insert(source.to_path_buf());

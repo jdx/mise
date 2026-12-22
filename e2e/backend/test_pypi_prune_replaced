@@ -32,6 +32,8 @@ mise install
 assert "echo $(envs)" "2"
 assert_contains "mise prune --dry-run 2>&1" "cowsay@6.1~uv~"
 assert_contains "mise prune --dry-run 2>&1" "python@3.13"
+# The old environment is not up for removal here, so neither is its Python.
+assert_not_contains "mise prune --dry-run python 2>&1" "python@3.13"
 mise prune --yes
 assert "echo $(envs)" "1"
 assert_contains "mise x -- cowsay -t moo" "moo"
