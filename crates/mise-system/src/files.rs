@@ -5750,6 +5750,7 @@ fn confirmation_lines(req: &FileRequest, rendered: Option<&str>) -> Result<Vec<S
         };
         lines.push(format!("{verb} {}{note}", tgt.display_user()));
     }
+    lines.extend(backup_lines(req, rendered));
     Ok(lines)
 }
 
@@ -12031,6 +12032,10 @@ source = "oldrc""#,
         file::write(&blocked, "file")?;
         let root = confirmation_lines(&link_req(&src, &blocked, FileMode::Copy), None)?;
         assert!(root[0].starts_with("replace ") && root[0].ends_with("with a directory"));
+        assert!(
+            root.last().unwrap().contains(" would be moved to "),
+            "{root:?}"
+        );
         #[cfg(unix)]
         assert!(lines[2].starts_with("replace symlink ") && lines[2].ends_with("link"));
         #[cfg(unix)]

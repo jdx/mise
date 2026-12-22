@@ -246,7 +246,13 @@ fn copy_link(from: &Path, to: &Path) -> Result<()> {
     use std::os::windows::fs::{FileTypeExt, symlink_dir, symlink_file};
 
     let dest = std::fs::read_link(from)?;
-    if !std::fs::symlink_metadata(from)?
+    if junction::get_target(from).is_ok() {
+        // a volume mount point has no path a new junction could be given
+        if !dest.is_absolute() {
+            bail!("cannot copy the junction {}", display_path(from));
+        }
+        file::make_symlink(&dest, to)?;
+    } else if !std::fs::symlink_metadata(from)?
         .file_type()
         .is_symlink_dir()
     {
@@ -311,10 +317,55 @@ fn copy_metadata(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A file copy on Windows keeps its attributes and times. What it does not
-/// keep is an explicit ACL: the copy takes the backup directory's.
+/// Give `to` the attributes and times of `from`, neither following a link.
+/// An explicit ACL is not kept: the copy takes the backup directory's.
 #[cfg(windows)]
-fn copy_metadata(_from: &Path, _to: &Path) -> Result<()> {
+fn copy_metadata(from: &Path, to: &Path) -> Result<()> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY,
+        FILE_ATTRIBUTE_SYSTEM, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
+        SetFileInformationByHandle,
+    };
+
+    let source = std::fs::symlink_metadata(from)?;
+    let settable = FILE_ATTRIBUTE_READONLY
+        | FILE_ATTRIBUTE_HIDDEN
+        | FILE_ATTRIBUTE_SYSTEM
+        | FILE_ATTRIBUTE_ARCHIVE
+        | FILE_ATTRIBUTE_OFFLINE
+        | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+    let info = FILE_BASIC_INFO {
+        CreationTime: source.creation_time() as i64,
+        LastAccessTime: source.last_access_time() as i64,
+        LastWriteTime: source.last_write_time() as i64,
+        ChangeTime: 0,
+        // zero would leave them as they are
+        FileAttributes: match source.file_attributes() & settable {
+            0 => FILE_ATTRIBUTE_NORMAL,
+            attributes => attributes,
+        },
+    };
+    let dest = std::fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(to)?;
+    // SAFETY: the handle is open and `info` is the structure this class takes.
+    let set = unsafe {
+        SetFileInformationByHandle(
+            dest.as_raw_handle(),
+            FileBasicInfo,
+            std::ptr::from_ref(&info).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if set == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
     Ok(())
 }
 
@@ -409,6 +460,36 @@ mod tests {
         // a directory cannot be moved into itself
         assert!(move_into(&target.join("backups"), &target, true).is_err());
         assert!(target.is_dir());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_keeps_junctions_and_directory_metadata() -> Result<()> {
+        use std::os::windows::fs::MetadataExt;
+
+        let dir = tempfile::tempdir()?;
+        let from = dir.path().join("from");
+        file::create_dir_all(from.join("sub"))?;
+        file::write(from.join("sub/inner"), "inner")?;
+        // walking this would never end
+        junction::create(&from, from.join("sub/loop"))?;
+        let attrib = std::process::Command::new("attrib")
+            .args(["+h", "+r"])
+            .arg(from.join("sub"))
+            .status()?;
+        assert!(attrib.success());
+        let before = from.join("sub").metadata()?;
+
+        let to = dir.path().join("to");
+        copy_across(&from, &to)?;
+        assert!(from.symlink_metadata().is_err());
+        assert_eq!(file::read_to_string(to.join("sub/inner"))?, "inner");
+        assert_eq!(junction::get_target(to.join("sub/loop"))?, from);
+        let after = to.join("sub").metadata()?;
+        assert_eq!(after.file_attributes(), before.file_attributes());
+        assert_eq!(after.creation_time(), before.creation_time());
+        assert_eq!(after.last_write_time(), before.last_write_time());
         Ok(())
     }
 
