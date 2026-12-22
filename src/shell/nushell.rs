@@ -84,12 +84,22 @@ impl Shell for Nushell {
         // every Nushell: before 0.118 it turns `001` into an integer unless given `--no-infer`,
         // and from 0.118 that flag warns as soon as the module is parsed. `parse` yields strings
         // everywhere. `collect` keeps it from reading command output a line at a time, which would
-        // split a quoted value, and that output arrives without its final newline.
+        // split a quoted value, and that output arrives without its final newline. A `shell = "nu"`
+        // hook prints its script among the records. The module cannot run it, so it says so.
         out.push_str(&formatdoc! {r#"
           def "parse vars" [] {{
-            $in
-            | collect
-            | parse --regex '(?<op>set|hide),(?<name>"[^"]*(?:""[^"]*)*"|[^,\r\n]*),(?<value>"[^"]*(?:""[^"]*)*"|[^,\r\n]*)(?:\r?\n|$)'
+            let lines = (
+              $in
+              | collect
+              | parse --regex '(?m)^(?:(?<op>set|hide),(?<name>"[^"]*(?:""[^"]*)*"|[^,\r\n]*),(?<value>"[^"]*(?:""[^"]*)*"|[^,\r\n]*)(?:\r?\n|\z)|(?<other>.*)(?:\r?\n|\z))'
+            )
+            let skipped = ($lines | where {{|l| ($l.op | is-empty) and ($l.other | is-not-empty) }} | get other)
+            if ($skipped | is-not-empty) {{
+              print -e $"mise: skipped output that is not an environment change:\n($skipped | str join (char newline))"
+            }}
+            $lines
+            | where {{|l| $l.op | is-not-empty }}
+            | select op name value
             | update name {{|r| unquote-field $r.name }}
             | update value {{|r| unquote-field $r.value }}
           }}

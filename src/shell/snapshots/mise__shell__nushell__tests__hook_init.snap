@@ -3,9 +3,18 @@ source: src/shell/nushell.rs
 expression: nushell.activate(opts)
 ---
 def "parse vars" [] {
-  $in
-  | collect
-  | parse --regex '(?<op>set|hide),(?<name>"[^"]*(?:""[^"]*)*"|[^,\r\n]*),(?<value>"[^"]*(?:""[^"]*)*"|[^,\r\n]*)(?:\r?\n|$)'
+  let lines = (
+    $in
+    | collect
+    | parse --regex '(?m)^(?:(?<op>set|hide),(?<name>"[^"]*(?:""[^"]*)*"|[^,\r\n]*),(?<value>"[^"]*(?:""[^"]*)*"|[^,\r\n]*)(?:\r?\n|\z)|(?<other>.*)(?:\r?\n|\z))'
+  )
+  let skipped = ($lines | where {|l| ($l.op | is-empty) and ($l.other | is-not-empty) } | get other)
+  if ($skipped | is-not-empty) {
+    print -e $"mise: skipped output that is not an environment change:\n($skipped | str join (char newline))"
+  }
+  $lines
+  | where {|l| $l.op | is-not-empty }
+  | select op name value
   | update name {|r| unquote-field $r.name }
   | update value {|r| unquote-field $r.value }
 }
