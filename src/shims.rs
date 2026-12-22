@@ -468,7 +468,8 @@ fn stale_windows_shim_variants(desired: &BTreeSet<String>) -> impl Iterator<Item
 #[cfg(windows)]
 fn remove_stale_windows_shim_variants(shims_dir: &Path, desired: &BTreeSet<String>) -> Result<()> {
     for variant in stale_windows_shim_variants(desired) {
-        remove_shim_with_rename_fallback(&shims_dir.join(variant))?;
+        // A held variant must not fail the `mise x`, task or shim that got here.
+        remove_wrapper_unless_locked(&shims_dir.join(variant))?;
     }
     Ok(())
 }
@@ -3205,6 +3206,23 @@ mod tests {
         drop(held);
         assert!(remove_wrapper_unless_locked(&wrapper).unwrap());
         assert!(!wrapper.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_stale_wrapper_variant_does_not_fail_bootstrap() {
+        let temp = tempfile::tempdir().unwrap();
+        let locked = temp.path().join("foo");
+        let free = temp.path().join("foo.cmd");
+        std::fs::write(&locked, "old").unwrap();
+        std::fs::write(&free, "old").unwrap();
+        let _held = hold(&locked);
+        let desired = BTreeSet::from(["foo.exe".to_string()]);
+
+        remove_stale_windows_shim_variants(temp.path(), &desired).unwrap();
+
+        assert!(locked.exists());
+        assert!(!free.exists());
     }
 
     #[test]
