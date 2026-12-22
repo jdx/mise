@@ -45,6 +45,7 @@ Project daemons: custom pitchfork commands or managed presets.
 - `daemons.<name>.name` (`string`): Daemon name inside the referenced project, when it differs from this key.
 - `daemons.<name>.provider` (`string`): Name of a globally defined shared server provider.
 - `daemons.<name>.resource` (`string`): Database or NATS account shared by consumers choosing this name. Omit for a checkout-specific resource.
+- `daemons.<name>.extends` (`string`): Name of the `[daemon_templates]` entry to inherit. Keys set here replace the template's; `env`, `ports` and `options` are merged by key.
 
 ## Examples
 

@@ -194,6 +194,22 @@ pub enum DaemonDecl {
     Container(Box<DaemonContainerDecl>),
     Project(DaemonProjectDecl),
     Provider(DaemonProviderRefDecl),
+    Extends(DaemonExtendsDecl),
+}
+
+/// A daemon that inherits the keys of a `[daemon_templates]` entry.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[schemars(extend(
+    "additionalProperties" = true,
+    "not" = {"anyOf": [
+        {"required": ["project"]},
+        {"required": ["provider"]},
+        {"required": ["resource"]}
+    ]}
+))]
+pub struct DaemonExtendsDecl {
+    /// Name of the `[daemon_templates]` entry to inherit. Keys set here replace the template's; `env`, `ports` and `options` are merged by key.
+    pub extends: String,
 }
 
 // Extra keys are forwarded to pitchfork, so the table is open.
@@ -201,6 +217,7 @@ pub enum DaemonDecl {
 #[schemars(extend(
     "additionalProperties" = true,
     "not" = {"anyOf": [
+        {"required": ["extends"]},
         {"required": ["preset"]},
         {"required": ["project"]},
         {"required": ["task"]},
@@ -222,7 +239,7 @@ pub struct DaemonCommandDecl {
     /// More named ports, each exported as `<NAME>_<PORT>_PORT` and moved by the same worktree slot as `port`.
     #[schemars(extend("propertyNames" = {
         "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
-        "not": {"enum": ["port", "container", "runtime"]}
+        "not": {"enum": ["port", "container", "runtime", "image"]}
     }))]
     pub ports: Option<std::collections::BTreeMap<String, DaemonCommandNamedPort>>,
     #[serde(default)]
@@ -244,6 +261,7 @@ pub struct DaemonCommandDecl {
 #[schemars(extend(
     "additionalProperties" = true,
     "not" = {"anyOf": [
+        {"required": ["extends"]},
         {"required": ["run"]},
         {"required": ["preset"]},
         {"required": ["project"]},
@@ -266,7 +284,7 @@ pub struct DaemonTaskDecl {
     /// More named ports, each exported as `<NAME>_<PORT>_PORT` and moved by the same worktree slot as `port`.
     #[schemars(extend("propertyNames" = {
         "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
-        "not": {"enum": ["port", "container", "runtime"]}
+        "not": {"enum": ["port", "container", "runtime", "image"]}
     }))]
     pub ports: Option<std::collections::BTreeMap<String, DaemonCommandNamedPort>>,
     #[serde(default)]
@@ -288,6 +306,7 @@ pub struct DaemonTaskDecl {
 #[schemars(extend(
     "additionalProperties" = true,
     "not" = {"anyOf": [
+        {"required": ["extends"]},
         {"required": ["project"]},
         {"required": ["task"]},
         {"required": ["args"]},
@@ -389,6 +408,7 @@ pub struct DaemonContainerPortTable {
 #[schemars(extend(
     "additionalProperties" = true,
     "not" = {"anyOf": [
+        {"required": ["extends"]},
         {"required": ["run"]},
         {"required": ["preset"]},
         {"required": ["project"]},

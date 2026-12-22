@@ -87,6 +87,7 @@ pub struct MiseToml {
     daemons: IndexMap<String, crate::daemons::Declaration>,
     daemons_settings: Option<crate::daemons::DaemonSettings>,
     daemon_providers: IndexMap<String, toml::Table>,
+    daemon_templates: IndexMap<String, toml::Table>,
     daemon_groups: IndexMap<String, crate::daemons::GroupDeclaration>,
     wrappers: IndexMap<String, CommandWrapper>,
     completions: IndexMap<String, mise_config::completions::CompletionDecl>,
@@ -222,6 +223,10 @@ impl ConfigFile for MiseToml {
 
     fn daemon_declarations(&self) -> IndexMap<String, crate::daemons::Declaration> {
         self.daemons.clone()
+    }
+
+    fn daemon_templates(&self) -> IndexMap<String, toml::Table> {
+        self.daemon_templates.clone()
     }
 
     fn daemon_providers(&self) -> IndexMap<String, toml::Table> {
@@ -836,6 +841,7 @@ impl Clone for MiseToml {
             daemons: self.daemons.clone(),
             daemons_settings: self.daemons_settings.clone(),
             daemon_providers: self.daemon_providers.clone(),
+            daemon_templates: self.daemon_templates.clone(),
             daemon_groups: self.daemon_groups.clone(),
             wrappers: self.wrappers.clone(),
             completions: self.completions.clone(),

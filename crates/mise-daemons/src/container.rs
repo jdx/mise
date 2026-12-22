@@ -65,7 +65,7 @@ const CONTAINER_KEYS: &[&str] = &[
 ];
 
 /// Names that would shadow a template variable a probe can use.
-const RESERVED_PORT_NAMES: &[&str] = &["port", "container", "runtime"];
+const RESERVED_PORT_NAMES: &[&str] = &["port", "container", "runtime", "image"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -198,9 +198,9 @@ pub struct Built {
     pub ports: IndexMap<String, PortClaim>,
     /// Host directory mounted at `data_mount`.
     pub data_dir: Option<PathBuf>,
-    /// Values for `{{ container }}`, `{{ runtime }}`, `{{ port }}` and the named
-    /// ports in `ready_cmd` and `health_cmd`.
-    pub probe_vars: IndexMap<String, String>,
+    /// Values for `{{ image }}`, `{{ container }}`, `{{ runtime }}`, `{{ port }}`
+    /// and the named ports in `init`, `ready_cmd` and `health_cmd`.
+    pub template_vars: IndexMap<String, String>,
 }
 
 /// Remove the container keys from `table`. `None` means the daemon is not a
@@ -581,12 +581,18 @@ impl Decl {
                 args,
             };
             let program = self.runtime.probe_program(runtime_env);
-            let mut probe_vars = probe_vars(&container, quote_for_cmd(&program), claim, &named);
+            let mut template_vars = template_vars(
+                &self.image,
+                &container,
+                quote_for_cmd(&program),
+                claim,
+                &named,
+            );
             // An argv probe's `sh -c` script is read by sh, not by cmd.
-            probe_vars.insert(RUNTIME_FOR_SH.to_string(), quote(&program));
+            template_vars.insert(RUNTIME_FOR_SH.to_string(), quote(&program));
             return Ok(Built {
                 run: launch.command_line(&mise_util::env::MISE_BIN.to_string_lossy())?,
-                probe_vars,
+                template_vars,
                 ports: named,
                 data_dir,
             });
@@ -623,20 +629,28 @@ impl Decl {
 
         Ok(Built {
             run: script,
-            probe_vars: probe_vars(&container, self.runtime.shell_expr().into(), claim, &named),
+            template_vars: template_vars(
+                &self.image,
+                &container,
+                self.runtime.shell_expr().into(),
+                claim,
+                &named,
+            ),
             ports: named,
             data_dir,
         })
     }
 }
 
-fn probe_vars(
+fn template_vars(
+    image: &str,
     container: &str,
     runtime: String,
     claim: Option<PortClaim>,
     named: &IndexMap<String, PortClaim>,
 ) -> IndexMap<String, String> {
     let mut vars = IndexMap::new();
+    vars.insert("image".to_string(), image.to_string());
     vars.insert("container".to_string(), container.to_string());
     vars.insert("runtime".to_string(), runtime);
     if let Some(claim) = claim {
@@ -931,9 +945,17 @@ fn shell_script_index(args: &[&str]) -> Option<usize> {
 static RUNTIME_VARIABLE: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| regex::Regex::new(r"\{\{\s*runtime\s*\}\}").unwrap());
 
-/// Fill in `{{ container }}`, `{{ runtime }}`, `{{ port }}` and the named ports in
-/// `ready_cmd` and `health_cmd`: the container name and the runtime are not known
-/// when the configuration is written. Any other `{{ ... }}`, such as pitchfork's
+/// Fill the same variables as [`render_probes`] into `init` steps, which are shell
+/// commands run before the container starts.
+pub fn render_init(steps: &mut [String], vars: &IndexMap<String, String>) {
+    for step in steps {
+        substitute_str(step, vars);
+    }
+}
+
+/// Fill in `{{ image }}`, `{{ container }}`, `{{ runtime }}`, `{{ port }}` and the
+/// named ports in `ready_cmd` and `health_cmd`: the container name and the runtime
+/// are not known when the configuration is written. Any other `{{ ... }}`, such as pitchfork's
 /// `{{ name }}`, is left for pitchfork.
 pub fn render_probes(
     name: &str,
@@ -973,21 +995,23 @@ pub fn render_probes(
 }
 
 fn substitute(value: &mut toml::Value, vars: &IndexMap<String, String>) {
-    static VARIABLE: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"\{\{\s*(\w+)\s*\}\}").unwrap());
     match value {
-        toml::Value::String(text) => {
-            *text = VARIABLE
-                .replace_all(text, |caps: &regex::Captures<'_>| {
-                    vars.get(&caps[1])
-                        .cloned()
-                        .unwrap_or_else(|| caps[0].to_string())
-                })
-                .into_owned();
-        }
+        toml::Value::String(text) => substitute_str(text, vars),
         toml::Value::Array(items) => items.iter_mut().for_each(|item| substitute(item, vars)),
         _ => {}
     }
+}
+
+fn substitute_str(text: &mut String, vars: &IndexMap<String, String>) {
+    static VARIABLE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\{\{\s*(\w+)\s*\}\}").unwrap());
+    *text = VARIABLE
+        .replace_all(text, |caps: &regex::Captures<'_>| {
+            vars.get(&caps[1])
+                .cloned()
+                .unwrap_or_else(|| caps[0].to_string())
+        })
+        .into_owned();
 }
 
 #[cfg(test)]
@@ -1453,7 +1477,7 @@ mod tests {
             "ready_cmd = \"{{ runtime }} exec {{ container }} true {{ port }} {{ http }} {{ name }}\"\nhealth_cmd = [\"c\", \"{{ container }}\"]",
         )
         .unwrap();
-        render_probes("db", &mut table, &built.probe_vars).unwrap();
+        render_probes("db", &mut table, &built.template_vars).unwrap();
         let ready = table["ready_cmd"].as_str().unwrap();
         assert!(ready.contains(" exec mise-proj-abc-db-"), "{ready}");
         // Pitchfork's own variables are left for pitchfork.
@@ -1468,7 +1492,7 @@ mod tests {
         // An argv probe has no shell to evaluate the runtime expression.
         let mut argv: toml::Table =
             toml::from_str("ready_cmd = [\"{{ runtime }}\", \"exec\"]").unwrap();
-        let err = render_probes("db", &mut argv, &built.probe_vars)
+        let err = render_probes("db", &mut argv, &built.template_vars)
             .unwrap_err()
             .to_string();
         assert!(err.contains("shell expression"), "{err}");
@@ -1479,18 +1503,18 @@ mod tests {
             "[\"/bin/sh\", \"-c\", \"{{ runtime }} exec\"]",
         ] {
             let mut table: toml::Table = toml::from_str(&format!("ready_cmd = {shell}")).unwrap();
-            render_probes("db", &mut table, &built.probe_vars).unwrap();
+            render_probes("db", &mut table, &built.template_vars).unwrap();
         }
         // Nor as an argument of another program, which gets it as a literal name.
         let mut timeout: toml::Table =
             toml::from_str("ready_cmd = [\"timeout\", \"5\", \"{{ runtime }}\", \"exec\"]")
                 .unwrap();
-        assert!(render_probes("db", &mut timeout, &built.probe_vars).is_err());
+        assert!(render_probes("db", &mut timeout, &built.template_vars).is_err());
         // Inside a shell it is evaluated, so that form is fine.
         let mut shell: toml::Table =
             toml::from_str("ready_cmd = [\"sh\", \"-c\", \"{{ runtime }} exec {{ container }}\"]")
                 .unwrap();
-        render_probes("db", &mut shell, &built.probe_vars).unwrap();
+        render_probes("db", &mut shell, &built.template_vars).unwrap();
         assert!(
             shell["ready_cmd"][2]
                 .as_str()

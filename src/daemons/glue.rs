@@ -557,6 +557,9 @@ impl super::host::ConfigFileView for FileView {
     fn daemon_group_declarations(&self) -> IndexMap<String, super::GroupDeclaration> {
         self.0.daemon_group_declarations()
     }
+    fn daemon_templates(&self) -> IndexMap<String, toml::Table> {
+        self.0.daemon_templates()
+    }
     fn daemon_providers(&self) -> IndexMap<String, toml::Table> {
         self.0.daemon_providers()
     }

@@ -182,6 +182,37 @@ assert_contains_text "$output" "no-such-container-runtime was not found on PATH"
 unset MISE_CONTAINER_RUNTIME
 restart_supervisor
 
+# A template supplies the keys a daemon leaves out, and init sees the container's
+# variables.
+restart_supervisor
+cat >mise.local.toml <<'TOML'
+[daemon_templates.base]
+ready_cmd = "{{ runtime }} exec {{ container }} ready"
+ready_delay = 0
+env = { DB_PASSWORD = "template", SHARED = "yes" }
+init = "{{ runtime }} image inspect {{ image }} && echo {{ container }} {{ port }} >\"$FAKE_RUNTIME_DIR/init\""
+[daemons.templated]
+extends = "base"
+image = "example/templated:1"
+port = 36400
+env = { DB_PASSWORD = "daemon" }
+TOML
+mise daemons start templated
+templated=$(basename "$(ls "$FAKE"/state/run.mise-*-templated-*)")
+templated="${templated#run.}"
+assert_contains "cat '$FAKE/state/calls'" "docker image inspect example/templated:1"
+assert "cat '$FAKE/state/init'" "$templated 36400"
+assert_contains "cat '$FAKE/state/run.$templated'" "password=daemon"
+assert_contains "cat '$FAKE/state/run.$templated'" " -e SHARED "
+mise daemons stop templated
+
+cat >mise.local.toml <<'TOML'
+[daemons.bad]
+extends = "missing"
+TOML
+output=$(mise daemons ls 2>&1) && fail "ls unexpectedly succeeded: $output"
+assert_contains_text "$output" 'no [daemon_templates] entry of that name'
+
 # Keys that only a container understands are rejected without an image.
 cat >mise.local.toml <<'TOML'
 [daemons.bad]

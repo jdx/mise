@@ -189,6 +189,7 @@ impl MiseToml {
             daemons: decl.daemons,
             daemons_settings: decl.daemons_settings,
             daemon_providers: decl.daemon_providers,
+            daemon_templates: decl.daemon_templates,
             daemon_groups: decl.daemon_groups,
             wrappers: decl.wrappers,
             completions: decl.completions,
