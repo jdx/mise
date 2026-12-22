@@ -483,48 +483,10 @@ fn template_error_count() -> usize {
     TEMPLATE_ERRORS.with_borrow(Vec::len)
 }
 
-/// Whether a template reads the `vars` of a config, rather than merely naming
-/// them in its text, as `~/.config/vars/{{ env.HOST }}` does.
-pub(crate) fn template_reads_vars(template: &str) -> bool {
-    // Tera 2 lets a `\` escape the quote that would close a string, Tera 1 does not
-    static STRING: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r#""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`"#).unwrap()
-    });
-    static STRING_V1: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r#""[^"]*"|'[^']*'|`[^`]*`"#).unwrap());
-    static VARS: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"(^|[^.\w])vars\b").unwrap());
-    let string = if Settings::try_get().is_ok_and(|settings| settings.tera_v1) {
-        &*STRING_V1
-    } else {
-        &*STRING
-    };
-    let mut rest = template;
-    while let Some(start) = rest.find('{') {
-        rest = &rest[start..];
-        let close = match rest.as_bytes().get(1) {
-            Some(b'{') => Some("}}"),
-            Some(b'%') => Some("%}"),
-            _ => None,
-        };
-        let end = close.and_then(|close| mise_util::tera::template_tag_end(rest, close));
-        match end {
-            Some(end) => {
-                if VARS.is_match(&string.replace_all(&rest[..end], "")) {
-                    return true;
-                }
-                rest = &rest[end..];
-            }
-            None => rest = &rest[1..],
-        }
-    }
-    false
-}
-
 /// Whether what a path `target` renders to is unknown, because it reads the
 /// `vars` of a configuration that is not in effect yet.
 pub(crate) fn unknown_until_in_effect(target: &str) -> bool {
-    INCOMING.get() && template_reads_vars(target)
+    INCOMING.get() && mise_util::tera::template_may_read_vars(target)
 }
 
 /// Note that a path template of a `[dotfiles]` declaration, or of a group entry,
@@ -547,6 +509,9 @@ thread_local! {
     /// Set by a declaration that is left out because its destination is not
     /// known yet. It still replaces the broader declarations of its key.
     static UNKNOWN_DESTINATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A valid `enabled = false` entry that applies here matched no source file,
+    /// so it yields no request yet still overrides an inherited one.
+    static DISABLED_WITHOUT_MATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Set while loading a configuration that is not in effect yet.
     static INCOMING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static KEEP_SOURCE_TEMPLATES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -741,7 +706,7 @@ fn render_target(
 ) -> Result<String> {
     let rendered = if mise_util::tera::contains_template_syntax(target) {
         // rendering without them could silently pick a `default()` fallback
-        if REFUSE_HOST_TEMPLATES.get() && template_reads_vars(target) {
+        if REFUSE_HOST_TEMPLATES.get() && mise_util::tera::template_may_read_vars(target) {
             bail!(
                 "{what} {target:?} reads vars, which `mise oci build` allows only with --include-global"
             );
@@ -1770,14 +1735,14 @@ fn files_from_config_files_with_tracking_roots(
                     let overrides_target = matches!(&entry,
                         FileTomlEntry::Table(table)
                             if table.variants.as_ref().is_some_and(|vs| vs.iter().any(|v| v.target.is_some())));
-                    let disables = matches!(&entry,
-                        FileTomlEntry::Table(table) if table.enabled == Some(false));
                     let errors = template_error_count();
                     let destination = resolve_target_arg(&key);
                     let replaced = declared_targets.contains(&destination);
                     REPLACED_DECLARATION.set(replaced);
+                    DISABLED_WITHOUT_MATCH.set(false);
                     merge_file_entry(key.clone(), entry, base, &origin, &vars, &mut requests);
                     REPLACED_DECLARATION.set(false);
+                    let disables = DISABLED_WITHOUT_MATCH.replace(false);
                     let unknown = UNKNOWN_DESTINATION.replace(false);
                     if !replaced
                         && (unknown
@@ -1789,7 +1754,7 @@ fn files_from_config_files_with_tracking_roots(
                     }
                     // An invalid or inactive declaration cannot suppress an
                     // inherited request. Cache resolution so sources are walked once.
-                    // `enabled = false` also overrides when its source matches nothing
+                    // A disable that applies here does, even with no matches.
                     if unknown || disables || !requests.is_empty() {
                         let (_, has_override) = destination_declarations
                             .entry(resolve_target_arg(&key))
@@ -2477,7 +2442,7 @@ fn merge_file_entry(
                 }
                 Err((template, err)) => {
                     // a target that reads vars fails like a source does
-                    if template_reads_vars(template) {
+                    if mise_util::tera::template_may_read_vars(template) {
                         record_entry_template_error(
                             group.as_deref(),
                             &target_raw,
@@ -3151,6 +3116,9 @@ fn expand_request(req: FileRequest) -> Vec<FileRequest> {
     };
     if matches.is_empty() {
         warn!("[dotfiles].\"{target_raw}\": source pattern matched no files, ignoring entry");
+        if !enabled {
+            DISABLED_WITHOUT_MATCH.set(true);
+        }
         return vec![];
     }
 
@@ -12630,20 +12598,6 @@ source = "oldrc""#,
         let control = "~/{{ vars.theme }}{{ '\\n' }}";
         let err = render_group_target(control, &origin, &vars).unwrap_err();
         assert!(err.to_string().contains("not a usable path"), "{err}");
-        for (template, reads) in [
-            ("~/{{ vars.theme }}", true),
-            ("~/{% if vars %}a{% endif %}", true),
-            ("~/.config/vars/{{ env.MISSING }}", false),
-            ("~/{{ env.vars }}", false),
-            ("~/{{ get_env(name='vars') }}", false),
-            ("~/{{ '}}' ~ vars.theme }}", true),
-            ("~/it's/{{ vars.theme }}/o'k", true),
-            (r#"~/{{ "a\"b" ~ vars.theme }}"#, true),
-            (r#"~/{{ "a\"vars" }}"#, false),
-            ("~/{{ '{{ vars }}' }}", false),
-        ] {
-            assert_eq!(template_reads_vars(template), reads, "{template}");
-        }
         let other = toml::from_str("variants = [{ os = 'no-such-os' }]")?;
         assert!(variants_exclude_machine(&toml::Value::Table(other)));
         assert!(!variants_exclude_machine(&toml::Value::String("a".into())));

@@ -202,3 +202,18 @@ theme = "none"
 EOF
 assert_succeed "mise dot apply --yes"
 assert_fail "test -e ~/.rc-disabled"
+
+# a disable that does not apply here, or is invalid, leaves the inherited entry
+cat >"$MISE_CONFIG_DIR/config.local.toml" <<EOF
+[dotfiles]
+"~/.rc-disabled" = { source = "$repo/missing/*", enabled = false, variants = [{ os = "windows" }] }
+EOF
+assert_succeed "mise dot apply --yes"
+assert "cat ~/.rc-disabled" "dark"
+rm ~/.rc-disabled
+cat >"$MISE_CONFIG_DIR/config.local.toml" <<EOF
+[dotfiles]
+"~/.rc-disabled" = { source = "$repo/missing/*", enabled = false, permissions = "bad" }
+EOF
+mise dot apply --yes || true
+assert "cat ~/.rc-disabled" "dark"

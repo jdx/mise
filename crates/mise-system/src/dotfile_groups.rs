@@ -308,7 +308,7 @@ fn expand_group(
     }
     let target_raw = match group.target {
         Some(target) => files::render_group_target(&target, origin, vars).inspect_err(|err| {
-            if files::template_reads_vars(&target) {
+            if mise_util::tera::template_may_read_vars(&target) {
                 files::record_template_error(
                     Some(name),
                     format!(

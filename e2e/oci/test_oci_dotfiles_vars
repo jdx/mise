@@ -32,3 +32,15 @@ name = "project"
 "~/.themed" = { source = "files/project", mode = "copy", variants = [{ default = true, target = "~/{{ vars.name | default(value='fallback') }}" }] }
 EOF2
 assert_fail_contains "mise oci build --from scratch --no-mise -o out4" "reads vars"
+
+# a disabled entry is not deployed, even when its source cannot be rendered
+cat >mise.toml <<'EOF2'
+[vars]
+name = "project"
+
+[dotfiles]
+"~/.off" = { source = "files/{{ vars.name }}", mode = "copy", enabled = false }
+"~/.gone" = { mode = "absent", enabled = false }
+EOF2
+assert_succeed "mise oci build --from scratch --no-mise -o out5"
+assert_fail "grep -r dev.mise.dotfiles out5"
