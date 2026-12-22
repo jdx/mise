@@ -118,8 +118,16 @@ jobs:
               | select(all(.files[].path; startswith(".github/workflows/perf") | not))
               | .number' |
             while read -r number; do
-              gh pr merge "$number" --auto --squash ||
-                echo "::warning::could not turn on auto-merge for #$number"
+              # GitHub refuses auto-merge for a pull request it could merge
+              # already, so merge that one now.
+              state=$(gh pr view "$number" --json mergeStateStatus --jq .mergeStateStatus)
+              if [ "$state" = CLEAN ]; then
+                gh pr merge "$number" --squash ||
+                  echo "::warning::could not merge #$number"
+              else
+                gh pr merge "$number" --auto --squash ||
+                  echo "::warning::could not turn on auto-merge for #$number"
+              fi
             done
         env:
           GH_REPO: ${{ github.repository }}
