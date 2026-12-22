@@ -700,6 +700,14 @@ block = "127.0.0.1 dev.local"
 id = "dev"
 ```
 
+### `bootstrap.files.<key>.on_change`
+
+```toml
+[bootstrap.files."/etc/sysctl.d/99-inotify.conf"]
+content = "fs.inotify.max_user_watches = 524288"
+on_change = "sudo sysctl --system"
+```
+
 ### `bootstrap.directories`
 
 ```toml
@@ -716,6 +724,13 @@ mode = "0750"
 owner = "deploy"
 mode = "0700"
 phase = "post-packages"
+```
+
+### `bootstrap.directories.<key>.on_change`
+
+```toml
+[bootstrap.directories."/etc/udev/rules.d"]
+on_change = ["sudo udevadm control --reload-rules", "sudo udevadm trigger"]
 ```
 
 ### `bootstrap.remote`

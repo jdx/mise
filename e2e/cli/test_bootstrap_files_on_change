@@ -80,3 +80,41 @@ rm -f "$runs"
 printf '\n[bootstrap.files."~/on-change/gone"]\ncontent = "gone"\non_change = "echo gone >>%s"\n' "$runs" >>mise.toml
 assert_succeed "mise bootstrap files apply --yes"
 assert_fail "test -e '$runs'"
+
+# a pending command survives a safe mode run, which hides this config
+rm -f "$runs" ok
+cat <<EOF >mise.toml
+[bootstrap.files."~/on-change/safe"]
+content = "safe"
+on_change = "test -e $PWD/ok && echo safe >>$runs"
+EOF
+assert_fail "mise bootstrap files apply --yes" "on_change command failed"
+assert_succeed "MISE_SAFE=1 mise bootstrap files apply --yes"
+touch ok
+assert_succeed "mise bootstrap files apply --yes"
+assert "cat '$runs'" "safe"
+
+# removing the last entry drops its pending command
+rm "$runs" ok
+sed -i.bak 's/"safe"$/"again"/' mise.toml
+assert_fail "mise bootstrap files apply --yes" "on_change command failed"
+mv mise.toml kept.toml
+: >mise.toml
+assert_succeed "mise bootstrap --only files --yes"
+mv kept.toml mise.toml
+touch ok
+assert_succeed "mise bootstrap files apply --yes"
+assert_fail "test -e '$runs'"
+
+# what a repeat item carries is data, not a template to render again
+rm -f "$runs"
+cat <<EOF >mise.toml
+[bootstrap.repeat.each]
+for_each = [{ value = "{{ config_root }}" }]
+
+[bootstrap.repeat.each.files."~/on-change/item-{{ repeat.index }}"]
+content = "item"
+on_change = "echo '{{ repeat.item.value }}' >>$runs"
+EOF
+assert_succeed "mise bootstrap files apply --yes"
+assert "cat '$runs'" "{{ config_root }}"

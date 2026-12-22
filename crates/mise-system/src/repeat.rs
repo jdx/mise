@@ -196,6 +196,12 @@ fn expand_block(
         for file in parsed.files.values_mut().filter(|file| file.template) {
             file.repeat = Some(repeat.clone());
         }
+        for file in parsed.files.values_mut() {
+            file.on_change_rendered = !file.on_change.is_empty();
+        }
+        for directory in parsed.directories.values_mut() {
+            directory.on_change_rendered = !directory.on_change.is_empty();
+        }
         // the rest is rendered: rendering it again would evaluate template syntax that a
         // value, such as an item's text, carries as data
         let launchd = &mut parsed.macos.launchd;

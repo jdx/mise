@@ -27,7 +27,7 @@ use mise_util::file;
 use crate::hooks;
 use crate::host::Config;
 use crate::managed_files::{
-    ApplyReport, ManagedDirectoryRequest, ManagedFileRequest, ManagedState,
+    ApplyReport, ManagedDirectoryRequest, ManagedFileRequest, ManagedState, OnChange,
 };
 
 const VERSION: u32 = 1;
@@ -77,33 +77,39 @@ pub(crate) fn default_path() -> PathBuf {
 /// Keeps the record locked while the entries [`record`] wrote down are changed.
 #[must_use = "the record is unlocked as soon as the guard is dropped"]
 pub(crate) struct RecordGuard {
+    /// the id the entries were recorded under, if they were
+    pub(crate) id: Option<String>,
     _lock: Option<fslock::LockFile>,
 }
 
-/// Write down `entries` before they are changed. A record that cannot be
-/// written is reported and the files are still applied: their commands run in
-/// this apply, and only a retry is lost.
-pub(crate) fn record(path: &Path, entries: &[Entry]) -> RecordGuard {
+/// Write down `entries` before they are changed. An error means nothing may
+/// be changed: an entry that matches without a record would never have its
+/// commands retried.
+pub(crate) fn record(path: &Path, entries: &[Entry]) -> Result<RecordGuard> {
     if entries.is_empty() {
-        return RecordGuard { _lock: None };
+        return Ok(RecordGuard {
+            id: None,
+            _lock: None,
+        });
     }
-    let written = lock(path).and_then(|lock| {
-        let id = mise_util::rand::random_string(12);
-        change_locked(path, |pending| {
-            pending.extend(entries.iter().map(|entry| (entry.clone(), id.clone())));
-        })?;
-        Ok(lock)
-    });
-    match written {
-        Ok(lock) => RecordGuard { _lock: Some(lock) },
-        Err(err) => {
-            warn!(
-                "on_change: could not record pending commands in {}: {err:#}",
+    let id = mise_util::rand::random_string(12);
+    let lock = lock(path)
+        .and_then(|lock| {
+            change_locked(path, |pending| {
+                pending.extend(entries.iter().map(|entry| (entry.clone(), id.clone())));
+            })?;
+            Ok(lock)
+        })
+        .wrap_err_with(|| {
+            format!(
+                "on_change: could not record pending commands in {}",
                 path.display()
-            );
-            RecordGuard { _lock: None }
-        }
-    }
+            )
+        })?;
+    Ok(RecordGuard {
+        id: Some(id),
+        _lock: Some(lock),
+    })
 }
 
 /// Run the `on_change` commands of the entries among `files` and `directories`
@@ -134,6 +140,7 @@ pub async fn run(
         files,
         directories,
         &report.changed,
+        report.recorded.as_deref(),
         &read_after_writes(&path, dry_run),
     );
     if due.is_empty() {
@@ -151,9 +158,13 @@ pub async fn run(
     for due in &due {
         let what = format!("[{}].\"{}\" on_change", due.table, due.entry.path.display());
         let commands = due
+            .on_change
             .commands
             .iter()
             .map(|command| {
+                if due.on_change.rendered {
+                    return Ok(command.clone());
+                }
                 hooks::render_command(config, command, &due.entry.config, dry_run, &what)
             })
             .collect::<Result<Vec<_>>>()?;
@@ -199,8 +210,9 @@ pub async fn run(
 struct Due<'a> {
     table: &'static str,
     entry: Entry,
-    commands: &'a [String],
-    /// what the record holds for the entry, if anything
+    on_change: &'a OnChange,
+    /// the write to drop once the commands succeed: this apply's own for an
+    /// entry it changed, so another apply's later write stays
     id: Option<String>,
 }
 
@@ -209,6 +221,7 @@ fn due<'a>(
     files: &'a [ManagedFileRequest],
     directories: &'a [ManagedDirectoryRequest],
     changed: &[Entry],
+    recorded: Option<&str>,
     pending: &Pending,
 ) -> Vec<Due<'a>> {
     let depth = |directory: &&ManagedDirectoryRequest| directory.path.components().count();
@@ -227,7 +240,7 @@ fn due<'a>(
             "bootstrap.directories",
             &directory.origin.config,
             &directory.path,
-            directory.on_change.as_slice(),
+            &directory.on_change,
         )
     };
     present
@@ -238,21 +251,25 @@ fn due<'a>(
                 "bootstrap.files",
                 &file.origin.config,
                 &file.path,
-                file.on_change.as_slice(),
+                &file.on_change,
             )
         }))
         .chain(absent.into_iter().map(directory))
-        .filter(|(_, _, _, commands)| !commands.is_empty())
-        .filter_map(|(table, config, path, commands)| {
+        .filter(|(_, _, _, on_change)| !on_change.commands.is_empty())
+        .filter_map(|(table, config, path, on_change)| {
             let entry = Entry {
                 config: config.clone(),
                 path: path.clone(),
             };
-            let id = pending.get(&entry).cloned();
-            (id.is_some() || changed.contains(&entry)).then_some(Due {
+            let changed = changed.contains(&entry);
+            let id = recorded
+                .filter(|_| changed)
+                .map(str::to_string)
+                .or_else(|| pending.get(&entry).cloned());
+            (changed || pending.contains_key(&entry)).then_some(Due {
                 table,
                 entry,
-                commands,
+                on_change,
                 id,
             })
         })
@@ -288,13 +305,24 @@ fn merge(lists: &[Vec<String>]) -> Vec<String> {
 }
 
 /// Drop the entries of loaded configs that no longer declare `on_change` for
-/// them. Entries of configs this run did not load are kept.
+/// them. Entries of configs this run did not load, or whose `[bootstrap]` safe
+/// mode hides, are kept.
+///
+/// [`run`] does this, and `mise bootstrap` also does it when neither files
+/// phase has an entry left to apply.
+pub fn forget_undeclared_entries(config: &Config) {
+    forget_undeclared(config, &default_path());
+}
+
 fn forget_undeclared(config: &Config, path: &Path) {
     let mut loaded = BTreeSet::new();
     let mut declared = BTreeSet::new();
     for config_files in config.bootstrap_config_maps() {
         for cf in config_files.values() {
             let config = cf.get_path().to_path_buf();
+            if crate::host::safe_mode_ignores_bootstrap(&config) {
+                continue;
+            }
             if let Some(bootstrap) = cf.bootstrap_config() {
                 let files = bootstrap
                     .files
@@ -438,16 +466,16 @@ mod tests {
     fn the_record_keeps_entries_until_they_are_dropped() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bootstrap").join("pending.toml");
-        drop(record(&path, &[]));
+        drop(record(&path, &[]).unwrap());
         assert!(!path.parent().unwrap().exists());
 
-        drop(record(&path, &[entry("/etc/a"), entry("/etc/b")]));
+        drop(record(&path, &[entry("/etc/a"), entry("/etc/b")]).unwrap());
         let first = read(&path);
         assert_eq!(first.len(), 2);
         assert!(!std::fs::read_to_string(&path).unwrap().contains("command"));
 
         // changed again: a run that read the first write does not drop it
-        drop(record(&path, &[entry("/etc/a")]));
+        drop(record(&path, &[entry("/etc/a")]).unwrap());
         update(&path, |pending| {
             pending.retain(|entry, id| first.get(entry) != Some(id));
         });

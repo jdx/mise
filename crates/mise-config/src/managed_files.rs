@@ -92,6 +92,9 @@ pub struct ManagedFileTomlConfig {
     #[serde(default, deserialize_with = "string_or_strings")]
     #[schemars(schema_with = "on_change")]
     pub on_change: Vec<String>,
+    /// whether `[bootstrap.repeat]` has already rendered `on_change`
+    #[serde(skip)]
+    pub on_change_rendered: bool,
     /// OS or OS/arch selectors; entries on other platforms are skipped
     #[serde(default, deserialize_with = "crate::packages::deserialize_package_os")]
     #[schemars(schema_with = "refs::os_filter")]
@@ -134,6 +137,9 @@ pub struct ManagedDirectoryTomlConfig {
     #[serde(default, deserialize_with = "string_or_strings")]
     #[schemars(schema_with = "on_change")]
     pub on_change: Vec<String>,
+    /// whether `[bootstrap.repeat]` has already rendered `on_change`
+    #[serde(skip)]
+    pub on_change_rendered: bool,
     /// OS or OS/arch selectors; entries on other platforms are skipped
     #[serde(default, deserialize_with = "crate::packages::deserialize_package_os")]
     #[schemars(schema_with = "refs::os_filter")]

@@ -415,7 +415,8 @@ directories are written. In `mise bootstrap`, the `pre-packages` ones run before
 packages are installed, and all of them run before the services step, so
 before the reloads and restarts that `notify` asks for. In
 `mise bootstrap files apply`, they run before those reloads and restarts too.
-Entries that list the same command run it once per phase. Where entries list
+Entries that list the same command run it once per phase, and once in
+`mise bootstrap files apply`, which applies both phases together. Where entries list
 several commands, the order within each list is kept, so `["a", "reload"]` and
 `["b", "reload"]` run `a`, `b`, then `reload`. A command that removes a unit or
 rule can use the same key on a `state = "absent"` entry.
@@ -426,7 +427,8 @@ the next `mise bootstrap` or `mise bootstrap files apply` runs it even though
 the file no longer changes. The first failing command stops the run, and an
 entry runs all of its commands again until all of them succeed, so write
 commands that are safe to repeat. A run that stops before it writes the file
-can leave the command pending too.
+can leave the command pending too. If mise cannot write the record, the apply
+fails before changing any file.
 
 The record holds the entry's path and config file, not the command. A later run
 uses the command the config declares then, so you can correct a command that
@@ -434,7 +436,8 @@ failed, and removing `on_change` or the entry drops it.
 
 `--dry-run` prints the commands without running them.
 `mise --no-hooks bootstrap`, the `no_hooks` setting, and safe mode run none,
-and leave them pending. Status, plans, and shell activation never run them.
+and leave them pending; their dry runs print none, as with hooks. Status, plans,
+and shell activation never run them.
 
 `on_change` in [`[bootstrap.services]`](/bootstrap/services.html#system-services)
 is a different key: it picks what a notification does to the service.

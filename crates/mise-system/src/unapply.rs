@@ -146,7 +146,7 @@ pub async fn plan(
         // Unapply has no services stage, so nothing would make or clear a
         // reload its removal recorded.
         file.notify.clear();
-        file.on_change.clear();
+        file.on_change = Default::default();
         unapply.files.push(file);
         unapply.removals.push(removal);
     }
@@ -434,7 +434,7 @@ pub async fn plan(
         scheduled.insert(directory.path.clone());
         directory.state = ManagedState::Absent;
         directory.notify.clear();
-        directory.on_change.clear();
+        directory.on_change = Default::default();
         unapply.directories.push(directory);
         unapply.removals.push(removal);
     }

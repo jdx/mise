@@ -794,6 +794,11 @@ impl Bootstrap {
                 None => system::files::preflight_templates(&config, &files, &secrets)?,
             }
         }
+        // the files phases run `on_change` only when they have entries, so drop
+        // the pending commands of removed declarations here
+        if files_enabled && !self.dry_run {
+            system::on_change::forget_undeclared_entries(&config);
+        }
         // a dry run changes nothing, so a template whose secret is unavailable
         // is reported as not inspected, as `mise bootstrap plan` does
         let mut not_inspected_files = vec![];
