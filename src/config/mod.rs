@@ -666,7 +666,7 @@ impl Config {
         let own = Arc::get_mut(&mut config).expect("a new config is not shared");
         own.daemons_dir = Some(dir.to_path_buf());
         match vars {
-            Ok(results) => config.set_own_vars(dir, results),
+            Ok(results) => config.set_own_vars(results),
             // The current directory's vars stay, and whatever needs others says so.
             Err(err) => debug!("failed to resolve vars of {}: {err:#}", display_path(dir)),
         }
@@ -691,7 +691,7 @@ impl Config {
     }
 
     /// Takes on the vars resolved by [`Self::vars_of`], keeping their redactions.
-    fn set_own_vars(self: &mut Arc<Self>, dir: &Path, results: EnvResults) {
+    fn set_own_vars(self: &mut Arc<Self>, results: EnvResults) {
         let redactions = results.redactions;
         let redaction_exclusions = results.redaction_exclusions;
         let vars: IndexMap<String, String> = results
@@ -699,9 +699,6 @@ impl Config {
             .into_iter()
             .map(|(key, (value, _))| (key, value))
             .collect();
-        for cf in self.config_files.values() {
-            cf.set_template_view(dir, &vars);
-        }
         let own = Arc::get_mut(self).expect("a new config is not shared");
         own.tera_ctx.insert("vars", &vars);
         own.vars = vars;
@@ -982,12 +979,16 @@ impl Config {
             Err(err) => return Err(err),
         };
         let mut config = self.with_config_files(config_files);
+        config.set_own_vars(vars);
+        // Before the aliases, which render as they load.
+        for cf in config.config_files.values() {
+            cf.set_template_view(dir, &config.vars);
+        }
         let own = Arc::get_mut(&mut config).expect("a new config is not shared");
         own.aliases = load_aliases(&own.config_files)?;
         own.all_aliases = own.load_all_aliases();
         own.dir_view = Some(view);
         own.daemons_dir = Some(dir.to_path_buf());
-        config.set_own_vars(dir, vars);
         // Not from the env cache, whose key does not tell directories apart.
         match config.load_env(false).await {
             Ok(env) => {

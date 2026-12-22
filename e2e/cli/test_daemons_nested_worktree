@@ -182,16 +182,19 @@ mkdir -p "$HOME/bin"
 printf '#!/usr/bin/env bash\nexec python3 "%s" "$@"\n' "$TEST_ROOT/helpers/scripts/fnox_stub.py" >"$HOME/bin/fnox"
 chmod +x "$HOME/bin/fnox"
 export FNOX_STUB_LOG="$HOME/fnox-calls.jsonl"
-printf '[secrets.fnox]\nprofile = "maincheckout"\n' >"$main_root/mise.local.toml"
+printf '[env]\nONLY_MAIN = "1"\n[secrets.fnox]\nprofile = "maincheckout"\n' >"$main_root/mise.local.toml"
 mise trust -q "$main_root/mise.local.toml"
 cp mise.local.toml "$HOME/wt-local.toml"
-printf '[secrets.fnox]\nprofile = "worktree"\n' >>mise.local.toml
+printf '[env]\nONLY_WT = "1"\n[secrets.fnox]\nprofile = "worktree"\n' >>mise.local.toml
 mise trust -q mise.local.toml
 printf '#!/usr/bin/env bash\n#MISE daemons=["db"]\n#MISE secrets=["DEPLOY_KEY"]\necho secret-port=$DB_PORT\n' >"$main_root/mise-tasks/dbsecret"
 chmod +x "$main_root/mise-tasks/dbsecret"
 assert_contains "PATH=\"$HOME/bin:\$PATH\" mise run dbsecret </dev/null" "secret-port=25000"
 assert_contains "cat $FNOX_STUB_LOG" "maincheckout"
 assert_not_contains "cat $FNOX_STUB_LOG" '"worktree"'
+# And fnox sees that env, not the worktree's.
+assert_contains "cat $FNOX_STUB_LOG" '"ONLY_MAIN"'
+assert_not_contains "cat $FNOX_STUB_LOG" '"ONLY_WT"'
 cp "$HOME/wt-local.toml" mise.local.toml
 mise trust -q mise.local.toml
 rm "$main_root/mise.local.toml"
