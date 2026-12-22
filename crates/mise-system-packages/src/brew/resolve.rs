@@ -57,6 +57,10 @@ pub(super) struct Closure {
     pub formulae: Vec<ResolvedFormula>,
     /// Each set-aside formula's name and the reason.
     pub unplanned: Vec<(String, String)>,
+    /// Identities of installed formulae a dependency was left out for, because
+    /// their keg's receipt does not list it. Pouring one of these needs the
+    /// closure resolved again.
+    pub trimmed: HashSet<String>,
 }
 
 /// A formula's metadata and the tap identity it resolved under.
@@ -286,7 +290,7 @@ fn without_unrecorded_dependencies(
     host_tag: &str,
     recorded: impl Fn(&Formula) -> Option<HashSet<String>>,
     present: impl Fn(&Formula) -> bool,
-) -> Vec<ResolvedFormula> {
+) -> (Vec<ResolvedFormula>, HashSet<String>) {
     let by_identity: HashMap<String, &ResolvedFormula> = formulae
         .iter()
         .map(|rf| (formula_identity(&rf.formula), rf))
@@ -294,6 +298,7 @@ fn without_unrecorded_dependencies(
     let is_core = |formula: &Formula| formula_identity(formula).starts_with("homebrew/core/");
     let reachable = |recorded: &dyn Fn(&Formula) -> Option<HashSet<String>>| {
         let mut seen: HashSet<String> = HashSet::new();
+        let mut trimmed: HashSet<String> = HashSet::new();
         let mut queue: Vec<String> = formulae
             .iter()
             .filter(|rf| rf.on_request)
@@ -303,7 +308,7 @@ fn without_unrecorded_dependencies(
             let Some(rf) = by_identity.get(&identity) else {
                 continue;
             };
-            if !seen.insert(identity) {
+            if !seen.insert(identity.clone()) {
                 continue;
             }
             let names = recorded(&rf.formula).filter(|_| is_core(&rf.formula));
@@ -317,22 +322,25 @@ fn without_unrecorded_dependencies(
                                 && !present(&dep.formula)
                         })
                 });
-                if !unrecorded {
+                if unrecorded {
+                    trimmed.insert(identity.clone());
+                } else {
                     queue.push(dependency.clone());
                 }
             }
         }
-        seen
+        (seen, trimmed)
     };
     // only what the receipts cut off, not anything no edge leads to anyway
-    let all = reachable(&|_| None);
-    let needed = reachable(&recorded);
+    let (all, _) = reachable(&|_| None);
+    let (needed, trimmed) = reachable(&recorded);
     let dropped: HashSet<String> = all.difference(&needed).cloned().collect();
     drop(by_identity);
-    formulae
+    let kept = formulae
         .into_iter()
         .filter(|rf| !dropped.contains(&formula_identity(&rf.formula)))
-        .collect()
+        .collect();
+    (kept, trimmed)
 }
 
 /// A formula's name with its tap, as [`formulae_by_name`] indexes it.
@@ -871,10 +879,11 @@ async fn resolve_closure(
         super::maintenance::receipt_dependency_names(&mise_util::file::desymlink_path(&keg))
     };
     let present = |formula: &Formula| !super::pour::installed_versions(&formula.name).is_empty();
-    let formulae = without_unrecorded_dependencies(sorted, &host_tag, recorded, present);
+    let (formulae, trimmed) = without_unrecorded_dependencies(sorted, &host_tag, recorded, present);
     Ok(Closure {
         formulae,
         unplanned,
+        trimmed,
     })
 }
 
@@ -1367,7 +1376,7 @@ mod tests {
                 formula("curl", true, &["libpsl", "zstd"]),
             ]
         };
-        let names = |formulae: Vec<ResolvedFormula>| {
+        let names = |(formulae, _): (Vec<ResolvedFormula>, HashSet<String>)| {
             formulae
                 .into_iter()
                 .map(|rf| rf.formula.name)
@@ -1386,6 +1395,9 @@ mod tests {
             )),
             ["zstd", "curl"]
         );
+        let (_, trimmed) =
+            without_unrecorded_dependencies(closure(), &tag, poured_without_libpsl, |_| false);
+        assert_eq!(trimmed, HashSet::from(["homebrew/core/curl".to_string()]));
         // a keg with no receipt, or none installed yet, needs what the formula lists
         assert_eq!(
             names(without_unrecorded_dependencies(
