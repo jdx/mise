@@ -73,6 +73,33 @@ are not on its `PATH`. Use absolute paths, or run the tool through
 shows a complete example: a user service that keeps the Pitchfork supervisor
 running from login.
 
+### Restart a server after an upgrade {#restart-after-upgrade}
+
+A running process keeps its old version after `mise up` upgrades its tool, and
+a tool's `postinstall` runs
+[too early to restart it](/hooks.html#preinstall-postinstall-hook). To keep
+`mise up` as the only command you run, run the server as a
+[pitchfork](https://pitchfork.jdx.dev/) daemon that watches the tool's `latest`
+directory. For a tool declared as `"github:acme/my-server" = "latest"`:
+
+<!-- schema: skip -->
+
+```toml [~/.config/pitchfork/config.toml]
+[daemons.my-server]
+run = "my-server serve"
+mise = true
+boot_start = true
+watch = ["~/.local/share/mise/installs/github-acme-my-server/latest"]
+```
+
+`mise up` points `latest` at the new version after it installs, and pitchfork
+restarts the daemon when it does. This needs pitchfork 2.39 or later, with its
+supervisor running, for example as the user service above. The directory is
+named after the tool: [`mise where`](/cli/where.html) prints the installed
+version's path, and `latest` sits beside it. To run a command each time the new
+process is ready, use pitchfork's
+[`on_ready` hook](https://pitchfork.jdx.dev/guides/lifecycle-hooks#on_ready).
+
 ### Existing user units {#existing-user-units}
 
 Some packages install systemd user units, such as `gnome-keyring-daemon` from
