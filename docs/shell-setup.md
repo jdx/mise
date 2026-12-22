@@ -169,10 +169,11 @@ instead. The commands below ask mise where that directory is, so they follow
 PowerShell, then open a new window:
 
 ```powershell
-$shims = (mise doctor --json | ConvertFrom-Json).dirs.shims
+$report = mise doctor --json | ConvertFrom-Json
+$shims = $report.dirs.shims
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-if (-not $shims -or $shims.Contains('[redacted]')) {
-  Write-Error 'mise did not report a usable shims directory; Path was not changed.'
+if (-not $shims -or $shims.Contains('[redacted]') -or ($report.errors -like 'failed to load*')) {
+  Write-Error 'mise did not report a usable shims directory; Path was not changed. Run mise doctor to see why.'
 } elseif (($userPath -split ';') -notcontains $shims) {
   [Environment]::SetEnvironmentVariable('Path', "$shims;$userPath", 'User')
 }

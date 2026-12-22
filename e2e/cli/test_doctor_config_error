@@ -21,3 +21,11 @@ for config in '[tools]\njq = \n' '[env]\nFOO = { bar = "baz" }\n' '[env]\nFOO = 
   assert_contains_text "$(jq -r '.errors[]' <<<"$doctor_json")" "failed to load config"
   assert_fail "mise doctor --json"
 done
+
+# A config that loads with a toolset that does not: keep what the config gives.
+printf '[tools]\n' >mise.toml
+doctor_json=$(MISE_DUMMY_VERSION=-x mise doctor --json 2>/dev/null || true)
+assert_contains_text "$(jq -r '.errors[]' <<<"$doctor_json")" "failed to load toolset"
+report_keys=$(jq -c '[has("config_files"), has("toolset"), has("paths")]' <<<"$doctor_json")
+assert_contains_text "$report_keys" "[true,false,false]"
+assert_fail "MISE_DUMMY_VERSION=-x mise doctor --json"
