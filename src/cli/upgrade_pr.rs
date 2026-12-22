@@ -685,7 +685,7 @@ pub(super) struct RebaseRequest {
     body: String,
     /// The comment whose box is ticked. None when the box is in the
     /// description, where older versions of mise put it.
-    comment: Option<Comment>,
+    comments: Vec<Comment>,
 }
 
 impl RebaseRequest {
@@ -744,14 +744,12 @@ impl RebaseRequest {
         if !body.contains(BODY_MARKER) {
             return Err(refuse("was not opened by mise"));
         }
-        let comment = repo.rebase_comment(number, pull.user.as_ref()).await?;
-        let comment = comment
-            .own
-            .filter(|comment| comment.body.as_deref().is_some_and(rebase_ticked));
+        let mut comments = repo.rebase_comment(number, pull.user.as_ref()).await?.own;
+        comments.retain(|comment| comment.body.as_deref().is_some_and(rebase_ticked));
         // An older mise put the box in the description, where a workflow from
         // then still looks.
         remove_by!("2027.6.0", "upgrade-pr-rebase-box-in-description");
-        if comment.is_none() && !rebase_ticked(&body) {
+        if comments.is_empty() && !rebase_ticked(&body) {
             return Err(refuse("does not have its rebase box ticked"));
         }
         let (branch, base) = (pull.head.name, pull.base.name);
@@ -770,7 +768,7 @@ impl RebaseRequest {
             base,
             repo,
             body,
-            comment,
+            comments,
         })
     }
 
@@ -783,12 +781,13 @@ impl RebaseRequest {
             return;
         }
         let untick = async {
-            let comment = match &self.comment {
-                Some(comment) => self.repo.untick_comment(comment).await,
-                None => Ok(()),
-            };
+            // Every box found ticked, so that none is left to ask again.
+            let mut unticked = Ok(());
+            for comment in &self.comments {
+                unticked = unticked.and(self.repo.untick_comment(comment).await);
+            }
             let description = self.repo.untick_rebase(self.number, &self.body).await;
-            comment.and(description)
+            unticked.and(description)
         };
         if let Err(err) = untick.await {
             warn!(
@@ -2278,8 +2277,9 @@ impl Comment {
 
 #[derive(Default)]
 struct RebaseComments {
-    /// The box the pull request's author commented.
-    own: Option<Comment>,
+    /// The boxes the pull request's author commented. Runs that overlapped
+    /// may each have commented one.
+    own: Vec<Comment>,
     /// Whether someone else the repository let in commented one.
     other: bool,
 }
@@ -2857,8 +2857,7 @@ impl GithubRepo {
 
     /// The comments of pull request `number` that hold a rebase box. Only one
     /// by `author`, who opened the pull request, counts: anyone can comment,
-    /// and only they and those with write access can tick theirs. Of several
-    /// of theirs, a ticked one is returned before the first.
+    /// and only they and those with write access can tick theirs.
     async fn rebase_comment(&self, number: u64, author: Option<&User>) -> Result<RebaseComments> {
         let mut found = RebaseComments::default();
         for page in 1.. {
@@ -2873,12 +2872,7 @@ impl GithubRepo {
                     continue;
                 }
                 if author.is_some() && comment.user.as_ref() == author {
-                    // Runs that overlapped may each have commented a box.
-                    if comment.body.as_deref().is_some_and(rebase_ticked) {
-                        found.own = Some(comment);
-                        return Ok(found);
-                    }
-                    found.own.get_or_insert(comment);
+                    found.own.push(comment);
                 } else {
                     found.other |= comment.is_trusted();
                 }
@@ -2900,23 +2894,27 @@ impl GithubRepo {
         let offer = async {
             let found = self.rebase_comment(pull.number, pull.user.as_ref()).await?;
             let wanted = rebase_box(base);
-            match found.own {
-                Some(comment) if reset && comment.body.as_deref() != Some(wanted.as_str()) => {
-                    self.edit_comment(comment.id, &wanted).await
+            if !found.own.is_empty() {
+                let stale = found
+                    .own
+                    .iter()
+                    .filter(|comment| reset && comment.body.as_deref() != Some(wanted.as_str()));
+                for comment in stale {
+                    self.replace_comment(comment, &wanted).await?;
                 }
-                Some(_) => Ok(()),
-                // Someone else's box does not count. When this run's token is
-                // not the author's either, another comment from each run would
-                // not count.
-                None if found.other && !self.comments_as(pull.user.as_ref()).await? => {
-                    debug!(
-                        "pull request #{} has a rebase box its author did not comment, and this token is not theirs, so no other was added",
-                        pull.number
-                    );
-                    Ok(())
-                }
-                None => self.comment(pull.number, &wanted).await,
+                return Ok(());
             }
+            // Someone else's box does not count. When this run's token is not
+            // the author's either, another comment from each run would not
+            // count.
+            if found.other && !self.comments_as(pull.user.as_ref()).await? {
+                debug!(
+                    "pull request #{} has a rebase box its author did not comment, and this token is not theirs, so no other was added",
+                    pull.number
+                );
+                return Ok(());
+            }
+            self.comment(pull.number, &wanted).await
         };
         if let Err(err) = offer.await {
             warn!(
@@ -2941,17 +2939,20 @@ impl GithubRepo {
 
     /// Unticks the box in `seen`, unless the comment changed since.
     async fn untick_comment(&self, seen: &Comment) -> Result<()> {
+        let body = untick_rebase(seen.body.as_deref().unwrap_or_default());
+        self.replace_comment(seen, &body).await
+    }
+
+    /// Writes `body` over the comment `seen`, unless it changed since it was
+    /// read, as when someone ticks its box in the meantime.
+    async fn replace_comment(&self, seen: &Comment, body: &str) -> Result<()> {
         let url = self.url(&format!("issues/comments/{}", seen.id))?;
         let comment: Comment = self.request(Method::GET, url, None).await?;
-        match comment.body.as_deref() {
-            Some(body) if comment.body == seen.body => {
-                self.edit_comment(seen.id, &untick_rebase(body)).await
-            }
-            _ => {
-                debug!("a rebase box changed during the run, so it was left as it is");
-                Ok(())
-            }
+        if comment.body != seen.body {
+            debug!("a rebase box changed during the run, so it was left as it is");
+            return Ok(());
         }
+        self.edit_comment(seen.id, body).await
     }
 
     async fn edit_comment(&self, id: u64, body: &str) -> Result<()> {

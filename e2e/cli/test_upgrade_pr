@@ -432,13 +432,18 @@ assert_fail_contains "mise upgrade --bump --pr --pr-rebase 1" "does not have its
 # Nor does it keep mise from commenting one that does.
 assert "mise upgrade --bump --pr"
 assert "grep -c '\"POST\"' $API_LOG.box" "2"
-# Of two boxes by the author, as overlapping runs leave, the ticked one counts.
+# Of the boxes by the author, as overlapping runs leave, any ticked one counts,
+# and a run that ends unticks them all.
 python3 - "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/issues/1/comments" <<'SECOND'
 import json, sys, urllib.request
 body = {"body": "- [x] <!-- mise rebase --> Tick"}
-urllib.request.urlopen(urllib.request.Request(sys.argv[1], json.dumps(body).encode(), method="POST"))
+for _ in range(2):
+    urllib.request.urlopen(urllib.request.Request(sys.argv[1], json.dumps(body).encode(), method="POST"))
 SECOND
 assert_fail_contains "mise upgrade --bump --pr --pr-verify fail --pr-rebase 1" "no pull request was opened"
+# The box someone else commented is not mise's to untick.
+ticked='[.[] | select(.user.login == "mise-bot" and (.body | contains("[x]")))] | length'
+assert "curl -sf http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/issues/1/comments | jq '$ticked'" "0"
 # The rest of this test has no main on the remote.
 git -C "$REMOTE" update-ref -d refs/heads/main
 
