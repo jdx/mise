@@ -786,12 +786,23 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
     // project could not act on. An imported daemon's own `depends` is relative
     // to its project and is checked when that project loads.
     let failures = set.import_errors.clone();
+    // Every daemon declared here rather than imported, with its namespace.
+    let declared: Vec<(PathBuf, String, String)> = set
+        .daemons
+        .values()
+        .filter(|d| !d.imported)
+        .filter_map(|d| {
+            let namespace = set.namespaces.get(&d.root)?;
+            Some((d.root.clone(), d.name.clone(), namespace.clone()))
+        })
+        .collect();
     let mut blocked: IndexMap<String, (String, String)> = IndexMap::new();
     for (key, daemon) in set.daemons.iter_mut().filter(|(_, d)| !d.imported) {
-        // What this daemon's project reaches by name: its own imports and the
-        // ones it inherits, resolved or not. Nearest declaration wins, so a
-        // working import here is unaffected by a broken one of the same name
-        // further up, and vice versa.
+        // What this daemon's project reaches by name beyond its own namespace:
+        // its own imports, the ones it inherits, resolved or not, and the
+        // daemons it inherits from a parent config that has another namespace.
+        // Nearest declaration wins, so a working import here is unaffected by a
+        // broken one of the same name further up, and vice versa.
         let mut reach: IndexMap<String, Result<String, String>> = IndexMap::new();
         for ancestor in daemon.root.ancestors() {
             for ((root, name), id) in &imported_ids {
@@ -804,6 +815,14 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
                     reach
                         .entry(name.clone())
                         .or_insert_with(|| Err(err.clone()));
+                }
+            }
+            for (root, name, namespace) in &declared {
+                if root.as_path() == ancestor && set.namespaces.get(&daemon.root) != Some(namespace)
+                {
+                    reach
+                        .entry(name.clone())
+                        .or_insert_with(|| Ok(format!("{namespace}/{name}")));
                 }
             }
         }
@@ -1700,9 +1719,9 @@ fn reference_exports(
     exports
 }
 
-/// Rewrite short `depends` entries that name an imported daemon. Pitchfork
-/// resolves bare names inside one namespace, so an imported dependency only
-/// works when it is written out in full.
+/// Rewrite short `depends` entries that name a daemon in another namespace,
+/// imported or inherited. Pitchfork resolves bare names inside one namespace,
+/// so such a dependency only works when it is written out in full.
 ///
 /// A dependency on an import that could not be resolved is dropped rather than
 /// written out, because there is no ID to write. Leaving the bare name would
@@ -3134,6 +3153,50 @@ mod tests {
         let mut names: Vec<_> = starting.daemons.values().map(|d| d.name.clone()).collect();
         names.sort();
         assert_eq!(names, ["api", "cache", "db"]);
+    }
+
+    #[test]
+    fn depends_reaches_daemons_inherited_from_a_parent_config() {
+        // Lowest precedence last, as config discovery orders them.
+        let config = files(&[
+            (
+                "/mono/sub/mise.toml",
+                "[daemons.api]\nrun = 'exec api'\ndepends = ['db', 'cache']\n[daemons.cache]\nrun = 'exec cache'\n",
+            ),
+            (
+                "/mono/mise.toml",
+                "[daemons.db]\nrun = 'exec db'\n[daemons.web]\nrun = 'exec web'\ndepends = ['db']\n",
+            ),
+        ]);
+        let set = load(&config).unwrap();
+        let id = |name: &str| {
+            let root = &set.daemons[name].root;
+            format!("{}/{name}", set.namespace_for(root).unwrap())
+        };
+        let depends = set.daemons["api"].table["depends"].as_array().unwrap();
+        assert_eq!(depends[0]["id"].as_str(), Some(id("db").as_str()));
+        assert_eq!(depends[0]["as"].as_str(), Some("db"));
+        assert_eq!(depends[1].as_str(), Some("cache"));
+        // A daemon beside its dependency keeps the bare name.
+        assert_eq!(set.daemons["web"].table["depends"][0].as_str(), Some("db"));
+        let starting = set.with_dependencies(&["api".to_string()]);
+        assert!(starting.daemons.contains_key("db"));
+    }
+
+    #[test]
+    fn depends_stays_bare_under_a_shared_namespace() {
+        let config = files(&[
+            (
+                "/mono/sub/mise.toml",
+                "[daemons.api]\nrun = 'exec api'\ndepends = ['db']\n",
+            ),
+            (
+                "/mono/mise.toml",
+                "[daemons_settings]\nnamespace = 'mono'\n[daemons.db]\nrun = 'exec db'\n",
+            ),
+        ]);
+        let set = load(&config).unwrap();
+        assert_eq!(set.daemons["api"].table["depends"][0].as_str(), Some("db"));
     }
 
     #[test]
