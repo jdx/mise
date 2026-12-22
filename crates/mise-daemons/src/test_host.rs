@@ -32,7 +32,10 @@ fn init() {
     mise_util::env::set_mise_env(|| &[]);
     mise_util::shells::set_implicit_inline_shell(|| true);
     host::register(Host {
-        is_global_config: |path| path == global_config_path(),
+        is_global_config: |path| {
+            path == global_config_path() || path.ends_with("config.override.toml")
+        },
+        is_override_config: |path| path.ends_with("config.override.toml"),
         config_dir_is_ignored: |_, _| false,
         config_path_is_ignored: |_, _| false,
         config_paths_in_dir: |dir| {

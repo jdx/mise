@@ -1340,30 +1340,11 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
         }
         let files = [(path.clone(), cf.clone())].into_iter().collect();
         // A daemon can extend a template from a config above it or a global one.
-        let mut available: Vec<_> = project
-            .iter()
-            .chain(
-                config
-                    .config_files
-                    .iter()
-                    .filter(|(path, _)| !project.contains_key(*path)),
-            )
-            .map(|(path, cf)| (path.clone(), cf.clone()))
-            .collect();
-        available.sort_by_cached_key(|(path, _)| {
-            let global = crate::config::is_global_config(path);
-            let root = crate::config::config_file::config_root::config_root(path);
-            let depth = root.components().count();
-            (global, std::cmp::Reverse(depth))
-        });
-        let available = available.into_iter().collect();
-        // As with a tool version that no longer parses, daemons that no longer load,
-        // such as ones selecting a removed provider, are that project's problem.
-        if let Err(err) = crate::daemons::glue::load_among(&files, &available)
-            .and_then(|daemons| daemons.add_tool_requests(&mut requests))
-        {
-            crate::config::report_tracked_config_error(&path, &err);
+        let mut available = config.config_files.clone();
+        for (path, cf) in &project {
+            available.entry(path.clone()).or_insert_with(|| cf.clone());
         }
+        keep_daemon_tools(&path, &files, &available, &mut requests);
         // Tools scoped to a task are still referenced by the config.
         let (task_requests, task_templated) =
             crate::config::task_tool_requests(config, &project, &cf, &mut workspace_graphs);
@@ -1379,6 +1360,50 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
     }
     keep_daemon_provider_tools(config, offline, &mut needed).await?;
     Ok(needed)
+}
+
+/// Add the tools the daemons of one tracked config run.
+///
+/// Which `[daemon_templates]` entry a daemon takes depends on precedence that only
+/// loading its project knows, so each file that defines templates gets a turn at
+/// the highest, and the versions of all candidates are kept.
+fn keep_daemon_tools(
+    path: &Path,
+    files: &crate::config::ConfigMap,
+    available: &crate::config::ConfigMap,
+    requests: &mut ToolRequestSet,
+) {
+    let templated = available
+        .iter()
+        .filter(|(_, cf)| !cf.daemon_templates().is_empty());
+    let orders = std::iter::once(available.clone()).chain(templated.map(|(first, cf)| {
+        let mut order = crate::config::ConfigMap::from_iter([(first.clone(), cf.clone())]);
+        order.extend(available.iter().map(|(k, v)| (k.clone(), v.clone())));
+        order
+    }));
+    for order in orders {
+        // Each candidate is resolved against this config's own tools only, as when
+        // its project loads: a version another project declares neither conflicts
+        // with a daemon here nor stands in for it.
+        let mut found = files
+            .values()
+            .find_map(|cf| cf.to_tool_request_set().ok())
+            .unwrap_or_default();
+        // As with a tool version that no longer parses, daemons that no longer load,
+        // such as ones selecting a removed provider, are that project's problem.
+        if let Err(err) = crate::daemons::glue::load_among(files, &order)
+            .and_then(|daemons| daemons.add_tool_requests(&mut found))
+        {
+            crate::config::report_tracked_config_error(path, &err);
+            continue;
+        }
+        for request in found.tools.into_values().flatten() {
+            let source = request.source().clone();
+            if source.is_mise_toml_daemon() {
+                requests.add_version(request, &source);
+            }
+        }
+    }
 }
 
 /// A shared server in global `[daemon_providers]` runs a tool that is in no

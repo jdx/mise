@@ -371,7 +371,6 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
             }
         }
         for (name, declaration) in entries {
-            let (declaration, _) = templates.apply(&name, &root, declaration)?;
             let roots = declared_in.entry(name.clone()).or_default();
             if !roots.contains(&root) {
                 roots.push(root.clone());
@@ -385,6 +384,12 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
                 (declaration, source.clone(), root.clone()),
             );
         }
+    }
+    // Only the declaration that won is completed from its template: one a nearer
+    // config replaced may name a template that is not there.
+    for (name, (declaration, _, root)) in declarations.iter_mut() {
+        let taken = std::mem::replace(declaration, Declaration::Definition(Default::default()));
+        *declaration = templates.apply(name, root, taken)?.0;
     }
     let provider_names = declarations
         .values()
@@ -421,7 +426,7 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
                 &spec,
                 &source,
                 &root,
-                &templates.global(),
+                &templates,
                 &mut set.namespaces,
                 &mut state,
             ) {
@@ -1497,7 +1502,7 @@ fn import(
     spec: &Import,
     source: &Path,
     root: &Path,
-    global_templates: &templates::Templates,
+    loaded_templates: &templates::Templates,
     namespaces: &mut IndexMap<PathBuf, String>,
     state: &mut LoadState,
 ) -> Result<(String, Daemon, Vec<PathBuf>)> {
@@ -1547,8 +1552,9 @@ fn import(
     // the same way here as it will when this root is prepared.
     let mut settings: IndexMap<PathBuf, DaemonSettings> = IndexMap::new();
     let mut available: Vec<String> = Vec::new();
-    // The referenced project's templates, over those of global config.
-    let mut templates = global_templates.clone();
+    // The referenced project's templates, between those of global config and
+    // the global override files, as when that project is the one loaded.
+    let (overrides, mut templates) = loaded_templates.global_tiers();
     for path in &paths {
         // Require trust that already exists rather than letting the parse
         // establish it. `mise x`, `mise run`, `mise install`, `mise watch` and
@@ -1615,6 +1621,7 @@ fn import(
             }
         );
     };
+    templates.extend(overrides);
     let (declaration, template_source) = templates.apply(remote_name, &remote_root, declaration)?;
     let mut paths = paths;
     if let Some(source) = template_source
@@ -3150,6 +3157,48 @@ mod tests {
         let set = load(&config).unwrap();
         assert_eq!(set.daemons["web"].table["run"].as_str(), Some("child"));
         assert_eq!(set.daemons["api"].table["run"].as_str(), Some("parent"));
+    }
+
+    #[test]
+    fn a_replaced_declaration_needs_no_template() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("mise.toml");
+        let child = tmp.path().join("app").join("mise.toml");
+        let config = files(&[
+            (child.to_str().unwrap(), "[daemons.web]\nrun = 'child'\n"),
+            (
+                parent.to_str().unwrap(),
+                "[daemons.web]\nextends = 'missing'\n",
+            ),
+        ]);
+        let set = load(&config).unwrap();
+        assert_eq!(set.daemons["web"].table["run"].as_str(), Some("child"));
+    }
+
+    #[test]
+    fn an_import_ranks_override_templates_as_its_owner_does() {
+        let _serial = import_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        referenced_project(
+            &tmp.path().join("other"),
+            "[daemon_templates.svc]\nrun = 'exec project'\n[daemons.build]\nextends = 'svc'\n",
+        );
+        let app = tmp.path().join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let global = host::global_config_path().with_file_name("config.override.toml");
+        let config = files(&[
+            (
+                global.to_str().unwrap(),
+                "[daemon_templates.svc]\nrun = 'exec override'\n",
+            ),
+            (
+                app.join("mise.toml").to_str().unwrap(),
+                "[daemons.build]\nproject = '../other'\n",
+            ),
+        ]);
+        let set = load(&config).unwrap();
+        let daemon = set.daemons.values().find(|d| d.imported).unwrap();
+        assert_eq!(daemon.table["run"].as_str(), Some("exec override"));
     }
 
     #[test]

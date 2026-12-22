@@ -53,7 +53,10 @@ port = { auto = true, base = 26379 }
 
 The daemon belongs to the project that declares it, as if the whole block were
 written there. Each project, and each checkout, gets its own process, ports and
-data directory, and relative paths resolve against that project.
+data directory, and relative paths resolve against that project. `auto` offsets
+the port of a [linked worktree](./worktrees.md), not of separate
+repositories: set a different `port.base` in each project that must run at the
+same time as another.
 
 A key on the daemon replaces the template's, except `env`, `options` and
 `ports`, which are merged by name with the daemon's entries winning. A template

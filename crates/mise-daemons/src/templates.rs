@@ -43,9 +43,22 @@ impl Templates {
         templates
     }
 
-    /// Only the templates of global config, which every project can use.
-    pub(super) fn global(&self) -> Self {
-        Self(self.0.iter().filter(|t| t.global).cloned().collect())
+    /// The templates every project can use: those of the override files, which
+    /// outrank project config, and those of the rest of global config, which do
+    /// not.
+    pub(super) fn global_tiers(&self) -> (Self, Self) {
+        let (overrides, rest) = self
+            .0
+            .iter()
+            .filter(|t| t.global)
+            .cloned()
+            .partition(|t| host::is_override_config(&t.source));
+        (Self(overrides), Self(rest))
+    }
+
+    /// Put `other` above these in precedence.
+    pub(super) fn extend(&mut self, other: Self) {
+        self.0.extend(other.0);
     }
 
     /// Add a file that takes precedence over those added before it.

@@ -37,3 +37,31 @@ cat >mise.toml <<'TOML'
 extends = "missing"
 TOML
 assert_fail_contains "mise daemons ls 2>&1" 'which is not a daemon template'
+
+# Prune keeps the tool of whichever template a tracked project takes, here one in
+# mise.local.toml that outranks the global one.
+unset MISE_OFFLINE
+cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[daemon_templates.db]
+preset = "postgres"
+tool = "dummy"
+version = "1"
+TOML
+mkdir -p "$HOME/api" "$HOME/elsewhere"
+cd "$HOME/api" || exit 1
+cat >mise.toml <<'TOML'
+[daemons.db]
+extends = "db"
+TOML
+cat >mise.local.toml <<'TOML'
+[daemon_templates.db]
+preset = "postgres"
+tool = "dummy"
+version = "2"
+TOML
+mise install dummy@1.0.0 dummy@2.0.0 dummy@3.0.0
+assert_succeed "mise daemons ls"
+
+cd "$HOME/elsewhere" || exit 1
+assert_contains 'mise prune --dry-run dummy 2>&1' 'dummy@3.0.0'
+assert_not_contains 'mise prune --dry-run dummy 2>&1' 'dummy@2.0.0'
