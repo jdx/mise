@@ -622,6 +622,11 @@ pub fn packages_and_unresolved_from_config(
 /// Merge raw `[bootstrap.packages]` declarations inherited by `target` without
 /// applying host filters. Configs more local than the target are excluded.
 #[cfg(unix)]
+/// The merged `[bootstrap.packages]` entries of every loaded config.
+pub fn package_configs(config: &Config) -> IndexMap<String, PackageTomlConfig> {
+    package_configs_from_config_files(&config.config_files())
+}
+
 pub fn package_configs_for_target(
     config: &Config,
     target: &Path,
@@ -838,14 +843,25 @@ fn prune_declarations_from_config_files(
         }
         #[cfg(not(unix))]
         let _ = file_options;
-        let configs = package_configs_from_config_files(&file);
-        let skipped = |key: &str| configs.get(key).is_some_and(PackageTomlConfig::is_skip);
+        // A file with skips is read again without them: the name a skip
+        // resolves to need not be its key, so it cannot be recognized above.
+        let real = cf
+            .bootstrap_config()
+            .is_some_and(|sys| sys.packages.values().any(PackageTomlConfig::is_skip))
+            .then(|| {
+                package_requests_collecting(&file, &file_taps, false, Skipped::Leave, &mut vec![]).0
+            });
         for manager in managers {
+            let declares = real.as_ref().and_then(|real| real.get(*manager));
+            if declares.into_iter().flatten().any(|request| {
+                request.desired == mise_system_packages::PackageDesiredState::Present
+            }) {
+                declared.insert(manager.to_string());
+            }
             let merged = requests.entry(manager.to_string()).or_default();
             for request in by_mgr.shift_remove(*manager).unwrap_or_default() {
-                if request.desired == mise_system_packages::PackageDesiredState::Present
-                    && !skipped(&format!("{manager}:{}", request.name))
-                    && !skipped(&request.name)
+                if real.is_none()
+                    && request.desired == mise_system_packages::PackageDesiredState::Present
                 {
                     declared.insert(manager.to_string());
                 }
@@ -930,7 +946,16 @@ fn package_requests_collecting(
     IndexMap<String, Vec<PackageRequest>>,
     IndexMap<String, ManagerPackageOptions>,
 ) {
-    let mut merged = package_configs_from_config_files(config_files);
+    let mut merged = match skipped {
+        Skipped::Leave => package_configs_from_config_files(config_files),
+        // prune keeps what a skip names even where its `env` does not select it
+        Skipped::Keep => config_files
+            .values()
+            .rev()
+            .filter_map(|cf| cf.bootstrap_config())
+            .flat_map(|sys| sys.packages)
+            .collect(),
+    };
     // `manager:package` keys that are skipped, which an unprefixed key that
     // resolves to the same package yields to
     let skipped_specs = match skipped {
@@ -1297,11 +1322,30 @@ fn insert_snap_options(
 }
 
 /// Whether `skip = true` leaves out the package a `manager:package` id names,
-/// under that key or under the unprefixed one.
+/// under its key or as what an unprefixed key resolves to.
 pub(crate) fn is_skipped_package(config: &Config, id: &str) -> bool {
     let packages = package_configs_from_config_files(&config.config_files());
-    let skipped = |key: &str| packages.get(key).is_some_and(PackageTomlConfig::is_skip);
-    skipped(id) || id.split_once(':').is_some_and(|(_, name)| skipped(name))
+    let Some((manager, name)) = id.split_once(':') else {
+        return false;
+    };
+    packages.get(name).is_some_and(PackageTomlConfig::is_skip)
+        || skipped_package_identities(&packages).contains(&(manager.to_string(), name.to_string()))
+}
+
+/// The `(manager, package)` pairs that `skip = true` entries name, resolving
+/// unprefixed keys the way their requests are.
+pub fn skipped_package_identities(
+    packages: &IndexMap<String, PackageTomlConfig>,
+) -> std::collections::HashSet<(String, String)> {
+    let available = std::cell::LazyCell::new(available_manager_names);
+    let mut identities = skipped_package_specs(packages);
+    identities.extend(
+        packages
+            .iter()
+            .filter(|(spec, package)| package.is_skip() && !spec.contains(':'))
+            .filter_map(|(spec, package)| resolve_unprefixed(spec, package, &available).ok()),
+    );
+    identities
 }
 
 /// The `(manager, package)` pairs that prefixed `skip = true` keys name.
@@ -1339,11 +1383,19 @@ fn merge_package_configs<'a>(
     // config_files is ordered local -> global; reverse for global -> local
     for cf in config_files.rev() {
         if let Some(sys) = cf.bootstrap_config() {
-            for (spec, version) in sys.packages {
+            for (spec, mut version) in sys.packages {
                 // a skip limited to other platforms or environments leaves the
                 // lower entry in place
                 if version.is_skip() && !skip_applies(&version) {
                     continue;
+                }
+                // a skip still names the package the entry it replaces did
+                if let PackageTomlConfig::Options(skip) = &mut version
+                    && skip.skip
+                    && skip.names.is_empty()
+                    && let Some(PackageTomlConfig::Options(lower)) = merged.get(&spec)
+                {
+                    skip.names = lower.names.clone();
                 }
                 merged.insert(spec, version);
             }
@@ -1628,6 +1680,18 @@ pub fn repos_from_config(config: &Config) -> Vec<RepoRequest> {
     for cf in config.config_files().values().rev() {
         if let Some(sys) = cf.bootstrap_config() {
             for (path_raw, repo) in sys.repos {
+                // a skip names only a path, whatever its other keys hold
+                let skip = repo.skip;
+                let repo = if skip {
+                    // a request needs a URL to be built from: one never used
+                    RepoTomlConfig {
+                        url: Some("skip".to_string()),
+                        rendered: repo.rendered,
+                        ..Default::default()
+                    }
+                } else {
+                    repo
+                };
                 let render = |value: &str| {
                     if repo.rendered {
                         Ok(value.to_string())
@@ -1640,7 +1704,7 @@ pub fn repos_from_config(config: &Config) -> Vec<RepoRequest> {
                     let git_ref = repo.git_ref.as_deref().map(render).transpose()?;
                     Ok((path, url, git_ref))
                 });
-                let (path_raw, mut repo) = match rendered {
+                let (path_raw, repo) = match rendered {
                     Ok((path_raw, url, git_ref)) => (
                         path_raw,
                         RepoTomlConfig {
@@ -1654,15 +1718,6 @@ pub fn repos_from_config(config: &Config) -> Vec<RepoRequest> {
                         continue;
                     }
                 };
-                // A skip entry names only a path, and a request needs a URL to
-                // be built from: give it one that is never used.
-                let skip = repo.skip;
-                if skip {
-                    repo = RepoTomlConfig {
-                        url: Some("skip".to_string()),
-                        ..Default::default()
-                    };
-                }
                 match RepoRequest::from_toml(path_raw.clone(), repo, cf.project_root().as_deref()) {
                     Ok(request) if skip => {
                         merged.shift_remove(&request.path);
@@ -3545,6 +3600,69 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
         )])?;
         let declared = prune_declarations_from_config_files(&only_skips, &tracked, &["brew"])?;
         assert!(!declared.declares("brew"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_counts_declarations_by_the_entry_not_the_resolved_name() -> Result<()> {
+        let tracked = ConfigMap::default();
+        let declared_in = |toml: &str| -> Result<(PruneDeclarations, Vec<String>)> {
+            let (_dir, files) = config_map_from_toml(&[("prune.toml", toml)])?;
+            let (by_mgr, _) = package_requests_collecting(
+                &files,
+                &IndexMap::new(),
+                false,
+                Skipped::Keep,
+                &mut vec![],
+            );
+            let managers = by_mgr.keys().map(String::as_str).collect::<Vec<_>>();
+            let declared = prune_declarations_from_config_files(&files, &tracked, &managers)?;
+            let declaring = managers
+                .iter()
+                .filter(|manager| declared.declares(manager))
+                .map(|manager| manager.to_string())
+                .collect();
+            Ok((declared, declaring))
+        };
+        // a skip renamed per manager declares nothing
+        let names = available_manager_names()
+            .iter()
+            .map(|manager| format!("\"{manager}\" = \"renamed-pkg\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let (_, declaring) = declared_in(&format!(
+            "[bootstrap.packages]\nmise-renamed = {{ skip = true, names = {{ {names} }} }}\n"
+        ))?;
+        assert!(declaring.is_empty(), "{declaring:?}");
+        // an unprefixed skip does not hide a prefixed declaration
+        let (_, declaring) =
+            declared_in("[bootstrap.packages]\n\"brew:jq\" = \"latest\"\njq = { skip = true }\n")?;
+        assert_eq!(declaring, vec!["brew"]);
+        // a skip limited to another environment is still kept
+        let (mut declared, declaring) = declared_in(
+            "[bootstrap.packages]\n\"brew:jq\" = { skip = true, env = \"mise-no-such-env\" }\n",
+        )?;
+        assert!(declaring.is_empty(), "{declaring:?}");
+        assert_eq!(declared.take("brew").len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_minimal_skip_keeps_the_names_of_the_entry_it_replaces() -> Result<()> {
+        let (_dir, files) = config_map_from_toml(&[
+            (
+                "local.toml",
+                "[bootstrap.packages]\nssl = { skip = true }\n",
+            ),
+            (
+                "base.toml",
+                "[bootstrap.packages]\nssl = { names = { apt = \"libssl-dev\", brew = \"openssl\" } }\n",
+            ),
+        ])?;
+        let packages = package_configs_from_config_files(&files);
+        assert!(packages["ssl"].is_skip());
+        assert_eq!(packages["ssl"].name_for("apt"), Some("libssl-dev"));
         Ok(())
     }
 

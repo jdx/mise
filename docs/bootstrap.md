@@ -264,8 +264,15 @@ directory does not `notify` a skipped service, and a Compose project does not
 wait for a skipped entry in its `depends_on`. Skipping something does not skip
 what needs it, so skip those entries too.
 
+A skipped systemd unit or LaunchAgent keeps its name: a user-scope
+`[bootstrap.services]` entry with the same name is still rejected, so it cannot
+overwrite what is installed.
+
 For packages, use the same key as the inherited entry. A prefixed key such as
 `"apt:jq"` also skips an unprefixed `jq` entry that would install through `apt`.
+A skip keeps the `names` of the entry it replaces from a lower config. If you
+replace the only declaration of a package in place, leave its `names` on the
+skip, so that prune still knows which package to keep.
 On files, directories, and packages, a skip with `os` (and, for packages, `env`)
 applies only where the selector matches. Naming a package on the command line,
 as in `mise bootstrap packages apply apt:jq`, still installs it.

@@ -74,3 +74,20 @@ assert "cat $removed" "mine"
 assert_fail "test -e $skipped"
 assert_fail "test -e $skipped_dir"
 assert_succeed "mise bootstrap files status --missing"
+
+# a skip needs only the path: a url that does not render does not bring the
+# inherited repo back. A skipped unit keeps its name.
+cat >mise.toml <<'EOF'
+[bootstrap.repos."~/src/mise-skipped-repo"]
+skip = true
+url = "{{ nope"
+[bootstrap.linux.systemd.units.mise-skipped-unit]
+skip = true
+[bootstrap.services.mise-skipped-unit]
+scope = "user"
+command = "true"
+EOF
+
+assert_not_contains "mise bootstrap repos status 2>&1" "mise-skipped-repo"
+# so a user service cannot write over what an earlier run installed
+assert_fail "mise bootstrap services apply --dry-run" "declare it once"

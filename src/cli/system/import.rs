@@ -154,13 +154,24 @@ impl SystemImport {
         let configured_packages = system::package_configs_for_target(&config, &path);
         let target_taps = target_brew_taps(&path)?;
         let target_packages = target_bootstrap_packages(&path)?;
-        // a skipped formula is left as it is, not recorded
+        // A skipped formula is left as it is, not recorded: skipped by any loaded
+        // config, under its own key or one that resolves to it, or by the file
+        // written to, which may not be loaded.
+        let mut skipped = system::skipped_package_identities(&system::package_configs(&config));
+        skipped.extend(system::skipped_package_identities(
+            &target_packages.clone().into_iter().collect(),
+        ));
         let formulae = formulae
             .into_iter()
             .filter(|formula| {
-                !configured_packages
-                    .get(&formula.config_key())
-                    .is_some_and(PackageTomlConfig::is_skip)
+                let key = formula.config_key();
+                let target_skips = target_packages
+                    .get(&key)
+                    .is_some_and(PackageTomlConfig::is_skip);
+                !target_skips
+                    && key.split_once(':').is_none_or(|(manager, name)| {
+                        !skipped.contains(&(manager.to_string(), name.to_string()))
+                    })
             })
             .collect::<Vec<_>>();
         let mut taps = BTreeMap::new();
