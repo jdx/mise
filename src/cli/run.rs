@@ -1834,15 +1834,11 @@ impl Run {
             .filter_map(|task| task.cf.clone())
             .collect();
 
-        // Validate deps configuration before toolset construction can install
-        // anything, then retain the engine for execution below.
+        // The toolset needs every config file of the selected subprojects,
+        // whether or not `[deps]` providers run.
         let mut layered_subdir_configs = vec![];
-        let deps_engine = if self.no_deps {
-            None
-        } else if subdir_configs.is_empty() {
-            Some(DepsEngine::new(&config)?)
-        } else {
-            let mut deps_config_files = config.config_files.clone();
+        let mut deps_config_files = config.config_files.clone();
+        if !subdir_configs.is_empty() {
             let selected_config_roots: HashSet<_> =
                 subdir_configs.iter().map(|cf| cf.config_root()).collect();
             for config_root in subdir_configs.iter().map(|cf| cf.config_root()).unique() {
@@ -1863,6 +1859,15 @@ impl Run {
                     && config.project_root.as_ref() != Some(&config_root)
             });
             layered_subdir_configs.extend(deps_config_files.values().cloned());
+        }
+
+        // Validate deps configuration before toolset construction can install
+        // anything, then retain the engine for execution below.
+        let deps_engine = if self.no_deps {
+            None
+        } else if subdir_configs.is_empty() {
+            Some(DepsEngine::new(&config)?)
+        } else {
             Some(DepsEngine::new_task_monorepo(
                 &config,
                 deps_config_files.into_values(),
