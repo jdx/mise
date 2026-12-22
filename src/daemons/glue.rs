@@ -16,6 +16,7 @@ use crate::args::ToolArg;
 use crate::config::Config;
 use crate::config::config_file::mise_toml::MiseToml;
 use crate::config::env_directive::EnvDirective;
+use crate::dirs;
 use crate::task::GetMatchingExt;
 use crate::toolset::{ToolRequest, ToolRequestSet, ToolSource, Toolset, ToolsetBuilder};
 
@@ -499,12 +500,26 @@ impl DaemonSetExt for DaemonSet {
                 Some(dir) => daemon.root.join(dir),
                 None => daemon.root.clone(),
             };
+            let seen;
+            let config = if dirs::CWD.as_deref() == Some(dir.as_path()) {
+                config
+            } else {
+                seen = config_seen_from(config, &dir).await?;
+                &seen
+            };
             if !task_exists(config, &dir, task).await? {
                 bail!("daemon {} runs unknown task {task:?}", daemon.name);
             }
         }
         Ok(())
     }
+}
+
+/// The config of a `mise run` started in `dir`: its config hierarchy, vars and env. A daemon
+/// reached through `project =` finds its task there, not in the project that refers to it.
+async fn config_seen_from(config: &Arc<Config>, dir: &Path) -> Result<Arc<Config>> {
+    let files = config_for_root(config, dir).await?.config_files.clone();
+    config.seen_from(dir, files, true).await
 }
 
 /// Whether `mise run <task>` started in `dir`, which is how a task daemon runs, finds a task.
@@ -516,7 +531,11 @@ async fn task_exists(config: &Arc<Config>, dir: &Path, task: &str) -> Result<boo
     let ctx = name
         .starts_with("//")
         .then(|| crate::task::TaskLoadContext::from_pattern(&name));
-    let all_tasks = config.tasks_with_context(ctx.as_ref()).await?;
+    let all_tasks = if config.cwd() == Some(dir) && dirs::CWD.as_deref() != Some(dir) {
+        config.tasks_seen_from_here(ctx.as_ref()).await?
+    } else {
+        config.tasks_with_context(ctx.as_ref()).await?
+    };
     let tasks = crate::task::build_task_ref_map(all_tasks.iter());
     // Match like `mise run`, so a file task matches without its extension.
     if !tasks.get_matching(&name)?.is_empty() {
