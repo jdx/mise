@@ -57,15 +57,17 @@ assert_directory_exists "$python313"
 # The cleanup ran and put it off, rather than not running at all.
 assert_not_contains "cat '$MISE_STATE_DIR/tool-purgatory.json'" '"remove_after": 0'
 rm -f "$MISE_STATE_DIR/tool-purgatory.json"
-# An environment whose receipt cannot be read still goes when it is due.
+# An environment whose receipt cannot be read still goes when it is due, and
+# another that is not due does not hold up the cleanup.
 broken="$installs/6.1~uv~0123456789abcdef"
 cp -a "$old" "$broken"
 echo 'not a receipt' >"$broken/.mise-uv/python.json"
+cp -a "$broken" "$installs/6.1~uv~fedcba9876543210"
 printf '{"schema_version":1,"entries":{"broken":{"install_path":"%s","display":"broken cowsay","remove_after":0}}}' \
   "$broken" >"$MISE_STATE_DIR/tool-purgatory.json"
 assert_succeed "mise ls"
 assert_directory_not_exists "$broken"
-rm -f "$MISE_STATE_DIR/tool-purgatory.json"
+rm -rf "$MISE_STATE_DIR/tool-purgatory.json" "$installs/6.1~uv~fedcba9876543210"
 # Declining the old environment at the prompt keeps its Python too, even when the
 # Python's removal is confirmed. The prompts come in tool order: cowsay, Python.
 if script -qec true /dev/null >/dev/null 2>&1; then

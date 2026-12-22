@@ -1858,6 +1858,8 @@ struct EnvPythons {
     /// Each environment with a virtualenv's interpreter, fully resolved. A
     /// later patch release can move it away from the receipt's Python.
     venvs: Vec<(PathBuf, PathBuf)>,
+    /// One whose interpreter cannot be told, so it may run on any Python.
+    unknown: Option<PathBuf>,
 }
 
 struct EnvPython {
@@ -1878,36 +1880,49 @@ impl EnvPythons {
         ];
         let mut receipts = vec![];
         let mut venvs = vec![];
+        let mut unknown = None;
         for env in envs {
-            for python in crate::backend::pipx::venv_interpreters(&env)? {
-                if let Ok(python) = python.canonicalize() {
-                    venvs.push((env.clone(), python));
+            // A broken receipt must not stop removals that are not of a Python.
+            let mut read = || -> Result<()> {
+                for python in crate::backend::pipx::venv_interpreters(&env)? {
+                    if let Ok(python) = python.canonicalize() {
+                        venvs.push((env.clone(), python));
+                    }
                 }
-            }
-            let (ReceiptRuntime::Python(key)
-            | ReceiptRuntime::Other {
-                installed: Some(key),
-                ..
-            }) = receipt_python_key(&env, &python_ba, &python_roots)?
-            else {
-                continue;
+                let (ReceiptRuntime::Python(key)
+                | ReceiptRuntime::Other {
+                    installed: Some(key),
+                    ..
+                }) = receipt_python_key(&env, &python_ba, &python_roots)?
+                else {
+                    return Ok(());
+                };
+                let receipt = env.join(".mise-uv/python.json");
+                let contents = crate::file::read_to_string(&receipt)?;
+                let (interpreter, _) = selected_python_receipt(&contents, &receipt)?;
+                receipts.push(EnvPython {
+                    env: env.clone(),
+                    key,
+                    interpreters: [
+                        Some(resolve_receipt_python(&interpreter)),
+                        interpreter.canonicalize().ok(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+                });
+                Ok(())
             };
-            let receipt = env.join(".mise-uv/python.json");
-            let contents = crate::file::read_to_string(&receipt)?;
-            let (interpreter, _) = selected_python_receipt(&contents, &receipt)?;
-            receipts.push(EnvPython {
-                env,
-                key,
-                interpreters: [
-                    Some(resolve_receipt_python(&interpreter)),
-                    interpreter.canonicalize().ok(),
-                ]
-                .into_iter()
-                .flatten()
-                .collect(),
-            });
+            if let Err(err) = read() {
+                debug!("{err:#}; keeping every Python for {}", display_path(&env));
+                unknown = Some(env);
+            }
         }
-        Ok(Self { receipts, venvs })
+        Ok(Self {
+            receipts,
+            venvs,
+            unknown,
+        })
     }
 
     /// The environment that runs on the installation `tv`, listed under `key`.
@@ -1940,6 +1955,11 @@ impl EnvPythons {
                         }))
             })
             .map(|python| python.env.as_path())
+            .or_else(|| {
+                self.unknown
+                    .as_deref()
+                    .filter(|_| *tv.ba() == BackendArg::from("python"))
+            })
     }
 }
 

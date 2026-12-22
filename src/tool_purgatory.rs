@@ -283,17 +283,10 @@ pub async fn auto_prune() -> Result<()> {
     for (_, entry) in &due {
         if let Some((_, tv)) = prunable_by_path.get(&entry.install_path) {
             let candidates = prunable_by_path.values().map(|(_, tv)| tv);
-            // It only matters if the removal fails, so a receipt that cannot be
-            // read does not stop it: any Python could be the one in use.
-            let pythons = crate::toolset::pythons_run_by(tv, candidates).unwrap_or_else(|err| {
-                debug!("{err:#}; keeping every Python if {} stays", entry.display);
-                prunable_by_path
-                    .values()
-                    .filter(|(_, tv)| *tv.ba() == BackendArg::from("python"))
-                    .map(|(_, tv)| tv.install_path())
-                    .collect()
-            });
-            runs_on.insert(entry.install_path.clone(), pythons);
+            runs_on.insert(
+                entry.install_path.clone(),
+                crate::toolset::pythons_run_by(tv, candidates)?,
+            );
         }
     }
     let mut held = HashSet::new();
@@ -393,6 +386,10 @@ pub async fn auto_prune() -> Result<()> {
             {
                 Ok(()) => {
                     pr.finish();
+                    // A `postuninstall` hook can put it straight back.
+                    if !info.is_removed() {
+                        held.extend(runs_on.get(install_path).into_iter().flatten().cloned());
+                    }
                     uninstalled.push(info);
                     install_state_changed = true;
                     match remove_missing_links(&installs_dir) {
