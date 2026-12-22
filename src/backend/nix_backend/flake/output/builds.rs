@@ -136,15 +136,15 @@ pub(in super::super) fn hold(root: &Path) -> io::Result<File> {
 
 /// Where a link at `path` is really made. The caller records and creates it at
 /// this one location, as a parent that is itself a link may later, or between
-/// those two steps, point elsewhere.
+/// those two steps, point elsewhere. A parent that cannot be resolved is an
+/// error, as it could appear as a link before this one is created.
 pub(in super::super) fn link_location(path: &Path) -> io::Result<PathBuf> {
     let path = std::path::absolute(path)?;
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-        && let Ok(parent) = parent.canonicalize()
-    {
-        return Ok(parent.join(name));
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => Ok(parent.canonicalize()?.join(name)),
+        // Nothing can be linked at `/` or a path ending in `..`.
+        _ => Ok(path),
     }
-    Ok(path)
 }
 
 /// Remove unused outputs. Never turns a finished build into a failure.
@@ -522,6 +522,14 @@ mod tests {
         assert_eq!(fixture.collect_after(LATER)?, 1);
         let link = fixture.data.join("result");
         assert!(keep(&prefix, Some(&link)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_link_in_a_missing_directory_has_no_location() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let err = link_location(&temp.path().join("absent/result")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
         Ok(())
     }
 

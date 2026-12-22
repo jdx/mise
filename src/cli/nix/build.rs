@@ -145,7 +145,9 @@ impl Build {
         )
         .await?;
         if let Some(link) = &self.out_link {
-            let link = crate::backend::nix_flake::link_location(link)?;
+            use eyre::WrapErr;
+            let link = crate::backend::nix_flake::link_location(link)
+                .wrap_err_with(|| format!("linking {}", link.display()))?;
             // Recorded first: a link cleanup does not know of would dangle.
             crate::backend::nix_flake::keep_build(&path, Some(&link))?;
             out_link(&path, &link)?;
