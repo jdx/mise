@@ -229,7 +229,7 @@ class CaskFlightSteps
       base = "staged_path"
       path = path.delete_prefix("{{staged_path}}/")
     end
-    if path.start_with?("$APPDIR", HOMEBREW_PREFIX, "$HOME/")
+    if path == "$HOME" || path.start_with?("$APPDIR", HOMEBREW_PREFIX, "$HOME/")
       base = nil
     else
       base ||= "staged_path" unless path.start_with?("/", "~", "{{")

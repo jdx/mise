@@ -2301,6 +2301,7 @@ end
     symlink "a", "{{appdir}}/b"
     symlink "#{appdir}/a", "#{HOMEBREW_PREFIX}/bin/a"
     symlink staged_path/"bin/*", "$HOME/.local/bin", source_glob: true
+    symlink "a", "$HOME"
     on_macos do
       run "#{HOMEBREW_PREFIX}/bin/a", guards: [{ condition: "on", value: "linux" }]
     end
@@ -2340,13 +2341,14 @@ end"##,
             serde_json::json!({"base": "staged_path", "path": "bin/*"})
         );
         assert!(steps[4]["target"].get("base").is_none());
+        assert!(steps[5]["target"].get("base").is_none());
         assert_eq!(
-            steps[5]["command"],
+            steps[6]["command"],
             serde_json::json!({"base": "homebrew_prefix", "path": "bin/a"})
         );
         // A block's guards add to the step's own.
         assert_eq!(
-            steps[5]["guards"],
+            steps[6]["guards"],
             serde_json::json!([
                 {"condition": "on", "value": "macos"},
                 {"condition": "on", "value": "linux"}
