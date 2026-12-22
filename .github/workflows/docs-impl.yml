@@ -92,7 +92,7 @@ jobs:
           # tool's checksum. Without a pin, minimum_release_age and the cached
           # binary keep CI on an older release. mise.toml's [deps.<name>.upgrade]
           # tables need 2026.12.11 or later.
-          version: 2026.12.14
+          version: 2026.12.15
           install_args: aube node
           github_token: ${{ github.token }}
       - run: aube install
@@ -278,7 +278,7 @@ jobs:
           # tool's checksum. Without a pin, minimum_release_age and the cached
           # binary keep CI on an older release. mise.toml's [deps.<name>.upgrade]
           # tables need 2026.12.11 or later.
-          version: 2026.12.14
+          version: 2026.12.15
           install_args: aube node
           github_token: ${{ secrets.MISE_GH_TOKEN || github.token }}
       # Check the API directly instead of bootstrapping the rate-limit helper,
