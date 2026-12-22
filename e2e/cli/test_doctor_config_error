@@ -30,7 +30,8 @@ report_keys=$(jq -c '[has("config_files"), has("toolset"), has("paths")]' <<<"$d
 assert_contains_text "$report_keys" "[true,false,false]"
 assert_fail "MISE_DUMMY_VERSION=-x mise doctor --json"
 
-# A secret that matches part of a report key must not rename the key.
-printf '[tools]\n' >mise.toml
-report_keys=$( (SECRET_TOKEN=config mise doctor --json 2>/dev/null || true) | jq -c '[has("config_files"), has("ignored_config_files")]')
-assert_contains_text "$report_keys" "[true,true]"
+# A secret that matches part of a report key must not rename the key. The missing
+# dirs.config shows that redaction is on.
+printf '[env]\nSECRET_TOKEN = { value = "config", redact = true }\n' >mise.toml
+report_keys=$( (mise doctor --json 2>/dev/null || true) | jq -c '[has("config_files"), has("ignored_config_files"), (.dirs | has("config"))]')
+assert_contains_text "$report_keys" "[true,true,false]"
