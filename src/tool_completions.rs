@@ -75,6 +75,54 @@ fn registry_defaults(tv: &ToolVersion) -> &'static [RegistryCompletion] {
         .unwrap_or_default()
 }
 
+/// Fails where the registry says how to complete `command`, or the tool that `command`
+/// names, and only `experimental` being off keeps mise from using it. Asked once nothing
+/// else has a script to give, so that the message says what to change.
+pub(crate) async fn ensure_registry_not_gated(
+    config: &Arc<Config>,
+    backend: &Arc<dyn Backend>,
+    tv: &ToolVersion,
+    command: &str,
+    shell: &str,
+) -> Result<()> {
+    if Settings::get().experimental_enabled(&mise_config::experimental::COMPLETIONS) {
+        return Ok(());
+    }
+    let listed = tv
+        .ba()
+        .registry_tool()
+        .map(|tool| tool.completions)
+        .unwrap_or_default();
+    let mut found = listed
+        .iter()
+        .find(|completion| completion.command == command && completion.covers(shell));
+    // `command` may name the tool rather than one of its executables
+    if found.is_none()
+        && backend
+            .which_spawnable(config, tv, command)
+            .await?
+            .is_none()
+    {
+        for completion in listed.iter().filter(|completion| completion.covers(shell)) {
+            if backend
+                .which_spawnable(config, tv, completion.command)
+                .await?
+                .is_some()
+            {
+                found = Some(completion);
+                break;
+            }
+        }
+    }
+    if let Some(completion) = found {
+        bail!(
+            "completions for {} from mise's registry are experimental. Enable them with `mise settings experimental=true`",
+            completion.command
+        );
+    }
+    Ok(())
+}
+
 /// Applies `[completions]` and the registry to `commands`, the commands activation
 /// registers a completion loader for in `shell`, which arrives holding those a packslip
 /// release ships a completion for. Adds each command an active, installed tool provides

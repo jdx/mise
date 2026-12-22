@@ -1804,6 +1804,8 @@ pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) ->
         {
             return Ok(script);
         }
+        crate::tool_completions::ensure_registry_not_gated(config, &backend, &tv, command, shell)
+            .await?;
         bail!(
             "mise does not know the {shell} completion of {}: it was not installed from a packslip, and neither [completions] nor the registry says how {command} prints one",
             tv.style()
@@ -1829,6 +1831,8 @@ pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) ->
         {
             return Ok(script);
         }
+        crate::tool_completions::ensure_registry_not_gated(config, &backend, &tv, command, shell)
+            .await?;
         if declares_completion(&statement, shell) {
             bail!(
                 "the packslip of {} declares a {shell} completion, but none of the files it names are in the install: the resource fetch failed or was skipped",
