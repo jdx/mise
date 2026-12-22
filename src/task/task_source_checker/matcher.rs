@@ -326,7 +326,9 @@ pub(super) fn pattern_from_path(path: &Path) -> Option<String> {
 /// `match_root`-relative path. Relative entries therefore stay anchored at the
 /// task directory while `..` climbs out of it: `match_root=/ws`,
 /// `task_cwd=/ws/lib/worker`, `src/**/*.go` → `lib/worker/src/**/*.go` and
-/// `../shared/*.go` → `lib/shared/*.go`.
+/// `../shared/*.go` → `lib/shared/*.go`. An include with a directory part that
+/// resolves directly into `match_root` stays anchored there: `../../go.mod` →
+/// `/go.mod`, while a bare `go.mod` keeps matching at any depth.
 ///
 /// A pattern resolving outside `match_root` is returned unchanged, as is one
 /// whose `..` would collapse a glob component. Gitignore syntax cannot express
@@ -390,10 +392,18 @@ pub(super) fn normalize_parts(
     if rel_str.is_empty() {
         return raw();
     }
-    let rel_str = if rel_str.starts_with(['!', '#']) {
+    // Gitignore matches a pattern without a slash at any depth. `../shared.txt`
+    // and `/ws/shared.txt` name one file, so an include that resolves directly
+    // into the root keeps a leading slash. Bare names and exclusions do not:
+    // `!*.log` in an input group arrives here as an absolute path and has to
+    // keep excluding at any depth.
+    let names_one_place = prefix.is_empty() && body_path.components().nth(1).is_some();
+    let rel_str = if names_one_place && !rel_str.contains('/') {
+        format!("/{rel_str}")
+    } else if rel_str.starts_with(['!', '#']) {
         format!("\\{rel_str}")
     } else {
-        rel_str.to_string()
+        rel_str
     };
     format!("{prefix}{rel_str}")
 }
@@ -756,6 +766,40 @@ mod tests {
             &matcher,
             Path::new("/workspace/lib/worker/../shared/util.go")
         ));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn matcher_root_file_named_by_a_path_does_not_match_nested_files() {
+        let root = Path::new("/ws");
+        let task_cwd = Path::new("/ws/b");
+        for source in ["../shared.txt", "/ws/shared.txt", "{../shared.txt,src/**}"] {
+            let matcher = build_source_matcher(root, task_cwd, &[source.to_string()]);
+            assert!(is_source(&matcher, Path::new("/ws/shared.txt")), "{source}");
+            assert!(
+                !is_source(&matcher, Path::new("/ws/a/shared.txt")),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn matcher_rooted_bare_exclusion_still_matches_at_any_depth() {
+        let root = Path::new("/ws");
+        let sources = vec!["src/**".to_string(), "!/ws/*.log".to_string()];
+        let matcher = build_source_matcher(root, root, &sources);
+        assert!(!is_source(&matcher, Path::new("/ws/src/debug.log")));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn output_matcher_root_path_does_not_match_nested_directories() {
+        let root = Path::new("/project");
+        let matcher = build_output_matcher(root, &["./dist".to_string()]).unwrap();
+
+        assert!(is_output(&matcher, &root.join("dist/app.js"), false));
+        assert!(!is_output(&matcher, &root.join("pkg/dist"), true));
     }
 
     #[test]

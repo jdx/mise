@@ -884,6 +884,11 @@ sources = ["src/**", "tests/**", "pyproject.toml", "../../uv.lock", "^src/**"]
 
 See [upstream sources](/tasks/workspace-graph.html#upstream-sources).
 
+`mise run --affected` matches changed files against these patterns the way
+gitignore does. In a task at the monorepo root, a bare name such as `go.mod`
+also matches that name in every subdirectory. A path such as `./go.mod`, or
+`../../go.mod` from a project, names that file alone.
+
 #### Excluding sources
 
 Entries in `sources` that start with `!` are excluded, following the convention

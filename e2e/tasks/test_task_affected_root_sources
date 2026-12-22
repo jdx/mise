@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+
+# A source naming a root file (`../shared.txt`, or an input group entry at the
+# root) selects on that file alone, not on same-named files in other projects.
+
+cat <<'EOF' >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["a", "b"]
+
+[monorepo.projects."custom:a"]
+root = "a"
+
+[monorepo.projects."custom:b"]
+root = "b"
+
+[task_config]
+cascade = true
+
+[task_config.input_groups]
+root = ["grouped.txt"]
+
+[settings]
+experimental = true
+EOF
+
+mkdir -p a/src b/src
+for project in a b; do
+  cat <<EOF >"$project/mise.toml"
+[tasks.test]
+sources = ["src/**", "../shared.txt", "@group:root"]
+run = "echo $project"
+EOF
+  echo initial >"$project/src/lib.txt"
+  echo initial >"$project/shared.txt"
+  echo initial >"$project/grouped.txt"
+done
+echo initial >shared.txt
+echo initial >grouped.txt
+
+git init -q
+git config user.email test@example.com
+git config user.name Test
+git add .
+git commit -qm initial
+
+affected="mise run --affected --affected-base HEAD~1 --affected-explain '//...:test'"
+
+echo changed >>a/shared.txt
+echo changed >>a/grouped.txt
+git commit -qam nested-files
+assert_contains "$affected" "//a:test"
+assert_not_contains "$affected" "//b:test"
+
+echo changed >>shared.txt
+git commit -qam root-shared
+assert_contains "$affected" "//b:test"
+
+echo changed >>grouped.txt
+git commit -qam root-grouped
+assert_contains "$affected" "//b:test"
