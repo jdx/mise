@@ -438,14 +438,19 @@ fn load_from(files: &ConfigMap, available: &ConfigMap, dir: Option<&Path>) -> Re
             );
         }
     }
-    let mut skipped = std::collections::BTreeSet::new();
-    declarations.retain(|name, (_, _, root)| {
-        let left_out = private.contains(name);
-        if left_out {
-            skipped.insert((root.clone(), name.clone()));
-        }
-        !left_out
-    });
+    // Every inherited root declaring a left-out name, not only the winning one.
+    let skipped = private
+        .iter()
+        .flat_map(|name| {
+            declared_in
+                .get(name)
+                .into_iter()
+                .flatten()
+                .filter(|root| inherited_roots.contains(*root))
+                .map(|root| (root.clone(), name.clone()))
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    declarations.retain(|name, _| !private.contains(name));
     let provider_names = declarations
         .values()
         .filter_map(|(decl, _, _)| match decl {
@@ -4474,8 +4479,17 @@ three = ["two", "c"]
         // Emptied, `default` still stops a bare start from taking `mail`.
         assert!(set.group("default").is_some_and(|g| g.daemons.is_empty()));
 
+        // A shared server is read back from the main checkout's files.
+        let _lock = crate::test_host::IMPORT_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::test_host::trust(&primary);
+        std::fs::write(&main, "[daemons.db]\nrun = 'db'\n").unwrap();
+        std::fs::write(&local, format!("[daemons.db]\n{shared}\n")).unwrap();
         let config = layered("run = 'db'", &format!("[daemons.db]\n{shared}\n"));
         let set = load_for_dir(&config, &nested).unwrap();
+        assert!(set.import_errors.is_empty(), "{:?}", set.import_errors);
+        assert!(set.daemons.values().any(|daemon| daemon.name == "db"));
         assert!(set.skipped.is_empty());
         assert_eq!(set.group("default").unwrap().daemons, ["db"]);
 
@@ -4490,6 +4504,7 @@ three = ["two", "c"]
         ]);
         let set = load_for_dir(&config, &nested).unwrap();
         assert!(set.groups.is_empty());
+        assert_eq!(set.skipped.len(), 2);
     }
 
     #[test]

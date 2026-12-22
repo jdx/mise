@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::daemons::glue::DaemonSetExt;
@@ -42,6 +44,7 @@ pub struct ToolsetBuilder {
     args_are_task_tools: bool,
     task_tools_lockfile_owner: Option<(ToolSource, Vec<ToolArg>)>,
     daemons_config: Option<Arc<Config>>,
+    left_out_daemons: BTreeSet<(PathBuf, String)>,
 }
 
 impl ToolsetBuilder {
@@ -139,6 +142,12 @@ impl ToolsetBuilder {
         self
     }
 
+    /// Take no tools from these daemons, by declaring root and name.
+    pub(crate) fn without_daemons(mut self, daemons: BTreeSet<(PathBuf, String)>) -> Self {
+        self.left_out_daemons = daemons;
+        self
+    }
+
     /// Build a toolset from configuration, environment, and arguments without resolving versions.
     pub fn build_unresolved(self, config: &Arc<Config>) -> Result<Toolset> {
         let mut toolset = Toolset {
@@ -213,10 +222,22 @@ impl ToolsetBuilder {
             .map(|(path, cf)| (path.clone(), cf.clone()))
             .collect();
         let scoped_daemons;
-        let daemons = if self.config_files.is_none() && matches!(self.scope, ConfigScope::All) {
-            self.daemons_config.as_ref().unwrap_or(config).daemons()?
+        let owner = self
+            .daemons_config
+            .as_ref()
+            .or(self.config_files.is_none().then_some(config));
+        let daemons = if let Some(owner) = owner
+            && matches!(self.scope, ConfigScope::All)
+        {
+            owner.daemons()?
         } else {
-            scoped_daemons = crate::daemons::glue::load_among(&scoped_files, &config.config_files)?;
+            let mut among = crate::daemons::glue::load_among(&scoped_files, &config.config_files)?;
+            among.daemons.retain(|name, daemon| {
+                !self
+                    .left_out_daemons
+                    .contains(&(daemon.root.clone(), name.clone()))
+            });
+            scoped_daemons = among;
             &scoped_daemons
         };
         if !daemons.daemons.values().any(|daemon| daemon.tool.is_some()) {

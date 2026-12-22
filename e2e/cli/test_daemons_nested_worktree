@@ -108,7 +108,7 @@ cat >>"$main_root/mise.toml" <<'TOML'
 [tasks.here]
 dir = "{{cwd}}"
 daemons = ["db"]
-run = "true"
+run = "echo here-port=$DB_PORT"
 TOML
 : >"$DAEMON_LOG"
 assert_fail "mise run here" "inherits it only with main_checkout = true"
@@ -134,6 +134,15 @@ cd "$main_root/apps/wt" || exit 1
 assert_contains "mise run apps" "port=25000"
 assert_contains "mise run apps" "This is Dummy"
 
+# An inherited task run below a worktree that declares the daemon itself gets that
+# daemon's variables, the same one it starts.
+printf '[daemons.db]\nrun = "sleep 30"\nport = 26000\n' >mise.local.toml
+mise trust -q mise.local.toml
+mkdir -p sub
+cd sub || exit 1
+assert_contains "mise run here" "here-port=26000"
+cd .. || exit 1
+
 # The worktree's own task keeps its own daemons wherever it runs.
 cat >mise.local.toml <<TOML
 [daemons.mine]
@@ -145,3 +154,27 @@ run = "true"
 TOML
 mise trust -q mise.local.toml
 assert_succeed "mise run elsewhere"
+
+# A monorepo task in the worktree takes no tools from a daemon left out of it.
+export MISE_EXPERIMENTAL=1
+mkdir -p "$HOME/mono/apps"
+cd "$HOME/mono" || exit 1
+git init -q -b main
+printf 'monorepo_root = true\n[monorepo]\nconfig_roots = ["apps"]\n' >mise.toml
+printf '[tasks.tool]\nrun = "command -v dummy || echo nodummy"\n' >apps/mise.toml
+git add .
+git commit -qm monorepo
+git worktree add -q .claude/worktrees/old -b old
+cat >>mise.toml <<'TOML'
+[daemons.tooled]
+preset = "redis"
+tool = "dummy"
+version = "1"
+TOML
+mise trust -q mise.toml
+mise trust -q apps/mise.toml
+assert_contains "mise run //apps:tool" "bin/dummy"
+cd .claude/worktrees/old || exit 1
+mise trust -q mise.toml
+mise trust -q apps/mise.toml
+assert "mise run //apps:tool" "nodummy"

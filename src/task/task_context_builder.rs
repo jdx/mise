@@ -149,6 +149,9 @@ impl TaskContextBuilder {
         if let Some((config_path, task_dir)) = Self::toolset_hierarchy(config, task, task_cf) {
             let config_path = canonicalize_path(config_path);
             let cache_key = (config_path.clone(), canonicalize_path(task_dir));
+            // Such a view depends on where the task runs, which the cache key does not hold.
+            let view = Self::left_out_view(config, task).await?;
+            let cacheable = view.is_none() && tools.is_empty() && task.tools.is_empty();
 
             trace!(
                 "task {} using monorepo config file context from {}",
@@ -157,7 +160,7 @@ impl TaskContextBuilder {
             );
 
             // Check cache first if no task-specific tools or CLI args
-            if tools.is_empty() && task.tools.is_empty() {
+            if cacheable {
                 let cache = self
                     .toolset_cache
                     .read()
@@ -199,12 +202,18 @@ impl TaskContextBuilder {
                 builder =
                     builder.with_task_tool_lockfile_owner(task_cf.source(), &task.tool_args()?);
             }
+            builder = match view {
+                Some(view) => builder.with_daemons_from(view),
+                // A task staying in a nested worktree takes no tools from the daemons
+                // left out of it, though its hierarchy still declares them.
+                None => builder.without_daemons(config.daemons()?.skipped.clone()),
+            };
             let task_ts = builder.build(config).await?;
 
             trace!("task {} final toolset: {:?}", task.name, task_ts);
 
             // Cache the toolset if no task-specific tools or CLI args
-            if tools.is_empty() && task.tools.is_empty() {
+            if cacheable {
                 let mut cache = self
                     .toolset_cache
                     .write()
@@ -222,9 +231,8 @@ impl TaskContextBuilder {
             trace!("task {} using standard toolset build", task.name);
             // Standard toolset build - includes all config files
             let mut builder = ToolsetBuilder::new().with_args(tools).with_task_tool_args();
-            if let Some(root) = Self::main_checkout_root(config, task).await? {
-                let owner = crate::daemons::glue::config_for_root(config, &root).await?;
-                builder = builder.with_daemons_from(owner);
+            if let Some(view) = Self::left_out_view(config, task).await? {
+                builder = builder.with_daemons_from(view);
             }
             builder.build(config).await
         }
@@ -237,6 +245,23 @@ impl TaskContextBuilder {
             .await?
             .filter(|(_, dir)| !mise_util::git::in_linked_worktree(dir))
             .map(|(root, _)| root))
+    }
+
+    /// For a task that uses daemons the current config left out, the view of daemons it is
+    /// started from: its own project's when it runs in the main checkout, and the
+    /// worktree's when it runs there. Its env and daemon tools come from the same view.
+    async fn left_out_view(config: &Arc<Config>, task: &Task) -> Result<Option<Arc<Config>>> {
+        let Some((root, dir)) = crate::daemons::tasks::left_out_for(config, task).await? else {
+            return Ok(None);
+        };
+        let owner = if mise_util::git::in_linked_worktree(&dir) {
+            dir
+        } else {
+            root
+        };
+        Ok(Some(
+            crate::daemons::glue::config_for_root(config, &owner).await?,
+        ))
     }
 
     /// The config file and directory whose config hierarchy a task's toolset is built from, or
@@ -315,9 +340,13 @@ impl TaskContextBuilder {
     fn hierarchy_env_entries(
         files: &crate::config::ConfigMap,
         dir: &Path,
+        view: Option<&Config>,
     ) -> Result<Vec<(EnvDirective, PathBuf)>> {
         use crate::daemons::glue::DaemonSetExt;
-        let mut entries = crate::daemons::glue::load_for_dir(files, dir)?.env_entries();
+        let mut entries = match view {
+            Some(view) => view.daemons()?.env_entries(),
+            None => crate::daemons::glue::load_for_dir(files, dir)?.env_entries(),
+        };
         entries.extend(
             files
                 .iter()
@@ -397,8 +426,10 @@ impl TaskContextBuilder {
                     | EnvDirective::PythonVenv { .. }
             )
         };
+        let view = Self::left_out_view(config, task).await?;
+        let dir = Self::hierarchy_dir(task, task_cf);
         let entries: Vec<(EnvDirective, PathBuf)> =
-            Self::hierarchy_env_entries(&files, Self::hierarchy_dir(task, task_cf))?
+            Self::hierarchy_env_entries(&files, dir, view.as_deref())?
                 .into_iter()
                 // A static preflight must not run `_.source` scripts or modules: the keys they
                 // could set are then simply unknown, and the spawn-time check decides.
@@ -462,11 +493,14 @@ impl TaskContextBuilder {
         // Load task config files for monorepo tasks (reused for both vars and env resolution)
         let task_config_files = self.task_config_files(config, task, task_cf).await?;
 
+        let view = Self::left_out_view(config, task).await?;
+
         // Get env entries - load the FULL config hierarchy for monorepo tasks
         let all_config_env_entries: Vec<(EnvDirective, PathBuf)> =
             if let Some(ref task_config_files) = task_config_files {
                 // Extract env entries from all config files in the task's hierarchy
-                Self::hierarchy_env_entries(task_config_files, Self::hierarchy_dir(task, task_cf))?
+                let dir = Self::hierarchy_dir(task, task_cf);
+                Self::hierarchy_env_entries(task_config_files, dir, view.as_deref())?
             } else {
                 // For regular tasks OR monorepo tasks that run in cwd:
                 // Use ALL config files from the current project (including MISE_ENV-specific ones)
@@ -502,7 +536,8 @@ impl TaskContextBuilder {
         );
 
         // Check cache first if task has no task-specific env directives or tools
-        if task.env.0.is_empty()
+        if view.is_none()
+            && task.env.0.is_empty()
             && task.inherited_env.0.is_empty()
             && task.overlay_env.is_empty()
             && task.tools.is_empty()
@@ -683,7 +718,8 @@ impl TaskContextBuilder {
         config.add_redactions_excluding(task_redact_keys, &env, &redaction_exclusions);
 
         // Cache the result if no task-specific env directives or tools
-        if task.env.0.is_empty()
+        if view.is_none()
+            && task.env.0.is_empty()
             && task.inherited_env.0.is_empty()
             && task.overlay_env.is_empty()
             && task.tools.is_empty()
