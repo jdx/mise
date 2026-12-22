@@ -11,6 +11,7 @@ use crate::cli::plugins::install::install_plugin;
 use crate::cli::system::{export, import, install, prune, status, upgrade, r#use};
 use crate::config::{Config, Settings, SettingsExt};
 use crate::dirs;
+use crate::plugins::bootstrap_lock::PluginPin;
 use crate::plugins::{
     PluginDrift, PluginTable, PluginType, SetAsidePlugin, check_manifest, lock_plugin,
     plugin_drift, with_plugin_lock,
@@ -161,28 +162,34 @@ impl BootstrapPluginsStatus {
 }
 
 pub(super) async fn apply_bootstrap_plugins(config: &Arc<Config>, dry_run: bool) -> Result<()> {
-    let plugins = system::plugins_from_config(config);
+    let plugins = system::plugin_declarations_from_config(config);
     if plugins.is_empty() {
         debug!("bootstrap: no [bootstrap.plugins] configured, skipping");
         return Ok(());
     }
     info!("bootstrap: package plugins");
     let drift = bootstrap_plugin_drift(config);
-    for (name, url) in plugins {
+    for (name, (url, path)) in plugins {
         let full = format!("package:{name}");
-        let Some(drift) = drift.get(&name) else {
-            if dirs::PLUGINS.join(name.to_kebab_case()).exists() {
-                debug!("bootstrap: plugin {name} is already installed");
-            } else {
-                install_plugin(config, &full, Some(url), false, dry_run).await?;
+        let pin = PluginPin::new(config, &name, &url, &path);
+        // A locked entry installs its commit, not wherever its tag is now.
+        let source = pin.as_ref().map_or(url, PluginPin::install_source);
+        if let Some(drift) = drift.get(&name) {
+            if dry_run {
+                info!("would reinstall plugin {name}, which {}", drift.reason);
+                continue;
             }
-            continue;
-        };
-        if dry_run {
-            info!("would reinstall plugin {name}, which {}", drift.reason);
-            continue;
+            reinstall_bootstrap_plugin(config, &name, source).await?;
+        } else if dirs::PLUGINS.join(name.to_kebab_case()).exists() {
+            debug!("bootstrap: plugin {name} is already installed");
+        } else {
+            install_plugin(config, &full, Some(source), false, dry_run).await?;
         }
-        reinstall_bootstrap_plugin(config, &name, url).await?;
+        if let Some(pin) = pin
+            && !dry_run
+        {
+            pin.record(config)?;
+        }
     }
     Ok(())
 }

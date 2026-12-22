@@ -69,6 +69,11 @@ impl Lockfile {
         entries.sort_by(|a, b| a.url.cmp(&b.url));
     }
 
+    /// Drop every entry recorded for `name`.
+    pub fn unlock_plugin(&mut self, name: &str) {
+        self.bootstrap_plugins.remove(name);
+    }
+
     /// Whether this lockfile's revision has room for plugins. An older one is
     /// only moved forward by `mise lock --upgrade`.
     pub fn can_record_plugins(&self) -> bool {

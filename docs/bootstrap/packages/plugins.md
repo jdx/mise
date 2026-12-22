@@ -78,6 +78,31 @@ The comparison uses only the local checkout, so new commits on a pinned branch,
 or on the default branch of an unpinned entry, don't count. Use
 [`mise plugins update`](/cli/plugins/update.html) to pull those.
 
+### Locked tags
+
+When an entry pins a tag and the config has a `mise.lock`,
+`mise bootstrap plugins apply` records the tag's commit there:
+
+```toml
+[[bootstrap-plugins.vscode]]
+url = "https://github.com/example/mise-vscode-extensions#v1.2.0"
+commit = "0fcd81954543cce79e4777fda01ad3d32872efcf"
+```
+
+From then on `apply` installs that commit, even if the tag is moved or deleted
+upstream, and a checkout at any other commit shows `differs`. Changing the entry
+locks the new tag. To lock the same tag again, remove its entry from
+`mise.lock`, uninstall the plugin, and run `apply`.
+
+As with [`[skills]`](/dev-tools/packslip-resources.html#locking-declared-skills),
+an existing lockfile is updated, `lockfile = true` creates a project's, and
+nothing is written under `--locked`. Branches and unpinned entries are not
+locked.
+
+Recording a plugin raises the lockfile to `lockfile_version = 8`, which older
+versions of mise refuse to read. A lockfile with an older format version is left
+alone until [`mise lock --upgrade`](/cli/lock.html) moves it forward.
+
 ## What plugins change
 
 A plugin installs into the host program's own state, such as VS Code's

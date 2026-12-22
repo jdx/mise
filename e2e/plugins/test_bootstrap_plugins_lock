@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+
+# A `[bootstrap.plugins]` entry that pins a tag is locked to its commit in
+# mise.lock, so `apply` installs that commit wherever the tag moves to.
+
+export MISE_EXPERIMENTAL=1
+
+plugin_repo="$TMPDIR/bootstrap-plugin"
+mkdir -p "$plugin_repo/hooks"
+printf 'PLUGIN = { name = "pinned", version = "0.1.0" }\n' >"$plugin_repo/metadata.lua"
+printf '[package-manager]\n' >"$plugin_repo/mise.plugin.toml"
+echo 'function PLUGIN:PackageInstalled() return { packages = {} } end' \
+  >"$plugin_repo/hooks/package_installed.lua"
+echo 'function PLUGIN:PackageInstall() return {} end' \
+  >"$plugin_repo/hooks/package_install.lua"
+
+commit() {
+  git -C "$plugin_repo" add .
+  git -C "$plugin_repo" -c user.email=t@t -c user.name=t commit -q -m "$1"
+}
+git -C "$plugin_repo" -c init.defaultBranch=main init -q
+commit v1
+v1_sha="$(git -C "$plugin_repo" rev-parse HEAD)"
+git -C "$plugin_repo" tag v1
+echo v2 >"$plugin_repo/version"
+commit v2
+v2_sha="$(git -C "$plugin_repo" rev-parse HEAD)"
+git -C "$plugin_repo" -c user.email=t@t -c user.name=t tag -a -m v2 v2
+
+pin() {
+  printf '[bootstrap.plugins]\npinned = "file://%s#%s"\n' "$plugin_repo" "$1" >mise.toml
+}
+plugin="$MISE_DATA_DIR/plugins/pinned"
+head_sha="git -C '$plugin' rev-parse HEAD"
+
+# Without a lockfile, and without one asked for, nothing is written.
+pin v1
+mise bootstrap plugins apply
+assert_succeed "test ! -e mise.lock"
+
+# An existing lockfile records the commit of an already installed tag.
+touch mise.lock
+mise bootstrap plugins apply
+assert_contains "cat mise.lock" "[[bootstrap-plugins.pinned]]"
+assert_contains "cat mise.lock" "commit = \"$v1_sha\""
+assert_contains "cat mise.lock" "lockfile_version = 8"
+
+# Locking tools rewrites the lockfile and keeps the entry.
+pin v1
+printf '[tools]\ntiny = "1"\n' >>mise.toml
+mise install
+mise lock
+mise lock --bump
+assert_contains "cat mise.lock" "[[tools.tiny]]"
+assert_contains "cat mise.lock" "commit = \"$v1_sha\""
+pin v1
+
+# A tag moved upstream doesn't move the plugin, installed or not.
+git -C "$plugin_repo" tag -f v1 "$v2_sha"
+assert_succeed "mise bootstrap plugins status --missing"
+rm -rf "$plugin"
+mise bootstrap plugins apply
+assert "$head_sha" "$v1_sha"
+assert_contains "cat mise.lock" "commit = \"$v1_sha\""
+assert_succeed "mise bootstrap plugins status --missing"
+
+# A checkout that left the locked commit is reported and put back.
+git -C "$plugin" checkout -q "$v2_sha"
+assert_contains "mise bootstrap plugins status 2>&1" "differs"
+assert_contains "mise bootstrap plugins status 2>&1" "mise.lock records ${v1_sha:0:7} for v1"
+mise bootstrap plugins apply
+assert "$head_sha" "$v1_sha"
+
+# Editing the entry locks the new tag in place of the old one.
+pin v2
+mise bootstrap plugins apply
+assert "$head_sha" "$v2_sha"
+assert_contains "cat mise.lock" "commit = \"$v2_sha\""
+assert_not_contains "cat mise.lock" "$v1_sha"
+
+# A branch moves, so it is not locked.
+rm -f mise.lock
+touch mise.lock
+pin main
+rm -rf "$plugin"
+mise bootstrap plugins apply
+assert_not_contains "cat mise.lock" "bootstrap-plugins"
+
+# `--locked` writes nothing.
+pin v2
+mise bootstrap plugins apply
+rm -f mise.lock
+touch mise.lock
+MISE_LOCKED=1 mise bootstrap plugins apply
+assert_not_contains "cat mise.lock" "bootstrap-plugins"
