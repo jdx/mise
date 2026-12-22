@@ -836,6 +836,15 @@ skip_if = "test -f generated/schema.json"
 run = "./scripts/generate-schema.sh"
 ```
 
+### `tasks.<name>.mise_env`
+
+```toml
+[tasks.test]
+# Loads mise.test.toml for this task
+mise_env = "test"
+run = "rspec"
+```
+
 ### `tasks.<name>.deny_net`
 
 ```toml

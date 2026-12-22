@@ -592,6 +592,13 @@ run = "cargo build"
 output = "interleave"
 run = "npm run watch"
 `,
+  "tasks.<name>.mise_env": toml`
+[tasks.test]
+# Loads mise.test.toml for this task
+mise_env = "test"
+run = "rspec"
+`,
+
   "tasks.<name>.quiet": toml`
 # Do not print the \`[task] $ command\` line
 [tasks.version]
