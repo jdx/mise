@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+
+# The module reads what `mise hook-env` prints. Every value has to reach Nushell as the string it
+# is, and loading the module has to print no deprecation warning.
+# For now, treat this as optional if `nu` is unavailable.
+command -v nu >/dev/null 2>&1 || exit 0
+
+cat >mise.toml <<'TOML'
+[env]
+NUMBERLIKE = "001"
+BOOLLIKE = "true"
+EMPTY = ""
+COMMA = "red,blue"
+QUOTES = 'say "hi"'
+MULTILINE = "one\nset,INJECTED,no"
+CRLF = "one\r\ntwo"
+LAST = "a,b"
+TOML
+
+mise activate nu >"$HOME/mise.nu"
+cat >"$HOME/check.nu" <<'NU'
+use mise.nu
+do --env $env.config.hooks.pre_prompt.0.code
+{
+  values: ([NUMBERLIKE BOOLLIKE EMPTY COMMA QUOTES MULTILINE CRLF LAST] | each {|k| $env | get $k })
+  injected: ("INJECTED" in $env)
+} | to json -r
+NU
+
+assert "nu -n $HOME/check.nu" '{"values":["001","true","","red,blue","say \"hi\"","one\nset,INJECTED,no","one\r\ntwo","a,b"],"injected":false}'
+assert_not_contains "nu -n $HOME/check.nu 2>&1" "deprecat"

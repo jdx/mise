@@ -80,9 +80,26 @@ impl Shell for Nushell {
 
         let mut out = String::new();
 
+        // The records `set_env` and `unset_env` write are CSV, but `from csv` cannot read them on
+        // every Nushell: before 0.118 it turns `001` into an integer unless given `--no-infer`,
+        // and from 0.118 that flag warns as soon as the module is parsed. `parse` yields strings
+        // everywhere. `collect` keeps it from reading command output a line at a time, which would
+        // split a quoted value, and that output arrives without its final newline.
         out.push_str(&formatdoc! {r#"
           def "parse vars" [] {{
-            $in | from csv --noheaders --no-infer | rename 'op' 'name' 'value'
+            $in
+            | collect
+            | parse --regex '(?<op>set|hide),(?<name>"[^"]*(?:""[^"]*)*"|[^,\r\n]*),(?<value>"[^"]*(?:""[^"]*)*"|[^,\r\n]*)(?:\r?\n|$)'
+            | update name {{|r| unquote-field $r.name }}
+            | update value {{|r| unquote-field $r.value }}
+          }}
+
+          def unquote-field [field: string] {{
+            if ($field | str starts-with '"') {{
+              $field | str substring 1..-2 | str replace --all '""' '"'
+            }} else {{
+              $field
+            }}
           }}
 
           def --env "update-env" [] {{
@@ -150,9 +167,10 @@ impl Shell for Nushell {
           }}
 
           # `main` is a Nushell command, so the external completer that `mise completion nu`
-          # installs never sees `mise <Tab>`. Ask mise for the candidates instead.
-          def "nu-complete mise" [context: string] {{
-            let out = (try {{ ^{exe} __complete_word__ --shell nu --line $context | complete }} catch {{ null }})
+          # installs never sees `mise <Tab>`. Ask mise for the candidates instead. Nushell 0.116 and
+          # later pass completer input by parameter name, so this one has to be `buffer`.
+          def "nu-complete mise" [buffer: string] {{
+            let out = (try {{ ^{exe} __complete_word__ --shell nu --line $buffer | complete }} catch {{ null }})
             if $out == null or $out.exit_code != 0 {{ return null }}
             let marker = "\u{{1}}"
             let lines = ($out.stdout | lines | where {{|l| $l != "" }})
