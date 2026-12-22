@@ -79,10 +79,8 @@ pub(super) struct Drift {
 /// What upstream changed between the SKILL.md `old` and `new` in the keys that
 /// `decl` overrides, which the changed copy would not show. Nothing when either
 /// has no frontmatter to read.
-pub(super) fn drift(old: &str, new: &str, decl: &SkillDecl) -> Vec<Drift> {
-    let (Some(old), Some(new)) = (parse(old), parse(new)) else {
-        return vec![];
-    };
+pub(super) fn drift(old: &str, new: &str, decl: &SkillDecl) -> Result<Vec<Drift>> {
+    let (old, new) = (parse(old)?, parse(new)?);
     let mut found = vec![];
     for key in &decl.frontmatter_remove {
         let (old, new) = (old.get(key.as_str()), new.get(key.as_str()));
@@ -93,7 +91,7 @@ pub(super) fn drift(old: &str, new: &str, decl: &SkillDecl) -> Vec<Drift> {
     if let yaml::Value::Mapping(set) = to_yaml(&toml::Value::Table(decl.frontmatter.clone())) {
         compare(&set, Some(&old), Some(&new), "", &mut found);
     }
-    found
+    Ok(found)
 }
 
 /// Follow `set` as far as it merges into upstream's tables, so that a change to
@@ -141,9 +139,13 @@ impl Drift {
     }
 }
 
-fn parse(text: &str) -> Option<yaml::Value> {
-    let (_, block, _) = split(text)?;
-    yaml::from_str(&block.replace("\r\n", "\n")).ok()
+/// The YAML at the top of `text`, or null where it has none.
+fn parse(text: &str) -> Result<yaml::Value> {
+    let Some((_, block, _)) = split(text) else {
+        return Ok(yaml::Value::Null);
+    };
+    yaml::from_str(&block.replace("\r\n", "\n"))
+        .map_err(|err| eyre!("could not parse its frontmatter: {err}"))
 }
 
 /// The opening `---` line, the YAML, and everything from the closing `---`.
@@ -241,9 +243,10 @@ mod tests {
         // the body and the keys the entry does not name may change
         let new =
             "---\nname: b\ndescription: Forms.\nlicense: MIT\nmetadata:\n  author: b\n---\nnew\n";
-        assert_eq!(drift(old, new, &decl), vec![]);
+        assert_eq!(drift(old, new, &decl).unwrap(), vec![]);
         let new = "---\r\ndescription: All \"files\".\r\nmetadata:\r\n  owner: them\r\n---\r\n";
         let found = drift(old, new, &decl)
+            .unwrap()
             .into_iter()
             .map(|d| (d.key, d.old, d.new))
             .collect::<Vec<_>>();
@@ -260,6 +263,8 @@ mod tests {
                 ("metadata.owner".into(), None, some(r#""them""#)),
             ]
         );
+        // unreadable YAML is not the same as nothing having changed
+        assert!(drift("---\nname: [\n---\n", new, &decl).is_err());
     }
 
     #[test]

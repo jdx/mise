@@ -358,3 +358,28 @@ printf '[skills.late]\nsource = "git::file://%s"\nref = "main"\nfrontmatter = { 
 assert_succeed "mise lock"
 skill late '---\nname: late\ndescription: Second.\n---\n'
 assert_contains "cd packages/a && mise skills upgrade 2>&1" 'skill late: upstream changed `description`'
+
+# The first `lock --bump` of a directory entry compares with what it was
+# installed at, which no lockfile records yet.
+mkdir ../firstlock
+cd ../firstlock || exit 1
+git init -q .
+printf '[skills.all]\nsource = "git::file://%s"\npath = "skills/*"\nref = "main"\nfrontmatter = { description = "Mine." }\n' "$repo" >mise.toml
+assert_succeed "mise install"
+skill pdf '---\nname: pdf\ndescription: Locked first.\n---\n'
+assert_contains "mise lock --bump 2>&1" 'skill pdf: upstream changed `description`'
+
+# A stored copy someone changed is left as it is, and not compared.
+mkdir ../edited
+cd ../edited || exit 1
+git init -q .
+printf '[skills.pdf]\nsource = "git::file://%s"\nref = "main"\n' "$repo" >mise.toml
+assert_succeed "mise install"
+assert_succeed "mise skills sync --dir .agents/skills"
+copy="$(cd .agents/skills/pdf && pwd -P)"
+chmod u+w "$copy" "$copy/SKILL.md"
+echo "Edited by hand." >>"$copy/SKILL.md"
+echo 'frontmatter = { description = "Mine." }' >>mise.toml
+skill pdf '---\nname: pdf\ndescription: After the edit.\n---\n'
+assert_contains "mise skills upgrade 2>&1" "was changed"
+assert_contains "cat '$copy/SKILL.md'" "Edited by hand."

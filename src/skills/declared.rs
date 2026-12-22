@@ -107,7 +107,12 @@ struct Declaration {
     member: Option<group::Member>,
     /// The skills a group has just been listed with.
     settled: Option<group::Listed>,
+    /// Where it stood before this run rewrote or resolved anything.
+    was: Option<Was>,
 }
+
+/// A commit, and for a group the skills it held there.
+type Was = (Pin, Option<Vec<String>>);
 
 /// The commit a skill stands at, and for one that follows releases the tag it
 /// came from.
@@ -194,6 +199,7 @@ impl Declaration {
             in_locked_root: config.tool_config_locked(&ToolSource::MiseToml(path.to_path_buf())),
             member: None,
             settled: None,
+            was: None,
         }
     }
 
@@ -425,9 +431,20 @@ impl Declaration {
         }
     }
 
-    /// Where the skill stood before a run that moves it. A `version` or `ref`
-    /// that was just rewritten, as by `--bump`, has no entry or record of its
-    /// own, so the name's entry for the same directory is read.
+    /// Where it stands now, to be kept in `was` by a run that is about to
+    /// rewrite its `version` or resolve it again.
+    fn standing(&self) -> Option<Was> {
+        let pin = self.known()?;
+        let names = match self.is_group() {
+            true => self.members().map(|(_, names)| names),
+            false => None,
+        };
+        Some((pin, names))
+    }
+
+    /// Where the skill stood before a run that moves it. A `ref` rewritten by
+    /// hand has no entry or record of its own, so the name's entry for the same
+    /// directory is read.
     fn previous(&self) -> Option<Pin> {
         let pin = |locked: &LockedSkill| Pin {
             commit: locked.commit.clone(),
@@ -436,14 +453,17 @@ impl Declaration {
         if let Some(locked) = &self.locked {
             return Some(pin(locked));
         }
+        if let Some((pin, _)) = &self.was {
+            return Some(pin.clone());
+        }
         let path = self.path();
         // A shared lockfile may hold the skill at several refs or versions, and
         // does not say whose each is. Only entries that agree are believed.
-        let entry = self
+        let entries = self
             .lockfile
             .as_deref()
             .and_then(|lockfile| Lockfile::read(lockfile).ok())
-            .and_then(|lockfile| {
+            .map(|lockfile| {
                 lockfile
                     .locked_skills()
                     .filter(|(name, entry)| {
@@ -451,11 +471,16 @@ impl Declaration {
                     })
                     .map(|(_, entry)| pin(entry))
                     .unique_by(|pin| pin.commit.clone())
-                    .exactly_one()
-                    .ok()
-            });
-        // a member's own pin is where its group is going
-        entry.or_else(|| self.resolved().filter(|_| self.member.is_none()))
+                    .collect_vec()
+            })
+            .unwrap_or_default();
+        match entries.as_slice() {
+            // a member's own pin is where its group is going
+            [] => self.resolved().filter(|_| self.member.is_none()),
+            [entry] => Some(entry.clone()),
+            // none of them is known to be this one, and neither is a record
+            _ => None,
+        }
     }
 
     fn skill_dir(&self, commit: &str) -> PathBuf {
@@ -1733,6 +1758,8 @@ pub struct SkillBump {
     pub new: String,
     /// The `source` the release was looked up in.
     pub source: String,
+    /// Where the skill stood under `old`.
+    was: Option<Was>,
 }
 
 /// What [`bump_declared`] found.
@@ -1781,6 +1808,7 @@ pub async fn bump_declared(
         }
         match declaration.bumped_version(cutoff).await {
             Ok(Some(new)) => found.bumps.push(SkillBump {
+                was: declaration.standing(),
                 old: declaration.requested().to_string(),
                 source: declaration.decl.source.clone(),
                 name: declaration.name,
@@ -1870,7 +1898,9 @@ pub async fn upgrade_bumped(
         );
     }
     let mut upgrade =
-        match upgrade_declared_except(config, scope, names, &skip, cutoff, dry_run).await {
+        match upgrade_declared_except(config, scope, names, &skip, &bumped.bumps, cutoff, dry_run)
+            .await
+        {
             Ok(upgrade) => upgrade,
             Err(err) => {
                 if !dry_run {
@@ -2000,7 +2030,7 @@ pub async fn upgrade_declared(
     cutoff: Option<Timestamp>,
     dry_run: bool,
 ) -> Result<DeclaredUpgrade> {
-    upgrade_declared_except(config, scope, names, &[], cutoff, dry_run).await
+    upgrade_declared_except(config, scope, names, &[], &[], cutoff, dry_run).await
 }
 
 /// [`upgrade_declared`] that leaves the skills in `skip` alone.
@@ -2009,10 +2039,17 @@ async fn upgrade_declared_except(
     scope: SkillsScope,
     names: &[String],
     skip: &[(PathBuf, String)],
+    bumped: &[SkillBump],
     cutoff: Option<Timestamp>,
     dry_run: bool,
 ) -> Result<DeclaredUpgrade> {
     let mut declarations = every_declaration(config, scope, false)?;
+    for declaration in &mut declarations {
+        declaration.was = bumped
+            .iter()
+            .find(|b| b.name == declaration.name && b.config == declaration.config)
+            .and_then(|b| b.was.clone());
+    }
     // Naming only skills declared on their own concerns no group.
     let own_only = !names.is_empty()
         && names.iter().all(|name| {
@@ -2578,16 +2615,22 @@ async fn upgrade_group(
                 // One declared on its own, or already locked, does.
                 let previous = own
                     .previous()
-                    .filter(|_| own.member.is_none() || own.locked.is_some() || known)
+                    .filter(|_| {
+                        own.member.is_none() || own.locked.is_some() || own.was.is_some() || known
+                    })
                     .or_else(|| current.clone().filter(|_| known));
                 ((*own).clone(), previous)
             })
             .collect_vec();
-        altered.extend(previous);
         let expected = member.locked.as_ref().map(|l| l.checksum.as_str());
         let fetched = fetch(member, member.known(), None, expected, pr.as_ref())
             .await
             .inspect_err(|_| pr.finish_with_icon("not upgraded".into(), ProgressIcon::Error))?;
+        altered.extend(
+            previous
+                .into_iter()
+                .map(|(own, previous)| (own, previous, fetched.pin.clone())),
+        );
         for own in &alike {
             let built = own
                 .stored(&fetched.pin)
@@ -2646,8 +2689,8 @@ async fn upgrade_group(
     for declaration in all.iter_mut().filter(|d| is_this(d)) {
         declaration.settled = Some(listed.clone());
     }
-    for (member, previous) in &altered {
-        warn_drift(member, previous.as_ref(), &pin, pr.as_ref()).await;
+    for (member, previous, new) in &altered {
+        warn_drift(member, previous.as_ref(), new, pr.as_ref()).await;
     }
     pr.finish_with_message(format!("upgraded {change}{differs}"));
     Ok(true)
@@ -3037,6 +3080,9 @@ pub async fn lock_declared(
             target.withheld = withheld;
             let mut given = std::mem::take(&mut target.declarations);
             given.extend(own);
+            for declaration in &mut given {
+                declaration.was = declaration.standing();
+            }
             let (declarations, failed) = group::settle(config, given, bump, cutoff, shared).await?;
             ensure!(
                 failed.is_empty(),
@@ -3349,13 +3395,20 @@ async fn warn_drift(
     }
     let name = &declaration.name;
     let found = async {
+        // Putting a fresh copy in its place would change what other projects'
+        // links point to, which a comparison has no business doing.
+        ensure!(
+            declaration.stored(old).is_some() || !declaration.skill_dir(&old.commit).exists(),
+            "the stored copy of {} was changed",
+            old.label()
+        );
         let before = fetch_upstream(declaration, old, None, pr).await?;
         let after = declaration
             .stored(new)
             .ok_or_else(|| eyre!("{} is not in the store", new.label()))?;
         let before = file::read_to_string(before.dir.join("SKILL.md"))?;
         let after = file::read_to_string(after.dir.join("SKILL.md"))?;
-        Ok::<_, eyre::Report>(frontmatter::drift(&before, &after, &declaration.decl))
+        frontmatter::drift(&before, &after, &declaration.decl)
     }
     .await;
     let found = match found {
