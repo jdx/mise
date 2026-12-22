@@ -3,13 +3,18 @@
 # the options of its `[tool_alias]`.
 
 export MISE_GPG_VERIFY=false
+# The default mode, under which `mise use` moves the request to the config it
+# writes before installing. The test harness runs with `merge`.
+export MISE_LOCKFILE_MODE=generate
 
 cat <<EOF >mise.toml
 [tool_alias]
 kz = "github:jdx/tiny[rename_exe=my-tiny]"
 EOF
 
-assert "mise install kz@2.0.0 && ls '$MISE_DATA_DIR/installs/kz/2.0.0/bin'" "my-tiny"
-assert_contains "mise x kz@1.1.0 -- my-tiny" "tiny v1.1.0"
+# `mise use` goes first, while no `[tools]` lists the tool.
 assert_succeed "mise use kz@1.0.0"
 assert "ls '$MISE_DATA_DIR/installs/kz/1.0.0/bin'" "my-tiny"
+
+assert "mise install kz@2.0.0 && ls '$MISE_DATA_DIR/installs/kz/2.0.0/bin'" "my-tiny"
+assert_contains "mise x kz@1.1.0 -- my-tiny" "tiny v1.1.0"

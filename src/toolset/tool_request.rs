@@ -533,7 +533,7 @@ impl ToolRequest {
 
     /// Re-layer the options of a request named on the command line. It is parsed
     /// before config is loaded, so it lacks the options of a `[tool_alias]`.
-    pub(super) fn reapply_alias_options(&mut self) -> &mut Self {
+    pub fn reapply_alias_options(&mut self) -> &mut Self {
         if *self.source() != ToolSource::Argument {
             return self;
         }

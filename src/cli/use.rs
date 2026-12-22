@@ -355,6 +355,9 @@ impl Use {
                             resolve_options.use_locked_version = false;
                         }
                         let mut tvr = tvr;
+                        // Before the source changes: it marks the request as one
+                        // from the command line.
+                        tvr.reapply_alias_options();
                         if Settings::get().generate_lockfiles() {
                             tvr.set_source(cf.source());
                         }
