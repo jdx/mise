@@ -1,4 +1,4 @@
-use super::super::generation::{Entry, OFFLINE_MISS};
+use super::super::generation::{Entry, OFFLINE_MISS, RetainedBuild};
 use super::super::runtime::Lease;
 use super::go;
 use super::{Local, output};
@@ -127,29 +127,29 @@ impl Local<'_> {
         ),
     ) -> Result<(output::Prefix, std::path::PathBuf)> {
         let logical = &selection.resolved.closure.outputs()[selection.name];
+        let store_name = logical
+            .strip_prefix("/nix/store/")
+            .ok_or_else(|| eyre!("invalid Nix store path {logical}"))?;
         let entry = self.entry(root, (selection.resolved, selection.name), offline)?;
         if entry.existing()?.is_some()
-            && let Some((id, expected_digest)) = entry.retained_build()?
+            && let Some(build) = entry.retained_build()?
         {
-            match output::retained::candidate_with_lease(root, &id, logical, &dir.lease) {
+            match output::retained::candidate_with_lease(root, &build.id, logical, &dir.lease) {
                 Ok(reused) => {
                     let prefix = reused.path.join("r");
                     let actual_digest = super::super::generation::hash_prefix_tree(&prefix)?;
                     ensure!(
-                        actual_digest == expected_digest,
+                        actual_digest == build.digest,
                         "retained local Nix build prefix {} was modified",
                         reused.path.display()
                     );
-                    let store_name = logical
-                        .strip_prefix("/nix/store/")
-                        .ok_or_else(|| eyre!("invalid Nix store path {logical}"))?;
-                    let selected = prefix.join(store_name);
-                    ensure!(
-                        selected.symlink_metadata().is_ok(),
-                        "retained local Nix build output {} is missing",
-                        selected.display()
-                    );
-                    return Ok((reused, selected));
+                    let selected = prefix.join(build.alias.as_deref().unwrap_or(store_name));
+                    if selected.symlink_metadata().is_ok() {
+                        return Ok((reused, selected));
+                    }
+                    // mise 2026.12.15 did not record a shortened name.
+                    // Relocate fresh below, which records it.
+                    crate::remove_by!("2027.12.0", "nix-build-pin-without-alias");
                 }
                 Err(err)
                     if err
@@ -187,7 +187,16 @@ impl Local<'_> {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .ok_or_else(|| eyre!("invalid flake build prefix name"))?;
-                entry.publish_retained_build(id, digest)?;
+                // Relocation shortens a name that leaves no room for the prefix.
+                let name = selected
+                    .strip_prefix(&prefix)?
+                    .to_str()
+                    .ok_or_else(|| eyre!("invalid flake build output name"))?;
+                entry.publish_retained_build(&RetainedBuild {
+                    id: id.to_owned(),
+                    digest,
+                    alias: (name != store_name).then(|| name.to_owned()),
+                })?;
                 Ok(selected)
             },
         )?;
