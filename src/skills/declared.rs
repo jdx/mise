@@ -450,11 +450,12 @@ impl Declaration {
             commit: locked.commit.clone(),
             tag: locked.tag.clone(),
         };
-        if let Some(locked) = &self.locked {
-            return Some(pin(locked));
-        }
+        // an entry read after a rewrite may be another project's, for the new one
         if let Some((pin, _)) = &self.was {
             return Some(pin.clone());
+        }
+        if let Some(locked) = &self.locked {
+            return Some(pin(locked));
         }
         let path = self.path();
         // A shared lockfile may hold the skill at several refs or versions, and
@@ -2240,6 +2241,10 @@ async fn upgrade(
     let current = declaration.known();
     let pin = declaration.resolve(cutoff, current.as_ref(), None).await?;
     if current.as_ref().is_some_and(|c| c.same(&pin)) {
+        // a rewritten `version` can name a commit that is already known
+        if !dry_run {
+            warn_bumped(declaration, &pin).await;
+        }
         return Ok(false);
     }
     let change = change(current.as_ref(), &pin);
@@ -2454,6 +2459,17 @@ async fn upgrade_group(
     let current = group.known();
     let pin = group.resolve(cutoff, current.as_ref(), None).await?;
     if current.as_ref().is_some_and(|c| c.same(&pin)) {
+        if !dry_run && group.was.is_some() {
+            for member in group::expand_scopes(config, all.to_vec(), false)?
+                .iter()
+                .filter(|d| {
+                    d.config == group.config
+                        && d.member.as_ref().is_some_and(|m| m.group == group.name)
+                })
+            {
+                warn_bumped(member, &pin).await;
+            }
+        }
         return Ok(false);
     }
     let change = change(current.as_ref(), &pin);
@@ -3080,7 +3096,7 @@ pub async fn lock_declared(
             target.withheld = withheld;
             let mut given = std::mem::take(&mut target.declarations);
             given.extend(own);
-            for declaration in &mut given {
+            for declaration in given.iter_mut().filter(|d| d.is_group()) {
                 declaration.was = declaration.standing();
             }
             let (declarations, failed) = group::settle(config, given, bump, cutoff, shared).await?;
@@ -3375,6 +3391,17 @@ async fn fetch_upstream(
         }
     };
     Ok(fetched)
+}
+
+/// [`warn_drift`] for a skill that a bump moved to a commit that was already
+/// known, so that nothing is left to upgrade.
+async fn warn_bumped(declaration: &Declaration, pin: &Pin) {
+    let Some((was, _)) = declaration.was.as_ref().filter(|(was, _)| !was.same(pin)) else {
+        return;
+    };
+    let pr = MultiProgressReport::get().add(&format!("skill {}", declaration.name));
+    warn_drift(declaration, Some(was), pin, pr.as_ref()).await;
+    pr.finish();
 }
 
 /// Warn when upstream changed, between `old` and `new`, a key that the entry's

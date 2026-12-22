@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use eyre::{Result, WrapErr, eyre};
+use eyre::{Result, WrapErr, ensure, eyre};
 use mise_config::skills::SkillDecl;
 use mise_util::{yaml, yaml_merge};
 
@@ -142,6 +142,11 @@ impl Drift {
 /// The YAML at the top of `text`, or null where it has none.
 fn parse(text: &str) -> Result<yaml::Value> {
     let Some((_, block, _)) = split(text) else {
+        let opened = text
+            .lines()
+            .next()
+            .is_some_and(|l| l.trim_start_matches('\u{feff}').trim_end() == "---");
+        ensure!(!opened, "its frontmatter is not closed by a `---` line");
         return Ok(yaml::Value::Null);
     };
     yaml::from_str(&block.replace("\r\n", "\n"))
@@ -265,6 +270,7 @@ mod tests {
         );
         // unreadable YAML is not the same as nothing having changed
         assert!(drift("---\nname: [\n---\n", new, &decl).is_err());
+        assert!(drift("---\nname: pdf\n", new, &decl).is_err());
     }
 
     #[test]

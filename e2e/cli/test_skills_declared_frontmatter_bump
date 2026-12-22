@@ -87,3 +87,14 @@ for path in skills/pdf 'skills/*'; do
   assert_contains "mise skills upgrade --bump 2>&1" 'skill pdf: upstream changed `description`'
   cd - >/dev/null || exit 1
 done
+
+# The new `version` can name a commit that is already on record, which leaves
+# nothing to upgrade, and it is compared all the same.
+for path in skills/pdf 'skills/*'; do
+  cd "$HOME/project${#path}" || exit 1
+  assert_contains "cat mise.toml" 'version = "2"'
+  sed -i.bak 's/^version = .*/version = "1"/' mise.toml && rm mise.toml.bak
+  assert_succeed "mise install"
+  assert_contains "mise skills upgrade --bump 2>&1" 'skill pdf: upstream changed `description`'
+  cd - >/dev/null || exit 1
+done
