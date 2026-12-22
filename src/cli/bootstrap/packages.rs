@@ -171,9 +171,12 @@ pub(super) async fn apply_bootstrap_plugins(config: &Arc<Config>, dry_run: bool)
     let drift = bootstrap_plugin_drift(config);
     for (name, (url, path)) in plugins {
         let full = format!("package:{name}");
-        let pin = PluginPin::new(config, &name, &url, &path);
+        let pin = PluginPin::new(config, &name, &url, &path)?;
         // A locked entry installs its commit, not wherever its tag is now.
-        let source = pin.as_ref().map_or(url, PluginPin::install_source);
+        let source = match &pin {
+            Some(pin) => pin.install_source()?,
+            None => url,
+        };
         if let Some(drift) = drift.get(&name) {
             if dry_run {
                 info!("would reinstall plugin {name}, which {}", drift.reason);
@@ -188,7 +191,7 @@ pub(super) async fn apply_bootstrap_plugins(config: &Arc<Config>, dry_run: bool)
         if let Some(pin) = pin
             && !dry_run
         {
-            pin.record(config)?;
+            pin.record(config).await?;
         }
     }
     Ok(())

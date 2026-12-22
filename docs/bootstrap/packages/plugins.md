@@ -83,14 +83,14 @@ or on the default branch of an unpinned entry, don't count. Use
 When an entry pins a tag and the config has a `mise.lock`,
 `mise bootstrap plugins apply` records the tag's commit there:
 
-```toml
+```toml [mise.lock]
 [[bootstrap-plugins.vscode]]
 url = "https://github.com/example/mise-vscode-extensions#v1.2.0"
 commit = "0fcd81954543cce79e4777fda01ad3d32872efcf"
 ```
 
 From then on `apply` installs that commit, even if the tag is moved or deleted
-upstream, and a checkout at any other commit shows `differs`. Changing the entry
+upstream, as long as the repository still serves the commit, and a checkout at any other commit shows `differs`. Changing the entry
 locks the new tag. To lock the same tag again, remove its entry from
 `mise.lock`, uninstall the plugin, and run `apply`.
 

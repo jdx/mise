@@ -700,7 +700,11 @@ pub fn plugin_drift(config: &Config) -> Vec<PluginDrift> {
         }
     }
     for (name, (url, path)) in crate::system::plugin_declarations_from_config(config) {
-        let locked = PluginPin::new(config, &name, &url, &path).and_then(|pin| pin.locked);
+        // An unreadable lockfile is reported by whatever else reads it.
+        let locked = PluginPin::new(config, &name, &url, &path)
+            .ok()
+            .flatten()
+            .and_then(|pin| pin.locked);
         entries.insert(name, (PluginTable::BootstrapPlugins, url, locked));
     }
     entries

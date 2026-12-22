@@ -5,12 +5,18 @@
 
 use std::path::{Path, PathBuf};
 
-use eyre::Result;
+use eyre::{Result, WrapErr, eyre};
 use heck::ToKebabCase;
 
-use super::{PluginSource, local_plugin_source_path, managed_git_plugin_repo_path};
+use super::{
+    PluginSource, PluginTable, git_plugin_drift, local_plugin_source_path, lock_plugin,
+    managed_git_plugin_repo_path,
+};
+use crate::backend::tool_directory_name;
 use crate::config::{Config, Settings, is_global_config};
+use crate::file::display_path;
 use crate::git::Git;
+use crate::lockfile::Lockfile;
 use crate::lockfile::bootstrap_plugins::{LockedPlugin, update_plugins};
 use crate::toolset::ToolSource;
 use crate::{dirs, github, lockfile};
@@ -29,62 +35,90 @@ pub struct PluginPin {
 }
 
 impl PluginPin {
-    /// `None` for an entry with nothing to lock, or with lockfiles off.
-    pub fn new(config: &Config, name: &str, source: &str, config_path: &Path) -> Option<Self> {
+    /// `None` for an entry with nothing to lock, or with lockfiles off. Fails
+    /// if the lockfile can't be read, since it may hold this entry's commit.
+    pub fn new(
+        config: &Config,
+        name: &str,
+        source: &str,
+        config_path: &Path,
+    ) -> Result<Option<Self>> {
         if !Settings::get().lockfile_enabled()
             || source.starts_with("packslip:")
             || local_plugin_source_path(source).is_some()
         {
-            return None;
+            return Ok(None);
         }
         let PluginSource::Git {
             git_ref: Some(git_ref),
             ..
         } = PluginSource::parse(source)
         else {
-            return None;
+            return Ok(None);
         };
         if github::is_full_commit_sha(&git_ref) || git_ref.starts_with("refs/heads/") {
-            return None;
+            return Ok(None);
         }
-        let (lockfile, _) = lockfile::lockfile_path_for_tool_source(
+        let Some((lockfile, _)) = lockfile::lockfile_path_for_tool_source(
             config,
             &ToolSource::MiseToml(config_path.to_path_buf()),
-        )?;
+        ) else {
+            return Ok(None);
+        };
+        // The merged read below only warns about a file it can't parse.
+        Lockfile::read(&lockfile)
+            .wrap_err_with(|| format!("failed to read {}", display_path(&lockfile)))?;
         let locked = lockfile::read_lockfile_for_config_path(config, config_path)
             .locked_plugin(name, &without_credentials(source))
             .map(|entry| entry.commit.clone());
-        Some(Self {
+        Ok(Some(Self {
             name: name.to_string(),
             source: source.to_string(),
             config_path: config_path.to_path_buf(),
             lockfile,
             git_ref,
             locked,
-        })
-    }
-
-    pub fn git_ref(&self) -> &str {
-        &self.git_ref
+        }))
     }
 
     /// What to install: the config's entry, with a locked commit in place of
     /// the ref it was locked from.
-    pub fn install_source(&self) -> String {
-        match (&self.locked, self.source.strip_suffix(&self.git_ref)) {
-            (Some(commit), Some(prefix)) => format!("{prefix}{commit}"),
-            _ => self.source.clone(),
-        }
+    pub fn install_source(&self) -> Result<String> {
+        let Some(commit) = &self.locked else {
+            return Ok(self.source.clone());
+        };
+        with_ref(&self.source, &self.git_ref, commit).ok_or_else(|| {
+            eyre!(
+                "cannot install the locked commit of plugin {}: its ref {} can't be replaced",
+                self.name,
+                self.git_ref
+            )
+        })
     }
 
     /// Locks the commit of an installed tag that has none yet. Writes what
     /// `[skills]` would: an existing lockfile, or a project's that
     /// `lockfile = true` asks for, and nothing under `--locked`.
-    pub fn record(&self, config: &Config) -> Result<()> {
+    pub async fn record(&self, config: &Config) -> Result<()> {
         if self.locked.is_some()
             || Settings::get().locked
             || !(self.lockfile.exists()
                 || config.lockfile_creation_enabled() && !is_global_config(&self.config_path))
+        {
+            return Ok(());
+        }
+        // Projects share a plugin of the same name, so another `apply` may
+        // have replaced the checkout since it was installed. Hold the lock the
+        // installer takes, and record only a checkout of this entry.
+        let plugin_path = dirs::PLUGINS.join(tool_directory_name(&self.name));
+        let _lock = lock_plugin(&plugin_path).await?;
+        if git_plugin_drift(
+            &self.name,
+            &self.source,
+            PluginTable::BootstrapPlugins,
+            None,
+        )?
+        .is_some()
         {
             return Ok(());
         }
@@ -99,6 +133,10 @@ impl PluginPin {
             commit,
         };
         update_plugins(&self.lockfile, |lockfile| {
+            // Another process locked this entry first.
+            if lockfile.locked_plugin(&self.name, &entry.url).is_some() {
+                return;
+            }
             if !shared {
                 lockfile.unlock_plugin(&self.name);
             }
@@ -110,8 +148,12 @@ impl PluginPin {
     /// The installed commit, if it is checked out from the tag the entry names.
     fn tagged_commit(&self) -> Result<Option<String>> {
         let plugin_path = dirs::PLUGINS.join(self.name.to_kebab_case());
-        let repo_path =
-            managed_git_plugin_repo_path(&self.name, &plugin_path)?.unwrap_or(plugin_path);
+        let repo_path = match managed_git_plugin_repo_path(&self.name, &plugin_path)? {
+            Some(repo_path) => repo_path,
+            // A linked local plugin says nothing about the entry's repository.
+            None if plugin_path.is_symlink() => return Ok(None),
+            None => plugin_path,
+        };
         let git = Git::new(&repo_path);
         if !git.is_repo() {
             return Ok(None);
@@ -128,6 +170,17 @@ impl PluginPin {
         let tagged = git.resolve_commit(&format!("refs/tags/{tag}"))?;
         Ok((tagged.as_deref() == Some(head.as_str())).then_some(head))
     }
+}
+
+/// `source` with `commit` in place of `git_ref`, wherever the entry spells it.
+fn with_ref(source: &str, git_ref: &str, commit: &str) -> Option<String> {
+    ["?ref=", "&ref=", "#"].iter().find_map(|marker| {
+        let spelled = format!("{marker}{git_ref}");
+        let start = source.rfind(&spelled)?;
+        let rest = &source[start + spelled.len()..];
+        (rest.is_empty() || rest.starts_with(['&', '#']))
+            .then(|| format!("{}{marker}{commit}{rest}", &source[..start]))
+    })
 }
 
 /// The entry as the lockfile keys it: no password or token, which a committed
@@ -171,6 +224,28 @@ fn without_credentials(source: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ref_is_replaced_wherever_the_entry_spells_it() {
+        for (source, expected) in [
+            ("https://h/r.git#v1", Some("https://h/r.git#abc")),
+            (
+                "git::https://h/v1.git//v1?ref=v1",
+                Some("git::https://h/v1.git//v1?ref=abc"),
+            ),
+            (
+                "git::https://h/r.git//sub?ref=v1&depth=1",
+                Some("git::https://h/r.git//sub?ref=abc&depth=1"),
+            ),
+            (
+                "git::https://h/r.git//sub?depth=1&ref=v1",
+                Some("git::https://h/r.git//sub?depth=1&ref=abc"),
+            ),
+            ("https://h/r.git#v10", None),
+        ] {
+            assert_eq!(with_ref(source, "v1", "abc").as_deref(), expected);
+        }
+    }
 
     #[test]
     fn the_locked_url_holds_no_credentials() {

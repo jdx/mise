@@ -5829,7 +5829,6 @@ fn merge_legacy_lockfile(
             && legacy.package_pin_conflicts.is_empty()
             && legacy.tool_stubs.is_empty()
             && legacy.skills.is_empty()
-            && legacy.bootstrap_plugins.is_empty()
             && native_packages::trusted_inherited_local(
                 config,
                 config,
@@ -5839,6 +5838,13 @@ fn merge_legacy_lockfile(
     {
         bail!(
             "cannot migrate native packages from untrusted lockfile {}",
+            display_path(source)
+        );
+    }
+    // Nor may it choose the commit a shared lock installs a plugin from.
+    if !legacy.bootstrap_plugins.is_empty() && !lockfile_is_trusted(config, source) {
+        bail!(
+            "cannot migrate bootstrap plugins from untrusted lockfile {}",
             display_path(source)
         );
     }
