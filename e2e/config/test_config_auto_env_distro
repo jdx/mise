@@ -24,14 +24,9 @@ if [[ -z $family ]]; then
   echo "skipping: unknown distro family"
   exit 0
 fi
-arch="$(uname -m)"
-case "$arch" in
-  x86_64) arch=x64 ;;
-  aarch64 | arm64) arch=arm64 ;;
-  armv*) arch=arm ;;
-  i?86) arch=x86 ;;
-esac
-
+# the arch mise was built for, which can differ from `uname -m`
+echo 'env.ARCH = "{{ arch() }}"' >mise.toml
+arch="$(MISE_AUTO_ENV=false mise env --json | jq -r .ARCH)"
 echo 'env.AAA = "base"' >mise.toml
 echo "env.DISTRO = \"$family\"
 env.AAA = \"$family\"" >"mise.$family.toml"
