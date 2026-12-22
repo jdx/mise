@@ -38,6 +38,8 @@ assert_contains "mise generate github-action --upgrade-pr" "contains(github.even
 assert_contains "mise generate github-action --upgrade-pr" 'set -- --pr-rebase "$REBASE"'
 assert_contains "mise generate github-action --upgrade-pr" '.head.ref == env.BRANCH'
 assert_contains "mise generate github-action --upgrade-pr" "BRANCH: 'mise/upgrade'"
+# The base branch's mise.toml runs with the token, so it has to be the default one.
+assert_contains "mise generate github-action --upgrade-pr" '.base.ref == .base.repo.default_branch'
 assert_contains "mise generate github-action --upgrade-pr" 'REBASE: ${{ github.event.issue.number }}'
 assert_contains "mise generate github-action --upgrade-pr" 'ref: ${{ steps.rebase.outputs.base }}'
 assert_contains "mise generate github-action --upgrade-pr" 'GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}'
