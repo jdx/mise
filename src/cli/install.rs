@@ -13,7 +13,7 @@ use crate::task::task_context_builder::TaskContextBuilder;
 use crate::task::task_tool_installer::TaskToolInstaller;
 use crate::toolset::{
     InstallOptions, ResolveOptions, ToolRequest, ToolRequestSet, ToolSource, ToolVersionOptions,
-    Toolset, ensure_compatible_install_requests, tool_env_vars,
+    Toolset, comparable_options, ensure_compatible_install_requests, tool_env_vars,
 };
 use crate::ui::install_progress::install_progress;
 use crate::ui::multi_progress_report::MultiProgressReport;
@@ -1083,7 +1083,11 @@ fn combine_with_skills(install: Result<()>, failed: &[String]) -> Result<()> {
 type ToolRequestIdentity = (String, String, ToolVersionOptions);
 
 fn tool_request_identity(request: &ToolRequest) -> ToolRequestIdentity {
-    (request.ba().full(), request.version(), request.options())
+    (
+        request.ba().full(),
+        request.version(),
+        comparable_options(request),
+    )
 }
 
 fn extend_tool_request_set(

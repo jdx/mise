@@ -1,11 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use eyre::{Result, bail};
+use mise_util::redactions::redact_output_in_arg;
 use tokio::sync::mpsc;
 
 use crate::deps_graph::DepsGraph;
 use crate::install_context::install_dependency_declarations;
 use crate::toolset::tool_request::ToolRequest;
+use crate::toolset::{ToolVersionOptions, redact_tool_options};
 
 /// Stable display and result key for an unresolved tool request.
 ///
@@ -35,20 +37,62 @@ fn install_destination_key(tr: &ToolRequest) -> String {
 /// Reject them before any install job starts instead of letting one variant
 /// silently satisfy (or race with) another.
 pub fn ensure_compatible_install_requests(requests: &[ToolRequest]) -> Result<()> {
-    let mut options_by_destination = std::collections::HashMap::new();
+    let mut seen: HashMap<String, (&ToolRequest, ToolVersionOptions)> = HashMap::new();
     for request in requests {
         let key = install_destination_key(request);
-        let options = request.options();
-        if let Some(existing) = options_by_destination.get(&key)
+        let options = comparable_options(request);
+        if let Some((existing_request, existing)) = seen.get(&key)
             && existing != &options
         {
             bail!(
-                "conflicting options for {key}: multiple requests share the same install destination"
+                "conflicting options for {key}: multiple requests share the same install destination{}",
+                describe_option_conflict(existing_request, request)
             );
         }
-        options_by_destination.insert(key, options);
+        seen.insert(key, (request, options));
     }
     Ok(())
+}
+
+/// A request's options with different spellings of the same install made equal.
+pub fn comparable_options(request: &ToolRequest) -> ToolVersionOptions {
+    let mut options = request.options();
+    if request.ba().full_without_opts() == "core:rust" {
+        crate::plugins::core::rust::canonicalize_list_options(&mut options);
+    }
+    options
+}
+
+/// Lists each option the two requests disagree on, as each one wrote it and where.
+fn describe_option_conflict(first: &ToolRequest, second: &ToolRequest) -> String {
+    let (first_comparable, second_comparable) = (
+        option_table(comparable_options(first)),
+        option_table(comparable_options(second)),
+    );
+    let redact = |s: &str| redact_output_in_arg(s);
+    let written =
+        |request: &ToolRequest| option_table(redact_tool_options(request.options(), &redact));
+    let (first_written, second_written) = (written(first), written(second));
+    let keys: BTreeSet<&String> = first_comparable
+        .keys()
+        .chain(second_comparable.keys())
+        .filter(|key| first_comparable.get(*key) != second_comparable.get(*key))
+        .collect();
+    let mut lines = String::new();
+    for key in keys {
+        for (request, table) in [(first, &first_written), (second, &second_written)] {
+            let value = match table.get(key) {
+                Some(value) => format!("{key} = {value}"),
+                None => format!("{key} is not set"),
+            };
+            lines.push_str(&format!("\n  {value} ({})", request.source()));
+        }
+    }
+    lines
+}
+
+fn option_table(options: ToolVersionOptions) -> toml::Table {
+    toml::Table::try_from(options).unwrap_or_default()
 }
 
 /// Manages a dependency graph of tools for installation scheduling.
@@ -140,7 +184,7 @@ mod tests {
 
     use crate::args::BackendArg;
     use crate::config::Config;
-    use crate::toolset::{CoreToolOptions, ToolSource, ToolVersionOptions, parse_tool_options};
+    use crate::toolset::{CoreToolOptions, ToolSource, parse_tool_options};
 
     #[test]
     fn test_empty_deps() {
@@ -226,6 +270,58 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("conflicting options for tiny@1.0.0")
+        );
+    }
+
+    fn rust_request(options: &str, source: &str) -> ToolRequest {
+        let options: ToolVersionOptions = toml::from_str(options).unwrap();
+        ToolRequest::new_with_options(
+            Arc::new(BackendArg::new(
+                "rust".to_string(),
+                Some("core:rust".to_string()),
+            )),
+            "1.0.0",
+            options,
+            ToolSource::MiseToml(source.into()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn rust_list_options_compare_by_content() {
+        let requests = [
+            rust_request(
+                r#"components = "rustfmt, clippy"
+                targets = "wasm32-wasip1""#,
+                "/tmp/mise.toml",
+            ),
+            rust_request(
+                r#"components = ["clippy", "rustfmt", "clippy"]
+                targets = ["wasm32-wasip1"]"#,
+                "/tmp/rust/mise.toml",
+            ),
+        ];
+
+        ensure_compatible_install_requests(&requests).unwrap();
+    }
+
+    #[test]
+    fn option_conflict_names_the_values_and_sources() {
+        let requests = [
+            rust_request(r#"components = "clippy""#, "/tmp/first.toml"),
+            rust_request(r#"components = ["rustfmt"]"#, "/tmp/second.toml"),
+        ];
+
+        let err = ensure_compatible_install_requests(&requests)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(r#"components = "clippy" (/tmp/first.toml)"#),
+            "{err}"
+        );
+        assert!(
+            err.contains(r#"components = ["rustfmt"] (/tmp/second.toml)"#),
+            "{err}"
         );
     }
 
