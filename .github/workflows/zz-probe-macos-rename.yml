@@ -1,0 +1,36 @@
+# Temporary diagnostic, never merged: why packages::nix tests get EACCES on one macOS runner class.
+name: probe-macos-rename
+on:
+  push:
+    branches: [claude/project-thread-nnw4jw]
+permissions: {}
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [namespace-profile-endev-macos-arm64, macos-latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    steps:
+      - shell: bash
+        run: |
+          sw_vers; uname -a; id; umask; ls -lde /tmp/ /private/tmp; mount | head -20; csrutil status || true
+          cat > "$RUNNER_TEMP/p.c" <<'C'
+          #include <stdio.h>
+          #include <errno.h>
+          #include <string.h>
+          #include <sys/stat.h>
+          #include <sys/stdio.h>
+          #include <fcntl.h>
+          static void t(const char*a,const char*b,int excl){int r=excl?renameatx_np(AT_FDCWD,a,AT_FDCWD,b,RENAME_EXCL):rename(a,b);
+            printf("%s %s -> %s: %s\n",excl?"excl ":"plain",a,b,r?strerror(errno):"ok");}
+          int main(){int modes[]={0755,0555};char a[64],b[64];
+            mkdir("p1",0755);mkdir("p2",0755);
+            for(int m=0;m<2;m++)for(int x=0;x<2;x++)for(int k=0;k<2;k++){
+              sprintf(a,"p1/d%o_%d_%d",modes[m],x,k);sprintf(b,"%s/n%o_%d_%d",k?"p2":"p1",modes[m],x,k);
+              mkdir(a,0755);chmod(a,modes[m]);t(a,b,x);}
+            return 0;}
+          C
+          cc -o "$RUNNER_TEMP/p" "$RUNNER_TEMP/p.c"
+          for base in /tmp "$HOME"; do d=$(mktemp -d "$base/probe.XXXXXX"); echo "== $d"; (cd "$d" && "$RUNNER_TEMP/p"); done
