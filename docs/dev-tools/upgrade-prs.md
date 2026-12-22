@@ -65,6 +65,11 @@ there is nothing left to update, and leave it alone if someone pushes their own
 commits to it. A CI job can still [fix a pull request](#let-a-ci-job-fix-a-pull-request)
 without stopping those updates.
 
+The description lists the files changed and, where mise knows them, the old and
+new versions. It also has a table of the packages whose versions moved in a
+changed `Cargo.lock`, `uv.lock`, `Gemfile.lock`, `go.mod` or JavaScript
+lockfile, so an update that touches only a lockfile still says what it updates.
+
 Pull requests made with the workflow's own token do not start CI. To have CI
 run on them, store a fine-grained personal access token as a repository secret
 and name it. A GitHub App's installation token expires after an hour, so it

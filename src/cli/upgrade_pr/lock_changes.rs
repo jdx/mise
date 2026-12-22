@@ -1,0 +1,274 @@
+//! The packages a dependency update moved in its lockfiles, for the pull
+//! request's description. A lockfile refresh changes no manifest requirement,
+//! so this is the only place its versions are named.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use eyre::{Result, eyre};
+use itertools::Itertools;
+use serde::Deserialize;
+
+/// Rows beyond this are only counted, to stay within GitHub's body limit.
+const MAX_ROWS: usize = 100;
+/// A longer section is folded away.
+const FOLD_ROWS: usize = 20;
+
+/// Each package name with the versions of it a lockfile holds.
+type Packages = BTreeMap<String, BTreeSet<String>>;
+
+pub(in crate::cli) struct LockChange {
+    path: PathBuf,
+    name: String,
+    from: Vec<String>,
+    to: Vec<String>,
+}
+
+/// The lockfiles this can read, by file name.
+pub(super) fn is_supported(path: &Path) -> bool {
+    matches!(
+        file_name(path),
+        "Cargo.lock"
+            | "uv.lock"
+            | "Gemfile.lock"
+            | "go.mod"
+            | "aube-lock.yaml"
+            | "pnpm-lock.yaml"
+            | "bun.lock"
+            | "yarn.lock"
+            | "npm-shrinkwrap.json"
+            | "package-lock.json"
+    )
+}
+
+fn file_name(path: &Path) -> &str {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+}
+
+/// What moved between two versions of the lockfile at `path`. Versions are
+/// opaque: a package's are listed, not ordered or paired up.
+pub(super) fn changes(path: &Path, before: &str, after: &str) -> Result<Vec<LockChange>> {
+    let name = file_name(path);
+    let before = packages(name, before)?;
+    let after = packages(name, after)?;
+    let names: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    let empty = BTreeSet::new();
+    Ok(names
+        .into_iter()
+        .filter_map(|name| {
+            let old = before.get(name).unwrap_or(&empty);
+            let new = after.get(name).unwrap_or(&empty);
+            (old != new).then(|| LockChange {
+                path: path.to_path_buf(),
+                name: name.clone(),
+                from: old.difference(new).cloned().collect(),
+                to: new.difference(old).cloned().collect(),
+            })
+        })
+        .collect())
+}
+
+fn packages(file: &str, contents: &str) -> Result<Packages> {
+    let pairs = match file {
+        "Cargo.lock" | "uv.lock" => toml_packages(file, contents)?,
+        "Gemfile.lock" => gem_packages(contents),
+        "go.mod" => go_packages(contents),
+        _ => js_packages(file, contents)?,
+    };
+    let mut packages = Packages::new();
+    for (name, version) in pairs {
+        packages.entry(name).or_default().insert(version);
+    }
+    Ok(packages)
+}
+
+fn toml_packages(file: &str, contents: &str) -> Result<Vec<(String, String)>> {
+    #[derive(Deserialize)]
+    struct Lock {
+        #[serde(default)]
+        package: Vec<Package>,
+    }
+    #[derive(Deserialize)]
+    struct Package {
+        name: String,
+        version: Option<String>,
+        source: Option<toml::Value>,
+    }
+    let lock: Lock = toml::from_str(contents)?;
+    Ok(lock
+        .package
+        .into_iter()
+        // Cargo gives the project's own crates no source.
+        .filter(|p| file != "Cargo.lock" || p.source.is_some())
+        .filter_map(|p| Some((p.name, p.version?)))
+        .collect())
+}
+
+/// The `name (version)` lines of each `specs:` block. Deeper lines are a
+/// gem's requirements.
+fn gem_packages(contents: &str) -> Vec<(String, String)> {
+    contents
+        .lines()
+        .filter_map(|line| {
+            let line = line.strip_prefix("    ").filter(|l| !l.starts_with(' '))?;
+            let (name, version) = line.strip_suffix(')')?.split_once(" (")?;
+            Some((name.to_string(), version.to_string()))
+        })
+        .collect()
+}
+
+/// The modules a `go.mod` requires. `go.sum` also keeps versions no longer
+/// selected, so it is not read.
+fn go_packages(contents: &str) -> Vec<(String, String)> {
+    let mut required = false;
+    let mut packages = vec![];
+    for line in contents.lines() {
+        let words = line.split("//").next().unwrap_or_default();
+        let words = words.split_whitespace().collect_vec();
+        match words.as_slice() {
+            ["require", "("] => required = true,
+            [")"] => required = false,
+            ["require", name, version] => packages.push((name.to_string(), version.to_string())),
+            [name, version] if required => packages.push((name.to_string(), version.to_string())),
+            _ => {}
+        }
+    }
+    packages
+}
+
+/// The JavaScript formats, read by the parsers of the embedded aube.
+fn js_packages(file: &str, contents: &str) -> Result<Vec<(String, String)>> {
+    let kind = match file {
+        "aube-lock.yaml" => aube_lockfile::LockfileKind::Aube,
+        "pnpm-lock.yaml" => aube_lockfile::LockfileKind::Pnpm,
+        "bun.lock" => aube_lockfile::LockfileKind::Bun,
+        "yarn.lock" => aube_lockfile::LockfileKind::Yarn,
+        "npm-shrinkwrap.json" => aube_lockfile::LockfileKind::NpmShrinkwrap,
+        "package-lock.json" => aube_lockfile::LockfileKind::Npm,
+        _ => return Err(eyre!("unsupported lockfile {file}")),
+    };
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join(file), contents)?;
+    let graph = aube_lockfile::parse_lockfile_selecting(
+        dir.path(),
+        &aube_manifest::PackageJson::default(),
+        Some(kind),
+    )?;
+    Ok(graph
+        .packages
+        .into_values()
+        // A linked or workspace package has no version that an update moves.
+        .filter(|p| p.local_source.is_none())
+        .map(|p| (p.name, p.version))
+        .collect())
+}
+
+/// The "Lockfile changes" section, empty when nothing moved.
+pub(super) fn section(changes: &[LockChange]) -> String {
+    if changes.is_empty() {
+        return String::new();
+    }
+    let code = |text: &str| format!("`{}`", super::cell(text));
+    let versions = |versions: &[String]| match versions.is_empty() {
+        true => "-".to_string(),
+        false => versions.iter().map(|v| super::cell(v)).join(", "),
+    };
+    let mut body = "### Lockfile changes\n\n".to_string();
+    let fold = changes.len() > FOLD_ROWS;
+    if fold {
+        let _ = write!(
+            body,
+            "<details>\n<summary>{} packages changed</summary>\n\n",
+            changes.len()
+        );
+    }
+    body.push_str("| Package | From | To | Lockfile |\n| --- | --- | --- | --- |\n");
+    for change in changes.iter().take(MAX_ROWS) {
+        let _ = writeln!(
+            body,
+            "| {} | {} | {} | {} |",
+            code(&change.name),
+            versions(&change.from),
+            versions(&change.to),
+            code(&change.path.display().to_string())
+        );
+    }
+    if changes.len() > MAX_ROWS {
+        let _ = write!(body, "\nAnd {} more.\n", changes.len() - MAX_ROWS);
+    }
+    if fold {
+        body.push_str("\n</details>\n");
+    }
+    body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table(path: &str, before: &str, after: &str) -> String {
+        section(&changes(Path::new(path), before, after).unwrap())
+    }
+
+    #[test]
+    fn lists_cargo_versions_without_the_projects_own_crates() {
+        let lock = |own: &str, dep: &str| {
+            format!(
+                "[[package]]\nname = \"app\"\nversion = \"{own}\"\n\n\
+                 [[package]]\nname = \"dep\"\nversion = \"{dep}\"\nsource = \"registry+x\"\n"
+            )
+        };
+        let table = table(
+            "Cargo.lock",
+            &lock("1.0.0", "7.6.0"),
+            &lock("1.0.1", "7.6.1"),
+        );
+        assert!(table.contains("| `dep` | 7.6.0 | 7.6.1 | `Cargo.lock` |"));
+        assert!(!table.contains("`app`"));
+    }
+
+    #[test]
+    fn lists_added_and_removed_gems_and_modules() {
+        let gems = table(
+            "Gemfile.lock",
+            "GEM\n  specs:\n    rack (3.0.0)\n      webrick (>= 1)\n",
+            "GEM\n  specs:\n    rake (13.0.0)\n",
+        );
+        assert!(gems.contains("| `rack` | 3.0.0 | - |"));
+        assert!(gems.contains("| `rake` | - | 13.0.0 |"));
+        assert!(!gems.contains("webrick"));
+        let go = table(
+            "go.mod",
+            "module a\n\nrequire (\n\tx.dev/b v1.0.0 // indirect\n)\n",
+            "module a\n\nrequire x.dev/b v1.1.0\n",
+        );
+        assert!(go.contains("| `x.dev/b` | v1.0.0 | v1.1.0 |"));
+    }
+
+    #[test]
+    fn reads_javascript_lockfiles() {
+        let npm = |version: &str| {
+            format!(
+                r#"{{"name":"a","lockfileVersion":3,"packages":{{"":{{"name":"a","dependencies":{{"@s/b":"^1"}}}},"node_modules/@s/b":{{"version":"{version}"}}}}}}"#
+            )
+        };
+        let table = table("package-lock.json", &npm("1.0.0"), &npm("1.2.0"));
+        assert!(table.contains("| `@s/b` | 1.0.0 | 1.2.0 |"), "{table}");
+    }
+
+    #[test]
+    fn folds_and_caps_long_lists() {
+        let gems = |version: &str| {
+            (0..MAX_ROWS + 5)
+                .map(|i| format!("    g{i} ({version})\n"))
+                .collect::<String>()
+        };
+        let table = table("Gemfile.lock", &gems("1"), &gems("2"));
+        assert!(table.contains("<summary>105 packages changed</summary>"));
+        assert!(table.contains("And 5 more."));
+        assert!(table.ends_with("</details>\n"));
+    }
+}
