@@ -36,3 +36,13 @@ mise -q run 'node:root#build'
 assert_contains "cat result.txt" ":run build --"
 mise -q run //packages/subproject:test
 assert "cat packages/subproject/result.txt" "subproject:run test --"
+
+# Only npm needs `--` to forward flags. pnpm and Yarn 2+ would hand it to the script.
+for manager in pnpm yarn bun; do
+  cp bin/npm "bin/$manager"
+  echo "{\"name\":\"subproject\",\"packageManager\":\"$manager@1.0.0\",\"scripts\":{\"test\":\"true\"}}" >packages/subproject/package.json
+  mise -q run //packages/subproject:test
+  assert "cat packages/subproject/result.txt" "subproject:run test"
+  mise -q run //packages/subproject:test -- --flag value
+  assert "cat packages/subproject/result.txt" "subproject:run test --flag value"
+done
