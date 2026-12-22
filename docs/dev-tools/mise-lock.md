@@ -414,11 +414,13 @@ on:
 permissions: {}
 
 concurrency:
-  # An edit to anyone else's comment gets a group of its own, so it cannot
-  # replace a rebase that is waiting.
+  # A comment edit that asks for no rebase gets a group of its own, so it
+  # cannot replace a rebase that is waiting.
   group: >-
     ${{ github.workflow }}-${{ github.event_name != 'issue_comment' && 'schedule' ||
-    github.event.comment.user.id == github.event.issue.user.id && github.event.issue.number ||
+    github.event.comment.user.id == github.event.issue.user.id &&
+    contains(github.event.comment.body, '- [x] <!-- mise rebase -->') &&
+    !contains(github.event.changes.body.from, '- [x] <!-- mise rebase -->') && github.event.issue.number ||
     github.run_id }}
   cancel-in-progress: false
 
