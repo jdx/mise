@@ -558,9 +558,8 @@ pub(crate) fn forget_receipt(install_dir: &Path) -> Result<()> {
     crate::remove_by!("2027.12.0", "receipt-inside-installation");
     let name = install_dir.file_name().and_then(|name| name.to_str());
     let inside = install_dir.join(RECEIPT_FILE);
-    if removal_marker(install_dir).is_some()
-        && name.is_some_and(|name| is_receipt_of(&inside, name))
-    {
+    // Any file there may be that receipt, readable or not.
+    if removal_marker(install_dir).is_some() && (inside.is_file() || inside.try_exists().is_err()) {
         return Ok(());
     }
     match (receipt_path(install_dir), name) {
@@ -621,12 +620,12 @@ pub(crate) fn drop_receipt(install_dir: &Path) -> Result<()> {
 /// incomplete.
 pub(crate) fn remove_receipt(install_dir: &Path) -> Result<()> {
     crate::remove_by!("2027.12.0", "receipt-inside-installation");
-    forget_receipt(install_dir)?;
+    // Inside first: a removal marker stays for as long as that receipt does.
     let inside = install_dir.join(RECEIPT_FILE);
     if inside.symlink_metadata().is_ok() {
         file::remove_file(inside)?;
     }
-    Ok(())
+    forget_receipt(install_dir)
 }
 
 #[cfg(test)]
@@ -788,6 +787,13 @@ mod tests {
         assert!(read_receipt(&dir).is_none());
         forget_receipt(&dir).unwrap();
         assert!(read_receipt(&dir).is_none(), "the marker has to stay");
+        std::fs::write(&inside, "unparsable").unwrap();
+        forget_receipt(&dir).unwrap();
+        assert!(has_receipt(&dir), "the marker has to stay");
+        remove_receipt(&dir).unwrap();
+        assert!(!has_receipt(&dir));
+        void_receipt(&dir).unwrap();
+        std::fs::write(&inside, toml::to_string(&aliased).unwrap()).unwrap();
         std::fs::remove_file(&inside).unwrap();
         forget_receipt(&dir).unwrap();
         assert!(!has_receipt(&dir));
