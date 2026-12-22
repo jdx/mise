@@ -101,7 +101,7 @@ opt-level = 3
 [dependencies]
 age = { version = "0.13", features = ["ssh", "plugin"] }
 aube-lockfile = "2"
-aube-manifest = "2"
+aube-manifest = { version = "2", default-features = false }
 aube-registry = { version = "2", default-features = false, features = [
   "rustls",
 ] }

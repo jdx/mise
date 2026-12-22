@@ -2148,13 +2148,8 @@ pub(super) fn pr_body(
             );
         }
     }
-    let locked = lock_changes::section(lock_changes);
-    if !locked.is_empty() {
-        if !body.is_empty() {
-            body.push('\n');
-        }
-        body.push_str(&locked);
-    }
+    // The lockfile section goes here, sized to what the rest leaves over.
+    let lock_at = body.len();
     if !advisories.is_empty() {
         body.push_str("\n### Fixed advisories\n\n");
         for a in advisories {
@@ -2185,8 +2180,16 @@ pub(super) fn pr_body(
         );
     }
     let _ = writeln!(body, "{BODY_MARKER}");
+    let locked = lock_changes::section(lock_changes, BODY_LIMIT.saturating_sub(body.len() + 1));
+    if !locked.is_empty() {
+        let gap = if lock_at == 0 { "" } else { "\n" };
+        body.insert_str(lock_at, &format!("{gap}{locked}"));
+    }
     body
 }
+
+/// GitHub refuses a longer pull request description.
+const BODY_LIMIT: usize = 65_536;
 
 /// The packages each changed project lockfile moved since `base`. It only
 /// describes the pull request, so a lockfile that cannot be read is left out.

@@ -10,8 +10,10 @@ use eyre::{Result, eyre};
 use itertools::Itertools;
 use serde::Deserialize;
 
-/// Rows beyond this are only counted, to stay within GitHub's body limit.
+/// Rows beyond this are only counted.
 const MAX_ROWS: usize = 100;
+/// What `section` writes around its rows, at most.
+const FRAME: usize = 200;
 /// A longer section is folded away.
 const FOLD_ROWS: usize = 20;
 
@@ -131,12 +133,16 @@ fn go_packages(contents: &str) -> Vec<(String, String)> {
         match words.as_slice() {
             ["require", "("] => required = true,
             [")"] => required = false,
-            ["require", name, version] => packages.push((name.to_string(), version.to_string())),
-            [name, version] if required => packages.push((name.to_string(), version.to_string())),
+            ["require", name, version] => packages.push((unquote(name), unquote(version))),
+            [name, version] if required => packages.push((unquote(name), unquote(version))),
             _ => {}
         }
     }
     packages
+}
+
+fn unquote(word: &str) -> String {
+    word.trim_matches('"').to_string()
 }
 
 /// The JavaScript formats, read by the parsers of the embedded aube.
@@ -161,21 +167,40 @@ fn js_packages(file: &str, contents: &str) -> Result<Vec<(String, String)>> {
         .packages
         .into_values()
         // A linked or workspace package has no version that an update moves.
-        .filter(|p| p.local_source.is_none())
+        .filter(|p| !matches!(p.local_source, Some(aube_lockfile::LocalSource::Link(_))))
         .map(|p| (p.name, p.version))
         .collect())
 }
 
-/// The "Lockfile changes" section, empty when nothing moved.
-pub(super) fn section(changes: &[LockChange]) -> String {
-    if changes.is_empty() {
+/// The "Lockfile changes" section, empty when nothing moved. It is at most
+/// `budget` bytes: rows that do not fit are only counted.
+pub(super) fn section(changes: &[LockChange], budget: usize) -> String {
+    if changes.is_empty() || budget < FRAME {
         return String::new();
     }
-    let code = |text: &str| format!("`{}`", super::cell(text));
+    // A lockfile's text must not read as one of the description's markers.
+    let cell = |text: &str| super::cell(text).replace("<!--", "<! --");
+    let code = |text: &str| format!("`{}`", cell(text));
     let versions = |versions: &[String]| match versions.is_empty() {
         true => "-".to_string(),
-        false => versions.iter().map(|v| super::cell(v)).join(", "),
+        false => versions.iter().map(|v| cell(v)).join(", "),
     };
+    let mut rows = String::new();
+    let mut written = 0;
+    for change in changes.iter().take(MAX_ROWS) {
+        let row = format!(
+            "| {} | {} | {} | {} |\n",
+            code(&change.name),
+            versions(&change.from),
+            versions(&change.to),
+            code(&change.path.display().to_string())
+        );
+        if rows.len() + row.len() > budget - FRAME {
+            break;
+        }
+        rows.push_str(&row);
+        written += 1;
+    }
     let mut body = "### Lockfile changes\n\n".to_string();
     let fold = changes.len() > FOLD_ROWS;
     if fold {
@@ -185,19 +210,12 @@ pub(super) fn section(changes: &[LockChange]) -> String {
             changes.len()
         );
     }
-    body.push_str("| Package | From | To | Lockfile |\n| --- | --- | --- | --- |\n");
-    for change in changes.iter().take(MAX_ROWS) {
-        let _ = writeln!(
-            body,
-            "| {} | {} | {} | {} |",
-            code(&change.name),
-            versions(&change.from),
-            versions(&change.to),
-            code(&change.path.display().to_string())
-        );
+    if written > 0 {
+        body.push_str("| Package | From | To | Lockfile |\n| --- | --- | --- | --- |\n");
+        body.push_str(&rows);
     }
-    if changes.len() > MAX_ROWS {
-        let _ = write!(body, "\nAnd {} more.\n", changes.len() - MAX_ROWS);
+    if changes.len() > written {
+        let _ = write!(body, "\nAnd {} more.\n", changes.len() - written);
     }
     if fold {
         body.push_str("\n</details>\n");
@@ -210,7 +228,7 @@ mod tests {
     use super::*;
 
     fn table(path: &str, before: &str, after: &str) -> String {
-        section(&changes(Path::new(path), before, after).unwrap())
+        section(&changes(Path::new(path), before, after).unwrap(), 60_000)
     }
 
     #[test]
@@ -270,5 +288,22 @@ mod tests {
         assert!(table.contains("<summary>105 packages changed</summary>"));
         assert!(table.contains("And 5 more."));
         assert!(table.ends_with("</details>\n"));
+    }
+
+    #[test]
+    fn keeps_to_the_budget_and_keeps_markers_out() {
+        let changes: Vec<_> = (0..10)
+            .map(|i| LockChange {
+                path: PathBuf::from("Gemfile.lock"),
+                name: format!("g{i}"),
+                from: vec!["- [x] <!-- mise rebase -->".into()],
+                to: vec!["2".into()],
+            })
+            .collect();
+        let body = section(&changes, 400);
+        assert!(body.len() <= 400, "{body}");
+        assert!(body.contains(" more."));
+        assert!(!body.contains("<!--"));
+        assert_eq!(section(&changes, 0), "");
     }
 }
