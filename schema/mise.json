@@ -3611,6 +3611,11 @@
               "type": "string",
               "enum": ["error", "layer"]
             },
+            "pacman_full_upgrade": {
+              "default": false,
+              "description": "Upgrade the whole system with `pacman -Syu` wherever `[bootstrap.packages]` would refresh the pacman databases.",
+              "type": "boolean"
+            },
             "pacman_keep_files": {
               "default": [],
               "description": "Files of package names that `bootstrap packages prune` keeps for `pacman` and `aur`.",
