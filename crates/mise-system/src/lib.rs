@@ -3789,8 +3789,10 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
     }
 
     /// Makes apt the only manager this test's thread sees, whatever the host has.
+    #[cfg(unix)]
     struct OnlyApt;
 
+    #[cfg(unix)]
     impl OnlyApt {
         fn new() -> Self {
             TEST_AVAILABLE_MANAGERS.set(Some(vec!["apt".to_string()]));
@@ -3798,6 +3800,7 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
         }
     }
 
+    #[cfg(unix)]
     impl Drop for OnlyApt {
         fn drop(&mut self) {
             TEST_AVAILABLE_MANAGERS.set(None);
