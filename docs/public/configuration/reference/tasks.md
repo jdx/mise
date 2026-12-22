@@ -255,6 +255,34 @@ daemons = "postgres"
 run = "npm run dev"
 ```
 
+### `tasks.<name>.daemons.name`
+
+```toml
+[settings]
+experimental = true
+
+[daemons.api]
+run = "npm run dev"
+
+[tasks.e2e]
+daemons = { name = "api", stop = "after" }
+run = "playwright test"
+```
+
+### `tasks.<name>.daemons.stop`
+
+```toml
+[settings]
+experimental = true
+
+[daemons.api]
+run = "npm run dev"
+
+[tasks.e2e]
+daemons = { name = "api", stop = "after" }
+run = "playwright test"
+```
+
 ### `tasks.<name>.depends_post`
 
 ```toml
