@@ -838,8 +838,9 @@ pub(super) fn tap_library_dir(raw_base: &str, commit: &str) -> Option<PathBuf> {
         .join("system-brew")
         .join("tap-library")
         .join(format!("{owner}-{repo}-{commit}"));
-    // Absolute, so a script can still use it after changing directory.
-    std::path::absolute(dir).ok()
+    // Absolute, so a script can still use it after changing directory. If that
+    // fails, keep the path: `None` would skip the checkout without a word.
+    Some(std::path::absolute(&dir).unwrap_or(dir))
 }
 
 /// Fill [`tap_library_dir`] with a checkout of the tap.
