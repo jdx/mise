@@ -531,6 +531,18 @@ impl ToolRequest {
         }
     }
 
+    /// Re-layer the options of a request named on the command line. It is parsed
+    /// before config is loaded, so it lacks the options of a `[tool_alias]`.
+    pub(super) fn reapply_alias_options(&mut self) -> &mut Self {
+        if *self.source() != ToolSource::Argument {
+            return self;
+        }
+        let config_options = self
+            .resolved_options()
+            .options_from_sources(&[ToolOptionSource::Config]);
+        self.apply_config_options(config_options)
+    }
+
     /// Apply matching configuration through the canonical option precedence chain.
     ///
     /// Request provenance is retained internally, so an explicit value that
