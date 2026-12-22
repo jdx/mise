@@ -238,7 +238,20 @@ pub async fn auto_prune() -> Result<()> {
         ))
         .await;
     crate::config::warn_quiet_tracked_problems(skipped, "deferred prune");
-    let prunable = prunable?;
+    let mut prunable = prunable?;
+    // Only the due versions go now. An environment that stays keeps its Python.
+    let going = due
+        .iter()
+        .filter(|(_, entry)| !needs_sudo_to_prune(&entry.install_path))
+        .map(|(_, entry)| entry.install_path.clone())
+        .collect::<HashSet<_>>();
+    let staying = prunable
+        .iter()
+        .map(|(_, tv)| tv)
+        .filter(|tv| !going.contains(&tv.install_path()))
+        .cloned()
+        .collect::<Vec<_>>();
+    crate::toolset::keep_pythons_of_kept(&staying, &mut prunable)?;
     let prunable_by_path = prunable
         .into_iter()
         .map(|(backend, tv)| (tv.install_path(), (backend, tv)))
@@ -254,6 +267,15 @@ pub async fn auto_prune() -> Result<()> {
 
     let system_installs = Settings::get().system_installs_dir().to_path_buf();
     let installs_roots = [crate::dirs::INSTALLS.to_path_buf(), system_installs];
+
+    // Environments go before Pythons, so a failure partway leaves none of them
+    // without its interpreter.
+    let mut due = due;
+    due.sort_by_key(|(_, entry)| {
+        prunable_by_path
+            .get(&entry.install_path)
+            .is_some_and(|(_, tv)| *tv.ba() == BackendArg::from("python"))
+    });
 
     // Keep blocked versions out of both the hook batch and the removal
     // loop, and retry their receipts on the usual recheck interval.

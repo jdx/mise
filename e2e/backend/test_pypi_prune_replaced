@@ -19,6 +19,7 @@ python = "3.13"
 EOF
 mise install
 assert "echo $(envs)" "1"
+old=$(find "$installs" -maxdepth 1 -name '6.1~uv~*')
 
 # A new `python` option replaces the environment, and the old Python with it.
 cat >"$MISE_CONFIG_DIR/config.toml" <<'EOF'
@@ -34,6 +35,26 @@ assert_contains "mise prune --dry-run 2>&1" "cowsay@6.1~uv~"
 assert_contains "mise prune --dry-run 2>&1" "python@3.13"
 # The old environment is not up for removal here, so neither is its Python.
 assert_not_contains "mise prune --dry-run python 2>&1" "python@3.13"
+# The same holds when its receipt names a virtualenv's link to that Python.
+receipt="$old/.mise-uv/python.json"
+cp "$receipt" receipt.bak
+mkdir -p venv/bin
+ln -s "$(mise where python@3.13)/bin/python" venv/bin/python
+echo "[\"$PWD/venv/bin/python\",\"system:python:3.13:venv\"]" >"$receipt"
+assert_not_contains "mise prune --dry-run python 2>&1" "python@3.13"
+# Or when the receipt names a Python outside mise, and only the virtualenv's
+# own link still leads to the managed one.
+echo '["/usr/bin/python3","system:python:3:outside"]' >"$receipt"
+assert_not_contains "mise prune --dry-run python 2>&1" "python@3.13"
+cp receipt.bak "$receipt"
+# Deferred cleanup removes only what is due, so an environment that isn't keeps
+# its Python.
+python313=$(mise where python@3.13)
+printf '{"schema_version":1,"entries":{"python":{"install_path":"%s","display":"python@3.13","remove_after":0}}}' \
+  "$python313" >"$MISE_STATE_DIR/tool-purgatory.json"
+assert_succeed "mise ls"
+assert_directory_exists "$python313"
+rm -f "$MISE_STATE_DIR/tool-purgatory.json"
 # Declining the old environment at the prompt keeps its Python too, even when the
 # Python's removal is confirmed. The prompts come in tool order: cowsay, Python.
 if script -qec true /dev/null >/dev/null 2>&1; then

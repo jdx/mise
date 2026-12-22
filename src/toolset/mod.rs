@@ -1811,14 +1811,21 @@ pub fn keep_pythons_of_kept(
     Ok(())
 }
 
-/// The mise Pythons that a set of `pipx:`/`pypi:` environments run on, as their
-/// receipts name them.
-struct EnvPythons(Vec<EnvPython>);
+/// The mise Pythons that a set of `pipx:`/`pypi:` environments run on.
+struct EnvPythons {
+    /// The ones their receipts name.
+    receipts: Vec<EnvPython>,
+    /// Each environment with a virtualenv's interpreter, fully resolved. A
+    /// later patch release can move it away from the receipt's Python.
+    venvs: Vec<(PathBuf, PathBuf)>,
+}
 
 struct EnvPython {
     env: PathBuf,
     key: (String, String),
-    interpreter: PathBuf,
+    /// The interpreter as the receipt names it, and fully resolved: a
+    /// virtualenv's `python` is a link into a mise installation.
+    interpreters: Vec<PathBuf>,
 }
 
 impl EnvPythons {
@@ -1829,8 +1836,14 @@ impl EnvPythons {
             python_ba.installs_path().to_path_buf(),
             system_installs.join(python_ba.tool_dir_name()),
         ];
-        let mut pythons = vec![];
+        let mut receipts = vec![];
+        let mut venvs = vec![];
         for env in envs {
+            for python in crate::backend::pipx::venv_interpreters(&env)? {
+                if let Ok(python) = python.canonicalize() {
+                    venvs.push((env.clone(), python));
+                }
+            }
             let (ReceiptRuntime::Python(key)
             | ReceiptRuntime::Other {
                 installed: Some(key),
@@ -1842,13 +1855,19 @@ impl EnvPythons {
             let receipt = env.join(".mise-uv/python.json");
             let contents = crate::file::read_to_string(&receipt)?;
             let (interpreter, _) = selected_python_receipt(&contents, &receipt)?;
-            pythons.push(EnvPython {
+            receipts.push(EnvPython {
                 env,
                 key,
-                interpreter: resolve_receipt_python(&interpreter),
+                interpreters: [
+                    Some(resolve_receipt_python(&interpreter)),
+                    interpreter.canonicalize().ok(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
             });
         }
-        Ok(Self(pythons))
+        Ok(Self { receipts, venvs })
     }
 
     /// The environment that runs on the installation `tv`, listed under `key`.
@@ -1857,7 +1876,15 @@ impl EnvPythons {
         let path = tv.install_path();
         let store = path.parent()?;
         let canonical_store = store.canonicalize().ok();
-        self.0
+        let linked = path.canonicalize().ok().and_then(|path| {
+            self.venvs
+                .iter()
+                .find(|(_, python)| python.starts_with(&path))
+        });
+        if let Some((env, _)) = linked {
+            return Some(env);
+        }
+        self.receipts
             .iter()
             .find(|python| {
                 // A tool/version key names both the user's and the system's
@@ -1865,10 +1892,12 @@ impl EnvPythons {
                 // An identity key is a directory name of its own.
                 (python.key == *key || python.key == own_key)
                     && (python.key.0.is_empty()
-                        || python.interpreter.starts_with(store)
-                        || canonical_store
-                            .as_ref()
-                            .is_some_and(|store| python.interpreter.starts_with(store)))
+                        || python.interpreters.iter().any(|interpreter| {
+                            interpreter.starts_with(store)
+                                || canonical_store
+                                    .as_ref()
+                                    .is_some_and(|store| interpreter.starts_with(store))
+                        }))
             })
             .map(|python| python.env.as_path())
     }
