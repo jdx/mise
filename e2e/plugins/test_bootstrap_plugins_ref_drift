@@ -99,6 +99,15 @@ for source in "git::$remote//sub?ref=" "file://$plugin_repo#"; do
   assert_not_contains "mise doctor 2>&1 || true" "plugin pinned"
 done
 
+# A rejected subdirectory replacement of a plain clone leaves no clone behind.
+rm -rf "$plugin" "$clone"
+pin "file://$plugin_repo#v2"
+mise bootstrap plugins apply
+pin "git::$remote//sub?ref=hookless"
+assert_fail_contains "mise bootstrap plugins apply 2>&1" "is not a package manager plugin"
+assert "git -C '$plugin' rev-parse HEAD" "$v2_sha"
+assert_succeed "test ! -e '$clone'"
+
 # Changing only the subdirectory is a change too.
 rm -rf "$plugin" "$clone"
 pin "git::$remote//sub?ref=v2"

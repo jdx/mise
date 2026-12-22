@@ -734,15 +734,25 @@ pub fn warn_plugin_drift(config: &Config) {
 /// [`Self::discard`] once the replacement is in place.
 pub struct SetAsidePlugin {
     moved: Vec<(tempfile::TempDir, PathBuf)>,
+    /// The subdirectory clone, when there was none for the replacement to
+    /// keep: whatever is there on restore is the replacement's.
+    new_repo: Option<PathBuf>,
 }
 
 impl SetAsidePlugin {
     pub fn new(plugin_name: &str) -> Result<Self> {
         let plugin_path = dirs::PLUGINS.join(plugin_name.to_kebab_case());
         let repo_path = managed_git_plugin_repo_path(plugin_name, &plugin_path)?;
-        let mut set_aside = Self { moved: vec![] };
+        let mut set_aside = Self {
+            moved: vec![],
+            new_repo: None,
+        };
         for path in std::iter::once(plugin_path).chain(repo_path) {
             set_aside.take(&path)?;
+        }
+        let repo_path = git_plugin_repo_path(plugin_name);
+        if !repo_path.exists() {
+            set_aside.new_repo = Some(repo_path);
         }
         Ok(set_aside)
     }
@@ -764,6 +774,7 @@ impl SetAsidePlugin {
     /// Deletes the old plugin, now that its replacement is in place.
     pub fn discard(mut self) {
         self.moved.clear();
+        self.new_repo = None;
     }
 
     /// Puts the old plugin back over whatever the failed install left.
@@ -775,6 +786,11 @@ impl SetAsidePlugin {
     /// restored is kept where it is, and the error says where.
     fn put_back(&mut self) -> Result<()> {
         let mut failures = vec![];
+        if let Some(path) = self.new_repo.take()
+            && let Err(err) = file::remove_all(&path)
+        {
+            failures.push(format!("failed to remove {}: {err:#}", display_path(&path)));
+        }
         for (holder, path) in std::mem::take(&mut self.moved) {
             let removed = if path.is_symlink() {
                 file::remove_symlink_or_junction(&path)
