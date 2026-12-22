@@ -493,15 +493,8 @@ impl Runtime {
     }
 
     pub async fn active(&self, root: &Path, state: &State) -> Result<bool> {
-        for id in &state.ids {
-            if let Ok(value) = self.status(root, id).await
-                && matches!(
-                    value["status"].as_str(),
-                    Some("running" | "waiting" | "stopping")
-                )
-            {
-                return Ok(true);
-            }
+        if self.running(root, state).await {
+            return Ok(true);
         }
         if self.supervisor_up(root).await? {
             let sessions: Vec<serde_json::Value> = serde_json::from_str(
@@ -519,6 +512,21 @@ impl Runtime {
             }
         }
         Ok(false)
+    }
+
+    /// Whether any of these daemons has a process, or is waiting for one.
+    async fn running(&self, root: &Path, state: &State) -> bool {
+        for id in &state.ids {
+            if let Ok(value) = self.status(root, id).await
+                && matches!(
+                    value["status"].as_str(),
+                    Some("running" | "waiting" | "stopping")
+                )
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// See [`claimed_ports`]: only a port that another root is actively serving
@@ -759,6 +767,25 @@ impl Runtime {
         {
             state.dir = previous.dir.clone();
             state.move_refused_by = bin_stamp.clone();
+        }
+        // A registration with running daemons stays put until they stop.
+        // pitchfork may refuse to move it, which would read as a lasting refusal.
+        if !changed
+            && !previous.config_hash.is_empty()
+            && state.dir != previous.dir
+            && self.running(root, &previous).await
+        {
+            state.dir = previous.dir.clone();
+            let message = format!(
+                "{} stays registered where it is while its daemons run; stop them so projects can share namespace {:?}",
+                root.display(),
+                state.namespace,
+            );
+            if force_registration {
+                warn!("{message}");
+            } else {
+                debug!("{message}");
+            }
         }
         let mut content = render(set, &state, named_depends)?;
         let file = state_dir(root).join("pitchfork.toml");

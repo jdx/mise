@@ -1367,16 +1367,11 @@ fn namespace_dir(
     })?;
     // A directory above the git checkout is not part of the project the proxy
     // names, so such a registration stays with the root.
-    // A submodule is part of the repository around it.
-    let checkout = root
-        .ancestors()
-        .find(|dir| dir.join(".git").exists() && !is_submodule(dir));
+    // A submodule is part of the repository around it, which `checkout_of` knows.
+    let checkout = mise_util::git::checkout_of(root);
+    let checkout = checkout.worktree.or(checkout.repository);
     let inside = checkout.is_none_or(|checkout| dir.starts_with(checkout));
     (dir != root && inside && declared == namespace).then(|| dir.to_path_buf())
-}
-
-fn is_submodule(dir: &Path) -> bool {
-    std::fs::read_to_string(dir.join(".git")).is_ok_and(|pointer| pointer.contains("/modules/"))
 }
 
 /// Refuse to start a daemon whose `depends` named an import that could not be
@@ -4955,7 +4950,13 @@ three = ["two", "c"]
         assert_eq!(declared_at(&repo), Some(repo.clone()));
         assert_eq!(declared_at(&outside), None);
         assert_eq!(declared_at(&app), None);
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(repo.join(".git/modules/app")).unwrap();
         std::fs::write(app.join(".git"), "gitdir: ../.git/modules/app\n").unwrap();
         assert_eq!(declared_at(&repo), Some(repo.clone()));
+        // A separate git dir under some other `modules` directory is not a submodule.
+        std::fs::create_dir_all(outside.join("modules/app.git")).unwrap();
+        std::fs::write(app.join(".git"), "gitdir: ../../modules/app.git\n").unwrap();
+        assert_eq!(declared_at(&repo), None);
     }
 }

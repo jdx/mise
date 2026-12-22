@@ -100,7 +100,7 @@ namespace = "moved"
 run = "exec sleep 600"
 TOML
 mise trust -a -q
-(cd app && mise daemons start app && mise daemons stop app)
+(cd app && mise daemons start app)
 
 sed -i.bak '/^\[daemons_settings\]/,/^namespace/d' app/mise.toml
 cat >mise.toml <<'TOML'
@@ -113,6 +113,9 @@ TOML
 mise trust -a -q
 (
   cd app
+  # Not while it runs: that waits, and is not taken as pitchfork refusing.
+  assert_contains "mise daemons register 2>&1" "while its daemons run"
+  assert_succeed "mise daemons stop app"
   # Twice: the second start must not depend on the first having just failed.
   assert_succeed "mise daemons start app"
   assert_succeed "mise daemons stop app"

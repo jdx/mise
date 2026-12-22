@@ -85,7 +85,8 @@ repository is not registered; each project then registers its own directory.
 pitchfork 2.39.0 and older cannot move a namespace that is already registered to
 another directory. A project that older mise registered keeps working where it
 is, and mise warns that you need a newer pitchfork before the other projects in
-the namespace can start.
+the namespace can start. While that project's daemons are running, mise leaves
+its registration where it is; stop them and start again to move it.
 
 Global and system config cannot set `[daemons_settings]`; mise ignores the
 table there with a warning.
