@@ -808,6 +808,22 @@ As with patches, `mise install` changes a copy of the fetched skill, and
 frontmatter, or has frontmatter that is not valid YAML, such as an unquoted value
 containing `:`. Patch such a skill instead.
 
+A key you set or remove stays that way when upstream rewrites it, so your value
+can fall out of date with the skill it describes. When `mise skills upgrade`,
+`mise upgrade` or `mise lock` moves such a skill, mise compares upstream's
+`SKILL.md` at the old and new commits and warns about each of those keys that
+changed:
+
+```text
+mise WARN  skill pdf: upstream changed `description`, which `frontmatter` in ~/project/mise.toml overrides (1a2b3c4d5e6f -> 6f5e4d3c2b1a)
+  was: "Fill PDF forms."
+  now: "Fill, merge and sign PDF forms."
+```
+
+In a table that merges, only the keys you set are compared. The warning does not
+stop the upgrade and is not repeated by a later run, and `--dry-run` and
+`mise outdated` fetch nothing, so they do not show it.
+
 #### Local skills {#local-skills}
 
 A `path:` source links a directory where it is, so a skill kept in your

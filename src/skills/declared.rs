@@ -107,7 +107,12 @@ struct Declaration {
     member: Option<group::Member>,
     /// The skills a group has just been listed with.
     settled: Option<group::Listed>,
+    /// Where it stood before this run rewrote or resolved anything.
+    was: Option<Was>,
 }
+
+/// A commit, and for a group the skills it held there.
+type Was = (Pin, Option<Vec<String>>);
 
 /// The commit a skill stands at, and for one that follows releases the tag it
 /// came from.
@@ -194,6 +199,7 @@ impl Declaration {
             in_locked_root: config.tool_config_locked(&ToolSource::MiseToml(path.to_path_buf())),
             member: None,
             settled: None,
+            was: None,
         }
     }
 
@@ -422,6 +428,59 @@ impl Declaration {
                 tag: locked.tag.clone(),
             }),
             None => self.resolved(),
+        }
+    }
+
+    /// Where it stands now, to be kept in `was` by a run that is about to
+    /// rewrite its `version` or resolve it again.
+    fn standing(&self) -> Option<Was> {
+        let pin = self.known()?;
+        let names = match self.is_group() {
+            true => self.members().map(|(_, names)| names),
+            false => None,
+        };
+        Some((pin, names))
+    }
+
+    /// Where the skill stood before a run that moves it. A `ref` rewritten by
+    /// hand has no entry or record of its own, so the name's entry for the same
+    /// directory is read.
+    fn previous(&self) -> Option<Pin> {
+        let pin = |locked: &LockedSkill| Pin {
+            commit: locked.commit.clone(),
+            tag: locked.tag.clone(),
+        };
+        // an entry read after a rewrite may be another project's, for the new one
+        if let Some((pin, _)) = &self.was {
+            return Some(pin.clone());
+        }
+        if let Some(locked) = &self.locked {
+            return Some(pin(locked));
+        }
+        let path = self.path();
+        // A shared lockfile may hold the skill at several refs or versions, and
+        // does not say whose each is. Only entries that agree are believed.
+        let entries = self
+            .lockfile
+            .as_deref()
+            .and_then(|lockfile| Lockfile::read(lockfile).ok())
+            .map(|lockfile| {
+                lockfile
+                    .locked_skills()
+                    .filter(|(name, entry)| {
+                        *name == self.name && entry.source == self.decl.source && entry.path == path
+                    })
+                    .map(|(_, entry)| pin(entry))
+                    .unique_by(|pin| pin.commit.clone())
+                    .collect_vec()
+            })
+            .unwrap_or_default();
+        match entries.as_slice() {
+            // a member's own pin is where its group is going
+            [] => self.resolved().filter(|_| self.member.is_none()),
+            [entry] => Some(entry.clone()),
+            // none of them is known to be this one, and neither is a record
+            _ => None,
         }
     }
 
@@ -1700,6 +1759,8 @@ pub struct SkillBump {
     pub new: String,
     /// The `source` the release was looked up in.
     pub source: String,
+    /// Where the skill stood under `old`.
+    was: Option<Was>,
 }
 
 /// What [`bump_declared`] found.
@@ -1748,6 +1809,7 @@ pub async fn bump_declared(
         }
         match declaration.bumped_version(cutoff).await {
             Ok(Some(new)) => found.bumps.push(SkillBump {
+                was: declaration.standing(),
                 old: declaration.requested().to_string(),
                 source: declaration.decl.source.clone(),
                 name: declaration.name,
@@ -1837,7 +1899,9 @@ pub async fn upgrade_bumped(
         );
     }
     let mut upgrade =
-        match upgrade_declared_except(config, scope, names, &skip, cutoff, dry_run).await {
+        match upgrade_declared_except(config, scope, names, &skip, &bumped.bumps, cutoff, dry_run)
+            .await
+        {
             Ok(upgrade) => upgrade,
             Err(err) => {
                 if !dry_run {
@@ -1967,7 +2031,7 @@ pub async fn upgrade_declared(
     cutoff: Option<Timestamp>,
     dry_run: bool,
 ) -> Result<DeclaredUpgrade> {
-    upgrade_declared_except(config, scope, names, &[], cutoff, dry_run).await
+    upgrade_declared_except(config, scope, names, &[], &[], cutoff, dry_run).await
 }
 
 /// [`upgrade_declared`] that leaves the skills in `skip` alone.
@@ -1976,10 +2040,17 @@ async fn upgrade_declared_except(
     scope: SkillsScope,
     names: &[String],
     skip: &[(PathBuf, String)],
+    bumped: &[SkillBump],
     cutoff: Option<Timestamp>,
     dry_run: bool,
 ) -> Result<DeclaredUpgrade> {
     let mut declarations = every_declaration(config, scope, false)?;
+    for declaration in &mut declarations {
+        declaration.was = bumped
+            .iter()
+            .find(|b| b.name == declaration.name && b.config == declaration.config)
+            .and_then(|b| b.was.clone());
+    }
     // Naming only skills declared on their own concerns no group.
     let own_only = !names.is_empty()
         && names.iter().all(|name| {
@@ -2170,10 +2241,16 @@ async fn upgrade(
     let current = declaration.known();
     let pin = declaration.resolve(cutoff, current.as_ref(), None).await?;
     if current.as_ref().is_some_and(|c| c.same(&pin)) {
+        // a rewritten `version` can name a commit that is already known
+        if !dry_run {
+            warn_bumped(declaration, &pin).await;
+        }
         return Ok(false);
     }
     let change = change(current.as_ref(), &pin);
     check_lockable(config, declaration)?;
+    // read before the lockfile moves
+    let previous = declaration.previous();
     let lockfile = declaration.maintained_lockfile(config);
     // Other projects of a shared lockfile may take this skill from a group,
     // which would stay at its commit and lose the entry.
@@ -2230,6 +2307,7 @@ async fn upgrade(
         }
     }
     declaration.remember(&fetched.pin, true)?;
+    warn_drift(declaration, previous.as_ref(), &fetched.pin, pr.as_ref()).await;
     pr.finish_with_message(format!("upgraded {change}"));
     Ok(true)
 }
@@ -2327,6 +2405,7 @@ async fn check_shared_changes(
             .stored(pin)
             .ok_or_else(|| eyre!("skill {} is not in the store", other.name))?;
         other.alter(files, pr)?;
+        warn_drift(other, other.previous().as_ref(), pin, pr).await;
     }
     Ok(())
 }
@@ -2380,6 +2459,17 @@ async fn upgrade_group(
     let current = group.known();
     let pin = group.resolve(cutoff, current.as_ref(), None).await?;
     if current.as_ref().is_some_and(|c| c.same(&pin)) {
+        if !dry_run && group.was.is_some() {
+            for member in group::expand_scopes(config, all.to_vec(), false)?
+                .iter()
+                .filter(|d| {
+                    d.config == group.config
+                        && d.member.as_ref().is_some_and(|m| m.group == group.name)
+                })
+            {
+                warn_bumped(member, &pin).await;
+            }
+        }
         return Ok(false);
     }
     let change = change(current.as_ref(), &pin);
@@ -2516,11 +2606,9 @@ async fn upgrade_group(
     let mut entries = vec![];
     // those of a file that pins in another lockfile
     let mut elsewhere = vec![];
+    // compared once everything has moved
+    let mut altered = vec![];
     for member in needed.chain(&hidden) {
-        let expected = member.locked.as_ref().map(|l| l.checksum.as_str());
-        let fetched = fetch(member, member.known(), None, expected, pr.as_ref())
-            .await
-            .inspect_err(|_| pr.finish_with_icon("not upgraded".into(), ProgressIcon::Error))?;
         // Those declared on their own or taken from the directory share the
         // entry, in whichever project. Each needs its own copy at the new
         // commit, and its changes must apply before anything moves. One that
@@ -2534,7 +2622,32 @@ async fn upgrade_group(
                         .zip(d.lockfile.as_deref())
                         .is_some_and(|(a, b)| lockfile::same_file_path(a, b)))
         });
-        for own in alike.unique_by(|d| &d.config) {
+        let alike = alike.unique_by(|d| &d.config).collect_vec();
+        let previous = alike
+            .iter()
+            .map(|own| {
+                let known = before.as_ref().is_some_and(|b| b.contains(&own.name));
+                // A skill new to the group has no commit of its own to compare.
+                // One declared on its own, or already locked, does.
+                let previous = own
+                    .previous()
+                    .filter(|_| {
+                        own.member.is_none() || own.locked.is_some() || own.was.is_some() || known
+                    })
+                    .or_else(|| current.clone().filter(|_| known));
+                ((*own).clone(), previous)
+            })
+            .collect_vec();
+        let expected = member.locked.as_ref().map(|l| l.checksum.as_str());
+        let fetched = fetch(member, member.known(), None, expected, pr.as_ref())
+            .await
+            .inspect_err(|_| pr.finish_with_icon("not upgraded".into(), ProgressIcon::Error))?;
+        altered.extend(
+            previous
+                .into_iter()
+                .map(|(own, previous)| (own, previous, fetched.pin.clone())),
+        );
+        for own in &alike {
             let built = own
                 .stored(&fetched.pin)
                 .ok_or_else(|| eyre!("skill {} is not in the store", own.name))
@@ -2591,6 +2704,9 @@ async fn upgrade_group(
     // only once it is saved are later groups weighed against it
     for declaration in all.iter_mut().filter(|d| is_this(d)) {
         declaration.settled = Some(listed.clone());
+    }
+    for (member, previous, new) in &altered {
+        warn_drift(member, previous.as_ref(), new, pr.as_ref()).await;
     }
     pr.finish_with_message(format!("upgraded {change}{differs}"));
     Ok(true)
@@ -2980,6 +3096,9 @@ pub async fn lock_declared(
             target.withheld = withheld;
             let mut given = std::mem::take(&mut target.declarations);
             given.extend(own);
+            for declaration in given.iter_mut().filter(|d| d.is_group()) {
+                declaration.was = declaration.standing();
+            }
             let (declarations, failed) = group::settle(config, given, bump, cutoff, shared).await?;
             ensure!(
                 failed.is_empty(),
@@ -3048,6 +3167,11 @@ pub async fn lock_declared(
                 continue;
             }
             let pr = MultiProgressReport::get().add(&format!("skill {name}"));
+            // read before the fetch records where the skill now stands
+            let previous = std::iter::once(declaration)
+                .chain(target.altered_alike(declaration))
+                .map(|d| (d, d.previous()))
+                .collect_vec();
             let skill = async {
                 let pin = if declaration.member.is_some() {
                     declaration.known()
@@ -3069,6 +3193,9 @@ pub async fn lock_declared(
                         eyre!("skill {name} at {} is not in the store", skill.pin.label())
                     })?;
                     other.alter(fetched, pr.as_ref())?;
+                }
+                for (changed, previous) in &previous {
+                    warn_drift(changed, previous.as_ref(), &skill.pin, pr.as_ref()).await;
                 }
                 Ok::<_, eyre::Report>(skill)
             }
@@ -3179,19 +3306,38 @@ async fn fetch(
     expected: Option<&str>,
     pr: &dyn SingleReport,
 ) -> Result<Fetched> {
-    let repo = declaration.decl.repo();
-    let path = declaration.path();
     let resolves = pin.is_none();
     let pin = match pin {
         Some(pin) => pin,
         None => declaration.resolve(cutoff, None, Some(pr)).await?,
     };
+    let fetched = fetch_upstream(declaration, &pin, expected, pr).await?;
+    let fetched = declaration.alter(fetched, pr)?;
+    // Remembered only once the skill is there, so a branch that did not hold
+    // it yet is asked again. A lockfile's commit says nothing about where the
+    // branch is, so it is not remembered.
+    if resolves {
+        declaration.remember(&pin, false)?;
+    }
+    Ok(fetched)
+}
+
+/// Put the files upstream has at `pin` into the store, without the entry's
+/// changes.
+async fn fetch_upstream(
+    declaration: &Declaration,
+    pin: &Pin,
+    expected: Option<&str>,
+    pr: &dyn SingleReport,
+) -> Result<Fetched> {
+    let repo = declaration.decl.repo();
+    let path = declaration.path();
     let commit = pin.commit.clone();
     let dest = declaration.skill_dir(&commit);
     let fetched = {
         let _lock = store_lock(&dest).lock()?;
         let kept = declaration
-            .stored(&pin)
+            .stored(pin)
             .filter(|f| expected.is_none_or(|e| e == f.checksum));
         match kept {
             Some(fetched) => fetched,
@@ -3244,14 +3390,76 @@ async fn fetch(
             }
         }
     };
-    let fetched = declaration.alter(fetched, pr)?;
-    // Remembered only once the skill is there, so a branch that did not hold
-    // it yet is asked again. A lockfile's commit says nothing about where the
-    // branch is, so it is not remembered.
-    if resolves {
-        declaration.remember(&pin, false)?;
-    }
     Ok(fetched)
+}
+
+/// [`warn_drift`] for a skill that a bump moved to a commit that was already
+/// known, so that nothing is left to upgrade.
+async fn warn_bumped(declaration: &Declaration, pin: &Pin) {
+    let Some((was, _)) = declaration.was.as_ref().filter(|(was, _)| !was.same(pin)) else {
+        return;
+    };
+    let pr = MultiProgressReport::get().add(&format!("skill {}", declaration.name));
+    warn_drift(declaration, Some(was), pin, pr.as_ref()).await;
+    pr.finish();
+}
+
+/// Warn when upstream changed, between `old` and `new`, a key that the entry's
+/// frontmatter changes override. The copy it links would not show that, so this
+/// is the one notice. `new` must be in the store. It stops nothing: an old
+/// commit that cannot be fetched only leaves the two uncompared.
+async fn warn_drift(
+    declaration: &Declaration,
+    old: Option<&Pin>,
+    new: &Pin,
+    pr: &dyn SingleReport,
+) {
+    let Some(old) = old.filter(|old| !old.commit.eq_ignore_ascii_case(&new.commit)) else {
+        return;
+    };
+    if !declaration.decl.changes_frontmatter() {
+        return;
+    }
+    let name = &declaration.name;
+    let found = async {
+        // Putting a fresh copy in its place would change what other projects'
+        // links point to, which a comparison has no business doing.
+        ensure!(
+            declaration.stored(old).is_some() || !declaration.skill_dir(&old.commit).exists(),
+            "the stored copy of {} was changed",
+            old.label()
+        );
+        let before = fetch_upstream(declaration, old, None, pr).await?;
+        let after = declaration
+            .stored(new)
+            .ok_or_else(|| eyre!("{} is not in the store", new.label()))?;
+        let before = file::read_to_string(before.dir.join("SKILL.md"))?;
+        let after = file::read_to_string(after.dir.join("SKILL.md"))?;
+        frontmatter::drift(&before, &after, &declaration.decl)
+    }
+    .await;
+    let found = match found {
+        Ok(found) => found,
+        Err(err) => {
+            warn!(
+                "could not check what upstream changed in the frontmatter of skill {name}: {err:#}"
+            );
+            return;
+        }
+    };
+    let not_set = || "(not set)".to_string();
+    for drift in found {
+        warn!(
+            "skill {name}: upstream changed `{}`, which `{}` in {} overrides ({} -> {})\n  was: {}\n  now: {}",
+            drift.key,
+            drift.setting,
+            display_path(&declaration.config),
+            old.label(),
+            new.label(),
+            drift.old.unwrap_or_else(not_set),
+            drift.new.unwrap_or_else(not_set),
+        );
+    }
 }
 
 /// Move the skill built in `staging` to `dest` in the store, with the digests
