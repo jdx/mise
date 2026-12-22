@@ -143,7 +143,8 @@ pub async fn run(
         return Ok(());
     }
     let path = default_path();
-    if !path.exists() && report.changed.is_empty() {
+    // a record that cannot be stated is not known to be absent
+    if matches!(path.try_exists(), Ok(false)) && report.changed.is_empty() {
         return Ok(());
     }
     if !dry_run {

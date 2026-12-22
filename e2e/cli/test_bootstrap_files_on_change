@@ -179,3 +179,10 @@ echo "not [ toml" >"$record"
 assert_fail "mise bootstrap files apply --yes" "cannot tell which commands are pending"
 rm "$record"
 assert_succeed "mise bootstrap files apply --yes"
+
+# nor does one that cannot even be stated
+if [[ $(id -u) != 0 ]]; then
+  chmod 000 "$(dirname "$record")"
+  assert_fail "mise bootstrap files apply --yes" "cannot tell which commands are pending"
+  chmod 755 "$(dirname "$record")"
+fi
