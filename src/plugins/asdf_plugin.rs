@@ -314,7 +314,7 @@ impl Plugin for AsdfPlugin {
         let prefix = format!("plugin:{}", style(&self.name).blue().for_stderr());
         let pr = mpr.add_with_options(&prefix, dry_run);
         if !dry_run {
-            let _lock = lock_plugin(&self.plugin_path)?;
+            let _lock = lock_plugin(&self.plugin_path).await?;
             self.install(config, pr.as_ref()).await?;
             let Some(plugin_type) = PluginType::from_plugin_path(&self.plugin_path) else {
                 // Not a plugin at all (e.g. a plain tool repo): drop the clone

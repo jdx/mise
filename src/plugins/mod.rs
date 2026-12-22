@@ -734,11 +734,15 @@ tokio::task_local! {
 
 /// Takes the lock that serializes installs into `plugin_path`, unless the
 /// caller already holds it through [`with_plugin_lock`].
-pub(crate) fn lock_plugin(plugin_path: &Path) -> Result<Option<fslock::LockFile>> {
+///
+/// The wait happens off the runtime's workers: the holder is async too, and
+/// could never resume if waiters occupied all of them.
+pub async fn lock_plugin(plugin_path: &Path) -> Result<Option<fslock::LockFile>> {
     let held = LOCKED_PLUGIN
         .try_with(|locked| locked == plugin_path)
         .unwrap_or(false);
-    crate::lock_file::get(plugin_path, held)
+    let plugin_path = plugin_path.to_path_buf();
+    tokio::task::spawn_blocking(move || crate::lock_file::get(&plugin_path, held)).await?
 }
 
 /// Runs `install` for a caller that holds the lock on `plugin_path`, so the
@@ -1038,15 +1042,31 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn test_lock_plugin_waits_without_blocking_the_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plugin");
+        let held = lock_plugin(&path).await.unwrap();
+        let waiter = tokio::spawn({
+            let path = path.clone();
+            async move { lock_plugin(&path).await.map(|lock| lock.is_some()) }
+        });
+        // This runtime has one thread, so a blocking wait would hang here.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished());
+        drop(held);
+        assert!(waiter.await.unwrap().unwrap());
+    }
+
+    #[tokio::test]
     async fn test_lock_plugin_is_not_retaken_by_its_holder() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("plugin");
-        let held = lock_plugin(&path).unwrap();
+        let held = lock_plugin(&path).await.unwrap();
         assert!(held.is_some());
-        let nested = with_plugin_lock(path.clone(), async { lock_plugin(&path) }).await;
+        let nested = with_plugin_lock(path.clone(), lock_plugin(&path)).await;
         assert!(nested.unwrap().is_none());
         let other = dir.path().join("other");
-        let nested = with_plugin_lock(path.clone(), async { lock_plugin(&other) }).await;
+        let nested = with_plugin_lock(path.clone(), lock_plugin(&other)).await;
         assert!(nested.unwrap().is_some());
     }
 

@@ -375,7 +375,7 @@ impl Plugin for VfoxPlugin {
         let pr = mpr.add_with_options(&prefix, dry_run);
         if !dry_run {
             // Forced reinstalls wait too: they replace the same destination.
-            let plugin_lock = lock_plugin(&self.plugin_path)?;
+            let plugin_lock = lock_plugin(&self.plugin_path).await?;
             self.install(config, pr.as_ref()).await?;
             let discovered_type =
                 PluginType::from_plugin_path(&self.plugin_path).unwrap_or(PluginType::Vfox);
