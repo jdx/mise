@@ -653,22 +653,25 @@ impl Config {
     }
 
     /// [`Self::with_config_files`] for the hierarchy of `dir`, which decides what
-    /// [`Self::daemons`] inherits, with the `[vars]` that hierarchy declares: its `[env]`
-    /// refers to those, not to the current directory's.
+    /// [`Self::daemons`] inherits. For another directory than this project's, its
+    /// `[vars]` and tool templates see that hierarchy's vars and env, not this one's.
     pub(crate) async fn with_daemons_dir(&self, config_files: ConfigMap, dir: &Path) -> Arc<Self> {
-        let vars = async {
-            let mut view = settings::DirView::resolve_from(dir)?;
-            view.tolerate_missing_required = true;
-            self.vars_of(dir, config_files.clone(), view).await
-        }
-        .await;
+        let seen = if self.project_root.as_deref() == Some(dir) {
+            None
+        } else {
+            // Resolved on a config of its own: loading env reads the daemons, and
+            // those of the config returned here may still be seeded.
+            self.seen_from(dir, config_files.clone(), true)
+                .await
+                .inspect_err(|err| debug!("failed to see from {}: {err:#}", display_path(dir)))
+                .ok()
+        };
         let mut config = self.with_config_files(config_files);
         let own = Arc::get_mut(&mut config).expect("a new config is not shared");
         own.daemons_dir = Some(dir.to_path_buf());
-        match vars {
-            Ok(results) => config.set_own_vars(results),
-            // The current directory's vars stay, and whatever needs others says so.
-            Err(err) => debug!("failed to resolve vars of {}: {err:#}", display_path(dir)),
+        if let Some(seen) = seen {
+            own.tera_ctx.insert("vars", &seen.vars);
+            own.vars = seen.vars.clone();
         }
         config
     }
