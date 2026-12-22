@@ -67,7 +67,8 @@ pub(crate) fn default_task_dirs_trusted_from(start: &Path) -> bool {
 }
 
 /// Whether a file in the default task directories of `dir` waits for trust before it loads, such
-/// as a task script with a template in its `#MISE` headers.
+/// as a task script with a template in its `#MISE` headers. A TOML task file that names a `file`
+/// counts too.
 pub(crate) fn default_task_dirs_need_trust(dir: &Path) -> bool {
     default_task_includes()
         .iter()
@@ -85,9 +86,32 @@ pub(crate) fn default_task_dirs_need_trust(dir: &Path) -> bool {
                         file.extension().is_some_and(|ext| ext == "toml")
                             || file::is_executable(file)
                     })
-                    .any(|file| !is_path_trusted(file) && task_include_requires_trust(file))
+                    .any(|file| {
+                        !is_path_trusted(file)
+                            && (task_include_requires_trust(file)
+                                || file.extension().is_some_and(|ext| ext == "toml")
+                                    && names_task_file(file))
+                    })
             })
         })
+}
+
+/// Whether a task in the config or TOML task file at `path` names a script by `file`, which has
+/// its own need for trust wherever it is. True for a file that cannot be read or parsed.
+pub(crate) fn names_task_file(path: &Path) -> bool {
+    let Some(table) = file::read_config_to_string(path)
+        .ok()
+        .and_then(|body| toml::from_str::<toml::Table>(&body).ok())
+    else {
+        return true;
+    };
+    // a config has its tasks under `tasks`, a task file at the top level
+    table
+        .get("tasks")
+        .and_then(toml::Value::as_table)
+        .unwrap_or(&table)
+        .values()
+        .any(|task| task.get("file").is_some())
 }
 
 /// Whether a loaded task comes from config the user trusts, by the rules the task loader uses:

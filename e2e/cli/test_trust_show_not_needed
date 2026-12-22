@@ -24,5 +24,20 @@ assert_not_contains "mise -C templated trust --show" "not needed"
 assert_contains "MISE_PARANOID=1 mise -C plain trust --show" "plain/mise.toml: untrusted"
 assert_not_contains "MISE_PARANOID=1 mise -C plain trust --show" "not needed"
 
+# a script a task names by `file` is not read, so nothing is claimed
+mkdir -p named toml-named/mise-tasks
+printf '[tasks.hello]\nfile = "scripts/hello"\n' >named/mise.toml
+cp plain/mise.toml toml-named/mise.toml
+printf '[hello]\nfile = "../scripts/hello"\n' >toml-named/mise-tasks/t.toml
+assert_not_contains "mise -C named trust --show" "not needed"
+assert_not_contains "mise -C toml-named trust --show" "not needed"
+
+# a nested root shares its project's task directories
+mkdir -p nested/.config/mise nested/mise-tasks
+cp plain/mise.toml nested/.config/mise/mise.toml
+assert_contains "mise -C nested trust --show" "not needed"
+cp templated/mise-tasks/t nested/mise-tasks/t
+assert_not_contains "mise -C nested trust --show" "not needed"
+
 assert_succeed "mise trust --ignore ignored"
 assert_not_contains "mise -C ignored trust --show" "not needed"

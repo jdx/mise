@@ -815,7 +815,8 @@ pub(super) async fn detection_requires_trust(path: &Path, detection: &ConfigFile
 }
 
 /// Whether nothing in the untrusted trust root `root` waits for trust: each of its config files
-/// in `paths`, and each file in its default task directories, loads without it.
+/// in `paths`, and each file in the default task directories of the project, loads without it.
+/// A task that names a `file` counts as waiting, since that script is not read here.
 ///
 /// Never true for what the user ignored: that stays unloaded until it is trusted.
 pub async fn root_loads_without_trust(root: &Path, paths: &[PathBuf]) -> bool {
@@ -823,10 +824,13 @@ pub async fn root_loads_without_trust(root: &Path, paths: &[PathBuf]) -> bool {
         return false;
     }
     let settings = IdiomaticVersionFileSettings::current();
+    let mut projects = IndexSet::from([root.to_path_buf()]);
     for path in paths.iter().filter(|p| config_trust_root(p) == root) {
         if is_ignored(path) || project_is_ignored(path) {
             return false;
         }
+        // A nested root such as `.config/mise` shares its project's task directories.
+        projects.extend(config_root::nested_root_project(path));
         if is_path_trusted(path) {
             continue;
         }
@@ -836,8 +840,20 @@ pub async fn root_loads_without_trust(root: &Path, paths: &[PathBuf]) -> bool {
         {
             return false;
         }
+        if !Settings::safe_mode()
+            && matches!(
+                detection,
+                ConfigFileDetection::Recognized(ConfigFileType::MiseToml)
+            )
+            && config::names_task_file(path)
+        {
+            return false;
+        }
     }
-    Settings::safe_mode() || !config::default_task_dirs_need_trust(root)
+    Settings::safe_mode()
+        || !projects
+            .iter()
+            .any(|dir| config::default_task_dirs_need_trust(dir))
 }
 
 /// The trust root `mise trust` and `mise untrust` act on for a path the user named.
