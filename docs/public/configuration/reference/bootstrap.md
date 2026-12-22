@@ -9,6 +9,7 @@ machine-global bootstrapping (system packages, repos, macOS defaults, launchd ag
 
 - `bootstrap.files` (`table`): Managed system files keyed by absolute target path.
 - `bootstrap.files.<key>` (`table`): file whose content, owner, group, and mode mise manages, keyed by an absolute or ~/ target path.
+- `bootstrap.files.<key>.skip` (`boolean`): leave this entry out, even if a lower config declares it: mise does nothing to what it names. Default: `false`.
 - `bootstrap.files.<key>.phase` (`string`): When to apply the managed path during bootstrap; pre-packages runs before the pre-packages hook. Choices: `"pre-packages"`, `"post-packages"`. Default: `"post-packages"`.
 - `bootstrap.files.<key>.source` (`string`): file to copy the content from; a relative path resolves from the declaring config's directory and ~/ from your home directory.
 - `bootstrap.files.<key>.content` (`string`): inline file content; cannot be combined with source.
@@ -27,6 +28,7 @@ machine-global bootstrapping (system packages, repos, macOS defaults, launchd ag
 - `bootstrap.files.<key>.permissions` (`string`): the same as mode, under the name [dotfiles] uses; set only one of the two.
 - `bootstrap.directories` (`table`): Managed system directories keyed by absolute target path.
 - `bootstrap.directories.<key>` (`table`): directory whose owner, group, and mode mise manages, keyed by an absolute or ~/ target path.
+- `bootstrap.directories.<key>.skip` (`boolean`): leave this entry out, even if a lower config declares it: mise does nothing to what it names. Default: `false`.
 - `bootstrap.directories.<key>.phase` (`string`): When to apply the managed path during bootstrap; pre-packages runs before the pre-packages hook. Choices: `"pre-packages"`, `"post-packages"`. Default: `"post-packages"`.
 - `bootstrap.directories.<key>.owner` (`string`): user that should own the directory; left as it is when unset, and parents mise creates get the system defaults.
 - `bootstrap.directories.<key>.group` (`string`): group that should own the directory; left as it is when unset, and parents mise creates get the system defaults.
@@ -97,6 +99,7 @@ is `success` or `failure`.
 - `bootstrap.remote.rollout.health_check.interval` (`string`): how long to wait between attempts, such as `15s` (default: `10s`).
 - `bootstrap.services` (`table`): System services and portable user services managed by mise bootstrap, keyed by service name.
 - `bootstrap.services.<key>` (`table`): Linux systemd unit that mise starts, stops, enables, or masks (a system unit, or with scope user an existing user unit), or a user service mise defines from command or builtin.
+- `bootstrap.services.<key>.skip` (`boolean`): leave this entry out, even if a lower config declares it: mise does nothing to what it names. Default: `false`.
 - `bootstrap.services.<key>.state` (`string`): running or stopped; absent removes a user service's definition (user scope only); unchanged sets enabled without starting or stopping the unit (system services and existing user units only). Choices: `"running"`, `"stopped"`, `"absent"`, `"unchanged"`. Default: `"running"`.
 - `bootstrap.services.<key>.enabled` (`boolean`): start the service at boot (system scope) or at login (user scope). Default: `true`.
 - `bootstrap.services.<key>.masked` (`boolean`): System scope only. Default: `false`.
@@ -117,6 +120,7 @@ is `success` or `failure`.
 - `bootstrap.services.<key>.restart_when.on_timeout` (`string`): what happens when the check has not passed within timeout: fail stops with an error, skip leaves the service as it is, running its old definition, and reports it as pending. Choices: `"fail"`, `"skip"`.
 - `bootstrap.compose` (`table`): Docker Compose projects managed with `mise bootstrap compose`, keyed by project name. Text fields support Tera templates.
 - `bootstrap.compose.<key>` (`table`): Docker Compose project that mise brings up, stops, or removes.
+- `bootstrap.compose.<key>.skip` (`boolean`): leave this entry out, even if a lower config declares it: mise does nothing to what it names. Default: `false`.
 - `bootstrap.compose.<key>.project_dir` (`string`): absolute directory containing the Compose project.
 - `bootstrap.compose.<key>.files` (`string[]`): Compose file paths relative to project_dir unless absolute.
 - `bootstrap.compose.<key>.env_files` (`string[]`): environment file paths relative to project_dir unless absolute.
@@ -143,6 +147,7 @@ is `success` or `failure`.
 - `bootstrap.plugins.<name>` (`string`): plugin git URL.
 - `bootstrap.packages` (`table`): system packages to install with `mise bootstrap packages apply`, keyed by "manager:package", or by a bare package name that mise installs with one manager chosen from system_packages.prefer (e.g. "apt:libssl-dev", "brew:postgresql@17", "dnf:openssl-devel", "pacman:base-devel").
 - `bootstrap.packages.<key>` (`string | table`): version pin in the manager's native format, or "latest".
+- `bootstrap.packages.<key>.skip` (`boolean`): leave this entry out, even if a lower config declares it: mise does nothing to what it names. Default: `false`.
 - `bootstrap.packages.<key>.version` (`string`): version pin in the manager's native format, or "latest". Default: `"latest"`.
 - `bootstrap.packages.<key>.os` (`string | string[]`): operating system or OS/architecture selectors.
 - `bootstrap.packages.<key>.env` (`string | string[]`): mise environments in which this package is enabled.
@@ -189,6 +194,7 @@ is `success` or `failure`.
 - `bootstrap.repeat.<key>.linux.systemd.units.<key>` (`table`)
 - `bootstrap.repos` (`table`): git repositories to clone or update with `mise bootstrap repos apply`, keyed by target path.
 - `bootstrap.repos.<key>` (`table`): git repository to clone to this path, then keep on ref when one is set.
+- `bootstrap.repos.<key>.skip` (`boolean`): leave this entry out, even if a lower config declares it: mise does nothing to what it names. Default: `false`.
 - `bootstrap.repos.<key>.url` (`string`): git repository URL.
 - `bootstrap.repos.<key>.ref` (`string`): optional branch, tag, or full commit SHA to check out.
 - `bootstrap.repos.<key>.filter` (`string`): partial clone filter passed to `git clone --filter`, such as `blob:none`; applies to the first clone only.
@@ -225,6 +231,7 @@ is `success` or `failure`.
 - `bootstrap.macos.launchd` (`table`): macOS launchd bootstrap config.
 - `bootstrap.macos.launchd.agents` (`table`): macOS user LaunchAgents to write and load with `mise bootstrap macos launchd-agents apply`.
 - `bootstrap.macos.launchd.agents.<key>` (`table`): macOS LaunchAgent written to `~/Library/LaunchAgents/dev.mise.<name>.plist` and loaded for the current user.
+- `bootstrap.macos.launchd.agents.<key>.skip` (`boolean`): leave this entry out, even if a lower config declares it: mise does nothing to what it names. Default: `false`.
 - `bootstrap.macos.launchd.agents.<key>.program` (`string`): program path for ProgramArguments[0].
 - `bootstrap.macos.launchd.agents.<key>.args` (`string[]`): additional ProgramArguments entries.
 - `bootstrap.macos.launchd.agents.<key>.run_at_load` (`boolean`): write RunAtLoad. Default: `false`.
@@ -273,6 +280,7 @@ is `success` or `failure`.
 - `bootstrap.macos.launchd.daemons.<name>.user` (`string`): write UserName, the account the daemon runs as; root when unset.
 - `bootstrap.macos.launchd.daemons.<name>.group` (`string`): write GroupName, the group the daemon runs as; the user's primary group when unset.
 - `bootstrap.macos.launchd.daemons.<name>.requires_paths` (`string[]`): absolute paths that must all exist before mise installs and loads the daemon; until then it is reported as waiting and left alone, so a daemon whose program is not installed yet does not crash-loop.
+- `bootstrap.macos.launchd.daemons.<name>.skip` (`boolean`): leave this entry out, even if a lower config declares it: mise does nothing to what it names. Default: `false`.
 - `bootstrap.macos.launchd.daemons.<name>.program` (`string`): program path for ProgramArguments[0].
 - `bootstrap.macos.launchd.daemons.<name>.args` (`string[]`): additional ProgramArguments entries.
 - `bootstrap.macos.launchd.daemons.<name>.run_at_load` (`boolean`): write RunAtLoad. Default: `false`.
@@ -326,6 +334,7 @@ is `success` or `failure`.
 - `bootstrap.linux.systemd` (`table`): systemd user service and timer bootstrap config.
 - `bootstrap.linux.systemd.units` (`table`): systemd user services and timers to write and start with `mise bootstrap linux systemd-units apply`.
 - `bootstrap.linux.systemd.units.<key>` (`table`): systemd user unit written to `~/.config/systemd/user/dev.mise.<name>.service`, or .timer when it sets a timer key.
+- `bootstrap.linux.systemd.units.<key>.skip` (`boolean`): leave this entry out, even if a lower config declares it: mise does nothing to what it names. Default: `false`.
 - `bootstrap.linux.systemd.units.<key>.description` (`string`): write Description in the [Unit] section.
 - `bootstrap.linux.systemd.units.<key>.after` (`string[]`): write After dependencies in the [Unit] section.
 - `bootstrap.linux.systemd.units.<key>.wants` (`string[]`): write Wants dependencies in the [Unit] section.

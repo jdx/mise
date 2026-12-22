@@ -7,11 +7,18 @@ use serde::Deserialize;
 /// git repository to clone to this path, then keep on ref when one is set
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
 #[schemars(transform = bare_has_no_checkout)]
+#[schemars(extend("anyOf" = [
+    {"required": ["url"]},
+    {"required": ["skip"], "properties": {"skip": {"const": true}}}
+]))]
 pub struct RepoTomlConfig {
+    /// leave this entry out, even if a lower config declares it: mise does nothing to what it names
+    #[serde(default)]
+    pub skip: bool,
     /// git repository URL
-    // Optional in the type, required by the schema. An `Option` field is optional to serde
-    // without `#[serde(default)]`, which would also stop schemars from marking it required.
-    #[schemars(required, length(min = 1), regex(pattern = r".*\S.*"))]
+    // Required by the schema unless the entry sets `skip`.
+    #[serde(default)]
+    #[schemars(length(min = 1), regex(pattern = r".*\S.*"))]
     pub url: Option<String>,
     /// optional branch, tag, or full commit SHA to check out
     #[serde(default, rename = "ref")]

@@ -38,7 +38,12 @@ use crate::schema::refs;
         "$comment": "A present file without source, content or block manages only its permissions: it must declare some, and cannot be templated or replaced.",
         "if": {
             "properties": {"state": {"const": "present"}},
-            "not": {"anyOf": [{"required": ["source"]}, {"required": ["content"]}, {"required": ["block"]}]}
+            "not": {"anyOf": [
+                {"required": ["source"]},
+                {"required": ["content"]},
+                {"required": ["block"]},
+                {"required": ["skip"], "properties": {"skip": {"const": true}}}
+            ]}
         },
         "then": {
             "anyOf": [
@@ -53,6 +58,9 @@ use crate::schema::refs;
 ]))]
 #[schemars(transform = permissions_alias)]
 pub struct ManagedFileTomlConfig {
+    /// leave this entry out, even if a lower config declares it: mise does nothing to what it names
+    #[serde(default)]
+    pub skip: bool,
     #[serde(default)]
     #[schemars(schema_with = "refs::bootstrap_file_phase")]
     pub phase: ManagedFilePhase,
@@ -110,6 +118,9 @@ pub struct ManagedFileTomlConfig {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, JsonSchema)]
 #[schemars(transform = permissions_alias)]
 pub struct ManagedDirectoryTomlConfig {
+    /// leave this entry out, even if a lower config declares it: mise does nothing to what it names
+    #[serde(default)]
+    pub skip: bool,
     #[serde(default)]
     #[schemars(schema_with = "refs::bootstrap_file_phase")]
     pub phase: ManagedFilePhase,

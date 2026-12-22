@@ -455,6 +455,9 @@ whole; mise does not merge keys across files. Within one file, two keys that
 resolve to the same path, such as `"~/.oldrc"` and `"/home/you/.oldrc"`, are
 an error.
 
+To leave an inherited file or directory alone instead of replacing it, set
+[`skip = true`](/bootstrap.html#skip).
+
 A path cannot be declared as both a file and a directory, and a path declared
 present cannot sit inside a directory declared absent.
 

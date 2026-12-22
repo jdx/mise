@@ -412,6 +412,7 @@ async fn test_update_bootstrap_package_preserves_options() {
         {
             let inherited_without_selector = PackageTomlConfig::Options(Box::new(
                 mise_config::packages::PackageOptionsTomlConfig {
+                    skip: false,
                     version: "1.0.0".to_string(),
                     options: vec![],
                     os: vec![],
@@ -436,6 +437,7 @@ async fn test_update_bootstrap_package_preserves_options() {
             .unwrap();
             let inherited_with_appdir = PackageTomlConfig::Options(Box::new(
                 mise_config::packages::PackageOptionsTomlConfig {
+                    skip: false,
                     version: "1.0.0".to_string(),
                     options: vec![],
                     os: vec![],

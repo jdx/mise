@@ -226,6 +226,58 @@ some managers have nothing to refresh; see
 does not update mise itself, repositories, or container images, and does not
 restart services. `--self-update` is skipped by `--dry-run`.
 
+## Leave out an inherited entry {#skip}
+
+Set `skip = true` to drop one entry that a lower config declares, for example on
+a machine that shares `~/.config/mise/config.toml` with others but should not get
+everything in it. In `~/.config/mise/config.local.toml`:
+
+```toml
+[bootstrap.packages]
+"apt:docker.io" = { skip = true }
+
+[bootstrap.files."/etc/nginx/nginx.conf"]
+skip = true
+
+[bootstrap.services.nginx]
+skip = true
+```
+
+mise then does nothing with what the entry names: it does not install, create,
+change, start, stop, or delete it, and status and plan output leave it out. This
+differs from `state = "absent"`, which removes it. Anything mise set up earlier
+stays as it is, and `mise bootstrap packages prune` still keeps a skipped
+package. Naming a skipped package, as in
+`mise bootstrap packages apply apt:docker.io`, still installs it.
+
+`skip` works in these tables, and needs none of the entry's other keys:
+
+- `[bootstrap.packages]`
+- `[bootstrap.files]` and `[bootstrap.directories]`
+- `[bootstrap.repos]`
+- `[bootstrap.services]`
+- `[bootstrap.compose]`
+- `[bootstrap.linux.systemd.units]`
+- `[bootstrap.macos.launchd.agents]` and `[bootstrap.macos.launchd.daemons]`
+
+A reference to a skipped entry is ignored instead of failing the apply: a file or
+directory does not `notify` a skipped service, and a Compose project does not
+wait for a skipped entry in its `depends_on`. Skipping something does not skip
+what needs it, so skip those entries too.
+
+A skipped systemd unit or LaunchAgent keeps its name: a user-scope
+`[bootstrap.services]` entry with the same name is still rejected, so it cannot
+overwrite what is installed.
+
+For packages, use the same key as the inherited entry. A prefixed key such as
+`"apt:jq"` also skips an unprefixed `jq` entry that would install through `apt`.
+A skip keeps the `names` of the entry it replaces from a lower config. If you
+replace the only declaration of a package in place, leave its `names` on the
+skip, so that prune still knows which package to keep.
+On files, directories, and packages, a skip with `os` (and, for packages, `env`)
+applies only where the selector matches. Naming a package on the command line,
+as in `mise bootstrap packages apply apt:jq`, still installs it.
+
 ## Preview and inspect {#previewing-changes}
 
 `mise bootstrap --dry-run` previews the selected parts. It lists the changes each

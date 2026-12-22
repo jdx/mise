@@ -470,6 +470,33 @@ pub fn has_template_files(config: &Config) -> Result<bool> {
         .any(|(file, _, _)| file.template))
 }
 
+/// The targets that `skip = true` leaves out of the files and of the
+/// directories.
+pub(crate) fn skipped_targets(
+    config: &Config,
+) -> Result<(
+    std::collections::HashSet<PathBuf>,
+    std::collections::HashSet<PathBuf>,
+)> {
+    let mut files = std::collections::HashSet::new();
+    let mut directories = std::collections::HashSet::new();
+    for config_files in config.bootstrap_config_maps() {
+        files.extend(
+            merged_files_from_config_files(&config_files)?
+                .into_iter()
+                .filter(|(_, (file, _, _))| file.skip)
+                .map(|(path, _)| path),
+        );
+        directories.extend(
+            directories_from_config_files(&config_files)?
+                .into_iter()
+                .filter(|(_, (directory, _))| directory.skip)
+                .map(|(path, _)| path),
+        );
+    }
+    Ok((files, directories))
+}
+
 fn merged_files_from_config(
     config: &Config,
 ) -> Result<IndexMap<PathBuf, (ManagedFileTomlConfig, PathBuf, ResourceOrigin)>> {
@@ -477,6 +504,9 @@ fn merged_files_from_config(
         IndexMap::new();
     for config_files in config.bootstrap_config_maps() {
         for (path, declaration) in merged_files_from_config_files(&config_files)? {
+            if declaration.0.skip {
+                continue;
+            }
             if let Some(existing) = composed.get(&path) {
                 if managed_file_declarations_match(existing, &declaration) {
                     continue;
@@ -490,6 +520,11 @@ fn merged_files_from_config(
             }
             composed.insert(path, declaration);
         }
+    }
+    // nothing is reloaded or restarted for a skipped service
+    let skipped = super::services_common::skipped_service_names(config);
+    for (file, _, _) in composed.values_mut() {
+        file.notify.retain(|service| !skipped.contains(service));
     }
     Ok(composed)
 }
@@ -569,6 +604,9 @@ fn directories_from_config(config: &Config) -> Result<Vec<ManagedDirectoryReques
         IndexMap::new();
     for config_files in config.bootstrap_config_maps() {
         for (path, declaration) in directories_from_config_files(&config_files)? {
+            if declaration.0.skip {
+                continue;
+            }
             if let Some(existing) = composed.get(&path) {
                 if existing.0 == declaration.0 {
                     continue;
@@ -583,9 +621,13 @@ fn directories_from_config(config: &Config) -> Result<Vec<ManagedDirectoryReques
             composed.insert(path, declaration);
         }
     }
+    let skipped = super::services_common::skipped_service_names(config);
     composed
         .into_iter()
-        .map(|(path, (config, origin))| ManagedDirectoryRequest::from_toml(path, config, origin))
+        .map(|(path, (mut config, origin))| {
+            config.notify.retain(|service| !skipped.contains(service));
+            ManagedDirectoryRequest::from_toml(path, config, origin)
+        })
         .collect()
 }
 

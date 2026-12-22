@@ -9353,6 +9353,11 @@
             "type": "object",
             "description": "file whose content, owner, group, and mode mise manages, keyed by an absolute or ~/ target path",
             "properties": {
+              "skip": {
+                "type": "boolean",
+                "description": "leave this entry out, even if a lower config declares it: mise does nothing to what it names",
+                "default": false
+              },
               "phase": {
                 "$ref": "#/$defs/bootstrap_file_phase",
                 "default": "post-packages"
@@ -9513,6 +9518,14 @@
                       },
                       {
                         "required": ["block"]
+                      },
+                      {
+                        "required": ["skip"],
+                        "properties": {
+                          "skip": {
+                            "const": true
+                          }
+                        }
                       }
                     ]
                   }
@@ -9558,6 +9571,11 @@
             "type": "object",
             "description": "directory whose owner, group, and mode mise manages, keyed by an absolute or ~/ target path",
             "properties": {
+              "skip": {
+                "type": "boolean",
+                "description": "leave this entry out, even if a lower config declares it: mise does nothing to what it names",
+                "default": false
+              },
               "phase": {
                 "$ref": "#/$defs/bootstrap_file_phase",
                 "default": "post-packages"
@@ -10066,6 +10084,11 @@
             "type": "object",
             "description": "Linux systemd unit that mise starts, stops, enables, or masks (a system unit, or with scope user an existing user unit), or a user service mise defines from command or builtin",
             "properties": {
+              "skip": {
+                "type": "boolean",
+                "description": "leave this entry out, even if a lower config declares it: mise does nothing to what it names",
+                "default": false
+              },
               "state": {
                 "type": "string",
                 "description": "running or stopped; absent removes a user service's definition (user scope only); unchanged sets enabled without starting or stopping the unit (system services and existing user units only)",
@@ -10172,6 +10195,11 @@
             "type": "object",
             "description": "Docker Compose project that mise brings up, stops, or removes",
             "properties": {
+              "skip": {
+                "type": "boolean",
+                "description": "leave this entry out, even if a lower config declares it: mise does nothing to what it names",
+                "default": false
+              },
               "project_dir": {
                 "type": "string",
                 "description": "absolute directory containing the Compose project",
@@ -10302,7 +10330,19 @@
                 }
               }
             },
-            "required": ["project_dir"],
+            "anyOf": [
+              {
+                "required": ["project_dir"]
+              },
+              {
+                "required": ["skip"],
+                "properties": {
+                  "skip": {
+                    "const": true
+                  }
+                }
+              }
+            ],
             "additionalProperties": false
           }
         },
@@ -10327,6 +10367,11 @@
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
+                  "skip": {
+                    "type": "boolean",
+                    "description": "leave this entry out, even if a lower config declares it: mise does nothing to what it names",
+                    "default": false
+                  },
                   "version": {
                     "type": "string",
                     "description": "version pin in the manager's native format, or \"latest\"",
@@ -10605,6 +10650,11 @@
             "type": "object",
             "description": "git repository to clone to this path, then keep on ref when one is set",
             "properties": {
+              "skip": {
+                "type": "boolean",
+                "description": "leave this entry out, even if a lower config declares it: mise does nothing to what it names",
+                "default": false
+              },
               "url": {
                 "type": "string",
                 "description": "git repository URL",
@@ -10657,7 +10707,19 @@
                 "description": "when git cannot clone or update this repository, warn and go on with the run instead of stopping it"
               }
             },
-            "required": ["url"],
+            "anyOf": [
+              {
+                "required": ["url"]
+              },
+              {
+                "required": ["skip"],
+                "properties": {
+                  "skip": {
+                    "const": true
+                  }
+                }
+              }
+            ],
             "if": {
               "properties": {
                 "bare": {
@@ -10845,6 +10907,11 @@
                     "type": "object",
                     "description": "macOS LaunchAgent written to ~/Library/LaunchAgents/dev.mise.<name>.plist and loaded for the current user",
                     "properties": {
+                      "skip": {
+                        "type": "boolean",
+                        "description": "leave this entry out, even if a lower config declares it: mise does nothing to what it names",
+                        "default": false
+                      },
                       "program": {
                         "type": "string",
                         "description": "program path for ProgramArguments[0]",
@@ -11025,7 +11092,6 @@
                         "required": ["run"]
                       }
                     },
-                    "required": ["program"],
                     "not": {
                       "anyOf": [
                         {
@@ -11053,6 +11119,19 @@
                         }
                       ]
                     },
+                    "anyOf": [
+                      {
+                        "required": ["program"]
+                      },
+                      {
+                        "required": ["skip"],
+                        "properties": {
+                          "skip": {
+                            "const": true
+                          }
+                        }
+                      }
+                    ],
                     "additionalProperties": false
                   },
                   "propertyNames": {
@@ -11084,6 +11163,11 @@
                           "minLength": 1,
                           "pattern": "^(?:/|\\{[{%])"
                         }
+                      },
+                      "skip": {
+                        "type": "boolean",
+                        "description": "leave this entry out, even if a lower config declares it: mise does nothing to what it names",
+                        "default": false
                       },
                       "program": {
                         "type": "string",
@@ -11265,7 +11349,6 @@
                         "required": ["run"]
                       }
                     },
-                    "required": ["program"],
                     "not": {
                       "anyOf": [
                         {
@@ -11293,6 +11376,19 @@
                         }
                       ]
                     },
+                    "anyOf": [
+                      {
+                        "required": ["program"]
+                      },
+                      {
+                        "required": ["skip"],
+                        "properties": {
+                          "skip": {
+                            "const": true
+                          }
+                        }
+                      }
+                    ],
                     "additionalProperties": false
                   },
                   "propertyNames": {
@@ -11450,6 +11546,11 @@
                     "type": "object",
                     "description": "systemd user unit written to ~/.config/systemd/user/dev.mise.<name>.service, or .timer when it sets a timer key",
                     "properties": {
+                      "skip": {
+                        "type": "boolean",
+                        "description": "leave this entry out, even if a lower config declares it: mise does nothing to what it names",
+                        "default": false
+                      },
                       "description": {
                         "type": "string",
                         "description": "write Description in the [Unit] section"
@@ -11734,6 +11835,9 @@
                         "properties": {
                           "state": {
                             "const": "present"
+                          },
+                          "skip": {
+                            "const": false
                           }
                         }
                       },
@@ -11853,6 +11957,9 @@
                         "properties": {
                           "state": {
                             "const": "present"
+                          },
+                          "skip": {
+                            "const": false
                           }
                         }
                       },
@@ -11862,6 +11969,18 @@
                         "properties": {
                           "state": {
                             "const": "absent"
+                          },
+                          "skip": {
+                            "const": false
+                          }
+                        }
+                      },
+                      {
+                        "title": "skipped systemd unit",
+                        "required": ["skip"],
+                        "properties": {
+                          "skip": {
+                            "const": true
                           }
                         }
                       }

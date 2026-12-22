@@ -325,13 +325,14 @@ pub fn requests_from_config(config: &Config) -> Result<Vec<UserServiceRequest>> 
     }
     // Names as declared, not the requests built from them: an entry that fails
     // validation is skipped with a warning, but its unit or plist may already be
-    // installed, and a service of the same name must not take it over.
+    // installed, and a service of the same name must not take it over. The same
+    // goes for a `skip = true` entry, which leaves whatever is installed alone.
     let mut units = std::collections::HashSet::new();
     let mut agents = std::collections::HashSet::new();
     for cf in config.config_files().values() {
         if let Some(sys) = cf.bootstrap_config() {
-            units.extend(sys.linux.systemd.units.into_keys());
-            agents.extend(sys.macos.launchd.agents.into_keys());
+            units.extend(sys.linux.systemd.units.into_iter().map(|(name, _)| name));
+            agents.extend(sys.macos.launchd.agents.into_iter().map(|(name, _)| name));
         }
     }
     for request in &requests {
