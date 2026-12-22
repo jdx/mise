@@ -4133,7 +4133,13 @@ fn cask_shim_arch_is_empty_for_a_cpu_the_stanza_does_not_name() -> Result<()> {
     let Some(ruby) = working_ruby() else {
         return Ok(());
     };
-    let (other, this) = if cfg!(target_arch = "aarch64") {
+    // The CPU the shim sees is Ruby's, which need not be this binary's: an
+    // Intel Ruby runs under Rosetta beside an ARM build.
+    let host_cpu = std::process::Command::new(&ruby)
+        .args(["-e", r#"print RbConfig::CONFIG["host_cpu"]"#])
+        .output()?;
+    let host_cpu = String::from_utf8(host_cpu.stdout)?;
+    let (other, this) = if host_cpu.contains("arm") || host_cpu.contains("aarch64") {
         ("intel", "arm")
     } else {
         ("arm", "intel")
