@@ -99,17 +99,19 @@ experimental = true
 
 [upgrade_prs]
 minimum_release_age = "7d"
-
-# Every tool, within the version each one asks for, merged once the checks
-# branch protection requires pass.
-[upgrade_prs.groups.tools]
-tools = ["*"]
+# Merge each pull request once the checks branch protection requires pass.
 automerge = true
 
-# A new Node.js major, such as node = "24" becoming "26", on its own.
+# Every tool, within the version each one asks for.
+[upgrade_prs.groups.tools]
+tools = ["*"]
+
+# A new Node.js major, such as node = "24" becoming "26", on its own, which
+# waits for review.
 [upgrade_prs.groups.node-major]
 tools = ["node"]
 bump = true
+automerge = false
 
 # Every crate: new releases its requirement allows, and new requirements,
 # each breaking one in a pull request of its own, which waits for review
@@ -119,7 +121,6 @@ bump = true
 cargo = ["*"]
 bump = true
 breaking = "separate"
-automerge = true
 
 [upgrade_prs.groups.actions]
 github-actions = ["*"]
@@ -268,7 +269,7 @@ commits pushed to its branch. See
 | `schedule`                               | The workflow's `cron`, and `--daily-group` for groups that run more often                                          |
 | `commitMessagePrefix`, `semanticCommits` | `commit_message`, such as `"chore(deps): {{ summary }}"` (the default)                                             |
 | `postUpgradeTasks`                       | `verify`, a task that must pass before the pull request is opened; it checks the update and cannot add files       |
-| `automerge`                              | `automerge = true`, which turns on GitHub auto-merge; a split-off breaking update is never merged automatically    |
+| `automerge`                              | `automerge = true`, for all groups or per group; a split-off breaking update is never merged automatically         |
 | The rebase checkbox                      | The rebase box in each pull request's description                                                                  |
 | `gitIgnoredAuthors`                      | `fixup_authors`, or a `Mise-Upgrade-Fixup: <branch>` trailer; see [fixups](#let-a-ci-job-fix-a-pull-request)       |
 | Custom managers (`regexManagers`)        | A [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider, named in a group like any other                |
@@ -291,7 +292,7 @@ commits pushed to its branch. See
 
 - It opens pull requests on GitHub (github.com or GitHub Enterprise Server)
   only.
-- A group with `automerge = true` turns on GitHub's auto-merge, which merges
+- `automerge = true` turns on GitHub's auto-merge, which merges
   the pull request once the checks your branch protection requires pass. The
   repository needs "Allow auto-merge" on, and the token needs to be allowed to
   merge. GitHub won't turn auto-merge on for a pull request that can already

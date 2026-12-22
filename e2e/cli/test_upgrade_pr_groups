@@ -877,6 +877,31 @@ assert "grep -c enablePullRequestAutoMerge \"$API_LOG\"" "$enabled"
 AUTOMERGE_RUN=7 mise upgrade --pr --group rebar >/dev/null
 assert "grep -c enablePullRequestAutoMerge \"$API_LOG\"" "$((enabled + 1))"
 
+# [upgrade_prs] automerge = true is the default of every group, and a group's
+# own automerge = false leaves its pull request for review.
+cat >mise.toml <<'TOML'
+[deps.rebar.upgrade]
+files = ["rebar.lock"]
+run = 'echo "$AUTOMERGE_RUN" >rebar.lock'
+
+[upgrade_prs]
+automerge = true
+
+[upgrade_prs.groups.rebar]
+rebar = ["*"]
+automerge = false
+TOML
+git commit -qam "automerge by default"
+git push -q -f "$REMOTE" HEAD:main
+enabled=$(grep -c enablePullRequestAutoMerge "$API_LOG")
+AUTOMERGE_RUN=8 mise upgrade --pr --group rebar >/dev/null
+assert "grep -c enablePullRequestAutoMerge \"$API_LOG\"" "$enabled"
+sed -i '/^automerge = false/d' mise.toml
+git commit -qam "take the default"
+git push -q -f "$REMOTE" HEAD:main
+AUTOMERGE_RUN=9 mise upgrade --pr --group rebar >/dev/null
+assert "grep -c enablePullRequestAutoMerge \"$API_LOG\"" "$((enabled + 1))"
+
 # A checkout behind the base adds no commits of its own, so auto-merge
 # stays on.
 git commit -q --allow-empty -m "base moves on"

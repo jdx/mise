@@ -11,6 +11,7 @@ groups that split `mise upgrade --pr` into one pull request each.
 - `upgrade_prs.branch_prefix` (`string`): what each group's branch name starts with; the group's name follows it. Default: `"mise/upgrade-"`.
 - `upgrade_prs.commit_message` (`string`): the first line of each group's commit message, which is also its pull request's title: a Tera template with `summary` (what mise changed, starting in lowercase, such as "update node to 26.15.0"), `group` (the group's name) and `breaking` (true in a breaking update's own pull request). Default: `"chore(deps): {{ summary }}"`.
 - `upgrade_prs.fixup_authors` (`string[]`): author emails, such as a CI bot's, whose commits on top of mise's commit are fixups: mise keeps them while it has nothing new for the pull request and replaces them with its next update, instead of leaving the branch alone as it does for other commits. Matched without regard to case. A commit whose message ends with a `Mise-Upgrade-Fixup: <branch>` trailer is a fixup whoever made it.
+- `upgrade_prs.automerge` (`boolean`): turn on GitHub auto-merge for the pull request of every group that does not set its own automerge. Default: `false`.
 - `upgrade_prs.groups` (`table`): the groups, each opening its own pull request on the branch named after it.
 - `upgrade_prs.groups.<key>` (`table`): one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, github-actions, docker, or a `[deps.<name>.upgrade]` provider) and lists globs of the package names it takes.
 - `upgrade_prs.groups.<key>.tools` (`string[]`): globs of the tools this group upgrades, as named in [tools]; a tool goes to the first group with bump or pin that matches it and to the first without, and the one with bump then only changes its requirement.
@@ -26,7 +27,7 @@ groups that split `mise upgrade --pr` into one pull request each.
 - `upgrade_prs.groups.<key>.source_urls` (`string[]`): globs of the source repository URLs this group's packages come from, such as "https://github.com/jdx/*"; a package must match one as well as its provider's globs. Only cargo packages have one, read from each crate's `repository` with `cargo metadata`.
 - `upgrade_prs.groups.<key>.verify` (`string`): a task to run after upgrading; the group opens no pull request if it fails.
 - `upgrade_prs.groups.<key>.commit_message` (`string`): the first line of this group's commit message and its pull request's title; overrides upgrade_prs.commit_message.
-- `upgrade_prs.groups.<key>.automerge` (`boolean`): turn on GitHub auto-merge for the group's pull request, so it merges once its required checks pass, by squash if the repository allows it, else a merge commit, else rebase; a breaking update that breaking = "separate" splits off waits for review. Default: `false`.
+- `upgrade_prs.groups.<key>.automerge` (`boolean`): turn on GitHub auto-merge for the group's pull request, so it merges once its required checks pass, by squash if the repository allows it, else a merge commit, else rebase; a breaking update that breaking = "separate" splits off waits for review; overrides upgrade_prs.automerge.
 - `upgrade_prs.groups.<key>.<key>` (`string[]`)
 
 ## Examples
