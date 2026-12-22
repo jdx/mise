@@ -592,13 +592,15 @@ struct GroupEdit {
 }
 
 /// Render the `source` an entry declares, before anything reads it as a path.
-/// An entry with `enabled = false` keeps what it wrote when it does not render.
+/// An entry that is not deployed here, because of `enabled = false` or its
+/// variants, keeps what it wrote when it does not render.
 fn render_declared_source(
     mut value: toml::Value,
     origin: &ResourceOrigin,
     vars: &files::PathVars,
 ) -> Result<toml::Value> {
-    let enabled = value.get("enabled").and_then(toml::Value::as_bool) != Some(false);
+    let deploys = value.get("enabled").and_then(toml::Value::as_bool) != Some(false)
+        && !files::variants_exclude_machine(&value);
     let source = match &mut value {
         toml::Value::String(source) => Some(source),
         toml::Value::Table(table) => match table.get_mut("source") {
@@ -610,7 +612,7 @@ fn render_declared_source(
     if let Some(source) = source {
         match files::render_source(source, origin, vars) {
             Ok(rendered) => *source = rendered,
-            Err(err) if enabled => return Err(err),
+            Err(err) if deploys => return Err(err),
             Err(_) => {}
         }
     }

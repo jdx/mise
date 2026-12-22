@@ -64,6 +64,44 @@ assert_fail "mise dot diff" "nope"
 # the broader entry for the same target is not deployed in its place
 assert "cat ~/.kitty-copy.conf" "background light"
 
+# a declaration that replaces one that does not render is deployed
+cp "$MISE_CONFIG_DIR/config.toml" "$MISE_CONFIG_DIR/config.toml.bak"
+cat >"$MISE_CONFIG_DIR/config.local.toml" <<EOF
+[dotfiles]
+"~/.kitty-copy.conf" = { source = "$repo/themes/light/kitty.conf", mode = "copy" }
+"~/.override-rc/aliases" = { line = "local" }
+"~/.override-file" = "$repo/extra/light"
+EOF
+cat >>"$MISE_CONFIG_DIR/config.toml" <<EOF
+
+[dotfiles."~/.override-rc/aliases"]
+source = "{{ vars.nope }}"
+template = "tera"
+
+[dotfiles."~/.override-file"]
+source = "{{ vars.nope }}"
+EOF
+assert_succeed "mise dot status"
+
+mv "$MISE_CONFIG_DIR/config.toml.bak" "$MISE_CONFIG_DIR/config.toml"
+
+# or for one that is disabled
+cat >"$MISE_CONFIG_DIR/config.local.toml" <<EOF
+[dotfiles]
+"~/.kitty-copy.conf" = { source = "{{ vars.nope }}", enabled = false }
+EOF
+assert_succeed "mise dot status"
+
+# nor does a source fail for a group entry that no variant deploys here
+cat >"$MISE_CONFIG_DIR/config.local.toml" <<EOF
+[dotfile_groups.other]
+root = "$repo/extra"
+
+[dotfile_groups.other.entries]
+"~/unused" = { source = "{{ vars.nope }}", variants = [{ os = "windows" }] }
+EOF
+assert_succeed "mise dot status"
+
 # exec() cannot run from a path template
 cat >"$MISE_CONFIG_DIR/config.local.toml" <<EOF
 [dotfiles]

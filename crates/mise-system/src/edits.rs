@@ -306,6 +306,9 @@ fn edit_requests_match(config: &Config, first: &EditRequest, second: &EditReques
 
 pub(crate) fn edits_from_config_files(config_files: &ConfigMap) -> Vec<EditRequest> {
     let mut merged: IndexMap<String, EditRequest> = IndexMap::new();
+    // sources that did not render, until a more local layer replaces the edit
+    let mut unrendered: IndexMap<String, String> = IndexMap::new();
+    let edit_key = |path: &Path, id: &str| format!("{}\u{0}{}", path.display(), id);
     // config_files is ordered local -> global; reverse for global -> local
     for (cf_path, cf) in config_files.iter().rev() {
         let base = cf_path.parent().unwrap_or(Path::new(".")).to_path_buf();
@@ -334,7 +337,13 @@ pub(crate) fn edits_from_config_files(config_files: &ConfigMap) -> Vec<EditReque
                             cf_path.display_user()
                         );
                         warn!("{message}, ignoring entry");
-                        crate::files::record_template_error(None, message);
+                        match split_edit_key(&path_and_id) {
+                            Some((path_raw, id)) => {
+                                unrendered
+                                    .insert(edit_key(&file::replace_path(&path_raw), &id), message);
+                            }
+                            None => crate::files::record_template_error(None, message),
+                        }
                         continue;
                     }
                 }
@@ -342,7 +351,9 @@ pub(crate) fn edits_from_config_files(config_files: &ConfigMap) -> Vec<EditReque
             match split_edit_key(&path_and_id) {
                 Some((path_raw, id)) => match resolve_entry(&path_raw, id, entry, &base, cf_path) {
                     Ok(req) => {
-                        merged.insert(format!("{}\u{0}{}", req.path.display(), req.id), req);
+                        let key = edit_key(&req.path, &req.id);
+                        unrendered.shift_remove(&key);
+                        merged.insert(key, req);
                     }
                     Err(err) => warn!("[dotfiles]: {err}"),
                 },
@@ -351,6 +362,9 @@ pub(crate) fn edits_from_config_files(config_files: &ConfigMap) -> Vec<EditReque
                 ),
             }
         }
+    }
+    for message in unrendered.into_values() {
+        crate::files::record_template_error(None, message);
     }
     merged.into_values().collect()
 }

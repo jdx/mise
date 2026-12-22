@@ -333,6 +333,22 @@ impl<'de> Deserialize<'de> for FileVariant {
     }
 }
 
+/// Whether an entry declares variants and none of them is for this machine.
+pub(crate) fn variants_exclude_machine(value: &toml::Value) -> bool {
+    use crate::history::select::{self, Selection};
+    let Some(variants) = value
+        .get("variants")
+        .and_then(|v| v.clone().try_into::<Vec<FileVariant>>().ok())
+    else {
+        return false;
+    };
+    let selectors: Vec<_> = variants.into_iter().map(|v| v.selector).collect();
+    matches!(
+        select::select(&selectors, &select::active_environments()),
+        Selection::NoMatch
+    )
+}
+
 /// Validate selector combinations and destination syntax before selecting a variant.
 /// Returns a `dotfiles.root`-relative implied source for a logical entry key.
 /// A permissions-only entry has no source, so none is implied for it.
@@ -463,6 +479,48 @@ pub(crate) fn reset_template_errors() {
     TEMPLATE_ERRORS.with_borrow_mut(Vec::clear);
 }
 
+fn template_error_count() -> usize {
+    TEMPLATE_ERRORS.with_borrow(Vec::len)
+}
+
+/// Drop the errors noted since `count`: a declaration that another one
+/// overrides is not deployed, so what it cannot render does not matter.
+fn discard_template_errors_after(count: usize) {
+    TEMPLATE_ERRORS.with_borrow_mut(|errors| errors.truncate(count));
+}
+
+thread_local! {
+    static KEEP_SOURCE_TEMPLATES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The requests of a configuration that is not in effect yet. Its `vars` are
+/// unknown until it is, so entries with a templated `source` are left out
+/// rather than checked against the path this machine's vars give.
+pub(crate) fn files_from_incoming_config_files(config_files: &ConfigMap) -> Vec<FileRequest> {
+    KEEP_SOURCE_TEMPLATES.set(true);
+    let mut requests = files_from_config_files(config_files);
+    KEEP_SOURCE_TEMPLATES.set(false);
+    requests.retain(|request| {
+        !mise_util::tera::contains_template_syntax(&request.source.to_string_lossy())
+    });
+    requests
+}
+
+/// [`files_from_config_files`] for a caller that must not leave out an entry
+/// whose path template does not render.
+pub fn files_from_config_files_strict(config_files: &ConfigMap) -> Result<Vec<FileRequest>> {
+    reset_template_errors();
+    let requests = files_from_config_files(config_files);
+    let errors = TEMPLATE_ERRORS.take();
+    if !errors.is_empty() {
+        bail!(
+            "{}",
+            errors.into_iter().map(|error| error.message).join("\n")
+        );
+    }
+    Ok(requests)
+}
+
 /// Note a `source` or `target` template that did not render. The entry is
 /// skipped, which would let an inherited one deploy in its place, so
 /// [`check_template_errors`] fails the commands that act on dotfiles.
@@ -506,7 +564,7 @@ pub(crate) fn render_source(
     origin: &ResourceOrigin,
     vars: &PathVars,
 ) -> Result<String> {
-    if !mise_util::tera::contains_template_syntax(source) {
+    if !mise_util::tera::contains_template_syntax(source) || KEEP_SOURCE_TEMPLATES.get() {
         return Ok(source.to_string());
     }
     let rendered = render_path_template("source", source, origin, vars)?;
@@ -570,7 +628,11 @@ fn render_target(
     vars: &PathVars,
 ) -> Result<String> {
     let rendered = if mise_util::tera::contains_template_syntax(target) {
-        render_path_template(what, target, origin, vars)?
+        let rendered = render_path_template(what, target, origin, vars)?;
+        if rendered.chars().any(char::is_control) {
+            bail!("{what} {target:?} is not a usable path (rendered {rendered:?})");
+        }
+        rendered
     } else {
         target.to_string()
     };
@@ -1567,6 +1629,8 @@ fn files_from_config_files_with_tracking_roots(
     // otherwise a local override that changes the target would deploy both paths.
     let mut destination_declarations = IndexMap::new();
     let mut resolved_declarations = HashMap::new();
+    // local first, so the first layer to declare a target overrides the rest
+    let mut declared_targets = HashSet::new();
     for (path, cf) in config_files {
         let base = path.parent().unwrap_or(Path::new("."));
         let origin = ResourceOrigin {
@@ -1587,7 +1651,14 @@ fn files_from_config_files_with_tracking_roots(
                     let overrides_target = matches!(&entry,
                         FileTomlEntry::Table(table)
                             if table.variants.as_ref().is_some_and(|vs| vs.iter().any(|v| v.target.is_some())));
+                    let errors = template_error_count();
                     merge_file_entry(key.clone(), entry, base, &origin, &vars, &mut requests);
+                    let destination = resolve_target_arg(&key);
+                    if declared_targets.contains(&destination) {
+                        discard_template_errors_after(errors);
+                    } else if !requests.is_empty() || template_error_count() > errors {
+                        declared_targets.insert(destination);
+                    }
                     // An invalid or inactive declaration cannot suppress an
                     // inherited request. Cache resolution so sources are walked once.
                     if !requests.is_empty() {
@@ -2274,6 +2345,8 @@ fn merge_file_entry(
             {
                 Ok(Some(rendered)) => rendered,
                 Ok(None) => target_raw,
+                // a disabled entry still has to override an inherited one
+                Err(_) if !enabled => target_raw,
                 Err(err) => {
                     record_invalid(&target_raw, &origin.config, err.to_string(), local);
                     return;
@@ -2612,16 +2685,16 @@ fn merge_file_entry(
             } else {
                 match render_source(&source, origin, vars) {
                     Ok(source) => source,
+                    // a disabled entry still has to override an inherited one
+                    Err(_) if !enabled => source,
                     Err(err) => {
-                        if enabled {
-                            record_template_error(
-                                None,
-                                format!(
-                                    "[dotfiles].\"{target_raw}\" in {}: {err}",
-                                    origin.config.display_user()
-                                ),
-                            );
-                        }
+                        record_template_error(
+                            None,
+                            format!(
+                                "[dotfiles].\"{target_raw}\" in {}: {err}",
+                                origin.config.display_user()
+                            ),
+                        );
                         record_invalid(&target_raw, &origin.config, err.to_string(), local);
                         return;
                     }
@@ -12414,6 +12487,12 @@ source = "oldrc""#,
         }
         let target = render_group_target("~/{{ vars.theme }}", &origin, &vars)?;
         assert_eq!(target, "~/dark");
+        let control = "~/{{ vars.theme }}{{ '\\n' }}";
+        let err = render_group_target(control, &origin, &vars).unwrap_err();
+        assert!(err.to_string().contains("not a usable path"), "{err}");
+        let other = toml::from_str("variants = [{ os = 'no-such-os' }]")?;
+        assert!(variants_exclude_machine(&toml::Value::Table(other)));
+        assert!(!variants_exclude_machine(&toml::Value::String("a".into())));
         Ok(())
     }
 

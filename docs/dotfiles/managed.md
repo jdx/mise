@@ -78,13 +78,16 @@ The same applies to the `source` of an [edit](/dotfiles/edits.html) and of a
 [group entry](/dotfiles/groups.html#group-entries). A source path template has
 `vars` and the context every config file gets (`env`, `xdg_config_home`,
 `config_root`, ...), but not `exec()`. A relative result starts from the
-directory of the config file, as a literal path does. A `source` without
+directory of the config file, as a literal path does, or from the group root
+for a group entry. A `source` without
 template syntax is used as written.
 
 If a source template does not render, for example because it names a var that
-is not set, the dotfiles commands fail and name the entry. mise does not fall
-back to the same entry from a broader config file. An entry with
-`enabled = false` is skipped instead.
+is not set, `apply`, `status`, `diff`, and `unapply` fail and name the entry;
+the history commands warn and leave it out. mise does not fall back to the same
+entry from a broader config file. It does not fail for an entry that is not
+deployed here: one with `enabled = false`, one in a group this machine does not
+select, or one that a more local config file replaces.
 
 mise renders the path each time it reads your config and does not remember the
 previous result. After a var changes, `mise dot apply` points the target at the

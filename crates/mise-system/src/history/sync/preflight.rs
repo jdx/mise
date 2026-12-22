@@ -101,7 +101,7 @@ pub(super) fn prospective(
     // File composition expects highest precedence first.
     files.reverse();
     crate::files::validate_incoming_files(&files)?;
-    let requests = crate::files::files_from_config_files(&files);
+    let requests = crate::files::files_from_incoming_config_files(&files);
     crate::files::validate_composed_file_footprints(&requests)?;
     let mut declarations = TrackedSet {
         exclude: excludes,
