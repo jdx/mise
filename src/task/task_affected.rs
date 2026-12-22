@@ -15,7 +15,8 @@ use crate::git::Git;
 use crate::task::Task;
 use crate::task::deps::Deps;
 use crate::task::task_source_checker::{
-    build_source_matcher, is_source, lexical_normalize, parent_dir_pops_glob, task_cwd,
+    build_source_matcher, is_source, lexical_normalize, names_one_place, parent_dir_pops_glob,
+    task_cwd,
 };
 use crate::task::task_source_gitignore::is_gitignore_entry;
 use crate::task::workspace::git::{WorkspaceChanges, WorkspaceGitRevisions};
@@ -575,7 +576,7 @@ pub async fn affected_task_reasons(
         patterns
             .iter()
             .filter(|pattern| !is_gitignore_entry(pattern))
-            .map(|pattern| literal_dir(pattern)),
+            .map(|pattern| real_cwd.join(literal_dir(pattern))),
     );
     let indexes = dirs
         .iter()
@@ -673,7 +674,8 @@ fn resolve_parent(path: &Path) -> PathBuf {
 }
 
 /// Rewrites a `sources` entry as an absolute pattern whose literal leading directories have
-/// their symlinks resolved, so it selects files by the paths Git reports for them.
+/// their symlinks resolved, so it selects files by the paths Git reports for them. A bare
+/// name or glob that no link redirects is returned as written.
 ///
 /// The part from the first glob component on stays as written. A pattern whose `..` would
 /// collapse a glob component is returned unchanged, as the source matcher does.
@@ -721,9 +723,21 @@ fn resolve_pattern(task_cwd: &Path, pattern: &str) -> Vec<String> {
         resolved.push(target);
     }
     let trailing_slash = if body.ends_with('/') { "/" } else { "" };
+    // A bare name or glob matches at any depth, and an absolute path would pin it to one
+    // place, so it stays as written unless a link leads it elsewhere.
+    let as_written = (!names_one_place(body))
+        .then(|| Path::new(body).file_name())
+        .flatten()
+        .map(|name| resolve_dirs(task_cwd).join(name));
     resolved
         .into_iter()
-        .map(|path| format!("{prefix}{}{trailing_slash}", path.to_string_lossy()))
+        .map(|path| {
+            if as_written.as_ref() == Some(&path) {
+                pattern.to_string()
+            } else {
+                format!("{prefix}{}{trailing_slash}", path.to_string_lossy())
+            }
+        })
         .collect()
 }
 
@@ -754,6 +768,21 @@ mod tests {
             .into_iter()
             .map(|path| path.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bare_root_sources_still_match_nested_files() {
+        let changes = ["a/go.mod", "a/main.go", "a/#x", "a/shared.txt"];
+        let selected = ["go.mod", "*.go", "./#x", "./shared.txt"]
+            .iter()
+            .flat_map(|source| resolve_pattern(Path::new("/repo"), source))
+            .collect::<Vec<_>>();
+        let selected = selected.iter().map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(
+            matches("/repo", &selected, &changes),
+            ["a/#x", "a/go.mod", "a/main.go"]
+        );
     }
 
     #[test]
@@ -812,7 +841,7 @@ mod tests {
         assert_eq!(
             resolve_pattern(&root, "mise.toml"),
             [
-                format!("{}", root.join("mise.toml").display()),
+                "mise.toml".to_string(),
                 format!("{}", root.join("real/mise.toml").display())
             ]
         );

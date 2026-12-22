@@ -9,6 +9,11 @@ monorepo_root = true
 [monorepo]
 config_roots = ["a", "b"]
 
+# The root project owns the root files, so changing one does not select every
+# project on its own: `a` and `b` are selected by their sources or not at all.
+[monorepo.projects."custom:root"]
+root = "."
+
 [monorepo.projects."custom:a"]
 root = "a"
 
@@ -56,7 +61,28 @@ assert_not_contains "$affected" "//b:test"
 echo changed >>shared.txt
 git commit -qam root-shared
 assert_contains "$affected" "//b:test"
+assert_contains "$affected" "changed source: shared.txt"
 
 echo changed >>grouped.txt
 git commit -qam root-grouped
 assert_contains "$affected" "//b:test"
+assert_contains "$affected" "changed source: grouped.txt"
+
+# A bare name or glob in a root task still matches at any depth.
+cat <<'EOF_TOML' >>mise.toml
+
+[tasks.lint]
+sources = ["go.mod", "*.go"]
+run = "echo lint"
+EOF_TOML
+git commit -qam root-task
+
+echo changed >a/go.mod
+git add .
+git commit -qm nested-go-mod
+assert_contains "mise run --affected --affected-base HEAD~1 --affected-explain //:lint" "//:lint"
+
+echo changed >a/src/main.go
+git add .
+git commit -qm nested-go-file
+assert_contains "mise run --affected --affected-base HEAD~1 --affected-explain //:lint" "//:lint"

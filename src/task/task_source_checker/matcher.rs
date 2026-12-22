@@ -354,6 +354,17 @@ pub(super) fn split_negation(pattern: &str) -> (Option<&'static str>, &str) {
     }
 }
 
+/// Whether an include written as `body` names one place, not a name to match at
+/// any depth: it has a directory part. The `./` that [`expand_upstream_sources`]
+/// puts before a leading `!` or `#` does not count.
+///
+/// [`expand_upstream_sources`]: crate::task::upstream_sources
+pub(crate) fn names_one_place(body: &str) -> bool {
+    Path::new(body).components().nth(1).is_some()
+        && !body.starts_with("./!")
+        && !body.starts_with("./#")
+}
+
 /// [`normalize_pattern`] for an entry already split into its negation
 /// `prefix` and `body`. A `body` starting with `!` names a file, so it is
 /// escaped as `\!` wherever it ends up in the result.
@@ -397,8 +408,7 @@ pub(super) fn normalize_parts(
     // into the root keeps a leading slash. Bare names and exclusions do not:
     // `!*.log` in an input group arrives here as an absolute path and has to
     // keep excluding at any depth.
-    let names_one_place = prefix.is_empty() && body_path.components().nth(1).is_some();
-    let rel_str = if names_one_place && !rel_str.contains('/') {
+    let rel_str = if prefix.is_empty() && names_one_place(body) && !rel_str.contains('/') {
         format!("/{rel_str}")
     } else if rel_str.starts_with(['!', '#']) {
         format!("\\{rel_str}")
