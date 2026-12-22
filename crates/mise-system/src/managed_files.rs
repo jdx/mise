@@ -1743,6 +1743,10 @@ pub(crate) fn apply_labeled(
         }
         let resource = file.plan()?;
         if dry_run && resource.action == ResourceAction::Unknown {
+            // the real apply leaves this target alone, so preview no command
+            if file.is_metadata_only() && file.refusal().is_some() {
+                report.skip_on_change(&file.path, &file.origin);
+            }
             unknown.push(resource);
             continue;
         }
