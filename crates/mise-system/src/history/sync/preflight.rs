@@ -101,13 +101,19 @@ pub(super) fn prospective(
     // File composition expects highest precedence first.
     files.reverse();
     crate::files::validate_incoming_files(&files)?;
-    let requests = crate::files::files_from_config_files(&files);
+    let requests = crate::files::files_from_incoming_config_files(&files);
     crate::files::validate_composed_file_footprints(&requests)?;
     let mut declarations = TrackedSet {
         exclude: excludes,
         ..Default::default()
     };
-    declarations.add_requests(requests);
+    // a templated source claims its target above and names no file to require
+    declarations.add_requests(
+        requests
+            .into_iter()
+            .filter(|request| !crate::files::has_unrendered_source(request))
+            .collect::<Vec<_>>(),
+    );
     let mut overlay = std::collections::BTreeMap::new();
     let selected = super::super::select::active_environments();
     for (path, object) in &incoming {

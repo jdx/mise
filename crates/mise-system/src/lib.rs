@@ -2181,8 +2181,13 @@ pub fn shell_activation_from_config(config: &Config) -> Vec<ShellActivationReque
 }
 
 pub fn shell_activation_from_config_files(config_files: &ConfigMap) -> Vec<ShellActivationRequest> {
-    let explicit_files = files::files_from_config_files(config_files);
-    let explicit_edits = edits::edits_from_config_files(config_files);
+    // a declaration owns its target even while its source does not render
+    let (explicit_files, explicit_edits) = files::keeping_failed_sources(|| {
+        (
+            files::files_from_config_files(config_files),
+            edits::edits_from_config_files(config_files),
+        )
+    });
     let mut merged: IndexMap<ShellActivationTarget, Option<ShellActivationMode>> = IndexMap::new();
     // config_files is ordered local -> global; reverse for global -> local
     for cf in config_files.values().rev() {
@@ -3381,6 +3386,81 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
             config_files.insert(path, cf);
         }
         Ok((tmp, config_files))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_incoming_files_leave_out_destinations_that_read_vars() -> Result<()> {
+        let (_dir, config_files) = config_map_from_toml(&[(
+            "config.toml",
+            r#"
+                [vars]
+                name = "here"
+
+                [dotfiles]
+                "~/literal" = "literal"
+                "~/templated" = "{{ vars.name }}"
+                "~/variant" = { source = "s", variants = [{ default = true, target = "~/{{ vars.name }}" }] }
+
+                [dotfile_groups.g]
+                root = "g"
+                target = "~/{{ vars.name }}"
+
+                [dotfile_groups.g.entries]
+                "entry" = "s"
+            "#,
+        )])?;
+        let requests = files::files_from_incoming_config_files(&config_files)
+            .into_iter()
+            .map(|request| {
+                let unrendered = files::has_unrendered_source(&request);
+                (request.target_raw, unrendered)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            requests,
+            [("~/literal".into(), false), ("~/templated".into(), true)]
+        );
+
+        // the entry left out still replaces a broader one of the same key
+        let (_dir, config_files) = config_map_from_toml(&[
+            (
+                "config.local.toml",
+                r#"
+                    [dotfiles]
+                    "~/variant" = { source = "s", variants = [{ default = true, target = "~/{{ vars.name }}" }] }
+                "#,
+            ),
+            (
+                "config.toml",
+                r#"
+                    [dotfiles]
+                    "~/variant" = "broader"
+                    "~/kept" = "kept"
+                "#,
+            ),
+        ])?;
+        let targets = files::files_from_incoming_config_files(&config_files)
+            .into_iter()
+            .map(|request| request.target_raw)
+            .collect::<Vec<_>>();
+        assert_eq!(targets, ["~/kept"]);
+
+        // the shape of a templated copy is unknown, so it reserves no leaf
+        // that a file declared beneath it would collide with
+        let (_dir, config_files) = config_map_from_toml(&[(
+            "config.toml",
+            r#"
+                [dotfiles]
+                "~/app" = { source = "trees/{{ vars.name }}", mode = "copy" }
+                "~/app/local.conf" = "local.conf"
+                "~/glob" = { source = "{{ vars['name'] }}/*", mode = "copy" }
+            "#,
+        )])?;
+        let requests = files::files_from_incoming_config_files(&config_files);
+        assert_eq!(requests.len(), 3);
+        files::validate_composed_file_footprints(&requests)?;
+        Ok(())
     }
 
     #[cfg(unix)]

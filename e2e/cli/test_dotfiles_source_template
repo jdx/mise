@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# `[dotfiles]` `source` and `target` templates read the effective `[vars]`, so
+# a var overridden in config.local.toml switches what deploys (discussion 17249).
+
+repo="$HOME/dots"
+mkdir -p "$MISE_CONFIG_DIR" "$repo/themes/dark" "$repo/themes/light" "$repo/tree/dark" "$repo/extra"
+printf 'background dark\n' >"$repo/themes/dark/kitty.conf"
+printf 'background light\n' >"$repo/themes/light/kitty.conf"
+printf 'dark\n' >"$repo/tree/dark/colors"
+printf 'dark\n' >"$repo/extra/dark"
+printf 'light\n' >"$repo/extra/light"
+
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[vars]
+theme = "dark"
+
+[dotfiles]
+"~/.config/kitty/kitty.conf" = "$repo/themes/{{ vars.theme }}/kitty.conf"
+"~/.kitty-copy.conf" = { source = "$repo/themes/{{ vars.theme }}/kitty.conf", mode = "copy" }
+"~/.kittyrc/theme" = { source = "$repo/themes/{{ vars.theme }}/kitty.conf", template = "tera" }
+"~/.named.conf" = { source = "$repo/themes/dark/kitty.conf", mode = "copy", variants = [{ default = true, target = "~/.{{ vars.theme }}.conf" }] }
+
+[dotfile_groups.themed]
+root = "$repo/tree/dark"
+target = "~/themed-{{ vars.theme }}"
+
+[dotfile_groups.themed.entries]
+"~/themed-extra" = "$repo/extra/{{ vars.theme }}"
+EOF
+
+assert_succeed "mise dot apply --yes"
+assert "cat ~/.config/kitty/kitty.conf" "background dark"
+assert "readlink ~/.config/kitty/kitty.conf" "$repo/themes/dark/kitty.conf"
+assert "cat ~/.kitty-copy.conf" "background dark"
+assert_contains "cat ~/.kittyrc" "background dark"
+assert "cat ~/.dark.conf" "background dark"
+assert "cat ~/themed-dark/colors" "dark"
+assert "cat ~/themed-extra" "dark"
+
+cat >"$MISE_CONFIG_DIR/config.local.toml" <<EOF
+[vars]
+theme = "light"
+EOF
+
+assert_contains "mise dot status" "themes/light/kitty.conf"
+# the links and the unedited copies move to the new sources without --force
+assert_succeed "mise dot apply --yes"
+assert "readlink ~/.config/kitty/kitty.conf" "$repo/themes/light/kitty.conf"
+assert "cat ~/.kitty-copy.conf" "background light"
+assert_contains "cat ~/.kittyrc" "background light"
+assert "cat ~/.light.conf" "background dark"
+assert "cat ~/themed-light/colors" "dark"
+assert "cat ~/themed-extra" "light"
+
+# a source that reads an unset var fails, naming the entry
+cat >>"$MISE_CONFIG_DIR/config.local.toml" <<EOF
+
+[dotfiles]
+"~/.kitty-copy.conf" = { source = "$repo/themes/{{ vars.nope }}/kitty.conf", mode = "copy" }
+EOF
+assert_fail "mise dot apply --yes" '"~/.kitty-copy.conf"'
+assert_fail "mise dot status" "nope"
+assert_fail "mise dot diff" "nope"
+# the broader entry for the same target is not deployed in its place
+assert "cat ~/.kitty-copy.conf" "background light"
+
+# a declaration that replaces one that does not render is deployed
+cp "$MISE_CONFIG_DIR/config.toml" "$MISE_CONFIG_DIR/config.toml.bak"
+cat >"$MISE_CONFIG_DIR/config.local.toml" <<EOF
+[dotfiles]
+"~/.kitty-copy.conf" = { source = "$repo/themes/light/kitty.conf", mode = "copy" }
+"~/.override-rc/aliases" = { line = "local" }
+"~/.override-file" = "$repo/extra/light"
+EOF
+cat >>"$MISE_CONFIG_DIR/config.toml" <<EOF
+
+[dotfiles."~/.override-rc/aliases"]
+source = "{{ vars.nope }}"
+template = "tera"
+
+[dotfiles."~/.override-file"]
+source = "{{ vars.nope }}"
+EOF
+assert_succeed "mise dot status"
+
+mv "$MISE_CONFIG_DIR/config.toml.bak" "$MISE_CONFIG_DIR/config.toml"
+
+# or for one that is disabled
+cat >"$MISE_CONFIG_DIR/config.local.toml" <<EOF
+[dotfiles]
+"~/.kitty-copy.conf" = { source = "{{ vars.nope }}", enabled = false }
+EOF
+assert_succeed "mise dot status"
+
+# nor does a source fail for a group entry that no variant deploys here
+cat >"$MISE_CONFIG_DIR/config.local.toml" <<EOF
+[dotfile_groups.other]
+root = "$repo/extra"
+
+[dotfile_groups.other.entries]
+"~/unused" = { source = "{{ vars.nope }}", variants = [{ os = "windows" }] }
+EOF
+assert_succeed "mise dot status"
+
+# exec() cannot run from a path template
+cat >"$MISE_CONFIG_DIR/config.local.toml" <<EOF
+[dotfiles]
+"~/.kitty-copy.conf" = { source = "{{ exec(command='touch $HOME/pwned') }}", mode = "copy" }
+EOF
+assert_fail "mise dot status" "exec() is not available"
+assert_fail "test -e $HOME/pwned"
+
+# --source is a path, not a template
+rm "$MISE_CONFIG_DIR/config.local.toml"
+printf 'x\n' >"$HOME/.other"
+assert_fail "mise dot add ~/.other --source '$repo/{{ vars.theme }}/other'" "not a template"
+
+# a declaration keeps its startup file from shell activation even while its
+# source does not render
+cat >"$MISE_CONFIG_DIR/config.local.toml" <<EOF
+[bootstrap.mise_shell_activate]
+zshrc = true
+bashrc = true
+
+[dotfiles]
+"~/.zshrc" = "{{ vars.nope }}"
+"~/.bashrc/activate" = { source = "{{ vars.nope }}", template = "tera" }
+EOF
+assert_succeed "mise bootstrap mise-shell-activate apply --yes"
+assert_fail "test -e ~/.zshrc"
+assert_fail "test -e ~/.bashrc"
+
+# a source pattern claims its startup file whether or not it renders
+mkdir -p "$repo/rc/dark"
+printf 'rc\n' >"$repo/rc/dark/zshrc"
+cat >"$MISE_CONFIG_DIR/config.local.toml" <<EOF
+[bootstrap.mise_shell_activate]
+zshrc = true
+bashrc = true
+
+[dotfiles]
+"~/.zshrc" = { source = "$repo/rc/{{ vars.theme }}/*", mode = "copy" }
+"~/.bashrc" = { source = "$repo/rc/{{ vars.nope }}/*", mode = "copy" }
+EOF
+assert_succeed "mise bootstrap mise-shell-activate apply --yes"
+assert_fail "test -e ~/.zshrc"
+assert_fail "test -e ~/.bashrc"
+
+# a target that only names "vars" in its path warns and is skipped, as before
+cat >"$MISE_CONFIG_DIR/config.local.toml" <<EOF
+[dotfiles]
+"~/.vars-dir" = { source = "$repo/extra/light", variants = [{ default = true, target = "~/vars/{{ env.MISSING_DIR }}" }] }
+EOF
+assert_succeed "mise dot status"
+
+# an unselected group does not hide the same failure in a selected one
+cat >"$MISE_CONFIG_DIR/config.local.toml" <<EOF
+[dotfiles]
+"mise:dotfile_groups" = ["b"]
+
+[dotfile_groups.a]
+root = "$repo/extra"
+
+[dotfile_groups.a.entries]
+"~/same" = { source = "$repo/extra/light", variants = [{ default = true, target = "~/{{ vars.nope }}" }] }
+
+[dotfile_groups.b]
+root = "$repo/extra"
+
+[dotfile_groups.b.entries]
+"~/same" = { source = "$repo/extra/light", variants = [{ default = true, target = "~/{{ vars.nope }}" }] }
+EOF
+assert_fail "mise dot status" "[dotfile_groups.b.entries]"
+
+# a replaced declaration that does not render does not block history sync
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[dotfiles]
+"~/.replaced" = "{{ vars.nope }}"
+EOF
+cat >"$MISE_CONFIG_DIR/config.local.toml" <<EOF
+[dotfiles]
+"~/.replaced" = "$repo/extra/light"
+EOF
+export MISE_HISTORY_NOTIFY=false
+git init -q --bare -b main "$HOME/origin.git"
+printf 'tracked\n' >"$HOME/.tracked"
+assert_succeed "mise bootstrap dotfiles track ~/.tracked"
+assert_succeed "mise bootstrap dotfiles origin set file://$HOME/origin.git --sync manual --yes"
+assert_succeed "mise bootstrap dotfiles sync"
+
+# `enabled = false` overrides even when its source pattern matches nothing
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[dotfiles]
+"~/.rc-disabled" = "$repo/extra/dark"
+EOF
+cat >"$MISE_CONFIG_DIR/config.local.toml" <<EOF
+[vars]
+theme = "none"
+
+[dotfiles]
+"~/.rc-disabled" = { source = "$repo/missing-{{ vars.theme }}/*", enabled = false }
+EOF
+assert_succeed "mise dot apply --yes"
+assert_fail "test -e ~/.rc-disabled"
+
+# a disable that does not apply here, or is invalid, leaves the inherited entry
+cat >"$MISE_CONFIG_DIR/config.local.toml" <<EOF
+[dotfiles]
+"~/.rc-disabled" = { source = "$repo/missing/*", enabled = false, variants = [{ os = "windows" }] }
+EOF
+assert_succeed "mise dot apply --yes"
+assert "cat ~/.rc-disabled" "dark"
+rm ~/.rc-disabled
+cat >"$MISE_CONFIG_DIR/config.local.toml" <<EOF
+[dotfiles]
+"~/.rc-disabled" = { source = "$repo/missing/*", enabled = false, permissions = "bad" }
+EOF
+mise dot apply --yes || true
+assert "cat ~/.rc-disabled" "dark"
