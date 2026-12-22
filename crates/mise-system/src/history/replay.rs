@@ -753,6 +753,10 @@ async fn apply_steps(
         journal::commit_changes(pending);
         touched.push(step.path.clone());
     }
+    // a link may have been written before the directory it points at
+    for path in &touched {
+        file::retype_symlink(path)?;
+    }
     for dir in &exec.restore_dirs {
         if dir.is_dir() && !dir.is_symlink() {
             continue;
@@ -960,7 +964,8 @@ fn current_object(repo: &HistoryRepo, path: &Path) -> Result<Option<(String, Str
     };
     if meta.file_type().is_symlink() {
         let target = std::fs::read_link(path)?;
-        let oid = repo.transient_blob_id(target.to_string_lossy().as_bytes())?;
+        // the spelling history stores: `/` separators on every platform
+        let oid = repo.transient_blob_id(&crate::history::shadow::path_bytes(&target))?;
         return Ok(Some(("120000".into(), oid)));
     }
     if meta.is_dir() {
@@ -1929,7 +1934,7 @@ fn write_object(repo: &HistoryRepo, step: &Step, mode: &str, oid: &str) -> Resul
     if mode == "040000" {
         // a directory replaces a file or link; its files are their own steps
         if path.is_symlink() || path.is_file() {
-            std::fs::remove_file(path)?;
+            remove_file_or_link(path)?;
         }
         file::create_dir_all(path)?;
         // its own recorded mode, now, not once a child is written
@@ -1944,11 +1949,11 @@ fn write_object(repo: &HistoryRepo, step: &Step, mode: &str, oid: &str) -> Resul
     if path.is_dir() && !path.is_symlink() {
         std::fs::remove_dir_all(path)?;
     } else if path.is_symlink() || (mode == "120000" && path.exists()) {
-        std::fs::remove_file(path)?;
+        remove_file_or_link(path)?;
     }
     if mode == "120000" {
         let target = String::from_utf8_lossy(&bytes).to_string();
-        file::make_symlink(Path::new(&target), path)?;
+        file::restore_symlink(Path::new(&target), path)?;
         return Ok(());
     }
     #[cfg(unix)]
@@ -2053,9 +2058,19 @@ pub(crate) fn write_path_with_mode(
     write_object(repo, &step, mode, oid)
 }
 
+/// Removes a file or a link. Windows refuses `remove_file` for a directory link.
+fn remove_file_or_link(path: &Path) -> Result<()> {
+    if path.is_symlink() {
+        file::remove_symlink_or_junction(path)?;
+    } else {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn remove(path: &Path) -> Result<()> {
     if path.is_symlink() || path.is_file() {
-        std::fs::remove_file(path)?;
+        remove_file_or_link(path)?;
     } else if path.is_dir() {
         std::fs::remove_dir_all(path)?;
     }

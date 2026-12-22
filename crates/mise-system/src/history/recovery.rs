@@ -197,6 +197,7 @@ fn validate_snapshot(state_dir: &Path, snapshot: &PathSnapshot) -> Result<()> {
 fn remove_leaf(path: &Path) -> Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => std::fs::remove_dir(path)?,
+        Ok(meta) if meta.is_symlink() => mise_util::file::remove_symlink_or_junction(path)?,
         Ok(_) => std::fs::remove_file(path)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
@@ -234,7 +235,7 @@ fn restore(state_dir: &Path, path: &Path, snapshot: &PathSnapshot) -> Result<()>
         }
         PathSnapshot::Symlink { dest } => {
             remove_leaf(path)?;
-            mise_util::file::make_symlink(dest, path)?;
+            mise_util::file::restore_symlink(dest, path)?;
         }
         PathSnapshot::Directory { mode } => {
             if path.is_symlink() || path.is_file() {
@@ -269,7 +270,10 @@ fn restore(state_dir: &Path, path: &Path, snapshot: &PathSnapshot) -> Result<()>
                 if let Some(parent) = target.parent() {
                     mise_util::file::create_dir_all(parent)?;
                 }
-                mise_util::file::make_symlink(&link.dest, &target)?;
+                mise_util::file::restore_symlink(&link.dest, &target)?;
+            }
+            for link in links {
+                mise_util::file::retype_symlink(&path.join(&link.rel))?;
             }
             for dir in dirs.iter().rev() {
                 set_mode(&path.join(&dir.rel), dir.mode)?;

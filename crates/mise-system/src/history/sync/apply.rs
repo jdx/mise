@@ -1028,6 +1028,10 @@ impl Applying<'_> {
             self.sync_state
                 .insert(step.pending.branch_path.clone(), next);
         }
+        // a link may have been written before the directory it points at
+        for path in &self.touched {
+            mise_util::file::retype_symlink(path)?;
+        }
         Ok(())
     }
 

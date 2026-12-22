@@ -1627,6 +1627,84 @@ pub fn make_symlink(target: &Path, link: &Path) -> Result<(PathBuf, PathBuf)> {
     Ok((target.to_path_buf(), link.to_path_buf()))
 }
 
+/// Recreates a symlink the user made, keeping `target` as recorded.
+///
+/// [`make_symlink`] is for mise's own directory links: on Windows it writes a junction, which
+/// can only point at a directory and resolves a relative target against the current directory.
+/// This writes a symbolic link instead. Nothing may exist at `link`.
+#[cfg(unix)]
+pub fn restore_symlink(target: &Path, link: &Path) -> Result<()> {
+    make_symlink(target, link)?;
+    Ok(())
+}
+
+/// Windows links are typed: a directory link when `target` is a directory now, else a file
+/// link. A caller that may write the target afterwards calls [`retype_symlink`] once it has.
+#[cfg(windows)]
+pub fn restore_symlink(target: &Path, link: &Path) -> Result<()> {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+    use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+
+    // Windows does not resolve a relative link target written with `/`
+    let target = PathBuf::from(target.to_string_lossy().replace('/', "\\"));
+    let is_dir = resolve_relative_link_target(link, target.clone()).is_dir();
+    let result = if is_dir {
+        symlink_dir(&target, link)
+    } else {
+        symlink_file(&target, link)
+    };
+    let Err(err) = result else {
+        return Ok(());
+    };
+    let denied = err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD as i32);
+    // an absolute directory target reads back the same from a junction, which needs no privilege
+    if denied && is_dir && target.is_absolute() && !is_unc_path(&target) {
+        make_symlink(&target, link)?;
+        return Ok(());
+    }
+    let hint = if denied {
+        ". Creating symlinks on Windows requires Developer Mode or an elevated shell"
+    } else {
+        ""
+    };
+    Err(err).wrap_err_with(|| {
+        format!(
+            "failed to link {} to {}{hint}",
+            display_path(link),
+            display_path(&target)
+        )
+    })
+}
+
+/// Recreates the link at `link` when its kind no longer suits its target: one written before
+/// the directory it points at is a file link, which Windows cannot traverse. Does nothing for
+/// anything else, a missing target included.
+#[cfg(windows)]
+pub fn retype_symlink(link: &Path) -> Result<()> {
+    use std::os::windows::fs::FileTypeExt;
+    let Ok(file_type) = fs::symlink_metadata(link).map(|meta| meta.file_type()) else {
+        return Ok(());
+    };
+    if !file_type.is_symlink() {
+        return Ok(());
+    }
+    let target = fs::read_link(link)
+        .wrap_err_with(|| format!("failed to read link: {}", display_path(link)))?;
+    let Ok(meta) = fs::metadata(resolve_relative_link_target(link, target.clone())) else {
+        return Ok(());
+    };
+    if meta.is_dir() != file_type.is_symlink_dir() {
+        remove_symlink_or_junction(link)?;
+        restore_symlink(&target, link)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn retype_symlink(_link: &Path) -> Result<()> {
+    Ok(())
+}
+
 #[cfg(windows)]
 pub fn make_symlink_or_file(target: &Path, link: &Path) -> Result<()> {
     trace!("ln -sf {} {}", target.display(), link.display());
