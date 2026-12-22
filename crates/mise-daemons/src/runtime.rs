@@ -291,9 +291,11 @@ fn declared_names(dir: &Path) -> Option<BTreeSet<String>> {
 
 /// Lets go of the IDs a root retired whose name another root of the namespace
 /// now declares. Roots can share a namespace, so such an ID names the other
-/// root's daemon, and stopping it from here would stop that one. Once no other
-/// root declares the name, the ID comes back: nothing else would stop a process
-/// still running under it. An ID from a namespace the root has since left stays
+/// root's daemon, and stopping it from here would stop that one. The other root
+/// keeps the ID after dropping the declaration, since its daemon may still run.
+/// Once no other root holds the name, the ID comes back: nothing else would stop
+/// a process still running under it. It does not come back while another root's
+/// state cannot be read. An ID from a namespace the root has since left stays
 /// released. A root whose directory is gone declares nothing.
 ///
 /// Port claims stay, since the process under a released ID may still be this
@@ -319,38 +321,91 @@ pub(crate) fn disown_claimed(base: &Path, mine: &Path, state: &mut State) {
     if retired.is_empty() {
         return;
     }
-    let claimed: BTreeSet<String> = std::fs::read_dir(base)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|dir| dir != mine)
-        .filter_map(|dir| {
-            let content = std::fs::read(dir.join("state.json")).ok()?;
-            let other = serde_json::from_slice::<State>(&content).ok()?;
-            (other.namespace == state.namespace && other.root.is_dir()).then_some((dir, other))
-        })
-        // The generated file is written before pitchfork accepts it, and the
-        // IDs only after, so a failed registration claims nothing.
-        .flat_map(|(dir, other)| {
-            let registered: BTreeSet<String> = other.ids.iter().map(|id| name(id)).collect();
-            declared_names(&dir)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(move |name| registered.contains(name))
-        })
-        .filter(|name| retired.contains(name))
-        .collect();
+    let others = Holders::read(base, mine, &state.namespace);
+    let gone = !state.root.is_dir();
     let mut all = std::mem::take(&mut state.ids);
-    for id in std::mem::take(&mut state.claimed) {
-        if !all.contains(&id) {
-            all.push(id);
+    let released = std::mem::take(&mut state.claimed);
+    for id in &released {
+        if !all.contains(id) {
+            all.push(id.clone());
         }
     }
     let namespace = state.namespace.as_str();
     (state.claimed, state.ids) = all.into_iter().partition(|id| {
-        claimed.contains(&name(id)) || id.split_once('/').is_some_and(|(ns, _)| ns != namespace)
+        if id.split_once('/').is_some_and(|(ns, _)| ns != namespace) {
+            return true;
+        }
+        let name = name(id);
+        if !retired.contains(&name) {
+            return false;
+        }
+        // A root that dropped the declaration too has only a claim to the ID,
+        // which counts when this root has already given it up or is gone.
+        let was_released = released.contains(id);
+        others.declared.contains(&name)
+            || (others.registered.contains(&name) && (was_released || gone))
+            || (was_released && others.unreadable)
     });
+}
+
+/// The names the other roots of a namespace hold.
+#[derive(Default)]
+struct Holders {
+    /// Registered with pitchfork, whether or not still declared.
+    registered: BTreeSet<String>,
+    /// Registered and still declared.
+    declared: BTreeSet<String>,
+    /// Some root's state could not be read, so it may hold anything.
+    unreadable: bool,
+}
+
+impl Holders {
+    fn read(base: &Path, mine: &Path, namespace: &str) -> Self {
+        let mut holders = Self::default();
+        let entries = std::fs::read_dir(base).into_iter().flatten().flatten();
+        for dir in entries.map(|entry| entry.path()) {
+            if dir == mine || !dir.is_dir() {
+                continue;
+            }
+            let content = match std::fs::read(dir.join("state.json")) {
+                Ok(content) => content,
+                Err(err) => {
+                    holders.unreadable |= err.kind() != std::io::ErrorKind::NotFound;
+                    continue;
+                }
+            };
+            let Ok(other) = serde_json::from_slice::<State>(&content) else {
+                holders.unreadable = true;
+                continue;
+            };
+            if other.namespace != namespace {
+                continue;
+            }
+            match std::fs::metadata(&other.root) {
+                Ok(root) if root.is_dir() => {}
+                Ok(_) => continue,
+                Err(err) => {
+                    holders.unreadable |= err.kind() != std::io::ErrorKind::NotFound;
+                    continue;
+                }
+            }
+            // The generated file is written before pitchfork accepts it, and
+            // the IDs only after, so a failed registration claims nothing.
+            let registered: BTreeSet<String> = other
+                .ids
+                .iter()
+                .map(|id| id.rsplit('/').next().unwrap_or(id).to_string())
+                .collect();
+            match declared_names(&dir) {
+                Some(declared) => holders
+                    .declared
+                    .extend(declared.intersection(&registered).cloned()),
+                None => holders.unreadable |= dir.join("pitchfork.toml").exists(),
+            }
+            holders.registered.extend(registered);
+        }
+        holders
+    }
 }
 
 /// A claim under a released ID says nothing by its status, which is now the
@@ -358,6 +413,17 @@ pub(crate) fn disown_claimed(base: &Path, mine: &Path, state: &mut State) {
 fn is_stale_claim(state: &State, daemon: &str, port: u16) -> bool {
     let holds = |ids: &[String]| ids.iter().any(|id| id.rsplit('/').next() == Some(daemon));
     holds(&state.claimed) && !holds(&state.ids) && !port_is_taken(port)
+}
+
+/// Whether `other` released this daemon's ID to a root holding `registered`.
+fn is_taken_over(other: &State, daemon: &str, registered: &[String]) -> bool {
+    let named = |id: &&String| id.rsplit('/').next() == Some(daemon);
+    !other.ids.iter().any(|id| named(&id))
+        && other
+            .claimed
+            .iter()
+            .filter(named)
+            .any(|id| registered.contains(id))
 }
 
 /// Fail before registering configuration when another project root on this
@@ -654,6 +720,8 @@ impl Runtime {
         if ports.is_empty() {
             return Ok(clear);
         }
+        // As saved by the last registration, not the one being made.
+        let registered = read_state(root)?.ids;
         for (other, other_name, port) in claimed {
             let Some((name, _)) = ports.iter().find(|(_, claim)| claim.port == port) else {
                 continue;
@@ -667,6 +735,11 @@ impl Runtime {
             // than blocking a start that used to work.
             let other_daemon = claim_daemon(&other_name);
             if is_stale_claim(&other, other_daemon, port) {
+                continue;
+            }
+            // What runs under an ID this root has registered and another has
+            // released is this root's own daemon.
+            if is_taken_over(&other, other_daemon, &registered) {
                 continue;
             }
             let id = other
@@ -1514,15 +1587,19 @@ mod tests {
             let state = State {
                 root,
                 namespace: namespace.into(),
-                ids: ["own", "moved", "kept", "elsewhere"]
+                ids: declared
+                    .iter()
                     .map(|daemon| format!("{namespace}/{daemon}"))
-                    .into(),
+                    .collect(),
                 ..State::default()
             };
             std::fs::write(dir.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
             (dir, state)
         };
-        let (dir, state) = root("api", "shop", &["own"]);
+        let (dir, mut state) = root("api", "shop", &["own"]);
+        state.ids = ["own", "moved", "kept", "elsewhere"]
+            .map(|daemon| format!("shop/{daemon}"))
+            .into();
         root("web", "shop", &["moved"]);
         root("other", "another", &["elsewhere"]);
         // A generated file that cannot be read declares nothing for certain.
@@ -1549,8 +1626,26 @@ mod tests {
         assert_eq!(current.ids, ["shop/own", "shop/kept", "shop/elsewhere"]);
         assert_eq!(current.claimed, ["shop/moved"]);
 
-        // The ID comes back once the sibling stops declaring the name.
+        // The sibling keeps the ID after dropping the declaration.
+        std::fs::remove_dir_all(&damaged).unwrap();
         std::fs::write(base.join("web/pitchfork.toml"), "").unwrap();
+        disown_claimed(&base, &dir, &mut current);
+        assert_eq!(current.claimed, ["shop/moved"]);
+
+        // A sibling that cannot be read may still hold it.
+        let web = std::fs::read(base.join("web/state.json")).unwrap();
+        std::fs::write(base.join("web/state.json"), "{").unwrap();
+        disown_claimed(&base, &dir, &mut current);
+        assert_eq!(current.claimed, ["shop/moved"]);
+
+        // The ID comes back once the sibling forgets it.
+        let mut forgot: State = serde_json::from_slice(&web).unwrap();
+        forgot.ids.clear();
+        std::fs::write(
+            base.join("web/state.json"),
+            serde_json::to_vec(&forgot).unwrap(),
+        )
+        .unwrap();
         disown_claimed(&base, &dir, &mut current);
         assert_eq!(
             current.ids,
@@ -1561,7 +1656,9 @@ mod tests {
         current.claimed = vec!["before/gone".into()];
         disown_claimed(&base, &dir, &mut current);
         assert_eq!(current.claimed, ["before/gone"]);
-        std::fs::write(base.join("web/pitchfork.toml"), "[daemons.moved]\n").unwrap();
+        // A root that is gone leaves an ID to any sibling still holding it,
+        // whether or not the release was ever saved.
+        std::fs::write(base.join("web/state.json"), web).unwrap();
 
         // Once its directory is gone it no longer declares anything.
         root("twin", "shop", &["own"]);
@@ -1585,6 +1682,9 @@ mod tests {
         assert!(is_stale_claim(&state, "db", held));
         // A claim under an ID the root still holds is judged by status alone.
         assert!(!is_stale_claim(&state, "web", held));
+        // Only the root that took the ID over ignores the claim.
+        assert!(is_taken_over(&state, "db", &["shop/db".into()]));
+        assert!(!is_taken_over(&state, "db", &["shop/web".into()]));
     }
 
     #[test]
