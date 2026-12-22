@@ -795,9 +795,9 @@ fn publish_staged_shim_farm(
             )
         })?
         .collect::<std::io::Result<Vec<_>>>()?;
-    // Publish metadata last. If publication is interrupted or a shim is skipped,
-    // an old marker makes the next reshim retry instead of treating a partially
-    // published farm as current.
+    // Publish metadata last. If publication is interrupted, an old marker makes
+    // the next reshim retry instead of treating a partially published farm as
+    // current.
     entries.sort_by_key(|entry| is_hidden_shim_name(&entry.file_name()));
     desired.extend(
         entries
@@ -879,7 +879,11 @@ fn publish_staged_shim_farm(
             }
         }
     }
-    if !skipped {
+    if skipped {
+        // No shim mode has this name, so the next reshim rebuilds the farm,
+        // even if the settings are back to what the old markers recorded.
+        file::write(shims_dir.join(".mode"), "incomplete")?;
+    } else {
         for entry in &metadata {
             let destination = shims_dir.join(entry.file_name());
             if cfg!(windows) && destination.exists() {
@@ -3227,7 +3231,8 @@ mod tests {
         let read = |name: &str| std::fs::read_to_string(shims.join(name)).unwrap();
         assert_eq!(read("a.exe"), "old");
         assert_eq!(read("b.exe"), "new");
-        // the next reshim still sees an outdated farm and retries
+        // the next reshim rebuilds whatever the settings are then
+        assert_eq!(read(".mode"), "incomplete");
         assert_eq!(read(".version"), "1");
     }
 
