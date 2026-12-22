@@ -861,7 +861,12 @@ impl BrewCaskManager {
         flight_targets.previous_directories = previous_flight_directories.into_iter().collect();
         // A failed download must not leave a pending journal behind: that would
         // make the next apply replace an app that is still installed.
-        prepare_tap_library(&cask, &artifacts, pr).await?;
+        if let Err(err) = prepare_tap_library(&cask, &artifacts, pr).await {
+            // A serially extracted stage has no guard that removes it.
+            let _ = file::remove_all(&stage);
+            let _ = file::remove_all(&tmp_caskroom);
+            return Err(err);
+        }
         write_cask_journal(cask.manager, &journal)?;
         let current_completions = artifacts.completion_target_paths(&cask)?;
         for target in &current_completions {

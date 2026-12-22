@@ -834,12 +834,12 @@ fn raw_base_repository(raw_base: &str) -> Option<(&str, &str)> {
 /// holding only that tap, at `commit`, where Homebrew would have cloned it.
 pub(super) fn tap_library_dir(raw_base: &str, commit: &str) -> Option<PathBuf> {
     let (owner, repo) = raw_base_repository(raw_base)?;
-    Some(
-        mise_util::dirs::CACHE
-            .join("system-brew")
-            .join("tap-library")
-            .join(format!("{owner}-{repo}-{commit}")),
-    )
+    let dir = mise_util::dirs::CACHE
+        .join("system-brew")
+        .join("tap-library")
+        .join(format!("{owner}-{repo}-{commit}"));
+    // Absolute, so a script can still use it after changing directory.
+    std::path::absolute(dir).ok()
 }
 
 /// Fill [`tap_library_dir`] with a checkout of the tap.
