@@ -93,3 +93,13 @@ mise_env = "test"
 run = 'echo "global=$GLOBAL_TEST_ONLY"'
 TOML
 assert_contains "mise run global" "global=global-test"
+
+# templates outside `run`, such as `skip_if`, see the environment's tools
+cat <<'TOML' >>mise.toml
+
+[tasks.skip_tools]
+mise_env = "test"
+skip_if = 'test "{{ tools.tiny.version }}" = 2.0.1'
+run = 'echo should-not-run'
+TOML
+assert_not_contains "mise run skip_tools 2>&1" "should-not-run"

@@ -8,7 +8,7 @@ use crate::env;
 use crate::env_diff::EnvMap;
 use crate::path_env::PathEnv;
 use crate::tera::contains_template_syntax;
-use crate::toolset::Toolset;
+use crate::toolset::{Toolset, ToolsetBuilder};
 use eyre::Result;
 use indexmap::IndexMap;
 use std::collections::{BTreeSet, HashSet};
@@ -25,7 +25,11 @@ static TASK_VARS_CACHE: Lazy<std::sync::Mutex<IndexMap<CacheKey, IndexMap<String
 static TASK_ENV_CACHE: Lazy<std::sync::Mutex<IndexMap<CacheKey, EnvMap>>> =
     Lazy::new(|| std::sync::Mutex::new(IndexMap::new()));
 
+static TASK_TOOLSET_CACHE: Lazy<std::sync::Mutex<IndexMap<CacheKey, Arc<Toolset>>>> =
+    Lazy::new(|| std::sync::Mutex::new(IndexMap::new()));
+
 pub(crate) fn reset() {
+    TASK_TOOLSET_CACHE.lock().unwrap().clear();
     TASK_VARS_CACHE.lock().unwrap().clear();
     TASK_ENV_CACHE.lock().unwrap().clear();
 }
@@ -62,6 +66,9 @@ impl Task {
         }
         if let Some(envs) = self.environments() {
             envs.apply_to(&mut tera_ctx);
+            if let Some(ts) = Box::pin(self.environment_toolset(config)).await? {
+                tera_ctx.insert("tools", &ts.build_tools_tera_map(config));
+            }
         }
         let mut vars = self.resolve_base_vars(config).await?;
         // Insert base vars first so that task-level var templates can reference them
@@ -97,6 +104,26 @@ impl Task {
         }
         let path = task_cf.get_path();
         Some((key(path), path.parent().unwrap_or(path).to_path_buf()))
+    }
+
+    /// The tools of the config hierarchy a task with `mise_env` reads, for `{{ tools.* }}`.
+    /// Without the task's own `tools`, which only its `run` scripts see.
+    async fn environment_toolset(&self, config: &Arc<Config>) -> Result<Option<Arc<Toolset>>> {
+        let Some((key, task_dir)) = self.template_hierarchy(config) else {
+            return Ok(None);
+        };
+        if let Some(ts) = TASK_TOOLSET_CACHE.lock().unwrap().get(&key) {
+            return Ok(Some(ts.clone()));
+        }
+        let files = TaskContextBuilder::load_hierarchy(self, &task_dir).await?;
+        let ts = Arc::new(
+            ToolsetBuilder::new()
+                .with_config_files(files)
+                .build(config)
+                .await?,
+        );
+        TASK_TOOLSET_CACHE.lock().unwrap().insert(key, ts.clone());
+        Ok(Some(ts))
     }
 
     async fn resolve_base_vars(&self, config: &Arc<Config>) -> Result<IndexMap<String, String>> {
