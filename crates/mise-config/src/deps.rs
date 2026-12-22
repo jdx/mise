@@ -71,6 +71,9 @@ pub struct DepsProviderDecl {
     pub auto: bool,
     /// Command to run when stale
     pub run: Option<String>,
+    /// Shell command that decides whether the provider is fresh: if it exits 0, `run` is
+    /// skipped; any other exit status runs it. Replaces the `sources` and `outputs` checks.
+    pub skip_if: Option<String>,
     /// Files/patterns to check for changes
     pub sources: Option<Vec<String>>,
     /// Files/directories that should be newer than sources

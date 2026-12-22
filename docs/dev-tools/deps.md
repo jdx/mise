@@ -146,6 +146,7 @@ These options apply to custom and built-in providers:
 | `sources`     | string[] | Files or glob patterns whose contents decide freshness.                    |
 | `outputs`     | string[] | Files or directories that must exist for the provider to be fresh.         |
 | `run`         | string   | Command to run when the provider is stale.                                 |
+| `skip_if`     | string   | [Check command](#skip-if) that alone decides whether `run` is needed.      |
 | `env`         | table    | Environment variables for the command.                                     |
 | `dir`         | string   | Base directory for sources, outputs, and the command.                      |
 | `description` | string   | Description shown in output.                                               |
@@ -265,6 +266,9 @@ time, until you run `mise deps`:
 status.deps_stale_reminder = "1h"
 ```
 
+This warning never runs a [`skip_if`](#skip-if) command, so it leaves out
+providers that have one.
+
 To turn the warning off, set
 [`status.show_deps_stale`](/configuration/settings.html#status.show_deps_stale)
 to `false`:
@@ -307,6 +311,32 @@ mise deps install --dry-run
 provider is stale or inactive (for example, its lockfile is missing), so it can
 serve as a CI check. To run a provider whose files changed outside the tracked
 state, pass `--force`.
+
+### Ask a command with `skip_if` {#skip-if}
+
+Set `skip_if` when the package manager can tell better than files whether
+anything is missing, such as for packages installed outside the project:
+
+```toml
+[deps.bundler]
+auto = true
+skip_if = "bundle check --dry-run"
+```
+
+If the command exits 0, the provider is fresh; any other exit status makes it
+stale, and mise runs it. The exit status alone decides: `sources`, `outputs`,
+changes to the command or its runtime, and whether the provider has run before
+are not considered. So a new worktree with everything installed skips the
+install, and deleted packages are installed again.
+
+The command runs with the same shell, directory, environment, and `timeout` as
+`run`. Its output is discarded and it gets no stdin. A command that cannot
+start, times out, or is killed by a signal is an error. `--force` runs the
+provider without checking.
+
+With `auto = true` the check runs before every `mise run` and `mise exec`, so
+keep it fast. `--explain` and `--dry-run` run it too, so it should only look and
+not change anything.
 
 ## Monorepos
 

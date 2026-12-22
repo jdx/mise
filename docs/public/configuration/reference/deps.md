@@ -11,6 +11,8 @@ configure deps providers.
 - `deps.npm` (`table`): Prepare provider configuration.
 - `deps.npm.auto` (`boolean`): Auto-run before `mise x` and `mise run`. Default: `false`.
 - `deps.npm.run` (`string`): Command to run when stale.
+- `deps.npm.skip_if` (`string`): Shell command that decides whether the provider is fresh: if it exits 0, `run` is
+skipped; any other exit status runs it. Replaces the `sources` and `outputs` checks.
 - `deps.npm.sources` (`string[]`): Files/patterns to check for changes.
 - `deps.npm.outputs` (`string[]`): Files/directories that should be newer than sources.
 - `deps.npm.env` (`table`): Environment variables to set.
@@ -28,6 +30,8 @@ configure deps providers.
 - `deps.yarn.upgrade.plugin` (`string`): Installed plugin name. No plugin is installed automatically.
 - `deps.yarn.auto` (`boolean`): Auto-run before `mise x` and `mise run`. Default: `false`.
 - `deps.yarn.run` (`string`): Command to run when stale.
+- `deps.yarn.skip_if` (`string`): Shell command that decides whether the provider is fresh: if it exits 0, `run` is
+skipped; any other exit status runs it. Replaces the `sources` and `outputs` checks.
 - `deps.yarn.sources` (`string[]`): Files/patterns to check for changes.
 - `deps.yarn.outputs` (`string[]`): Files/directories that should be newer than sources.
 - `deps.yarn.env` (`table`): Environment variables to set.

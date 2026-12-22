@@ -119,12 +119,14 @@ impl DepsInstall {
         };
 
         if self.explain {
-            let env = ts.env_with_path(&install_config).await?;
+            let (env, env_remove) = ts.env_with_path_and_removals(&install_config).await?;
             return Self::explain_provider(
                 &engine,
                 self.provider.as_deref().expect("provider checked above"),
                 &env,
-            );
+                &env_remove,
+            )
+            .await;
         }
 
         let install_opts = InstallOptions {
@@ -178,10 +180,11 @@ impl DepsInstall {
         Ok(())
     }
 
-    fn explain_provider(
+    async fn explain_provider(
         engine: &DepsEngine,
         provider_id: &str,
         effective_env: &std::collections::BTreeMap<String, String>,
+        env_remove: &std::collections::BTreeSet<String>,
     ) -> Result<()> {
         let Some(provider) = engine.find_provider(provider_id) else {
             let available = engine
@@ -232,6 +235,12 @@ impl DepsInstall {
         if let Ok(cmd) = provider.install_command_with_env(effective_env) {
             miseprintln!("Command: {}", cmd.description);
         }
+        // Inactive providers are not rendered: their templates may not resolve.
+        if applicability == DepsProviderApplicability::Applicable
+            && let Some(skip_if) = provider.rendered(effective_env)?.skip_if()
+        {
+            miseprintln!("Skip if: {skip_if}");
+        }
 
         // Verdict
         miseprintln!("");
@@ -240,7 +249,9 @@ impl DepsInstall {
             bail!("provider '{}' is inactive: {reason}", provider.id());
         }
 
-        let freshness = engine.check_provider_freshness(provider, effective_env)?;
+        let freshness = engine
+            .check_provider_freshness(provider, effective_env, env_remove)
+            .await?;
         if freshness.is_fresh() {
             miseprintln!("Status: fresh ({})", freshness.reason());
         } else {

@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# A deps provider's `skip_if` command alone decides whether it is fresh: with no
+# previous state, and however its sources and outputs look. `installed` stands in
+# for packages kept outside the project, such as gems under BUNDLE_PATH.
+
+cat >mise.toml <<'EOF'
+[settings]
+experimental = true
+
+[deps.gems]
+auto = true
+sources = ["Gemfile.lock"]
+outputs = ["vendor"]
+env = { STORE = "installed" }
+skip_if = 'echo check >>checks.log && test -f "$STORE"'
+run = 'echo run >>runs.log && mkdir -p vendor && touch "$STORE"'
+EOF
+echo one >Gemfile.lock
+
+# Already installed, but never run here: nothing to do.
+touch installed
+assert_contains "mise deps 2>&1" "All dependencies are up to date"
+assert_fail "test -f runs.log"
+assert_contains "mise deps install gems --explain" "Status: fresh (skip_if condition met)"
+assert_contains "mise deps install gems --explain" "Skip if: echo check"
+
+# A changed source and a missing output do not matter while the check passes.
+echo two >Gemfile.lock
+assert_contains "mise deps 2>&1" "All dependencies are up to date"
+assert_fail "test -d vendor"
+
+# The packages are removed: the check fails, so the provider runs.
+rm installed
+assert_fail_contains "mise deps install gems --explain" "Status: stale (skip_if condition not met)"
+assert_contains "mise deps --dry-run 2>&1" "Would install: gems (skip_if condition not met)"
+assert_fail "test -f runs.log"
+assert_contains "mise deps 2>&1" "Installed: gems"
+assert "cat runs.log" "run"
+
+# Sources and outputs are now recorded as fresh, and the check still decides.
+rm installed
+assert "mise exec -- echo ok" "ok"
+assert "cat runs.log" $'run\nrun'
+assert "mise exec -- echo ok" "ok"
+assert "cat runs.log" $'run\nrun'
+
+# `--force` runs without checking.
+rm checks.log
+assert_contains "mise deps --force 2>&1" "Installed: gems"
+assert_fail "test -f checks.log"
+
+# The shell prompt does not run the check, so it says nothing about the provider.
+rm installed
+eval "$(mise activate bash)"
+_mise_hook_prompt_command 2>prompt.log || true
+assert_not_contains_text "$(cat prompt.log)" "deps:"
+assert_fail "test -f checks.log"
+mise deactivate
+
+# A check that does not finish says nothing either way, so it is an error.
+cat >mise.toml <<'EOF'
+[settings]
+experimental = true
+
+[deps.gems]
+skip_if = "sleep 10"
+timeout = "1s"
+run = "touch ran"
+EOF
+assert_fail "mise deps" "deps provider 'gems' skip_if failed"
+assert_fail "test -f ran"

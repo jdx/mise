@@ -45,7 +45,7 @@ page you can filter and browse: https://mise.jdx.dev/configuration/reference.htm
 
 ## Project services
 
-- [`deps`](https://mise.jdx.dev/configuration/reference/deps.md): configure deps providers (46 keys). Guide: [Project dependencies](https://mise.jdx.dev/dev-tools/deps.html)
+- [`deps`](https://mise.jdx.dev/configuration/reference/deps.md): configure deps providers (48 keys). Guide: [Project dependencies](https://mise.jdx.dev/dev-tools/deps.html)
 - [`oci`](https://mise.jdx.dev/configuration/reference/oci.md): configuration for `mise oci build` (16 keys). Guide: [OCI images](https://mise.jdx.dev/dev-tools/mise-oci.html)
 - [`daemons`](https://mise.jdx.dev/configuration/reference/daemons.md): Project daemons: custom pitchfork commands or managed presets. (39 keys). Guide: [Daemons](https://mise.jdx.dev/daemons.html)
 - [`daemon_groups`](https://mise.jdx.dev/configuration/reference/daemon_groups.md): Named groups of project daemons. Members are daemon names or other group names declared in the same project. (2 keys). Guide: [Daemon groups](https://mise.jdx.dev/daemons.html#groups)

@@ -698,6 +698,10 @@
           "type": "string",
           "description": "Command to run when stale"
         },
+        "skip_if": {
+          "type": "string",
+          "description": "Shell command that decides whether the provider is fresh: if it exits 0, `run` is\nskipped; any other exit status runs it. Replaces the `sources` and `outputs` checks."
+        },
         "sources": {
           "type": "array",
           "description": "Files/patterns to check for changes",
