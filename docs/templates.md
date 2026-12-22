@@ -292,7 +292,27 @@ run = "touch {{ config_root | quote }}/generated.toml"
 | `file_stem`     | string  | `/foo/bar/baz.txt` becomes `baz`                                                             |
 | `file_size`     | number  | The file's size in bytes                                                                     |
 | `last_modified` | number  | The file's modification time, in seconds since the Unix epoch                                |
+| `worktree_slot` | number  | `0`, or `1` to `511` for a project directory in a [linked Git worktree](#worktree-slot)      |
 | `join_path`     | string  | Joins a list of path parts: <span v-pre>`{{ [config_root, "bar.txt"] \| join_path }}`</span> |
+
+#### Worktree slot {#worktree-slot}
+
+<span v-pre>`{{ config_root | worktree_slot }}`</span> gives each linked Git
+worktree its own number, so servers that mise does not run can use different
+ports in each checkout:
+
+```toml
+[env]
+DEV_PORT_OFFSET = "{{ config_root | worktree_slot }}"
+RSPACK_PORT = "{{ 9111 + (config_root | worktree_slot) }}"
+```
+
+The primary checkout, and a directory outside a linked worktree, gets `0`. A
+linked worktree gets a number from `1` to `511`, derived from the directory's
+path, so it stays the same until the directory moves. It is the slot that
+[automatic daemon ports](/daemons/worktrees.html#automatic-ports) add to their
+base. Two worktrees can get the same slot, and mise does not check whether a
+port built from it is free.
 
 ### Hashing {#hash}
 

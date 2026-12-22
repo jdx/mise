@@ -923,6 +923,12 @@ static TERA: Lazy<Tera> = Lazy::new(|| {
         },
     );
     tera.register_filter(
+        "worktree_slot",
+        move |s: &str, _: Kwargs, _: &State| -> TeraResult<Value> {
+            Ok(Value::from(crate::git::worktree_slot(Path::new(s))))
+        },
+    );
+    tera.register_filter(
         "quote",
         move |s: &str, _: Kwargs, _: &State| -> TeraResult<Value> {
             Ok(Value::from(posix_shell_quote(s)))
@@ -1423,6 +1429,13 @@ static TERA1: Lazy<tera1::Tera> = Lazy::new(|| {
     tera.register_filter(
         "canonicalize",
         tera1_path_filter(|p| dunce::canonicalize(p)),
+    );
+    tera.register_filter(
+        "worktree_slot",
+        move |value: &JsonValue, _: &HashMap<String, JsonValue>| {
+            let p = Path::new(json_path(value)?);
+            Ok(json!(crate::git::worktree_slot(p)))
+        },
     );
     tera.register_filter(
         "dirname",

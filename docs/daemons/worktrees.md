@@ -312,6 +312,10 @@ different slots ten ports apart; it does not stop two projects from landing on
 the same slot. Loading the config fails if a resolved port would exceed
 `65535`.
 
+For a server that mise does not run as a daemon, the
+[`worktree_slot` template filter](/templates.html#worktree-slot) gives the same
+number: <span v-pre>`{{ config_root | worktree_slot }}`</span> in `[env]`.
+
 ### Port variables
 
 A custom daemon with an integer or automatic `port` exports `<NAME>_PORT`.
