@@ -15,6 +15,7 @@ use super::includes::{collect_task_files, default_task_includes, is_user_global_
 use crate::config::discovery::{all_dirs_from, config_files_in_dir};
 use crate::config::global_config::is_global_config;
 use crate::config::monorepo::find_monorepo_root;
+use crate::config::tasks::includes::select_task_include_files;
 use crate::config::{Config, ConfigMap, config_file, remote_include};
 
 /// Whether `dir` is a project by its default task directories (`mise-tasks`, `.mise/tasks`, ...):
@@ -77,22 +78,20 @@ pub(crate) fn default_task_dirs_need_trust(dir: &Path) -> bool {
             path.is_dir() && !is_global_task_include_path(path) && !is_user_global_task_dir(path)
         })
         .any(|task_dir| {
-            // the files the task loader reads: TOML and executables. A directory that cannot
-            // be listed may hold anything.
-            collect_task_files(&task_dir, &[]).map_or(true, |files| {
-                files
-                    .iter()
-                    .filter(|file| {
-                        file.extension().is_some_and(|ext| ext == "toml")
-                            || file::is_executable(file)
-                    })
-                    .any(|file| {
-                        !is_path_trusted(file)
-                            && (task_include_requires_trust(file)
-                                || file.extension().is_some_and(|ext| ext == "toml")
-                                    && names_task_file(file))
-                    })
-            })
+            // The loader's own selection, so a file it skips decides nothing. A directory
+            // that cannot be listed may hold anything.
+            let Ok(files) = select_task_include_files(&task_dir, &[], None, true) else {
+                return true;
+            };
+            files
+                .toml_files
+                .iter()
+                .map(|file| (&file.path, true))
+                .chain(files.scripts.iter().map(|file| (&file.path, false)))
+                .any(|(file, is_toml)| {
+                    !is_path_trusted(file)
+                        && (task_include_requires_trust(file) || is_toml && names_task_file(file))
+                })
         })
 }
 

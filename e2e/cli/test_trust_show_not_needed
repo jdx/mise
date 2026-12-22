@@ -39,5 +39,25 @@ assert_contains "mise -C nested trust --show" "not needed"
 cp templated/mise-tasks/t nested/mise-tasks/t
 assert_not_contains "mise -C nested trust --show" "not needed"
 
+# safe mode loads by leaving things out, so it claims nothing
+assert_not_contains "MISE_SAFE=1 mise -C env trust --show" "not needed"
+assert_not_contains "MISE_SAFE=1 mise -C plain trust --show" "not needed"
+
+# an enabled idiomatic file can need trust where the configs do not
+mkdir -p idiomatic
+cp plain/mise.toml idiomatic/mise.toml
+echo 'path:./node' >idiomatic/.nvmrc
+assert_contains "mise -C idiomatic trust --show" "not needed"
+assert_not_contains "MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=node mise -C idiomatic trust --show" "not needed"
+
+# files the task loader skips decide nothing
+mkdir -p skipped/mise-tasks/sub skipped/mise-tasks/off
+cp plain/mise.toml skipped/mise.toml
+printf '[env]\nA = "{{ 1 }}"\n' >skipped/mise-tasks/sub/mise.toml
+assert_contains "mise -C skipped trust --show" "not needed"
+cp templated/mise-tasks/t skipped/mise-tasks/off/t
+assert_not_contains "mise -C skipped trust --show" "not needed"
+assert_contains "MISE_TASK_DISABLE_PATHS=$PWD/skipped/mise-tasks/off mise -C skipped trust --show" "not needed"
+
 assert_succeed "mise trust --ignore ignored"
 assert_not_contains "mise -C ignored trust --show" "not needed"

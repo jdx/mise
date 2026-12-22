@@ -272,9 +272,9 @@ impl TaskIncludeFile {
 }
 
 /// The files of one task include path, in the order they load.
-struct TaskIncludeFiles {
-    toml_files: Vec<TaskIncludeFile>,
-    scripts: Vec<TaskIncludeFile>,
+pub(super) struct TaskIncludeFiles {
+    pub(super) toml_files: Vec<TaskIncludeFile>,
+    pub(super) scripts: Vec<TaskIncludeFile>,
 }
 
 /// The TOML task files and the scripts that the include path `root` selects: `root` itself if
@@ -283,7 +283,7 @@ struct TaskIncludeFiles {
 /// below a hidden directory, or that is named like a mise config. `require_trust` is the
 /// include plan's (see [`TaskIncludePlan`]); each file's own decision also counts the size
 /// limit and global task directories, which vouch for themselves.
-fn select_task_include_files(
+pub(super) fn select_task_include_files(
     root: &Path,
     excludes: &[PathBuf],
     bounds: Option<&[PathBuf]>,
