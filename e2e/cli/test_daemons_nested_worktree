@@ -102,3 +102,34 @@ assert_contains "mise run port" "port=25000"
 printf '[env]\nOWN = "1"\n' >mise.toml
 mise trust -q mise.toml
 assert_contains "mise run port" "port=25000"
+
+# A task made to run in the worktree cannot start or reach the main checkout's daemon.
+cat >>"$main_root/mise.toml" <<'TOML'
+[tasks.here]
+dir = "{{cwd}}"
+daemons = ["db"]
+run = "true"
+TOML
+: >"$DAEMON_LOG"
+assert_fail "mise run here" "inherits it only with main_checkout = true"
+assert_not_contains "cat '$DAEMON_LOG'" "shop/db"
+
+# The daemon can be declared above the config that declares the task, and brings
+# its tool with it.
+cat >>"$main_root/mise.toml" <<'TOML'
+[daemons.tooled]
+preset = "redis"
+tool = "dummy"
+version = "1"
+TOML
+mkdir -p "$main_root/apps"
+cat >"$main_root/apps/mise.toml" <<'TOML'
+[tasks.apps]
+daemons = ["db", "tooled"]
+run = "echo port=$DB_PORT && dummy"
+TOML
+mise trust -q "$main_root/apps/mise.toml"
+git -C "$main_root" worktree add -q apps/wt
+cd "$main_root/apps/wt" || exit 1
+assert_contains "mise run apps" "port=25000"
+assert_contains "mise run apps" "This is Dummy"

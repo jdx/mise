@@ -221,12 +221,22 @@ impl TaskContextBuilder {
         } else {
             trace!("task {} using standard toolset build", task.name);
             // Standard toolset build - includes all config files
-            ToolsetBuilder::new()
-                .with_args(tools)
-                .with_task_tool_args()
-                .build(config)
-                .await
+            let mut builder = ToolsetBuilder::new().with_args(tools).with_task_tool_args();
+            if let Some(root) = Self::main_checkout_root(config, task).await? {
+                let owner = crate::daemons::glue::config_for_root(config, &root).await?;
+                builder = builder.with_daemons_from(owner);
+            }
+            builder.build(config).await
         }
+    }
+
+    /// The config root of a task that uses daemons the current config left out: one declared
+    /// by the main checkout of a nested worktree, and running there.
+    async fn main_checkout_root(config: &Arc<Config>, task: &Task) -> Result<Option<PathBuf>> {
+        Ok(crate::daemons::tasks::left_out_for(config, task)
+            .await?
+            .filter(|(_, dir)| !mise_util::git::in_linked_worktree(dir))
+            .map(|(root, _)| root))
     }
 
     /// The config file and directory whose config hierarchy a task's toolset is built from, or
@@ -340,17 +350,7 @@ impl TaskContextBuilder {
         // In a linked worktree nested inside its main checkout, the current config leaves out
         // that checkout's daemons. A task that runs in the main checkout still uses them, so
         // its env comes from its own hierarchy.
-        let runs_on_left_out_daemons = match (task_cf.project_root(), task.dir(config).await?) {
-            (Some(root), Some(dir)) => {
-                !mise_util::git::in_linked_worktree(&dir)
-                    && config
-                        .daemons()?
-                        .skipped
-                        .iter()
-                        .any(|(skipped, _)| *skipped == root)
-            }
-            _ => false,
-        };
+        let runs_on_left_out_daemons = Self::main_checkout_root(config, task).await?.is_some();
         if !runs_on_left_out_daemons && (!is_monorepo_task || task_runs_in_cwd) {
             return Ok(None);
         }

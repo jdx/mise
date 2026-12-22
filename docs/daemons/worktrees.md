@@ -166,12 +166,15 @@ that does not declare one would run its tests or migrations against it.
 
 The worktree gets the daemons its own config declares, plus the main checkout's
 `main_checkout = true` daemons. Daemons from configs above the main checkout and
-[`project`](/daemons/sharing.html) references are inherited as usual. A
-[group](/daemons.html#groups) from the main checkout keeps only the members the
-worktree can reach.
+[`project`](/daemons/sharing.html) references are inherited as usual. When
+several configs declare the same daemon, the nearest declaration decides: a
+`mise.local.toml` override in the main checkout needs `main_checkout = true` too.
+A [group](/daemons.html#groups) from the main checkout keeps only the members the
+worktree can reach, and a `default` group with none left starts nothing.
 
 An inherited task runs in the main checkout's directory, so it uses the main
-checkout's daemons and gets their variables.
+checkout's daemons and gets their variables. A task that runs in the worktree,
+for example with `dir = "{{cwd}}"`, can only require the worktree's daemons.
 
 ## Ports
 

@@ -928,6 +928,7 @@ impl Config {
         let mut view = settings::DirView::resolve_from(dir)?;
         view.tolerate_missing_required = best_effort;
         own.dir_view = Some(view.clone());
+        own.daemons_dir = Some(dir.to_path_buf());
         let vars_results = match load_vars(&vars_config).await {
             Ok(results) => results,
             Err(err) if best_effort => {
@@ -953,6 +954,7 @@ impl Config {
         own.aliases = load_aliases(&own.config_files)?;
         own.all_aliases = own.load_all_aliases();
         own.dir_view = Some(view);
+        own.daemons_dir = Some(dir.to_path_buf());
         // As when a config loads: what is redacted here stays out of output.
         config.add_redactions_excluding(
             config.redaction_keys().into_iter().chain(redactions),

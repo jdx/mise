@@ -41,6 +41,7 @@ pub struct ToolsetBuilder {
     skip_runtime_env: bool,
     args_are_task_tools: bool,
     task_tools_lockfile_owner: Option<(ToolSource, Vec<ToolArg>)>,
+    daemons_config: Option<Arc<Config>>,
 }
 
 impl ToolsetBuilder {
@@ -132,6 +133,12 @@ impl ToolsetBuilder {
         self
     }
 
+    /// Take daemon tools from another project's view of its daemons.
+    pub(crate) fn with_daemons_from(mut self, config: Arc<Config>) -> Self {
+        self.daemons_config = Some(config);
+        self
+    }
+
     /// Build a toolset from configuration, environment, and arguments without resolving versions.
     pub fn build_unresolved(self, config: &Arc<Config>) -> Result<Toolset> {
         let mut toolset = Toolset {
@@ -207,7 +214,7 @@ impl ToolsetBuilder {
             .collect();
         let scoped_daemons;
         let daemons = if self.config_files.is_none() && matches!(self.scope, ConfigScope::All) {
-            config.daemons()?
+            self.daemons_config.as_ref().unwrap_or(config).daemons()?
         } else {
             scoped_daemons = crate::daemons::glue::load_among(&scoped_files, &config.config_files)?;
             &scoped_daemons

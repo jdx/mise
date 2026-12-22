@@ -351,8 +351,8 @@ fn nested_worktree(dir: &Path) -> Option<(PathBuf, PathBuf)> {
 
 fn load_from(files: &ConfigMap, available: &ConfigMap, dir: Option<&Path>) -> Result<DaemonSet> {
     let nested = dir.and_then(nested_worktree);
-    // Declaring roots and names of the daemons left out for `nested`.
-    let mut skipped = std::collections::BTreeSet::new();
+    // Names whose winning declaration `nested` does not inherit.
+    let mut private = std::collections::BTreeSet::new();
     // Roots of the main checkout, which `nested` can only share daemons from.
     let mut inherited_roots = std::collections::BTreeSet::new();
     let mut declarations = IndexMap::new();
@@ -421,9 +421,12 @@ fn load_from(files: &ConfigMap, available: &ConfigMap, dir: Option<&Path>) -> Re
                     }
                     Declaration::Preset(_) => true,
                 };
+            // Only the winning declaration decides, so a nearer config replaces
+            // a farther one before anything is left out.
             if leave_out {
-                skipped.insert((root.clone(), name));
-                continue;
+                private.insert(name.clone());
+            } else {
+                private.remove(&name);
             }
             declarations.insert(name, (declaration, source.clone(), root.clone()));
         }
@@ -435,6 +438,14 @@ fn load_from(files: &ConfigMap, available: &ConfigMap, dir: Option<&Path>) -> Re
             );
         }
     }
+    let mut skipped = std::collections::BTreeSet::new();
+    declarations.retain(|name, (_, _, root)| {
+        let left_out = private.contains(name);
+        if left_out {
+            skipped.insert((root.clone(), name.clone()));
+        }
+        !left_out
+    });
     let provider_names = declarations
         .values()
         .filter_map(|(decl, _, _)| match decl {
@@ -886,13 +897,15 @@ fn load_from(files: &ConfigMap, available: &ConfigMap, dir: Option<&Path>) -> Re
     set.blocked = blocked;
     load_groups(&mut set, group_declarations, &declared_in)?;
     // Groups still name what was left out, so drop those members, and a group
-    // that has none left.
-    for group in &mut set.groups {
+    // that lost them all. An emptied `default` stays, or a bare `start` would
+    // take every daemon instead.
+    set.groups.retain_mut(|group| {
+        let declared = group.daemons.len();
         group
             .daemons
             .retain(|name| !skipped.contains(&(group.root.clone(), name.clone())));
-    }
-    set.groups.retain(|group| !group.daemons.is_empty());
+        group.name == "default" || !group.daemons.is_empty() || declared == 0
+    });
     set.skipped = skipped;
     Ok(set)
 }
@@ -4442,6 +4455,30 @@ three = ["two", "c"]
         assert_eq!(set.daemons.len(), 2);
         assert!(set.skipped.is_empty());
         assert_eq!(set.groups.len(), 1);
+
+        // The nearer declaration decides, in both directions.
+        let local = primary.join("mise.local.toml");
+        let layered = |base: &str, nearer: &str| {
+            files(&[
+                (local.to_str().unwrap(), nearer),
+                (
+                    main.to_str().unwrap(),
+                    &format!("[daemons.db]\n{base}\n[daemon_groups]\ndefault = ['db']\n"),
+                ),
+                (above.to_str().unwrap(), "[daemons.mail]\nrun = 'mail'\n"),
+            ])
+        };
+        let shared = "run = 'db'\nmain_checkout = true";
+        let config = layered(shared, "[daemons.db]\nrun = 'mine'\n");
+        let set = load_for_dir(&config, &nested).unwrap();
+        assert_eq!(set.daemons.keys().collect::<Vec<_>>(), ["mail"]);
+        // Emptied, `default` still stops a bare start from taking `mail`.
+        assert!(set.group("default").is_some_and(|g| g.daemons.is_empty()));
+
+        let config = layered("run = 'db'", &format!("[daemons.db]\n{shared}\n"));
+        let set = load_for_dir(&config, &nested).unwrap();
+        assert!(set.skipped.is_empty());
+        assert_eq!(set.group("default").unwrap().daemons, ["db"]);
     }
 
     #[test]
