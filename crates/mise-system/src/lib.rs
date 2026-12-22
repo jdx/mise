@@ -235,7 +235,16 @@ impl BootstrapMerge for BootstrapTomlConfig {
         fill(&mut self.services, lower.services);
         fill(&mut self.compose, lower.compose);
         fill(&mut self.plugins, lower.plugins);
-        fill(&mut self.packages, lower.packages);
+        for (key, value) in lower.packages {
+            match self.packages.entry(key) {
+                indexmap::map::Entry::Occupied(mut own) => {
+                    inherit_skip_names(own.get_mut(), &value)
+                }
+                indexmap::map::Entry::Vacant(slot) => {
+                    slot.insert(value);
+                }
+            }
+        }
         fill(&mut self.files, lower.files);
         fill(&mut self.directories, lower.directories);
         fill(&mut self.repos, lower.repos);
@@ -1384,19 +1393,64 @@ fn merge_package_configs<'a>(
                 if version.is_skip() && !skip_applies(&version) {
                     continue;
                 }
-                // a skip still names the package the entry it replaces did
-                if let PackageTomlConfig::Options(skip) = &mut version
-                    && skip.skip
-                    && skip.names.is_empty()
-                    && let Some(PackageTomlConfig::Options(lower)) = merged.get(&spec)
-                {
-                    skip.names = lower.names.clone();
+                if let Some(lower) = merged.get(&spec) {
+                    inherit_skip_names(&mut version, lower);
                 }
                 merged.insert(spec, version);
             }
         }
     }
     merged
+}
+
+/// A skip still names the package the entry it replaces did.
+fn inherit_skip_names(skip: &mut PackageTomlConfig, lower: &PackageTomlConfig) {
+    if let PackageTomlConfig::Options(skip) = skip
+        && skip.skip
+        && skip.names.is_empty()
+        && let PackageTomlConfig::Options(lower) = lower
+    {
+        skip.names = lower.names.clone();
+    }
+}
+
+/// The packages `bootstrap packages import` leaves alone when it writes to
+/// `target`: those skipped by `target` or a config below it. A skip in a more
+/// local config only applies there.
+pub fn skipped_packages_for_import(
+    config: &Config,
+    target: &Path,
+    target_packages: &IndexMap<String, PackageTomlConfig>,
+) -> std::collections::HashSet<(String, String)> {
+    skipped_identities_for_target(&config.config_files(), target, target_packages)
+}
+
+fn skipped_identities_for_target(
+    config_files: &ConfigMap,
+    target: &Path,
+    target_packages: &IndexMap<String, PackageTomlConfig>,
+) -> std::collections::HashSet<(String, String)> {
+    let mut packages = match config_files.get_index_of(target) {
+        Some(index) => merge_package_configs(config_files.values().skip(index)),
+        // nothing says where a file that is not loaded ranks: only the global
+        // and system configs are certainly not more local than it
+        None => merge_package_configs(
+            config_files
+                .iter()
+                .filter(|(path, _)| crate::host::is_global_config(path))
+                .map(|(_, cf)| cf),
+        ),
+    };
+    for (key, package) in target_packages {
+        if package.is_skip() && skip_applies(package) {
+            let mut package = package.clone();
+            if let Some(lower) = packages.get(key) {
+                inherit_skip_names(&mut package, lower);
+            }
+            packages.insert(key.clone(), package);
+        }
+    }
+    skipped_package_identities(&packages)
 }
 
 /// Whether a `skip = true` entry's `os` and `env` selectors select this run.
@@ -3643,6 +3697,7 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_minimal_skip_keeps_the_names_of_the_entry_it_replaces() -> Result<()> {
         let (_dir, files) = config_map_from_toml(&[
@@ -3658,6 +3713,37 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
         let packages = package_configs_from_config_files(&files);
         assert!(packages["ssl"].is_skip());
         assert_eq!(packages["ssl"].name_for("apt"), Some("libssl-dev"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_minimal_skip_keeps_the_names_of_an_included_entry() -> Result<()> {
+        let parse = |toml: &str| toml::from_str::<BootstrapTomlConfig>(toml);
+        let mut own = parse("[packages]\nssl = { skip = true }\n")?;
+        own.merge_below(parse(
+            "[packages]\nssl = { names = { apt = \"libssl-dev\" } }\n",
+        )?);
+        assert!(own.packages["ssl"].is_skip());
+        assert_eq!(own.packages["ssl"].name_for("apt"), Some("libssl-dev"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_ignores_skips_more_local_than_an_unloaded_target() -> Result<()> {
+        let (_dir, files) = config_map_from_toml(&[(
+            "project.toml",
+            "[bootstrap.packages]\n\"brew:jq\" = { skip = true }\n",
+        )])?;
+        let target = Path::new("/nonexistent/config.toml");
+        let skipped = skipped_identities_for_target(&files, target, &IndexMap::new());
+        assert!(skipped.is_empty(), "{skipped:?}");
+        // an inapplicable skip in the target takes no part
+        let own: BootstrapTomlConfig =
+            toml::from_str("[packages]\n\"brew:wget\" = { skip = true, os = \"windows\" }\n")?;
+        let own = own.packages.into_iter().collect();
+        assert!(skipped_identities_for_target(&files, target, &own).is_empty());
         Ok(())
     }
 
