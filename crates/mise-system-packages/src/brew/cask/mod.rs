@@ -859,12 +859,14 @@ impl BrewCaskManager {
         flight_targets.receipt_caskroom = Some(caskroom.clone());
         flight_targets.previous_symlinks = previous_flight_symlinks.iter().cloned().collect();
         flight_targets.previous_directories = previous_flight_directories.into_iter().collect();
+        // A failed download must not leave a pending journal behind: that would
+        // make the next apply replace an app that is still installed.
+        prepare_tap_library(&cask, &artifacts, pr).await?;
         write_cask_journal(cask.manager, &journal)?;
         let current_completions = artifacts.completion_target_paths(&cask)?;
         for target in &current_completions {
             ensure_completion_target_replaceable(&cask, &artifacts, target)?;
         }
-        prepare_tap_library(&cask, &artifacts, pr).await?;
         // Match Homebrew's artifact phases: preflight runs before app installation.
         // An appdir-based preflight command therefore sees only a previously installed app.
         execute_flight_steps_recording(

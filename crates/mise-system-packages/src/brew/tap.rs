@@ -849,7 +849,8 @@ pub(super) async fn tap_library(
     tap_name: Option<&(String, String)>,
     pr: Option<&dyn mise_ui::progress_report::SingleReport>,
 ) -> Result<()> {
-    let checkout = tap_checkout(raw_base, commit, pr).await?;
+    // A relative `MISE_CACHE_DIR` would otherwise leave links that dangle.
+    let checkout = std::path::absolute(tap_checkout(raw_base, commit, pr).await?)?;
     let (Some(library), Some(repository)) = (
         tap_library_dir(raw_base, commit),
         raw_base_repository(raw_base),

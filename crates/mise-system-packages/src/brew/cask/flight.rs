@@ -1317,8 +1317,8 @@ pub(super) fn expand_cask_template(
     let prefix = prefix::prefix();
     let mut value = value
         .replace("$HOMEBREW_PREFIX", &prefix.to_string_lossy())
-        .replace("$APPDIR", &appdir.to_string_lossy())
-        .replace("$HOME", &mise_util::dirs::HOME.to_string_lossy())
+        .replace("$APPDIR", &appdir.to_string_lossy());
+    value = replace_home(&value, &mise_util::dirs::HOME.to_string_lossy())
         .replace("{{HOMEBREW_PREFIX}}", &prefix.to_string_lossy())
         .replace("{{staged_path}}", &staged_path.to_string_lossy())
         .replace("{{appdir}}", &appdir.to_string_lossy());
@@ -1332,6 +1332,22 @@ pub(super) fn expand_cask_template(
             .to_string();
     }
     value
+}
+
+/// Replace `$HOME`, leaving longer names such as `$HOMEBREW_LIBRARY` for the
+/// script's shell to expand.
+fn replace_home(value: &str, home: &str) -> String {
+    let mut parts = value.split("$HOME");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        if part.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+            out.push_str("$HOME");
+        } else {
+            out.push_str(home);
+        }
+        out.push_str(part);
+    }
+    out
 }
 
 /// The patterns `{a,b}` groups in `pattern` stand for. A brace that is never

@@ -13157,3 +13157,15 @@ fn run_steps_that_read_homebrew_library_get_the_tap() {
     cask.raw_base = Some(HOMEBREW_CASK_RAW.to_string());
     assert!(step_tap_library(&cask, &reads).is_none());
 }
+
+#[test]
+fn expanding_home_keeps_longer_variable_names() {
+    let home = mise_util::dirs::HOME.to_string_lossy().into_owned();
+    let value = super::flight::expand_cask_template(
+        "$HOME/a $HOMEBREW_LIBRARY/Taps $HOME",
+        Path::new("/staged"),
+        Path::new("/Applications"),
+        None,
+    );
+    assert_eq!(value, format!("{home}/a $HOMEBREW_LIBRARY/Taps {home}"));
+}
