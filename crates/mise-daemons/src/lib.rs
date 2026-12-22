@@ -805,29 +805,32 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
         // broken one of the same name further up, and vice versa.
         let mut reach: IndexMap<String, Result<String, String>> = IndexMap::new();
         for ancestor in daemon.root.ancestors() {
+            // A nearer project's group claims the word, as in `resolve_bare`.
+            let grouped = |name: &String| {
+                daemon
+                    .root
+                    .ancestors()
+                    .take_while(|nearer| *nearer != ancestor)
+                    .any(|nearer| {
+                        group_declarations.contains_key(&(nearer.to_path_buf(), name.clone()))
+                    })
+            };
             for ((root, name), id) in &imported_ids {
-                if root.as_path() == ancestor {
+                if root.as_path() == ancestor && !grouped(name) {
                     reach.entry(name.clone()).or_insert_with(|| Ok(id.clone()));
                 }
             }
             for ((root, name), err) in &failures {
-                if root.as_path() == ancestor {
+                if root.as_path() == ancestor && !grouped(name) {
                     reach
                         .entry(name.clone())
                         .or_insert_with(|| Err(err.clone()));
                 }
             }
             for (root, name, namespace) in &declared {
-                // A nearer project's group claims the word, as in `resolve_bare`.
                 if root.as_path() == ancestor
                     && set.namespaces.get(&daemon.root) != Some(namespace)
-                    && !daemon
-                        .root
-                        .ancestors()
-                        .take_while(|nearer| *nearer != ancestor)
-                        .any(|nearer| {
-                            group_declarations.contains_key(&(nearer.to_path_buf(), name.clone()))
-                        })
+                    && !grouped(name)
                 {
                     reach
                         .entry(name.clone())
@@ -3203,6 +3206,20 @@ mod tests {
         ]);
         let set = load(&config).unwrap();
         assert_eq!(set.daemons["api"].table["depends"][0].as_str(), Some("db"));
+    }
+
+    #[test]
+    fn depends_does_not_reach_past_a_nearer_group_to_an_import() {
+        let config = files(&[
+            (
+                "/mono/sub/mise.toml",
+                "[daemons.api]\nrun = 'exec api'\ndepends = ['db']\n[daemons.cache]\nrun = 'exec cache'\n[daemon_groups]\ndb = ['cache']\n",
+            ),
+            ("/mono/mise.toml", "[daemons.db]\nproject = '/gone'\n"),
+        ]);
+        let set = load(&config).unwrap();
+        assert_eq!(set.daemons["api"].table["depends"][0].as_str(), Some("db"));
+        assert!(set.blocked.is_empty());
     }
 
     #[test]
