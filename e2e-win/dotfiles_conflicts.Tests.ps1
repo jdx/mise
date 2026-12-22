@@ -53,6 +53,8 @@ Describe 'dotfiles-conflicts' {
         mise bootstrap dotfiles apply --force 2>&1 | Out-String | Out-Null
         $LASTEXITCODE | Should -Be 0
         (Get-Content $script:Target -Raw) | Should -Be "managed source"
+        # what was replaced is beside it, not gone
+        (Get-Content "$script:Target.mise-bak" -Raw) | Should -Be "USER FILE"
     }
 }
 
@@ -114,5 +116,6 @@ Describe 'dotfiles-conflicts-symlink-each-copies' {
         mise dot apply --force $script:Target 2>&1 | Out-String | Out-Null
         $LASTEXITCODE | Should -Be 0
         (Get-Content $copy -Raw) | Should -Be 'source-B'
+        (Get-Content "$copy.mise-bak" -Raw) | Should -Be 'source-A'
     }
 }

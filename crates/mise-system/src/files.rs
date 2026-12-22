@@ -5673,7 +5673,9 @@ fn confirmation_lines(req: &FileRequest, rendered: Option<&str>) -> Result<Vec<S
         } else {
             " (edited since mise last wrote it)"
         };
-        return Ok(vec![format!("{}{edited}", describe(req)?)]);
+        let mut lines = vec![format!("{}{edited}", describe(req)?)];
+        lines.extend(repointed_lines(&repointed_links(req)?));
+        return Ok(lines);
     }
     let edited = edited_copy_targets(req)
         .into_iter()
@@ -5963,6 +5965,11 @@ fn execute_layer(
                 n => format!(" ({n} edited since mise last wrote them)"),
             };
             miseprintln!("{}{suffix}{edited}", describe(req)?);
+            if !removes_target(req, rendered.as_deref()) {
+                for line in repointed_lines(&repointed_links(req)?) {
+                    miseprintln!("{line}");
+                }
+            }
             // a source an earlier round writes is not there to compare yet
             let deferred = req.mode.has_source() && !req.source.exists() && !keeps_existing(req);
             if opts.verbose && !conditional && !deferred {
@@ -7203,6 +7210,61 @@ fn describe(req: &FileRequest) -> Result<String> {
     })
 }
 
+/// The links applying `req` would point somewhere else, each with where it
+/// points now, so a plan shows what it lets go of. Re-pointing needs no
+/// `--force`, and the old destination is recorded nowhere else.
+fn repointed_links(req: &FileRequest) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let old_destination = |source: &Path, target: &Path| {
+        if !file::is_symlink_or_junction(target) || link_points_to(source, target) {
+            return None;
+        }
+        let dest = std::fs::read_link(target).ok()?;
+        Some((target.to_path_buf(), dest))
+    };
+    Ok(match req.mode {
+        FileMode::Symlink => old_destination(&req.source, &req.target)
+            .into_iter()
+            .collect(),
+        FileMode::SymlinkEach if req.source.is_dir() => {
+            // a link into the source that apply unfolds into a directory is
+            // not re-pointed, and neither is what is seen through it
+            let folded = folded_source_links(req)?;
+            let unfolds = |path: &Path| folded.iter().any(|(link, _)| path.starts_with(link));
+            // a directory link the user made where a directory belongs
+            let dirs = needed_dirs(req)?
+                .into_iter()
+                .filter(|dir| !unfolds(dir) && blocking_dir_link(req, dir))
+                .filter_map(|dir| {
+                    let dest = std::fs::read_link(&dir).ok()?;
+                    Some((dir, dest))
+                })
+                .collect::<Vec<_>>();
+            let beneath_dirs = |path: &Path| dirs.iter().any(|(dir, _)| path.starts_with(dir));
+            let links = walk_source_files(req)?
+                .into_iter()
+                .filter(|(_, target)| !unfolds(target) && !beneath_dirs(target))
+                .filter_map(|(source, target)| old_destination(&source, &target))
+                .collect::<Vec<_>>();
+            dirs.into_iter().chain(links).collect()
+        }
+        _ => vec![],
+    })
+}
+
+/// [`repointed_links`] as the lines a plan lists under an entry.
+fn repointed_lines(links: &[(PathBuf, PathBuf)]) -> Vec<String> {
+    links
+        .iter()
+        .map(|(link, dest)| {
+            format!(
+                "  {} currently links to {}",
+                link.display_user(),
+                dest.display_user()
+            )
+        })
+        .collect()
+}
+
 fn describe_applied(req: &FileRequest) -> Result<String> {
     let src = req.source.display_user();
     let tgt = req.target.display_user();
@@ -8001,7 +8063,11 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
             "files: rm {} (template rendered empty)",
             req.target.display_user()
         );
-        if remove_existing(&req.target)? {
+        // what mise cannot show it wrote is only removed under `--force`, and is kept
+        let users = matches!(empty_render_target(req)?, EmptyRenderTarget::Conflict(_));
+        if (users && crate::apply_backup::move_aside(&req.target)?.is_some())
+            || remove_existing(&req.target)?
+        {
             written.push(req.target.clone());
         }
         // The record keeps what mise last wrote, so a file brought back by
@@ -8047,6 +8113,7 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
     }
     match req.mode {
         FileMode::Symlink => {
+            move_aside_recorded(&req.target, written)?;
             replace_recorded(&req.target, written, || {
                 link_path(
                     &req.source,
@@ -8091,7 +8158,7 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
             dirs.sort_by_key(|dir| dir.components().count());
             for dir in dirs {
                 if (dir.exists() && !dir.is_dir() || blocking_dir_link(req, &dir))
-                    && remove_existing(&dir)?
+                    && (crate::apply_backup::move_aside(&dir)?.is_some() || remove_existing(&dir)?)
                 {
                     written.push(dir);
                 }
@@ -8106,6 +8173,7 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
                 if let Some(parent) = target.parent() {
                     file::create_dir_all(parent)?;
                 }
+                move_aside_recorded(&target, written)?;
                 replace_recorded(&target, written, || {
                     link_path(
                         &source,
@@ -8126,8 +8194,11 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
                 // additive: overwrite matching files, leave files mise
                 // doesn't manage in place — only a type mismatch (vetted
                 // as a conflict) removes the target
-                if req.target.exists() && !req.target.is_dir() && remove_existing(&req.target)? {
-                    written.push(req.target.clone());
+                if req.target.exists() && !req.target.is_dir() {
+                    move_aside_recorded(&req.target, written)?;
+                    if remove_existing(&req.target)? {
+                        written.push(req.target.clone());
+                    }
                 }
                 // even an empty source dir must produce the target dir,
                 // or the entry would never converge
@@ -8180,6 +8251,7 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
                     }
                 }
             } else {
+                move_aside_directory(&req.target, written)?;
                 replace_recorded(&req.target, written, || write_target(req, rendered))?;
                 save_copy_state(req);
                 // the copy took the source's permissions; an explicit
@@ -8191,6 +8263,7 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
             }
         }
         FileMode::Template => {
+            move_aside_directory(&req.target, written)?;
             replace_recorded(&req.target, written, || write_target(req, rendered))?;
             let rendered = rendered.expect("rendered template content");
             #[cfg(unix)]
@@ -8205,11 +8278,13 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
         FileMode::Track => unreachable!("tracked files are never written"),
         FileMode::Absent => unreachable!("absent targets are removed above"),
         FileMode::Content => {
+            move_aside_directory(&req.target, written)?;
             replace_recorded(&req.target, written, || write_target(req, rendered))?;
             #[cfg(unix)]
             set_mode(&req.target, req.permissions.unwrap_or(0o600))?;
         }
         FileMode::Fnox => {
+            move_aside_directory(&req.target, written)?;
             replace_recorded(&req.target, written, || write_target(req, rendered))?;
             #[cfg(unix)]
             if let Some(permissions) = req.permissions {
@@ -8232,6 +8307,24 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
         }
     }
     record_created_dirs(req, &created_dirs);
+    Ok(())
+}
+
+/// Move the real file or directory at `target`, which a link is about to
+/// replace, to a backup beside it (see [`crate::apply_backup`]).
+fn move_aside_recorded(target: &Path, written: &mut Vec<PathBuf>) -> Result<()> {
+    if crate::apply_backup::move_aside(target)?.is_some() {
+        written.push(target.to_path_buf());
+    }
+    Ok(())
+}
+
+/// [`move_aside_recorded`] for an entry that writes a file: overwriting a file
+/// is what it is for, so only a directory in the way is kept.
+fn move_aside_directory(target: &Path, written: &mut Vec<PathBuf>) -> Result<()> {
+    if target.is_dir() && !file::is_symlink_or_junction(target) {
+        move_aside_recorded(target, written)?;
+    }
     Ok(())
 }
 
@@ -10101,6 +10194,42 @@ source = "oldrc""#,
 
     fn symlink_req(source: &Path, target: &Path) -> FileRequest {
         link_req(source, target, FileMode::Symlink)
+    }
+
+    #[test]
+    fn apply_one_keeps_what_it_replaces_and_names_repointed_links() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        file::create_dir_all(&source)?;
+        file::write(source.join("conf"), "managed")?;
+
+        // a directory in the way of a file is kept whole
+        let target = dir.path().join("settings");
+        file::create_dir_all(&target)?;
+        file::write(target.join("mine"), "mine")?;
+        let req = link_req(&source.join("conf"), &target, FileMode::Copy);
+        apply_one(&req, None, &mut vec![])?;
+        assert_eq!(file::read_to_string(&target)?, "managed");
+        let backup = dir.path().join("settings.mise-bak");
+        assert_eq!(file::read_to_string(backup.join("mine"))?, "mine");
+
+        // overwriting a file is what copy mode is for
+        file::write(&target, "edited")?;
+        apply_one(&req, None, &mut vec![])?;
+        assert!(!dir.path().join("settings.mise-bak.1").exists());
+
+        // a link says where it pointed only when apply would move it
+        let link = dir.path().join("linked");
+        let req = symlink_req(&source, &link);
+        assert_eq!(repointed_links(&req)?, vec![]);
+        let elsewhere = dir.path().join("elsewhere");
+        file::create_dir_all(&elsewhere)?;
+        link_path(&elsewhere, &link, false, WindowsLink::TryLink)?;
+        assert_eq!(repointed_links(&req)?.len(), 1);
+        apply_one(&req, None, &mut vec![])?;
+        assert_eq!(repointed_links(&req)?, vec![]);
+        assert!(!dir.path().join("linked.mise-bak").exists());
+        Ok(())
     }
 
     #[test]

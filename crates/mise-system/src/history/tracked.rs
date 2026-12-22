@@ -836,6 +836,9 @@ impl TrackedSet {
         if inside_cache_directory(owner, path) {
             return Some(DropReason::CacheDirectory);
         }
+        if is_apply_backup(owner, path) {
+            return Some(DropReason::ApplyBackup);
+        }
         let judged = path != owner.path || kind == Kind::File;
         if judged && exclude.is_match(path, &owner.path) {
             return Some(DropReason::GlobalExclude);
@@ -1188,6 +1191,14 @@ fn walk_entry(
             continue;
         }
         let file_type = candidate.file_type();
+        // What `apply --force` set aside is not selected by any list. Its
+        // name is no longer the one a credential or `exclude` rule knows.
+        if is_apply_backup(entry, path) {
+            if file_type.is_dir() {
+                walker.skip_current_dir();
+            }
+            continue;
+        }
         // **A repository inside a tracked directory is structure, not
         // selection.** Asked of every directory before any exclude,
         // include or re-include rule, because no rule in a selection
@@ -2356,6 +2367,7 @@ impl ExclusionReasons<'_> {
 enum DropReason {
     NestedRepository,
     CacheDirectory,
+    ApplyBackup,
     GlobalExclude,
     EntryExclude,
     NotIncluded,
@@ -2366,11 +2378,26 @@ impl DropReason {
         match self {
             Self::NestedRepository => "inside a nested repository",
             Self::CacheDirectory => CACHE_DIRECTORY_REASON,
+            Self::ApplyBackup => "a backup made by `mise dot apply --force`",
             Self::GlobalExclude => "excluded by [history] exclude",
             Self::EntryExclude => "excluded by the entry's exclude list",
             Self::NotIncluded => "not selected by the entry's include list",
         }
     }
+}
+
+/// Whether `path` is, or lies in, a backup below `owner`'s root that
+/// `mise dot apply --force` made. A backup tracked by its own name is the
+/// user's choice and is not one.
+fn is_apply_backup(owner: &TrackedEntry, path: &Path) -> bool {
+    path.strip_prefix(&owner.path).is_ok_and(|rel| {
+        rel.components().any(|component| {
+            component
+                .as_os_str()
+                .to_str()
+                .is_some_and(crate::apply_backup::is_backup_name)
+        })
+    })
 }
 
 fn kind_of(path: &Path) -> Kind {
@@ -3977,6 +4004,36 @@ mod tests {
         let selected = root.join("nested/keep");
         assert!(!set.excluded_by_lists(&exclude, &selected, Asked::Exactly));
         assert!(!set.excluded_by_lists(&exclude, &selected, Asked::Possibly));
+    }
+
+    /// A backup's name is not the one `exclude` or the credential guard
+    /// knows, so it is left out whatever the lists say.
+    #[test]
+    fn a_backup_apply_made_is_not_captured() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("app");
+        std::fs::create_dir_all(root.join("conf.mise-bak.1")).unwrap();
+        for file in [
+            "server.key.mise-bak",
+            "conf.mise-bak.1/value",
+            "server.conf",
+        ] {
+            std::fs::write(root.join(file), "content").unwrap();
+        }
+        let mut set = TrackedSet::default();
+        set.push(entry(&root));
+
+        let files = set.walk().unwrap().files;
+
+        assert_eq!(
+            files.keys().collect::<Vec<_>>(),
+            vec![&root.join("server.conf")]
+        );
+        assert!(!set.would_retain(&root.join("server.key.mise-bak")).unwrap());
+        // tracked by its own name, it is the user's choice
+        let mut set = TrackedSet::default();
+        set.push(entry(&root.join("conf.mise-bak.1")));
+        assert_eq!(set.walk().unwrap().files.len(), 1);
     }
 
     fn entry(path: &Path) -> TrackedEntry {

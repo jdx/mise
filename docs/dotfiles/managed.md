@@ -171,11 +171,19 @@ does, after asking (`--yes` skips the question).
 
 A `symlink` or `symlink-each` entry never replaces a real file or directory
 where a link should go, or a directory where a file should go. Apply stops
-and lists the conflicting paths; `mise dot apply --force` replaces them. A
-real file needs `--force` even when its contents and permissions match the
-source. To keep the file's content instead, [adopt it](#capturing-changes)
-with `mise dot add`. An existing symlink that points elsewhere is repointed
-without `--force`.
+and lists the conflicting paths; `mise dot apply --force` replaces them,
+after [keeping the old ones](#backups). A real file needs `--force` even when
+its contents and permissions match the source. To keep the file's content
+instead, [adopt it](#capturing-changes) with `mise dot add`.
+
+An existing symlink that points elsewhere is repointed without `--force`. The
+`--dry-run` output and the confirmation list show where it points now, which
+may be a directory outside `dotfiles.root` that another tool manages:
+
+```text
+ln -sf ~/.dotfiles/zshrc ~/.zshrc
+  ~/.zshrc currently links to ~/other-dotfiles/zshrc
+```
 
 A `copy`, `template`, or inline `content` entry overwrites the target's
 content without `--force`, and replaces a symlink at the target with a file.
@@ -199,6 +207,33 @@ pass `--yes` to replace the content. Copies that already match the source, and
 tracked files, apply without asking.
 
 [Edit entries](/dotfiles/edits.html#conflicts) apply without `--force`.
+
+### Backups {#backups}
+
+Before `--force` (or `--force-dotfiles`) replaces a real file or directory
+with a link, a directory with a file, or a file with a directory, it moves the
+old one to `<target>.mise-bak` beside it. It does the same before it removes a
+file of yours because a `remove_empty` template renders empty. An earlier backup
+is never overwritten: the next one is `<target>.mise-bak.1`, then
+`.mise-bak.2`. The backup is the original itself, renamed, so it keeps its
+permissions. If it cannot be moved, apply stops and leaves it where it is. A
+directory mise created stays while a backup is in it.
+
+To put one back, first remove the entry from `[dotfiles]` so a later apply does
+not replace it again, then:
+
+```sh
+rm ~/.zshrc # the link mise made
+mv ~/.zshrc.mise-bak ~/.zshrc
+```
+
+mise never deletes backups, so remove the ones you no longer need.
+[History](/dotfiles/history.html) does not save them, even inside a tracked
+directory.
+
+A file that a `copy`, `template`, or inline `content` entry overwrites is not
+backed up, and neither is anything `mise dot unapply --force` or
+`--prune --force` removes.
 
 ## Create a file only if it is missing {#create-if-missing}
 
@@ -875,9 +910,9 @@ and a copy does not follow its source. Once the source changes, the copy is a
 regular file where a link belongs, and `mise dot apply` refuses to overwrite
 it without `--force`, as it does any file in the way of a link: you or an
 application may have edited the copy. Refresh the copies of one entry with
-`mise dot apply --force <target>`, use `mode = "copy"` for files that apply
-should always overwrite, or turn on `dotfiles.windows_symlinks` (below) so the
-targets follow the source. `mise dot status` accepts either form on disk.
+`mise dot apply --force <target>` (the old copies are [kept](#backups)), use
+`mode = "copy"` for files that apply should always overwrite, or turn on
+`dotfiles.windows_symlinks` (below) so the targets follow the source. `mise dot status` accepts either form on disk.
 `relative` and `permissions` are ignored on Windows.
 
 Set [`dotfiles.windows_symlinks`](/configuration/settings.html#dotfiles.windows_symlinks)

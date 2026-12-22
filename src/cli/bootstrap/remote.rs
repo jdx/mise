@@ -117,7 +117,7 @@ pub(super) struct BootstrapRemote {
     #[usage(long, conflicts = "max_failures")]
     fail_fast: bool,
 
-    /// Overwrite files on each target that conflict with whole-file dotfile entries
+    /// Replace files on each target that conflict with whole-file dotfile entries, keeping backups
     #[usage(long)]
     force_dotfiles: bool,
 

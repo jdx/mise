@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+
+# `apply --force` moves what it replaces aside instead of deleting it, and a
+# plan names the destination of a link it would re-point.
+
+DOTS="$HOME/.dotfiles"
+mkdir -p "$DOTS/each" "$DOTS/nvim" "$HOME/elsewhere" "$HOME/.config/each"
+echo "managed" >"$DOTS/zshrc"
+echo "init" >"$DOTS/nvim/init.lua"
+echo "alpha" >"$DOTS/each/a.conf"
+echo "beta" >"$DOTS/each/b.conf"
+
+cat <<EOF2 >mise.toml
+[dotfiles]
+"~/.zshrc" = { source = "$DOTS/zshrc", mode = "symlink" }
+"~/.config/nvim" = { source = "$DOTS/nvim", mode = "symlink" }
+"~/.config/each" = { source = "$DOTS/each", mode = "symlink-each" }
+EOF2
+
+echo "mine" >"$HOME/.zshrc"
+chmod 600 "$HOME/.zshrc"
+mkdir "$HOME/.config/nvim"
+echo "my init" >"$HOME/.config/nvim/init.lua"
+echo "my alpha" >"$HOME/.config/each/a.conf"
+echo "other" >"$HOME/elsewhere/b.conf"
+ln -s "$HOME/elsewhere/b.conf" "$HOME/.config/each/b.conf"
+# an earlier backup stays as it is
+echo "older" >"$HOME/.zshrc.mise-bak"
+
+assert_fail "mise dot apply --yes" "refusing to overwrite"
+assert "cat ~/.zshrc" "mine"
+
+# the plan shows where a link points before it is re-pointed
+assert_contains "mise dot apply --force --dry-run" "~/.config/each/b.conf currently links to ~/elsewhere/b.conf"
+assert "cat ~/.zshrc" "mine"
+
+assert_succeed "mise dot apply --force --yes"
+assert "cat ~/.zshrc" "managed"
+assert "cat ~/.zshrc.mise-bak" "older"
+assert "cat ~/.zshrc.mise-bak.1" "mine"
+assert "ls -l ~/.zshrc.mise-bak.1 | cut -c1-10" "-rw-------"
+assert "cat ~/.config/nvim.mise-bak/init.lua" "my init"
+assert "cat ~/.config/nvim/init.lua" "init"
+assert "cat ~/.config/each/a.conf.mise-bak" "my alpha"
+assert "cat ~/.config/each/a.conf" "alpha"
+# a link holds no content, so there is nothing to keep
+assert_fail "ls ~/.config/each/b.conf.mise-bak"
+assert "cat ~/elsewhere/b.conf" "other"
+
+# a link elsewhere is re-pointed without --force, and says from where
+ln -sfn "$HOME/elsewhere/b.conf" "$HOME/.zshrc"
+assert_contains "mise dot apply --dry-run" "~/.zshrc currently links to ~/elsewhere/b.conf"
+assert_succeed "mise dot apply --yes"
+assert "cat ~/.zshrc" "managed"
+
+# a backup that cannot be made keeps the original
+if [ "$(id -u)" != 0 ]; then
+  mkdir "$HOME/locked"
+  echo "mine" >"$HOME/locked/zshrc"
+  cat <<EOF2 >mise.toml
+[dotfiles]
+"~/locked/zshrc" = { source = "$DOTS/zshrc", mode = "symlink" }
+EOF2
+  chmod 500 "$HOME/locked"
+  assert_fail "mise dot apply --force --yes" "cannot back up"
+  chmod 700 "$HOME/locked"
+  assert "cat ~/locked/zshrc" "mine"
+fi
