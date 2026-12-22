@@ -208,6 +208,11 @@ Here `kubectl`, `uv`, and `uvx` complete, because `registry/kubectl.toml` and
 `registry/uv.toml` each have a `completions` table. The
 [registry guide](/contributing/registry.html#completions) describes the key.
 
+Without `experimental`, `mise completion SHELL --tool COMMAND` says that the
+registry's completion needs it. `--install` still installs the file, and warns
+when it can tell that there is no script to load for the active version. It does
+not run the tool to find out.
+
 The registry gives the command line that the tool's latest release takes. An
 older version may not have that command, or not for your shell. mise then has
 no script for it, and when you press Tab the completion the command had in

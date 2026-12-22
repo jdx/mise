@@ -40,7 +40,10 @@ assert_contains "mise -C registry-default hook-env -s bash --force" "__mise_comp
 assert "mise -C registry-default completion bash --tool kubectl" "complete -W 'completion-bash' kubectl"
 # Like the table, the registry's completions are experimental.
 assert_not_contains "MISE_EXPERIMENTAL=0 mise -C registry-default hook-env -s bash --force 2>&1" "__mise_complete_kubectl"
-assert_fail "MISE_EXPERIMENTAL=0 mise -C registry-default completion bash --tool kubectl" "mise does not know the bash completion"
+assert_fail "MISE_EXPERIMENTAL=0 mise -C registry-default completion bash --tool kubectl" "completions for kubectl from mise's registry are experimental"
+# --install keeps the stub, and says why it has nothing to load.
+assert_contains "MISE_EXPERIMENTAL=0 mise -C registry-default completion bash --tool kubectl --install --force 2>&1" "from mise's registry are experimental"
+assert_not_contains "mise -C registry-default completion bash --tool kubectl --install --force 2>&1" "will not complete yet"
 # The registry's entry is for its own tool. Where another tool provides the
 # command, there is no script to print for it, so no loader either.
 mkdir -p registry-shadowed impostor-1.0.0/bin
@@ -408,3 +411,8 @@ PWSH
   assert_contains 'cat pwsh-fallback.out' 'first:original'
   assert_contains 'cat pwsh-fallback.out' 'second:original'
 fi
+
+# --install only writes a file: the tool that prints the script is not run.
+rm -f calls
+assert_not_contains "mise -C probe-broken completion bash --tool probe --install --force 2>&1" "will not complete yet"
+assert_fail "test -e calls"
