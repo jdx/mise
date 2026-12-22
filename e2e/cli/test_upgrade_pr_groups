@@ -874,11 +874,16 @@ git push -q -f "$REMOTE" HEAD:main
 out=$(AUTOMERGE_RUN=0 mise upgrade --pr --group rebar 2>&1)
 assert_contains "echo '$out'" "stays open"
 assert "grep -c enablePullRequestAutoMerge \"$API_LOG\"" "$enabled"
-AUTOMERGE_RUN=7 mise upgrade --pr --group rebar >/dev/null
+AUTOMERGE_RUN=7 mise upgrade --pr --group rebar >../rebar.out 2>&1
 assert "grep -c enablePullRequestAutoMerge \"$API_LOG\"" "$((enabled + 1))"
 
 # [upgrade_prs] automerge = true is the default of every group, and a group's
 # own automerge = false leaves its pull request for review.
+# Someone turns auto-merge off first, since mise asks for it only on a pull
+# request that doesn't have it.
+rebar_pull=$(grep -o 'updating pull request #[0-9]*' ../rebar.out | grep -o '[0-9]*$')
+curl -fsS -H "Authorization: Bearer test-token" "http://127.0.0.1:$HTTP_PORT/api/graphql" \
+  -d "{\"query\": \"disablePullRequestAutoMerge\", \"variables\": {\"id\": \"PR_$rebar_pull\"}}" >/dev/null
 cat >mise.toml <<'TOML'
 [deps.rebar.upgrade]
 files = ["rebar.lock"]
