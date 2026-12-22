@@ -276,13 +276,16 @@ pub(super) fn dependency<'a>(
 /// a dependency led to. `recorded` returns the receipt's names for a formula
 /// whose current keg is installed.
 ///
-/// Only declared dependencies between core formulae are dropped. Receipts mise
-/// wrote do not list `uses_from_macos` dependencies, and a tap formula can name
-/// a dependency in ways a receipt does not.
+/// Only declared dependencies between core formulae are dropped: a tap formula
+/// can name a dependency in ways a receipt does not. A dependency `present`
+/// reports as installed stays too. Receipts mise wrote do not list
+/// `uses_from_macos` dependencies, so on Linux an old keg can link one that its
+/// formula has since moved to `dependencies`.
 fn without_unrecorded_dependencies(
     formulae: Vec<ResolvedFormula>,
     host_tag: &str,
     recorded: impl Fn(&Formula) -> Option<HashSet<String>>,
+    present: impl Fn(&Formula) -> bool,
 ) -> Vec<ResolvedFormula> {
     let by_identity: HashMap<String, &ResolvedFormula> = formulae
         .iter()
@@ -309,7 +312,9 @@ fn without_unrecorded_dependencies(
                 let unrecorded = names.as_ref().is_some_and(|names| {
                     declared.contains(name)
                         && by_identity.get(dependency).is_some_and(|dep| {
-                            is_core(&dep.formula) && !dep.formula.names().any(|n| names.contains(n))
+                            is_core(&dep.formula)
+                                && !dep.formula.names().any(|n| names.contains(n))
+                                && !present(&dep.formula)
                         })
                 });
                 if !unrecorded {
@@ -855,7 +860,7 @@ async fn resolve_closure(
         .map(FormulaKey::display_name)
         .collect();
     unplanned.retain(|(name, _)| reported.contains(name));
-    let formulae = without_unrecorded_dependencies(sorted, &host_tag, |formula| {
+    let recorded = |formula: &Formula| {
         let pkg_version = formula.pkg_version().ok()?;
         if !super::pour::keg_installed(&formula.name, &pkg_version)
             || !super::pour::built_with(&formula.name, &formula.selected_options)
@@ -864,7 +869,9 @@ async fn resolve_closure(
         }
         let keg = super::pour::keg_path(&formula.name, &pkg_version);
         super::maintenance::receipt_dependency_names(&mise_util::file::desymlink_path(&keg))
-    });
+    };
+    let present = |formula: &Formula| !super::pour::installed_versions(&formula.name).is_empty();
+    let formulae = without_unrecorded_dependencies(sorted, &host_tag, recorded, present);
     Ok(Closure {
         formulae,
         unplanned,
@@ -1374,13 +1381,29 @@ mod tests {
             names(without_unrecorded_dependencies(
                 closure(),
                 &tag,
-                poured_without_libpsl
+                poured_without_libpsl,
+                |_| false
             )),
             ["zstd", "curl"]
         );
         // a keg with no receipt, or none installed yet, needs what the formula lists
         assert_eq!(
-            names(without_unrecorded_dependencies(closure(), &tag, |_| None)),
+            names(without_unrecorded_dependencies(
+                closure(),
+                &tag,
+                |_| None,
+                |_| false
+            )),
+            ["libidn2", "libpsl", "zstd", "curl"]
+        );
+        // an installed dependency stays, whatever an old receipt left out
+        assert_eq!(
+            names(without_unrecorded_dependencies(
+                closure(),
+                &tag,
+                poured_without_libpsl,
+                |f| f.name == "libpsl"
+            )),
             ["libidn2", "libpsl", "zstd", "curl"]
         );
         // a dependency requested by itself stays
@@ -1390,7 +1413,8 @@ mod tests {
             names(without_unrecorded_dependencies(
                 requested,
                 &tag,
-                poured_without_libpsl
+                poured_without_libpsl,
+                |_| false
             )),
             ["libidn2", "libpsl", "zstd", "curl"]
         );
