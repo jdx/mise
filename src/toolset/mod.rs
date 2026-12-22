@@ -1811,6 +1811,19 @@ pub fn keep_pythons_of_kept(
     Ok(())
 }
 
+/// The install paths among `candidates` that the environment `env` runs on.
+pub fn pythons_run_by<'a>(
+    env: &ToolVersion,
+    candidates: impl IntoIterator<Item = &'a ToolVersion>,
+) -> Result<Vec<PathBuf>> {
+    let pythons = EnvPythons::of([env.install_path()])?;
+    Ok(candidates
+        .into_iter()
+        .filter(|tv| pythons.env_running_on(&needed_key(tv), tv).is_some())
+        .map(|tv| tv.install_path())
+        .collect())
+}
+
 /// The mise Pythons that a set of `pipx:`/`pypi:` environments run on.
 struct EnvPythons {
     /// The ones their receipts name.
