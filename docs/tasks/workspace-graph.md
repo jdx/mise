@@ -506,8 +506,9 @@ mise run //apps/web:build
 mise //...:test
 ```
 
-The task runs `<package manager> run <script> --` in the package directory and
-passes task arguments through. mise picks the package manager from
+The task runs `<package manager> run <script>` in the package directory and
+passes task arguments through. npm gets a `--` after the script name, which it
+needs to pass flags to the script. mise picks the package manager from
 `pnpm-workspace.yaml`, then the root `packageManager` field, then the lockfile
 (`bun.lock` or `bun.lockb`, `pnpm-lock.yaml`, `yarn.lock`, `package-lock.json`
 or `npm-shrinkwrap.json`), and falls back to npm. The package manager must be on

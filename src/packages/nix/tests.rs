@@ -238,10 +238,12 @@ fn signed_cache(group: &NixGroup) -> Result<(Client, BTreeMap<String, Vec<u8>>)>
     Ok((client, cache))
 }
 
+// Store paths are relocated in place, so the prefix must be no longer than the
+// path it replaces. The default macOS TMPDIR under /var/folders is too long.
 fn private_directory() -> Result<tempfile::TempDir> {
     Ok(tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()?)
+        .tempdir_in("/tmp")?)
 }
 
 fn allow_cleanup(parent: &Path) -> Result<()> {
