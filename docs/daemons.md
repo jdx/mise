@@ -187,10 +187,20 @@ run = "exec echo {{ vars.greeting | quote }} {{ env.AUDIENCE | quote }}"
 | `project`, `name`      | reference                       | Another project's directory, and the daemon's name there. See [Use a daemon from another project](/daemons/sharing.html#use-a-daemon-from-another-project).                                                                                      |
 | `provider`, `resource` | provider                        | A shared server, and the database or account to use on it. See [Shared server providers](/daemons/sharing.html#shared-server-providers).                                                                                                         |
 
+A daemon's `depends` can name a daemon that a parent config declares, such as
+one in a monorepo's root:
+
+```toml
+# in a subproject, where the root declares [daemons.postgres]
+[daemons.api]
+run = "npm start"
+depends = ["postgres"]
+```
+
 Any other key, such as `ready_port`, `ready_cmd`, `depends`, `auto`,
 [`hooks`](#hooks), or `boot_start`, is passed to pitchfork. mise adjusts two of them: it rewrites a
 `depends` entry that names a [`project` reference](/daemons/sharing.html#use-a-daemon-from-another-project)
-to the referenced daemon's full ID, and it runs `ready_cmd` and `health_cmd`
+or a daemon inherited from a parent config to that daemon's full ID, and it runs `ready_cmd` and `health_cmd`
 through `mise x`, so they see the project's tools and `[env]`, unless the
 daemon sets `mise = false`. Either can also be an argument array, which
 pitchfork 2.30.0 and later runs without a shell. See
