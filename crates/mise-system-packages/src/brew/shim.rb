@@ -959,17 +959,14 @@ module Language
   # not provided, so a call to one names it in the error.
   module Node
     # Homebrew puts its own npm ahead of one the user installed globally, and
-    # always takes `node`'s. A formula that depends only on a `node@N` gets that
-    # one's here, so an unrelated `node` in the prefix cannot take over.
+    # always takes `node`'s. mise names the keg of the formula's own Node
+    # dependency instead, so an unrelated `node` in the prefix cannot take over
+    # from a `node@N`.
     def self.setup_npm_environment
       return if @env_set
 
       @env_set = true
-      formula = Formula.instance_variable_get(:@formula_subclass)
-      declared = (formula&.declared_dependency_names || [])
-        .map { |name| name.split("/").last }
-        .grep(/\Anode(@\d+)?\z/)
-      node = declared.include?("node") ? "node" : declared.first || "node"
+      node = ENV.fetch("MISE_BREW_NODE", "node")
       ENV.prepend_path "PATH", DependencyFormula.new(node).opt_libexec + "bin"
     end
 

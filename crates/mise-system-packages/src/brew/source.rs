@@ -616,6 +616,12 @@ fn build_env(
                     .to_string(),
             ),
             ("MISE_BREW_MAKE_JOBS", jobs.to_string()),
+            (
+                "MISE_BREW_NODE",
+                super::resolve::node_keg(&by_name, rf, &rf_tag)
+                    .unwrap_or("node")
+                    .to_string(),
+            ),
             ("MISE_BREW_OPTIONS", rf.formula.selected_options.join(" ")),
             ("PATH", path.join(":")),
             ("MAKEFLAGS", format!("-j{jobs}")),
@@ -1092,7 +1098,7 @@ end
     }
 
     /// `require "language/node"` loads, `setup_npm_environment` puts the
-    /// declared node keg's npm on PATH once, and a helper mise lacks is named.
+    /// named node keg's npm on PATH once, and a helper mise lacks is named.
     #[tokio::test]
     #[cfg(unix)]
     async fn shim_supports_requiring_language_node() -> Result<()> {
@@ -1111,8 +1117,6 @@ end
             r#"require "language/node"
 
 class Example < Formula
-  depends_on "node@24" => :build
-
   def install
     2.times { Language::Node.setup_npm_environment }
     (share/"path").write(ENV["PATH"])
@@ -1133,6 +1137,7 @@ end
             .env("MISE_BREW_PKG_VERSION", "1.0.0")
             .env("MISE_BREW_BUILDPATH", &buildpath)
             .env("MISE_BREW_CACHE", tmp.path().join("cache"))
+            .env("MISE_BREW_NODE", "node@24")
             .output()?;
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{stderr}");
