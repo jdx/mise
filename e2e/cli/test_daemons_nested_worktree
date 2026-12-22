@@ -133,3 +133,15 @@ git -C "$main_root" worktree add -q apps/wt
 cd "$main_root/apps/wt" || exit 1
 assert_contains "mise run apps" "port=25000"
 assert_contains "mise run apps" "This is Dummy"
+
+# The worktree's own task keeps its own daemons wherever it runs.
+cat >mise.local.toml <<TOML
+[daemons.mine]
+run = "sleep 30"
+[tasks.elsewhere]
+dir = "$main_root/.claude/worktrees/old"
+daemons = ["mine"]
+run = "true"
+TOML
+mise trust -q mise.local.toml
+assert_succeed "mise run elsewhere"

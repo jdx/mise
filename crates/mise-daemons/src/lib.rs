@@ -901,9 +901,8 @@ fn load_from(files: &ConfigMap, available: &ConfigMap, dir: Option<&Path>) -> Re
     // take every daemon instead.
     set.groups.retain_mut(|group| {
         let declared = group.daemons.len();
-        group
-            .daemons
-            .retain(|name| !skipped.contains(&(group.root.clone(), name.clone())));
+        // By name, since a nearer config than the group's may have won.
+        group.daemons.retain(|name| !private.contains(name));
         group.name == "default" || !group.daemons.is_empty() || declared == 0
     });
     set.skipped = skipped;
@@ -4479,6 +4478,18 @@ three = ["two", "c"]
         let set = load_for_dir(&config, &nested).unwrap();
         assert!(set.skipped.is_empty());
         assert_eq!(set.group("default").unwrap().daemons, ["db"]);
+
+        // A group above the config that won loses the daemon too.
+        let apps = primary.join("apps").join("mise.toml");
+        let config = files(&[
+            (apps.to_str().unwrap(), "[daemons.db]\nrun = 'apps'\n"),
+            (
+                main.to_str().unwrap(),
+                "[daemons.db]\nrun = 'db'\n[daemon_groups]\ndata = ['db']\n",
+            ),
+        ]);
+        let set = load_for_dir(&config, &nested).unwrap();
+        assert!(set.groups.is_empty());
     }
 
     #[test]

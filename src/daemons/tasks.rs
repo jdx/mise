@@ -37,7 +37,10 @@ pub(crate) async fn left_out_for(
         return Ok(None);
     };
     let skipped = &config.daemons()?.skipped;
-    if !skipped.iter().any(|(left, _)| root.starts_with(left)) {
+    // The worktree is inside the main checkout, so its own tasks are under that root too.
+    if !skipped.iter().any(|(left, _)| root.starts_with(left))
+        || mise_util::git::in_linked_worktree(&root)
+    {
         return Ok(None);
     }
     Ok(task.dir(config).await?.map(|dir| (root, dir)))
