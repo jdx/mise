@@ -101,3 +101,26 @@ jobs:
           REBASE: ${{ github.event.pull_request.number }}
           GROUP: ${{ inputs.group }}
           SCHEDULE: ${{ github.event.schedule }}
+      # Merge the upgrade pull requests once their required checks pass, as the
+      # earlier update policy did. Breaking updates, new Node.js majors and the
+      # perf runner image wait for a review. Turning a pull request into a draft
+      # holds it. This runs even when a group above failed.
+      - name: Turn on auto-merge
+        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
+        shell: bash
+        run: |
+          gh pr list --app jdx-aube-lock --state open --limit 100 \
+            --json number,headRefName,isDraft,autoMergeRequest,files --jq '
+              .[]
+              | select(.headRefName | startswith("mise/upgrade-"))
+              | select((.headRefName | contains("--")) or (.headRefName | endswith("node-major")) | not)
+              | select(.isDraft or .autoMergeRequest != null | not)
+              | select(all(.files[].path; startswith(".github/workflows/perf") | not))
+              | .number' |
+            while read -r number; do
+              gh pr merge "$number" --auto --squash ||
+                echo "::warning::could not turn on auto-merge for #$number"
+            done
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
