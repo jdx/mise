@@ -21,7 +21,7 @@ use eyre::Result;
 
 use super::catalog::{
     Catalog, drop_receipt, forget_receipt, has_receipt, read_receipt, receipt_hidden,
-    remove_receipt, void_receipt, write_receipt,
+    remove_receipt, requested_as, void_receipt, write_receipt,
 };
 use super::identity::{Digest, InstallIdentity, Mode};
 use super::record::{IdentityRecord, RECEIPT_FILE, Receipt};
@@ -969,10 +969,7 @@ fn belongs_to(ba: &crate::args::BackendArg, record: &IdentityRecord, dir: &Path)
     if link_target(&ba.installs_path().join(&name)).is_some_and(|linked| same_path(&linked, dir)) {
         return true;
     }
-    if read_receipt(dir)
-        .and_then(|receipt| receipt.requested_as)
-        .is_some_and(|short| short == ba.short)
-    {
+    if requested_as(dir).is_some_and(|short| short == ba.short) {
         return true;
     }
     let Ok(request) = ToolRequest::new(
@@ -1093,6 +1090,9 @@ pub(crate) fn purge_installs(ba: &crate::args::BackendArg) -> Result<()> {
     }
     for (_, dir) in installs_of(ba) {
         if is_primary_install(&dir) {
+            // A reinstall under way would read the blanked receipt as its to
+            // replace, and then lose what it published.
+            let _lock = lock_install(&dir, &|_| {})?;
             void_receipt(&dir)?;
             file::remove_all(&dir)?;
             drop_receipt(&dir)?;

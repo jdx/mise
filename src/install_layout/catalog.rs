@@ -558,17 +558,37 @@ pub(crate) fn forget_receipt(install_dir: &Path) -> Result<()> {
     }
 }
 
+/// The spelling an installation was requested with, including one whose receipt
+/// [`void_receipt`] has blanked.
+pub(crate) fn requested_as(install_dir: &Path) -> Option<String> {
+    if let Some(receipt) = read_receipt(install_dir) {
+        return receipt.requested_as;
+    }
+    let body = std::fs::read_to_string(receipt_path(install_dir)?).ok()?;
+    let table: toml::Table = toml::from_str(&body).ok()?;
+    Some(table.get("requested_as")?.as_str()?.to_string())
+}
+
 /// Blank the receipt of an installation about to be deleted. One that cannot be
 /// deleted in full then reads as incomplete, and is still listed, so deleting it
-/// can be tried again. [`drop_receipt`] takes the blank one away.
+/// can be tried again. Only `requested_as` is kept, which tells whose
+/// installation it is. [`drop_receipt`] takes the blank one away.
 pub(crate) fn void_receipt(install_dir: &Path) -> Result<()> {
     crate::remove_by!("2027.12.0", "receipt-inside-installation");
     if let Some(path) = receipt_path(install_dir) {
-        write_file(&path, String::new())?;
+        let mut kept = toml::Table::new();
+        if let Some(short) = requested_as(install_dir) {
+            kept.insert("requested_as".into(), short.into());
+        }
+        write_file(&path, toml::to_string(&kept)?)?;
     }
+    // Best effort: a read-only tree refuses this, and removing the tree, which
+    // comes next, restores owner access first.
     let inside = install_dir.join(RECEIPT_FILE);
-    if inside.symlink_metadata().is_ok() {
-        file::remove_file(inside)?;
+    if inside.symlink_metadata().is_ok()
+        && let Err(err) = file::remove_file(&inside)
+    {
+        debug!("could not remove {}: {err:#}", inside.display());
     }
     Ok(())
 }
@@ -737,8 +757,20 @@ mod tests {
         assert!(has_receipt(&dir) && !receipt_hidden(&dir));
 
         // a blanked one still lists the installation but not as complete
+        let aliased = Receipt {
+            requested_as: Some("my-age".into()),
+            ..found.clone()
+        };
+        write_receipt(&dir, &aliased).unwrap();
+        // twice: a retried removal blanks an already blank receipt
+        void_receipt(&dir).unwrap();
         void_receipt(&dir).unwrap();
         assert!(has_receipt(&dir) && read_receipt(&dir).is_none());
+        assert_eq!(requested_as(&dir).as_deref(), Some("my-age"));
+        // something there that cannot be unlinked does not stop the removal
+        std::fs::create_dir(&inside).unwrap();
+        void_receipt(&dir).unwrap();
+        std::fs::remove_dir(&inside).unwrap();
         drop_receipt(&dir).unwrap();
         assert!(!has_receipt(&dir));
         write_receipt(&dir, &found).unwrap();
