@@ -5,7 +5,7 @@
 //! part of `mise install` or shell activation.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eyre::{Result, bail};
 use serde::Serialize;
@@ -182,52 +182,10 @@ pub async fn run_phase(
         return Ok(());
     }
     info!("bootstrap: {phase} hooks");
-    let shell = mise_util::shells::default_inline_shell(&Settings::get())?;
-    let Some((program, shell_args)) = shell.split_first() else {
-        bail!("default inline shell args must not be empty");
-    };
+    let shell = inline_shell()?;
     for hook in phase_hooks {
-        let run = if mise_util::tera::contains_template_syntax(&hook.run) {
-            let mut context = config.bootstrap_tera_ctx(&hook.config_path).clone();
-            if context.get("config_root").is_none() {
-                let config_root = crate::host::config_root(&hook.config_path);
-                context.insert("config_root", &config_root.to_string_lossy());
-            }
-            crate::host_context::insert(&mut context);
-            let rendered = if dry_run {
-                match mise_util::tera::render_for_dry_run(
-                    hook.config_path.parent(),
-                    &hook.run,
-                    &context,
-                    config.bootstrap_dry_run_unresolved_vars(&hook.config_path),
-                ) {
-                    DryRunRender::Rendered(run) => Ok(run),
-                    // the failure may come from exec() output or a var the
-                    // dry run did not compute, so only a real run can tell;
-                    // show the command as written with the error
-                    DryRunRender::Unrendered(err) => {
-                        info!(
-                            "[bootstrap.hooks.{phase}] in {}: showing the command unrendered because a dry run does not run exec() or compute the vars that need it; render error: {}",
-                            hook.config_path.display(),
-                            mise_util::tera::error_chain(&err)
-                        );
-                        Ok(hook.run.clone())
-                    }
-                    DryRunRender::Failed(err) => Err(err),
-                }
-            } else {
-                let mut tera = mise_util::tera::get_tera(hook.config_path.parent());
-                crate::host::render_config_str(&mut tera, &hook.run, &context, &hook.config_path)
-            };
-            rendered.map_err(|err| {
-                eyre::eyre!(
-                    "[bootstrap.hooks.{phase}] in {}: failed to render template: {err}",
-                    hook.config_path.display()
-                )
-            })?
-        } else {
-            hook.run.clone()
-        };
+        let what = format!("[bootstrap.hooks.{phase}]");
+        let run = render_command(config, &hook.run, &hook.config_path, dry_run, &what)?;
         if dry_run {
             miseprintln!("{} {}", shell.join(" "), shell_words::quote(&run));
             continue;
@@ -243,18 +201,87 @@ pub async fn run_phase(
                 )
             );
         }
-        mise_util::cmd::CmdLineRunner::new(program)
-            .cmd_body_args(shell_args, &run)
-            .optimize_inline(&run, &[], mise_util::shells::implicit_inline_shell())
-            .raw(true)
-            .execute_async()
-            .await?;
+        execute(&shell, &run).await?;
     }
     Ok(())
 }
 
+/// The shell hook commands run in, with its arguments.
+pub(crate) fn inline_shell() -> Result<Vec<String>> {
+    let shell = mise_util::shells::default_inline_shell(&Settings::get())?;
+    if shell.is_empty() {
+        bail!("default inline shell args must not be empty");
+    }
+    Ok(shell)
+}
+
+/// `command` as `config_path` declares it, with its template rendered. `what`
+/// names the declaration in messages.
+pub(crate) fn render_command(
+    config: &Config,
+    command: &str,
+    config_path: &Path,
+    dry_run: bool,
+    what: &str,
+) -> Result<String> {
+    if !mise_util::tera::contains_template_syntax(command) {
+        return Ok(command.to_string());
+    }
+    let mut context = config.bootstrap_tera_ctx(config_path).clone();
+    if context.get("config_root").is_none() {
+        let config_root = crate::host::config_root(config_path);
+        context.insert("config_root", &config_root.to_string_lossy());
+    }
+    crate::host_context::insert(&mut context);
+    let rendered = if dry_run {
+        match mise_util::tera::render_for_dry_run(
+            config_path.parent(),
+            command,
+            &context,
+            config.bootstrap_dry_run_unresolved_vars(config_path),
+        ) {
+            DryRunRender::Rendered(run) => Ok(run),
+            // the failure may come from exec() output or a var the
+            // dry run did not compute, so only a real run can tell;
+            // show the command as written with the error
+            DryRunRender::Unrendered(err) => {
+                info!(
+                    "{what} in {}: showing the command unrendered because a dry run does not run exec() or compute the vars that need it; render error: {}",
+                    config_path.display(),
+                    mise_util::tera::error_chain(&err)
+                );
+                Ok(command.to_string())
+            }
+            DryRunRender::Failed(err) => Err(err),
+        }
+    } else {
+        let mut tera = mise_util::tera::get_tera(config_path.parent());
+        crate::host::render_config_str(&mut tera, command, &context, config_path)
+    };
+    rendered.map_err(|err| {
+        eyre::eyre!(
+            "{what} in {}: failed to render template: {err}",
+            config_path.display()
+        )
+    })
+}
+
+/// Run `command` in `shell`, as the current user.
+pub(crate) async fn execute(shell: &[String], command: &str) -> Result<()> {
+    let Some((program, shell_args)) = shell.split_first() else {
+        bail!("default inline shell args must not be empty");
+    };
+    mise_util::cmd::CmdLineRunner::new(program)
+        .cmd_body_args(shell_args, command)
+        .optimize_inline(command, &[], mise_util::shells::implicit_inline_shell())
+        .raw(true)
+        .execute_async()
+        .await?;
+    Ok(())
+}
+
 /// The width to cut a command line to, or `None` when output is not truncated.
-fn truncate_width(settings: &Settings) -> Option<usize> {
+pub(crate) fn truncate_width(settings: &Settings) -> Option<usize> {
     let truncate = settings.truncate && !*mise_util::env::AI_AGENT && !settings.ci;
     // room for the `mise ` prefix of the log line, and at least 20 characters of the command
     truncate.then(|| mise_util::env::TERM_WIDTH.saturating_sub(6).max(20))
@@ -262,7 +289,7 @@ fn truncate_width(settings: &Settings) -> Option<usize> {
 
 /// The line printed before a hook runs: its description, else the command cut to its first line
 /// and to `width`, as tasks print theirs. `verbose` prints the whole command.
-fn hook_header(
+pub(crate) fn hook_header(
     description: Option<&str>,
     run: &str,
     verbose: bool,

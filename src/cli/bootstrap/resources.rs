@@ -632,6 +632,15 @@ impl BootstrapFilesApply {
             system::managed_files::ApplyMode::new(self.dry_run, &not_inspected),
             self.yes,
         )?;
+        system::on_change::run(
+            &config,
+            &files,
+            &directories,
+            &report,
+            self.dry_run,
+            super::bootstrap_hooks_enabled(),
+        )
+        .await?;
         if let Some(services) = &mut services {
             system::services::inspect_requests(services);
             system::services::apply_with_notifications(

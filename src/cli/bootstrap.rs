@@ -997,6 +997,15 @@ impl Bootstrap {
                     ),
                     self.yes,
                 )?;
+                system::on_change::run(
+                    &config,
+                    &files,
+                    &directories,
+                    &report,
+                    self.dry_run,
+                    bootstrap_hooks_enabled(),
+                )
+                .await?;
                 notified_services.extend(report.notified_services);
             }
         }
@@ -1091,6 +1100,15 @@ impl Bootstrap {
                     ),
                     self.yes,
                 )?;
+                system::on_change::run(
+                    &config,
+                    &files,
+                    &directories,
+                    &report,
+                    self.dry_run,
+                    bootstrap_hooks_enabled(),
+                )
+                .await?;
                 notified_services.extend(report.notified_services);
             }
         }

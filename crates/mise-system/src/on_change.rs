@@ -1,0 +1,469 @@
+//! The `on_change` commands of `[bootstrap.files]` and
+//! `[bootstrap.directories]` entries, which run after an apply that changed
+//! their entry.
+//!
+//! Once a changed entry matches, a later run sees nothing to do, so a command
+//! that failed or never ran would be lost. The files stage writes down each
+//! entry with `on_change` that it is about to change, before it changes it, and
+//! the entry is dropped once all of its commands have succeeded.
+//!
+//! Only the entry's target and the config declaring it are written down, never
+//! a command. What runs is what that config declares for the target now, so a
+//! command that was since edited or removed cannot run from the record, and
+//! another config's declaration of the same target does not take it over.
+//!
+//! Each write is stamped with an id of its own, so a run drops only what it
+//! read: an entry changed again in the meantime stays for a later run.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+
+use eyre::{Result, WrapErr};
+use serde::{Deserialize, Serialize};
+
+use mise_settings::Settings;
+use mise_util::file;
+
+use crate::hooks;
+use crate::host::Config;
+use crate::managed_files::{
+    ApplyReport, ManagedDirectoryRequest, ManagedFileRequest, ManagedState,
+};
+
+const VERSION: u32 = 1;
+
+/// An entry with `on_change`: the config that declares it and its target.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Entry {
+    pub(crate) config: PathBuf,
+    pub(crate) path: PathBuf,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Record {
+    version: u32,
+    pending: Vec<Stored>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Stored {
+    config: PathBuf,
+    path: PathBuf,
+    /// the write that recorded it
+    id: String,
+}
+
+type Pending = BTreeMap<Entry, String>;
+
+#[cfg(test)]
+thread_local! {
+    /// Where [`default_path`] points in this test thread.
+    pub(crate) static TEST_PATH: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Where the record is kept.
+pub(crate) fn default_path() -> PathBuf {
+    #[cfg(test)]
+    if let Some(path) = TEST_PATH.with_borrow(Clone::clone) {
+        return path;
+    }
+    mise_util::dirs::STATE
+        .join("bootstrap")
+        .join("pending-on-change.toml")
+}
+
+/// Keeps the record locked while the entries [`record`] wrote down are changed.
+#[must_use = "the record is unlocked as soon as the guard is dropped"]
+pub(crate) struct RecordGuard {
+    _lock: Option<fslock::LockFile>,
+}
+
+/// Write down `entries` before they are changed. A record that cannot be
+/// written is reported and the files are still applied: their commands run in
+/// this apply, and only a retry is lost.
+pub(crate) fn record(path: &Path, entries: &[Entry]) -> RecordGuard {
+    if entries.is_empty() {
+        return RecordGuard { _lock: None };
+    }
+    let written = lock(path).and_then(|lock| {
+        let id = mise_util::rand::random_string(12);
+        change_locked(path, |pending| {
+            pending.extend(entries.iter().map(|entry| (entry.clone(), id.clone())));
+        })?;
+        Ok(lock)
+    });
+    match written {
+        Ok(lock) => RecordGuard { _lock: Some(lock) },
+        Err(err) => {
+            warn!(
+                "on_change: could not record pending commands in {}: {err:#}",
+                path.display()
+            );
+            RecordGuard { _lock: None }
+        }
+    }
+}
+
+/// Run the `on_change` commands of the entries among `files` and `directories`
+/// that `report` says were changed, and of those an earlier apply changed
+/// without finishing their commands.
+///
+/// With `enabled` false, as under `--no-hooks`, nothing runs and the entries
+/// stay recorded.
+pub async fn run(
+    config: &Config,
+    files: &[ManagedFileRequest],
+    directories: &[ManagedDirectoryRequest],
+    report: &ApplyReport,
+    dry_run: bool,
+    enabled: bool,
+) -> Result<()> {
+    if report.declined {
+        return Ok(());
+    }
+    let path = default_path();
+    if !path.exists() && report.changed.is_empty() {
+        return Ok(());
+    }
+    if !dry_run {
+        forget_undeclared(config, &path);
+    }
+    let due = due(
+        files,
+        directories,
+        &report.changed,
+        &read_after_writes(&path, dry_run),
+    );
+    if due.is_empty() {
+        return Ok(());
+    }
+    if !enabled {
+        if !dry_run {
+            info!("on_change: hooks are disabled; the commands stay pending");
+        }
+        return Ok(());
+    }
+
+    // render everything first, so a broken template runs nothing
+    let mut rendered = vec![];
+    for due in &due {
+        let what = format!("[{}].\"{}\" on_change", due.table, due.entry.path.display());
+        let commands = due
+            .commands
+            .iter()
+            .map(|command| {
+                hooks::render_command(config, command, &due.entry.config, dry_run, &what)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        rendered.push(commands);
+    }
+    let shell = hooks::inline_shell()?;
+    let order = merge(&rendered);
+    if dry_run {
+        for command in order {
+            miseprintln!("{} {}", shell.join(" "), shell_words::quote(&command));
+        }
+        return Ok(());
+    }
+    let mut succeeded = BTreeSet::new();
+    for command in order {
+        let settings = Settings::get();
+        info!(
+            "{}",
+            hooks::hook_header(
+                None,
+                &command,
+                settings.verbose,
+                hooks::truncate_width(&settings)
+            )
+        );
+        hooks::execute(&shell, &command)
+            .await
+            .wrap_err("on_change command failed; it runs again on the next apply")?;
+        succeeded.insert(command);
+        let done = due
+            .iter()
+            .zip(&rendered)
+            .filter(|(_, commands)| commands.iter().all(|c| succeeded.contains(c)))
+            .filter_map(|(due, _)| Some((&due.entry, due.id.as_ref()?)))
+            .collect::<Vec<_>>();
+        update(&path, |pending| {
+            pending.retain(|entry, id| !done.contains(&(entry, id)));
+        });
+    }
+    Ok(())
+}
+
+struct Due<'a> {
+    table: &'static str,
+    entry: Entry,
+    commands: &'a [String],
+    /// what the record holds for the entry, if anything
+    id: Option<String>,
+}
+
+/// The entries whose commands are to run, in the order apply changes them.
+fn due<'a>(
+    files: &'a [ManagedFileRequest],
+    directories: &'a [ManagedDirectoryRequest],
+    changed: &[Entry],
+    pending: &Pending,
+) -> Vec<Due<'a>> {
+    let depth = |directory: &&ManagedDirectoryRequest| directory.path.components().count();
+    let mut present = directories
+        .iter()
+        .filter(|directory| directory.state == ManagedState::Present)
+        .collect::<Vec<_>>();
+    present.sort_by_key(depth);
+    let mut absent = directories
+        .iter()
+        .filter(|directory| directory.state == ManagedState::Absent)
+        .collect::<Vec<_>>();
+    absent.sort_by_key(|directory| std::cmp::Reverse(depth(directory)));
+    let directory = |directory: &'a ManagedDirectoryRequest| {
+        (
+            "bootstrap.directories",
+            &directory.origin.config,
+            &directory.path,
+            directory.on_change.as_slice(),
+        )
+    };
+    present
+        .into_iter()
+        .map(directory)
+        .chain(files.iter().map(|file| {
+            (
+                "bootstrap.files",
+                &file.origin.config,
+                &file.path,
+                file.on_change.as_slice(),
+            )
+        }))
+        .chain(absent.into_iter().map(directory))
+        .filter(|(_, _, _, commands)| !commands.is_empty())
+        .filter_map(|(table, config, path, commands)| {
+            let entry = Entry {
+                config: config.clone(),
+                path: path.clone(),
+            };
+            let id = pending.get(&entry).cloned();
+            (id.is_some() || changed.contains(&entry)).then_some(Due {
+                table,
+                entry,
+                commands,
+                id,
+            })
+        })
+        .collect()
+}
+
+/// Each command of `lists` once, keeping the order within every list where the
+/// lists agree on one: `[a, reload]` and `[b, reload]` run `a`, `b`, `reload`.
+fn merge(lists: &[Vec<String>]) -> Vec<String> {
+    let mut lists = lists
+        .iter()
+        .map(|list| list.iter().collect::<VecDeque<_>>())
+        .collect::<Vec<_>>();
+    let mut out: Vec<String> = vec![];
+    loop {
+        for list in &mut lists {
+            while list.front().is_some_and(|command| out.contains(command)) {
+                list.pop_front();
+            }
+        }
+        let heads = || lists.iter().filter_map(|list| list.front().copied());
+        let waits = |head: &String| {
+            lists
+                .iter()
+                .any(|list| list.iter().skip(1).any(|c| *c == head))
+        };
+        // two lists in opposite orders leave no head that is free: take the first
+        let Some(next) = heads().find(|head| !waits(head)).or_else(|| heads().next()) else {
+            return out;
+        };
+        out.push(next.clone());
+    }
+}
+
+/// Drop the entries of loaded configs that no longer declare `on_change` for
+/// them. Entries of configs this run did not load are kept.
+fn forget_undeclared(config: &Config, path: &Path) {
+    let mut loaded = BTreeSet::new();
+    let mut declared = BTreeSet::new();
+    for config_files in config.bootstrap_config_maps() {
+        for cf in config_files.values() {
+            let config = cf.get_path().to_path_buf();
+            if let Some(bootstrap) = cf.bootstrap_config() {
+                let files = bootstrap
+                    .files
+                    .into_iter()
+                    .filter(|(_, file)| !file.on_change.is_empty())
+                    .map(|(target, _)| target);
+                let directories = bootstrap
+                    .directories
+                    .into_iter()
+                    .filter(|(_, directory)| !directory.on_change.is_empty())
+                    .map(|(target, _)| target);
+                for target in files.chain(directories) {
+                    // a target this OS cannot resolve is one it never records
+                    if let Ok(path) = crate::managed_files::absolute_target(&target) {
+                        declared.insert(Entry {
+                            config: config.clone(),
+                            path,
+                        });
+                    }
+                }
+            }
+            loaded.insert(config);
+        }
+    }
+    update(path, |pending| {
+        pending.retain(|entry, _| !loaded.contains(&entry.config) || declared.contains(entry));
+    });
+}
+
+/// The record, waiting for an apply that has written down its entries and is
+/// still changing them. A dry run reads it as it is.
+fn read_after_writes(path: &Path, dry_run: bool) -> Pending {
+    if dry_run || !path.exists() {
+        return read(path);
+    }
+    let _lock = lock(path)
+        .inspect_err(|err| warn!("on_change: could not lock {}: {err:#}", path.display()));
+    read(path)
+}
+
+/// The record, or none when there is no record or it cannot be read.
+fn read(path: &Path) -> Pending {
+    let record = match std::fs::read_to_string(path) {
+        Ok(text) => toml::from_str(&text).unwrap_or_else(|err| {
+            warn!(
+                "on_change: ignoring {}, which could not be read: {err}",
+                path.display()
+            );
+            Record::default()
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Record::default(),
+        Err(err) => {
+            warn!("on_change: could not read {}: {err}", path.display());
+            Record::default()
+        }
+    };
+    record
+        .pending
+        .into_iter()
+        .map(|stored| {
+            let entry = Entry {
+                config: stored.config,
+                path: stored.path,
+            };
+            (entry, stored.id)
+        })
+        .collect()
+}
+
+fn lock(path: &Path) -> Result<fslock::LockFile> {
+    let parent = path.parent().unwrap_or(Path::new("."));
+    file::create_dir_all(parent)?;
+    mise_util::lock_file::LockFile::at(&path.with_extension("lock")).lock()
+}
+
+/// Change the record under its lock. A failure is reported, not fatal.
+fn update(path: &Path, change: impl FnOnce(&mut Pending)) {
+    if !path.exists() {
+        return;
+    }
+    if let Err(err) = lock(path).and_then(|_lock| change_locked(path, change)) {
+        warn!("on_change: could not update {}: {err:#}", path.display());
+    }
+}
+
+/// Change the record at `path`, whose lock the caller holds.
+fn change_locked(path: &Path, change: impl FnOnce(&mut Pending)) -> Result<()> {
+    let mut pending = read(path);
+    change(&mut pending);
+    if pending.is_empty() {
+        if path.exists() {
+            file::remove_file(path)?;
+        }
+        return Ok(());
+    }
+    let record = Record {
+        version: VERSION,
+        pending: pending
+            .into_iter()
+            .map(|(entry, id)| Stored {
+                config: entry.config,
+                path: entry.path,
+                id,
+            })
+            .collect(),
+    };
+    file::write_atomic(path, toml::to_string_pretty(&record)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lists(lists: &[&[&str]]) -> Vec<String> {
+        merge(
+            &lists
+                .iter()
+                .map(|list| list.iter().map(|c| c.to_string()).collect())
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn identical_commands_run_once_after_what_each_entry_runs_first() {
+        assert_eq!(lists(&[&["r"], &["r"]]), ["r"]);
+        assert_eq!(lists(&[&["a", "r"], &["b", "r"]]), ["a", "b", "r"]);
+        assert_eq!(lists(&[&["a", "b"], &["a", "c"]]), ["a", "b", "c"]);
+        assert_eq!(lists(&[&["r"], &["a", "r"]]), ["a", "r"]);
+        // lists that disagree still run everything once
+        assert_eq!(lists(&[&["a", "b"], &["b", "a"]]), ["a", "b"]);
+    }
+
+    fn entry(path: &str) -> Entry {
+        Entry {
+            config: "/c/mise.toml".into(),
+            path: path.into(),
+        }
+    }
+
+    #[test]
+    fn the_record_keeps_entries_until_they_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bootstrap").join("pending.toml");
+        drop(record(&path, &[]));
+        assert!(!path.parent().unwrap().exists());
+
+        drop(record(&path, &[entry("/etc/a"), entry("/etc/b")]));
+        let first = read(&path);
+        assert_eq!(first.len(), 2);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("command"));
+
+        // changed again: a run that read the first write does not drop it
+        drop(record(&path, &[entry("/etc/a")]));
+        update(&path, |pending| {
+            pending.retain(|entry, id| first.get(entry) != Some(id));
+        });
+        assert_eq!(
+            read(&path).into_keys().collect::<Vec<_>>(),
+            [entry("/etc/a")]
+        );
+        update(&path, |pending| pending.clear());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn an_unreadable_record_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pending.toml");
+        std::fs::write(&path, "not = [toml").unwrap();
+        assert!(read(&path).is_empty());
+    }
+}
