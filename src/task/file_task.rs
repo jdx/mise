@@ -893,7 +893,7 @@ echo "Hello $USR"
         let task = Task::from_path(&config, &task_path, temp_dir.path(), temp_dir.path())
             .await
             .unwrap();
-        let (env, task_env, _, _) = task.render_env(&config, ts).await.unwrap();
+        let (env, task_env, _, _) = task.render_env(&config, ts, Vec::new()).await.unwrap();
 
         assert_eq!(task_env, vec![("USR".to_string(), "World!".to_string())]);
         assert_eq!(env.get("USR"), Some(&"World!".to_string()));

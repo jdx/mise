@@ -593,6 +593,15 @@ pub fn load_among(
     super::load_among(&view_map(files), &view_map(available))
 }
 
+/// [`super::load_among_excluding`] over mise's config files.
+pub fn load_among_excluding(
+    files: &crate::config::ConfigMap,
+    available: &crate::config::ConfigMap,
+    excluded: &std::collections::BTreeSet<(PathBuf, String)>,
+) -> Result<DaemonSet> {
+    super::load_among_excluding(&view_map(files), &view_map(available), excluded)
+}
+
 pub fn register() {
     use crate::config::{self, Settings, SettingsExt};
     super::host::register(super::host::Host {

@@ -3,6 +3,7 @@ use crate::config::Config;
 use crate::config::config_file::ConfigFile;
 use crate::config::env_directive::{EnvDirective, EnvResolveOptions, EnvResults, ToolsFilter};
 use crate::env;
+use crate::env_diff::EnvMap;
 use crate::task::Task;
 use crate::task::task_helpers::canonicalize_path;
 use crate::toolset::{Toolset, ToolsetBuilder};
@@ -264,6 +265,23 @@ impl TaskContextBuilder {
         ))
     }
 
+    /// [`Task::render_env`] against the current config. A task that runs in another directory
+    /// on daemons the current config left out also gets the variables of those daemons.
+    pub(crate) async fn render_current_env(
+        config: &Arc<Config>,
+        task: &Task,
+        ts: &Toolset,
+    ) -> Result<(EnvMap, Vec<(String, String)>, BTreeSet<String>, TaskEnvKeys)> {
+        use crate::daemons::glue::DaemonSetExt;
+        // In the current project's own directory the current config already decides them.
+        let in_project = task.dir(config).await? == config.project_root;
+        let daemon_env = match Self::left_out_view(config, task).await? {
+            Some(view) if !in_project => view.daemons()?.env_entries(),
+            _ => Vec::new(),
+        };
+        task.render_env(config, ts, daemon_env).await
+    }
+
     /// The config file and directory whose config hierarchy a task's toolset is built from, or
     /// `None` for one built from the current config. `task_cf` is the task's config file, set
     /// only for a monorepo task.
@@ -377,10 +395,15 @@ impl TaskContextBuilder {
             .and_then(|dir| config.project_root.as_ref().map(|pr| dir == *pr))
             .unwrap_or(false);
         // In a linked worktree nested inside its main checkout, the current config leaves out
-        // that checkout's daemons. A task that runs in the main checkout still uses them, so
-        // its env comes from its own hierarchy.
+        // that checkout's daemons. A task that runs in the main checkout still uses them, and
+        // one that runs elsewhere takes its daemons from there, so neither can take its env
+        // from the current config.
         let runs_on_left_out_daemons = Self::main_checkout_root(config, task).await?.is_some();
-        if !runs_on_left_out_daemons && (!is_monorepo_task || task_runs_in_cwd) {
+        let has_own_daemons = crate::daemons::tasks::left_out_for(config, task)
+            .await?
+            .is_some();
+        if !runs_on_left_out_daemons && (task_runs_in_cwd || !(is_monorepo_task || has_own_daemons))
+        {
             return Ok(None);
         }
         let task_dir = Self::hierarchy_dir(task, task_cf);
@@ -524,7 +547,8 @@ impl TaskContextBuilder {
         if task_config_files.is_none()
             && self.should_use_standard_env_resolution(task, task_cf, config, &task_cf_env_entries)
         {
-            let (env, task_env, env_remove, keys) = task.render_env(config, ts).await?;
+            let (env, task_env, env_remove, keys) =
+                Self::render_current_env(config, task, ts).await?;
             return Ok((env, task_env, None, env_remove, keys));
         }
 

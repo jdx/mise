@@ -327,7 +327,17 @@ pub fn load(files: &ConfigMap) -> Result<DaemonSet> {
 /// is declared in global config, so the global files in `available` define the
 /// providers they select too.
 pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet> {
-    load_from(files, available, None)
+    load_from(files, available, None, &Default::default())
+}
+
+/// [`load_among`] without the declarations in `excluded`, by declaring root and
+/// name. They are dropped before they are read, so an invalid one is not an error.
+pub fn load_among_excluding(
+    files: &ConfigMap,
+    available: &ConfigMap,
+    excluded: &std::collections::BTreeSet<(PathBuf, String)>,
+) -> Result<DaemonSet> {
+    load_from(files, available, None, excluded)
 }
 
 /// [`load`] for the whole configuration of `dir`. In a linked worktree nested
@@ -335,7 +345,7 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
 /// its daemons hold its data: only those declaring `main_checkout = true` are
 /// shared, and the rest are left out.
 pub fn load_for_dir(files: &ConfigMap, dir: &Path) -> Result<DaemonSet> {
-    load_from(files, files, Some(dir))
+    load_from(files, files, Some(dir), &Default::default())
 }
 
 /// The main checkout and linked worktree of `dir`, when the worktree is inside
@@ -349,7 +359,12 @@ fn nested_worktree(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     (worktree != main && worktree.starts_with(&main)).then_some((main, worktree))
 }
 
-fn load_from(files: &ConfigMap, available: &ConfigMap, dir: Option<&Path>) -> Result<DaemonSet> {
+fn load_from(
+    files: &ConfigMap,
+    available: &ConfigMap,
+    dir: Option<&Path>,
+    excluded: &std::collections::BTreeSet<(PathBuf, String)>,
+) -> Result<DaemonSet> {
     let nested = dir.and_then(nested_worktree);
     // Names whose winning declaration `nested` does not inherit.
     let mut private = std::collections::BTreeSet::new();
@@ -450,6 +465,12 @@ fn load_from(files: &ConfigMap, available: &ConfigMap, dir: Option<&Path>) -> Re
                 .map(|root| (root.clone(), name.clone()))
         })
         .collect::<std::collections::BTreeSet<_>>();
+    private.extend(
+        declarations
+            .iter()
+            .filter(|(name, (_, _, root))| excluded.contains(&(root.clone(), (*name).clone())))
+            .map(|(name, _)| name.clone()),
+    );
     declarations.retain(|name, _| !private.contains(name));
     let provider_names = declarations
         .values()
@@ -4454,6 +4475,13 @@ three = ["two", "c"]
         assert_eq!(set.daemons.keys().collect::<Vec<_>>(), ["mail"]);
         assert!(set.skipped.contains(&(primary.clone(), "db".to_string())));
         assert!(set.groups.is_empty());
+
+        // An excluded declaration is never read, so it cannot fail the load.
+        let invalid = files(&[(main.to_str().unwrap(), "[daemons.db]\nport = 1\n")]);
+        assert!(load_among(&invalid, &invalid).is_err());
+        let excluded = [(primary.clone(), "db".to_string())].into_iter().collect();
+        let set = load_among_excluding(&invalid, &invalid, &excluded).unwrap();
+        assert!(set.daemons.is_empty());
 
         let set = load_for_dir(&config, &primary).unwrap();
         assert_eq!(set.daemons.len(), 2);

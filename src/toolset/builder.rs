@@ -231,13 +231,11 @@ impl ToolsetBuilder {
         {
             owner.daemons()?
         } else {
-            let mut among = crate::daemons::glue::load_among(&scoped_files, &config.config_files)?;
-            among.daemons.retain(|name, daemon| {
-                !self
-                    .left_out_daemons
-                    .contains(&(daemon.root.clone(), name.clone()))
-            });
-            scoped_daemons = among;
+            scoped_daemons = crate::daemons::glue::load_among_excluding(
+                &scoped_files,
+                &config.config_files,
+                &self.left_out_daemons,
+            )?;
             &scoped_daemons
         };
         if !daemons.daemons.values().any(|daemon| daemon.tool.is_some()) {
