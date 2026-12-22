@@ -721,8 +721,9 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
 }
 
 /// Identity layout: a tool whose executables sit at the top of the install
-/// directory would put the receipt (`.mise-install.toml`) on `PATH` with them,
-/// where shells list it as a command. Give such an install a `.mise-bins`
+/// directory would put mise's records of the install (`.mise.published-at` and
+/// the like) on `PATH` with them, where shells list them as commands. The
+/// receipt is kept out of the installation for that reason. Give such an install a `.mise-bins`
 /// directory that links only its executables. The link directory is kept only
 /// when the backend puts it on `PATH`; a backend that does not read
 /// `.mise-bins` for this install keeps its own layout.

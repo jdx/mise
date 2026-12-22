@@ -31,10 +31,14 @@ Resolve the real path of your executable (for a script, of the script, not of
 its interpreter) and walk up its parent directories. mise installed it if one
 of them contains either file:
 
-| File                 | Layout                                                          | Tool name              |
-| -------------------- | --------------------------------------------------------------- | ---------------------- |
-| `.mise.backend.toml` | `installs/<tool>/<version>/`; the file is in `installs/<tool>/` | the `short` key        |
-| `.mise-install.toml` | the [identity layout](/dev-tools/install-layout.html)           | the `requested_as` key |
+| File                 | Layout                                                           | Tool name              |
+| -------------------- | ---------------------------------------------------------------- | ---------------------- |
+| `.mise.backend.toml` | `installs/<tool>/<version>/`; the file is in `installs/<tool>/`  | the `short` key        |
+| `.mise-install.toml` | the [identity layout](/dev-tools/install-layout.html), see below | the `requested_as` key |
+
+In the identity layout, look for `<store>/.mise-receipts/<dir>`, where `<store>` is
+the parent of the installation directory and `<dir>` is its name, and then for
+`.mise-install.toml` inside that directory, where older mise versions wrote it.
 
 Pass that tool name to the commands below. Don't detect mise from environment
 variables: child processes inherit them, so a tool started by yours would think

@@ -41,11 +41,11 @@ wait "$pid" 2>/dev/null || true
 rm "$hold"
 # the replacement already has its receipt and version link
 made="$(readlink -f "$installs/asdf-slow/1.0.0")"
-assert "test -f '$made/.mise-install.toml'"
+assert "test -f '$(receipt_of "$made")'"
 
 echo "=== the next run undoes it, then migrates the version again ==="
 assert_contains "mise installs migrate 2>&1" "restored"
 assert "test ! -e '$installs/asdf-slow/1.0.0/marker'"
-assert "test -f '$(mise where asdf:slow@1.0.0)/.mise-install.toml'"
+assert "test -f '$(receipt_of "$(mise where asdf:slow@1.0.0)")'"
 assert_empty "ls '$installs/.mise/migrations'"
 assert_empty "find '$installs/asdf-slow' -maxdepth 1 -name '.*mise-migrating'"

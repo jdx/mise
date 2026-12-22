@@ -28,7 +28,7 @@ assert_contains "mise installs migrate npm:inflight 2>&1" "no legacy installatio
 assert "test -L '$installs/npm-inflight/$dir'"
 new="$(readlink "$installs/npm-inflight/$dir")"
 assert_matches "echo '$new'" "^\.\./inflight-[a-z2-7]{8}\$"
-assert "test -f '$installs/$(basename "$new")/.mise-install.toml'"
+assert "test -f '$(receipt_of "$installs/$(basename "$new")")'"
 # no second name for the same install
 assert_empty "find '$installs/npm-inflight' -maxdepth 1 -type l -name '1.0.6'"
 assert_empty "find '$installs/npm-inflight' -maxdepth 1 -name '.*mise-migrating'"

@@ -3743,6 +3743,10 @@ pub trait Backend: Debug + Send + Sync {
             // linked it. The catalog record stays, so a reinstall lands on the
             // same path.
             crate::install_layout::resolver::unlink_installation(&install_path);
+            // Best effort: a reinstall removes what is left before it starts.
+            if let Err(err) = crate::install_layout::catalog::forget_receipt(&install_path) {
+                debug!("could not remove the receipt: {err:#}");
+            }
             // Removing a system copy beside the user's leaves the marker
             // alone, so nothing else forgets that this path was installed.
             install_state::forget_installed_checks();
@@ -3874,6 +3878,9 @@ pub trait Backend: Debug + Send + Sync {
         install_state::mark_incomplete(tv.ba(), &tv.state_key())?;
         // An incompatible install may be replaced without a prior uninstall.
         self.cleanup_install_resources(tv)?;
+        // An identity-layout receipt lives outside the directory about to be
+        // replaced, and would mark a half-made install complete.
+        crate::install_layout::catalog::forget_receipt(&tv.install_path())?;
         let made = make_install_dirs(tv);
         // The marker is shared by every install of this tool version, so a setup that failed
         // without leaving a directory (an explicit destination that cannot be created) must not

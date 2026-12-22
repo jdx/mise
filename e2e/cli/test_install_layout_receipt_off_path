@@ -55,3 +55,17 @@ version = "1.7.1"
 postinstall = { run = 'cp "$MISE_TOOL_INSTALL_PATH/jq" "$MISE_TOOL_INSTALL_PATH/jq-fourth"; jq-fourth --version', when = "always" }
 TOML
 assert_succeed "mise install jq"
+
+# a tool shipping files beside its executable keeps its root on PATH, so the
+# receipt has to be somewhere else altogether (jdx/mise#17245)
+cat >mise.toml <<'TOML'
+[tools.jq]
+version = "1.6"
+postinstall = 'echo x >"$MISE_TOOL_INSTALL_PATH/README"'
+TOML
+assert "mise install jq"
+root="$(mise where jq)"
+assert "mise bin-paths jq" "$MISE_DATA_DIR/installs/jq/1.6"
+assert "ls -A1 '$root'" "README
+jq"
+assert "test -f '$(receipt_of "$root")'"

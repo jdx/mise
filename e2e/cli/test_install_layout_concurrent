@@ -34,7 +34,7 @@ assert "test \"\$(ls -d '$installs'/dummy-* | wc -l)\" -eq 1"
 dir="$(mise where dummy@1.1.0)"
 name="$(basename "$dir")"
 assert_matches "echo '$dir'" "^$installs/dummy-[a-z2-7]{8}\$"
-assert "test -f '$dir/.mise-install.toml' && test -x '$dir/bin/dummy'"
+assert "test -f '$(receipt_of "$dir")' && test -x '$dir/bin/dummy'"
 assert "readlink '$installs/dummy/1.1.0'" "../$name"
 assert "test \"\$(ls '$installs/.mise/names' | wc -l)\" -eq 1"
 assert "test -f '$installs/.mise/names/$name'"
@@ -70,7 +70,7 @@ seen=""
 for variant in a b c d; do
   variant_dir="$(mise -C "$work/project-$variant" where dummy)"
   assert_matches "echo '$variant_dir'" "^$installs/dummy-[a-z2-7]{8}\$"
-  assert "test -f '$variant_dir/.mise-install.toml' && test -x '$variant_dir/bin/dummy'"
+  assert "test -f '$(receipt_of "$variant_dir")' && test -x '$variant_dir/bin/dummy'"
   assert_contains "cat '$variant_dir/env'" "DUMMY_VARIANT=$variant"
   [[ $variant_dir != "$dir" ]] || fail "variant $variant reused the unvariant installation"
   [[ $seen != *"$variant_dir"* ]] || fail "variant $variant shares $variant_dir with another variant"
@@ -79,7 +79,7 @@ for variant in a b c d; do
 done
 # every directory a name was reserved for holds a complete installation
 for reserved in "$installs"/.mise/names/*; do
-  assert "test -f '$installs/$(basename "$reserved")/.mise-install.toml'"
+  assert "test -f '$(receipt_of "$installs/$(basename "$reserved")")'"
 done
 assert_empty "find -L '$installs' -maxdepth 2 -type l"
 
