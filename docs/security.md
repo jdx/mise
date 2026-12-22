@@ -454,8 +454,8 @@ build scripts, such as a `cargo:` crate's `build.rs`.
 These fail with `<operation> is disabled in safe mode (MISE_SAFE=1)`:
 
 - `exec()`, `read_file()`, `read_json()`, `read_yaml()`, `read_toml()` and
-  `get_env()` in templates, the `hash_file`, `file_size`, `last_modified` and
-  `canonicalize` filters, and the `dir`, `file` and `exists` tests, in any
+  `get_env()` in templates, the `hash_file`, `file_size`, `last_modified`,
+  `canonicalize` and `worktree_slot` filters, and the `dir`, `file` and `exists` tests, in any
   config.
 - Running tasks.
 - The tool options `postinstall` and `install_env`, and the `spm:` backend's

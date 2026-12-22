@@ -313,8 +313,9 @@ the same slot. Loading the config fails if a resolved port would exceed
 `65535`.
 
 For a server that mise does not run as a daemon, the
-[`worktree_slot` template filter](/templates.html#worktree-slot) gives the same
-number: <span v-pre>`{{ config_root | worktree_slot }}`</span> in `[env]`.
+[`worktree_slot` template filter](/templates.html#worktree-slot) gives the
+directory's slot: <span v-pre>`{{ config_root | worktree_slot }}`</span> in
+`[env]`. For a daemon, use its exported port variable.
 
 ### Port variables
 

@@ -198,8 +198,8 @@ AWS_ACCOUNT_ID = "{{ exec(command='aws sts get-caller-identity --query Account -
 Both functions need a [trusted](/security.html#configuration-trust) config. In
 [safe mode](/security.html#safe-mode) (`MISE_SAFE=1`), they fail with an error
 instead of running, and neither is available in `.miserc.toml`. Safe mode also
-refuses `get_env()` and the `hash_file`, `file_size` and `last_modified`
-filters, and `env` and `vars` are empty outside global and system config files.
+refuses `get_env()` and the `hash_file`, `file_size`, `last_modified` and
+`worktree_slot` filters, and `env` and `vars` are empty outside global and system config files.
 
 ::: warning
 `exec()` runs every time its template renders, including under `--dry-run`.
@@ -309,9 +309,15 @@ RSPACK_PORT = "{{ 9111 + (config_root | worktree_slot) }}"
 
 The primary checkout, and a directory outside a linked worktree, gets `0`. A
 linked worktree gets a number from `1` to `511`, derived from the directory's
-path, so it stays the same until the directory moves. It is the slot that
-[automatic daemon ports](/daemons/worktrees.html#automatic-ports) add to their
-base. Two worktrees can get the same slot, and mise does not check whether a
+path. It stays the same while the directory does not move, although a mise
+upgrade could change how paths map to numbers.
+
+This is the slot behind
+[automatic daemon ports](/daemons/worktrees.html#automatic-ports). A daemon adds
+the slot times its `stride` to its base, and keeps a port it has already
+recorded, so read a daemon's port from its
+[exported variable](/daemons/worktrees.html#port-variables) instead of computing
+it from the slot. Two worktrees can get the same slot, and mise does not check whether a
 port built from it is free.
 
 ### Hashing {#hash}
