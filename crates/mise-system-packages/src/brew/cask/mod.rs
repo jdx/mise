@@ -797,6 +797,10 @@ impl BrewCaskManager {
         if cask.manager.uses_homebrew_caskroom() {
             prefix::bootstrap(false)?;
         }
+        // Fetched first: it needs no lock, and a failure here leaves no stage,
+        // which another install of this cask may share, and no pending journal,
+        // which would make the next apply replace an app that is still there.
+        prepare_tap_library(&cask, &artifacts, pr).await?;
         // Held until the install ends, however it ends: dropping it removes the
         // tree and releases its lock.
         let prestaged = ancestry.prestaged.take(&cask);
@@ -859,14 +863,6 @@ impl BrewCaskManager {
         flight_targets.receipt_caskroom = Some(caskroom.clone());
         flight_targets.previous_symlinks = previous_flight_symlinks.iter().cloned().collect();
         flight_targets.previous_directories = previous_flight_directories.into_iter().collect();
-        // A failed download must not leave a pending journal behind: that would
-        // make the next apply replace an app that is still installed.
-        if let Err(err) = prepare_tap_library(&cask, &artifacts, pr).await {
-            // A serially extracted stage has no guard that removes it.
-            let _ = file::remove_all(&stage);
-            let _ = file::remove_all(&tmp_caskroom);
-            return Err(err);
-        }
         write_cask_journal(cask.manager, &journal)?;
         let current_completions = artifacts.completion_target_paths(&cask)?;
         for target in &current_completions {
