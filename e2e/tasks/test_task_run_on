@@ -348,7 +348,8 @@ assert_empty "cat $ssh_log"
 
 # Whether the [deps] providers run is decided on this machine: MISE_DEPS_AUTO set
 # here wins over the project's deps.auto, which the host also reads.
-sed -i 's/^experimental = true$/&\ndeps.auto = false/' mise.toml
+sed -i.bak 's/^experimental = true$/&\
+deps.auto = false/' mise.toml
 cat >>mise.toml <<EOF
 
 [deps.marker]
