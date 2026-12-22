@@ -9412,6 +9412,20 @@
                   "type": "string"
                 }
               },
+              "on_change": {
+                "description": "command or commands to run after mise changes this file; a command that has not succeeded runs again on the next apply",
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                ]
+              },
               "os": {
                 "description": "OS or OS/arch selectors; entries on other platforms are skipped",
                 "$ref": "#/$defs/os_filter"
@@ -9581,6 +9595,20 @@
                 "items": {
                   "type": "string"
                 }
+              },
+              "on_change": {
+                "description": "command or commands to run after mise changes this directory; a command that has not succeeded runs again on the next apply",
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                ]
               },
               "os": {
                 "description": "OS or OS/arch selectors; entries on other platforms are skipped",

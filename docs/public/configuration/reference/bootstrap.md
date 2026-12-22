@@ -22,6 +22,7 @@ machine-global bootstrapping (system packages, repos, macOS defaults, launchd ag
 - `bootstrap.files.<key>.state` (`string`): present creates or updates the file; absent removes it whatever its content. Choices: `"present"`, `"absent"`.
 - `bootstrap.files.<key>.replace` (`boolean`): replace a path of another type at the target, such as an empty directory; requires source or content. Default: `false`.
 - `bootstrap.files.<key>.notify` (`string[]`): system services declared in [bootstrap.services] to reload or restart when mise changes this file.
+- `bootstrap.files.<key>.on_change` (`string | string[]`): command or commands to run after mise changes this file; a command that has not succeeded runs again on the next apply.
 - `bootstrap.files.<key>.os` (`string | string[]`): OS or OS/arch selectors; entries on other platforms are skipped.
 - `bootstrap.files.<key>.permissions` (`string`): the same as mode, under the name [dotfiles] uses; set only one of the two.
 - `bootstrap.directories` (`table`): Managed system directories keyed by absolute target path.
@@ -34,6 +35,7 @@ machine-global bootstrapping (system packages, repos, macOS defaults, launchd ag
 - `bootstrap.directories.<key>.recursive` (`boolean`): with state = "absent", delete the directory and everything in it. Default: `false`.
 - `bootstrap.directories.<key>.replace` (`boolean`): replace a path of another type at the target, such as a file. Default: `false`.
 - `bootstrap.directories.<key>.notify` (`string[]`): system services declared in [bootstrap.services] to reload or restart when mise changes this directory.
+- `bootstrap.directories.<key>.on_change` (`string | string[]`): command or commands to run after mise changes this directory; a command that has not succeeded runs again on the next apply.
 - `bootstrap.directories.<key>.os` (`string | string[]`): OS or OS/arch selectors; entries on other platforms are skipped.
 - `bootstrap.directories.<key>.permissions` (`string`): the same as mode, under the name [dotfiles] uses; set only one of the two.
 - `bootstrap.dotfile_groups` (`string[]`): the dotfile groups this machine applies; when unset, every group applies. Entries without a group always apply, and a more local config's list replaces the others.
@@ -698,6 +700,14 @@ block = "127.0.0.1 dev.local"
 id = "dev"
 ```
 
+### `bootstrap.files.<key>.on_change`
+
+```toml
+[bootstrap.files."/etc/sysctl.d/99-inotify.conf"]
+content = "fs.inotify.max_user_watches = 524288"
+on_change = "sudo sysctl --system"
+```
+
 ### `bootstrap.directories`
 
 ```toml
@@ -714,6 +724,13 @@ mode = "0750"
 owner = "deploy"
 mode = "0700"
 phase = "post-packages"
+```
+
+### `bootstrap.directories.<key>.on_change`
+
+```toml
+[bootstrap.directories."/etc/udev/rules.d"]
+on_change = ["sudo udevadm control --reload-rules", "sudo udevadm trigger"]
 ```
 
 ### `bootstrap.remote`

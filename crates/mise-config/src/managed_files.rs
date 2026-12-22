@@ -1,6 +1,6 @@
 use mise_bootstrap::{ManagedFilePhase, ManagedState};
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use crate::schema::refs;
 
@@ -88,6 +88,13 @@ pub struct ManagedFileTomlConfig {
     /// system services declared in [bootstrap.services] to reload or restart when mise changes this file
     #[serde(default)]
     pub notify: Vec<String>,
+    /// command or commands to run after mise changes this file; a command that has not succeeded runs again on the next apply
+    #[serde(default, deserialize_with = "string_or_strings")]
+    #[schemars(schema_with = "on_change")]
+    pub on_change: Vec<String>,
+    /// whether `[bootstrap.repeat]` has already rendered `on_change`
+    #[serde(skip)]
+    pub on_change_rendered: bool,
     /// OS or OS/arch selectors; entries on other platforms are skipped
     #[serde(default, deserialize_with = "crate::packages::deserialize_package_os")]
     #[schemars(schema_with = "refs::os_filter")]
@@ -126,10 +133,36 @@ pub struct ManagedDirectoryTomlConfig {
     /// system services declared in [bootstrap.services] to reload or restart when mise changes this directory
     #[serde(default)]
     pub notify: Vec<String>,
+    /// command or commands to run after mise changes this directory; a command that has not succeeded runs again on the next apply
+    #[serde(default, deserialize_with = "string_or_strings")]
+    #[schemars(schema_with = "on_change")]
+    pub on_change: Vec<String>,
+    /// whether `[bootstrap.repeat]` has already rendered `on_change`
+    #[serde(skip)]
+    pub on_change_rendered: bool,
     /// OS or OS/arch selectors; entries on other platforms are skipped
     #[serde(default, deserialize_with = "crate::packages::deserialize_package_os")]
     #[schemars(schema_with = "refs::os_filter")]
     pub os: Vec<String>,
+}
+
+fn string_or_strings<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match OneOrMany::deserialize(deserializer)? {
+        OneOrMany::One(value) => vec![value],
+        OneOrMany::Many(values) => values,
+    })
+}
+
+fn on_change(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]
+    })
 }
 
 // `ManagedState` lives in mise-bootstrap, which does not depend on schemars.
