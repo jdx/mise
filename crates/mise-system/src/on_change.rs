@@ -281,7 +281,14 @@ fn due<'a>(
 fn merge(lists: &[Vec<String>]) -> Vec<String> {
     let mut lists = lists
         .iter()
-        .map(|list| list.iter().collect::<VecDeque<_>>())
+        .map(|list| {
+            // a repeat within a list must not make its command look like it
+            // has to wait for itself
+            let mut seen = BTreeSet::new();
+            list.iter()
+                .filter(|command| seen.insert(*command))
+                .collect::<VecDeque<_>>()
+        })
         .collect::<Vec<_>>();
     let mut out: Vec<String> = vec![];
     loop {
@@ -449,6 +456,7 @@ mod tests {
     fn identical_commands_run_once_after_what_each_entry_runs_first() {
         assert_eq!(lists(&[&["r"], &["r"]]), ["r"]);
         assert_eq!(lists(&[&["a", "r"], &["b", "r"]]), ["a", "b", "r"]);
+        assert_eq!(lists(&[&["r", "r"], &["a", "a", "r"]]), ["a", "r"]);
         assert_eq!(lists(&[&["a", "b"], &["a", "c"]]), ["a", "b", "c"]);
         assert_eq!(lists(&[&["r"], &["a", "r"]]), ["a", "r"]);
         // lists that disagree still run everything once
