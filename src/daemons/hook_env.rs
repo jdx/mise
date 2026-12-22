@@ -82,16 +82,13 @@ pub async fn emit(
         }
         match share(config, &root, &wanted, force).await {
             Ok(Shared::Join(bin, ids)) => {
-                output.push_str(&session_command(&bin, &root, pid, true));
-                if !ids.is_empty() {
-                    output.push_str(&start_command(&bin, &root, &ids));
-                }
+                output.push_str(&enter_command(&bin, &root, pid, &ids));
                 joined.insert(root.clone());
                 next.roots.insert(root, bin);
             }
             Ok(Shared::Start(bin, ids)) => {
                 if !ids.is_empty() {
-                    output.push_str(&start_command(&bin, &root, &ids));
+                    output.push_str(&background(&[start_step(&bin, &root, &ids)]));
                 }
                 // A shell that came from the main checkout keeps that session.
                 // Leaving it now would autostop what this has just started.
@@ -109,7 +106,7 @@ pub async fn emit(
     }
     for (root, bin) in &previous.roots {
         if !joined.contains(root) {
-            output.push_str(&session_command(bin, root, pid, false));
+            output.push_str(&background(&[session_step(bin, root, pid, false)]));
         }
     }
     for root in roots {
@@ -165,10 +162,7 @@ pub async fn emit(
         .await;
         match result {
             Ok((bin, ids)) => {
-                output.push_str(&session_command(&bin, &root, pid, true));
-                if !ids.is_empty() {
-                    output.push_str(&start_command(&bin, &root, &ids));
-                }
+                output.push_str(&enter_command(&bin, &root, pid, &ids));
                 next.roots.insert(root, bin);
             }
             Err(err) => {
@@ -328,42 +322,62 @@ fn unjoined_ids(set: &crate::daemons::DaemonSet, state: &runtime::State) -> Vec<
         .collect()
 }
 
-fn start_command(bin: &Path, root: &Path, ids: &[String]) -> String {
+/// Joins the root's session, then starts the daemons pitchfork leaves to mise.
+/// One background shell, so the start cannot run ahead of the session.
+fn enter_command(bin: &Path, root: &Path, pid: u32, ids: &[String]) -> String {
+    let mut steps = vec![session_step(bin, root, pid, true)];
+    if !ids.is_empty() {
+        steps.push(start_step(bin, root, ids));
+    }
+    background(&steps)
+}
+
+/// A shell command and what to print when it fails.
+type Step = (String, String);
+
+fn start_step(bin: &Path, root: &Path, ids: &[String]) -> Step {
     let ids: Vec<String> = ids.iter().map(super::presets::quote).collect();
-    background(
-        &format!(
-            "cd {} && unset PITCHFORK_CONFIG; {} start {} >/dev/null 2>&1",
-            super::presets::quote(root.to_string_lossy()),
-            super::presets::quote(bin.to_string_lossy()),
-            ids.join(" "),
+    (
+        format!(
+            // Entering a directory leaves a completed oneshot alone; a plain
+            // `start` would run it again. Older pitchfork lacks the flag.
+            "cd {root} && unset PITCHFORK_CONFIG; flag=; {bin} usage 2>/dev/null | grep -q on-directory-enter && flag=--on-directory-enter; {bin} start $flag {ids} >/dev/null 2>&1",
+            root = super::presets::quote(root.to_string_lossy()),
+            bin = super::presets::quote(bin.to_string_lossy()),
+            ids = ids.join(" "),
         ),
-        "mise: starting the main checkout's daemons failed; inspect mise daemons logs",
+        "mise: starting daemons failed; inspect mise daemons logs".into(),
     )
 }
 
 // Background inside a non-interactive sh, not the interactive activation
 // shell, so it does not add a job or print job-control notifications.
-fn background(command: &str, failure: &str) -> String {
-    let command = format!(
-        "{command} || printf '%s\\n' {} >&2",
-        super::presets::quote(failure)
-    );
+fn background(steps: &[Step]) -> String {
+    let command = steps
+        .iter()
+        .map(|(command, failure)| {
+            format!(
+                "{command} || printf '%s\\n' {} >&2",
+                super::presets::quote(failure)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
     format!(
         "command sh -c {}\n",
         super::presets::quote(format!("({command}) </dev/null >/dev/null &"))
     )
 }
 
-fn session_command(bin: &std::path::Path, root: &std::path::Path, pid: u32, enter: bool) -> String {
+fn session_step(bin: &Path, root: &Path, pid: u32, enter: bool) -> Step {
     let action = if enter { "enter" } else { "leave" };
-    let command = format!(
-        "unset PITCHFORK_CONFIG; {} project {action} --pid {pid} --directory {} >/dev/null 2>&1",
-        super::presets::quote(bin.to_string_lossy()),
-        super::presets::quote(root.to_string_lossy()),
-    );
-    background(
-        &command,
-        &format!(
+    (
+        format!(
+            "unset PITCHFORK_CONFIG; {} project {action} --pid {pid} --directory {} >/dev/null 2>&1",
+            super::presets::quote(bin.to_string_lossy()),
+            super::presets::quote(root.to_string_lossy()),
+        ),
+        format!(
             "mise: daemon session {action} failed; change directories or re-evaluate mise hook-env --force to retry; inspect mise daemons logs"
         ),
     )

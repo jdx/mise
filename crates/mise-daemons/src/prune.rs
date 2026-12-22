@@ -378,7 +378,7 @@ pub async fn remove(entry: &Entry, runtime: Option<&Runtime>) -> Result<Outcome>
         // declared has to be accounted for: a supervisor that crashed can leave
         // a database running, and not every database writes a lock file to find
         // it by. Redis, for one, does not.
-        for id in &entry.state.ids {
+        for id in entry.state.ids.iter().chain(&entry.state.claimed) {
             if let Err(err) = confirm_stopped(runtime, cwd, id, supervisor_up).await {
                 warn!("keeping {}: {err:#}", display_path(cwd));
                 return Ok(Outcome::Kept);

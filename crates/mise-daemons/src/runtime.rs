@@ -163,6 +163,11 @@ pub struct State {
     #[serde(default)]
     pub dir: PathBuf,
     pub ids: Vec<String>,
+    /// Retired IDs that another root of the namespace now declares. This root
+    /// no longer stops them, but prune still waits for them to stop: the
+    /// process under one may be this root's, using its data.
+    #[serde(default)]
+    pub claimed: Vec<String>,
     pub bin: PathBuf,
     pub config_hash: String,
     /// Ports allocated per daemon name. Persisting them keeps an `auto`
@@ -270,19 +275,18 @@ pub fn read_state(root: &Path) -> Result<State> {
     Ok(state)
 }
 
-/// The daemon names in the configuration last generated into a state directory.
-fn declared_names(dir: &Path) -> BTreeSet<String> {
+/// The daemon names in the configuration last generated into a state directory,
+/// or `None` when it cannot be read, which is not the same as declaring nothing.
+fn declared_names(dir: &Path) -> Option<BTreeSet<String>> {
     std::fs::read_to_string(dir.join("pitchfork.toml"))
         .ok()
         .and_then(|content| content.parse::<toml::Table>().ok())
-        .and_then(|mut config| config.remove("daemons"))
-        .and_then(|daemons| match daemons {
-            toml::Value::Table(daemons) => {
-                Some(daemons.into_iter().map(|(name, _)| name).collect())
+        .map(|mut config| match config.remove("daemons") {
+            Some(toml::Value::Table(daemons)) => {
+                daemons.into_iter().map(|(name, _)| name).collect()
             }
-            _ => None,
+            _ => BTreeSet::new(),
         })
-        .unwrap_or_default()
 }
 
 /// Lets go of the IDs a root retired whose name another root of the namespace
@@ -291,7 +295,10 @@ fn declared_names(dir: &Path) -> BTreeSet<String> {
 /// directory is gone declares nothing.
 pub(crate) fn disown_claimed(base: &Path, mine: &Path, state: &mut State) {
     let declared = if state.root.is_dir() {
-        declared_names(mine)
+        let Some(declared) = declared_names(mine) else {
+            return;
+        };
+        declared
     } else {
         BTreeSet::new()
     };
@@ -312,16 +319,31 @@ pub(crate) fn disown_claimed(base: &Path, mine: &Path, state: &mut State) {
         .flatten()
         .map(|entry| entry.path())
         .filter(|dir| dir != mine)
-        .filter(|dir| {
-            std::fs::read(dir.join("state.json"))
-                .ok()
-                .and_then(|content| serde_json::from_slice::<State>(&content).ok())
-                .is_some_and(|other| other.namespace == state.namespace && other.root.is_dir())
+        .filter_map(|dir| {
+            let content = std::fs::read(dir.join("state.json")).ok()?;
+            let other = serde_json::from_slice::<State>(&content).ok()?;
+            (other.namespace == state.namespace && other.root.is_dir()).then_some((dir, other))
         })
-        .flat_map(|dir| declared_names(&dir))
+        // The generated file is written before pitchfork accepts it, and the
+        // IDs only after, so a failed registration claims nothing.
+        .flat_map(|(dir, other)| {
+            let registered: BTreeSet<String> = other.ids.iter().map(|id| name(id)).collect();
+            declared_names(&dir)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(move |name| registered.contains(name))
+        })
         .filter(|name| retired.contains(name))
         .collect();
-    state.ids.retain(|id| !claimed.contains(&name(id)));
+    let (released, kept): (Vec<String>, Vec<String>) = std::mem::take(&mut state.ids)
+        .into_iter()
+        .partition(|id| claimed.contains(&name(id)));
+    state.ids = kept;
+    for id in released {
+        if !state.claimed.contains(&id) {
+            state.claimed.push(id);
+        }
+    }
     state
         .ports
         .retain(|key, _| !claimed.contains(claim_daemon(key)));
@@ -402,9 +424,11 @@ fn claimed_ports(mine: &Path) -> Vec<(State, String, u16)> {
         let Ok(other) = std::fs::read(dir.join("state.json")) else {
             continue;
         };
-        let Ok(other) = serde_json::from_slice::<State>(&other) else {
+        let Ok(mut other) = serde_json::from_slice::<State>(&other) else {
             continue;
         };
+        // A name another root took over is that root's daemon now.
+        disown_claimed(&mise_util::dirs::STATE.join("daemons"), &dir, &mut other);
         // A removed checkout keeps no claim; its ports are free to reuse.
         if !other.root.is_dir() {
             continue;
@@ -767,6 +791,11 @@ impl Runtime {
                 Vec::new()
             } else {
                 previous.ids.clone()
+            },
+            claimed: if changed {
+                Vec::new()
+            } else {
+                previous.claimed.clone()
             },
             bin: self.bin.clone(),
             config_hash: String::new(),
@@ -1484,10 +1513,29 @@ mod tests {
         let (dir, state) = root("api", "shop", &["own"]);
         root("web", "shop", &["moved"]);
         root("other", "another", &["elsewhere"]);
+        // A generated file that cannot be read declares nothing for certain.
+        let (damaged, mut unknown) = root("damaged", "shop", &["db"]);
+        std::fs::remove_file(damaged.join("pitchfork.toml")).unwrap();
+        unknown.ids = vec!["shop/moved".into()];
+        disown_claimed(temp.path(), &damaged, &mut unknown);
+        assert_eq!(unknown.ids, vec!["shop/moved"]);
+        // Its file was rewritten, but the registration never succeeded.
+        let (failed, _) = root("failed", "shop", &["kept"]);
+        let unregistered = State {
+            root: temp.path().join("failed"),
+            namespace: "shop".into(),
+            ..State::default()
+        };
+        std::fs::write(
+            failed.join("state.json"),
+            serde_json::to_vec(&unregistered).unwrap(),
+        )
+        .unwrap();
 
         let mut current = state.clone();
         disown_claimed(&base, &dir, &mut current);
         assert_eq!(current.ids, ["shop/own", "shop/kept", "shop/elsewhere"]);
+        assert_eq!(current.claimed, ["shop/moved"]);
 
         // Once its directory is gone it no longer declares anything.
         root("twin", "shop", &["own"]);
@@ -1495,6 +1543,7 @@ mod tests {
         let mut gone = state.clone();
         disown_claimed(&base, &dir, &mut gone);
         assert_eq!(gone.ids, ["shop/kept", "shop/elsewhere"]);
+        assert_eq!(gone.claimed, ["shop/own", "shop/moved"]);
     }
 
     #[test]
