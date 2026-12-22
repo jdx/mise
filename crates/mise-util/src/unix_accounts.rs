@@ -24,9 +24,30 @@ pub fn group_by_gid(gid: Gid) -> nix::Result<Option<Group>> {
     absent_as_none(Group::from_gid(gid))
 }
 
-/// The supplementary groups of this process. `nix::unistd::getgroups` does not
-/// exist on macOS, so this asks libc.
+/// The groups this process belongs to besides its effective group, which may
+/// or may not be listed. `nix::unistd::getgroups` does not exist on macOS, so
+/// this asks libc.
+///
+/// A macOS process credential holds at most 16 groups, and the kernel asks
+/// Directory Services about the rest, so there this also lists every group of
+/// the account.
 pub fn process_groups() -> nix::Result<Vec<Gid>> {
+    let groups = credential_groups()?;
+    #[cfg(target_os = "macos")]
+    let groups = {
+        let mut groups = groups;
+        for gid in account_groups() {
+            if !groups.contains(&gid) {
+                groups.push(gid);
+            }
+        }
+        groups
+    };
+    Ok(groups)
+}
+
+/// The supplementary groups in this process's credential.
+fn credential_groups() -> nix::Result<Vec<Gid>> {
     // SAFETY: a null buffer of size zero asks for the number of groups and
     // writes nothing.
     let count = unsafe { nix::libc::getgroups(0, std::ptr::null_mut()) };
@@ -44,8 +65,35 @@ pub fn process_groups() -> nix::Result<Vec<Gid>> {
     Ok(groups.into_iter().map(Gid::from_raw).collect())
 }
 
+/// Every group Directory Services lists for the account of the real user ID,
+/// or none when it cannot say, as for an ID with no account.
+#[cfg(target_os = "macos")]
+fn account_groups() -> Vec<Gid> {
+    unsafe extern "C" {
+        /// The `getgroups` of `_DARWIN_C_SOURCE`, which `id` uses and which
+        /// `NGROUPS_MAX` does not limit.
+        #[link_name = "getgroups$DARWIN_EXTSN"]
+        fn getgroups_extended(
+            size: nix::libc::c_int,
+            list: *mut nix::libc::gid_t,
+        ) -> nix::libc::c_int;
+    }
+    // SAFETY: a null buffer of size zero asks for the number of groups and
+    // writes nothing.
+    let count = unsafe { getgroups_extended(0, std::ptr::null_mut()) };
+    let Ok(size) = usize::try_from(count) else {
+        return Vec::new();
+    };
+    let mut groups: Vec<nix::libc::gid_t> = vec![0; size];
+    // SAFETY: `groups` holds `count` values, and the call fails instead of
+    // writing more than that.
+    let count = unsafe { getgroups_extended(count, groups.as_mut_ptr()) };
+    groups.truncate(usize::try_from(count).unwrap_or(0));
+    groups.into_iter().map(Gid::from_raw).collect()
+}
+
 /// Whether this process may give a file it owns group `gid`: its effective
-/// group or one of its supplementary groups.
+/// group or another one [`process_groups`] lists.
 pub fn process_has_group(gid: Gid) -> nix::Result<bool> {
     Ok(gid == nix::unistd::getegid() || process_groups()?.contains(&gid))
 }
@@ -83,6 +131,21 @@ mod tests {
         assert!(process_has_group(nix::unistd::getegid()).unwrap());
         for gid in process_groups().unwrap() {
             assert!(process_has_group(gid).unwrap());
+        }
+    }
+
+    // `id` lists every group, so this fails on an account with more than 16
+    // groups if only the credential's are read.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_process_has_every_group_id_lists() {
+        let output = std::process::Command::new("/usr/bin/id")
+            .arg("-G")
+            .output()
+            .unwrap();
+        for gid in String::from_utf8(output.stdout).unwrap().split_whitespace() {
+            let gid = Gid::from_raw(gid.parse().unwrap());
+            assert!(process_has_group(gid).unwrap(), "{gid}");
         }
     }
 

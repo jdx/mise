@@ -3325,21 +3325,8 @@ fn trusted_parent_is_writable(parent: &TrustedOperationParent) -> Result<bool> {
 
 #[cfg(unix)]
 pub(crate) fn current_process_groups() -> Result<Vec<nix::libc::gid_t>> {
-    // SAFETY: A null buffer with size zero is the documented way to query the
-    // number of supplementary groups and does not dereference the pointer.
-    let count = unsafe { nix::libc::getgroups(0, std::ptr::null_mut()) };
-    if count < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let mut groups = vec![0; count as usize];
-    // SAFETY: `groups` has capacity for exactly `count` gid_t values;
-    // getgroups returns an error instead of writing when that is insufficient.
-    let count = unsafe { nix::libc::getgroups(count, groups.as_mut_ptr()) };
-    if count < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    groups.truncate(count as usize);
-    Ok(groups)
+    let groups = mise_util::unix_accounts::process_groups()?;
+    Ok(groups.into_iter().map(|gid| gid.as_raw()).collect())
 }
 
 #[cfg(unix)]
