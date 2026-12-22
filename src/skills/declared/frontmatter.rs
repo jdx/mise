@@ -64,6 +64,88 @@ fn change(text: &str, set: &toml::Table, remove: &[String]) -> Result<String> {
     Ok(format!("{open}{changed}{rest}"))
 }
 
+/// A key the entry sets or removes whose upstream value is not what it was.
+#[derive(Debug, PartialEq)]
+pub(super) struct Drift {
+    /// The key, with the keys of the tables it is in: `metadata.owner`.
+    pub key: String,
+    /// The setting that hides the change.
+    pub setting: &'static str,
+    /// The upstream values, as JSON so that none reaches the terminal raw.
+    pub old: Option<String>,
+    pub new: Option<String>,
+}
+
+/// What upstream changed between the SKILL.md `old` and `new` in the keys that
+/// `decl` overrides, which the changed copy would not show. Nothing when either
+/// has no frontmatter to read.
+pub(super) fn drift(old: &str, new: &str, decl: &SkillDecl) -> Vec<Drift> {
+    let (Some(old), Some(new)) = (parse(old), parse(new)) else {
+        return vec![];
+    };
+    let mut found = vec![];
+    for key in &decl.frontmatter_remove {
+        let (old, new) = (old.get(key.as_str()), new.get(key.as_str()));
+        if old != new {
+            found.push(Drift::new(key.clone(), "frontmatter_remove", old, new));
+        }
+    }
+    if let yaml::Value::Mapping(set) = to_yaml(&toml::Value::Table(decl.frontmatter.clone())) {
+        compare(&set, Some(&old), Some(&new), "", &mut found);
+    }
+    found
+}
+
+/// Follow `set` as far as it merges into upstream's tables, so that a change to
+/// a key beside the ones it sets, which the copy keeps, is not reported.
+fn compare(
+    set: &yaml::Mapping,
+    old: Option<&yaml::Value>,
+    new: Option<&yaml::Value>,
+    prefix: &str,
+    found: &mut Vec<Drift>,
+) {
+    for (key, value) in set {
+        let Some(name) = key.as_str() else { continue };
+        let (old, new) = (old.and_then(|v| v.get(name)), new.and_then(|v| v.get(name)));
+        let merges = |v: Option<&yaml::Value>| v.is_none_or(|v| v.as_mapping().is_some());
+        match value {
+            yaml::Value::Mapping(inner) if merges(old) && merges(new) => {
+                compare(inner, old, new, &format!("{prefix}{name}."), found)
+            }
+            _ if old != new => found.push(Drift::new(
+                format!("{prefix}{name}"),
+                "frontmatter",
+                old,
+                new,
+            )),
+            _ => {}
+        }
+    }
+}
+
+impl Drift {
+    fn new(
+        key: String,
+        setting: &'static str,
+        old: Option<&yaml::Value>,
+        new: Option<&yaml::Value>,
+    ) -> Self {
+        let show = |v: &yaml::Value| serde_json::to_string(v).unwrap_or_else(|_| "?".into());
+        Self {
+            key,
+            setting,
+            old: old.map(show),
+            new: new.map(show),
+        }
+    }
+}
+
+fn parse(text: &str) -> Option<yaml::Value> {
+    let (_, block, _) = split(text)?;
+    yaml::from_str(&block.replace("\r\n", "\n")).ok()
+}
+
 /// The opening `---` line, the YAML, and everything from the closing `---`.
 fn split(text: &str) -> Option<(&str, &str, &str)> {
     let mut lines = text.split_inclusive('\n');
@@ -142,6 +224,42 @@ mod tests {
         let text = "---\ndescription: Use when: asked\n---\n";
         let err = change(text, &table("a = 1"), &[]).unwrap_err();
         assert!(err.to_string().contains("`patches`"), "{err}");
+    }
+
+    #[test]
+    fn only_changes_to_overridden_keys_are_drift() {
+        let decl: SkillDecl = toml::from_str(
+            r#"
+            source = "github:a/b"
+            frontmatter_remove = ["license"]
+            frontmatter = { description = "mine", metadata = { owner = "me" }, model = "x" }
+            "#,
+        )
+        .unwrap();
+        let old =
+            "---\nname: a\ndescription: Forms.\nlicense: MIT\nmetadata:\n  author: a\n---\nbody\n";
+        // the body and the keys the entry does not name may change
+        let new =
+            "---\nname: b\ndescription: Forms.\nlicense: MIT\nmetadata:\n  author: b\n---\nnew\n";
+        assert_eq!(drift(old, new, &decl), vec![]);
+        let new = "---\r\ndescription: All \"files\".\r\nmetadata:\r\n  owner: them\r\n---\r\n";
+        let found = drift(old, new, &decl)
+            .into_iter()
+            .map(|d| (d.key, d.old, d.new))
+            .collect::<Vec<_>>();
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(
+            found,
+            vec![
+                ("license".into(), some(r#""MIT""#), None),
+                (
+                    "description".into(),
+                    some(r#""Forms.""#),
+                    some(r#""All \"files\".""#)
+                ),
+                ("metadata.owner".into(), None, some(r#""them""#)),
+            ]
+        );
     }
 
     #[test]
