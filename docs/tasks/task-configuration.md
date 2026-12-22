@@ -1480,7 +1480,9 @@ run = "./build.sh" # can't use a `cargo` that only your global config declares
 ```
 
 Shims, `mise x` and `mise env` inside such a task leave out the same tools. Your shell is unaffected,
-and so are tasks defined in global or system config.
+and so are tasks defined in global or system config. An installed tool the project doesn't declare
+isn't reached through [`shims.fallback_to_installed`](/configuration/settings.html#shims.fallback_to_installed)
+or a tool's install directory left on `PATH` either.
 
 The closest project config that sets the option wins, so a config in a subdirectory can set it back to
 `false`. Setting it in global config has no effect.

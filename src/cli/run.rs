@@ -27,7 +27,9 @@ use crate::task::task_output::TaskOutput;
 use crate::task::task_output_handler::{OutputHandler, SummaryOutcome};
 use crate::task::task_scheduler::RunLoopHooks;
 use crate::task::{Deps, Task, TaskCacheMode, usage_command_for_args};
-use crate::toolset::{InstallOptions, ResolveOptions, ToolVersion, ToolsetBuilder};
+use crate::toolset::{
+    InstallOptions, ProjectToolsOnly, ResolveOptions, ToolVersion, ToolsetBuilder,
+};
 use crate::ui::{ctrlc, info, style};
 use bytesize::ByteSize;
 use eyre::{Context, Result, bail, eyre};
@@ -1894,6 +1896,9 @@ impl Run {
             .with_args(&self.tool)
             .with_default_to_latest(true)
             .with_config_files(combined_configs)
+            // A run started by a restricted task sets up like any other run; each of its
+            // tasks decides for itself which tools it gets.
+            .with_project_tools_only(ProjectToolsOnly::Off)
             .with_resolve_options(resolve_options)
             .build(&config)
             .await?;

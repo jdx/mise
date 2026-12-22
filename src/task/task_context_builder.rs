@@ -367,6 +367,27 @@ impl TaskContextBuilder {
         ))
     }
 
+    /// The toolsets a monorepo task's secrets source is set up with: every tool in reach, to
+    /// find what reads the secrets, and the tools the task itself gets.
+    pub(crate) async fn source_toolsets(
+        &self,
+        config: &Arc<Config>,
+        task: &Task,
+        task_cf: &Arc<dyn ConfigFile>,
+    ) -> Result<(Toolset, Toolset)> {
+        let build = |project_tools_only| {
+            self.build_toolset_for_task(config, task, Some(task_cf), &[], project_tools_only)
+        };
+        let all = build(ProjectToolsOnly::Off).await?;
+        let own = build(if task.global {
+            ProjectToolsOnly::Off
+        } else {
+            ProjectToolsOnly::FromConfig
+        })
+        .await?;
+        Ok((all, own))
+    }
+
     /// The config-level `[env]` of a monorepo task's own hierarchy, for a secrets source that
     /// runs from that subproject (so fnox sees its `AWS_PROFILE`, `FNOX_PROFILE`, ...). Returns
     /// the resolved values and the keys the hierarchy unsets, or `None` when the task runs in the
@@ -376,6 +397,7 @@ impl TaskContextBuilder {
         config: &Arc<Config>,
         task: &Task,
         ts: &Toolset,
+        task_ts: &Toolset,
         skip_scripts: bool,
     ) -> Result<Option<SourceConfigEnv>> {
         let Some(task_cf) = task.cf.as_ref() else {
@@ -404,12 +426,18 @@ impl TaskContextBuilder {
                     .map(|entries| entries.iter().any(is_script))
                     .unwrap_or(false)
             });
+        // `[env]` resolves with the task's tools, so that its `_.source` scripts run once for
+        // both. The source itself starts from `ts`, which may hold more tools than the task.
         let (tera_ctx, _) = self
-            .build_tera_context(task_cf, ts, config, Some(&files))
+            .build_tera_context(task_cf, task_ts, config, Some(&files))
             .await?;
         let task_dir = task_cf.get_path().parent().unwrap_or(task_cf.get_path());
         let mut base = ts.task_base_env(config, &files, task_dir).await?;
-        let env = base.env.clone();
+        let env = if task_ts.project_tools_only {
+            task_ts.task_base_env(config, &files, task_dir).await?.env
+        } else {
+            base.env.clone()
+        };
         // the full (script-running) result is shared with the task's own env preparation
         let results = if skip_scripts {
             self.resolve_env_directives(config, &tera_ctx, &env, entries)

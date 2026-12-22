@@ -73,3 +73,26 @@ cat <<TOML >>mise.toml
 project_tools_only = false
 TOML
 assert_contains "mise run below" "rtx-tiny: v1.0.0"
+
+# a restricted task's nested run sets up like any other run, auto deps included
+cd .. || exit 1
+mkdir deps
+cd deps || exit 1
+cat <<TOML >mise.toml
+[tasks.outer]
+run = "mise run global-tiny"
+
+[deps.probe]
+auto = true
+run = "rtx-tiny > probe.txt"
+outputs = ["probe.txt"]
+TOML
+assert_succeed "mise run --no-deps outer"
+assert_contains "cat probe.txt" "rtx-tiny: v1.0.0"
+
+cd .. || exit 1
+# an installed tool is not offered through the shim fallback
+assert_fail "MISE_SHIMS_FALLBACK_TO_INSTALLED=1 PATH=\"$MISE_DATA_DIR/shims:\$PATH\" mise run undeclared" "rtx-tiny"
+# nor through an install dir carried in on PATH
+tiny_bin="$(dirname "$(cd .. && mise which rtx-tiny)")"
+assert_fail "PATH=\"$tiny_bin:\$PATH\" mise run undeclared" "rtx-tiny"

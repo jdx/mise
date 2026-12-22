@@ -56,6 +56,18 @@ pub(crate) async fn path_without_tools(config: &Arc<Config>) -> Result<String> {
 }
 
 impl Toolset {
+    /// The inherited PATH the toolset's own entries go in front of. A project-only toolset
+    /// takes every install dir out of it: one kept from a saved environment would still offer
+    /// a tool the project does not declare.
+    fn inherited_path(&self) -> Vec<PathBuf> {
+        let mut path = pristine_path_without_install_dirs();
+        if self.project_tools_only {
+            let install_dirs = crate::path_env::mise_install_dirs();
+            path.retain(|p| !crate::path_env::is_mise_install_path(p, &install_dirs));
+        }
+        path
+    }
+
     /// A flake layer depends on a capture the env cache does not key on.
     fn env_cache_enabled(&self) -> bool {
         CachedEnv::is_enabled() && self.flake.is_none()
@@ -74,7 +86,7 @@ impl Toolset {
     /// already puts tool paths ahead of it, and a shared directory such as
     /// `~/.local/bin` must not be reordered.
     fn child_path_env(&self, paths: impl IntoIterator<Item = PathBuf>) -> PathEnv {
-        let mut pristine = pristine_path_without_install_dirs();
+        let mut pristine = self.inherited_path();
         let mut shim_farms = Vec::new();
         let mut shim_boundary = None;
         let mut inserted_farms = Vec::new();
@@ -356,7 +368,7 @@ impl Toolset {
         // The inherited PATH goes through `from_iter`, which keeps it behind the directories added
         // below; only the command-wrapper directory is dropped from every source.
         let mut path_env = PathEnv::from_iter(
-            pristine_path_without_install_dirs()
+            self.inherited_path()
                 .into_iter()
                 .filter(|p| !file::is_command_wrapper_dir(p)),
         );
@@ -459,7 +471,7 @@ impl Toolset {
             trace!("env_cache: using cached environment with split paths");
             let mut env = cached.env;
             // Reconstruct PATH from cached paths
-            let mut path_env = PathEnv::from_iter(pristine_path_without_install_dirs());
+            let mut path_env = PathEnv::from_iter(self.inherited_path());
             for p in cached.user_paths.iter().chain(cached.tool_paths.iter()) {
                 path_env.add(p.clone());
             }
@@ -482,7 +494,7 @@ impl Toolset {
             .await?;
 
         // Build PATH
-        let mut path_env = PathEnv::from_iter(pristine_path_without_install_dirs());
+        let mut path_env = PathEnv::from_iter(self.inherited_path());
         for p in user_paths.iter().chain(tool_paths.iter()) {
             path_env.add(p.clone());
         }
@@ -816,7 +828,7 @@ impl Toolset {
             tera_env.remove(key);
         }
         tera_env.extend(env.clone());
-        let mut path_env = PathEnv::from_iter(pristine_path_without_install_dirs());
+        let mut path_env = PathEnv::from_iter(self.inherited_path());
 
         for p in config.path_dirs().await?.clone() {
             path_env.add(p);
