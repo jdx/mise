@@ -51,8 +51,17 @@ pub enum ComposeRemoveImages {
 
 /// Docker Compose project that mise brings up, stops, or removes
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, JsonSchema)]
+#[schemars(extend("anyOf" = [
+    {"required": ["project_dir"]},
+    {"required": ["skip"], "properties": {"skip": {"const": true}}}
+]))]
 pub struct ComposeTomlConfig {
+    /// leave this entry out, even if a lower config declares it: mise does nothing to what it names
+    #[serde(default)]
+    pub skip: bool,
     /// absolute directory containing the Compose project
+    // Required by the schema unless the entry sets `skip`.
+    #[serde(default)]
     #[schemars(length(min = 1))]
     pub project_dir: PathBuf,
     /// Compose file paths relative to project_dir unless absolute

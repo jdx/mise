@@ -172,6 +172,9 @@ pub(crate) fn compose_declarations(
     let mut composed: IndexMap<String, (ServiceTomlConfig, ResourceOrigin)> = IndexMap::new();
     for config_files in config.bootstrap_config_maps() {
         for (name, declaration) in services_from_config_files(&config_files) {
+            if declaration.0.skip {
+                continue;
+            }
             if let Some(existing) = composed.get(&name) {
                 if existing.0 == declaration.0 {
                     continue;
@@ -186,6 +189,23 @@ pub(crate) fn compose_declarations(
         }
     }
     Ok(composed)
+}
+
+/// Names that `skip = true` leaves out and no other config map declares.
+pub(crate) fn skipped_service_names(config: &Config) -> std::collections::HashSet<String> {
+    let mut skipped = std::collections::HashSet::new();
+    let mut declared = std::collections::HashSet::new();
+    for config_files in config.bootstrap_config_maps() {
+        for (name, (service, _)) in services_from_config_files(&config_files) {
+            if service.skip {
+                skipped.insert(name);
+            } else {
+                declared.insert(name);
+            }
+        }
+    }
+    skipped.retain(|name| !declared.contains(name));
+    skipped
 }
 
 fn services_from_config_files(

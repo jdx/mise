@@ -330,8 +330,11 @@ pub fn requests_from_config(config: &Config) -> Result<Vec<UserServiceRequest>> 
     let mut agents = std::collections::HashSet::new();
     for cf in config.config_files().values() {
         if let Some(sys) = cf.bootstrap_config() {
-            units.extend(sys.linux.systemd.units.into_keys());
-            agents.extend(sys.macos.launchd.agents.into_keys());
+            let declared_units = sys.linux.systemd.units.into_iter();
+            units.extend(declared_units.filter_map(|(name, unit)| (!unit.skip).then_some(name)));
+            let declared_agents = sys.macos.launchd.agents.into_iter();
+            agents
+                .extend(declared_agents.filter_map(|(name, agent)| (!agent.skip).then_some(name)));
         }
     }
     for request in &requests {

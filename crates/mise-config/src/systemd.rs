@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
                 {"required": ["unit"]}
             ]
         },
-        "properties": {"state": {"const": "present"}}
+        "properties": {"state": {"const": "present"}, "skip": {"const": false}}
     },
     {
         "title": "systemd timer",
@@ -73,15 +73,23 @@ use serde::{Deserialize, Serialize};
                 {"required": ["standard_error"]}
             ]
         },
-        "properties": {"state": {"const": "present"}}
+        "properties": {"state": {"const": "present"}, "skip": {"const": false}}
     },
     {
         "title": "absent systemd unit",
         "required": ["state"],
-        "properties": {"state": {"const": "absent"}}
+        "properties": {"state": {"const": "absent"}, "skip": {"const": false}}
+    },
+    {
+        "title": "skipped systemd unit",
+        "required": ["skip"],
+        "properties": {"skip": {"const": true}}
     }
 ]))]
 pub struct SystemdTomlConfig {
+    /// leave this entry out, even if a lower config declares it: mise does nothing to what it names
+    #[serde(default)]
+    pub skip: bool,
     /// write Description in the [Unit] section
     #[serde(default)]
     pub description: Option<String>,

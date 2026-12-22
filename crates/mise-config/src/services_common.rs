@@ -78,6 +78,9 @@ pub enum ServiceChangeAction {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, JsonSchema)]
 #[schemars(extend("not" = {"required": ["builtin", "command"]}))]
 pub struct ServiceTomlConfig {
+    /// leave this entry out, even if a lower config declares it: mise does nothing to what it names
+    #[serde(default)]
+    pub skip: bool,
     /// running or stopped; absent removes a user service's definition (user scope only); unchanged sets enabled without starting or stopping the unit (system services and existing user units only)
     #[serde(default)]
     pub state: ServiceState,
@@ -139,6 +142,7 @@ impl Default for ServiceTomlConfig {
             working_directory: None,
             requires_tools: false,
             restart_when: None,
+            skip: false,
         }
     }
 }

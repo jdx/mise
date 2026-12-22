@@ -266,7 +266,9 @@ Deleting an entry from `mise.toml` never uninstalls anything. Use
 Package declarations merge across the
 [config hierarchy](/configuration.html#configuration-hierarchy). A project adds
 packages to the global list, and an entry with the same key in a more local file
-replaces the global one, including its version and `state`.
+replaces the global one, including its version and `state`. To leave a global
+package alone on one machine, set
+[`skip = true`](/bootstrap.html#skip) on its key in a more local file.
 
 An entry for an unknown manager produces a warning with a hint to install a
 package plugin, and the entry is ignored. This keeps a config readable by mise

@@ -11,6 +11,25 @@ pub use mise_bootstrap::{
     ResourcePlan, serialize_path,
 };
 
+/// Whether `skip = true` is why the plan has no resource `id`.
+fn is_skipped_resource(config: &Config, id: &ResourceId) -> Result<bool> {
+    let path = std::path::Path::new(&id.name);
+    Ok(match id.kind.as_str() {
+        "package" => super::is_skipped_package(config, &id.name),
+        "file" => super::managed_files::skipped_targets(config)?
+            .0
+            .contains(path),
+        "directory" => super::managed_files::skipped_targets(config)?
+            .1
+            .contains(path),
+        "service" | "user-service" => {
+            super::services_common::skipped_service_names(config).contains(&id.name)
+        }
+        "compose" => super::compose::is_skipped(config, &id.name),
+        _ => false,
+    })
+}
+
 /// Build the resource plan currently supported by the provisioning engine.
 /// Other bootstrap sections will move into this graph as resource adapters land.
 ///
@@ -301,6 +320,10 @@ pub async fn plan(
         }
         for dependency in request.explicit_dependencies() {
             if !plan.contains(dependency) {
+                // nothing is waited for on a resource that `skip = true` leaves out
+                if is_skipped_resource(config, dependency)? {
+                    continue;
+                }
                 bail!(
                     "bootstrap compose project '{}' depends on missing resource '{}'",
                     request.name,

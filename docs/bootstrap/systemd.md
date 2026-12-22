@@ -191,6 +191,9 @@ config replaces the whole declaration for that name; mise does not merge keys
 across files. A unit that fails validation or whose template fails to render is
 reported with a warning and skipped, and the other units still apply.
 
+To leave an inherited unit alone instead of replacing it, set
+[`skip = true`](/bootstrap.html#skip).
+
 If an entry changes between a service and a timer, apply stops, disables, and
 deletes the old unit. mise manages only unit files in `~/.config/systemd/user`
 whose names start with `dev.mise.`.

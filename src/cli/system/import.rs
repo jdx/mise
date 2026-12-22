@@ -154,6 +154,15 @@ impl SystemImport {
         let configured_packages = system::package_configs_for_target(&config, &path);
         let target_taps = target_brew_taps(&path)?;
         let target_packages = target_bootstrap_packages(&path)?;
+        // a skipped formula is left as it is, not recorded
+        let formulae = formulae
+            .into_iter()
+            .filter(|formula| {
+                !configured_packages
+                    .get(&formula.config_key())
+                    .is_some_and(PackageTomlConfig::is_skip)
+            })
+            .collect::<Vec<_>>();
         let mut taps = BTreeMap::new();
         for formula in &formulae {
             let Some((tap, url)) = formula.tap_entry_with_urls(&configured_taps)? else {
@@ -352,6 +361,7 @@ mod tests {
     #[test]
     fn dry_run_preserves_inherited_package_options() {
         let inherited = PackageTomlConfig::Options(Box::new(PackageOptionsTomlConfig {
+            skip: false,
             version: "1.0.0".to_string(),
             options: vec![],
             os: vec!["macos".to_string()],
@@ -373,6 +383,7 @@ mod tests {
         );
 
         let adopted = PackageTomlConfig::Options(Box::new(PackageOptionsTomlConfig {
+            skip: false,
             version: "1.0.0".to_string(),
             options: vec![],
             os: vec![],
@@ -394,6 +405,7 @@ mod tests {
         );
 
         let appdir = PackageTomlConfig::Options(Box::new(PackageOptionsTomlConfig {
+            skip: false,
             version: "1.0.0".to_string(),
             options: vec![],
             os: vec![],

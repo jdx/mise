@@ -254,17 +254,19 @@ impl SystemPrune {
             Distro::Pacman(_) => &["pacman", "aur"],
         };
         let mut declared = system::prune_declarations(config, &self.manager, managers).await?;
+        let mut has_declaration = managers.iter().any(|manager| declared.declares(manager));
         let mut keep = managers
             .iter()
             .flat_map(|manager| declared.take(manager))
             .map(|request| request.name)
             .collect::<Vec<_>>();
         if matches!(distro, Distro::Pacman(_)) {
-            keep.extend(pacman_prune::read_keep_files(
-                &Settings::get().system_packages.pacman_keep_files,
-            )?);
+            let keep_files =
+                pacman_prune::read_keep_files(&Settings::get().system_packages.pacman_keep_files)?;
+            has_declaration |= !keep_files.is_empty();
+            keep.extend(keep_files);
         }
-        if keep.is_empty() {
+        if !has_declaration {
             bail!(
                 "no config declares a `{}:` package, so prune would remove almost everything",
                 managers.join(":` or `")
