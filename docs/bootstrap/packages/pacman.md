@@ -91,6 +91,11 @@ ones, and it runs at most once per mise run. Keep these in mind:
   when the upgrade needs a decision whose default is no, such as removing a
   conflicting package. Run `sudo pacman -Syu` yourself then.
 - Packages in `IgnorePkg` are not upgraded.
+- The upgrade is its own `sudo pacman` command. Where sudo allows only certain
+  commands, a user permitted to run the AUR helper but not this one cannot
+  upgrade; run the system upgrade yourself and leave the setting off.
+- Bootstrapping from a repository can start a second mise process, which may run
+  the upgrade again.
 - [`aur:` packages](/bootstrap/packages/aur.html) get the same repository
   upgrade, but mise does not upgrade AUR packages you have not configured.
 
