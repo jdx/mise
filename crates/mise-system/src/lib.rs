@@ -2800,26 +2800,26 @@ fn packages_from_specs_with_config_files(
     let brew_adopt = brew_adopt_from_config_files(config_files);
     #[cfg(unix)]
     let brew_homebrew_metadata = brew_homebrew_metadata_from_config_files(config_files);
-    // naming a package installs it, so a skip does not hide how it is declared:
-    // one with keys of its own declares the package, and one without leaves the
-    // lower declaration in place
-    let package_configs: IndexMap<String, PackageTomlConfig> = config_files
+    // Naming a package installs it, so a skip does not hide how it is declared.
+    // The declaration it skips stays as it is; a skipped entry's own keys count
+    // only when nothing below declares that key.
+    let mut package_configs: IndexMap<String, PackageTomlConfig> = IndexMap::new();
+    for (spec, mut package) in config_files
         .values()
         .rev()
         .filter_map(|cf| cf.bootstrap_config())
         .flat_map(|sys| sys.packages)
-        .filter_map(|(spec, mut package)| {
-            if package.is_skip() {
-                if !package.declares_options() {
-                    return None;
-                }
-                if let PackageTomlConfig::Options(options) = &mut package {
-                    options.skip = false;
-                }
+    {
+        if package.is_skip() {
+            if package_configs.contains_key(&spec) || !package.declares_options() {
+                continue;
             }
-            Some((spec, package))
-        })
-        .collect();
+            if let PackageTomlConfig::Options(options) = &mut package {
+                options.skip = false;
+            }
+        }
+        package_configs.insert(spec, package);
+    }
     let mut snap_options = BTreeMap::new();
     #[cfg(unix)]
     let mut cask_adopt = BTreeSet::new();
@@ -3875,6 +3875,32 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
         ])?;
         let specs = ["macos-app:figma".to_string()];
         assert!(packages_from_specs_with_config_files(&specs, &files).is_ok());
+
+        // the skip's own keys do not replace any of the inherited declaration
+        for (key, local, base) in [
+            (
+                "\"macos-app:figma\"",
+                "{ skip = true, adopt = true }",
+                "{ cask = \"figma\" }",
+            ),
+            (
+                "\"macos-app:figma\"",
+                "{ skip = true, os = \"windows\", cask = \"Not A Cask\" }",
+                "{ cask = \"figma\" }",
+            ),
+            (
+                "app",
+                "{ skip = true, cask = \"figma\" }",
+                "{ cask = \"figma\", names = { macos-app = \"figma\" } }",
+            ),
+        ] {
+            let local = format!("[bootstrap.packages]\n{key} = {local}\n");
+            let base = format!("[bootstrap.packages]\n{key} = {base}\n");
+            let (_dir, files) =
+                config_map_from_toml(&[("local.toml", &local), ("base.toml", &base)])?;
+            let result = packages_from_specs_with_config_files(&specs, &files);
+            assert!(result.is_ok(), "{local}: {:?}", result.err());
+        }
 
         // the skipped entry may be the only declaration
         let (_dir, files) = config_map_from_toml(&[(
