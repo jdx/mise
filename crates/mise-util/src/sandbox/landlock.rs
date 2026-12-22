@@ -351,12 +351,20 @@ pub(super) fn apply_landlock(
     }
 
     // The ruleset is installed before the target's initial exec. Permit that
-    // exact executable while denying later execve/execveat calls for every
-    // other file (including Kernel.exec from evaluated tap Ruby).
+    // executable while denying later execve/execveat calls for every other
+    // file (including Kernel.exec from evaluated tap Ruby).
+    //
+    // For a dynamic executable the kernel also opens its loader for execution,
+    // so that has to be permitted too. The loader can be run by hand to start
+    // another program, which still replaces this process: it stays in this
+    // domain and under the seccomp filter that refuses new processes.
     if config.deny_process
         && let Some(program) = initial_program
     {
         ruleset = add_path_rule(ruleset, program, execute_access)?;
+        if let Some(loader) = crate::elf::interpreter(program) {
+            ruleset = add_path_rule(ruleset, loader.as_ref(), execute_access)?;
+        }
     }
 
     let status = ruleset

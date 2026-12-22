@@ -977,12 +977,16 @@ async fn test_macos_sandbox_uses_system_sandbox_exec() {
     assert_eq!(runner.cmd.as_std().get_program(), "/usr/bin/sandbox-exec");
 }
 
-#[cfg(target_os = "macos")]
+/// `deny_process` lets the program itself run, which on Linux includes the
+/// dynamic loader the kernel opens to execute it (`/bin/cat` is dynamic).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
-async fn test_macos_sandbox_preserves_piped_stdin() {
+async fn test_deny_process_sandbox_runs_a_dynamic_program() {
     let mut runner = super::CmdLineRunner::new("/bin/cat")
         .stdin_string("sandboxed stdin")
         .with_sandbox(crate::sandbox::SandboxConfig {
+            deny_read: true,
+            deny_write: true,
             deny_process: true,
             ..Default::default()
         });
@@ -990,6 +994,22 @@ async fn test_macos_sandbox_preserves_piped_stdin() {
     runner.apply_sandbox().await.unwrap();
 
     assert_eq!(runner.read().await.unwrap(), "sandboxed stdin");
+}
+
+/// Letting the loader run does not let the program replace itself with another.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_deny_process_sandbox_refuses_a_second_program() {
+    let mut runner = super::CmdLineRunner::new("/bin/sh")
+        .args(["-c", "exec /bin/cat /dev/null"])
+        .with_sandbox(crate::sandbox::SandboxConfig {
+            deny_process: true,
+            ..Default::default()
+        });
+
+    runner.apply_sandbox().await.unwrap();
+
+    assert!(runner.read().await.is_err());
 }
 
 #[test]

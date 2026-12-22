@@ -4689,7 +4689,7 @@ impl AquaBackend {
     /// name cannot tell a static build from a dynamically linked one.
     fn ensure_binaries_run_on_android(srcs: &[AquaFileLink]) -> Result<()> {
         for src in srcs.iter().map(|link| &link.src) {
-            let Some(interpreter) = elf_interpreter(src) else {
+            let Some(interpreter) = mise_util::elf::interpreter(src) else {
                 continue;
             };
             if !is_android_interpreter(&interpreter) {
@@ -6675,75 +6675,6 @@ fn is_libc_variant_of_expected_asset(
         )
 }
 
-/// The `PT_INTERP` path of an ELF file, or `None` when the file is not ELF or has
-/// no interpreter, which is what a fully static binary looks like.
-fn elf_interpreter(path: &Path) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut header = [0u8; 64];
-    let read = file.read(&mut header).ok()?;
-    if read < 52 || !header.starts_with(b"\x7fELF") {
-        return None;
-    }
-    let is_64 = header[4] == 2;
-    // Every Android architecture is little-endian, so a big-endian ELF is not a
-    // binary this check can find an Android loader for.
-    if header[5] != 1 {
-        return None;
-    }
-    let (phoff, phentsize, phnum) = if is_64 {
-        (
-            le_u64(&header, 0x20)?,
-            usize::from(le_u16(&header, 0x36)?),
-            usize::from(le_u16(&header, 0x38)?),
-        )
-    } else {
-        (
-            u64::from(le_u32(&header, 0x1c)?),
-            usize::from(le_u16(&header, 0x2a)?),
-            usize::from(le_u16(&header, 0x2c)?),
-        )
-    };
-    if phentsize == 0 || phnum == 0 {
-        return None;
-    }
-    // A downloaded file is untrusted. Read one program header at a time into a
-    // buffer whose size comes from an ELF header field's own width (at most
-    // 64 KiB), so no read allocates more than the file can justify, and bound
-    // the interpreter by the file's length and the length a path can have.
-    let file_len = file.metadata().ok()?.len();
-    let mut entry = vec![0u8; phentsize];
-    for index in 0..phnum {
-        let phdr_offset = phoff.checked_add(u64::try_from(index * phentsize).ok()?)?;
-        file.seek(SeekFrom::Start(phdr_offset)).ok()?;
-        if file.read_exact(&mut entry).is_err() {
-            return None;
-        }
-        if le_u32(&entry, 0)? != 3 {
-            continue; // not PT_INTERP
-        }
-        let (offset, size) = if is_64 {
-            (le_u64(&entry, 8)?, le_u64(&entry, 32)?)
-        } else {
-            (
-                u64::from(le_u32(&entry, 4)?),
-                u64::from(le_u32(&entry, 16)?),
-            )
-        };
-        let size = usize::try_from(size).ok()?;
-        if size == 0 || size > 4096 || offset.checked_add(size as u64)? > file_len {
-            return None;
-        }
-        let mut buf = vec![0u8; size];
-        file.seek(SeekFrom::Start(offset)).ok()?;
-        file.read_exact(&mut buf).ok()?;
-        let end = buf.iter().position(|byte| *byte == 0).unwrap_or(buf.len());
-        return Some(String::from_utf8_lossy(&buf[..end]).into_owned());
-    }
-    None
-}
-
 /// The glibc version the installed binaries need and the older one the host has,
 /// or `None` when they can run or there is no host glibc to compare with.
 async fn unmet_glibc(srcs: &[AquaFileLink]) -> Option<(String, String)> {
@@ -6780,24 +6711,6 @@ fn is_android_interpreter(interpreter: &str) -> bool {
             | "/apex/com.android.runtime/bin/linker"
             | "/apex/com.android.runtime/bin/linker64"
     )
-}
-
-fn le_u16(bytes: &[u8], offset: usize) -> Option<u16> {
-    bytes
-        .get(offset..offset + 2)
-        .map(|b| u16::from_le_bytes([b[0], b[1]]))
-}
-
-fn le_u32(bytes: &[u8], offset: usize) -> Option<u32> {
-    bytes
-        .get(offset..offset + 4)
-        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-}
-
-fn le_u64(bytes: &[u8], offset: usize) -> Option<u64> {
-    bytes
-        .get(offset..offset + 8)
-        .map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
 }
 
 fn asset_name_tokens(name: &str) -> Vec<String> {
@@ -6861,6 +6774,7 @@ mod lock_candidate_tests {
     use super::*;
     use crate::config::settings::SettingsPartial;
     use confique::Layer;
+    use mise_util::testing::elf64;
 
     /// Pins the `libc` setting so a test does not depend on the runner's `MISE_LIBC` or
     /// global config. Dropping the guard restores the default settings.
@@ -8230,69 +8144,6 @@ no_asset: true
         assert_eq!(to_aqua_os("macos"), "darwin");
         assert_eq!(to_aqua_os("linux"), "linux");
         assert_eq!(to_aqua_os("windows"), "windows");
-    }
-
-    /// A minimal ELF64 little-endian file whose only program header is `PT_INTERP`,
-    /// or no program headers at all when `interpreter` is `None`.
-    fn elf64(interpreter: Option<&str>) -> Vec<u8> {
-        const HEADER: usize = 64;
-        const PHDR: usize = 56;
-        let interp_offset = HEADER + PHDR;
-        let mut bytes = vec![0u8; interp_offset + interpreter.map_or(0, |i| i.len() + 1)];
-        bytes[..4].copy_from_slice(b"\x7fELF");
-        bytes[4] = 2; // ELFCLASS64
-        bytes[5] = 1; // ELFDATA2LSB
-        bytes[0x20..0x28].copy_from_slice(&(HEADER as u64).to_le_bytes());
-        bytes[0x36..0x38].copy_from_slice(&(PHDR as u16).to_le_bytes());
-        bytes[0x38..0x3a].copy_from_slice(&u16::from(interpreter.is_some()).to_le_bytes());
-        let Some(interpreter) = interpreter else {
-            return bytes;
-        };
-        bytes[HEADER..HEADER + 4].copy_from_slice(&3u32.to_le_bytes()); // PT_INTERP
-        bytes[HEADER + 8..HEADER + 16].copy_from_slice(&(interp_offset as u64).to_le_bytes());
-        bytes[HEADER + 32..HEADER + 40]
-            .copy_from_slice(&((interpreter.len() + 1) as u64).to_le_bytes());
-        bytes[interp_offset..interp_offset + interpreter.len()]
-            .copy_from_slice(interpreter.as_bytes());
-        bytes
-    }
-
-    #[test]
-    fn test_elf_interpreter_reads_the_loader() {
-        let dir = tempfile::tempdir().unwrap();
-        let glibc = dir.path().join("glibc");
-        std::fs::write(&glibc, elf64(Some("/lib/ld-linux-aarch64.so.1"))).unwrap();
-        assert_eq!(
-            elf_interpreter(&glibc).as_deref(),
-            Some("/lib/ld-linux-aarch64.so.1")
-        );
-
-        let static_bin = dir.path().join("static");
-        std::fs::write(&static_bin, elf64(None)).unwrap();
-        assert_eq!(elf_interpreter(&static_bin), None);
-
-        let script = dir.path().join("script");
-        std::fs::write(&script, b"#!/bin/sh\necho hi\n").unwrap();
-        assert_eq!(elf_interpreter(&script), None);
-    }
-
-    #[test]
-    fn test_elf_interpreter_ignores_a_header_beyond_the_file() {
-        let dir = tempfile::tempdir().unwrap();
-
-        // A truncated header that claims more program headers than the file holds.
-        let mut truncated = elf64(Some("/system/bin/linker64"));
-        truncated.truncate(64 + 8);
-        let path = dir.path().join("truncated");
-        std::fs::write(&path, &truncated).unwrap();
-        assert_eq!(elf_interpreter(&path), None);
-
-        // A program header that points the interpreter past the end of the file.
-        let mut runaway = elf64(Some("/system/bin/linker64"));
-        runaway[64 + 8..64 + 16].copy_from_slice(&u64::MAX.to_le_bytes());
-        let path = dir.path().join("runaway");
-        std::fs::write(&path, &runaway).unwrap();
-        assert_eq!(elf_interpreter(&path), None);
     }
 
     #[test]

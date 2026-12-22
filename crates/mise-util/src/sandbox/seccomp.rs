@@ -134,8 +134,6 @@ pub(super) fn apply_seccomp_filter(network: NetworkPolicy, deny_process: bool) -
         let deny = Vec::<SeccompRule>::new();
         // Linux generic syscall ABI has no fork/vfork; aarch64 implements fork via clone.
         for syscall in [
-            syscall_number(libc::SYS_clone),
-            syscall_number(libc::SYS_clone3),
             #[cfg(not(any(
                 target_arch = "aarch64",
                 target_arch = "riscv64",
@@ -158,6 +156,19 @@ pub(super) fn apply_seccomp_filter(network: NetworkPolicy, deny_process: bool) -
         {
             rules.insert(syscall, deny.clone());
         }
+        // clone makes threads as well as processes, and a runtime needs its
+        // threads: Ruby hangs on exit when it cannot start one. Refuse only the
+        // calls that would make a process. The flags are the first argument on
+        // both supported architectures.
+        let makes_a_process = vec![SeccompRule::new(vec![SeccompCondition::new(
+            0,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::MaskedEq(libc::CLONE_THREAD as u64),
+            0,
+        )?])?];
+        for syscall in native_and_x32(syscall_number(libc::SYS_clone)) {
+            rules.insert(syscall, makes_a_process.clone());
+        }
         // ptrace is not shared with x32, which has its own number for it.
         #[cfg(target_arch = "x86_64")]
         rules.insert(521 | X32_SYSCALL_BIT, deny.clone());
@@ -173,6 +184,30 @@ pub(super) fn apply_seccomp_filter(network: NetworkPolicy, deny_process: bool) -
 
     seccompiler::apply_filter(&filter).map_err(|e| eyre!("failed to apply seccomp filter: {e}"))?;
 
+    if deny_process {
+        refuse_clone3(target_arch)?;
+    }
+
+    Ok(())
+}
+
+/// Answer clone3 as a kernel without it would. Its flags are behind a pointer
+/// the filter cannot read, so it cannot tell a thread from a process; on
+/// ENOSYS the C library falls back to clone, whose flags it can. A separate
+/// filter, because one filter has a single error to answer with.
+fn refuse_clone3(target_arch: TargetArch) -> Result<()> {
+    let rules = native_and_x32(syscall_number(libc::SYS_clone3))
+        .into_iter()
+        .map(|syscall| (syscall, Vec::new()))
+        .collect();
+    let filter: BpfProgram = SeccompFilter::new(
+        rules,
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::ENOSYS as u32),
+        target_arch,
+    )?
+    .try_into()?;
+    seccompiler::apply_filter(&filter).map_err(|e| eyre!("failed to apply seccomp filter: {e}"))?;
     Ok(())
 }
 
@@ -376,5 +411,18 @@ mod tests {
         .join()
         .unwrap();
         drop(null);
+    }
+
+    /// `deny_process` refuses new processes and still lets the program start
+    /// threads, which the standard library does through clone3 and then clone.
+    #[test]
+    fn test_deny_process_allows_threads_but_not_processes() {
+        std::thread::spawn(|| {
+            apply_seccomp_filter(NetworkPolicy::Unrestricted, true).unwrap();
+            std::thread::spawn(|| {}).join().unwrap();
+            assert!(std::process::Command::new("/bin/true").status().is_err());
+        })
+        .join()
+        .unwrap();
     }
 }
