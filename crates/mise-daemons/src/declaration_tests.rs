@@ -80,9 +80,11 @@ fn keys_read_by_name() -> BTreeSet<String> {
     ];
     let mut keys = BTreeSet::new();
     for source in SOURCES {
+        // a Windows checkout can have CRLF line endings
+        let source = source.replace("\r\n", "\n");
         let source = source
             .split_once("#[cfg(test)]\nmod tests")
-            .map_or(source, |(code, _)| code);
+            .map_or(source.as_str(), |(code, _)| code);
         for pattern in &patterns {
             let pattern = regex::Regex::new(pattern).unwrap();
             keys.extend(
