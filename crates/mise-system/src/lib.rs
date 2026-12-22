@@ -1340,12 +1340,24 @@ fn insert_snap_options(
 /// Whether `skip = true` leaves out the package a `manager:package` id names,
 /// under its key or as what an unprefixed key resolves to.
 pub(crate) fn is_skipped_package(config: &Config, id: &str) -> bool {
-    let packages = package_configs_from_config_files(&config.config_files());
+    skipped_package_id(
+        &package_configs_from_config_files(&config.config_files()),
+        id,
+    )
+}
+
+fn skipped_package_id(packages: &IndexMap<String, PackageTomlConfig>, id: &str) -> bool {
     let Some((manager, name)) = id.split_once(':') else {
         return false;
     };
-    packages.get(name).is_some_and(PackageTomlConfig::is_skip)
-        || skipped_package_identities(&packages).contains(&(manager.to_string(), name.to_string()))
+    // an unprefixed skip that resolves to a manager covers only that one; one
+    // that resolves to none says nothing about which, so it covers any
+    let unresolved = packages.get(name).is_some_and(|package| {
+        let available = std::cell::LazyCell::new(available_manager_names);
+        package.is_skip() && resolve_unprefixed(name, package, &available).is_err()
+    });
+    unresolved
+        || skipped_package_identities(packages).contains(&(manager.to_string(), name.to_string()))
 }
 
 /// The `(manager, package)` pairs that `skip = true` entries name, resolving
@@ -1457,7 +1469,9 @@ fn skipped_identities_for_target(
         ),
     };
     for (key, package) in target_packages {
-        if package.is_skip() && skip_applies(package) {
+        // any entry of the target replaces the one below it, unless it is a
+        // skip whose selectors do not match
+        if !package.is_skip() || skip_applies(package) {
             let mut package = package.clone();
             if let Some(lower) = packages.get(key) {
                 inherit_skip_names(&mut package, lower);
@@ -3768,6 +3782,37 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
         let mut own = parse("[packages]\njq = { skip = true, os = \"windows\" }\n")?;
         own.merge_below(parse(named)?);
         assert!(!own.packages["jq"].is_skip());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unprefixed_skip_covers_only_the_manager_it_resolves_to() -> Result<()> {
+        let own: BootstrapTomlConfig = toml::from_str("[packages]\njq = { skip = true }\n")?;
+        let packages = own.packages.into_iter().collect();
+        // which manager resolves `jq` depends on the host; none at all covers any
+        let identities = skipped_package_identities(&packages);
+        for manager in ["apt", "dnf", "brew"] {
+            let resolved = identities.contains(&(manager.to_string(), "jq".to_string()));
+            assert_eq!(
+                skipped_package_id(&packages, &format!("{manager}:jq")),
+                resolved || identities.is_empty()
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_import_target_entry_replaces_an_inherited_skip() -> Result<()> {
+        let (_dir, files) = config_map_from_toml(&[(
+            "global.toml",
+            "[bootstrap.packages]\n\"brew:jq\" = { skip = true }\n",
+        )])?;
+        let own: BootstrapTomlConfig = toml::from_str("[packages]\n\"brew:jq\" = \"1.7\"\n")?;
+        let own = own.packages.into_iter().collect();
+        let target = Path::new("/nonexistent/config.toml");
+        assert!(skipped_identities_for_target(&files, target, &own, |_| true).is_empty());
         Ok(())
     }
 
