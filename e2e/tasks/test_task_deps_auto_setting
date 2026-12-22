@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+
+cat >mise.toml <<'EOF2'
+[deps.setup]
+auto = true
+run = "touch deps-ran"
+outputs = ["deps-ran"]
+
+[tasks.check]
+run = "true"
+EOF2
+
+# MISE_DEPS_AUTO=false skips auto providers, as --no-deps does
+MISE_DEPS_AUTO=false mise run check
+MISE_DEPS_AUTO=false mise exec -- true
+assert_fail "test -e deps-ran"
+
+# so does the setting in config
+mise settings set deps.auto false
+mise run check
+mise exec -- true
+assert_fail "test -e deps-ran"
+
+# the environment variable wins over config
+MISE_DEPS_AUTO=true mise run check
+assert "test -e deps-ran"
+rm deps-ran
+MISE_DEPS_AUTO=true mise exec -- true
+assert "test -e deps-ran"
+rm deps-ran
+
+# --no-deps still skips when the setting is on
+MISE_DEPS_AUTO=true mise run --no-deps check
+MISE_DEPS_AUTO=true mise exec --no-deps -- true
+assert_fail "test -e deps-ran"

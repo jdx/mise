@@ -1995,6 +1995,17 @@
           "description": "Extra filename mise reads as a `.tool-versions` file.",
           "type": "string"
         },
+        "deps": {
+          "type": "object",
+          "unevaluatedProperties": false,
+          "properties": {
+            "auto": {
+              "default": true,
+              "description": "Run stale `[deps]` providers that have `auto = true` before `mise run` and `mise exec`.",
+              "type": "boolean"
+            }
+          }
+        },
         "disable_backends": {
           "default": [],
           "description": "Backends mise ignores when resolving and installing tools, such as `asdf` or `pypi`.",

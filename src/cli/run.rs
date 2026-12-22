@@ -1651,6 +1651,10 @@ impl Run {
         if !self.skip_deps {
             self.skip_deps = Settings::get().task.skip_depends;
         }
+        // Set here, not where providers run, so `--on` passes it to the host.
+        if !self.no_deps {
+            self.no_deps = !Settings::get().deps.auto;
+        }
 
         // Before tools are installed or anything starts: `--on` either runs every task
         // of this run on the host or fails here.
