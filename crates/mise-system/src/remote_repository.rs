@@ -2,7 +2,7 @@
 use eyre::{Context, Result, bail};
 use std::{
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output},
 };
 
 #[derive(Debug)]
@@ -26,12 +26,25 @@ pub struct InstallOptions {
     pub require_branch: bool,
 }
 
+/// What git said about a failed command, for the end of an error message.
+/// `validate_origin` keeps credentials out of the origin itself, but
+/// `url.<base>.insteadOf` can put them back into the URL git prints.
+fn git_failure(output: &Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = mise_util::redactions::redact_output(stderr.trim());
+    if stderr.is_empty() {
+        output.status.to_string()
+    } else {
+        format!("{}\n{stderr}", output.status)
+    }
+}
+
 fn git(path: &Path, args: &[&str]) -> Result<String> {
     let mut command = Command::new("git");
     mise_util::git::sanitize_git_command(&mut command);
     let output = command.arg("-C").arg(path).args(args).output()?;
     if !output.status.success() {
-        bail!("repository operation failed ({})", output.status);
+        bail!("repository operation failed: {}", git_failure(&output));
     }
     Ok(String::from_utf8(output.stdout)?
         .trim_end_matches('\n')
@@ -47,7 +60,7 @@ async fn git_async(path: &Path, args: &[&str]) -> Result<String> {
         .output()
         .await?;
     if !output.status.success() {
-        bail!("repository operation failed ({})", output.status);
+        bail!("repository operation failed: {}", git_failure(&output));
     }
     Ok(String::from_utf8(output.stdout)?
         .trim_end_matches('\n')
@@ -116,7 +129,10 @@ impl Source {
             .output()
             .await?;
         if !output.status.success() {
-            bail!("could not fetch setup repository using local Git authentication");
+            bail!(
+                "could not fetch setup repository using local Git authentication: {}",
+                git_failure(&output)
+            );
         }
         if let Some(branch) = &branch {
             // the clone has every branch of origin; without a checkout, HEAD
@@ -180,7 +196,10 @@ pub fn history_branch(bundle: &Path, revision: &str) -> Result<Option<String>> {
         .arg(&checkout)
         .output()?;
     if !output.status.success() {
-        bail!("invalid transferred repository bundle");
+        bail!(
+            "invalid transferred repository bundle: {}",
+            git_failure(&output)
+        );
     }
     let marker = format!("{revision}:.mise-history/format.toml");
     if git(&checkout, &["cat-file", "-e", &marker]).is_err() {
@@ -245,7 +264,10 @@ fn install_at(
         .arg(&checkout)
         .output()?;
     if !output.status.success() {
-        bail!("invalid transferred repository bundle");
+        bail!(
+            "invalid transferred repository bundle: {}",
+            git_failure(&output)
+        );
     }
     if git(&checkout, &["rev-parse", "HEAD"])? != revision {
         bail!("transferred revision mismatch");
@@ -476,6 +498,26 @@ mod tests {
             },
             dest,
         )
+    }
+    #[test]
+    fn git_failures_say_why_without_url_credentials() {
+        let failure = |stderr: &str| {
+            git_failure(&Output {
+                status: Default::default(),
+                stdout: vec![],
+                stderr: stderr.into(),
+            })
+        };
+        // a URL rewritten by `url.<base>.insteadOf` carries the user's token
+        let message = failure(
+            "fatal: unable to access 'https://user:hunter2@example.invalid/r.git?private_token=hunter3': timed out\n",
+        );
+        assert!(message.contains("unable to access"), "{message}");
+        assert!(message.contains("example.invalid/r.git"), "{message}");
+        assert!(message.ends_with("timed out"), "{message}");
+        assert!(!message.contains("hunter"), "{message}");
+        // git may be killed before it says anything
+        assert_eq!(failure(""), std::process::ExitStatus::default().to_string());
     }
     #[tokio::test]
     async fn fetches_the_requested_branch_only_when_it_is_a_branch() {
